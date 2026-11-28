@@ -496,6 +496,13 @@ impl Tools {
                     }
                 }
             }
+            "usage" => {
+                let _ = self.usage.refresh_agy(15.0).await;
+                let me = self.clone();
+                tokio::task::spawn_blocking(move || text(&me.usage.report(Some(&me.cost), &HashMap::new()), false))
+                    .await
+                    .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
+            }
             _ => {
                 let (me, name, a) = (self.clone(), name.to_string(), a.clone());
                 tokio::task::spawn_blocking(move || me.blocking(&name, &a))

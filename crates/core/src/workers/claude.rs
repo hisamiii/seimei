@@ -367,7 +367,11 @@ pub fn effort_command(effort: &str) -> String {
 
 /// Claude Code's version, from `claude --version` (or $SEIMEI_CLAUDE's).
 pub fn version() -> Option<String> {
-    let out = Command::new(seimei_proto::Options::default().cli_path()).arg("--version").output().ok().filter(|o| o.status.success())?;
+    let out = Command::new(seimei_proto::Options::default().cli_path())
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
     let text = String::from_utf8_lossy(&out.stdout);
     text.split_whitespace().next().map(String::from)
 }

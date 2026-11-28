@@ -61,17 +61,16 @@ fun UsageTab(vm: Seimei) {
     // The page gap is 14, a section's own gap 8, every list one segmented group
     Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 40.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        var any = false
-        for ((key, label) in WINDOWS) {
-            val w = u?.optJSONObject("windows")?.optJSONObject(key) ?: continue
-            any = true
+        val isAgy = u?.optString("source") == "agy"
+        val windows = usageWindows(u)
+        for ((_, label, w) in windows) {
             val util = w.optDouble("utilization", 0.0)
             val tone = toneColor(util)
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(cs.surfaceContainer).padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.Bottom) {
                     Text(label, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, lineHeight = 24.sp, modifier = Modifier.weight(1f).padding(bottom = 4.dp))
-                    Text("${Math.round(util * 100)}%", fontSize = 34.sp, lineHeight = 40.sp, fontWeight = FontWeight.SemiBold, color = tone, style = TNUM)
+                    Text(pct(util), fontSize = 34.sp, lineHeight = 40.sp, fontWeight = FontWeight.SemiBold, color = tone, style = TNUM)
                 }
                 // M3X linear progress: the active part, a 4dp gap, the rest of the track; no stop dot
                 LinearProgressIndicator(
@@ -83,8 +82,10 @@ fun UsageTab(vm: Seimei) {
                 if (resets > 0) Text(resetText(resets), fontSize = 14.sp, lineHeight = 20.sp, color = LocalExtra.current.text2)
             }
         }
-        val note = if (!any) "No usage yet"
-        else u?.optDouble("updated", 0.0)?.takeIf { it > 0 }?.let { "Updated ${clock(it)}" }
+        val note = if (windows.isEmpty()) "No usage yet"
+        else u?.optDouble("updated", 0.0)?.takeIf { it > 0 }?.let {
+            if (isAgy) "Updated ${clock(it)} · Antigravity" else "Updated ${clock(it)}"
+        }
         note?.let { Note(it) }
 
         val today = u?.optJSONObject("today")?.optJSONObject("sessions")
@@ -108,7 +109,7 @@ fun UsageTab(vm: Seimei) {
                 }
             }
         }
-        CostSection(vm.cost)
+        if (!isAgy) CostSection(vm.cost)
         MetricsSection(vm.metrics)
     }
 }

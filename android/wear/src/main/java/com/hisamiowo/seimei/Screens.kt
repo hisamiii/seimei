@@ -137,7 +137,7 @@ fun Drawer(vm: Model) {
         item("usage") {
             val w = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
             ListRow("Usage", lead = { UsageRing(w?.optDouble("utilization", 0.0) ?: 0.0, 16.dp) },
-                trail = w?.let { { Time("${Math.round(it.optDouble("utilization") * 100)}%") } }) { vm.go(Screen.Usage) }
+                trail = w?.let { { Time(pct(it.optDouble("utilization"))) } }) { vm.go(Screen.Usage) }
         }
         item("settings") { ListRow("Settings", lead = { Ico(Icons.tune, 16.dp) }) { vm.go(Screen.Settings) } }
     }
@@ -320,11 +320,14 @@ fun Usage(vm: Model) {
     val u = vm.usage
     val today = u?.optJSONObject("today")?.optJSONObject("sessions")
     Screen(top = 34.dp) {
-        item("rings") {
-            Row(Modifier.padding(top = 5.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                for ((key, label) in WINDOWS) {
-                    val w = u?.optJSONObject("windows")?.optJSONObject(key) ?: continue
-                    Gauge(w.optDouble("utilization", 0.0), label, w.optDouble("resets_at", 0.0))
+        val windows = usageWindows(u)
+        val isAgy = u?.optString("source") == "agy"
+        for ((rowIdx, pair) in windows.chunked(2).withIndex()) {
+            item("rings-$rowIdx") {
+                Row(Modifier.padding(top = if (rowIdx == 0) 5.dp else 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    for ((_, label, w) in pair) {
+                        Gauge(w.optDouble("utilization", 0.0), label, w.optDouble("resets_at", 0.0))
+                    }
                 }
             }
         }
@@ -337,7 +340,7 @@ fun Usage(vm: Model) {
                     segment(i, rows.size)) { T("$turns ${if (turns == 1) "turn" else "turns"}", size = SMALL0, color = t.text3, lines = 1) }
             }
         }
-        val cost = vm.cost
+        val cost = if (isAgy) null else vm.cost
         if (cost != null) {
             item("h-cost") { Label("At API prices", t.text2, Modifier.padding(top = 6.dp)) }
             val since = cost.optDouble("week_start").let { java.time.Instant.ofEpochMilli((it * 1000).toLong()).atZone(java.time.ZoneId.systemDefault())
@@ -384,7 +387,7 @@ private fun Gauge(util: Double, label: String, resets: Double) {
             if (fill < 233f) drawArc(t.containerHighest, 150f + fill + 7f, 240f - fill - 7f, false, tl, s, style = Stroke(w, cap = StrokeCap.Round))
             if (fill > 0f) drawArc(tone, 150f, fill, false, tl, s, style = Stroke(w, cap = StrokeCap.Round))
         }
-        T("${Math.round(util * 100)}%", Modifier.align(Alignment.TopCenter).padding(top = 22.dp), 18.8.sp, tone, FontWeight.SemiBold, 1)
+        T(pct(util), Modifier.align(Alignment.TopCenter).padding(top = 24.dp), 14.sp, tone, FontWeight.SemiBold, 1)
         Column(Modifier.align(Alignment.TopCenter).padding(top = 51.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             T(label, size = SMALL, weight = FontWeight.SemiBold, lines = 1)
             if (resets > 0) T(resetText(resets).substringAfter(", "), size = LABEL, color = t.text2, lines = 1, align = TextAlign.Center)

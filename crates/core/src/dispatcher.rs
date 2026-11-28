@@ -1231,6 +1231,7 @@ impl Turns {
                 self.rate_limit(&info, "seimei", &session)
             }
             Ev::End(failed) => {
+                self.d.usage.nudge();
                 self.handed_off();
                 return self.end(failed);
             }

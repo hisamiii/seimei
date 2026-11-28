@@ -1,11 +1,44 @@
 package com.hisamiowo.seimei
 
+import org.json.JSONObject
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 val WINDOWS = listOf("five_hour" to "5-hour", "seven_day" to "Weekly")
+private val WINDOW_NAMES = WINDOWS.toMap()
+
+/** Utilization fraction (0.0..1.0) formatted as a percentage with two decimal places. */
+fun pct(u: Double): String = "%.2f%%".format(Locale.US, u * 100.0)
+
+/** Usage windows to display, in order: all provider-labeled buckets for Antigravity, or the standard pair plus any labeled window. */
+fun usageWindows(u: JSONObject?): List<Triple<String, String, JSONObject>> {
+    val win = u?.optJSONObject("windows") ?: return emptyList()
+    if (u.optString("source") == "agy") {
+        val out = mutableListOf<Triple<String, String, JSONObject>>()
+        for (k in win.keys()) {
+            val w = win.optJSONObject(k) ?: continue
+            val label = w.optString("label").ifEmpty { WINDOW_NAMES[k] ?: k }
+            out += Triple(k, label, w)
+        }
+        return out
+    }
+    val out = mutableListOf<Triple<String, String, JSONObject>>()
+    val seen = mutableSetOf<String>()
+    for ((k, def) in WINDOWS) {
+        val w = win.optJSONObject(k) ?: continue
+        seen += k
+        out += Triple(k, w.optString("label").ifEmpty { def }, w)
+    }
+    for (k in win.keys()) {
+        if (k in seen) continue
+        val w = win.optJSONObject(k) ?: continue
+        val label = w.optString("label")
+        if (label.isNotEmpty()) out += Triple(k, label, w)
+    }
+    return out
+}
 
 fun tokens(n: Long): String = when {
     n >= 1_000_000_000 -> "%.1fB".format(Locale.US, n / 1e9)

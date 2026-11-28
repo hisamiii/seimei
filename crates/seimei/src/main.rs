@@ -438,6 +438,7 @@ fn main() {
     }
     let about = cfg.host.about.as_str();
     let disp = dispatcher::Config::new(&disp, &configured(&cfg.approvals, "dispatcher"), about, a.dev);
+    let (disp_harness, disp_model) = (disp.harness.clone(), disp.model.clone());
     let setup = seimei_server::Setup {
         events: events.clone(),
         auth,
@@ -455,11 +456,20 @@ fn main() {
         voice: seimei_core::voice::Config::from_toml(cfg.voice.as_ref()),
     };
     let app = Arc::new(seimei_server::App::new(setup).unwrap_or_else(|e| die(&format!("workers: {e}"))));
-    let _ = app.pool.agents.set(seimei_core::workers::agents_from(cfg.agents.as_ref()));
-    if let Some(h) =
-        cfg.workers.as_ref().and_then(|w| w.get("harness")).and_then(|v| v.as_str()).filter(|h| !h.is_empty())
-    {
-        let _ = app.pool.default_harness.set(h.to_string());
+    let agents = seimei_core::workers::agents_from(cfg.agents.as_ref());
+    let worker_harness = cfg
+        .workers
+        .as_ref()
+        .and_then(|w| w.get("harness"))
+        .and_then(|v| v.as_str())
+        .filter(|h| !h.is_empty())
+        .map(String::from);
+    if let Some(poll) = seimei_core::agy::quota_config(&disp_harness, &disp_model, worker_harness.as_deref(), &agents) {
+        app.usage.enable_agy(poll);
+    }
+    let _ = app.pool.agents.set(agents);
+    if let Some(h) = worker_harness {
+        let _ = app.pool.default_harness.set(h);
     }
     let _ = app.pool.deny_paths.set(seimei_core::permissions::deny_paths(&cfg.approvals));
     let _ = app.watches.detach.set(detach());
@@ -476,6 +486,7 @@ fn main() {
         app.adopter.startup();
         tokio::spawn(deploy_note(state.clone(), app.dispatcher.clone()));
         tokio::spawn(app.dispatcher.clone().run());
+        tokio::spawn(app.usage.clone().poll_loop());
         tokio::spawn(app.pool.clone().sweep());
         // Done tasks leave the board a day after they are done, even when nothing else changes it.
         let board = app.board.clone();

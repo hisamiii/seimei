@@ -1,6 +1,7 @@
 //! The dispatcher's session on an ACP agent or `codex app-server`: one prompt at a time, the system prompt in a new session's first one (Codex: its developer instructions), and the agent's updates as [`Ev`]s.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 
 use seimei_proto::acp::{self, Event, Update};
@@ -25,6 +26,8 @@ pub struct Session {
     /// Codex's latest token use of the thread, for the turn's end, and the model it runs.
     usage: Option<Value>,
     model: String,
+    /// Antigravity CLI session: read turn token totals from its transcript on disk.
+    is_agy: bool,
 }
 
 impl Session {
@@ -40,6 +43,7 @@ impl Session {
             (_, Some(m)) => Some(m.clone()),
             _ => None,
         };
+        let is_agy = crate::agy::is_binary(Path::new(&a.command));
         let mut opts = acp::Options {
             program: a.command.into(),
             args: a.args,
@@ -84,6 +88,7 @@ impl Session {
             thinking: false,
             usage: None,
             model,
+            is_agy,
         })
     }
 
@@ -156,6 +161,11 @@ impl Session {
                 if let Some(u) = self.usage.take() {
                     let session = self.client.session_id.clone();
                     self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model))));
+                } else if self.is_agy {
+                    let session = self.client.session_id.clone();
+                    if let Some(u) = crate::agy::session_usage(None, &session) {
+                        self.queue.push_back(Ev::Usage(session, Some(u)));
+                    }
                 }
                 let failed = match end {
                     Ok(r) if r == "end_turn" => None,

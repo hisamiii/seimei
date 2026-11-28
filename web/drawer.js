@@ -4,7 +4,7 @@ import { $, S, hooks, el, svg, short, when } from './util.js';
 import { fromWorker, fromSession, tile, tint, pageOpen } from './agents.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
-import { tone } from './usage.js';
+import { tone, fmtPct } from './usage.js';
 import { sheet } from './sheet.js';
 
 const wrap = $('drawer');
@@ -56,7 +56,7 @@ function usageRing(pct) {
   s.setAttribute('height', '24');
   s.setAttribute('viewBox', '0 0 24 24');
   s.setAttribute('aria-hidden', 'true');
-  s.innerHTML = `<circle class="t" cx="12" cy="12" r="8.5"/><circle class="f" cx="12" cy="12" r="8.5" pathLength="100" stroke-dasharray="${pct} 100"/>`;
+  s.innerHTML = `<circle class="t" cx="12" cy="12" r="8.5"/><circle class="f" cx="12" cy="12" r="8.5" pathLength="100" stroke-dasharray="${pct.toFixed(2)} 100"/>`;
   return s;
 }
 
@@ -111,12 +111,14 @@ export function renderDrawer() {
   list.replaceChildren(...parts);
 
   const w = S.usage?.windows?.five_hour;
-  const pct = w ? Math.round(w.utilization * 100) : 0;
+  const pct = w ? Math.min(Math.max(Number(w.utilization || 0) * 100, 0), 100) : 0;
+  const pctText = w ? fmtPct(w.utilization) : '';
+  const label = w?.label || '5-hour window';
   const t = !w ? '' : S.usage.status === 'rejected' ? 'bad' : tone(w.utilization);
   const usage = item(usageRing(pct), 'Usage', { on: tab === 'usage', cls: t === 'ok' ? '' : t, run: () => nav.go('usage'),
-    trail: w ? el('time', null, `${pct}%`) : null });
+    trail: w ? el('time', null, pctText) : null });
   usage.dataset.tone = t;
-  if (w) usage.setAttribute('aria-label', `Usage, 5-hour window ${pct}% used`);
+  if (w) usage.setAttribute('aria-label', `Usage, ${label} ${pctText} used`);
   foot.replaceChildren(usage, item(svg(TUNE, 22), 'Settings', { on: tab === 'settings', run: () => nav.go('settings') }));
 }
 hooks.drawer = renderDrawer;

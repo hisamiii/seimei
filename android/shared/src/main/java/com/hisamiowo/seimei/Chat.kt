@@ -384,7 +384,7 @@ fun limitText(ev: JSONObject): String {
     val status = ev.str("status")
     // A warning comes when usage runs ahead of pace for the window, at any level, so it says how much is used.
     val used = if (ev.has("utilization") && !ev.isNull("utilization"))
-        "${Math.round(ev.optDouble("utilization") * 100)}% used, " else ""
+        "${pct(ev.optDouble("utilization"))} used, " else ""
     val what = when (status) {
         "rejected" -> "limit reached"
         "allowed" -> "limit cleared"
