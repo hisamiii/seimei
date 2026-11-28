@@ -63,7 +63,7 @@ impl Usage {
         let mut data = read_json(&path).filter(Value::is_object).unwrap_or_else(|| json!({}));
         // history: the highest share used in each 5-hour window, by its reset time.
         // seen: the running totals the harness last reported per session, which give each turn's share.
-        for k in ["windows", "warned", "history", "seen"] {
+        for k in ["windows", "warned", "history", "seen", "agy_cache"] {
             if !data[k].is_object() {
                 data[k] = json!({});
             }
@@ -302,6 +302,69 @@ impl Usage {
         self.changed(&mut d);
     }
 
+    /// Seed the cache tracker for a resumed Antigravity session if not yet tracked, so historical steps do not spam.
+    pub fn seed_agy_cache(&self, root: Option<&Path>, session: &str) {
+        if session.is_empty() {
+            return;
+        }
+        if self.data.lock().unwrap()["agy_cache"].get(session).is_some() {
+            return;
+        }
+        let steps = agy::read_step_usage(root, session, None);
+        let Some(last) = steps.last() else { return };
+        let Ok(val) = serde_json::to_value(last) else { return };
+        let mut d = self.data.lock().unwrap();
+        let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
+        if cache.contains_key(session) {
+            return;
+        }
+        cache.insert(session.into(), val);
+        while cache.len() > 300 {
+            let Some(first) = cache.keys().next().cloned() else { break };
+            cache.shift_remove(&first);
+        }
+        save_json(&self.path, &*d);
+    }
+
+    /// Check new `PLANNER_RESPONSE` steps for an Antigravity session and return any prompt cache invalidation notices.
+    pub fn check_agy_cache(&self, root: Option<&Path>, session: &str) -> Vec<String> {
+        if session.is_empty() {
+            return vec![];
+        }
+        let mut prev: Option<agy::StepUsage> = {
+            let d = self.data.lock().unwrap();
+            d["agy_cache"].get(session).and_then(|v| serde_json::from_value(v.clone()).ok())
+        };
+        let after = prev.as_ref().map(|p| p.step_index);
+        let steps = agy::read_step_usage(root, session, after);
+        if steps.is_empty() {
+            return vec![];
+        }
+        let mut notices = vec![];
+        for cur in steps {
+            if let Some(p) = &prev
+                && let Some(msg) = agy::cache_invalidation_notice(p, &cur)
+            {
+                notices.push(msg);
+            }
+            prev = Some(cur);
+        }
+        if let Some(last) = prev
+            && let Ok(val) = serde_json::to_value(last)
+        {
+            let mut d = self.data.lock().unwrap();
+            let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
+            cache.shift_remove(session);
+            cache.insert(session.into(), val);
+            while cache.len() > 300 {
+                let Some(first) = cache.keys().next().cloned() else { break };
+                cache.shift_remove(&first);
+            }
+            save_json(&self.path, &*d);
+        }
+        notices
+    }
+
     /// Plain text for the dispatcher's usage tool. names: session id to the name to show.
     pub fn report(&self, cost: Option<&Cost>, names: &HashMap<String, String>) -> String {
         let snap = self.snapshot();
@@ -501,5 +564,66 @@ mod tests {
         assert!(report.contains("3P 5-hour window: 0.00% used\n"), "{report}");
         assert!(report.contains("(Antigravity quota)."), "{report}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_cache_tracking_is_idempotent_and_survives_restart() {
+        let base = std::env::temp_dir().join(format!("seimei-agy-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state = base.join("state");
+        let root = base.join("agy");
+        let sid = "s-cache-1";
+        let transcript = root.join("brain").join(sid).join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+
+        let step = |idx, inp, cache, model: &str, ts: &str| {
+            json!({
+                "step_index": idx,
+                "type": "PLANNER_RESPONSE",
+                "model": model,
+                "created_at": ts,
+                "input_tokens": inp,
+                "cache_read_tokens": cache,
+                "output_tokens": 100
+            })
+            .to_string()
+        };
+
+        // Cold start + historical bust before seimei started watching: seeding skips it.
+        let mut lines = vec![
+            step(1, 80_000, 0, "gemini-4-neon-high", "2026-11-28T12:00:00Z"),
+            step(2, 82_000, 0, "gemini-4-neon-high", "2026-11-28T12:05:00Z"),
+        ];
+        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+
+        let u = Usage::new(&state, None);
+        u.seed_agy_cache(Some(&root), sid);
+        assert!(u.check_agy_cache(Some(&root), sid).is_empty());
+
+        // Multi-step turn: normal step then full bust.
+        lines.push(step(3, 2_000, 82_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z"));
+        lines.push(step(4, 85_000, 0, "gemini-4-neon-high", "2026-11-28T12:12:10Z"));
+        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+
+        let notices = u.check_agy_cache(Some(&root), sid);
+        assert_eq!(notices, vec!["cache invalidated: 82k -> 0 cached (85k uncached, 7 min gap)"]);
+        // Re-scanning without new steps never double-emits.
+        assert!(u.check_agy_cache(Some(&root), sid).is_empty());
+
+        // Simulate seimei restart: reload Usage from disk, call seed_agy_cache, then bust on the very next turn.
+        let u2 = Usage::new(&state, None);
+        u2.seed_agy_cache(Some(&root), sid);
+        lines.push(step(5, 86_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:13:00Z"));
+        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+        let after_restart = u2.check_agy_cache(Some(&root), sid);
+        assert_eq!(
+            after_restart,
+            vec![
+                "cache invalidated: 85k -> 0 cached (86k uncached, 50 s gap, model gemini-4-neon-high -> \
+                 gemini-4-hydrogen-medium)"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

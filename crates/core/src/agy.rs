@@ -703,6 +703,105 @@ pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+/// One `PLANNER_RESPONSE` step's token and model snapshot for prompt cache tracking.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StepUsage {
+    pub step_index: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// Read `PLANNER_RESPONSE` token snapshots from an Antigravity transcript, optionally after `after_step`.
+pub fn read_step_usage(root: Option<&Path>, sid: &str, after_step: Option<u64>) -> Vec<StepUsage> {
+    if sid.is_empty() {
+        return vec![];
+    }
+    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
+    let path = transcript_path(&base, sid);
+    let Ok(file) = std::fs::File::open(&path) else { return vec![] };
+    let mut out: Vec<StepUsage> = vec![];
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if !line.contains("\"PLANNER_RESPONSE\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v["type"] != "PLANNER_RESPONSE" {
+            continue;
+        }
+        let Some(step_index) = v["step_index"].as_u64() else { continue };
+        if after_step.is_some_and(|last| step_index <= last) {
+            continue;
+        }
+        let input_tokens = v["input_tokens"].as_u64().unwrap_or(0);
+        let cache_read_tokens = v["cache_read_tokens"].as_u64().unwrap_or(0);
+        let output_tokens = v["output_tokens"].as_u64().unwrap_or(0);
+        if input_tokens == 0 && cache_read_tokens == 0 && output_tokens == 0 {
+            continue;
+        }
+        let step = StepUsage {
+            step_index,
+            input_tokens,
+            cache_read_tokens,
+            model: as_text(&v["model"]),
+            created_at: as_text(&v["created_at"]),
+        };
+        if out.last().is_some_and(|prev| prev.step_index == step_index) {
+            *out.last_mut().unwrap() = step;
+        } else {
+            out.push(step);
+        }
+    }
+    out
+}
+
+fn format_gap(sec: f64) -> String {
+    let sec = sec.round().max(0.0) as i64;
+    if sec >= 3600 {
+        format!("{} h {:02} min", sec / 3600, (sec % 3600) / 60)
+    } else if sec >= 60 {
+        format!("{} min", sec / 60)
+    } else {
+        format!("{sec} s")
+    }
+}
+
+/// Detect a prompt cache invalidation between consecutive `PLANNER_RESPONSE` steps, ignoring compactions and block rounding.
+pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage) -> Option<String> {
+    let prev_total = prev.input_tokens + prev.cache_read_tokens;
+    let cur_total = cur.input_tokens + cur.cache_read_tokens;
+    // Compactions drop total context by >50%; do not report them as cache invalidations.
+    if cur_total * 2 < prev_total {
+        return None;
+    }
+    if prev_total <= 15_000
+        || prev_total.saturating_sub(cur.cache_read_tokens) <= 2049
+        || cur.cache_read_tokens >= (prev_total as f64 * 0.75) as u64
+        || cur.input_tokens <= 10_000
+    {
+        return None;
+    }
+    let was = if prev.cache_read_tokens > 0 { prev.cache_read_tokens } else { prev_total };
+    let mut details = vec![format!("{} uncached", crate::usage::k(cur.input_tokens as f64))];
+    let t_prev = secs(&Value::String(prev.created_at.clone()));
+    let t_cur = secs(&Value::String(cur.created_at.clone()));
+    if t_prev > 0.0 && t_cur >= t_prev {
+        details.push(format!("{} gap", format_gap(t_cur - t_prev)));
+    }
+    if !prev.model.is_empty() && !cur.model.is_empty() && prev.model != cur.model {
+        details.push(format!("model {} -> {}", prev.model, cur.model));
+    }
+    Some(format!(
+        "cache invalidated: {} -> {} cached ({})",
+        crate::usage::k(was as f64),
+        crate::usage::k(cur.cache_read_tokens as f64),
+        details.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,5 +979,57 @@ mod tests {
         );
         assert!(report.contains("% used"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_invalidation_detects_busts_and_ignores_normal_growth_rounding_and_compaction() {
+        let step = |idx, inp, cache, model: &str, ts: &str| StepUsage {
+            step_index: idx,
+            input_tokens: inp,
+            cache_read_tokens: cache,
+            model: model.into(),
+            created_at: ts.into(),
+        };
+        // Normal growth: no notice.
+        let p = step(1, 10_000, 90_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
+        let c = step(2, 1_000, 100_000, "gemini-4-neon-high", "2026-11-28T12:00:10Z");
+        assert_eq!(cache_invalidation_notice(&p, &c), None);
+
+        // 2049-token block rounding: no notice.
+        let p = step(2, 2_000, 98_000, "gemini-4-neon-high", "2026-11-28T12:00:10Z");
+        let c = step(3, 4_500, 95_951, "gemini-4-neon-high", "2026-11-28T12:00:20Z");
+        assert_eq!(cache_invalidation_notice(&p, &c), None);
+
+        // Compaction (>50% drop in total context): no notice.
+        let p = step(3, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:20Z");
+        let c = step(4, 20_000, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
+        assert_eq!(cache_invalidation_notice(&p, &c), None);
+
+        // Full bust (109k -> 0, 7 min gap).
+        let p = step(4, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
+        let c = step(5, 110_000, 0, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c).as_deref(),
+            Some("cache invalidated: 109k -> 0 cached (110k uncached, 7 min gap)")
+        );
+
+        // Partial bust (76k -> 54k, 45 s gap).
+        let p = step(5, 2_000, 76_000, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
+        let c = step(6, 25_000, 54_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c).as_deref(),
+            Some("cache invalidated: 76k -> 54k cached (25k uncached, 45 s gap)")
+        );
+
+        // Model switch (80k -> 0, 12 s gap).
+        let p = step(6, 1_000, 80_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
+        let c = step(7, 82_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:07:57Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c).as_deref(),
+            Some(
+                "cache invalidated: 80k -> 0 cached (82k uncached, 12 s gap, model gemini-4-neon-high -> \
+                 gemini-4-hydrogen-medium)"
+            )
+        );
     }
 }

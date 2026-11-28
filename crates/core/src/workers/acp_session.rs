@@ -52,6 +52,9 @@ impl Session {
             self.pool.changed();
             self.fresh = true;
         }
+        if is_agy && started {
+            self.pool.usage.seed_agy_cache(None, &c.session_id);
+        }
         self.acp_agy = is_agy;
         self.acp = Some(c);
         Ok(())
@@ -175,6 +178,9 @@ impl Session {
             self.pool.usage.turn(&label, &r.session_id, usage.as_ref(), fresh);
         }
         if self.acp_agy {
+            for text in self.pool.usage.check_agy_cache(None, &r.session_id) {
+                self.w.add(json!({"type": "system", "level": "warn", "text": text}));
+            }
             self.pool.usage.nudge();
         }
         let stopped = self.stopping || end.as_deref() == Ok("cancelled");
