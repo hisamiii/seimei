@@ -19,9 +19,13 @@ pub const KIND: &str = "agy";
 /// Antigravity's question tool: an open call is a question waiting for the user.
 const ASK: &str = "ask_question";
 /// A tool result on the page, at most.
-const RESULT: usize = 4000;
+const RESULT: usize = 16000;
+/// Maximum characters kept per user prompt, thought, and assistant reply on the page.
+const USER_CHARS: usize = 16000;
+const THOUGHT_CHARS: usize = 30000;
+const ASSISTANT_CHARS: usize = 40000;
 /// Tail read from a transcript for list rows, peeks and pages.
-const TAIL: u64 = 4 << 20;
+const TAIL: u64 = 16 << 20;
 /// Subcommands of `agy` that are not interactive TUI sessions.
 const SUBCOMMANDS: [&str; 14] = [
     "acp",
@@ -106,6 +110,17 @@ fn transcript_path(root: &Path, sid: &str) -> PathBuf {
     root.join("brain").join(sid).join(".system_generated/logs/transcript.jsonl")
 }
 
+/// Path to the conversation's full (untruncated) transcript JSONL.
+fn full_transcript_path(root: &Path, sid: &str) -> PathBuf {
+    root.join("brain").join(sid).join(".system_generated/logs/transcript_full.jsonl")
+}
+
+/// Prefer `transcript_full.jsonl` for viewing, falling back to `transcript.jsonl`.
+fn view_transcript_path(root: &Path, sid: &str) -> PathBuf {
+    let full = full_transcript_path(root, sid);
+    if full.exists() { full } else { transcript_path(root, sid) }
+}
+
 /// Conversation title from `<root>/annotations/<sid>.pbtxt` (`title:"..."`).
 fn annotation_title(root: &Path, sid: &str) -> Option<String> {
     let raw = std::fs::read_to_string(root.join("annotations").join(format!("{sid}.pbtxt"))).ok()?;
@@ -178,6 +193,28 @@ fn user_text(raw: &str) -> String {
     body.trim().to_string()
 }
 
+/// Extract a meaningful system notice from a `SYSTEM_MESSAGE` step, dropping boilerplate reminders.
+fn system_text(raw: &str) -> Option<String> {
+    let body = match raw.find("</SYSTEM_MESSAGE>") {
+        Some(end) => {
+            let head = &raw[..end];
+            match head.rfind("<SYSTEM_MESSAGE>") {
+                Some(start) => &head[start + "<SYSTEM_MESSAGE>".len()..],
+                None => head,
+            }
+        }
+        None => match raw.rfind("<SYSTEM_MESSAGE>") {
+            Some(start) => &raw[start + "<SYSTEM_MESSAGE>".len()..],
+            None => raw,
+        },
+    };
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.starts_with("Reminder: work efficiently.") {
+        return None;
+    }
+    Some(chars(trimmed, 4000))
+}
+
 /// Decode JSON-encoded string values in a transcript tool call's `args` map so summaries and questions read cleanly.
 fn decode_args(args: &Value) -> Value {
     let Some(obj) = args.as_object() else {
@@ -198,7 +235,22 @@ fn decode_args(args: &Value) -> Value {
 
 /// Tool call summary, also recognizing Antigravity's PascalCase parameter keys (`CommandLine`, `Path`).
 fn call_summary(args: &Value) -> String {
-    for k in ["CommandLine", "Path", "TargetFile", "AbsolutePath", "Url", "toolSummary"] {
+    for k in [
+        "CommandLine",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "Url",
+        "Query",
+        "DirectoryPath",
+        "SearchPath",
+        "Prompt",
+        "Role",
+        "Description",
+        "Message",
+        "Recipient",
+        "toolSummary",
+    ] {
         if let Some(v) = args[k].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             return chars(v.lines().next().unwrap_or(""), 160);
         }
@@ -319,7 +371,7 @@ fn screen(pid: i64) -> i64 {
 }
 
 fn row(h: &Held) -> Option<Live> {
-    let path = transcript_path(&h.root, &h.sid);
+    let path = view_transcript_path(&h.root, &h.sid);
     let (steps, fault) = match read_steps(&path) {
         Ok(s) => (s, None),
         Err(_) if !path.exists() => (vec![], None),
@@ -362,7 +414,14 @@ pub fn live(own: &Own) -> Vec<Live> {
 }
 
 fn transcript_of(row: &Live) -> Result<PathBuf, String> {
-    row.rec["agy"]["transcript"].as_str().map(PathBuf::from).ok_or_else(|| "not an agy session".into())
+    let path = row.rec["agy"]["transcript"].as_str().map(PathBuf::from).ok_or("not an agy session")?;
+    if path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl") {
+        let full = path.with_file_name("transcript_full.jsonl");
+        if full.exists() {
+            return Ok(full);
+        }
+    }
+    Ok(path)
 }
 
 /// Type the user's message into the session's terminal window and send it.
@@ -382,9 +441,9 @@ fn read(steps: &[Value], count: usize) -> Value {
     let (mut users, mut texts) = (vec![], vec![]);
     for step in steps {
         let t = as_text(&step["created_at"]);
-        if step["type"] == "USER_INPUT" && step["source"] == "USER_EXPLICIT" {
+        if step["type"] == "USER_INPUT" {
             let txt = user_text(&as_text(&step["content"]));
-            if !txt.is_empty() {
+            if !txt.is_empty() && !txt.starts_with("Reminder: work efficiently.") {
                 users.push((t, txt));
             }
         } else if let Some(x) = assistant_text(step) {
@@ -404,11 +463,11 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
         let t = secs(&step["created_at"]);
         let emit = from.is_none_or(|f| idx >= f);
         match step["type"].as_str().unwrap_or("") {
-            "USER_INPUT" if step["source"] == "USER_EXPLICIT" => {
+            "USER_INPUT" => {
                 open.clear();
                 let txt = user_text(&as_text(&step["content"]));
-                if emit && !txt.is_empty() {
-                    out.push(json!({"id": format!("u{idx}"), "type": "user", "text": chars(&txt, 8000), "t": t}));
+                if emit && !txt.is_empty() && !txt.starts_with("Reminder: work efficiently.") {
+                    out.push(json!({"id": format!("u{idx}"), "type": "user", "text": chars(&txt, USER_CHARS), "t": t}));
                 }
             }
             "PLANNER_RESPONSE" => {
@@ -416,13 +475,13 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
                 let thought = step["thinking"].as_str().unwrap_or("").trim();
                 if emit && !thought.is_empty() {
                     out.push(
-                        json!({"id": format!("t{idx}"), "type": "reasoning", "text": chars(thought, 20000), "t": t}),
+                        json!({"id": format!("t{idx}"), "type": "reasoning", "text": chars(thought, THOUGHT_CHARS), "t": t}),
                     );
                 }
                 if let Some(x) = assistant_text(step)
                     && emit
                 {
-                    out.push(json!({"id": format!("a{idx}"), "type": "assistant", "text": chars(&x, 20000), "t": t}));
+                    out.push(json!({"id": format!("a{idx}"), "type": "assistant", "text": chars(&x, ASSISTANT_CHARS), "t": t}));
                 }
                 for (i, tc) in step["tool_calls"].as_array().into_iter().flatten().enumerate() {
                     let tid = format!("c{idx}:{i}");
@@ -435,16 +494,33 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
                 }
             }
             "GENERIC" => {
-                if let Some(tid) = open.pop_front()
-                    && emit
-                {
+                let paired = open.pop_front();
+                if emit {
                     let text = as_text(&step["content"]);
                     let text =
                         if text.chars().count() <= RESULT { text } else { format!("{}\n[...]", chars(&text, RESULT)) };
                     let error = step["status"] == "ERROR"
                         || text.contains("Command exited with code ") && !text.contains("Command exited with code 0.");
+                    let tid = match paired {
+                        Some(id) => id,
+                        None => {
+                            let id = format!("g{idx}");
+                            let sum = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                            out.push(json!({"id": id, "type": "tool", "name": "output", "tool_id": id,
+                                "summary": chars(sum, 160), "t": t}));
+                            id
+                        }
+                    };
                     out.push(json!({"id": format!("r:{tid}"), "type": "tool_result", "tool_id": tid,
                         "error": error, "text": text, "t": t}));
+                }
+            }
+            "CHECKPOINT" if emit => {
+                out.push(json!({"id": format!("k{idx}"), "type": "system", "text": "Context compacted", "t": t}));
+            }
+            "SYSTEM_MESSAGE" if emit => {
+                if let Some(txt) = system_text(&as_text(&step["content"])) {
+                    out.push(json!({"id": format!("s{idx}"), "type": "system", "text": txt, "t": t}));
                 }
             }
             "ERROR" if emit => {
@@ -1031,5 +1107,61 @@ mod tests {
                  gemini-4-hydrogen-medium)"
             )
         );
+    }
+
+    #[test]
+    fn view_transcript_prefers_full_and_falls_back_to_compact() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid = "s-full-1";
+        let compact = transcript_path(&dir, sid);
+        let full = full_transcript_path(&dir, sid);
+        std::fs::create_dir_all(compact.parent().unwrap()).unwrap();
+        std::fs::write(&compact, "{}\n").unwrap();
+        assert_eq!(view_transcript_path(&dir, sid), compact);
+        std::fs::write(&full, "{}\n").unwrap();
+        assert_eq!(view_transcript_path(&dir, sid), full);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_events_keeps_long_text_and_surfaces_checkpoint_system_and_unpaired_results() {
+        let long_reply = "r".repeat(25_000);
+        let long_result = "x".repeat(10_000);
+        let steps = vec![
+            json!({"step_index": 0, "source": "USER_AUTO", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-11-28T12:00:00Z", "content": "<USER_REQUEST>\nqueued note\n</USER_REQUEST>"}),
+            json!({"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-11-28T12:00:01Z",
+                "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nReminder: work efficiently. In this turn, issue in parallel...\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index": 2, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-11-28T12:00:02Z",
+                "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] sender=system content=[Notice] Server restarted.\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index": 3, "type": "CHECKPOINT", "created_at": "2026-11-28T12:00:03Z"}),
+            json!({"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                "created_at": "2026-11-28T12:00:04Z", "content": long_result}),
+            json!({"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-11-28T12:00:05Z", "content": long_reply,
+                "tool_calls": [{"name": "grep_search", "args": {"Query": "foo", "SearchPath": "src/"}}]}),
+        ];
+        let evs = page_events(&steps, None);
+        assert_eq!(evs[0]["type"], "user");
+        assert_eq!(evs[0]["text"], "queued note");
+        // Step 1 boilerplate reminder is filtered; step 2 keeps the unwrapped message.
+        assert_eq!(evs[1]["type"], "system");
+        assert_eq!(evs[1]["text"], "[Message] sender=system content=[Notice] Server restarted.");
+        assert_eq!(evs[2]["type"], "system");
+        assert_eq!(evs[2]["text"], "Context compacted");
+        // Unpaired GENERIC emits a synthetic tool + tool_result pair with >4k chars intact.
+        assert_eq!(evs[3]["type"], "tool");
+        assert_eq!(evs[3]["tool_id"], "g4");
+        assert_eq!(evs[4]["type"], "tool_result");
+        assert_eq!(evs[4]["tool_id"], "g4");
+        assert_eq!(evs[4]["text"].as_str().unwrap().len(), 10_000);
+        // Long reply (>20k) is not truncated and tool summary reads PascalCase Query.
+        assert_eq!(evs[5]["type"], "assistant");
+        assert_eq!(evs[5]["text"].as_str().unwrap().len(), 25_000);
+        assert_eq!(evs[6]["type"], "tool");
+        assert_eq!(evs[6]["summary"], "foo");
     }
 }
