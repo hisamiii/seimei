@@ -1481,8 +1481,12 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         costFetched = now
         viewModelScope.launch {
             try {
-                val r = api.get("api/cost")
-                if (r.has("all")) cost = r
+                val u = api.get("api/usage")
+                if (u.optString("type") == "usage") usage = u
+                if (usage?.optString("source") != "agy") {
+                    val r = api.get("api/cost")
+                    if (r.has("all")) cost = r
+                }
                 metrics = api.get("api/metrics").optJSONArray("workers")?.objects()
             } catch (e: IOException) {
             }

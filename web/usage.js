@@ -3,10 +3,41 @@ import { $, S, hooks, el, svg, clock, getJSON, home, ICON } from './util.js';
 
 const page = $('usage');
 const WINDOWS = [['five_hour', '5-hour'], ['seven_day', 'Weekly']];
+const WINDOW_NAMES = Object.fromEntries(WINDOWS);
 
 // Usage is neutral; the error tone only near the limit
 export const tone = (u) => (u >= 0.9 ? 'bad' : u >= 0.8 ? 'warn' : 'ok');
+export const fmtPct = (u) => `${(Number(u || 0) * 100).toFixed(2)}%`;
 const tokens = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
+
+function windowList(usage) {
+  const win = usage?.windows;
+  if (!win) return [];
+  if (usage.source === 'agy') {
+    return Object.entries(win).filter(([, w]) => w && typeof w.utilization === 'number')
+      .map(([key, w]) => [key, w.label || WINDOW_NAMES[key] || key, w]);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const [key, label] of WINDOWS) {
+    const w = win[key];
+    if (!w) continue;
+    seen.add(key);
+    out.push([key, w.label || label, w]);
+  }
+  for (const [key, w] of Object.entries(win)) {
+    if (!seen.has(key) && w?.label && typeof w.utilization === 'number') out.push([key, w.label, w]);
+  }
+  return out;
+}
+
+let usageAt = 0;
+async function loadUsage() {
+  if (Date.now() - usageAt < 15000) return;
+  usageAt = Date.now();
+  const r = await getJSON('api/usage');
+  if (r?.type === 'usage') setUsage(r);
+}
 
 function resetText(t) {
   const d = new Date(t * 1000);
@@ -25,23 +56,22 @@ export function setUsage(u) {
 
 export function renderUsage() {
   const usage = S.usage;
+  const isAgy = usage?.source === 'agy';
   const body = [];
-  for (const [key, label] of WINDOWS) {
-    const w = usage?.windows?.[key];
-    if (!w) continue;
-    const pct = Math.round(w.utilization * 100);
+  for (const [, label, w] of windowList(usage)) {
+    const pct = Math.max(0, Number(w.utilization || 0) * 100);
     const meter = el('div', `meter ${tone(w.utilization)}`);
     const top = el('div', 'top');
-    top.append(el('b', null, label), el('span', 'pct', `${pct}%`));
+    top.append(el('b', null, label), el('span', 'pct', fmtPct(w.utilization)));
     const bar = el('div', 'bar-track');
     const fill = el('i');
-    fill.style.width = `${Math.min(pct, 100)}%`;
+    fill.style.width = `${Math.min(pct, 100).toFixed(2)}%`;
     bar.append(fill);
-    meter.append(top, bar, el('span', 'sub', w.resets_at ? resetText(w.resets_at) : ''));
+    meter.append(top, bar, el('span', 'sub', w.resets_at > 0 ? resetText(w.resets_at) : ''));
     body.push(meter);
   }
   if (!body.length) body.push(el('p', 'usage-note', 'No usage yet'));
-  else if (usage.updated) body.push(el('p', 'usage-note', `Updated ${clock(usage.updated)}`));
+  else if (usage.updated) body.push(el('p', 'usage-note', isAgy ? `Updated ${clock(usage.updated)} · Antigravity` : `Updated ${clock(usage.updated)}`));
   const rows = Object.entries(usage?.today?.sessions || {}).sort((a, b) => b[1].output - a[1].output);
   if (rows.length) {
     body.push(el('h3', 'usage-h', 'Today in seimei'));
@@ -54,9 +84,11 @@ export function renderUsage() {
     }
     body.push(list);
   }
-  body.push(costSection(), metricsSection());
+  if (!isAgy) body.push(costSection());
+  body.push(metricsSection());
   page.replaceChildren(...body);
-  loadCost();
+  loadUsage();
+  if (!isAgy) loadCost();
   loadMetrics();
 }
 

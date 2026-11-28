@@ -3,11 +3,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use chrono::Local;
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 
+use crate::agy::{self, QuotaPoll};
 use crate::cost::Cost;
 use crate::events::EventLog;
 use crate::util::{append_line, local_time, now, read_json, save_json};
@@ -16,9 +19,23 @@ const NAMES: [(&str, &str); 2] = [("five_hour", "5-hour"), ("seven_day", "Weekly
 const WARN_AT: [f64; 2] = [0.8, 0.95];
 const FIVE: f64 = 5.0 * 3600.0;
 const TOP: usize = 10;
+const AGY_POLL: Duration = Duration::from_secs(180);
+const AGY_MIN_GAP: f64 = 15.0;
 
 fn name(key: &str) -> &str {
     NAMES.iter().find(|n| n.0 == key).map_or(key, |n| n.1)
+}
+
+fn window_label(key: &str, w: &Value) -> String {
+    if let Some(l) = w["label"].as_str().filter(|s| !s.is_empty()) {
+        return l.to_string();
+    }
+    name(key).to_string()
+}
+
+/// Format a utilization fraction (0.0..=1.0) as a percentage with two decimal places.
+pub fn pct(used: f64) -> String {
+    format!("{:.2}", used * 100.0)
 }
 
 fn today() -> String {
@@ -32,6 +49,12 @@ pub struct Usage {
     log: PathBuf,
     events: Option<Arc<EventLog>>,
     data: Mutex<Value>,
+    /// Antigravity quota polling configuration, when the active harness uses `agy`.
+    agy: OnceLock<QuotaPoll>,
+    /// Serializes `agy /usage` subprocess polls and holds the last successful fetch time.
+    agy_last: tokio::sync::Mutex<f64>,
+    /// Wakes the background quota poller after a turn finishes.
+    agy_wake: Arc<Notify>,
 }
 
 impl Usage {
@@ -45,7 +68,59 @@ impl Usage {
                 data[k] = json!({});
             }
         }
-        Usage { path, log: state.join("rate-limits.jsonl"), events, data: Mutex::new(data) }
+        Usage {
+            path,
+            log: state.join("rate-limits.jsonl"),
+            events,
+            data: Mutex::new(data),
+            agy: OnceLock::new(),
+            agy_last: tokio::sync::Mutex::new(0.0),
+            agy_wake: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Enable Antigravity quota polling via `agy -p /usage --output-format json`.
+    pub fn enable_agy(&self, cfg: QuotaPoll) {
+        let _ = self.agy.set(cfg);
+    }
+
+    /// Ask the Antigravity quota poller to refresh soon (debounced by `AGY_MIN_GAP`).
+    pub fn nudge(&self) {
+        if self.agy.get().is_some() {
+            self.agy_wake.notify_one();
+        }
+    }
+
+    /// Refresh Antigravity quota if configured and older than `min_age` seconds; returns whether a fresh reading landed.
+    pub async fn refresh_agy(&self, min_age: f64) -> Result<bool, String> {
+        let Some(cfg) = self.agy.get() else { return Ok(false) };
+        let mut last = self.agy_last.lock().await;
+        if min_age > 0.0 && *last > 0.0 && now() - *last < min_age {
+            return Ok(false);
+        }
+        let (windows, status) = agy::fetch_quota(cfg).await?;
+        self.set_windows("agy", windows, &status, "agy");
+        *last = now();
+        Ok(true)
+    }
+
+    /// Background task: poll Antigravity quota on startup, periodically, and after turns end.
+    pub async fn poll_loop(self: Arc<Self>) {
+        if self.agy.get().is_none() {
+            return;
+        }
+        if let Err(e) = self.refresh_agy(0.0).await {
+            eprintln!("seimei: usage: {e}");
+        }
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(AGY_POLL) => {}
+                _ = self.agy_wake.notified() => {}
+            }
+            if let Err(e) = self.refresh_agy(AGY_MIN_GAP).await {
+                eprintln!("seimei: usage: {e}");
+            }
+        }
     }
 
     fn roll(d: &mut Value) {
@@ -60,12 +135,19 @@ impl Usage {
         let mut windows = d["windows"].clone();
         // A window past its reset has started over; the next reading fills it in.
         for w in windows.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
-            if w["resets_at"].as_f64().is_some_and(|r| r <= at) {
-                w["utilization"] = json!(0);
+            if w["resets_at"].as_f64().is_some_and(|r| r > 0.0 && r <= at) {
+                w["utilization"] = json!(0.0);
                 w["stale"] = json!(true);
             }
         }
-        json!({"type": "usage", "windows": windows, "status": d["status"], "updated": d["updated"], "today": d["today"]})
+        json!({
+            "type": "usage",
+            "source": d["source"],
+            "windows": windows,
+            "status": d["status"],
+            "updated": d["updated"],
+            "today": d["today"],
+        })
     }
 
     /// The Usage tab's view.
@@ -75,7 +157,7 @@ impl Usage {
 
     /// The weekly window's reset, for the cost summary's week.
     pub fn week_resets(&self) -> Option<f64> {
-        self.data.lock().unwrap()["windows"]["seven_day"]["resets_at"].as_f64()
+        self.data.lock().unwrap()["windows"]["seven_day"]["resets_at"].as_f64().filter(|&r| r > 0.0)
     }
 
     fn changed(&self, d: &mut Value) {
@@ -83,6 +165,37 @@ impl Usage {
         if let Some(ev) = &self.events {
             ev.flash(Usage::snap(d));
         }
+    }
+
+    /// Replace all quota windows from a complete provider snapshot (e.g. Antigravity's `/usage`).
+    pub fn set_windows(&self, source: &str, windows: Map<String, Value>, status: &str, from: &str) {
+        let line = json!({"t": (now() * 10.0).round() / 10.0, "from": from, "source": source, "status": status, "windows": windows});
+        if let Err(e) = append_line(&self.log, &line.to_string()) {
+            eprintln!("seimei: usage: {}: {e}", self.log.display());
+        }
+        let mut d = self.data.lock().unwrap();
+        d["windows"] = Value::Object(windows.clone());
+        for (key, w) in &windows {
+            let Some(used) = w["utilization"].as_f64() else { continue };
+            let resets = w["resets_at"].as_f64().filter(|&r| r > 0.0);
+            if let Some(r) = resets.filter(|_| key == "five_hour") {
+                let h = d["history"].as_object_mut().expect("history is an object");
+                let k = (r as i64).to_string();
+                let best = h.get(&k).and_then(Value::as_f64).unwrap_or(0.0).max(used);
+                h.insert(k, json!(best));
+                let mut keys: Vec<i64> = h.keys().filter_map(|k| k.parse().ok()).collect();
+                keys.sort();
+                for old in keys.iter().take(keys.len().saturating_sub(60)) {
+                    h.remove(&old.to_string());
+                }
+            }
+            let label = window_label(key, w);
+            self.warn(&mut d, key, &label, used, resets);
+        }
+        d["source"] = json!(source);
+        d["status"] = json!(status);
+        d["updated"] = json!(now());
+        self.changed(&mut d);
     }
 
     /// From a rate-limit event (from: the dispatcher, "seimei", or a shikigami's name; session: its session id): every window's share used and its reset.
@@ -115,15 +228,17 @@ impl Usage {
                     h.remove(&old.to_string());
                 }
             }
-            self.warn(&mut d, &key, used, resets);
+            let label = name(&key).to_string();
+            self.warn(&mut d, &key, &label, used, resets);
         }
+        d["source"] = Value::Null;
         d["status"] = raw["status"].clone();
         d["updated"] = json!(now());
         self.changed(&mut d);
     }
 
     /// One chat note per threshold per window period.
-    fn warn(&self, d: &mut Value, key: &str, used: f64, resets: Option<f64>) {
+    fn warn(&self, d: &mut Value, key: &str, label: &str, used: f64, resets: Option<f64>) {
         let mut warned = d["warned"][key].clone();
         if warned["resets_at"].as_f64() != resets || !warned["at"].is_array() {
             warned = json!({"resets_at": resets, "at": []});
@@ -134,7 +249,7 @@ impl Usage {
         if !new.is_empty() {
             at.extend(new.iter().map(|l| json!(l)));
             let when = resets.map_or_else(|| "later".into(), |r| local_time(r, "%H:%M"));
-            let text = format!("{} {}% used, resets {when}", name(key), (used * 100.0).round());
+            let text = format!("{label} {}% used, resets {when}", pct(used));
             let clock = resets.map_or_else(|| json!([]), |r| json!([[r, when]]));
             if let Some(ev) = &self.events {
                 ev.add(json!({"type": "system", "level": "warn", "text": text, "clock": clock}));
@@ -190,14 +305,20 @@ impl Usage {
     /// Plain text for the dispatcher's usage tool. names: session id to the name to show.
     pub fn report(&self, cost: Option<&Cost>, names: &HashMap<String, String>) -> String {
         let snap = self.snapshot();
+        let is_agy = snap["source"] == "agy";
         let mut lines = vec![];
         for (key, w) in snap["windows"].as_object().into_iter().flatten() {
-            let resets = w["resets_at"].as_f64().map_or_else(|| "?".into(), |r| local_time(r, "%a %H:%M"));
+            let label = window_label(key, w);
             let stale = if w["stale"] == true { " (reset since the last reading)" } else { "" };
-            let used = (w["utilization"].as_f64().unwrap_or(0.0) * 100.0).round();
-            lines.push(format!("{} window: {used}% used, resets {resets}{stale}", name(key)));
+            let used = pct(w["utilization"].as_f64().unwrap_or(0.0));
+            let reset_part = match w["resets_at"].as_f64().filter(|&r| r > 0.0) {
+                Some(r) => format!(", resets {}", local_time(r, "%a %H:%M")),
+                None => String::new(),
+            };
+            lines.push(format!("{label} window: {used}% used{reset_part}{stale}"));
         }
         match snap["updated"].as_f64() {
+            Some(t) if is_agy => lines.push(format!("Last reading {} (Antigravity quota).", local_time(t, "%H:%M"))),
             Some(t) => {
                 lines.push(format!("Last reading {} (readings come with session turns).", local_time(t, "%H:%M")))
             }
@@ -220,7 +341,7 @@ impl Usage {
                 ));
             }
         }
-        if let Some(c) = cost {
+        if !is_agy && let Some(c) = cost {
             lines.extend(self.spend(c, names));
         }
         lines.join("\n")
@@ -254,7 +375,7 @@ impl Usage {
         for (label, a, b, used) in windows {
             let usd: f64 = c.sessions(a, b).values().map(|s| s.usd).sum();
             let per = if used >= 0.02 { format!(", ${:.2} per 1%", usd / (used * 100.0)) } else { String::new() };
-            lines.push(format!("- {label}: ${usd:.2} for {}% of the 5-hour window{per}", (used * 100.0).round()));
+            lines.push(format!("- {label}: ${usd:.2} for {}% of the 5-hour window{per}", pct(used)));
         }
         let day = crate::cost::day_start(at);
         let since = start.map(|s| (format!("Per session since this window began ({})", hm(s)), s));
@@ -346,6 +467,39 @@ mod tests {
         assert_eq!((lines[1]["from"].as_str(), lines[1]["session"].as_str()), (Some("dev"), Some("s2")));
         assert_eq!(lines[0]["info"]["utilization"], 0.42);
         assert!(lines[0]["t"].as_f64().unwrap() > 1.7e9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_windows_replaces_old_windows_and_reports_two_decimals() {
+        let dir = std::env::temp_dir().join(format!("seimei-usage-agy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = Usage::new(&dir, None);
+        // Seed a legacy window that should be cleared once a full provider snapshot lands.
+        let legacy = json!({"status": "allowed", "rateLimitType": "seven_day_overage_included", "utilization": 0.06, "resetsAt": 1795100400});
+        u.limit(&legacy, "seimei", "s0");
+
+        let mut windows = Map::new();
+        windows.insert(
+            "five_hour".into(),
+            json!({"label": "Gemini 5-hour", "utilization": 0.0563901, "resets_at": 1995886204.0}),
+        );
+        windows.insert(
+            "seven_day".into(),
+            json!({"label": "Gemini Weekly", "utilization": 0.0155317, "resets_at": 1996473004.0}),
+        );
+        windows.insert("3p-5h".into(), json!({"label": "3P 5-hour", "utilization": 0.0, "resets_at": null}));
+        u.set_windows("agy", windows, "allowed", "agy");
+
+        let snap = u.snapshot();
+        assert_eq!(snap["source"], "agy");
+        assert!(snap["windows"].get("seven_day_overage_included").is_none());
+        let report = u.report(None, &HashMap::new());
+        assert!(report.contains("Gemini 5-hour window: 5.64% used, resets "), "{report}");
+        assert!(report.contains("Gemini Weekly window: 1.55% used, resets "), "{report}");
+        assert!(report.contains("3P 5-hour window: 0.00% used\n"), "{report}");
+        assert!(report.contains("(Antigravity quota)."), "{report}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

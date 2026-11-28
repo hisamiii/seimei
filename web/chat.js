@@ -639,7 +639,7 @@ function shown(ev) {
 function limitText(ev) {
   const name = { five_hour: '5-hour', seven_day: 'Weekly' }[ev.window] || ev.window;
   // A warning comes when usage runs ahead of pace for the window, at any level, so it says how much is used.
-  const used = typeof ev.utilization === 'number' ? `${Math.round(ev.utilization * 100)}% used, ` : '';
+  const used = typeof ev.utilization === 'number' ? `${(ev.utilization * 100).toFixed(2)}% used, ` : '';
   const what =
     ev.status === 'rejected' ? 'limit reached' : ev.status === 'allowed' ? 'limit cleared' : `${used}ahead of pace`;
   return `${name} ${what}${ev.resets_at && ev.status !== 'allowed' ? `, resets ${resets(ev.resets_at)}` : ''}`;

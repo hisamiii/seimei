@@ -21,6 +21,7 @@ impl Session {
         let mcp = acp_servers(servers);
         let mut env = self.pool.plugins.env(&name);
         env.extend(a.env);
+        let is_agy = crate::agy::is_binary(Path::new(&a.command));
         let model = Some(r.model.clone()).filter(|m| !m.is_empty() && !m.starts_with("acp:")).or(a.model);
         let opts = acp::Options {
             program: a.command.into(),
@@ -51,6 +52,7 @@ impl Session {
             self.pool.changed();
             self.fresh = true;
         }
+        self.acp_agy = is_agy;
         self.acp = Some(c);
         Ok(())
     }
@@ -94,7 +96,8 @@ impl Session {
             // Its thinking stays out of the log, as the default harness's does.
             Event::Update(Update::Thought(_)) => {}
             // Codex's own bookkeeping: no break in what it says.
-            Event::Update(Update::Usage(_) | Update::RateLimits(_) | Update::Compacted) => {}
+            Event::Update(Update::Usage(u)) => self.acp_usage = Some(u),
+            Event::Update(Update::RateLimits(_) | Update::Compacted) => {}
             Event::Update(u) => {
                 self.said();
                 self.message.clear();
@@ -147,7 +150,33 @@ impl Session {
 
     /// A turn ended with its stop reason (or the agent failed): the next queued message goes on, else it reports.
     pub(super) fn turn_ended(&mut self, end: Result<String, String>) {
-        self.w.edit(|r| r.turns += 1);
+        let fresh = self.w.edit(|r| {
+            r.turns += 1;
+            r.turns == 1
+        });
+        let r = self.w.rec();
+        let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, r.name);
+        let usage = if let Some(u) = self.acp_usage.take() {
+            let t = &u["total"];
+            let n = |k: &str| t[k].as_i64().unwrap_or(0);
+            let model = if r.model.is_empty() { "acp" } else { r.model.as_str() };
+            Some(json!({model: {
+                "inputTokens": n("inputTokens") - n("cachedInputTokens"),
+                "outputTokens": n("outputTokens"),
+                "cacheReadInputTokens": n("cachedInputTokens"),
+                "cacheCreationInputTokens": n("cacheWriteInputTokens"),
+            }}))
+        } else if self.acp_agy {
+            crate::agy::session_usage(None, &r.session_id)
+        } else {
+            None
+        };
+        if usage.is_some() {
+            self.pool.usage.turn(&label, &r.session_id, usage.as_ref(), fresh);
+        }
+        if self.acp_agy {
+            self.pool.usage.nudge();
+        }
         let stopped = self.stopping || end.as_deref() == Ok("cancelled");
         let queued = std::mem::take(&mut self.queued);
         if !stopped && end.is_ok() && !queued.is_empty() && self.prompt_acp(queued.join("\n\n")).is_ok() {

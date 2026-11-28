@@ -359,7 +359,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "The account's plan usage: the 5-hour and weekly windows (share used, reset time), today's tokens per seimei session, and at API prices: what this and earlier 5-hour windows cost and the price of 1% of the window in each, and per session (yours, shikigami, the user's) this window and today: $, calls, output / cache read / cache write / input tokens and average context per call.",
+   "description": "The account's plan usage: the active quota windows (share used with two decimal places, reset time), today's tokens per seimei session, and when on the default harness, API-price spend per window and per session.",
    "inputSchema": {
     "properties": {},
     "required": [],

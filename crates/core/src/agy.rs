@@ -1,14 +1,18 @@
 //! The user's sessions in Antigravity CLI (`agy`): found by the presence locks its processes hold, read from its transcript on disk.
 //! seimei never writes there: a message goes into the session's terminal window instead.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use crate::sessions::{self, Live, Own, Pending};
 use crate::transcripts::{self, summary};
 use crate::util::{as_text, chars, mtime, now, read_tail};
+use crate::workers::Agent;
 
 /// The kind its rows carry in the session list.
 pub const KIND: &str = "agy";
@@ -468,6 +472,237 @@ pub fn now_open(row: &Live) -> Result<Value, String> {
     Ok(brief(&steps))
 }
 
+/// Timeout for one `agy -p /usage --output-format json` quota query.
+const QUOTA_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How to query Antigravity's quota windows via its CLI.
+#[derive(Clone, Debug)]
+pub struct QuotaPoll {
+    pub command: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub primary_model: String,
+}
+
+/// Whether a command path runs the `agy` binary.
+pub fn is_binary(program: &Path) -> bool {
+    program.file_name().and_then(|n| n.to_str()) == Some("agy")
+}
+
+/// Default Antigravity app data directory (`~/.gemini/antigravity-cli`).
+pub fn default_root() -> PathBuf {
+    if let Ok(dir) = std::env::var("ANTIGRAVITY_APP_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(crate::paths::expand(&dir));
+    }
+    PathBuf::from(crate::paths::expand("~/.gemini/antigravity-cli"))
+}
+
+/// Resolve Antigravity quota polling when the configured dispatcher or default worker harness uses `agy`.
+pub fn quota_config(
+    disp_harness: &str,
+    disp_model: &str,
+    worker_harness: Option<&str>,
+    agents: &BTreeMap<String, Agent>,
+) -> Option<QuotaPoll> {
+    for h in [Some(disp_harness), worker_harness].into_iter().flatten() {
+        let Some(name) = h.strip_prefix("acp:") else { continue };
+        let Some(agent) = agents.get(name) else { continue };
+        let command = PathBuf::from(&agent.command);
+        if is_binary(&command) {
+            let primary_model =
+                if !disp_model.is_empty() { disp_model.to_string() } else { agent.model.clone().unwrap_or_default() };
+            return Some(QuotaPoll { command, env: agent.env.clone(), primary_model });
+        }
+    }
+    None
+}
+
+/// Short group label from Antigravity's group name, e.g. "Gemini Models" -> "Gemini".
+fn short_group(name: &str) -> String {
+    let t = name.trim();
+    let stripped = t.strip_suffix(" Models").or_else(|| t.strip_suffix(" models")).unwrap_or(t);
+    stripped.replace(" and ", " & ")
+}
+
+fn window_order(win: &str) -> u8 {
+    match win {
+        "5h" => 0,
+        "weekly" => 1,
+        _ => 2,
+    }
+}
+
+fn window_title(win: &str, fallback: &str) -> String {
+    match win {
+        "5h" => "5-hour".into(),
+        "weekly" => "Weekly".into(),
+        _ if !fallback.is_empty() => fallback.into(),
+        _ => win.into(),
+    }
+}
+
+/// Whether a quota group matches the configured primary model (Gemini by default, third-party otherwise).
+fn is_primary_group(group: &Value, primary_model: &str) -> bool {
+    let want_gemini = primary_model.is_empty() || primary_model.to_ascii_lowercase().starts_with("gemini");
+    let has_gemini = group["buckets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|b| b["id"].as_str().is_some_and(|id| id.starts_with("gemini-")))
+        || group["name"].as_str().is_some_and(|n| n.to_ascii_lowercase().contains("gemini"));
+    has_gemini == want_gemini
+}
+
+/// Parse `agy -p /usage --output-format json` into seimei's `windows` map and overall status.
+/// Primary group buckets map to `five_hour` and `seven_day` so the drawer ring and clients keep working.
+pub fn parse_quota(raw: &Value, primary_model: &str) -> Option<(Map<String, Value>, String)> {
+    let groups = raw["command"]["data"]["groups"].as_array()?;
+    if groups.is_empty() {
+        return None;
+    }
+    let primary_idx = groups.iter().position(|g| is_primary_group(g, primary_model)).unwrap_or(0);
+    let mut order: Vec<usize> = Vec::with_capacity(groups.len());
+    order.push(primary_idx);
+    for i in 0..groups.len() {
+        if i != primary_idx {
+            order.push(i);
+        }
+    }
+    let mut windows = Map::new();
+    let mut rejected = false;
+    for idx in order {
+        let g = &groups[idx];
+        let gname = g["name"].as_str().unwrap_or("").trim();
+        let short = short_group(gname);
+        let is_primary = idx == primary_idx;
+        let mut buckets: Vec<&Value> = g["buckets"].as_array().into_iter().flatten().collect();
+        buckets.sort_by_key(|b| window_order(b["window"].as_str().unwrap_or("")));
+        for b in buckets {
+            let Some(rem) = b["remaining_fraction"].as_f64() else { continue };
+            let remaining = rem.clamp(0.0, 1.0);
+            let utilization = (1.0 - remaining).clamp(0.0, 1.0);
+            let win = b["window"].as_str().unwrap_or("");
+            let id = b["id"].as_str().unwrap_or("");
+            let key = if is_primary {
+                match win {
+                    "5h" => "five_hour".to_string(),
+                    "weekly" => "seven_day".to_string(),
+                    _ if !id.is_empty() => id.to_string(),
+                    _ => format!("{short}-{win}"),
+                }
+            } else if !id.is_empty() {
+                id.to_string()
+            } else {
+                format!("{short}-{win}")
+            };
+            let wtitle = window_title(win, b["name"].as_str().unwrap_or(""));
+            let label = if short.is_empty() { wtitle } else { format!("{short} {wtitle}") };
+            let resets_at = b["reset_time"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
+                .filter(|&t| t > 0.0);
+            if is_primary && remaining <= 0.0 {
+                rejected = true;
+            }
+            windows.insert(
+                key,
+                json!({
+                    "label": label,
+                    "group": gname,
+                    "window": win,
+                    "utilization": utilization,
+                    "remaining": remaining,
+                    "resets_at": resets_at,
+                }),
+            );
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some((windows, if rejected { "rejected".into() } else { "allowed".into() }))
+}
+
+/// Query Antigravity's live quota via `agy -p /usage --output-format json`.
+pub async fn fetch_quota(cfg: &QuotaPoll) -> Result<(Map<String, Value>, String), String> {
+    let mut cmd = tokio::process::Command::new(&cfg.command);
+    cmd.args(["-p", "/usage", "--output-format", "json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in &cfg.env {
+        cmd.env(k, v);
+    }
+    let out = tokio::time::timeout(QUOTA_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| "agy /usage timed out".to_string())?
+        .map_err(|e| format!("could not run {}: {e}", cfg.command.display()))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = err.trim().lines().last().unwrap_or("non-zero exit");
+        return Err(format!("agy /usage failed: {msg}"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = serde_json::from_str::<Value>(stdout.trim()).or_else(|_| {
+        stdout
+            .lines()
+            .rev()
+            .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .ok_or_else(|| "agy /usage returned no JSON".to_string())
+    })?;
+    parse_quota(&parsed, &cfg.primary_model).ok_or_else(|| "agy /usage returned no quota groups".into())
+}
+
+/// Cumulative token totals per model from an Antigravity transcript, in the shape `Usage::turn` takes.
+pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
+    if sid.is_empty() {
+        return None;
+    }
+    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
+    let path = transcript_path(&base, sid);
+    let file = std::fs::File::open(&path).ok()?;
+    let mut totals: BTreeMap<String, [i64; 3]> = BTreeMap::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if !line.contains("\"PLANNER_RESPONSE\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v["type"] != "PLANNER_RESPONSE" {
+            continue;
+        }
+        let inp = v["input_tokens"].as_i64().unwrap_or(0);
+        let out = v["output_tokens"].as_i64().unwrap_or(0);
+        let cache = v["cache_read_tokens"].as_i64().unwrap_or(0);
+        if inp == 0 && out == 0 && cache == 0 {
+            continue;
+        }
+        let model = v["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("agy").to_string();
+        let e = totals.entry(model).or_insert([0; 3]);
+        e[0] += inp;
+        e[1] += out;
+        e[2] += cache;
+    }
+    if totals.is_empty() {
+        return None;
+    }
+    let mut out = Map::new();
+    for (model, [inp, output, cache]) in totals {
+        out.insert(
+            model,
+            json!({
+                "inputTokens": inp,
+                "outputTokens": output,
+                "cacheReadInputTokens": cache,
+                "cacheCreationInputTokens": 0,
+            }),
+        );
+    }
+    Some(Value::Object(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,5 +784,101 @@ mod tests {
         let b = brief(&steps);
         assert_eq!(b["ask"]["answerable"], false);
         assert_eq!(b["ask"]["questions"][0]["question"], "Tea?");
+    }
+
+    #[test]
+    fn quota_json_maps_primary_group_to_five_hour_and_weekly_with_full_precision() {
+        let raw = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                                 "remaining_fraction": 0.9844682812690735, "reset_time": "2026-12-05T12:16:44Z"},
+                                {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                                 "remaining_fraction": 0.943609893321991, "reset_time": "2026-11-28T17:16:44Z"}
+                            ]
+                        },
+                        {
+                            "name": "Third-party and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                                 "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                                {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                                 "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let (windows, status) = parse_quota(&raw, "gemini-4-neon-high").unwrap();
+        assert_eq!(status, "allowed");
+        let keys: Vec<&String> = windows.keys().collect();
+        assert_eq!(keys, ["five_hour", "seven_day", "3p-5h", "3p-weekly"]);
+        assert_eq!(windows["five_hour"]["label"], "Gemini 5-hour");
+        assert!((windows["five_hour"]["utilization"].as_f64().unwrap() - 0.056390106678009).abs() < 1e-12);
+        assert!(windows["five_hour"]["resets_at"].as_f64().unwrap() > 1.7e9);
+        assert_eq!(windows["seven_day"]["label"], "Gemini Weekly");
+        assert!((windows["seven_day"]["utilization"].as_f64().unwrap() - 0.0155317187309265).abs() < 1e-12);
+        assert_eq!(windows["3p-5h"]["label"], "Third-party & GPT 5-hour");
+        assert_eq!(windows["3p-5h"]["utilization"], 0.0);
+        assert!(windows["3p-5h"]["resets_at"].is_null());
+
+        // Switching primary model to a non-Gemini model promotes the secondary group to five_hour/seven_day.
+        let (other, _) = parse_quota(&raw, "gpt-oss-120b-medium").unwrap();
+        let okeys: Vec<&String> = other.keys().collect();
+        assert_eq!(okeys, ["five_hour", "seven_day", "gemini-5h", "gemini-weekly"]);
+        assert_eq!(other["five_hour"]["label"], "Third-party & GPT 5-hour");
+    }
+
+    #[test]
+    fn session_usage_sums_planner_response_tokens() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-usage-{}", std::process::id()));
+        let sid = "test-session-1";
+        let path = transcript_path(&dir, sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lines = [
+            json!({"step_index": 0, "type": "USER_INPUT", "content": "hi"}).to_string(),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                "input_tokens": 1000, "cache_read_tokens": 500, "output_tokens": 120})
+            .to_string(),
+            json!({"step_index": 2, "type": "GENERIC", "content": "ok"}).to_string(),
+            json!({"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                "input_tokens": 250, "cache_read_tokens": 1500, "output_tokens": 80})
+            .to_string(),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let u = session_usage(Some(&dir), sid).unwrap();
+        assert_eq!(u["gemini-4-neon-high"]["inputTokens"], 1250);
+        assert_eq!(u["gemini-4-neon-high"]["outputTokens"], 200);
+        assert_eq!(u["gemini-4-neon-high"]["cacheReadInputTokens"], 2000);
+        assert_eq!(u["gemini-4-neon-high"]["cacheCreationInputTokens"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs the local agy binary for a read-only quota check"]
+    async fn live_quota_fetch_and_report() {
+        let bin = PathBuf::from(crate::paths::expand("~/.local/bin/agy"));
+        let cfg = QuotaPoll { command: bin, env: vec![], primary_model: "gemini-4-neon-high".into() };
+        let (windows, status) = fetch_quota(&cfg).await.expect("live agy /usage succeeded");
+        assert!(windows.contains_key("five_hour"), "missing five_hour: {windows:?}");
+        let dir = std::env::temp_dir().join(format!("seimei-agy-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = crate::usage::Usage::new(&dir, None);
+        u.set_windows("agy", windows, &status, "agy");
+        let report = u.report(None, &std::collections::HashMap::new());
+        println!(
+            "STATUS: {status}\nREPORT:\n{report}\nSNAPSHOT:\n{}",
+            serde_json::to_string_pretty(&u.snapshot()).unwrap()
+        );
+        assert!(report.contains("% used"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

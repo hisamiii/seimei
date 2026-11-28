@@ -176,7 +176,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             HorizontalDivider(Modifier.padding(horizontal = 28.dp, vertical = 8.dp), color = cs.outlineVariant)
             val w = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
             Item("Usage", { UsageRing(vm) }, on = tab == "usage",
-                trail = w?.let { { Text("${Math.round(it.optDouble("utilization") * 100)}%", fontSize = 12.sp, color = x.text3) } }) { vm.show("usage") }
+                trail = w?.let { { Text(pct(it.optDouble("utilization")), fontSize = 12.sp, color = x.text3) } }) { vm.show("usage") }
             Item("Settings", { Ico(Icons.tune) }, on = tab == "settings") { vm.show("settings") }
         }
     }

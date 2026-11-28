@@ -70,11 +70,11 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
                 val path = android.graphics.Path().apply {
                     addArc(center.x - r, center.y - r, center.x + r, center.y + r, 212f - 90f, -64f)
                 }
-                paint.textSize = 19f * k
+                paint.textSize = 17f * k
                 paint.color = t.text3.toArgb()
                 paint.isFakeBoldText = false
                 paint.letterSpacing = .03f
-                drawIntoCanvas { it.nativeCanvas.drawTextOnPath("${Math.round(share * 100)}%", path, 0f, 0f, paint) }
+                drawIntoCanvas { it.nativeCanvas.drawTextOnPath(pct(share.toDouble()), path, 0f, 0f, paint) }
             }
         }
         // The left edge is the agents' door: a strip where the arcs are.

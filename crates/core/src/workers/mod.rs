@@ -867,6 +867,10 @@ struct Session {
     client: Option<Client>,
     /// Its agent, for a shikigami on one (harness acp:<agent>) instead of the default harness.
     acp: Option<acp::Client>,
+    /// True when the ACP agent is Antigravity CLI (`agy`).
+    acp_agy: bool,
+    /// Latest token usage update from an ACP agent (e.g. Codex) before turn end.
+    acp_usage: Option<Value>,
     /// An ACP turn runs; messages sent meanwhile wait in queued for the next one.
     turn: bool,
     queued: Vec<String>,
@@ -913,6 +917,8 @@ impl Session {
             w,
             client: None,
             acp: None,
+            acp_agy: false,
+            acp_usage: None,
             turn: false,
             queued: vec![],
             chunk: String::new(),

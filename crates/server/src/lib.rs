@@ -115,7 +115,7 @@ pub struct App {
     pub adopter: Arc<Adopter>,
     /// The dispatcher's watch rules.
     pub watches: Arc<Watches>,
-    usage: Arc<Usage>,
+    pub usage: Arc<Usage>,
     cost: Arc<Cost>,
     worker_events: Arc<WorkerEvents>,
     audit: PathBuf,
@@ -399,6 +399,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/send", post(send))
         .route("/api/interrupt", post(interrupt))
         .route("/api/approvals/{aid}", post(decide))
+        .route("/api/usage", get(usage_view))
         .route("/api/cost", get(cost_view))
         .route("/api/metrics", get(metrics_view))
         .route("/api/audit", get(audit))
@@ -1166,6 +1167,11 @@ async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response 
         data,
     )
         .into_response()
+}
+
+async fn usage_view(State(app): Shared) -> Response {
+    let _ = app.usage.refresh_agy(15.0).await;
+    ok(app.usage.snapshot())
 }
 
 async fn cost_view(State(app): Shared) -> Response {
