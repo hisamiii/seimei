@@ -655,6 +655,17 @@ impl Dispatcher {
         let _ = self.tx.send(Cmd::RateLimit(info.clone(), from.into(), session.into()));
     }
 
+    /// Whether the dispatcher runs on Antigravity (`agy`).
+    fn is_agy(&self) -> bool {
+        let Some(name) = self.cfg.harness.strip_prefix("acp:") else { return false };
+        self.tools
+            .pool
+            .agents
+            .get()
+            .and_then(|m| m.get(name))
+            .is_some_and(|a| crate::agy::is_binary(Path::new(&a.command)))
+    }
+
     /// What its session starts from: the saved session on the same harness, or a new id.
     fn spec(&self, handler: Arc<Seimei>) -> Result<Spec, String> {
         let agent = match self.cfg.harness.strip_prefix("acp:") {
@@ -718,7 +729,10 @@ impl Dispatcher {
                     // An ACP agent names its sessions itself.
                     let id = session.session_id();
                     save_json(&self.state.join("session.json"), &json!({"harness": self.cfg.harness, "session": id}));
-                    t.rolled(before.is_some_and(|b| b != id));
+                    t.rolled(before.as_deref().is_some_and(|b| b != id));
+                    if self.is_agy() && before.as_deref() == Some(id.as_str()) {
+                        self.usage.seed_agy_cache(None, &id);
+                    }
                     t.session = id;
                     // Its plugins run under this process: their session token is good only from there.
                     self.tools.pool.plugins.root("seimei", None, session.pid());
@@ -1225,7 +1239,14 @@ impl Turns {
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
                 self.events.add(json!({"type": "system", "text": "Older context was compacted"}));
             }
-            Ev::Usage(session, usage) => self.d.usage.turn("seimei", &session, usage.as_ref(), false),
+            Ev::Usage(session, usage) => {
+                self.d.usage.turn("seimei", &session, usage.as_ref(), false);
+                if self.d.is_agy() {
+                    for text in self.d.usage.check_agy_cache(None, &session) {
+                        self.events.add(json!({"type": "system", "level": "warn", "text": text}));
+                    }
+                }
+            }
             Ev::RateLimit(info) => {
                 let session = self.session.clone();
                 self.rate_limit(&info, "seimei", &session)
