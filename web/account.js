@@ -2,7 +2,7 @@
 import { deviceName, register, supported } from './passkey.js';
 import { $, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
 import { main, toBottom } from './chat.js';
-import { sheet, showSheet } from './sheet.js';
+import { sheet, sheetOpen, showSheet } from './sheet.js';
 import { openThemes } from './themepick.js';
 
 const card = $('fp-card');
@@ -231,7 +231,7 @@ async function openPhones() {
     codeBox.hidden = false;
     const tick = () => {
       const s = Math.round(r.expires - Date.now() / 1000);
-      if (s <= 0 || sheet.wrap.hidden) {
+      if (s <= 0 || !sheetOpen()) {
         clearInterval(pairTimer);
         codeBox.hidden = true;
         pairBtn.hidden = false;

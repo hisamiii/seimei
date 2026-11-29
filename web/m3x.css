@@ -1273,6 +1273,14 @@ h1[tabindex="-1"]:focus { outline: none; }
   padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); background: var(--container); border-radius: 0 16px 16px 0;
   box-shadow: 0 6px 24px rgb(0 0 0 / .35); animation: drawerIn .45s var(--ease); touch-action: pan-y; }
 @keyframes drawerIn { from { transform: translateX(-100%); } to { transform: none; } }
+@keyframes drawerOut { from { transform: none; } to { transform: translateX(-100%); } }
+.dwrap.closing { pointer-events: none; }
+.dwrap.closing .scrim { animation: fadeOut var(--effects-fast-ms) var(--effects-fast) forwards; }
+.dwrap.closing .drawer { animation: drawerOut var(--effects-fast-ms) var(--effects-fast) forwards; }
+@media (prefers-reduced-motion: reduce) {
+  .dwrap.closing .scrim, .dwrap.closing .drawer,
+  .sheet-wrap.closing .scrim, .sheet-wrap.closing .sheet { animation: none; }
+}
 .dscroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 12px 12px 4px; }
 .dfoot { padding: 4px 12px 12px; border-top: 1px solid var(--container-high); }
 .drawer hr { border: 0; border-top: 1px solid var(--container-high); margin: 6px 16px; }
@@ -1312,7 +1320,9 @@ h1[tabindex="-1"]:focus { outline: none; }
     height: 100dvh; overflow: hidden;
   }
   body:not(.login) .dwrap .scrim { display: none; }
-  body:not(.login) .drawer {
+  body:not(.login) .dwrap.closing { pointer-events: auto; }
+  body:not(.login) .drawer,
+  body:not(.login) .dwrap.closing .drawer {
     position: static; width: 100%; height: 100%; border-radius: 0; box-shadow: none; animation: none;
     background: var(--surface); border-right: 1px solid var(--container-high);
   }

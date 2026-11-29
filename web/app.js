@@ -9,7 +9,7 @@ import { setUsage, renderUsage } from './usage.js';
 import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
 import { account } from './account.js';
 import './voice.js';
-import { sheet, closeSheet } from './sheet.js';
+import { sheetOpen, closeSheet } from './sheet.js';
 import { init as initTheme, phone as phoneTheme } from './theme.js';
 import { initLoader } from './loader.js';
 
@@ -105,7 +105,7 @@ window.addEventListener('popstate', () => {
   const run = afterPop;
   afterPop = null;
   if (viewing()) closeView(true);
-  else if (!sheet.wrap.hidden) closeSheet(true);
+  else if (sheetOpen()) closeSheet(true);
   else if (drawerOpen() && !history.state?.drawer) drawerGone();
   // Closing a sheet over the page goes back to the page's own entry: the page stays.
   else if (pageOpen() && !history.state?.spage) closePage();

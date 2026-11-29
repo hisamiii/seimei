@@ -4,13 +4,16 @@ import { fromWorker, fromSession, tile, pageOpen } from './agents.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
 import { tone } from './usage.js';
-import { sheet } from './sheet.js';
+import { sheetOpen } from './sheet.js';
 
 const wrap = $('drawer');
+const panel = $('drawer-nav');
 const list = $('drawer-list');
 const foot = $('drawer-foot');
 const desktop = matchMedia('(min-width: 1080px)');
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const isRail = () => desktop.matches;
+const CLOSE_FALLBACK_MS = 220;
 const CHEV = 'm9 6 6 6-6 6';
 const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 const FILES = 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01';
@@ -21,7 +24,7 @@ const RECENT = { threads: 3, agents: 4, watches: 3 };
 // Set by app.js: where a pick goes (a page, a thread, the threads archive).
 export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {} };
 
-export const drawerOpen = () => !isRail() && !wrap.hidden;
+export const drawerOpen = () => !isRail() && !wrap.hidden && !wrap.classList.contains('closing');
 
 function item(icon, label, { trail = null, on = false, cls = '', run }) {
   const b = el('button', `ditem sl${on ? ' on' : ''}${cls ? ` ${cls}` : ''}`);
@@ -77,7 +80,7 @@ function recentAgents() {
 }
 
 export function renderDrawer() {
-  if (wrap.hidden && !isRail()) return;
+  if (!drawerOpen() && !isRail()) return;
   const tab = S.tab;
   const parts = [];
   const n = S.unread || 0;
@@ -128,11 +131,33 @@ hooks.drawer = renderDrawer;
 
 // What a pick does once the drawer's history entry is gone (app.js runs it from popstate).
 let after = null;
+let backing = false;
+let closeTimer = null;
+let onEnd = null;
+
+function cancelClose() {
+  if (onEnd) {
+    panel.removeEventListener('animationend', onEnd);
+    onEnd = null;
+  }
+  if (closeTimer) {
+    clearTimeout(closeTimer);
+    closeTimer = null;
+  }
+  wrap.classList.remove('closing');
+}
+
+function finishClose() {
+  cancelClose();
+  wrap.hidden = true;
+}
 
 export function openDrawer() {
-  if (isRail() || !wrap.hidden || pageOpen() || !sheet.wrap.hidden) return;
+  if (isRail() || drawerOpen() || pageOpen() || sheetOpen()) return;
+  backing = false;
+  cancelClose();
   wrap.hidden = false;
-  history.pushState({ drawer: true }, '');
+  if (!history.state?.drawer) history.pushState({ drawer: true }, '');
   renderDrawer();
   loadWatches();
   list.querySelector('.ditem.on, .ditem')?.focus({ preventScroll: true });
@@ -145,14 +170,20 @@ function pick(run) {
 }
 
 export function closeDrawer() {
-  if (isRail() || wrap.hidden) return;
-  if (history.state?.drawer) history.back();
-  else drawerGone();
+  if (isRail() || !drawerOpen() || backing) return;
+  if (history.state?.drawer) {
+    backing = true;
+    history.back();
+  } else {
+    drawerGone();
+  }
 }
 
 desktop.addEventListener('change', () => {
   if (isRail()) {
-    wrap.hidden = true;
+    backing = false;
+    after = null;
+    finishClose();
     renderDrawer();
     loadWatches();
   }
@@ -161,9 +192,20 @@ if (isRail()) requestAnimationFrame(() => { renderDrawer(); loadWatches(); });
 
 // popstate: the drawer's entry is gone; then the pick, if any.
 export function drawerGone() {
-  wrap.hidden = true;
+  backing = false;
   const run = after;
   after = null;
+  if (isRail() || wrap.hidden || reducedMotion.matches) {
+    finishClose();
+  } else {
+    cancelClose();
+    wrap.classList.add('closing');
+    onEnd = (e) => {
+      if (e.target === panel && e.animationName === 'drawerOut') finishClose();
+    };
+    panel.addEventListener('animationend', onEnd);
+    closeTimer = setTimeout(finishClose, CLOSE_FALLBACK_MS);
+  }
   // Closed without a pick: focus goes back to the menu icon
   if (run) run();
   else $('drawer-btn').focus({ preventScroll: true });
@@ -171,7 +213,7 @@ export function drawerGone() {
 
 $('drawer-btn').addEventListener('click', openDrawer);
 $('drawer-scrim').addEventListener('click', closeDrawer);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !wrap.hidden) closeDrawer(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && drawerOpen()) closeDrawer(); });
 
 // A sideways swipe anywhere opens it, and one back to the left closes it.
 // The screen's edges belong to the phone's back gesture, so the swipe cannot wait for an edge.
@@ -195,8 +237,8 @@ function takes(el, right) {
 document.addEventListener('touchstart', (e) => {
   swipe = null;
   if (isRail() || e.touches.length !== 1) return;
-  const open = !wrap.hidden;
-  if (!open && (pageOpen() || !sheet.wrap.hidden)) return;
+  const open = drawerOpen();
+  if (!open && (pageOpen() || sheetOpen())) return;
   const p = e.touches[0];
   swipe = { x: p.clientX, y: p.clientY, t: e.timeStamp, el: e.target, open, ours: false };
 }, { passive: true });
