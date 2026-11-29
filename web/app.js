@@ -4,12 +4,12 @@ import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApp
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, renderThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
-import { nav, renderDrawer, drawerOpen, drawerGone } from './drawer.js';
+import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
 import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
 import { account } from './account.js';
 import './voice.js';
-import { sheetOpen, closeSheet } from './sheet.js';
+import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
 import { init as initTheme, phone as phoneTheme } from './theme.js';
 import { initLoader } from './loader.js';
 
@@ -31,6 +31,7 @@ const SHOW = { threads: showThreads, agents: showAgents, watches: showWatches, f
 
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'chat';
+  if (pageOpen()) closePage();
   const was = S.tab;
   S.tab = tab;
   for (const t of TABS) pages[t].hidden = t !== tab;
@@ -54,6 +55,7 @@ function lift() {
   const off = S.tab === 'chat' && S.lane !== 'k' ? !nearBottom() : sc.scrollTop > 0;
   document.body.classList.toggle('lifted', off);
 }
+hooks.lift = lift;
 function liftSoon() {
   if (!liftFrame) liftFrame = requestAnimationFrame(() => { liftFrame = 0; lift(); });
 }
@@ -105,17 +107,29 @@ window.addEventListener('popstate', () => {
   const run = afterPop;
   afterPop = null;
   if (viewing()) closeView(true);
+  else if (sheetPop()) {}
   else if (sheetOpen()) closeSheet(true);
-  else if (drawerOpen() && !history.state?.drawer) drawerGone();
+  else if (drawerPop()) {}
   // Closing a sheet over the page goes back to the page's own entry: the page stays.
-  else if (pageOpen() && !history.state?.spage) closePage();
-  else if (pageOpen()) {}
+  else if (pageOpen() && !history.state?.spage) {
+    closePage();
+    const tab = location.hash.slice(1) || 'chat';
+    if (TABS.includes(tab) && tab !== S.tab) show(tab);
+  } else if (pageOpen()) {}
   else if (archOpen() && !history.state?.arch) closeArch();
   else if (tasksArchOpen() && !history.state?.tarch) closeTasksArch();
   else if (threadsArchOpen() && !history.state?.tarchive) closeThreadsArch();
   else show(location.hash.slice(1) || 'chat');
   chrome();
   run?.();
+});
+
+// Single Escape dispatcher in z-order so stacked overlays close one layer at a time.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (viewing()) closeView();
+  else if (sheetOpen()) closeSheet();
+  else if (drawerOpen()) closeDrawer();
 });
 
 // ---------- header and drawer ----------
