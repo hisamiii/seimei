@@ -147,6 +147,8 @@ impl Harness for Session {
     }
 
     fn interrupt(&mut self) -> Fut<'_, Result<(), String>> {
+        // Drop any pending mid-turn steer marker so the aborted result ends the turn instead of being swallowed.
+        self.cut = false;
         Box::pin(async move { self.client.interrupt().await.map_err(|e| e.to_string()) })
     }
 

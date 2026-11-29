@@ -19,6 +19,8 @@ pub struct Session {
     prompt: Option<String>,
     /// A prompt runs: what is sent meanwhile waits for its end.
     turn: bool,
+    /// Interrupt was requested for the active turn; waiting messages are dropped on turn end.
+    stopping: bool,
     waiting: Vec<(String, Vec<(String, String)>)>,
     /// The reply so far, whole once something else comes.
     reply: String,
@@ -88,6 +90,7 @@ impl Session {
             queue: VecDeque::new(),
             prompt,
             turn: false,
+            stopping: false,
             waiting: vec![],
             reply: String::new(),
             thought: String::new(),
@@ -123,6 +126,7 @@ impl Session {
         sent.map_err(|e| e.to_string())?;
         self.said();
         self.flush_thought();
+        self.stopping = false;
         self.turn = true;
         self.queue.push_back(Ev::Step);
         Ok(())
@@ -198,13 +202,16 @@ impl Session {
                     let session = self.client.session_id.clone();
                     self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model))));
                 }
+                let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
                 let failed = match end {
                     Ok(r) if r == "end_turn" => None,
                     Ok(r) | Err(r) => Some(r),
                 };
                 self.queue.push_back(Ev::End(failed));
-                // What came during the turn goes on as the next one.
-                if !self.waiting.is_empty() {
+                if cancelled {
+                    self.waiting.clear();
+                } else if !self.waiting.is_empty() {
+                    // What came during the turn goes on as the next one.
                     let waiting = std::mem::take(&mut self.waiting);
                     let waiting_n = waiting.len();
                     let text = waiting.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n\n");
@@ -257,6 +264,8 @@ impl Harness for Session {
     }
 
     fn interrupt(&mut self) -> Fut<'_, Result<(), String>> {
+        self.stopping = self.turn;
+        self.waiting.clear();
         Box::pin(async move { self.client.cancel().map_err(|e| e.to_string()) })
     }
 
@@ -375,5 +384,72 @@ impl acp::Handler for Side {
                 .filter_map(|q| Some((q.id, vec![got["answers"][&q.question].as_str()?.to_string()])))
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct DummyHandler;
+    impl acp::Handler for DummyHandler {}
+
+    #[tokio::test]
+    async fn cancel_clears_waiting_messages_and_skips_next_turn() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+        let dir = std::env::temp_dir().join(format!("seimei-acp-cancel-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = acp::Options {
+            program: root.join("tests/fakes/acp.py"),
+            cwd: dir.clone(),
+            env: vec![("FAKE_ACP_DIR".into(), dir.display().to_string())],
+            ..acp::Options::default()
+        };
+        let client = acp::Client::connect(opts, Arc::new(DummyHandler)).await.unwrap();
+        let mut sess = Session {
+            client,
+            queue: VecDeque::new(),
+            prompt: None,
+            turn: false,
+            stopping: false,
+            waiting: vec![],
+            reply: String::new(),
+            thought: String::new(),
+            thinking: false,
+            usage: None,
+            model: "fake".into(),
+            is_agy: false,
+        };
+        sess.send("!wait", &[]).unwrap();
+        // Wait for the agent's initial chunk so the turn is actively running.
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Working") => break,
+                _ => {}
+            }
+        }
+        // Queue a follow-up message while the turn runs (non-steerable agent stores it in `waiting`).
+        sess.send("must not start after cancel", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        // Interrupt clears waiting messages and cancels the active turn.
+        sess.interrupt().await.unwrap();
+        assert!(sess.waiting.is_empty());
+        // Even if a message sneaks into `waiting` before TurnEnd("cancelled"), TurnEnd must discard it.
+        sess.waiting.push(("late message".into(), vec![]));
+        let mut ended = false;
+        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(5), sess.recv()).await.unwrap() {
+            if let Ev::End(why) = ev {
+                assert_eq!(why.as_deref(), Some("cancelled"));
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+        assert!(sess.waiting.is_empty());
+        assert!(!sess.turn);
+        assert!(sess.queue.is_empty(), "no follow-up Ev::Step should be queued after cancel");
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
