@@ -31,12 +31,23 @@ const OPEN_DOT = 'M12 7.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z';
 // A paused item nobody touched this long gets flagged; seimei asks the user whether it is dead (the server's PAUSED_STALE)
 const STALE = 3 * 86400;
 
+let lastBoardKey = '';
+let swiping = false;
+let deferredRender = false;
+
 export function setTasks(b) {
   const moved = (b.archived || 0) !== board.archived;
-  board = { tasks: b.tasks || [], projects: b.projects || [], archived: b.archived || 0 };
+  const next = { tasks: b.tasks || [], projects: b.projects || [], archived: b.archived || 0 };
+  const key = JSON.stringify(next);
+  board = next;
   keep.write('tasks', board);
   if (archView && moved) loadArch();
-  if (!root().hidden) renderTasks();
+  if (key === lastBoardKey && root().childElementCount > 0) return;
+  lastBoardKey = key;
+  if (!root().hidden) {
+    if (swiping) deferredRender = true;
+    else renderTasks();
+  }
 }
 
 export async function loadTasks() {
@@ -253,7 +264,7 @@ function project(p, live, done, next) {
     tx.append(sum);
   }
   const tc = el('span', 'tc');
-  tc.append(svg(open ? DOWN : RIGHT, 20));
+  tc.append(svg(DOWN, 20));
   b.append(tx);
   if (open && live.length) b.append(el('span', 'pcnt', String(live.length)));
   b.append(tc);
@@ -313,12 +324,12 @@ function all() {
   if (on.length) out.push(group('board', on));
   const held = board.projects.filter((p) => p.paused && board.tasks.some((t) => t.project === p.name && t.state !== 'done'));
   if (held.length) {
-    const b = el('button', 'tall quiet sl');
+    const b = el('button', `tall quiet sl${pausedShown ? ' open' : ''}`);
     b.type = 'button';
     b.setAttribute('aria-expanded', String(pausedShown));
     const s = el('span');
     s.append(el('b', null, plural(held.length, '1 paused project', 'paused projects')), el('small', null, held.map((p) => p.name).join(', ')));
-    b.append(s, svg(pausedShown ? DOWN : RIGHT, 20));
+    b.append(s, svg(DOWN, 20));
     b.addEventListener('click', () => { pausedShown = !pausedShown; renderTasks(); });
     out.push(b);
     if (pausedShown) out.push(group('board held', rows(held)));
@@ -333,6 +344,7 @@ function all() {
 let archView = false;
 let archQuery = '';
 let archList = [];
+let archUI = null;
 
 export const tasksArchOpen = () => archView;
 const doneCount = () => board.archived + board.tasks.filter((t) => t.state === 'done').length;
@@ -346,6 +358,7 @@ async function loadArch() {
 function closeTasksArchQuiet() {
   archView = false;
   archQuery = '';
+  if (archUI) archUI.input.value = '';
 }
 
 export function closeTasksArch() {
@@ -374,35 +387,42 @@ function archRow(n) {
   return b;
 }
 
-function archPage() {
-  const seen = new Set(archList.map((t) => t.id));
-  const list = [...board.tasks.filter((t) => t.state === 'done' && !seen.has(t.id)), ...archList]
-    .sort((a, b) => (b.done_at || b.updated || 0) - (a.done_at || a.updated || 0));
-  const q = archQuery.trim().toLowerCase();
-  const hits = q ? list.filter((t) => [t.id, t.title, t.project, t.owner].some((f) => f && f.toLowerCase().includes(q))) : list;
+function ensureArchUI() {
+  if (archUI) return archUI;
   const head_ = el('div', 'ahead');
   const back = el('button', 'back sl');
   back.type = 'button';
   back.setAttribute('aria-label', 'Back to tasks');
   back.append(svg('M15 5l-7 7 7 7', 22));
   back.addEventListener('click', () => history.back());
-  head_.append(back, el('h2', null, 'Archived'), el('span', 'count', q ? `${hits.length} of ${list.length}` : `${list.length}`));
+  const count = el('span', 'count');
+  head_.append(back, el('h2', null, 'Archived'), count);
   const search = el('label', 'asearch');
   const input = el('input');
   input.type = 'search';
   input.placeholder = 'Search';
   input.setAttribute('aria-label', 'Search the archive');
-  input.value = archQuery;
   input.addEventListener('input', () => {
     archQuery = input.value;
-    const pos = input.selectionStart;
-    renderTasks();
-    const again = root().querySelector('.asearch input');
-    again.focus();
-    again.setSelectionRange(pos, pos);
+    renderArch(root());
   });
   search.append(svg('M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5', 20), input);
-  const parts = [head_, search];
+  archUI = { head: head_, count, search, input };
+  return archUI;
+}
+
+function renderArch(box) {
+  const ui = ensureArchUI();
+  const seen = new Set(archList.map((t) => t.id));
+  const list = [...board.tasks.filter((t) => t.state === 'done' && !seen.has(t.id)), ...archList]
+    .sort((a, b) => (b.done_at || b.updated || 0) - (a.done_at || a.updated || 0));
+  const q = archQuery.trim().toLowerCase();
+  const hits = q ? list.filter((t) => [t.id, t.title, t.project, t.owner].some((f) => f && f.toLowerCase().includes(q))) : list;
+  ui.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
+  if (ui.input.value !== archQuery) ui.input.value = archQuery;
+  if (box.firstElementChild !== ui.head) box.replaceChildren(ui.head, ui.search);
+  while (ui.search.nextSibling) ui.search.nextSibling.remove();
+  const parts = [];
   if (!hits.length) parts.push(el('p', 'tasks-empty', q ? 'No matches' : 'Nothing done yet. Done items move here a day after.'));
   // By the day they were done, as the activity log
   let day = null;
@@ -415,7 +435,7 @@ function archPage() {
     rows.push(row(t, 'done', [t.project, ...by], { tile: false, cls: ' in', q }));
   }
   flush();
-  return parts;
+  box.append(...parts);
 }
 
 // An open task of the user's: a swipe to the right past MARK ticks it off (the circle stays the accessible way).
@@ -442,6 +462,7 @@ function swipeToTick(r, t) {
       if (Math.abs(my) > 8 && Math.abs(my) >= Math.abs(mx)) start = null;
       if (!start || mx < 12) return;
       on = true;
+      swiping = true;
       r.setPointerCapture(e.pointerId);
       r.classList.add('swiping');
     }
@@ -457,10 +478,17 @@ function swipeToTick(r, t) {
     if (!start) return;
     start = null;
     if (!on) return;
+    swiping = false;
     swipedAt = Date.now();
     r.classList.remove('swiping', 'armed');
     r.style.removeProperty('--dx');
-    if (e.type === 'pointerup' && dx >= MARK) tick(t);
+    if (e.type === 'pointerup' && dx >= MARK) {
+      deferredRender = false;
+      tick(t);
+    } else if (deferredRender) {
+      deferredRender = false;
+      renderTasks();
+    }
   };
   r.addEventListener('pointerup', end);
   r.addEventListener('pointercancel', end);
@@ -484,26 +512,30 @@ async function tick(t, undo = true) {
   }
 }
 
-function switcher() {
+let switchUI = null;
+
+function ensureSwitcher() {
+  if (switchUI) return switchUI;
   const g = el('div', 'tview');
   g.setAttribute('role', 'tablist');
   g.setAttribute('aria-label', 'Tasks view');
+  const btns = new Map();
   for (const [k, label] of [['now', 'Now'], ['all', 'All tasks']]) {
-    const b = el('button', k === view ? 'on' : null, label);
+    const b = el('button', 'sl', label);
     b.type = 'button';
     b.dataset.view = k;
     b.setAttribute('role', 'tab');
-    b.setAttribute('aria-selected', String(k === view));
     b.addEventListener('click', () => {
       if (view === k) return;
       view = k;
       try { localStorage.setItem(VIEW, k); } catch {}
       renderTasks();
-      root().querySelector('.tview .on')?.focus();
     });
     g.append(b);
+    btns.set(k, b);
   }
-  return g;
+  switchUI = { el: g, btns };
+  return switchUI;
 }
 
 export function renderTasks() {
@@ -511,12 +543,35 @@ export function renderTasks() {
   // Back from the archive while another lane was in front
   if (archView && !history.state?.tarch) closeTasksArchQuiet();
   if (archView) {
-    box.replaceChildren(...archPage());
+    renderArch(box);
     return;
   }
   if (!board.tasks.length && !board.archived) {
     box.replaceChildren(el('p', 'tasks-empty', 'No tasks'));
     return;
   }
-  box.replaceChildren(switcher(), ...(view === 'now' ? now(active()) : all()));
+  const sw = ensureSwitcher();
+  for (const [k, b] of sw.btns) {
+    const on = k === view;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+  const nodes = view === 'now' ? now(active()) : all();
+  if (box.firstElementChild !== sw.el) {
+    box.replaceChildren(sw.el, ...nodes);
+    return;
+  }
+  // Keep an already-visible All clear banner mounted so its shape pop-in does not replay on SSE ticks.
+  const keepClear = nodes[0]?.classList?.contains('allclear') && sw.el.nextElementSibling?.classList?.contains('allclear');
+  if (keepClear) {
+    const cur = sw.el.nextElementSibling;
+    const nextSpan = nodes[0].querySelector('.txt span');
+    const curSpan = cur.querySelector('.txt span');
+    if (curSpan && nextSpan && curSpan.textContent !== nextSpan.textContent) curSpan.textContent = nextSpan.textContent;
+    while (cur.nextSibling) cur.nextSibling.remove();
+    box.append(...nodes.slice(1));
+  } else {
+    while (sw.el.nextSibling) sw.el.nextSibling.remove();
+    box.append(...nodes);
+  }
 }

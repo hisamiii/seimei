@@ -37,6 +37,7 @@ const STREAM_CHECK_MS = 2000;
 const tried = [];
 const LABEL = { connecting: 'Connecting…', listening: 'Listening', speaking: 'Speaking', reconnecting: 'Reconnecting…' };
 let call = null;
+let starting = false;
 
 for (let i = 0; i < BARS; i++) lvl.append(document.createElement('i'));
 
@@ -58,77 +59,82 @@ function choose() {
 const clock = (c) => (c.sink.stream ? c.sink.stream.now() : c.sink.ctx.currentTime);
 
 async function start() {
-  if (call) return;
-  // The context and the stream's element are started in the tap: a phone lets them play only then.
-  const ctx = new AudioContext();
-  ctx.resume().catch(() => {});
-  const player = choose() === 'stream' ? new Stream(RATE) : null;
-  const started = player?.start();
-  started?.catch(() => {});
-  let stream;
+  if (call || starting) return;
+  starting = true;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-  } catch {
-    ctx.close();
-    player?.close();
-    snack('Allow the microphone to talk');
-    return;
-  }
-  const url = new URL('api/voice/ws', location.href);
-  const sp = speed();
-  showSpeed();
-  if (sp) url.searchParams.set('speed', String(sp));
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(url);
-  ws.binaryType = 'arraybuffer';
-  const src = ctx.createMediaStreamSource(stream);
-  const proc = ctx.createScriptProcessor(1024, 1, 1);
-  const out = ctx.createGain();
-  out.connect(ctx.destination);
-  const c = {
-    // Where the partner's audio goes: a context and the node to connect to (see PATHS).
-    sink: player ? { stream: player, path: 'stream' } : { ctx, out, path: 'page' }, got: 0, peak: -Infinity, beeps: 0, fallback: '',
-    ctx, stream, ws, src, proc, out, t0: performance.now(), since: Date.now() / 1000, saying: '', down: new Down(ctx.sampleRate), barge: new Barge(BARGE, learned()),
-    pending: new Float32Array(0), sources: new Set(), until: 0, muted: false, state: 'connecting',
-    levels: Array(BARS).fill(0), mic: 0, heard: 0, lock: null,
-    // What was scheduled to play, as [start, end, dBFS], for the echo check.
-    played: [], stats: { played: 0, chunks: 0, barges: 0, cut: 0, flushes: 0, gated: 0 }, held: [],
-  };
-  // A phone may suspend the context, at a call or a route change: the next tap brings it back.
-  ctx.onstatechange = () => { if (call === c && ctx.state !== 'running') document.addEventListener('pointerdown', () => ctx.resume().catch(() => {}), { once: true }); };
-  call = c;
-  if (player) {
-    // The self-test: a stream that will not play, or whose playhead stands still, gives way to Web Audio.
-    const back = (why) => {
-      if (call !== c || c.sink.stream !== player) return;
-      c.fallback = why;
-      route(c, 'page');
-    };
-    started.catch((e) => back(`play() refused, ${e.name}`));
-    setTimeout(() => { if (player.now() < 0.2) back(`stood still at ${player.now().toFixed(2)} s`); }, STREAM_CHECK_MS);
-  }
-  src.connect(proc);
-  // A ScriptProcessor runs only while connected; it writes silence.
-  proc.connect(ctx.destination);
-  proc.onaudioprocess = (e) => up(c, e.inputBuffer.getChannelData(0));
-  ws.onmessage = (m) => {
-    if (typeof m.data === 'string') return message(c, JSON.parse(m.data));
-    c.got++;
-    play(c, m.data);
-  };
-  ws.onclose = (e) => {
-    if (call !== c) return;
-    if (e.code === 1006 && c.state === 'connecting') {
-      // A refused upgrade: the login may be gone.
-      fetch('api/voice').then((r) => { if (r.status === 401) toLogin(); }).catch(() => {});
+    // The context and the stream's element are started in the tap: a phone lets them play only then.
+    const ctx = new AudioContext();
+    ctx.resume().catch(() => {});
+    const player = choose() === 'stream' ? new Stream(RATE) : null;
+    const started = player?.start();
+    started?.catch(() => {});
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    } catch {
+      ctx.close();
+      player?.close();
+      snack('Allow the microphone to talk');
+      return;
     }
-    hangUp(c.state === 'connecting' ? "Couldn't start the call" : '');
-  };
-  navigator.wakeLock?.request('screen').then((l) => { c.lock = l; }).catch(() => {});
-  mute.classList.remove('on');
-  show(true);
-  label(c);
-  tick();
+    const url = new URL('api/voice/ws', location.href);
+    const sp = speed();
+    showSpeed();
+    if (sp) url.searchParams.set('speed', String(sp));
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(1024, 1, 1);
+    const out = ctx.createGain();
+    out.connect(ctx.destination);
+    const c = {
+      // Where the partner's audio goes: a context and the node to connect to (see PATHS).
+      sink: player ? { stream: player, path: 'stream' } : { ctx, out, path: 'page' }, got: 0, peak: -Infinity, beeps: 0, fallback: '',
+      ctx, stream, ws, src, proc, out, t0: performance.now(), since: Date.now() / 1000, saying: '', down: new Down(ctx.sampleRate), barge: new Barge(BARGE, learned()),
+      pending: new Float32Array(0), sources: new Set(), until: 0, muted: false, state: 'connecting',
+      levels: Array(BARS).fill(0), mic: 0, heard: 0, lock: null,
+      // What was scheduled to play, as [start, end, dBFS], for the echo check.
+      played: [], stats: { played: 0, chunks: 0, barges: 0, cut: 0, flushes: 0, gated: 0 }, held: [],
+    };
+    // A phone may suspend the context, at a call or a route change: the next tap brings it back.
+    ctx.onstatechange = () => { if (call === c && ctx.state !== 'running') document.addEventListener('pointerdown', () => ctx.resume().catch(() => {}), { once: true }); };
+    call = c;
+    if (player) {
+      // The self-test: a stream that will not play, or whose playhead stands still, gives way to Web Audio.
+      const back = (why) => {
+        if (call !== c || c.sink.stream !== player) return;
+        c.fallback = why;
+        route(c, 'page');
+      };
+      started.catch((e) => back(`play() refused, ${e.name}`));
+      setTimeout(() => { if (player.now() < 0.2) back(`stood still at ${player.now().toFixed(2)} s`); }, STREAM_CHECK_MS);
+    }
+    src.connect(proc);
+    // A ScriptProcessor runs only while connected; it writes silence.
+    proc.connect(ctx.destination);
+    proc.onaudioprocess = (e) => up(c, e.inputBuffer.getChannelData(0));
+    ws.onmessage = (m) => {
+      if (typeof m.data === 'string') return message(c, JSON.parse(m.data));
+      c.got++;
+      play(c, m.data);
+    };
+    ws.onclose = (e) => {
+      if (call !== c) return;
+      if (e.code === 1006 && c.state === 'connecting') {
+        // A refused upgrade: the login may be gone.
+        fetch('api/voice').then((r) => { if (r.status === 401) toLogin(); }).catch(() => {});
+      }
+      hangUp(c.state === 'connecting' ? "Couldn't start the call" : '');
+    };
+    navigator.wakeLock?.request('screen').then((l) => { c.lock = l; }).catch(() => {});
+    mute.classList.remove('on');
+    show(true);
+    label(c);
+    tick();
+  } finally {
+    starting = false;
+  }
 }
 
 const upFrame = (c, pcm) => {

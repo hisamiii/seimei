@@ -68,33 +68,53 @@ async function accents(p) {
   return h('div', 'trow', el('span', 'trl', 'Accent'), dots);
 }
 
-async function render() {
-  const p = prefs();
+let renderGen = 0;
+let mounted = null;
+
+function mountShell() {
   const seg = el('div', 'tseg');
   seg.setAttribute('role', 'radiogroup');
   seg.setAttribute('aria-label', 'Color mode');
+  const btns = new Map();
   for (const [m, label] of MODES) {
-    const b = el('button', `sl${m === p.mode ? ' on' : ''}`, label);
+    const b = el('button', 'sl', label);
     b.type = 'button';
     b.setAttribute('role', 'radio');
-    b.setAttribute('aria-checked', String(m === p.mode));
     b.addEventListener('click', () => pick({ mode: m }));
     seg.append(b);
+    btns.set(m, b);
+  }
+  const rest = el('div');
+  rest.style.display = 'contents';
+  const head = el('h2', 'list', 'Theme');
+  const row = h('div', 'trow', seg);
+  sheet.body.replaceChildren(head, row, rest);
+  mounted = { row, btns, rest };
+  return mounted;
+}
+
+async function render() {
+  const gen = ++renderGen;
+  const p = prefs();
+  const ui = mounted && mounted.row.isConnected ? mounted : mountShell();
+  for (const [m, b] of ui.btns) {
+    const on = m === p.mode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-checked', String(on));
   }
   const grid = h('div', 'tgrid', ...(await Promise.all(THEMES.map((n) => tile(n, p)))));
-  const body = [el('h2', 'list', 'Theme'), h('div', 'trow', seg), grid];
-  if (p.theme === 'catppuccin') body.push(await accents(p));
-  else if (p.theme === 'material-you' && !phoneSeed()) body.push(seedRow(p));
-  if (sheet.view === 'theme') sheet.body.replaceChildren(...body);
+  const extra = p.theme === 'catppuccin' ? await accents(p)
+    : p.theme === 'material-you' && !phoneSeed() ? seedRow(p) : null;
+  if (gen !== renderGen || sheet.view !== 'theme' || !ui.rest.isConnected) return;
+  ui.rest.replaceChildren(grid, ...(extra ? [extra] : []));
 }
 
 async function pick(change) {
   await set(change);
-  render();
 }
 
 export async function openThemes() {
-  sheet.body.replaceChildren(el('h2', 'list', 'Theme'));
+  mounted = null;
   showSheet('theme');
   await render();
 }
