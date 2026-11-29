@@ -139,6 +139,22 @@ pub fn reachable(pid: i64) -> Option<String> {
     }
 }
 
+/// The process whose terminal window shows `pid`: walk up the tree to the ancestor carrying a window id.
+pub fn screen_of(pid: i64) -> i64 {
+    let mut at = pid;
+    for _ in 0..8 {
+        let env = std::fs::read(format!("/proc/{at}/environ")).unwrap_or_default();
+        if env.split(|b| *b == 0).any(|v| v.starts_with(b"KITTY_WINDOW_ID=")) {
+            return at;
+        }
+        match crate::util::stat_field(at, 1).and_then(|p| p.parse::<i64>().ok()) {
+            Some(up) if up > 1 => at = up,
+            _ => break,
+        }
+    }
+    pid
+}
+
 /// `kitten @ <cmd>` against the window; its output.
 fn command(w: &Window, cmd: &str, args: &[&str], stdin: bool) -> Result<Command, String> {
     let pw = password().ok_or(NO_RC)?;

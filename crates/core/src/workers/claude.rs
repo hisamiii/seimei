@@ -230,13 +230,18 @@ pub fn jobs_dir() -> PathBuf {
     config_dir().join("jobs")
 }
 
+/// Expected transcript path for a session before its first message creates it.
+pub fn transcript_path(session: &str, cwd: &str) -> PathBuf {
+    let folder: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    projects_dir().join(folder).join(format!("{session}.jsonl"))
+}
+
 /// The session's current transcript; a session can continue into a new one.
 pub fn transcript(session: &str, cwd: &str) -> Option<PathBuf> {
     let projects = projects_dir();
-    let folder: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let mut sid = session.to_string();
     for _ in 0..8 {
-        let mut path = projects.join(&folder).join(format!("{sid}.jsonl"));
+        let mut path = transcript_path(&sid, cwd);
         if !path.exists() {
             let name = format!("{sid}.jsonl");
             path = std::fs::read_dir(&projects).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.exists())?;

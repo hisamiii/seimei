@@ -1069,7 +1069,7 @@ impl Tools {
         text(&format!("{name} = \"{}\" [{}], {}.", s.name, s.pid_text(), s.send_hint()), false)
     }
 
-    /// A message to one of the user's dsh web sessions, as their own prompt.
+    /// A message to one of the user's external sessions, as their own prompt.
     fn session_message(&self, a: &Value) -> Value {
         let said = arg(a, "text").trim().to_string();
         if said.is_empty() {
@@ -1079,23 +1079,15 @@ impl Tools {
         let Some(s) = sessions::find_any(&arg(a, "session"), &own, Some(&self.pool.aliases)) else {
             return text("No single running session matches.", true);
         };
-        if s.in_vibe() || s.in_agy() {
-            // Tools run on a blocking thread, which may wait on the runtime.
-            let sent = if s.in_vibe() {
-                tokio::runtime::Handle::current().block_on(crate::vibe::send(&s, &said))
-            } else {
-                tokio::runtime::Handle::current().block_on(crate::agy::send(&s, &said))
-            };
-            return match sent {
-                Ok(()) => text(&format!("Typed into {}'s window and sent.", s.name), false),
-                Err(e) => text(&format!("Not sent to {}: {e}", s.name), true),
-            };
-        }
-        if !s.in_dsh_web() {
-            return text(&format!("{} is not in dsh web: {}.", s.name, s.send_hint()), true);
-        }
-        match crate::dsh_web::send(&s, &said) {
-            Ok(how) => text(&format!("Sent to {}, {how}.", s.name), false),
+        let Some(src) = sessions::source_for(&s) else {
+            return text(&format!("{} is not in an external app: {}.", s.name, s.send_hint()), true);
+        };
+        // Tools run on a blocking thread, which may wait on the runtime.
+        match tokio::runtime::Handle::current().block_on(src.send(&s, &said)) {
+            Ok(outcome) => match outcome.note {
+                Some(how) => text(&format!("Sent to {}, {how}.", s.name), false),
+                None => text(&format!("Typed into {}'s window and sent.", s.name), false),
+            },
             Err(e) => text(&format!("Not sent to {}: {e}", s.name), true),
         }
     }
@@ -1110,16 +1102,9 @@ impl Tools {
         let count = a.get("count").map_or(Some(3), |c| c.as_i64().or_else(|| arg(a, "count").trim().parse().ok()));
         let Some(count) = count else { return text("count is a number", true) };
         let count = count.clamp(1, 20) as usize;
-        let (p, mode, full) = if s.in_dsh_web() || s.in_vibe() || s.in_agy() {
-            let read = if s.in_vibe() {
-                crate::vibe::peek(&s, count)
-            } else if s.in_agy() {
-                crate::agy::peek(&s, count)
-            } else {
-                crate::dsh_web::peek(&s, count)
-            };
-            match read {
-                Ok(p) => (p, String::new(), format!("its page in {}", s.app().unwrap_or("its app"))),
+        let (p, mode, full) = if let Some(src) = sessions::source_for(&s) {
+            match src.peek(&s, count) {
+                Ok(p) => (p, String::new(), format!("its page in {}", src.app())),
                 Err(e) => return text(&format!("Could not read {}: {e}", s.name), true),
             }
         } else {

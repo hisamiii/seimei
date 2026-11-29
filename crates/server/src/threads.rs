@@ -75,10 +75,13 @@ pub async fn history(
 ) -> Response {
     let w = attempt!(thread_of(&app, &id));
     let after = q.get("after").and_then(|a| a.parse::<i64>().ok());
-    let (mut events, mut reset) = match after {
-        Some(a) => (w.log.after(a), false),
-        None => (w.log.before(None, PAGE), true),
-    };
+    let w2 = w.clone();
+    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
+        Some(a) if a <= w2.log.last_id() => (w2.log.after(a), false),
+        _ => (w2.log.before(None, PAGE), true),
+    })
+    .await
+    .unwrap_or_else(|_| (vec![], true));
     if events.len() > PAGE {
         events.drain(..events.len() - PAGE);
         reset = true;

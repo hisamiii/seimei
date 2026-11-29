@@ -31,7 +31,7 @@ use seimei_core::events::{Event, EventLog};
 use seimei_core::files::{Files, MAX_MODEL_BYTES};
 use seimei_core::metrics::WorkerEvents;
 use seimei_core::push::{self as push_mod, Push};
-use seimei_core::sessions::{self, Live, Watcher};
+use seimei_core::sessions::{self, Live, SessionSource, Watcher};
 use seimei_core::tasks::{self, Board};
 use seimei_core::terminal;
 use seimei_core::tools::Tools;
@@ -42,7 +42,6 @@ use seimei_core::util::{as_text, flag, now, read_json, truthy, write_json};
 use seimei_core::watches::Watches;
 use seimei_core::workers::harness::{self, Delivery};
 use seimei_core::workers::{self, Pool};
-use seimei_core::{agy, dsh_web, vibe};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -1274,11 +1273,14 @@ async fn worker_history(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let Some(w) = app.pool.get(&id) else { return text(StatusCode::NOT_FOUND, "404: Not Found") };
-    let after = q.get("after").filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()));
-    let (mut events, mut reset) = match after.and_then(|a| a.parse().ok()) {
-        Some(a) => (w.log.after(a), false),
-        None => (w.log.before(None, PAGE), true),
-    };
+    let after = q.get("after").filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok());
+    let w2 = w.clone();
+    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
+        Some(a) if a <= w2.log.last_id() => (w2.log.after(a), false),
+        _ => (w2.log.before(None, PAGE), true),
+    })
+    .await
+    .unwrap_or_else(|_| (vec![], true));
     if events.len() > PAGE {
         events.drain(..events.len() - PAGE);
         reset = true;
@@ -1509,17 +1511,11 @@ async fn user_session(app: &App, pid: &str) -> Result<(Live, Option<PathBuf>), R
     let pool = app.pool.clone();
     let found = tokio::task::spawn_blocking(move || {
         let own = pool.own_sessions();
-        if dsh_web::is_key(pid) {
-            return Some((dsh_web::live(&own).into_iter().find(|x| x.pid == pid)?, None));
-        }
-        if vibe::is_key(pid) {
-            return Some((vibe::live(&own).into_iter().find(|x| x.pid == pid)?, None));
-        }
-        if agy::is_key(pid) {
-            return Some((agy::live(&own).into_iter().find(|x| x.pid == pid)?, None));
+        if let Some(src) = sessions::source_for_pid(pid) {
+            return Some((src.scan(&own).into_iter().find(|x| x.pid == pid)?, None));
         }
         let s = sessions::live(&own).into_iter().find(|x| x.pid == pid)?;
-        if !sessions::listing(&own).iter().any(|x| x["pid"] == json!(pid)) {
+        if sessions::hidden(&s, &own) {
             return None;
         }
         // A session gets its transcript with its first message.
@@ -1528,6 +1524,33 @@ async fn user_session(app: &App, pid: &str) -> Result<(Live, Option<PathBuf>), R
     })
     .await;
     found.ok().flatten().ok_or_else(missing)
+}
+
+/// Merge fresh fields from the live session read onto the cached watcher row so status and reach never lag.
+fn fresh_session_info(cached: Option<Value>, sess: &Live) -> Value {
+    let mut info = if sess.is_external() {
+        let project = cached.as_ref().map_or(Value::Null, |r| r["project"].clone());
+        let mut row = sessions::outside_row(sess, project);
+        if let Some(c) = cached {
+            row["archived"] = c["archived"].clone();
+        }
+        row
+    } else {
+        let mut row = cached.unwrap_or_else(|| json!({"pid": sess.pid}));
+        row["pid"] = json!(sess.pid);
+        row["name"] = json!(sess.name);
+        row["status"] = json!(sess.rec["status"].as_str().unwrap_or(&sess.status));
+        row["waiting_for"] = sess.rec["waitingFor"].clone();
+        row["waiting_text"] = json!(harness::waiting_text(sess.rec["waitingFor"].as_str()));
+        row["since"] = json!(sess.since);
+        row["active"] = json!(sess.active);
+        row["cwd"] = json!(sess.cwd);
+        row["kind"] = json!(sess.kind);
+        row
+    };
+    // The transcript as of now, not as of the list's last scan: the page's byte offsets hold only within one transcript.
+    info["session_id"] = json!(sess.session_id);
+    info
 }
 
 /// One of the user's sessions: its row and its timeline (from byte ?from= on, else the latest events).
@@ -1539,14 +1562,9 @@ async fn session(
     let (sess, path) = attempt!(user_session(&app, &pid).await);
     let start =
         q.get("from").filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())).and_then(|f| f.parse().ok());
-    let mut info = app.watcher.row(sess.pid).unwrap_or_else(|| {
-        json!({"pid": sess.pid, "name": sess.name, "status": sess.status, "since": sess.since, "active": sess.active,
-            "cwd": sess.cwd})
-    });
-    // The transcript as of now, not as of the list's last scan: the page's byte offsets hold only within one transcript.
-    info["session_id"] = json!(sess.session_id);
-    if sess.in_dsh_web() || sess.in_vibe() || sess.in_agy() {
-        return outside_session(sess, info, start).await;
+    let info = fresh_session_info(app.watcher.row(sess.pid), &sess);
+    if let Some(src) = sessions::source_for(&sess) {
+        return outside_session(src, sess, info, start).await;
     }
     let (rec, spid) = (sess.rec.clone(), sess.screen_pid());
     let read = tokio::task::spawn_blocking(move || {
@@ -1578,15 +1596,10 @@ async fn session(
     ok(out)
 }
 
-/// A dsh web, Vibe or Antigravity session's page: its events from cursor `start` on, its open question and running call.
-async fn outside_session(sess: Live, info: Value, start: Option<u64>) -> Response {
-    let (in_vibe, in_agy) = (sess.in_vibe(), sess.in_agy());
-    let read = tokio::task::spawn_blocking(move || match (in_vibe, in_agy) {
-        (true, _) => Ok::<_, String>((vibe::timeline(&sess, start)?, vibe::now_open(&sess)?)),
-        (_, true) => Ok((agy::timeline(&sess, start)?, agy::now_open(&sess)?)),
-        _ => Ok((dsh_web::timeline(&sess, start)?, dsh_web::now_open(&sess)?)),
-    })
-    .await;
+/// An external session's page: its events from cursor `start` on, its open question and running call.
+async fn outside_session(src: &'static dyn SessionSource, sess: Live, info: Value, start: Option<u64>) -> Response {
+    let (via, reach) = src.page_transport(&sess);
+    let read = tokio::task::spawn_blocking(move || src.page(&sess, start)).await;
     let (tl, open) = match read {
         Ok(Ok(got)) => got,
         Ok(Err(e)) => return conflict(e),
@@ -1597,10 +1610,7 @@ async fn outside_session(sess: Live, info: Value, start: Option<u64>) -> Respons
         out[k] = v.clone();
     }
     (out["ask"], out["doing"]) = (open["ask"].clone(), open["doing"].clone());
-    (out["live"], out["via"], out["reach"]) = match (in_vibe, in_agy) {
-        (true, _) | (_, true) => (Value::Null, Value::Null, out["session"]["reach"].clone()),
-        _ => (Value::Null, json!("dsh"), Value::Null),
-    };
+    (out["live"], out["via"], out["reach"]) = (Value::Null, json!(via), reach);
     ok(out)
 }
 
@@ -1635,24 +1645,20 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
     if said.trim().is_empty() || said.chars().count() > 20000 {
         return text(StatusCode::BAD_REQUEST, "text, up to 20000 characters");
     }
-    if sess.in_vibe() {
-        return match vibe::send(&sess, said.trim()).await {
-            Ok(()) => ok(json!({"ok": true})),
+    if let Some(src) = sessions::source_for(&sess) {
+        return match src.send(&sess, said.trim()).await {
+            Ok(outcome) => {
+                app.watcher.nudge();
+                let mut res = json!({"ok": true});
+                if let Some(via) = outcome.via {
+                    res["via"] = json!(via);
+                }
+                if let Some(note) = outcome.note {
+                    res["note"] = json!(note);
+                }
+                ok(res)
+            }
             Err(e) => conflict(e),
-        };
-    }
-    if sess.in_agy() {
-        return match agy::send(&sess, said.trim()).await {
-            Ok(()) => ok(json!({"ok": true})),
-            Err(e) => conflict(e),
-        };
-    }
-    if sess.in_dsh_web() {
-        let said = said.trim().to_string();
-        return match tokio::task::spawn_blocking(move || dsh_web::send(&sess, &said)).await {
-            Ok(Ok(how)) => ok(json!({"ok": true, "via": "dsh", "note": how})),
-            Ok(Err(e)) => conflict(e),
-            Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
     }
     // A background job shown in a parked terminal: typed there while its title names the job, else through its inbox.
@@ -1664,21 +1670,39 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
     .await
     .unwrap_or(false);
     // A background job no window shows takes it from the daemon, as the agent view's reply: the user's own prompt.
-    if !typed && harness::reply_to_job(&sess.rec, said.trim()).await.is_ok() {
-        return ok(json!({"ok": true, "via": "job"}));
+    let mut job_err = None;
+    if !typed {
+        match harness::reply_to_job(&sess.rec, said.trim()).await {
+            Ok(()) => {
+                app.watcher.nudge();
+                return ok(json!({"ok": true, "via": "job"}));
+            }
+            Err(e) if harness::job_reachable(&sess.rec) => job_err = Some(e),
+            Err(_) => {}
+        }
     }
     if !typed && let Some(inbox) = harness::inbox(&sess.rec, &sess.address()) {
         return match harness::relay(&inbox, app.dispatcher.mode(), said.trim()).await {
-            Ok(Delivery::Inbox) => ok(json!({"ok": true, "via": "seimei"})),
+            Ok(Delivery::Inbox) => {
+                app.watcher.nudge();
+                ok(json!({"ok": true, "via": "seimei"}))
+            }
             Ok(Delivery::Held(_)) => {
+                app.watcher.nudge();
                 ok(json!({"ok": true, "via": "seimei", "held": true, "note": harness::held_note(&sess.rec)}))
             }
             Ok(Delivery::Refused(why)) => conflict(why),
             Err(e) => conflict(format!("Its inbox did not take the message: {e}")),
         };
     }
+    if !typed && let Some(e) = job_err {
+        return conflict(format!("The background job did not take the message: {e}"));
+    }
     match terminal::type_message(pid, said.trim(), elsewhere.then_some(name.as_str())).await {
-        Ok(()) => ok(json!({"ok": true})),
+        Ok(()) => {
+            app.watcher.nudge();
+            ok(json!({"ok": true}))
+        }
         Err(e) => conflict(e),
     }
 }
@@ -1733,7 +1757,10 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
         terminal::answer(sess.screen_pid(), &question, n, &options[n as usize - 1]).await
     };
     match done {
-        Ok(()) => ok(json!({"ok": true})),
+        Ok(()) => {
+            app.watcher.nudge();
+            ok(json!({"ok": true}))
+        }
         Err(e) => conflict(e),
     }
 }
@@ -1891,6 +1918,94 @@ mod tests {
         assert!(v["result"]["content"].is_array());
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_session_info_merges_live_status_over_stale_watcher_row() {
+        let cached = Some(json!({
+            "pid": 42, "name": "work", "status": "idle", "waiting_for": null,
+            "project": "demo", "archived": true, "session_id": "old-sid"
+        }));
+        let sess = Live {
+            pid: 42,
+            session_id: "new-sid".into(),
+            cwd: "/tmp/demo".into(),
+            name: "work".into(),
+            status: "busy".into(),
+            since: 10.0,
+            active: 20.0,
+            kind: "terminal".into(),
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+            rec: json!({"status": "waiting", "waitingFor": "permission_prompt"}),
+        };
+        let info = fresh_session_info(cached, &sess);
+        assert_eq!(info["status"], "waiting");
+        assert_eq!(info["waiting_for"], "permission_prompt");
+        assert_eq!(info["session_id"], "new-sid");
+        assert_eq!(info["project"], "demo");
+        assert_eq!(info["archived"], true);
+    }
+
+    #[tokio::test]
+    async fn worker_history_resets_when_after_exceeds_cold_log() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-wh-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let wdir = dir.join("workers");
+        std::fs::create_dir_all(&wdir).unwrap();
+        let wlog = EventLog::open(&wdir.join("w1.jsonl")).unwrap();
+        wlog.add(json!({"type": "user", "text": "one"}));
+        wlog.add(json!({"type": "assistant", "text": "two"}));
+        drop(wlog);
+        std::fs::write(
+            dir.join("workers.json"),
+            json!([{"id": "w1", "name": "alpha", "cwd": "/tmp", "task": "t", "state": "done", "created": 1.0, "ended": 2.0}])
+                .to_string(),
+        )
+        .unwrap();
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+            })
+            .unwrap(),
+        );
+        // Stale cursor (after=99 > last_id=2) must reset and return the worker's events.
+        let resp =
+            worker_history(State(app.clone()), UrlPath("w1".into()), Query([("after".into(), "99".into())].into()))
+                .await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["reset"], true);
+        assert_eq!(v["events"].as_array().unwrap().len(), 2);
+
+        // Normal cursor (after=1) returns only event 2 without reset.
+        let resp = worker_history(State(app), UrlPath("w1".into()), Query([("after".into(), "1".into())].into())).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["reset"], false);
+        assert_eq!(v["events"].as_array().unwrap().len(), 1);
+        assert_eq!(v["events"][0]["text"], "two");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

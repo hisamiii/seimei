@@ -1,23 +1,36 @@
 //! The user's sessions in a running dsh web server: found by the session locks its process holds, read and messaged through its HTTP API.
 
-use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use seimei_proto::BoxFuture;
 use serde_json::{Value, json};
 
-use crate::sessions::{self, Live, Own, Pending};
-use crate::transcripts::{self, summary};
+use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
+use crate::transcripts::summary;
 use crate::util::{as_text, b64url, b64url_decode, chars, now, stamp, text_parts, uuid4};
 
 /// The kind its rows carry in the session list.
 pub const KIND: &str = "dsh";
+/// Synthetic PID key band for dsh web sessions.
+const BAND: i64 = 1;
 /// dsh's question tool: an open call is a question waiting for the user.
 const ASK: &str = "ask_user_question";
 /// A tool result on the page, at most.
 const RESULT: usize = 4000;
+
+/// SessionSource implementation for dsh web.
+pub struct Source;
+pub static SOURCE: Source = Source;
+
+/// Cached API fingerprint per session id so intermediate follow ticks avoid remote calls.
+static API_STAMPS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
 
 /// A running `dsh web` process and the sessions it holds open.
 pub struct Server {
@@ -26,6 +39,8 @@ pub struct Server {
     /// dsh's home folder, which holds the sessions and the credentials.
     pub home: PathBuf,
     pub held: Vec<String>,
+    /// Session directories by session id, for fast disk-change detection in `follow`.
+    pub dirs: HashMap<String, PathBuf>,
 }
 
 /// A `dsh web` command line: the dsh launcher, then `web`.
@@ -63,32 +78,26 @@ fn listen_port(table: &str, inodes: &HashSet<u64>) -> Option<u16> {
 
 /// Every running `dsh web` server that holds a session and listens on 127.0.0.1.
 pub fn servers() -> Vec<Server> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-    let mut out = vec![];
-    for pid in dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok()) {
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
-        let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-        if !is_web(&args) {
-            continue;
-        }
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
-        let (mut home, mut held, mut inodes) = (None, vec![], HashSet::new());
-        for link in fds.flatten().filter_map(|f| std::fs::read_link(f.path()).ok()) {
+    sessions::scan_proc_fds(is_web, |pid, links, out| {
+        let (mut home, mut held, mut dirs, mut inodes) = (None, vec![], HashMap::new(), HashSet::new());
+        for link in links {
             let name = link.to_string_lossy();
             if let Some(n) = name.strip_prefix("socket:[").and_then(|n| n.strip_suffix(']')) {
                 inodes.extend(n.parse::<u64>().ok());
             } else if let Some((h, sid)) = lock_session(&link) {
                 home = Some(h);
+                if let Some(dir) = link.parent() {
+                    dirs.insert(sid.clone(), dir.to_path_buf());
+                }
                 held.push(sid);
             }
         }
         let table = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")).unwrap_or_default();
         if let (Some(home), Some(port)) = (home, listen_port(&table, &inodes)) {
             held.sort();
-            out.push(Server { pid, port, home, held });
+            out.push(Server { pid, port, home, held, dirs });
         }
-    }
-    out
+    })
 }
 
 /// The secret dsh web signs its browser cookies with, from <home>/.credentials.yaml.
@@ -114,6 +123,10 @@ fn cookie(secret: &[u8], authority: &str, now_ms: i64) -> String {
 
 /// One Remote call (`session/list`, ...): its value, or the server's error.
 fn call(s: &Server, method: &str, args: Value) -> Result<Value, String> {
+    call_timeout(s, method, args, Duration::from_secs(20))
+}
+
+fn call_timeout(s: &Server, method: &str, args: Value, read_timeout: Duration) -> Result<Value, String> {
     let authority = format!("127.0.0.1:{}", s.port);
     let cookie = cookie(&secret(&s.home)?, &authority, (now() * 1000.0) as i64);
     let body =
@@ -125,8 +138,8 @@ fn call(s: &Server, method: &str, args: Value) -> Result<Value, String> {
     );
     let addr: SocketAddr = authority.parse().map_err(|e| format!("{e}"))?;
     let fail = |e: std::io::Error| format!("dsh web on port {}: {e}", s.port);
-    let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(fail)?;
-    conn.set_read_timeout(Some(Duration::from_secs(20))).map_err(fail)?;
+    let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(2).min(read_timeout)).map_err(fail)?;
+    conn.set_read_timeout(Some(read_timeout)).map_err(fail)?;
     conn.write_all(req.as_bytes()).map_err(fail)?;
     let mut raw = vec![];
     conn.read_to_end(&mut raw).map_err(fail)?;
@@ -174,17 +187,16 @@ fn events(s: &Server, sid: &str, turns: usize, messages: usize) -> Result<Vec<Va
 
 /// Whether a session list key is a dsh session's.
 pub fn is_key(pid: i64) -> bool {
-    (1 << 32..2 << 32).contains(&pid)
+    sessions::in_key_band(BAND, pid)
 }
 
 /// The key a dsh session's row has in the session list where other rows have a pid: above any pid, and the same on every scan.
 pub fn key(sid: &str) -> i64 {
-    let h = openssl::sha::sha256(sid.as_bytes());
-    (1 << 32) + i64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]))
+    sessions::synthetic_key(BAND, sid)
 }
 
 /// The tool calls still open at the end of the events: a turn's end cuts off what it left open.
-fn open_calls(evs: &[Value]) -> Vec<&Value> {
+fn open_calls(evs: &[Value]) -> Vec<OpenCall> {
     let mut open: Vec<&Value> = vec![];
     for e in evs {
         match e["type"].as_str().unwrap_or("") {
@@ -194,7 +206,22 @@ fn open_calls(evs: &[Value]) -> Vec<&Value> {
             _ => {}
         }
     }
-    open
+    open.into_iter()
+        .map(|c| {
+            let inp = input(c);
+            let name = as_text(&c["data"]["name"]);
+            let what = summary(&inp);
+            OpenCall {
+                id: as_text(&c["data"]["callId"]),
+                since: c["time"].as_f64().unwrap_or(0.0) / 1000.0,
+                ts: stamp(&c["time"]),
+                is_ask: name == ASK,
+                name,
+                input: inp,
+                what,
+            }
+        })
+        .collect()
 }
 
 fn input(call: &Value) -> Value {
@@ -203,28 +230,14 @@ fn input(call: &Value) -> Value {
 
 /// What the lists show of a session's last turn, in the shape of a transcript's brief: its last line, the call it runs and its open question.
 fn brief(evs: &[Value]) -> Value {
-    let said = evs
+    let last = evs
         .iter()
         .rev()
         .filter(|e| e["type"] == "assistant/message")
-        .map(|e| text_parts(&e["data"]["message"]["content"]));
-    let last = said.into_iter().find(|t| !t.is_empty()).unwrap_or_default();
-    let line: String = last.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect();
-    let (mut ask, mut doing) = (Value::Null, Value::Null);
-    for c in open_calls(evs) {
-        let (id, since) = (as_text(&c["data"]["callId"]), c["time"].as_f64().unwrap_or(0.0) / 1000.0);
-        if c["data"]["name"] == ASK {
-            // dsh web takes the answer to an open question only over its own socket: the user answers there.
-            ask = transcripts::question(&input(c));
-            ask["answerable"] = json!(false);
-            ask["tool_id"] = json!(id);
-            ask["since"] = json!(since);
-        } else if doing.is_null() {
-            let what = summary(&input(c));
-            doing = json!({"tool_id": id, "since": since, "tool": c["data"]["name"], "what": what});
-        }
-    }
-    json!({"line": line.trim_start_matches(['#', '*', ' ']), "ask": ask, "doing": doing})
+        .map(|e| text_parts(&e["data"]["message"]["content"]))
+        .find(|t| !t.is_empty())
+        .unwrap_or_default();
+    sessions::outside_brief(&last, &open_calls(evs))
 }
 
 /// The sessions the servers hold, as bare rows that reach them without reading them: for their sockets.
@@ -232,6 +245,7 @@ pub fn held(own: &Own) -> Vec<Live> {
     let mut out = vec![];
     for s in servers() {
         for sid in s.held.iter().filter(|sid| !own.contains_key(*sid)) {
+            let dir = s.dirs.get(sid);
             out.push(Live {
                 name: sid.clone(),
                 pid: key(sid),
@@ -241,7 +255,7 @@ pub fn held(own: &Own) -> Vec<Live> {
                 active: 0.0,
                 cwd: String::new(),
                 kind: KIND.into(),
-                rec: json!({"dsh": {"port": s.port, "home": s.home, "server": s.pid}}),
+                rec: json!({"dsh": {"port": s.port, "home": s.home, "server": s.pid, "dir": dir}}),
                 origin: String::new(),
                 origin_pid: 0,
                 view_pid: 0,
@@ -283,7 +297,13 @@ fn rows(s: &Server, own: &Own) -> Vec<Live> {
         let title = values["title"].as_str().filter(|t| !t.trim().is_empty());
         let mut rec = brief(&recent);
         rec["sessionId"] = json!(sid);
-        rec["dsh"] = json!({"port": s.port, "home": s.home, "server": s.pid, "inbox": crate::vibe::inbox(KIND, sid)});
+        rec["dsh"] = json!({
+            "port": s.port,
+            "home": s.home,
+            "server": s.pid,
+            "dir": s.dirs.get(sid),
+            "inbox": sessions::inbox_path(KIND, sid),
+        });
         out.push(Live {
             name: title.map_or_else(|| format!("dsh {}", chars(sid.trim_start_matches("session-"), 8)), String::from),
             pid: key(sid),
@@ -314,7 +334,7 @@ fn server_of(row: &Live) -> Result<Server, String> {
     let d = &row.rec["dsh"];
     let port = d["port"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or("not a dsh session")?;
     let home = PathBuf::from(as_text(&d["home"]));
-    Ok(Server { pid: d["server"].as_i64().unwrap_or(0), port, home, held: vec![] })
+    Ok(Server { pid: d["server"].as_i64().unwrap_or(0), port, home, held: vec![], dirs: HashMap::new() })
 }
 
 /// Last prompts and assistant texts, open questions and tool calls still running, in the shape of `sessions::peek`.
@@ -337,9 +357,7 @@ fn read(evs: &[Value], count: usize) -> Value {
             }
         }
     }
-    let pending: Vec<Pending> = (open_calls(evs).into_iter())
-        .map(|c| (as_text(&c["data"]["callId"]), stamp(&c["time"]), as_text(&c["data"]["name"]), input(c)))
-        .collect();
+    let pending: Vec<Pending> = open_calls(evs).into_iter().map(|c| (c.id, c.ts, c.name, c.input)).collect();
     sessions::peek_value(&users, &texts, pending, ASK, count)
 }
 
@@ -398,19 +416,21 @@ pub fn timeline(row: &Live, from: Option<u64>) -> Result<Value, String> {
     let s = server_of(row)?;
     let address = json!({"kind": "session", "sessionId": row.session_id});
     if let Some(from) = from {
-        let page = call(&s, "session/events", json!({"request": {"address": address, "maxMessages": 20}}))?;
+        let page = call(&s, "session/events", json!({"request": {"address": address, "maxMessages": 60}}))?;
         let evs: Vec<Value> = page["records"].as_array().into_iter().flatten().map(|r| r["event"].clone()).collect();
         let first = evs.first().and_then(|e| e["seq"].as_u64()).unwrap_or(0);
-        if page["cursor"].as_u64().unwrap_or(0) >= from && (first <= from + 1 || page["hasMore"] == false) {
+        let cursor = page["cursor"].as_u64().unwrap_or(from);
+        if cursor >= from && (first <= from + 1 || page["hasMore"] == false) {
             let new: Vec<Value> = evs.into_iter().filter(|e| e["seq"].as_u64().is_some_and(|q| q > from)).collect();
-            return Ok(json!({"events": page_events(&new), "next": page["cursor"], "reset": false}));
+            return Ok(json!({"events": page_events(&new), "next": cursor, "reset": false}));
         }
     }
     let window = json!({"minMessages": 40, "minTurns": 5});
     let page =
         call(&s, "session/events", json!({"request": {"address": address, "maxMessages": 100, "turnWindow": window}}))?;
     let evs: Vec<Value> = page["records"].as_array().into_iter().flatten().map(|r| r["event"].clone()).collect();
-    Ok(json!({"events": page_events(&evs), "next": page["cursor"], "reset": from.is_some() || page["hasMore"] == true}))
+    let cursor = page["cursor"].as_u64().unwrap_or_else(|| from.unwrap_or(0));
+    Ok(json!({"events": page_events(&evs), "next": cursor, "reset": from.is_some()}))
 }
 
 /// The open question and the running call, read now: what the session's page shows under its events.
@@ -433,6 +453,90 @@ pub fn send(row: &Live, text: &str) -> Result<String, String> {
         ("steer", _) => "into its running turn, at its next step".into(),
         _ => "as a new turn".into(),
     })
+}
+
+/// Lightweight API state fingerprint for `follow`, throttled to every 4th tick (~1 s).
+fn api_stamp(row: &Live, tick: u64) -> u64 {
+    if !tick.is_multiple_of(4)
+        && let Some(&cached) = API_STAMPS.lock().unwrap().get(&row.session_id)
+    {
+        return cached;
+    }
+    let stamp = (|| -> Option<u64> {
+        let s = server_of(row).ok()?;
+        let address = json!({"kind": "session", "sessionId": row.session_id});
+        let page = call_timeout(
+            &s,
+            "session/events",
+            json!({"request": {"address": address, "maxMessages": 1}}),
+            Duration::from_secs(1),
+        )
+        .ok()?;
+        let mut h = DefaultHasher::new();
+        page["cursor"].as_u64().hash(&mut h);
+        page["records"].as_array().and_then(|a| a.last()).and_then(|r| r["event"]["seq"].as_u64()).hash(&mut h);
+        Some(h.finish().max(1))
+    })()
+    .unwrap_or(0);
+    let mut cache = API_STAMPS.lock().unwrap();
+    if cache.len() > 200 {
+        cache.clear();
+    }
+    cache.insert(row.session_id.clone(), stamp);
+    stamp
+}
+
+impl SessionSource for Source {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn app(&self) -> &'static str {
+        "dsh web"
+    }
+
+    fn key_band(&self) -> i64 {
+        BAND
+    }
+
+    fn scan(&self, own: &Own) -> Vec<Live> {
+        live(own)
+    }
+
+    fn inbox_rows(&self, own: &Own) -> Vec<Live> {
+        held(own)
+    }
+
+    fn pid_text(&self, row: &Live) -> String {
+        format!("dsh web pid {}", as_text(&row.rec["dsh"]["server"]))
+    }
+
+    fn page_transport(&self, _row: &Live) -> (Option<&'static str>, Value) {
+        (Some("dsh"), Value::Null)
+    }
+
+    fn peek(&self, row: &Live, count: usize) -> Result<Value, String> {
+        peek(row, count)
+    }
+
+    fn page(&self, row: &Live, from: Option<u64>) -> Result<(Value, Value), String> {
+        Ok((timeline(row, from)?, now_open(row)?))
+    }
+
+    fn send(&self, row: &Live, text: &str) -> BoxFuture<Result<SendOutcome, String>> {
+        let row = row.clone();
+        let text = text.to_string();
+        Box::pin(async move {
+            let how = tokio::task::spawn_blocking(move || send(&row, &text)).await.map_err(|e| e.to_string())??;
+            Ok(SendOutcome { via: Some("dsh"), note: Some(how) })
+        })
+    }
+
+    fn fingerprint(&self, row: &Live, tick: u64) -> Option<u64> {
+        let disk = row.rec["dsh"]["dir"].as_str().map(Path::new).map_or(0, sessions::dir_stamp);
+        let api = api_stamp(row, tick);
+        Some(sessions::mix_stamps(&[disk, api]))
+    }
 }
 
 #[cfg(test)]

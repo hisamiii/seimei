@@ -1,12 +1,17 @@
 //! Every agent session on the server, read from the harness's session registry and transcripts; the user's ones for the page, and what they run into for the dispatcher.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use regex::Regex;
+use seimei_proto::BoxFuture;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::agy;
 use crate::aliases::Aliases;
@@ -15,7 +20,7 @@ use crate::events::EventLog;
 use crate::paths::home;
 use crate::terminal;
 use crate::transcripts::{
-    brief, input_of, project_of, prompt_text, rows_from, rows_since, summary, text_of, time_of, tool_results,
+    self, brief, input_of, project_of, prompt_text, rows_from, rows_since, summary, text_of, time_of, tool_results,
 };
 use crate::util::{
     as_text, chars, children, data_dir, mtime, now, read_json, read_tail, save_json, sha256_hex, stat_field,
@@ -102,55 +107,28 @@ impl Live {
         !sid.is_empty() && self.ids().contains(&sid)
     }
 
-    /// Open in a dsh web server: read and messaged through its API.
-    pub fn in_dsh_web(&self) -> bool {
-        self.kind == dsh_web::KIND && self.rec.get("dsh").is_some()
-    }
-
-    /// Open in Vibe: read from its session store, messaged through its terminal window.
-    pub fn in_vibe(&self) -> bool {
-        self.kind == vibe::KIND && self.rec.get("vibe").is_some()
-    }
-
-    /// Open in Antigravity CLI: read from its transcript, messaged through its terminal window.
-    pub fn in_agy(&self) -> bool {
-        self.kind == agy::KIND && self.rec.get("agy").is_some()
+    /// Whether this session belongs to an external session provider rather than the default harness.
+    pub fn is_external(&self) -> bool {
+        source_for(self).is_some()
     }
 
     /// The app it is open in, for a session that is not the harness's own: there the user answers its questions.
     pub fn app(&self) -> Option<&'static str> {
-        match self.kind.as_str() {
-            dsh_web::KIND => Some("dsh web"),
-            vibe::KIND => Some("Vibe"),
-            agy::KIND => Some("Antigravity"),
-            _ => None,
-        }
+        source_for_kind(&self.kind).map(|s| s.app())
     }
 
     /// How the dispatcher messages it: SendMessage at its address, seimei's own tool, or not at all.
     pub fn send_hint(&self) -> String {
-        if self.in_dsh_web() {
-            format!("message it with session_message, or SendMessage to uds:{}", as_text(&self.rec["dsh"]["inbox"]))
-        } else if self.in_vibe() {
-            format!("message it with session_message, or SendMessage to uds:{}", as_text(&self.rec["vibe"]["inbox"]))
-        } else if self.in_agy() {
-            format!("message it with session_message, or SendMessage to uds:{}", as_text(&self.rec["agy"]["inbox"]))
+        if let Some(src) = source_for(self) {
+            format!("message it with session_message, or SendMessage to uds:{}", as_text(&src.inbox_path(self)))
         } else {
             format!("SendMessage to {}", self.address())
         }
     }
 
-    /// Its pid as the dispatcher reads it: a dsh, Vibe or Antigravity session runs inside its server's process.
+    /// Its pid as the dispatcher reads it: an external session runs inside its own server or host process.
     pub fn pid_text(&self) -> String {
-        if self.in_dsh_web() {
-            format!("dsh web pid {}", as_text(&self.rec["dsh"]["server"]))
-        } else if self.in_vibe() {
-            format!("Vibe pid {}", as_text(&self.rec["vibe"]["holder"]))
-        } else if self.in_agy() {
-            format!("agy pid {}", as_text(&self.rec["agy"]["holder"]))
-        } else {
-            format!("pid {}", self.pid)
-        }
+        source_for(self).map_or_else(|| format!("pid {}", self.pid), |s| s.pid_text(self))
     }
 
     /// Where SendMessage reaches it, whatever its name.
@@ -158,6 +136,289 @@ impl Live {
         let sock = self.rec["messagingSocketPath"].as_str().filter(|p| !p.is_empty()).map(String::from);
         let uid = unsafe { libc::getuid() };
         format!("uds:{}", sock.unwrap_or_else(|| format!("/run/user/{uid}/cc-socks/{}.sock", self.pid)))
+    }
+}
+
+/// Outcome of delivering a message to an external session.
+pub struct SendOutcome {
+    /// Transport label echoed in the HTTP response (`via`), or None for terminal typing.
+    pub via: Option<&'static str>,
+    /// Optional delivery note for the HTTP response and dispatcher tool output.
+    pub note: Option<String>,
+}
+
+/// An open tool call in an external session, for brief and peek formatting.
+pub struct OpenCall {
+    pub id: String,
+    pub since: f64,
+    pub ts: String,
+    pub name: String,
+    pub input: Value,
+    pub what: String,
+    pub is_ask: bool,
+}
+
+/// An external session provider surfaced alongside the default harness's sessions.
+pub trait SessionSource: Sync {
+    /// Kind tag carried on `Live.kind` and session list rows.
+    fn kind(&self) -> &'static str;
+    /// User-facing app name where the user answers its questions.
+    fn app(&self) -> &'static str;
+    /// High-32-bit band reserved for this provider's synthetic PID keys.
+    fn key_band(&self) -> i64;
+    /// Whether `pid` falls in this provider's synthetic key band.
+    fn owns_pid(&self, pid: i64) -> bool {
+        in_key_band(self.key_band(), pid)
+    }
+    /// Whether `row` belongs to this provider.
+    fn owns(&self, row: &Live) -> bool {
+        row.kind == self.kind() && row.rec.get(self.kind()).is_some()
+    }
+    /// Running sessions held by this provider, newest activity first, excluding `own`.
+    fn scan(&self, own: &Own) -> Vec<Live>;
+    /// Minimal rows sufficient to serve inbox sockets without reading full histories.
+    fn inbox_rows(&self, own: &Own) -> Vec<Live> {
+        self.scan(own)
+    }
+    /// Host process id for lookup and process-tree matching, when one process holds one session.
+    fn holder_pid(&self, _row: &Live) -> Option<i64> {
+        None
+    }
+    /// Pid label shown to the dispatcher.
+    fn pid_text(&self, row: &Live) -> String;
+    /// Inbox socket path recorded on `row.rec`.
+    fn inbox_path(&self, row: &Live) -> Value {
+        row.rec[self.kind()]["inbox"].clone()
+    }
+    /// Transport (`via`) and reachability (`reach`) reported by `/api/sessions/{pid}`.
+    fn page_transport(&self, row: &Live) -> (Option<&'static str>, Value) {
+        (None, row.rec["reach"].clone())
+    }
+    /// Last prompts, assistant texts, open questions and running calls.
+    fn peek(&self, row: &Live, count: usize) -> Result<Value, String>;
+    /// Page timeline from cursor `from`, plus open question and running call.
+    fn page(&self, row: &Live, from: Option<u64>) -> Result<(Value, Value), String>;
+    /// Deliver a user message to the session.
+    fn send(&self, row: &Live, text: &str) -> BoxFuture<Result<SendOutcome, String>>;
+    /// Lightweight fingerprint for `Watcher::follow` (changes whenever new steps appear).
+    fn fingerprint(&self, row: &Live, tick: u64) -> Option<u64>;
+}
+
+static SOURCES: [&'static dyn SessionSource; 3] = [&dsh_web::SOURCE, &vibe::SOURCE, &agy::SOURCE];
+
+/// Every registered external session provider.
+pub fn sources() -> &'static [&'static dyn SessionSource] {
+    &SOURCES
+}
+
+/// The external provider for a `kind` string, if any.
+pub fn source_for_kind(kind: &str) -> Option<&'static dyn SessionSource> {
+    sources().iter().copied().find(|s| s.kind() == kind)
+}
+
+/// The external provider owning synthetic session key `pid`, if any.
+pub fn source_for_pid(pid: i64) -> Option<&'static dyn SessionSource> {
+    sources().iter().copied().find(|s| s.owns_pid(pid))
+}
+
+/// The external provider owning `row`, if any.
+pub fn source_for(row: &Live) -> Option<&'static dyn SessionSource> {
+    sources().iter().copied().find(|s| s.owns(row))
+}
+
+/// Whether `pid` sits in synthetic key band `band` (`band << 32 .. (band + 1) << 32`).
+pub fn in_key_band(band: i64, pid: i64) -> bool {
+    (band << 32..(band + 1) << 32).contains(&pid)
+}
+
+/// Deterministic synthetic session key in `band`: above real pids and stable across scans.
+pub fn synthetic_key(band: i64, sid: &str) -> i64 {
+    let h = openssl::sha::sha256(sid.as_bytes());
+    (band << 32) + i64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]))
+}
+
+/// Scan `/proc` for processes matching `cmd` and pass each matching pid's open fd links to `inspect`.
+pub(crate) fn scan_proc_fds<T>(
+    cmd: impl Fn(&[String]) -> bool,
+    mut inspect: impl FnMut(i64, Vec<PathBuf>, &mut Vec<T>),
+) -> Vec<T> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
+    let mut out = vec![];
+    for pid in dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok()) {
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
+        let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        if !cmd(&args) {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+        let links: Vec<PathBuf> = fds.flatten().filter_map(|f| std::fs::read_link(f.path()).ok()).collect();
+        inspect(pid, links, &mut out);
+    }
+    out
+}
+
+/// Read parsed JSON lines from the last `tail` bytes of `path`, skipping split or incomplete lines.
+pub(crate) fn read_jsonl_tail(path: &Path, tail: u64) -> Result<Vec<Value>, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+    let partial = len > tail;
+    if partial {
+        file.seek(SeekFrom::Start(len - tail)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    if partial {
+        let _ = reader.read_until(b'\n', &mut buf);
+    }
+    let mut out = vec![];
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+/// Format an external session's brief (`{line, ask, doing}`) from its last assistant text and open calls.
+pub fn outside_brief(last: &str, open: &[OpenCall]) -> Value {
+    let line: String = last.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect();
+    let (mut ask, mut doing) = (Value::Null, Value::Null);
+    for c in open {
+        if c.is_ask {
+            ask = transcripts::question(&c.input);
+            ask["answerable"] = json!(false);
+            ask["tool_id"] = json!(c.id);
+            ask["since"] = json!(c.since);
+        } else if doing.is_null() {
+            doing = json!({"tool_id": c.id, "since": c.since, "tool": c.name, "what": c.what});
+        }
+    }
+    json!({"line": line.trim_start_matches(['#', '*', ' ']), "ask": ask, "doing": doing})
+}
+
+/// Hash a file's presence, size and mtime into a fingerprint; 0 when the file does not exist.
+pub fn file_stamp(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(path) else { return 0 };
+    let mut h = DefaultHasher::new();
+    meta.len().hash(&mut h);
+    let nanos = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    nanos.hash(&mut h);
+    h.finish().max(1)
+}
+
+/// Hash the names, sizes and mtimes of regular files inside `dir`; 0 when missing or empty.
+pub fn dir_stamp(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut parts: Vec<(String, u64, u128)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let nanos =
+                meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            Some((e.file_name().to_string_lossy().into_owned(), meta.len(), nanos))
+        })
+        .collect();
+    if parts.is_empty() {
+        return 0;
+    }
+    parts.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = DefaultHasher::new();
+    parts.hash(&mut h);
+    h.finish().max(1)
+}
+
+/// Combine multiple u64 stamps into one fingerprint.
+pub fn mix_stamps(stamps: &[u64]) -> u64 {
+    if stamps.iter().all(|&s| s == 0) {
+        return 0;
+    }
+    let mut h = DefaultHasher::new();
+    stamps.hash(&mut h);
+    h.finish().max(1)
+}
+
+/// Messaging socket path for an external session: `$XDG_RUNTIME_DIR/seimei/<kind>/<id>.sock`.
+pub fn inbox_path(kind: &str, sid: &str) -> PathBuf {
+    crate::plugins::link::runtime_path(kind, false).with_extension("").join(format!("{sid}.sock"))
+}
+
+/// Serve a peer messaging socket for every running external session, forwarding frames through its `SessionSource`.
+pub async fn inboxes(pool: Arc<Pool>) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut open: HashMap<PathBuf, (Arc<Mutex<Live>>, tokio::task::JoinHandle<()>)> = HashMap::new();
+    loop {
+        let p = pool.clone();
+        let rows = tokio::task::spawn_blocking(move || {
+            let own = p.own_sessions();
+            let mut rows = vec![];
+            for src in sources() {
+                rows.extend(src.inbox_rows(&own));
+            }
+            rows
+        })
+        .await
+        .unwrap_or_default();
+        let id = |r: &Live| inbox_path(&r.kind, &r.session_id);
+        open.retain(|path, (_, task)| {
+            let keep = rows.iter().any(|r| &id(r) == path);
+            if !keep {
+                task.abort();
+                let _ = std::fs::remove_file(path);
+            }
+            keep
+        });
+        for r in rows {
+            let path = id(&r);
+            if let Some((slot, _)) = open.get(&path) {
+                // Keep the live metadata (port, holder, screen) current without rebinding the socket.
+                *slot.lock().unwrap() = r;
+                continue;
+            }
+            let dir = path.parent().expect("a folder");
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_file(&path);
+            let Ok(listener) = tokio::net::UnixListener::bind(&path) else { continue };
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let slot = Arc::new(Mutex::new(r));
+            let task = tokio::spawn(serve_inbox(listener, slot.clone(), pool.clone()));
+            open.insert(path, (slot, task));
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// One external session's messaging socket: each frame's text is delivered through its provider.
+async fn serve_inbox(listener: tokio::net::UnixListener, slot: Arc<Mutex<Live>>, pool: Arc<Pool>) {
+    use tokio::io::AsyncBufReadExt;
+    while let Ok((s, _)) = listener.accept().await {
+        let mut lines = tokio::io::BufReader::new(s).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Some((from, text)) = seimei_proto::peer::received(&line) else { continue };
+            let row = slot.lock().unwrap().clone();
+            pool.audit.message(&from, &row.session_id, &text);
+            let said = format!("[from {from}] {text}");
+            let sent = match source_for(&row) {
+                Some(src) => src.send(&row, &said).await.map(|_| ()),
+                None => Err(format!("unknown session kind {}", row.kind)),
+            };
+            if let Err(e) = sent {
+                eprintln!("{} inbox {}: {e}", row.kind, row.session_id);
+            }
+        }
     }
 }
 
@@ -326,12 +587,12 @@ fn viewers(out: &mut [Live], clients: &[i64], showing: &dyn Fn(i64) -> Vec<Strin
     }
 }
 
-/// The running sessions with the ones open in dsh web, Vibe and Antigravity CLI after them.
+/// The running sessions with the external providers' sessions after them.
 pub fn all(own: &Own) -> Vec<Live> {
     let mut rows = live(own);
-    rows.extend(dsh_web::live(own));
-    rows.extend(vibe::live(own));
-    rows.extend(agy::live(own));
+    for src in sources() {
+        rows.extend(src.scan(own));
+    }
     rows
 }
 
@@ -340,7 +601,7 @@ pub fn find(key: &str, own: &Own, aliases: Option<&Aliases>) -> Option<Live> {
     find_among(key, &live(own), aliases)
 }
 
-/// As find, among dsh web's and Vibe's sessions too.
+/// As find, among external session providers too.
 pub fn find_any(key: &str, own: &Own, aliases: Option<&Aliases>) -> Option<Live> {
     find_among(key, &all(own), aliases)
 }
@@ -361,8 +622,8 @@ fn find_in(key: &str, rows: &[Live]) -> Option<Live> {
         &|s| {
             s.pid.to_string() == key
                 || s.moved() && s.origin_pid.to_string() == key
-                || !key.is_empty() && as_text(&s.rec["vibe"]["holder"]) == key
-                || !key.is_empty() && as_text(&s.rec["agy"]["holder"]) == key
+                || !key.is_empty()
+                    && source_for(s).and_then(|src| src.holder_pid(s)).is_some_and(|p| p.to_string() == key)
         },
         &|s| s.ids().iter().any(|i| i.starts_with(key)),
         &|s| s.name.to_lowercase().contains(&low),
@@ -614,23 +875,49 @@ pub fn forget_screen(pid: i64) {
 /// Whether the user's list leaves a session out: seimei's own and parked terminals.
 /// seimei's records tell its own. A session in a terminal or a background job is the user's whatever its name, as one seimei released keeps its name.
 /// The name only tells the sessions another seimei drives (a dev server's), which this one has no records of.
-fn hidden(s: &Live, own: &Own) -> bool {
+pub fn hidden(s: &Live, own: &Own) -> bool {
     if parked_job(&s.rec).is_some() || s.ids().iter().any(|i| own.contains_key(*i)) {
         return true;
     }
     s.rec["entrypoint"] != "cli" && OURS.is_match(&s.name)
 }
 
-/// The user's running sessions for the page, then the ones open in dsh web and Vibe: seimei's and parked terminals left out.
+/// What `Watcher::follow` polls for one listed session to detect new steps.
+#[derive(Clone)]
+pub(crate) enum FollowTarget {
+    File { pid: i64, path: PathBuf },
+    External { pid: i64, kind: &'static str, row: Box<Live> },
+}
+
+impl FollowTarget {
+    fn fingerprint(&self, tick: u64) -> Option<(i64, u64)> {
+        match self {
+            FollowTarget::File { pid, path } => Some((*pid, file_stamp(path))),
+            FollowTarget::External { pid, kind, row } => {
+                let fp = source_for_kind(kind)?.fingerprint(row, tick)?;
+                Some((*pid, fp))
+            }
+        }
+    }
+}
+
+/// The user's running sessions for the page, plus those from external providers: seimei's and parked terminals left out.
 pub fn listing(own: &Own) -> Vec<Value> {
+    listing_with_targets(own).0
+}
+
+/// `listing`, along with the follow targets for every listed session (default harness and external providers alike).
+fn listing_with_targets(own: &Own) -> (Vec<Value>, Vec<FollowTarget>) {
     let home = home().display().to_string();
     let mut out = vec![];
+    let mut targets = vec![];
     for s in live(own) {
         let rec = &s.rec;
         if hidden(&s, own) {
             continue;
         }
-        let b = transcript_of(rec).and_then(|p| brief(&p).ok()).unwrap_or_else(|| json!({}));
+        let path = transcript_of(rec);
+        let b = path.as_deref().and_then(|p| brief(p).ok()).unwrap_or_else(|| json!({}));
         let ask = if b["ask"].is_null() { screen_ask(rec, s.screen_pid()) } else { Some(b["ask"].clone()) };
         let first =
             ask.as_ref().and_then(|a| a["questions"].as_array().filter(|q| !q.is_empty()).map(|q| q[0].clone()));
@@ -643,6 +930,8 @@ pub fn listing(own: &Own) -> Vec<Value> {
         };
         let model = b["model"].as_str().map(|m| m.strip_prefix("claude-").unwrap_or(m)).filter(|m| !m.is_empty());
         let waiting = rec["waitingFor"].as_str();
+        let watch = path.unwrap_or_else(|| harness::transcript_path(&s.session_id, &s.cwd));
+        targets.push(FollowTarget::File { pid: s.pid, path: watch });
         out.push(json!({"pid": s.pid, "name": s.name, "session_id": s.session_id,
             "status": rec["status"].as_str().unwrap_or("?"), "waiting_for": rec["waitingFor"],
             "waiting_text": waiting_text(waiting), "since": s.since, "active": s.active, "cwd": s.cwd, "kind": s.kind,
@@ -656,12 +945,18 @@ pub fn listing(own: &Own) -> Vec<Value> {
             // The process whose window shows it: its own, or a parked terminal's.
             "screen": s.screen_pid(), "proc_start": rec["procStart"], "reach": terminal::reachable(s.screen_pid())}));
     }
-    for s in dsh_web::live(own).into_iter().chain(vibe::live(own)).chain(agy::live(own)) {
-        let project =
-            if s.cwd.is_empty() || s.cwd == home { Value::Null } else { json!(project_of(&format!("{}/x", s.cwd))) };
-        out.push(outside_row(&s, project));
+    for src in sources() {
+        for s in src.scan(own) {
+            let project = if s.cwd.is_empty() || s.cwd == home {
+                Value::Null
+            } else {
+                json!(project_of(&format!("{}/x", s.cwd)))
+            };
+            out.push(outside_row(&s, project));
+            targets.push(FollowTarget::External { pid: s.pid, kind: src.kind(), row: Box::new(s) });
+        }
     }
-    out
+    (out, targets)
 }
 
 /// A row of the page's session list for a session open in another app, with the fields a transcript's row has: the page and the app show both alike.
@@ -686,13 +981,7 @@ pub fn outside_row(s: &Live, project: Value) -> Value {
         Some(_) => format!("Waiting for an answer in {app}"),
         None => String::new(),
     };
-    let inbox = if s.in_vibe() {
-        s.rec["vibe"]["inbox"].clone()
-    } else if s.in_agy() {
-        s.rec["agy"]["inbox"].clone()
-    } else {
-        s.rec["dsh"]["inbox"].clone()
-    };
+    let inbox = source_for(s).map_or(Value::Null, |src| src.inbox_path(s));
     json!({"pid": s.pid, "name": s.name, "session_id": s.session_id, "status": status, "waiting_for": waiting,
         "waiting_text": waiting_text, "since": s.since, "active": s.active, "cwd": s.cwd, "kind": s.kind,
         "question": !ask.is_null(), "ask": if ask.is_null() { Value::Null } else { first },
@@ -734,7 +1023,7 @@ impl SessionEvents {
         let test = std::env::var_os("SEIMEI_TEST_SESSIONS").is_some_and(|v| !v.is_empty());
         // External app sessions have their own stores: what they run into is not scanned here.
         let rows: Vec<&Value> = (rows.iter())
-            .filter(|r| r["kind"] != dsh_web::KIND && r["kind"] != vibe::KIND && r["kind"] != agy::KIND)
+            .filter(|r| source_for_kind(r["kind"].as_str().unwrap_or("")).is_none())
             .filter(|r| {
                 test || !Path::new(r["cwd"].as_str().filter(|c| !c.is_empty()).unwrap_or("/")).starts_with(&jobs)
             })
@@ -900,24 +1189,73 @@ pub struct Watcher {
     pool: Arc<Pool>,
     list: Mutex<Vec<Value>>,
     happenings: Mutex<SessionEvents>,
-    /// Each listed session's transcript, as of the last scan: follow watches these.
-    transcripts: Mutex<Vec<(i64, PathBuf)>>,
+    /// Each listed session's follow target as of the last scan: follow watches these.
+    targets: Mutex<Vec<FollowTarget>>,
+    /// Wakes `run` and `follow` immediately after a send or answer lands on a session.
+    nudge: Notify,
 }
 
-/// How often follow looks at the transcripts: a page shows a session's new step within about this long.
+/// How often follow checks for new session steps: a page shows a new step within about this long.
 const FOLLOW: Duration = Duration::from_millis(250);
 
-/// The sessions whose transcript grew since the last look; sizes becomes what each is now.
-/// A transcript seen for the first time has not grown.
-fn grown(sizes: &mut HashMap<i64, u64>, now: &[(i64, u64)]) -> Vec<i64> {
-    let out = now.iter().filter(|(pid, len)| sizes.get(pid).is_some_and(|l| l != len)).map(|(pid, _)| *pid).collect();
-    *sizes = now.iter().copied().collect();
+/// The sessions whose fingerprint changed since the last look; stamps becomes what each is now.
+/// A session seen for the first time has not changed; a listed session whose file appears later (0 -> nonzero) has.
+fn grown(stamps: &mut HashMap<i64, u64>, now: &[(i64, u64)]) -> Vec<i64> {
+    let out =
+        now.iter().filter(|(pid, fp)| stamps.get(pid).is_some_and(|old| old != fp)).map(|(pid, _)| *pid).collect();
+    *stamps = now.iter().copied().collect();
     out
+}
+
+/// Compute fingerprints for all current follow targets on a blocking thread.
+fn probe_targets(targets: &[FollowTarget], tick: u64) -> Vec<(i64, u64)> {
+    targets.iter().filter_map(|t| t.fingerprint(tick)).collect()
+}
+
+fn list_sig(rows: &[Value]) -> Vec<Value> {
+    rows.iter()
+        .map(|r| {
+            let active = if r["status"] == "busy" {
+                json!(true)
+            } else {
+                json!(r["active"].as_f64().unwrap_or(0.0).round() as i64)
+            };
+            json!([
+                r["pid"],
+                r["name"],
+                r["session_id"],
+                r["status"],
+                r["waiting_for"],
+                r["since"],
+                r["question"],
+                r["ask_detail"]["tool_id"],
+                r["project"],
+                r["line"],
+                r["context"],
+                r["doing"]["tool_id"],
+                r["reach"],
+                active,
+                r["archived"]
+            ])
+        })
+        .collect()
 }
 
 impl Watcher {
     pub fn new(events: Arc<EventLog>, pool: Arc<Pool>) -> Watcher {
-        Watcher { events, pool, list: Mutex::default(), happenings: Mutex::default(), transcripts: Mutex::default() }
+        Watcher {
+            events,
+            pool,
+            list: Mutex::default(),
+            happenings: Mutex::default(),
+            targets: Mutex::default(),
+            nudge: Notify::new(),
+        }
+    }
+
+    /// Ask the watcher and follower to check right away (e.g. after sending a message or answering a question).
+    pub fn nudge(&self) {
+        self.nudge.notify_waiters();
     }
 
     pub fn snapshot(&self) -> Value {
@@ -942,22 +1280,17 @@ impl Watcher {
         Ok(())
     }
 
-    /// Rescans the registry every few seconds, for good.
+    /// Rescans the registry and external providers every few seconds, for good.
     pub async fn run(self: Arc<Self>) {
         let mut sig: Option<Vec<Value>> = None;
         loop {
             let me = self.clone();
             let scanned = tokio::task::spawn_blocking(move || {
                 let own = me.pool.own_sessions();
-                let mut rows = listing(&own);
+                let (mut rows, targets) = listing_with_targets(&own);
                 let lines = me.happenings.lock().unwrap().scan(&rows);
                 me.mark(&mut rows);
-                let listed: Vec<(i64, PathBuf)> = live(&own)
-                    .into_iter()
-                    .filter(|s| rows.iter().any(|r| r["pid"] == json!(s.pid)))
-                    .filter_map(|s| Some((s.pid, transcript_of(&s.rec)?)))
-                    .collect();
-                *me.transcripts.lock().unwrap() = listed;
+                *me.targets.lock().unwrap() = targets;
                 (rows, lines)
             })
             .await;
@@ -966,31 +1299,7 @@ impl Watcher {
                     for (line, urgent, key) in lines {
                         self.pool.notify(&line, urgent, key.as_deref());
                     }
-                    let new: Vec<Value> = rows
-                        .iter()
-                        .map(|r| {
-                            let active = if r["status"] == "busy" {
-                                json!(true)
-                            } else {
-                                json!(r["active"].as_f64().unwrap_or(0.0).round() as i64)
-                            };
-                            json!([
-                                r["pid"],
-                                r["name"],
-                                r["status"],
-                                r["waiting_for"],
-                                r["since"],
-                                r["question"],
-                                r["project"],
-                                r["line"],
-                                r["context"],
-                                r["doing"]["tool_id"],
-                                r["reach"],
-                                active,
-                                r["archived"]
-                            ])
-                        })
-                        .collect();
+                    let new = list_sig(&rows);
                     if sig.as_ref() != Some(&new) {
                         sig = Some(new);
                         crate::boot::seen(self.pool.state(), &rows);
@@ -1000,30 +1309,38 @@ impl Watcher {
                 }
                 Err(e) => eprintln!("seimei: session scan failed: {e}"),
             }
-            let wait = if self.events.has_subscribers() {
-                Duration::from_secs(4)
-            } else {
-                Duration::from_secs(12)
-            };
+            let wait = if self.events.has_subscribers() { Duration::from_secs(4) } else { Duration::from_secs(12) };
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = self.events.wait_subscriber(), if wait > Duration::from_secs(4) => {}
+                _ = self.nudge.notified() => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
             }
         }
     }
 
-    /// Tells the pages when a session's transcript grows ({"type": "s", "pid": ...}), so an open one reads on at once.
+    /// Tells the pages when any listed session changes ({"type": "s", "pid": ...}), so an open one reads on at once.
     pub async fn follow(self: Arc<Self>) {
-        let mut sizes = HashMap::new();
+        let mut stamps = HashMap::new();
+        let mut tick: u64 = 0;
         loop {
             if !self.events.has_subscribers() {
                 self.events.wait_subscriber().await;
             }
-            tokio::time::sleep(FOLLOW).await;
-            let paths = self.transcripts.lock().unwrap().clone();
-            let now: Vec<(i64, u64)> =
-                paths.iter().filter_map(|(pid, p)| Some((*pid, std::fs::metadata(p).ok()?.len()))).collect();
-            for pid in grown(&mut sizes, &now) {
+            tokio::select! {
+                _ = tokio::time::sleep(FOLLOW) => {}
+                _ = self.nudge.notified() => {}
+            }
+            let targets = self.targets.lock().unwrap().clone();
+            if targets.is_empty() {
+                stamps.clear();
+                continue;
+            }
+            let cur = tick;
+            tick = tick.wrapping_add(1);
+            let now = tokio::task::spawn_blocking(move || probe_targets(&targets, cur)).await.unwrap_or_default();
+            for pid in grown(&mut stamps, &now) {
                 self.events.flash(json!({"type": "s", "pid": pid}));
             }
         }
@@ -1259,5 +1576,102 @@ mod tests {
         assert_eq!(ago(t - 190.0), "3 min ago");
         assert_eq!(ago(t - 7300.0), "2 h ago");
         assert_eq!(ago(t + 30.0), "0s ago", "a clock ahead reads as now");
+    }
+
+    #[test]
+    fn session_sources_have_distinct_kinds_and_key_bands() {
+        let srcs = sources();
+        let kinds: Vec<&str> = srcs.iter().map(|s| s.kind()).collect();
+        assert_eq!(kinds, ["dsh", "vibe", "agy"]);
+        let keys = [dsh_web::key("s1"), vibe::key("s1"), agy::key("s1")];
+        for (src, pid) in srcs.iter().zip(keys) {
+            assert_eq!(source_for_kind(src.kind()).map(|s| s.kind()), Some(src.kind()));
+            assert_eq!(source_for_pid(pid).map(|s| s.kind()), Some(src.kind()));
+            let mut row = session("demo", "s1");
+            row.pid = pid;
+            row.kind = src.kind().to_string();
+            row.rec = json!({src.kind(): {}});
+            assert_eq!(source_for(&row).map(|s| s.kind()), Some(src.kind()));
+            assert!(row.is_external());
+        }
+        assert!(source_for_kind("unknown").is_none());
+        assert!(source_for_pid(4242).is_none());
+        assert!(source_for(&session("demo", "s1")).is_none());
+    }
+
+    #[test]
+    fn probe_targets_wakes_on_new_transcript_and_external_sources() {
+        let dir = std::env::temp_dir().join(format!("seimei-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Default-harness transcript that does not exist on the first probe.
+        let file = dir.join("new.jsonl");
+
+        // Antigravity target backed by transcript.jsonl and transcript_full.jsonl.
+        let agy_compact = dir.join("transcript.jsonl");
+        let agy_full = dir.join("transcript_full.jsonl");
+        std::fs::write(&agy_compact, "{}\n").unwrap();
+        let mut agy_row = session("agy", "a1");
+        agy_row.pid = agy::key("a1");
+        agy_row.kind = "agy".into();
+        agy_row.rec = json!({"agy": {"transcript": agy_compact}});
+
+        // Vibe target backed by CURRENT + journal/.
+        let vibe_dir = dir.join("vibe-s1");
+        std::fs::create_dir_all(vibe_dir.join("journal")).unwrap();
+        std::fs::write(vibe_dir.join("CURRENT"), "g1\n").unwrap();
+        let mut vibe_row = session("vibe", "v1");
+        vibe_row.pid = vibe::key("v1");
+        vibe_row.kind = "vibe".into();
+        vibe_row.rec = json!({"vibe": {"dir": vibe_dir}});
+
+        // dsh target backed by its session directory.
+        let dsh_dir = dir.join("dsh-s1");
+        std::fs::create_dir_all(&dsh_dir).unwrap();
+        std::fs::write(dsh_dir.join("events.jsonl"), "{}\n").unwrap();
+        let mut dsh_row = session("dsh", "d1");
+        dsh_row.pid = dsh_web::key("d1");
+        dsh_row.kind = "dsh".into();
+        dsh_row.rec = json!({"dsh": {"dir": dsh_dir, "port": 0, "token": "", "session": "d1"}});
+
+        let targets = vec![
+            FollowTarget::File { pid: 100, path: file.clone() },
+            FollowTarget::External { pid: agy_row.pid, kind: "agy", row: Box::new(agy_row.clone()) },
+            FollowTarget::External { pid: vibe_row.pid, kind: "vibe", row: Box::new(vibe_row.clone()) },
+            FollowTarget::External { pid: dsh_row.pid, kind: "dsh", row: Box::new(dsh_row.clone()) },
+        ];
+
+        let mut prev = HashMap::new();
+        let first = probe_targets(&targets, 1);
+        assert!(grown(&mut prev, &first).is_empty(), "baseline snapshot records initial stamps");
+        assert!(grown(&mut prev, &probe_targets(&targets, 2)).is_empty(), "unchanged targets stay quiet");
+
+        // Creating the missing transcript and changing each provider's files wakes all four.
+        std::fs::write(&file, "{\"type\":\"user\"}\n").unwrap();
+        std::fs::write(&agy_full, "{\"step_index\":0}\n").unwrap();
+        std::fs::write(vibe_dir.join("journal/0001.jsonl"), "{\"type\":\"delta\"}\n").unwrap();
+        std::fs::write(dsh_dir.join("events.jsonl"), "{}\n{\"seq\":2}\n").unwrap();
+
+        let mut woke = grown(&mut prev, &probe_targets(&targets, 3));
+        woke.sort();
+        let mut want = vec![100, agy_row.pid, vibe_row.pid, dsh_row.pid];
+        want.sort();
+        assert_eq!(woke, want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sig_changes_when_session_id_or_question_id_changes() {
+        let base = vec![json!({
+            "pid": 10, "name": "work", "status": "waiting", "line": "hi",
+            "ask": "ok?", "ask_detail": {"tool_id": "t1"}, "session_id": "s1"
+        })];
+        let mut renamed_sid = base.clone();
+        renamed_sid[0]["session_id"] = json!("s2");
+        let mut next_ask = base.clone();
+        next_ask[0]["ask_detail"]["tool_id"] = json!("t2");
+        assert_ne!(list_sig(&base), list_sig(&renamed_sid));
+        assert_ne!(list_sig(&base), list_sig(&next_ask));
     }
 }
