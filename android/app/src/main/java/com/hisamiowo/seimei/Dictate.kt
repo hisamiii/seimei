@@ -44,7 +44,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -137,20 +136,20 @@ fun DraftField(
         },
         enabled = enabled,
         maxLines = maxLines,
-        textStyle = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, color = x.text),
+        textStyle = MaterialTheme.typography.bodyLarge.copy(color = x.text),
         cursorBrush = SolidColor(cs.primary),
         visualTransformation = Tint(tint, cs.primary.copy(alpha = .22f)),
         modifier = modifier.then(if (focus != null) Modifier.focusRequester(focus) else Modifier).semantics { contentDescription = hint },
         decorationBox = { field ->
             Box {
-                if (text.isEmpty()) Text(hint, fontSize = 15.sp, lineHeight = 22.sp, color = x.text3, maxLines = 1)
+                if (text.isEmpty()) Text(hint, style = MaterialTheme.typography.bodyLarge, color = x.text3, maxLines = 1)
                 field()
             }
         },
     )
 }
 
-/** The trailing mic in the field, a spinner while seimei transcribes; hidden without a key on the server. */
+/** The trailing mic in the field, an M3E loader while seimei transcribes; hidden without a key on the server. */
 @Composable
 fun MicSlot(d: Dictation, target: String, enabled: Boolean, hint: () -> JSONObject) {
     val ctx = LocalContext.current
@@ -159,7 +158,7 @@ fun MicSlot(d: Dictation, target: String, enabled: Boolean, hint: () -> JSONObje
     }
     Box(Modifier.padding(end = 4.dp, bottom = 2.dp).size(48.dp), contentAlignment = Alignment.Center) {
         if (d.state == Dictation.State.TRANSCRIBING && d.target == target) {
-            CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = "Transcribing" }, strokeWidth = 2.dp)
+            Loader(24.dp, contained = false, modifier = Modifier.semantics { contentDescription = "Transcribing" })
         } else {
             IconButton({
                 if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) d.start(target, hint())
@@ -211,7 +210,7 @@ private fun LiveText(d: Dictation, draft: String) {
     LaunchedEffect(scroll) { snapshotFlow { scroll.maxValue }.collect { scroll.scrollTo(it) } }
     val texts = d.results.toList()
     val inlineContent = remember(cs.primary) {
-        mapOf("dots" to InlineTextContent(Placeholder(24.sp, 15.sp, PlaceholderVerticalAlign.TextCenter)) { WaitingDots(cs.primary) })
+        mapOf("dots" to InlineTextContent(Placeholder(24.sp, 16.sp, PlaceholderVerticalAlign.TextCenter)) { WaitingDots(cs.primary) })
     }
     val text = buildAnnotatedString {
         append(draft)
@@ -226,7 +225,7 @@ private fun LiveText(d: Dictation, draft: String) {
         }
     }
     Text(text, Modifier.fillMaxWidth().heightIn(max = 154.dp).verticalScroll(scroll).padding(start = 20.dp, end = 20.dp, top = 14.dp),
-        fontSize = 15.sp, lineHeight = 22.sp, color = LocalTokens.current.text, inlineContent = inlineContent)
+        style = MaterialTheme.typography.bodyLarge, color = LocalTokens.current.text, inlineContent = inlineContent)
 }
 
 @Composable
@@ -234,7 +233,7 @@ private fun RecordingRow(d: Dictation) {
     val cs = MaterialTheme.colorScheme
     val x = LocalTokens.current
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(d::drop, Modifier.size(44.dp)) { Icon(Icons.close, "Drop the recording", Modifier.size(18.dp), tint = x.text3) }
+        IconButton(d::drop, Modifier.size(48.dp)) { Icon(Icons.close, "Drop the recording", Modifier.size(18.dp), tint = x.text3) }
         Canvas(Modifier.weight(1f).height(32.dp)) {
             val ls = d.levels
             if (ls.isEmpty()) return@Canvas
@@ -249,10 +248,11 @@ private fun RecordingRow(d: Dictation) {
             }
         }
         Spacer(Modifier.width(8.dp))
-        Text("%d:%02d".format(d.seconds / 60, d.seconds % 60), fontSize = 13.sp, color = x.text2,
+        Text("%d:%02d".format(d.seconds / 60, d.seconds % 60),
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = x.text2,
             modifier = Modifier.semantics { contentDescription = "Recording, ${d.seconds} seconds" })
         Spacer(Modifier.width(8.dp))
-        Box(Modifier.size(44.dp).clip(RoundedCornerShape(16.dp)).background(cs.primary)
+        Box(Modifier.size(48.dp).clip(RoundedCornerShape(16.dp)).background(cs.primary)
             .clickable(onClickLabel = "Stop and transcribe", onClick = d::stop).semantics { contentDescription = "Stop and transcribe" },
             contentAlignment = Alignment.Center) {
             Box(Modifier.size(14.dp).clip(RoundedCornerShape(4.dp)).background(cs.onPrimary))

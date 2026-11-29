@@ -84,8 +84,9 @@ fun ThreadsTab(vm: Seimei) {
             if (rows.isEmpty()) continue
             item("h-$title") { GroupTitle(title, if (color == 0) MAUVE else LocalExtraText3) }
             itemsIndexed(rows, key = { _, it -> "t-${it.id}" }) { i, a ->
-                val row = @Composable { AgentRow(a, now, shape = segment(i, rows.size)) { vm.open(a) } }
-                if (a.state == "idle") SwipeToArchive(a, vm, row) else row()
+                val shape = segment(i, rows.size)
+                if (a.state == "idle") SwipeToArchive(a, vm, shape) { AgentRow(a, now, shape = shape, gap = false) { vm.open(a) } }
+                else AgentRow(a, now, shape = shape) { vm.open(a) }
             }
         }
         if (vm.threadsArchived > 0) item("archived") {
@@ -113,7 +114,8 @@ private fun ThreadArchive(vm: Seimei, now: Long) {
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(close, Modifier.size(48.dp)) { Icon(Icons.back, "Back to side threads", Modifier.size(22.dp)) }
                 Text("Archived", Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.Medium)
-                Text(if (q.isEmpty()) "${all.size}" else "${hits.size} of ${all.size}", fontSize = 13.sp, color = LocalExtra.current.text3,
+                Text(if (q.isEmpty()) "${all.size}" else "${hits.size} of ${all.size}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"), color = LocalExtra.current.text3,
                     modifier = Modifier.padding(end = 8.dp))
             }
         }
@@ -126,9 +128,12 @@ private fun ThreadArchive(vm: Seimei, now: Long) {
         }
         if (hits.isEmpty()) item("none") {
             Text(if (q.isEmpty()) "Nothing archived. Quiet ones move here after a day." else "No matches",
-                Modifier.fillMaxWidth().padding(32.dp), color = LocalExtra.current.text3, fontSize = 14.sp, textAlign = TextAlign.Center)
+                Modifier.fillMaxWidth().padding(32.dp), color = LocalExtra.current.text3, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
         }
-        itemsIndexed(hits, key = { _, it -> "ta-${it.id}" }) { _, a -> SwipeToArchive(a, vm) { AgentRow(a, now, q) { vm.open(a) } } }
+        itemsIndexed(hits, key = { _, it -> "ta-${it.id}" }) { i, a ->
+            val shape = segment(i, hits.size)
+            SwipeToArchive(a, vm, shape) { AgentRow(a, now, q, shape = shape, gap = false) { vm.open(a) } }
+        }
     }
 }
 
@@ -169,7 +174,7 @@ fun SendSheet(vm: Seimei, pg: Page, done: () -> Unit) {
     Sheet(done, "Send to seimei") {
         TextField(text, { text = it }, Modifier.fillMaxWidth().heightIn(min = 140.dp), enabled = ready,
             placeholder = { Text(if (ready) "What seimei should know" else "Writing a summary…") },
-            textStyle = TextStyle(fontSize = 15.sp, lineHeight = 22.sp), shape = RoundedCornerShape(16.dp), colors = fieldColors(),
+            textStyle = MaterialTheme.typography.bodyLarge, shape = RoundedCornerShape(16.dp), colors = fieldColors(),
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences))
         error?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
         SheetButtons("Send", ready && !busy && text.isNotBlank(), done) {
@@ -260,7 +265,7 @@ private fun ShikigamiSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> U
             Label(label)
             TextField(value, set, Modifier.fillMaxWidth(), singleLine = lines == 1, minLines = lines,
                 placeholder = if (hint.isEmpty()) null else ({ Text(hint) }),
-                textStyle = TextStyle(fontSize = if (mono) 14.sp else 15.sp, fontFamily = if (mono) FontFamily.Monospace else null),
+                textStyle = if (mono) MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace) else MaterialTheme.typography.bodyLarge,
                 shape = RoundedCornerShape(16.dp), colors = fieldColors())
         }
         field("Name", name, { name = it })

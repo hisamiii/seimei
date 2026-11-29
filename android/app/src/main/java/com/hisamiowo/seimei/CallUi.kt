@@ -87,10 +87,12 @@ fun CallBar(vm: Seimei, c: VoiceCall) {
                     drawRoundRect(barColor, Offset(left, (size.height - h) / 2f), Size(barW, h), rad)
                 }
             }
-            Text("%d:%02d".format(c.seconds / 60, c.seconds % 60), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = x.text2)
+            Text("%d:%02d".format(c.seconds / 60, c.seconds % 60),
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Medium, color = x.text2)
         }
         Round(x.tonal, "Speed ${Voice.speedText(vm.voiceSpeed)}", vm::nextSpeed) {
-            Text(Voice.speedText(vm.voiceSpeed), fontSize = 14.sp, fontWeight = FontWeight.Medium, color = x.onTonal)
+            Text(Voice.speedText(vm.voiceSpeed), style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), color = x.onTonal)
         }
         Round(x.error, "Hang up", c::hangUp) { Icon(Icons.hangUp, null, Modifier.size(30.dp, 23.3.dp), tint = cs.surface) }
     }
