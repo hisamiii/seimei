@@ -174,7 +174,10 @@ impl App {
         }
         let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
         let usage = Arc::new(Usage::new(state, Some(events.clone())));
-        let cost = Arc::new(Cost::new(&seimei_core::workers::harness::projects_dir()));
+        let cost = Arc::new(Cost::with_cache(
+            &seimei_core::workers::harness::projects_dir(),
+            state.join("cost-cache.json"),
+        ));
         let approvals = Arc::new(Approvals::new(events.clone()));
         let audit = Arc::new(Audit::new(state));
         let parts = workers::Parts {
