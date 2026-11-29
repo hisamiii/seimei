@@ -80,8 +80,8 @@
   font-size: 14px; line-height: 22px;
   transition: border-radius var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-ms) var(--effects);
 }
-.wcard.approval .choices.m3x-seg .choice:first-child { border-radius: var(--shape-lg-inc) var(--shape-lg-inc) var(--shape-xs) var(--shape-xs); }
-.wcard.approval .choices.m3x-seg .choice:last-child { border-radius: var(--shape-xs) var(--shape-xs) var(--shape-lg-inc) var(--shape-lg-inc); }
+.wcard.approval .choices.m3x-seg .choice:first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
+.wcard.approval .choices.m3x-seg .choice:last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
 .wcard.approval .choices.m3x-seg .choice code { background: var(--container-highest); }
 .wcard.approval .choices.m3x-seg .choice:active { border-radius: var(--shape-lg); }
 /* The rule that lets the agent run anything wears the warning container and an icon, not just orange words at the end */
@@ -117,7 +117,7 @@
 /* Foot: a full-width button group, the main action largest and on the thumb side */
 .wcard.approval .foot { margin: 4px 0 0; gap: 8px; min-height: 0; }
 .wcard.approval:not(.settled) .foot .left { display: none; } /* the buttons say it waits; settled cards keep their result line */
-.wcard.approval .foot .btn { min-height: 52px; padding: 0 18px; border-radius: var(--shape-full); font-size: 15px; font-weight: 500; white-space: nowrap; }
+.wcard.approval .foot .btn { min-height: 52px; padding: 0 18px; border-radius: 26px; font-size: 15px; font-weight: 500; white-space: nowrap; }
 .wcard.approval .foot .btn.icon { flex: none; width: 52px; height: 52px; border-radius: var(--shape-lg); background: var(--container-high); color: var(--text-2); }
 .wcard.approval .foot .btn.tonal { flex: 1 1 auto; }
 .wcard.approval .foot .btn.filled { flex: 1.4 1 auto; font-weight: var(--w-emph); }
@@ -254,7 +254,7 @@
 #usage .uscope button:last-child { border-radius: var(--shape-sm) 18px 18px var(--shape-sm); }
 #usage .uscope button:active { border-radius: var(--shape-md); }
 #usage .uscope button.on {
-  background: var(--tonal); color: var(--on-tonal);
+  background: var(--primary); color: var(--on-primary);
   border-radius: 18px; font-weight: var(--w-emph);
 }
 
@@ -267,6 +267,7 @@
     margin var(--spring-fast-ms) var(--spring-fast),
     background-color var(--effects-ms) var(--effects);
 }
+#usage .useg > button:focus-visible { outline-offset: -3px; }
 #usage .ugrp > .useg:first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
 #usage .ugrp > .useg:last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
 #usage .ugrp > .useg.open { border-radius: var(--shape-lg-inc); margin: 6px 0; }
@@ -380,7 +381,7 @@
   content: ""; position: absolute; inset: 0; clip-path: var(--me); background: var(--container-high);
 }
 #usage .ustile.sh.work { color: var(--on-primary-container); }
-#usage .ustile.sh.work::before { background: var(--primary-container); animation: tile-work 9s linear infinite; }
+#usage .ustile.sh.work::before { background: var(--primary-container); animation: tile-work 9s linear infinite; animation-delay: inherit; }
 #usage .ustile.sh.ask { color: var(--on-warn); }
 #usage .ustile.sh.ask::before { background: var(--warn); }
 html.doc-hidden #usage .ustile.sh.work::before { animation-play-state: paused; }
@@ -455,7 +456,7 @@ html.doc-hidden #usage .ustile.sh.work::before { animation-play-state: paused; }
 #usage .usactions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 #usage .ubtn-tonal {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-height: 48px; padding: 0 18px; border: 0; border-radius: var(--shape-full);
+  min-height: 48px; padding: 0 18px; border: 0; border-radius: 24px;
   background: var(--tonal); color: var(--on-tonal); font: 500 14px/20px var(--sans);
   transition:
     border-radius var(--spring-fast-ms) var(--spring-fast),
@@ -714,6 +715,8 @@ body.offline .hello, body.offline #fp-card { display: none; }
 .tall small { font-size: 14px; line-height: 20px; opacity: .75; }
 .tall svg { flex: none; width: 24px; }
 .tall.quiet { background: var(--container); color: var(--text-2); margin-top: 12px; border-radius: var(--shape-lg-inc); }
+.prow .tc svg, .tall.quiet svg { transition: transform .2s var(--ease); }
+.prow.open .tc svg, .tall.quiet.open svg { transform: rotate(180deg); }
 
 /* All tasks: one segmented list. Project rows and an open project's items share its edges; items are set in by their text only. */
 .prow { display: flex; align-items: center; gap: 16px; width: 100%; min-height: 64px; padding: 12px 16px; border: 0; color: var(--text); text-align: left; font: inherit; }
@@ -793,9 +796,9 @@ body.offline .hello, body.offline #fp-card { display: none; }
 .wcard.asking .body { font-size: 14px; line-height: 20px; color: var(--on-warn-container); }
 .wcard.asking .body p { margin: 0; }
 .wcard.asking .settle { color: var(--on-warn-container); opacity: .8; }
-.wcard.asking .settle:hover { color: var(--on-warn-container); opacity: 1; background: color-mix(in srgb, var(--warn) 16%, transparent); }
+@media (hover: hover) { .wcard.asking .settle:hover { color: var(--on-warn-container); opacity: 1; background: color-mix(in srgb, var(--warn) 16%, transparent); } }
 .wcard.asking .foot { display: flex; gap: 8px; margin: 4px 0 0; }
-.wcard.asking .foot .btn { flex: 1; min-width: 0; min-height: 48px; border-radius: var(--shape-full); font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wcard.asking .foot .btn { flex: 1; min-width: 0; min-height: 48px; border-radius: 24px; font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wcard.asking .foot .btn.tonal { background: color-mix(in srgb, var(--warn) 16%, var(--warn-container)); color: var(--on-warn-container); }
 .wcard.asking .foot .btn.filled { flex: 1.4; background: var(--warn); color: var(--on-warn); font-weight: var(--w-emph); }
 
@@ -805,7 +808,7 @@ body.offline .hello, body.offline #fp-card { display: none; }
 
 /* ---------- Shikigami and session page ---------- */
 .spage { padding-bottom: 0; }
-.stl { background: var(--surface-low); border-radius: var(--shape-xl) var(--shape-xl) 0 0; padding: 12px 16px 36px; }
+.stl { background: var(--surface-low); border-radius: var(--shape-xl) var(--shape-xl) 0 0; clip-path: inset(0 round var(--shape-xl) var(--shape-xl) 0 0); padding: 12px 16px 36px; }
 .sfoot {
   position: relative; z-index: 1; max-width: none; margin: -24px 0 0; padding: 10px 12px max(12px, env(safe-area-inset-bottom));
   background: var(--container); border-radius: 24px 24px 0 0;
@@ -835,7 +838,7 @@ body.offline .hello, body.offline #fp-card { display: none; }
 .qnote { color: var(--on-warn-container); opacity: .85; font-size: 12px; line-height: 16px; }
 
 /* Stop on a working shikigami's page: the same square as in chat */
-#sstop, .scomposer .fab.tonal { border-radius: var(--shape-lg); }
+.scomposer .fab.tonal { border-radius: var(--shape-lg); }
 
 /* ---------- Agents: working is primary, not the project's tint ---------- */
 .tile.work { background: var(--primary-container); }
@@ -845,7 +848,7 @@ body.offline .hello, body.offline #fp-card { display: none; }
 .signin .mark { background: none; width: auto; height: auto; color: var(--primary); margin-bottom: 0; }
 .signin h1 { font-size: 28px; line-height: 36px; }
 .signin .sub { font-size: 14px; line-height: 20px; }
-.signin .btn { border-radius: var(--shape-full); font-size: 16px; font-weight: 500; }
+.signin .btn { border-radius: 28px; font-size: 16px; font-weight: 500; }
 .signin .btn.filled { font-weight: var(--w-emph); }
 .signin .field { border-radius: var(--shape-lg); background: var(--container); box-shadow: inset 0 0 0 1px var(--outline-variant); }
 .signin .field:focus-within { box-shadow: inset 0 0 0 2px var(--primary); }
@@ -913,18 +916,18 @@ body.offline .hello, body.offline #fp-card { display: none; }
 /* Phone app */
 .pblock { gap: 12px; padding: 16px 0 0; width: 100%; }
 .pacts { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
-.pacts .btn { flex: 1 1 160px; min-height: 48px; padding: 0 20px; border-radius: var(--shape-full); font-size: 14px; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; }
-.pblock .btn { min-height: 48px; padding: 0 24px; border-radius: var(--shape-full); font-size: 14px; font-weight: 500; display: inline-flex; align-items: center; }
+.pacts .btn { flex: 1 1 160px; min-height: 48px; padding: 0 20px; border-radius: 24px; font-size: 14px; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; }
+.pblock .btn { min-height: 48px; padding: 0 24px; border-radius: 24px; font-size: 14px; font-weight: 500; display: inline-flex; align-items: center; }
 .psec { margin: 24px 0 8px; padding: 0 16px; font-size: 14px; font-weight: var(--w-emph); color: var(--text-2); }
 .sheet .alist .prow { border: 0; padding: 10px 8px 10px 16px; min-height: 64px; background: var(--container-high); border-radius: var(--shape-xs); }
-.sheet .alist .prow:first-child { border-radius: var(--shape-lg-inc) var(--shape-lg-inc) var(--shape-xs) var(--shape-xs); }
-.sheet .alist .prow:last-child { border-radius: var(--shape-xs) var(--shape-xs) var(--shape-lg-inc) var(--shape-lg-inc); }
+.sheet .alist .prow:first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
+.sheet .alist .prow:last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
 .sheet .alist:has(.prow) { gap: 2px; }
 .ptext { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 2px; }
 .ptext b { font-size: 16px; line-height: 24px; font-weight: 500; }
 .ptext span { font-size: 14px; line-height: 20px; color: var(--text-3); }
 .ptext .pmeta { display: flex; flex-direction: column; gap: 1px; font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.prow .btn.text { min-height: 48px; padding: 0 16px; border-radius: var(--shape-full); }
+.prow .btn.text { min-height: 48px; padding: 0 16px; border-radius: 24px; }
 .prow .btn.text.danger { color: var(--error); }
 
 /* ---------- Menu ---------- */
@@ -973,12 +976,13 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 
 /* Contrast and touch-target fixes */
 
-/* 48 to touch: the lane tabs, event lines, Reply in chat, the fold, snackbar actions, menu and attach. */
+/* 48 to touch: the lane tabs, event lines, Reply in chat, the fold, snackbar actions, menu, attach and mic. */
 .ltab { height: 48px; }
+@media (orientation: landscape) and (max-height: 520px) { .ltab { height: 34px; } }
 .evline, .reply-btn { min-height: 48px; }
 .snack button { min-height: 48px; padding: 0 16px; border-radius: 24px; }
 .snack:has(button) { padding: 4px 4px 4px 16px; }
-.icon-btn, .field .attach { width: 48px; height: 48px; }
+.icon-btn, .field .attach, .field .mic { width: 48px; height: 48px; }
 /* Chips and the handoff keep their 40 look; their hit areas reach 48 past the clip of .sl */
 .sbar .handoff.sl { overflow: visible; }
 /* A block, not a flex row: in a flex row the dot separator loses its spaces and takes the 6 gap on each side */
@@ -991,6 +995,7 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 .sbar .handoff::after { inset: 0; }
 .sbar .handoff::before { content: ""; position: absolute; inset: -4px 0; }
 .field .attach { margin: 2px 0 2px 4px; }
+.field .mic { margin: 2px 2px 2px 0; }
 .tdots { gap: 0; }
 /* The swatches are 48 boxes around their 40 discs; the clip is forced since the inline background shorthand would reset it.
    The selected ring sits in the box: 2 clear, then 2 ring. */
@@ -1007,7 +1012,6 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 .note.warn { color: var(--text-2); }
 .meter, .meter.ok, .meter.warn { --tone: var(--text-2); }
 .meter.bad { --tone: var(--error); }
-.meter .bar-track::after { background: var(--outline-variant); }
 .ditem .ring-ico .t { stroke: var(--outline-variant); opacity: 1; }
 .ring-ico .f { stroke: var(--text-2); }
 .ditem[data-tone="warn"] .ring-ico .f { stroke: var(--warn); }
@@ -1057,7 +1061,7 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 .report .rbody code { font: 13px var(--mono); background: var(--container-high); border-radius: 6px; padding: .1em .35em; }
 
 /* The note button round and tonal like Deny */
-.wcard.approval .foot .btn.icon { border-radius: var(--shape-full); background: var(--tonal); color: var(--on-tonal); }
+.wcard.approval .foot .btn.icon { border-radius: 26px; background: var(--tonal); color: var(--on-tonal); }
 
 .usage-h { color: var(--text-2); }
 
@@ -1137,11 +1141,15 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 .agroup.ask > h2 + .agent { border-top-left-radius: var(--shape-xl); border-top-right-radius: var(--shape-xl); }
 .agroup.ask > .agent:last-child { border-bottom-left-radius: var(--shape-xl); border-bottom-right-radius: var(--shape-xl); }
 .agroup.ask .agent .top b { font: var(--title-m-emph); color: var(--on-warn-container); }
+.agroup > .agent:active,
+.agroup > .agent:last-child:active,
+.agroup.ask > .agent:active,
+.agroup.ask > .agent:last-child:active { border-radius: var(--shape-lg); }
 
 /* The decision on an approval card: Allow leads with its icon; under the finger it takes 12 corners and widens while Deny gives way.
    The buttons keep the showcase 52. */
 .wcard.approval .foot .btn.filled { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
-.wcard.approval .foot .btn { transition: border-radius var(--spring-fast-ms) var(--spring-fast), flex-grow var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast); }
+.wcard.approval .foot .btn { transition: border-radius var(--spring-fast-ms) var(--spring-fast), scale var(--spring-fast-ms) var(--spring-fast), flex-grow var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast); }
 .wcard.approval .foot .btn.morph:active { border-radius: var(--shape-md); }
 .wcard.approval .foot:has(.filled:active) .btn.filled { flex-grow: 1.9; }
 .wcard.approval .foot:has(.filled:active) .btn.tonal { flex-grow: .8; }
@@ -1206,17 +1214,23 @@ html.doc-hidden .working::before,
 html.doc-hidden .spinner,
 html.doc-hidden .tile.work svg,
 html.doc-hidden .field .live .wait i,
+html.doc-hidden .fab.stopping .square,
+html.doc-hidden .field .mic.busy .spin,
 html.doc-hidden .btn.busy::before { animation-play-state: paused; }
 
 /* Press: shape first (a corner step down), then a small squish toward the finger, both on the fast spatial spring.
    The nav pill widens inside its item; nothing at rest changes size. */
 .fab, .btn, .chip { transition: border-radius var(--spring-fast-ms) var(--spring-fast), scale var(--spring-fast-ms) var(--spring-fast), flex-grow var(--spring-fast-ms) var(--spring-fast), width var(--spring-fast-ms) var(--spring-fast); }
-.fab:active { border-radius: var(--shape-md); scale: .92; }
+.fab:active, #stop:active, .scomposer .fab.tonal:active { border-radius: var(--shape-md); }
+.fab:active { scale: .92; }
 .btn:active { scale: .96 1; }
+.wcard.asking .foot .btn.morph:active, .signin .btn.morph:active { border-radius: var(--shape-md); }
+.report .evline:active, .evline.failed:active { border-radius: var(--shape-lg); }
 .chip:active { border-radius: var(--shape-sm); scale: .96; }
 
 @media (prefers-reduced-motion: reduce) {
-  .tile.sh.work::before, .tr.k-run .prog.zero i, .tr.k-run .prog.ind i, .allclear .shape { animation: none; }
+  .tile.sh.work::before, .tr.k-run .prog.zero i, .tr.k-run .prog.ind i, .allclear .shape,
+  .fab.stopping .square, .field .mic.busy .spin, .call.run b, .field .live .wait i { animation: none; }
   .fab:active, .btn:active, .chip:active { scale: none; }
 }
 
@@ -1238,10 +1252,11 @@ a.btn { text-decoration: none; }
 .tall.quiet:has(+ .tgrp.board.held) { border-bottom-left-radius: var(--shape-xs); border-bottom-right-radius: var(--shape-xs); }
 .tgrp.board.held > :first-child { border-top-left-radius: var(--shape-xs); border-top-right-radius: var(--shape-xs); }
 /* The top bar on scroll (app.js lift): it fills with surface-container once its screen has moved off its rest */
-.bar, .ltabs { transition: background-color var(--effects-ms, 200ms) var(--effects, ease); }
+.bar, .ltabs { transition: background-color var(--effects-ms, 200ms) var(--effects, ease), box-shadow var(--effects-ms, 200ms) var(--effects, ease); }
 .log, .page { transition: border-radius var(--effects-ms, 200ms) var(--effects, ease); }
 body.lifted .bar, body.lifted[data-tab="chat"] .ltabs { background: var(--container); }
-body.lifted .log, body.lifted .page { border-radius: 0; }
+body.lifted:not([data-tab="chat"]) .bar, body.lifted[data-tab="chat"] .ltabs { box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--outline) 28%, transparent); }
+body.lifted .log, body.lifted .page { border-radius: 0; clip-path: none; }
 /* Jump to latest (chat.js) lives on the chat lanes only; its bottom is set above the composer */
 body:not([data-tab="chat"]) .jump, body[data-lane="k"] .jump, body.spage-open .jump { display: none; }
 /* The one live region: read, not seen */
@@ -1252,7 +1267,7 @@ body:not([data-tab="chat"]) .jump, body[data-lane="k"] .jump, body.spage-open .j
 .dlg h2 { margin: 0 0 16px; font: 400 24px/32px var(--sans); }
 .dlg p { margin: 0 0 24px; font: 400 14px/20px var(--sans); color: var(--text-2); }
 .dlg .acts { display: flex; justify-content: flex-end; gap: 8px; }
-.dlg .btn.text { min-height: 48px; padding: 0 12px; border: 0; border-radius: var(--shape-full); background: none; color: var(--primary); font: 500 14px/20px var(--sans); }
+.dlg .btn.text { min-height: 48px; padding: 0 12px; border: 0; border-radius: 24px; background: none; color: var(--primary); font: 500 14px/20px var(--sans); }
 @media (prefers-reduced-motion: reduce) { .thread > * { animation: fadeIn .2s; } }
 /* Focus moved by the app (a page title, a settled card's outcome) shows no ring; the keyboard's own focus does */
 [tabindex="-1"]:focus:not(:focus-visible) { outline: none; }
@@ -1280,6 +1295,7 @@ h1[tabindex="-1"]:focus { outline: none; }
 .dwrap.closing .scrim { animation: fadeOut var(--effects-fast-ms) var(--effects-fast) forwards; }
 .dwrap.closing .drawer { animation: drawerOut var(--effects-fast-ms) var(--effects-fast) forwards; }
 @media (prefers-reduced-motion: reduce) {
+  .drawer, .dwrap .scrim, .sheet, .sheet-wrap .scrim,
   .dwrap.closing .scrim, .dwrap.closing .drawer,
   .sheet-wrap.closing .scrim, .sheet-wrap.closing .sheet { animation: none; }
 }
@@ -1299,7 +1315,7 @@ h1[tabindex="-1"]:focus { outline: none; }
 .ditem.darch .lbl { color: var(--text-3); }
 .ditem.warn time { color: var(--warn); }
 .ditem.bad time { color: var(--error); }
-.dhd { display: flex; align-items: center; gap: 4px; width: 100%; min-height: 44px; padding: 0 16px; border: 0; border-radius: 22px; background: none;
+.dhd { display: flex; align-items: center; gap: 4px; width: 100%; min-height: 48px; padding: 0 16px; border: 0; border-radius: 24px; background: none;
   color: var(--text-3); font: 500 12px/16px var(--sans); text-align: left; }
 .dhd svg { opacity: .7; }
 .tile.mini { flex: none; width: 28px; height: 28px; display: grid; place-items: center; }

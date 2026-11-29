@@ -84,7 +84,8 @@ body {
   height: 100dvh;
   -webkit-tap-highlight-color: transparent;
 }
-.log, .page, .sheet-body.scroll, .stl, .dscroll, .msg.assistant pre, .msg.assistant .table {
+.log, .page, .sheet-body.scroll, .stl, .dscroll, .msg.assistant pre, .msg.assistant .table,
+.field textarea, textarea.sfield, .cmd-full, .out, .wcard.approval .body.cmd, .wcard.approval .body.plan, .field .live {
   scrollbar-width: thin;
   scrollbar-color: var(--container-highest) transparent;
 }
@@ -98,7 +99,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   content: ""; position: absolute; inset: 0; border-radius: inherit;
   background: currentColor; opacity: 0; transition: opacity .15s; pointer-events: none;
 }
-.sl:hover::after { opacity: .08; }
+@media (hover: hover) { .sl:hover::after { opacity: .08; } }
 .sl:active::after { opacity: .14; }
 
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
@@ -171,9 +172,11 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 }
 .traj-empty { align-self: center; max-width: 34ch; margin: 48px 0; text-align: center; color: var(--text-3); font-size: 14px; }
 .re {
-  display: flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; margin: 0 0 6px; padding: 4px 10px 4px 8px;
+  position: relative; display: flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; margin: 0 0 6px; padding: 4px 10px 4px 8px;
   border: 0; border-radius: 10px; background: var(--container); color: var(--text-3); font: 400 12.5px/1.35 var(--sans); text-align: left;
 }
+.re.sl { overflow: visible; }
+.re::before { content: ""; position: absolute; inset: -12px 0; }
 .re svg { flex: none; opacity: .8; }
 .re span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .msg.user .re { margin-left: auto; background: color-mix(in srgb, var(--on-primary-container) 12%, transparent); color: var(--on-primary-container); white-space: nowrap; }
@@ -188,8 +191,8 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 
 /* Conversation sheet */
 .log {
-  position: relative; overflow-y: auto; overscroll-behavior: contain;
-  background: var(--surface-low); border-radius: 28px 28px 0 0;
+  position: relative; overflow-x: clip; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable;
+  background: var(--surface-low); border-radius: 28px 28px 0 0; clip-path: inset(0 round 28px 28px 0 0);
   padding: 12px 16px 16px;
 }
 .thread { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
@@ -271,7 +274,7 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .chip .spin { width: 6px; height: 6px; border-radius: 50%; background: var(--primary); animation: pulse 1.6s ease-in-out infinite; }
 .chip .chev { transition: transform .2s var(--ease); }
 .chip.err { background: color-mix(in srgb, var(--error) 14%, var(--container)); color: var(--error); }
-.activity.open .chev { transform: rotate(90deg); }
+.activity.open .chev { transform: rotate(180deg); }
 .calls { align-self: stretch; background: var(--surface-lowest); border-radius: 16px; padding: 6px; display: flex; flex-direction: column; }
 .thought-row {
   display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px;
@@ -297,7 +300,7 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .call-detail { display: flex; flex-direction: column; gap: 4px; margin: 0 4px 6px; }
 .cmd-full {
   margin: 0; padding: 10px 12px; max-height: 320px; overflow: auto;
-  background: var(--container); border-radius: 10px; border-left: 2px solid var(--primary);
+  background: var(--container); border-radius: 10px; box-shadow: inset 3px 0 0 var(--primary);
   font: 12px/1.6 var(--mono); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .out {
@@ -346,13 +349,13 @@ body.offline .thread { opacity: .45; transition: opacity .4s; }
 body.offline .composer { opacity: .5; pointer-events: none; }
 
 @media (min-width: 900px) {
-  .log, .page, .bottom { margin-left: 24px; margin-right: 24px; }
+  .bar, .ltabs, .log, .page, .bottom { margin-left: 24px; margin-right: 24px; }
 }
 
 /* Buttons shared by login and menus */
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-  min-height: 48px; padding: 0 24px; border: 0; border-radius: 999px; font-size: 14px; line-height: 20px; font-weight: 500;
+  min-height: 48px; padding: 0 24px; border: 0; border-radius: 24px; font-size: 14px; line-height: 20px; font-weight: 500;
 }
 .btn.filled { background: var(--primary); color: var(--on-primary); }
 .btn.tonal { background: var(--tonal); color: var(--on-tonal); }
@@ -422,7 +425,7 @@ body:not([data-tab="chat"]):not([data-tab="threads"]) #new-thread { display: non
 .wcard.failed .badge { background: var(--error-container); color: var(--error); }
 .wcard.asking { box-shadow: inset 0 0 0 1.5px var(--primary); }
 .wcard .settle { margin: -8px -8px -8px auto; flex: none; background: none; color: var(--text-3); width: 48px; height: 48px; padding: 0; border-radius: 24px; display: grid; place-items: center; }
-.wcard .settle:hover { color: var(--primary); }
+@media (hover: hover) { .wcard .settle:hover { color: var(--primary); } }
 /* An answered question folds to a few quiet lines. */
 .wcard.asked .badge { background: var(--container-high); color: var(--text-3); }
 .wcard.asked .body { max-height: 4.4em; color: var(--text-3); -webkit-mask-image: linear-gradient(#000 50%, transparent); mask-image: linear-gradient(#000 50%, transparent); }
@@ -504,8 +507,8 @@ body:not([data-tab="chat"]):not([data-tab="threads"]) #new-thread { display: non
 .callbar { max-width: 720px; margin: 0 auto; display: flex; align-items: center; gap: 8px; padding: 10px 12px 12px; }
 .callbar { flex-wrap: wrap; }
 /* The debug panel: a tap on the pill opens it above the controls; it stays, with its beeps, between calls. */
-@media (min-width: 720px) { .calldebug { margin: 10px auto 0; } }
 .calldebug { max-width: 696px; margin: 10px 12px 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 16px; background: var(--container-high); }
+@media (min-width: 720px) { .calldebug { margin: 10px auto 0; } }
 .calldebug pre { margin: 0; font: 12px/1.5 var(--mono); color: var(--text-2); white-space: pre-wrap; }
 .calldebug .beeps { display: flex; flex-wrap: wrap; gap: 6px; }
 .calldebug button { min-height: 36px; padding: 0 12px; border: 0; border-radius: 18px; background: var(--tonal); color: var(--on-tonal); font: 500 13px var(--sans); }
@@ -530,7 +533,7 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 .attachments { max-width: 720px; margin: 0 auto 8px; display: flex; gap: 8px; overflow-x: auto; }
-.att { position: relative; flex: none; width: 72px; height: 72px; border-radius: 14px; overflow: hidden; background: var(--container); }
+.att { position: relative; flex: none; width: 72px; height: 72px; border-radius: 14px; overflow: hidden; background: var(--container-high); }
 .att img { width: 100%; height: 100%; object-fit: cover; display: block; }
 /* A 44 px button in the corner; the visible 24 px circle is its background. */
 .att .remove {
@@ -565,7 +568,7 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .viewer.zoomed img { cursor: grab; border-radius: 0; }
 .viewer-bar { position: absolute; top: max(8px, env(safe-area-inset-top)); right: 8px; z-index: 1; display: flex; gap: 4px; }
 .viewer-bar .icon-btn { margin: 0; color: var(--text); background: color-mix(in srgb, var(--surface) 70%, transparent); }
-.viewer-bar .icon-btn:hover { background: color-mix(in srgb, var(--container-high) 90%, transparent); }
+@media (hover: hover) { .viewer-bar .icon-btn:hover { background: color-mix(in srgb, var(--container-high) 90%, transparent); } }
 
 /* Approval cards */
 .status[data-s="waiting"] .dot { background: var(--primary); }
@@ -680,7 +683,8 @@ body[data-lane="t"] #fp-card, body[data-lane="k"] .composer, body[data-lane="k"]
 /* Pages: the drawer's destinations; the chat's composer is the only bottom block */
 .log { padding-bottom: 40px; }
 .page {
-  overflow-y: auto; overscroll-behavior: contain; background: var(--surface-low); border-radius: 28px 28px 0 0;
+  overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; background: var(--surface-low);
+  border-radius: 28px 28px 0 0; clip-path: inset(0 round 28px 28px 0 0);
   padding: 4px 16px 40px; display: flex; flex-direction: column;
 }
 .page > * { flex: none; width: 100%; max-width: 720px; margin-left: auto; margin-right: auto; }
@@ -764,7 +768,7 @@ body:not([data-tab="chat"]) .composer { display: none; }
 .taskd b { font-size: 12px; font-weight: 500; color: var(--text-3); }
 .taskd .preview { font-size: 14px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .taskd .chev { flex: none; color: var(--text-3); transition: transform .2s var(--ease); }
-.taskd.open .chev { transform: rotate(90deg); }
+.taskd.open .chev { transform: rotate(180deg); }
 .taskd.open .preview { visibility: hidden; height: 0; }
 .taskd .full { padding: 0 16px 14px 54px; font-size: 14px; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30vh; overflow: auto; }
 
@@ -906,17 +910,13 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 .mopt small { display: block; color: var(--text-3); font-size: 13.5px; margin-top: 2px; line-height: 1.4; }
 .mopt svg { flex: none; margin-top: 1px; color: var(--text-2); }
 
-/* The composer continues the chat pane: the same side margins, so the two read as one surface. */
-@media (min-width: 900px) {
-  .composer { margin: 0 24px; }
-}
 /* Wide: the header and the tabs line up with the 720 px content column inside full-bleed bars. */
 @media (min-width: 840px) {
   .bar-inner, .ltabs-inner { width: 100%; max-width: 752px; margin: 0 auto; box-sizing: border-box; }
 }
 /* Short landscape: a compact one-line header, gone while typing so the chat keeps its space. */
 @media (orientation: landscape) and (max-height: 520px) {
-  .bar { height: 48px; }
+  .bar { min-height: 48px; height: 48px; }
   .bar .titles { display: flex; align-items: baseline; gap: 12px; }
   .bar h1 { font-size: 18px; }
   .ltab { height: 34px; }
