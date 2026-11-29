@@ -167,30 +167,464 @@
 .agroup.done .agent { background: color-mix(in srgb, var(--container) 55%, var(--surface-low)); }
 
 /* ===== usage ===== */
-/* The two numbers you came for read first, M3X progress with a gap and no stop dot, lists as segmented groups. */
-.page .meter { border-radius: var(--shape-xl); padding: 18px 20px 16px; gap: 10px; background: var(--container); }
-.meter b { font-size: 16px; font-weight: var(--w-emph); }
-.meter .pct { font-size: 40px; line-height: 44px; font-weight: var(--w-emph); letter-spacing: -.01em; }
-
-/* Active part, a 4px gap, then the rest of the track (M3X determinate linear progress); no stop dot, as the no-dots rule says */
-.meter .bar-track { display: flex; height: 8px; background: none; overflow: visible; }
-.meter .bar-track i { flex: none; border-radius: var(--shape-full); }
-.meter .bar-track::after {
-  content: ""; flex: 1; margin-left: 4px; border-radius: var(--shape-full);
-  background: var(--container-highest);
+/* Usage v6: harness picker, pool-grouped quota, unified sessions, API-equivalent yield, and cache telemetry. */
+#usage {
+  gap: 24px;
+  padding-top: 16px;
+  padding-bottom: 48px;
+  --u-warn-text: color-mix(in srgb, var(--warn) 40%, var(--on-warn-container));
+  --u-error-text: color-mix(in srgb, var(--error) 55%, var(--on-error-container));
 }
 
-.usage-h { margin: 14px 0 0; padding: 0 16px; font-size: 14px; font-weight: var(--w-emph); color: var(--primary); }
-.usage-note { padding: 0 16px; }
+/* Drawer usage ring tinting: warn at >=80%, error at >=90% */
+.dfoot .ditem[data-tone="warn"] .ring-ico .f { stroke: var(--warn); }
+.dfoot .ditem[data-tone="bad"] .ring-ico .f { stroke: var(--error); }
 
-/* Rows as one segmented list each */
-.ulist { gap: 2px; }
-.urow, .crow { background: var(--container); border: 0; border-radius: var(--shape-xs); padding: 12px 16px; }
-.crow { min-height: 64px; }
-.urow:first-child, .crow:first-of-type { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
-.urow:last-child, .crow:last-of-type { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
-.crow .amt { font-size: 22px; font-weight: var(--w-emph); }
-.crow b, .urow b { font-size: 15px; }
+/* Harness connected button group: 48px unclipped targets, no checkmarks, spring pill morph */
+#usage .hsel { display: flex; gap: 2px; }
+#usage .hsel button {
+  position: relative; flex: 1; min-width: 0; height: 48px; min-height: 48px; padding: 0 14px; border: 0;
+  border-radius: var(--shape-sm); background: var(--container); color: var(--text-2);
+  font: 500 14px/20px var(--sans); overflow: visible;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition:
+    border-radius var(--spring-fast-ms) var(--spring-fast),
+    background-color var(--effects-ms) var(--effects),
+    color var(--effects-ms) var(--effects);
+}
+#usage .hsel button > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#usage .hsel button:first-child { border-radius: var(--shape-full) var(--shape-sm) var(--shape-sm) var(--shape-full); }
+#usage .hsel button:last-child { border-radius: var(--shape-sm) var(--shape-full) var(--shape-full) var(--shape-sm); }
+#usage .hsel button:active { border-radius: var(--shape-md); }
+#usage .hsel button.on {
+  background: var(--primary); color: var(--on-primary);
+  border-radius: var(--shape-full); font-weight: var(--w-emph);
+}
+
+/* Section wrappers and headers */
+#usage .usec { display: flex; flex-direction: column; gap: 8px; }
+#usage .usec-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  padding: 0 16px;
+}
+#usage .usec-head h2 {
+  margin: 0; font-size: 14px; line-height: 20px; font-weight: var(--w-emph); color: var(--text-2);
+}
+#usage .usec-head .umeta {
+  font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+#usage .upool-head {
+  padding: 0 16px; font-size: 12px; line-height: 16px; font-weight: 500; color: var(--text-3);
+}
+#usage .ufoot {
+  margin: 2px 0 0; padding: 0 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+#usage .ufoot .ustale { color: var(--u-warn-text); font-weight: 500; }
+#usage .urefresh {
+  position: relative; overflow: visible; border: 0; background: none; padding: 4px 8px; margin: -4px -8px;
+  border-radius: var(--shape-full); color: var(--primary); font: 500 12px/16px var(--sans);
+}
+#usage .urefresh::before { content: ""; position: absolute; inset: -12px -8px; }
+
+/* Section bar with Today / Quota week connected toggle (unclipped 48px touch zone) */
+#usage .usec-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 4px 0 16px;
+}
+#usage .usec-bar h2 {
+  margin: 0; font-size: 14px; line-height: 20px; font-weight: var(--w-emph); color: var(--text-2);
+  display: flex; align-items: baseline; gap: 8px;
+}
+#usage .usec-bar h2 small {
+  font-size: 12px; line-height: 16px; font-weight: 400; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+#usage .uscope { display: inline-flex; gap: 2px; }
+#usage .uscope button {
+  position: relative; height: 36px; padding: 0 12px; border: 0; overflow: visible;
+  border-radius: var(--shape-sm); background: var(--container); color: var(--text-2);
+  font: 500 12px/16px var(--sans);
+  transition:
+    border-radius var(--spring-fast-ms) var(--spring-fast),
+    background-color var(--effects-ms) var(--effects),
+    color var(--effects-ms) var(--effects);
+}
+#usage .uscope button::before { content: ""; position: absolute; inset: -6px 0; }
+#usage .uscope button:first-child { border-radius: var(--shape-full) var(--shape-sm) var(--shape-sm) var(--shape-full); }
+#usage .uscope button:last-child { border-radius: var(--shape-sm) var(--shape-full) var(--shape-full) var(--shape-sm); }
+#usage .uscope button:active { border-radius: var(--shape-md); }
+#usage .uscope button.on {
+  background: var(--tonal); color: var(--on-tonal);
+  border-radius: var(--shape-full); font-weight: var(--w-emph);
+}
+
+/* Shared symmetric segmented stack (20px outer, 4px inner, 2px gap, uniform open detachment) */
+#usage .ugrp { display: flex; flex-direction: column; gap: 2px; }
+#usage .ugrp > .useg {
+  background: var(--container); border-radius: var(--shape-xs); overflow: hidden;
+  transition:
+    border-radius var(--spring-fast-ms) var(--spring-fast),
+    margin var(--spring-fast-ms) var(--spring-fast),
+    background-color var(--effects-ms) var(--effects);
+}
+#usage .ugrp > .useg:first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
+#usage .ugrp > .useg:last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
+#usage .ugrp > .useg.open { border-radius: var(--shape-lg-inc); margin: 6px 0; }
+#usage .ugrp > .useg.open:first-child { margin-top: 0; }
+#usage .ugrp > .useg.open:last-child { margin-bottom: 0; }
+#usage .ugrp > .useg:has(+ .useg.open) { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
+#usage .ugrp > .useg.open + .useg { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
+
+/* Accordion chevron (downward v rotating 180deg) vs navigation jump chevron (>) */
+#usage .uchev {
+  flex: none; color: var(--text-3);
+  transition: transform var(--spring-fast-ms) var(--spring-fast);
+}
+#usage .open > button .uchev { transform: rotate(180deg); }
+#usage .ujump-chev { flex: none; color: var(--text-3); }
+
+/* 1. Quota rows */
+#usage .uqrow {
+  padding: 18px 20px 16px; display: flex; flex-direction: column; gap: 10px;
+}
+#usage .uqrow.warn { background: var(--warn-container); color: var(--on-warn-container); }
+#usage .uqrow.bad { background: var(--error-container); color: var(--on-error-container); }
+#usage .uqtop { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+#usage .uqtitle { font-size: 16px; line-height: 24px; font-weight: var(--w-emph); color: var(--text); }
+#usage .uqrow.warn .uqtitle { color: var(--on-warn-container); }
+#usage .uqrow.bad .uqtitle { color: var(--on-error-container); }
+#usage .uqproj {
+  font-size: 12px; line-height: 16px; font-weight: 500; color: var(--text-3);
+  font-variant-numeric: tabular-nums; text-align: right;
+}
+#usage .uqproj.warn { color: var(--u-warn-text); font-weight: var(--w-emph); }
+#usage .uqproj.bad { color: var(--u-error-text); font-weight: var(--w-emph); }
+#usage .uqrow.warn .uqproj { color: var(--on-warn-container); }
+#usage .uqrow.bad .uqproj { color: var(--on-error-container); }
+
+#usage .uqpct { display: flex; align-items: baseline; gap: 6px; font-variant-numeric: tabular-nums; }
+#usage .uqpct strong {
+  font-size: 36px; line-height: 44px; font-weight: var(--w-emph);
+  letter-spacing: -.02em; color: var(--text);
+}
+#usage .uqrow.compact .uqpct strong { font-size: 28px; line-height: 36px; }
+#usage .uqrow.warn .uqpct strong { color: var(--on-warn-container); }
+#usage .uqrow.bad .uqpct strong { color: var(--on-error-container); }
+#usage .uqpct span { font-size: 14px; line-height: 20px; color: var(--text-3); }
+#usage .uqrow.warn .uqpct span, #usage .uqrow.bad .uqpct span { color: inherit; opacity: .88; }
+
+/* Flat M3E linear progress bar: active pill + 4px gap + rest track, no stop dot, 10px min-width */
+#usage .ubar { display: flex; align-items: center; height: 10px; width: 100%; }
+#usage .ubar .ufill {
+  flex: none; height: 100%; min-width: 10px; border-radius: var(--shape-full); background: var(--primary);
+  transition: width var(--spring-ms) var(--spring);
+}
+#usage .ubar .ufill.zero { display: none; }
+#usage .ubar .urest {
+  flex: 1; height: 100%; margin-left: 4px; border-radius: var(--shape-full); background: var(--outline-variant);
+}
+#usage .ubar .ufill.zero + .urest { margin-left: 0; }
+#usage .ubar .ufill.full + .urest { display: none; }
+#usage .uqrow.warn .ubar .ufill { background: var(--warn); }
+#usage .uqrow.bad .ubar .ufill { background: var(--error); }
+#usage .uqrow.warn .ubar .urest { background: color-mix(in srgb, var(--on-warn-container) 20%, transparent); }
+#usage .uqrow.bad .ubar .urest { background: color-mix(in srgb, var(--on-error-container) 20%, transparent); }
+
+#usage .uqsub {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+#usage .uqrow.warn .uqsub, #usage .uqrow.bad .uqsub { color: inherit; opacity: .88; }
+
+/* Expandable secondary pool row inside Quota */
+#usage .upool-btn {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px;
+  padding: 12px 16px 12px 20px; border: 0; background: none; color: var(--text); text-align: left;
+}
+#usage .upool-btn .uptx { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+#usage .upool-btn b { font-size: 14px; line-height: 20px; font-weight: var(--w-emph); color: var(--text-2); }
+#usage .upool-btn .upsums {
+  display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
+  font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+#usage .useg.open .upool-btn .upsums { display: none; }
+#usage .upool-body {
+  display: flex; flex-direction: column;
+  border-top: 1px solid color-mix(in srgb, var(--outline) 22%, transparent);
+}
+#usage .upool-body .uqrow + .uqrow {
+  border-top: 1px solid color-mix(in srgb, var(--outline) 18%, transparent);
+}
+
+/* 2. Agents & sessions */
+#usage .usplit {
+  margin: -2px 0 2px; padding: 0 16px;
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+#usage .usplit b { color: var(--text-2); font-weight: 500; }
+
+#usage .usbtn {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 68px;
+  padding: 12px 14px; border: 0; background: none; color: var(--text); text-align: left;
+}
+#usage .ustile {
+  position: relative; flex: none; width: 40px; height: 40px; display: grid; place-items: center;
+  border-radius: 50%; background: var(--container-high); color: var(--text-2);
+}
+#usage .ustile > svg { position: relative; z-index: 1; }
+#usage .ustile.yours { border-radius: var(--shape-md); background: var(--tonal); color: var(--on-tonal); }
+#usage .ustile.seimei { background: var(--container-highest); color: var(--text); }
+#usage .ustile.sh { border-radius: 0; background: none; }
+#usage .ustile.sh::before {
+  content: ""; position: absolute; inset: 0; clip-path: var(--me); background: var(--container-high);
+}
+#usage .ustile.sh.work { color: var(--on-primary-container); }
+#usage .ustile.sh.work::before { background: var(--primary-container); animation: tile-work 9s linear infinite; }
+#usage .ustile.sh.ask { color: var(--on-warn); }
+#usage .ustile.sh.ask::before { background: var(--warn); }
+html.doc-hidden #usage .ustile.sh.work::before { animation-play-state: paused; }
+@media (prefers-reduced-motion: reduce) { #usage .ustile.sh.work::before { animation: none; } }
+
+#usage .usmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+#usage .usname {
+  font-size: 16px; line-height: 24px; font-weight: 500; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#usage .ussub {
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; row-gap: 0; min-width: 0;
+  font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+#usage .ussub .usmodel { flex: none; color: var(--text-2); }
+#usage .ussub .usrole { flex: none; color: var(--text-3); }
+#usage .ussub .usrole.st-work { color: var(--primary); font-weight: 500; }
+#usage .ussub .usrole.st-ask { color: var(--u-warn-text); font-weight: 500; }
+#usage .ussub .uscache { flex: none; font-weight: var(--w-emph); }
+#usage .ussub .uscache.warn { color: var(--u-warn-text); }
+#usage .ussub .uscache.bad { color: var(--u-error-text); }
+#usage .useg.open .ussub .uscache { display: none; }
+
+#usage .ustrail {
+  flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+#usage .ustrail b { font-size: 16px; line-height: 24px; font-weight: var(--w-emph); color: var(--text); }
+#usage .ustrail small { font-size: 12px; line-height: 16px; color: var(--text-3); }
+
+/* Expanded session details directly on --container below a hairline divider (no nested dark box) */
+#usage .usdetail {
+  margin: 0 16px 14px; padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--outline) 22%, transparent);
+  display: flex; flex-direction: column; gap: 12px;
+}
+#usage .ucache-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  padding: 8px 12px; border-radius: var(--shape-md); background: var(--container-high);
+  font-variant-numeric: tabular-nums;
+}
+#usage .ucache-row.warn { background: var(--warn-container); color: var(--on-warn-container); }
+#usage .ucache-row.bad { background: var(--error-container); color: var(--on-error-container); }
+#usage .ucache-row .uclbl { font-size: 14px; line-height: 20px; color: var(--text-2); font-weight: 500; }
+#usage .ucache-row.warn .uclbl, #usage .ucache-row.bad .uclbl { color: inherit; }
+#usage .ucache-row .ucval {
+  display: inline-flex; align-items: baseline; gap: 8px;
+  font-size: 14px; line-height: 20px; font-weight: var(--w-emph); color: var(--text);
+}
+#usage .ucache-row.warn .ucval { color: var(--on-warn-container); }
+#usage .ucache-row.bad .ucval { color: var(--on-error-container); }
+#usage .ucache-row .ucval small { font-size: 12px; line-height: 16px; font-weight: 500; color: inherit; opacity: .88; }
+
+#usage .utok-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 390px) { #usage .utok-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+#usage .utok-cell { display: flex; flex-direction: column; gap: 2px; }
+#usage .utok-cell span { font-size: 11px; line-height: 16px; color: var(--text-3); }
+#usage .utok-cell b {
+  font-size: 14px; line-height: 20px; font-weight: var(--w-emph);
+  font-variant-numeric: tabular-nums; color: var(--text);
+}
+
+#usage .ukv {
+  display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0;
+  padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--outline) 22%, transparent);
+  font-size: 14px; line-height: 20px;
+}
+#usage .ukv dt { color: var(--text-3); }
+#usage .ukv dd { margin: 0; color: var(--text-2); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#usage .ukv dd.mono { font: 12px/20px var(--mono); }
+
+#usage .usactions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+#usage .ubtn-tonal {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 48px; padding: 0 18px; border: 0; border-radius: var(--shape-full);
+  background: var(--tonal); color: var(--on-tonal); font: 500 14px/20px var(--sans);
+  transition:
+    border-radius var(--spring-fast-ms) var(--spring-fast),
+    scale var(--spring-fast-ms) var(--spring-fast);
+}
+#usage .ubtn-tonal:active { border-radius: var(--shape-md); scale: .97; }
+
+#usage .usmore {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  width: 100%; min-height: 48px; border: 0; background: none; color: var(--primary);
+  font: 500 14px/20px var(--sans);
+}
+
+/* 3. API-equivalent */
+#usage .uybtn {
+  display: flex; flex-direction: column; gap: 12px; width: 100%;
+  padding: 18px 16px 16px 20px; border: 0; background: none; color: var(--text); text-align: left;
+}
+#usage .uybtn.static { cursor: default; }
+#usage .uytop { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; width: 100%; }
+#usage .uymain { display: flex; flex-direction: column; gap: 2px; }
+#usage .uymain .uylbl { font-size: 12px; line-height: 16px; color: var(--text-3); }
+#usage .uymain .uyval {
+  font-size: 36px; line-height: 44px; font-weight: var(--w-emph);
+  letter-spacing: -.02em; font-variant-numeric: tabular-nums; color: var(--text);
+}
+#usage .uyright { display: inline-flex; align-items: center; gap: 8px; }
+#usage .uyproj {
+  display: flex; flex-direction: column; align-items: flex-end; gap: 2px; font-variant-numeric: tabular-nums;
+}
+#usage .uyproj .uyplbl { font-size: 12px; line-height: 16px; color: var(--text-3); }
+#usage .uyproj .uypval { font-size: 22px; line-height: 28px; font-weight: var(--w-emph); color: var(--primary); }
+#usage .uyproj .uypval.muted { font-size: 14px; line-height: 20px; font-weight: 500; color: var(--text-3); }
+
+#usage .uyield-foot {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px; width: 100%;
+  padding-top: 10px; padding-right: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--outline) 22%, transparent);
+  font-size: 14px; line-height: 20px; color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+#usage .uyield-foot > span:first-child { white-space: nowrap; flex-shrink: 0; }
+#usage .uyield-foot .uymodels { color: var(--text-3); text-align: right; font-size: 12px; line-height: 16px; }
+#usage .useg.open .uyield-foot .uymodels { display: none; }
+
+#usage .upbtn {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 64px;
+  padding: 12px 14px 12px 20px; border: 0; background: none; color: var(--text); text-align: left;
+}
+#usage .upbtn.static { cursor: default; }
+#usage .upleft { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+#usage .upleft b { font-size: 16px; line-height: 24px; font-weight: 500; color: var(--text); }
+#usage .upleft small { font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+#usage .upright {
+  flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+#usage .upright .upamt { font-size: 16px; line-height: 24px; font-weight: var(--w-emph); color: var(--text); }
+#usage .upright small { font-size: 12px; line-height: 16px; color: var(--text-3); }
+
+/* Expanded model rows directly on --container below hairline divider */
+#usage .upmodels {
+  margin: 0 20px 14px; padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--outline) 22%, transparent);
+  display: flex; flex-direction: column; gap: 10px;
+}
+#usage .upmrow { display: flex; flex-direction: column; gap: 2px; }
+#usage .upmrow + .upmrow {
+  padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--outline) 14%, transparent);
+}
+#usage .upmrow-top {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  font-size: 14px; line-height: 20px; font-variant-numeric: tabular-nums;
+}
+#usage .upmrow-name { display: inline-flex; align-items: baseline; gap: 8px; }
+#usage .upmrow-name b { font-weight: 500; color: var(--text); }
+#usage .upmrow-name small { font-size: 12px; line-height: 16px; color: var(--text-3); }
+#usage .upmrow-top > span { font-weight: var(--w-emph); color: var(--text); }
+#usage .upmrow-sub {
+  display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+  font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+
+/* 4. Cache */
+#usage .uccard { padding: 18px 20px 16px; display: flex; flex-direction: column; gap: 14px; }
+#usage .uccard-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
+#usage .uchit { display: flex; flex-direction: column; gap: 2px; font-variant-numeric: tabular-nums; }
+#usage .uchit .uclbl { font-size: 12px; line-height: 16px; color: var(--text-3); }
+#usage .uchit-val { display: flex; align-items: baseline; gap: 6px; }
+#usage .uchit-val strong {
+  font-size: 36px; line-height: 44px; font-weight: var(--w-emph);
+  letter-spacing: -.02em; color: var(--text);
+}
+#usage .uchit-val strong.warn { color: var(--u-warn-text); }
+#usage .uchit-val strong.bad { color: var(--u-error-text); }
+#usage .ucsave {
+  display: flex; flex-direction: column; align-items: flex-end; gap: 2px; font-variant-numeric: tabular-nums;
+}
+#usage .ucsave span { font-size: 12px; line-height: 16px; color: var(--text-3); }
+#usage .ucsave strong { font-size: 22px; line-height: 28px; font-weight: var(--w-emph); color: var(--text); }
+
+#usage .ucttl-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--outline) 22%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+#usage .ucttl-l { display: inline-flex; align-items: baseline; gap: 8px; }
+#usage .ucttl-l span { font-size: 12px; line-height: 16px; color: var(--text-3); }
+#usage .ucttl-l b { font-size: 14px; line-height: 20px; font-weight: var(--w-emph); color: var(--text); }
+#usage .ucttl-row small { font-size: 12px; line-height: 16px; color: var(--text-3); text-align: right; }
+
+#usage .ucwin-btn {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px;
+  padding: 12px 14px 12px 20px; border: 0; background: none; color: var(--text); text-align: left;
+}
+#usage .ucwin-btn > b { font-size: 14px; line-height: 20px; font-weight: var(--w-emph); color: var(--text-2); }
+#usage .ucwin-btn > b.warn { color: var(--u-warn-text); }
+#usage .ucwin-btn > b.bad { color: var(--u-error-text); }
+#usage .ucwin-l { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-variant-numeric: tabular-nums; }
+#usage .ucwin-l b { font-size: 14px; line-height: 20px; font-weight: var(--w-emph); color: var(--text-2); }
+#usage .ucwin-l small { font-size: 12px; line-height: 16px; color: var(--text-3); }
+#usage .ucwin-l small.warn { color: var(--u-warn-text); font-weight: 500; }
+#usage .ucwin-l small.bad { color: var(--u-error-text); font-weight: 500; }
+#usage .ucwin-sum {
+  margin-left: auto; font-size: 12px; line-height: 16px; color: var(--text-3);
+  font-variant-numeric: tabular-nums; text-align: right;
+}
+#usage .ucwin-sum .warn { color: var(--u-warn-text); font-weight: 500; }
+#usage .ucwin-sum .bad { color: var(--u-error-text); font-weight: 500; }
+#usage .useg.open .ucwin-sum { display: none; }
+#usage .useg.open .ucwin-btn .uchev { margin-left: auto; }
+
+#usage .ucinv-body {
+  margin: 0 20px 14px; padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--outline) 22%, transparent);
+}
+#usage .ucause-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 390px) { #usage .ucause-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+#usage .ucause-cell { display: flex; flex-direction: column; gap: 2px; }
+#usage .ucause-cell b { font-size: 16px; line-height: 24px; font-weight: var(--w-emph); color: var(--text); }
+#usage .ucause-cell span { font-size: 11px; line-height: 16px; color: var(--text-3); white-space: nowrap; }
+#usage .ucause-cell.warn b { color: var(--u-warn-text); }
+#usage .ucause-cell.bad b { color: var(--u-error-text); }
+
+#usage .ucwin-body { padding: 0 16px 14px; display: flex; flex-direction: column; gap: 6px; }
+#usage .ucflag-btn {
+  width: 100%; min-height: 48px; border: 0; text-align: left;
+  background: var(--container-high); border-radius: var(--shape-md); padding: 10px 14px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+#usage .ucflag-btn .ufl { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+#usage .ucflag-btn .ufl b {
+  font-size: 14px; line-height: 20px; font-weight: 500; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#usage .ucflag-btn .ufl small { font-size: 12px; line-height: 16px; color: var(--text-3); }
+#usage .ucflag-btn .ufr { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+#usage .ucflag-btn .ufr strong { font-size: 14px; line-height: 20px; font-weight: var(--w-emph); }
+#usage .ucflag-btn .ufr strong.warn { color: var(--u-warn-text); }
+#usage .ucflag-btn .ufr strong.bad { color: var(--u-error-text); }
+
+/* Empty and loading rows */
+#usage .uempty {
+  padding: 18px 20px; font-size: 14px; line-height: 20px; color: var(--text-3);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
 
 /* ===== offline ===== */
 /* Offline on an empty chat: the away card replaces the empty-state hello instead of drawing over it. */
