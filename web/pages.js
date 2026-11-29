@@ -1,7 +1,7 @@
 // The drawer's quieter pages: the armed watch rules, and every picture and file shown or sent in the chat.
-import { $, S, hooks, el, svg, clock, short, dayKey, dayLabel, getJSON, snack, view } from './util.js';
+import { $, S, hooks, el, svg, ago, clock, dayKey, dayLabel, getJSON, snack, view } from './util.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
-import { fileChip, loader } from './chat.js';
+import { fileChip } from './chat.js';
 import { postJSON } from './agents.js';
 
 // ---------- watches (crates/core/src/watches.rs rows) ----------
@@ -45,17 +45,21 @@ function watchRow(w) {
   const b = el('button', `agent sl ${w.running ? 'work' : 'done'}`);
   b.type = 'button';
   const t = el('span', w.running ? 'tile sh work' : 'tile done');
-  if (w.running) {
-    t.style.setProperty('--me', 'var(--shape-cookie9)');
-    t.append(loader('bare small'));
-  } else t.append(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 20));
+  if (w.running) t.style.setProperty('--me', 'var(--shape-cookie9)');
+  t.append(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 20));
   const top = el('span', 'top');
-  // A timer shows when it rings; a command and a reboot note how long ago they were set; a ping has no time of its own
-  const when = w.group === 'time' ? due(w.at) : w.at && w.group !== 'ping' ? short(w.at) : '';
-  top.append(el('b', null, w.title), el('time', null, when));
-  const subText = w.group === 'time' ? [w.sub, w.at && ahead(w.at), w.every && `every ${w.every}`].filter(Boolean).join(' · ') : w.sub;
+  top.append(el('b', null, w.title));
+  // Timers show future clock + countdown; waits show explicit elapsed age ("7m ago").
+  if (w.group === 'time' && w.at) {
+    const wt = el('span', 'wtime');
+    wt.append(el('time', null, due(w.at)), el('small', null, ahead(w.at)));
+    top.append(wt);
+  } else if (w.at && w.group !== 'ping') {
+    top.append(el('time', null, ago(w.at)));
+  }
   const sub = el('span', 'sub');
-  sub.append(el('span', 'line', subText || ''));
+  if (w.sub) sub.append(el('span', 'line', w.sub));
+  if (w.group === 'time' && w.every) sub.append(el('span', 'wmeta', `Every ${w.every}`));
   const txt = el('span', 'txt');
   txt.append(top, sub);
   b.append(t, txt);

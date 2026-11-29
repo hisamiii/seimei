@@ -2,7 +2,7 @@
 // Now: what needs the user, what runs and how far, and each shikigami's next.
 // All tasks: one row per project; done items fold into "N done", and work done over a day ago goes to the Archived row.
 // The user ticks their own tasks (with Undo); a task with a shikigami opens its page.
-import { $, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel } from './util.js';
+import { $, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel, ICON } from './util.js';
 import { openWorker, marked } from './agents.js';
 
 let board = keep.read('tasks') || { tasks: [], projects: [], archived: 0 };
@@ -27,6 +27,7 @@ const CHECK = 'M5 12.5l4.5 4.5L19 7.5';
 const RIGHT = 'M9 6l6 6-6 6';
 const DOWN = 'M6 9l6 6 6-6';
 const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
+const OPEN_DOT = 'M12 7.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z';
 // A paused item nobody touched this long gets flagged; seimei asks the user whether it is dead (the server's PAUSED_STALE)
 const STALE = 3 * 86400;
 
@@ -76,7 +77,7 @@ function steps(t) {
 function bar(t) {
   const si = steps(t);
   const b = el('span', 'tb');
-  const prog = el('span', si ? 'prog' : 'prog ind');
+  const prog = el('span', si ? (si.done === 0 ? 'prog zero' : 'prog') : 'prog ind');
   const i = el('i');
   if (si) i.style.width = `${Math.round((100 * si.done) / si.n)}%`;
   else i.style.width = '0%';
@@ -86,16 +87,17 @@ function bar(t) {
   return b;
 }
 
-// The board id ends the supporting line: there when you need to say "#62", out of the way of the titles
+// Supporting text with the board id pinned in its own non-shrinking slot so "#91" never truncates.
 function sub(parts, t) {
+  const wrap = el('span', 'ts-row');
   const s = el('span', 'ts');
-  const all = [...parts];
-  if (t?.id?.startsWith('#')) all.push(el('span', 'ref', t.id));
-  all.forEach((p, i) => {
-    if (i) s.append(' · ');
+  parts.filter(Boolean).forEach((p, i) => {
+    if (i) s.append(', ');
     s.append(p);
   });
-  return s;
+  wrap.append(s);
+  if (t?.id?.startsWith('#')) wrap.append(el('span', 'ref', t.id));
+  return wrap;
 }
 
 // Days since a parked item (paused, or of a paused project) was touched, when that is STALE or more
@@ -139,6 +141,12 @@ function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}
     tt.addEventListener('click', (e) => { e.stopPropagation(); tick(t); });
     r.append(tt);
     if (!done) swipeToTick(r, t);
+  } else if (cls.includes('in')) {
+    // Consistent 40px leading slot in All tasks so every row title aligns on one vertical axis.
+    const slot = el('span', `tt slot ${kind}`);
+    const ic = kind === 'ask' ? ASK : kind === 'review' ? REVIEW : kind === 'run' ? ICON.spark : kind === 'done' ? CHECK : OPEN_DOT;
+    slot.append(svg(ic, 18));
+    r.append(slot);
   }
   const tx = el('span', 'tx');
   const tl = el('span', 'tl');
@@ -199,11 +207,11 @@ function now(ts) {
       group(null, running.map((t) => row(t, 'run', [t.owner, ...(steps(t)?.cur ? [steps(t).cur] : [])], { run: true }))));
   }
   const next = nexts(ts);
-  if (next.length) out.push(head('Up next'), group(null, next.map((t) => row(t, 'open', [t.owner]))));
+  if (next.length) out.push(head('Up next', next.length), group(null, next.map((t) => row(t, 'open', [t.owner]))));
   return out;
 }
 
-// A project's summary: words a person would say; what needs the user is warm, what runs is primary
+// A collapsed project's summary: capped to the top 2 priority states so it never clips mid-word.
 function summary(ts) {
   const n = (f) => ts.filter(f).length;
   const parts = [];
@@ -218,8 +226,8 @@ function summary(ts) {
   if (running) parts.push(el('span', 'sn', `${running} running`));
   if (open) parts.push(`${open} open`);
   const s = el('span', 'ts');
-  parts.forEach((p, i) => {
-    if (i) s.append(' · ');
+  parts.slice(0, 2).forEach((p, i) => {
+    if (i) s.append(', ');
     s.append(p);
   });
   return s;
@@ -237,13 +245,18 @@ function project(p, live, done, next) {
   b.type = 'button';
   b.setAttribute('aria-expanded', String(open));
   const tx = el('span', 'tx');
-  const sum = live.length ? summary(live) : el('span', 'ts', p.paused ? 'paused' : plural(done.length, '1 done', 'done'));
-  const days = Math.max(0, ...live.map(stale));
-  if (days) sum.append(sum.childNodes.length ? ' · ' : '', untouched(days));
-  tx.append(el('span', 'tl', p.name), sum);
+  tx.append(el('span', 'tl', p.name));
+  if (!open) {
+    const sum = live.length ? summary(live) : el('span', 'ts', p.paused ? 'paused' : plural(done.length, '1 done', 'done'));
+    const days = Math.max(0, ...live.map(stale));
+    if (days) sum.append(sum.childNodes.length ? ', ' : '', untouched(days));
+    tx.append(sum);
+  }
   const tc = el('span', 'tc');
   tc.append(svg(open ? DOWN : RIGHT, 20));
-  b.append(tx, tc);
+  b.append(tx);
+  if (open && live.length) b.append(el('span', 'pcnt', String(live.length)));
+  b.append(tc);
   b.addEventListener('click', () => {
     if (open) delete opened[p.name];
     else opened[p.name] = true;
