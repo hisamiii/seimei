@@ -89,6 +89,17 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+        <!-- The watch plugin's elements, text and volume, for adb's shell only; the user turns it on in Settings > Accessibility. -->
+        <service
+            android:name="com.hisamiowo.seimei.WatchControl"
+            android:exported="true"
+            android:label="seimei watch control"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/watch_control" />
+        </service>
         <service
             android:name="com.hisamiowo.seimei.CaffeineTile"
             android:exported="true"

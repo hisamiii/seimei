@@ -1,4 +1,4 @@
-//! The plugins end to end on stdio, as the agent's CLI starts them, with seimei's card socket: `seimei plugin queue` with a fake cqd (its spec, a tool's text, a stop, a lost seimei and a stopped cqd), music, the browser forwarding to seimei, and plugins/template installed the way its README says.
+//! The plugins end to end on stdio, as the agent's CLI starts them, with seimei's card socket: `seimei plugin queue` with a fake cqd (its spec, a tool's text, a stop, a lost seimei and a stopped cqd), music, the watch, the browser forwarding to seimei, and plugins/template installed the way its README says.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -219,6 +219,36 @@ async fn music_plugin_over_stdio() {
     let cmds: Vec<Value> = sent.lock().unwrap().iter().map(|r| r["cmd"].clone()).collect();
     assert_eq!(cmds, [json!("status"), json!("playlist_delete")]);
     drop(srv);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `seimei plugin watch` with the plugin's fake adb: its spec, and a key press that reaches the watch's shell.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_plugin_over_stdio() {
+    let (d, _, _, plugins) = host("watch", "watch").await;
+    let env = plugins.servers("seimei", None, None)["watch"]["env"].as_object().unwrap().clone();
+    let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/watch/tests/fakes");
+    let adb = d.join("adb");
+    std::fs::create_dir_all(&adb).unwrap();
+    let path = format!("{}:{}", fakes.display(), std::env::var("PATH").unwrap_or_default());
+    let more = [("FAKE_ADB", adb.display().to_string()), ("PATH", path)];
+    let spec: Value = serde_json::from_str(seimei_plugin_watch::PLUGIN.spec).unwrap();
+    tokio::task::spawn_blocking(move || {
+        let mut srv = Server::start("watch", &env, &more);
+        let init = srv.ask(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "t", "version": "1"}}),
+        );
+        assert_eq!(init, spec["initialize"]);
+        assert_eq!(srv.ask(2, "tools/list", json!({}))["tools"], spec["tools"]);
+        assert_eq!(srv.call(3, "key", json!({"key": "back"})), ("Pressed back.".into(), false));
+    })
+    .await
+    .unwrap();
+    let log = std::fs::read_to_string(adb.join("log")).unwrap();
+    assert!(log.ends_with("[\"-s\", \"127.0.0.1:5590\", \"shell\", \"input keyevent KEYCODE_BACK\"]\n"), "{log}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
