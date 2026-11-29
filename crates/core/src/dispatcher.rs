@@ -173,6 +173,122 @@ mod tests {
         assert_eq!(ok.sent, ["m0", "m2", "m3"]);
         assert!(pending.is_empty());
     }
+
+    struct MockHarness {
+        sent: Vec<String>,
+        interrupted: usize,
+        rx: tokio::sync::mpsc::UnboundedReceiver<super::Ev>,
+        tx: tokio::sync::mpsc::UnboundedSender<super::Ev>,
+    }
+
+    impl super::Harness for MockHarness {
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+        fn session_id(&self) -> String {
+            "mock".into()
+        }
+        fn resumes(&self) -> bool {
+            true
+        }
+        fn send(&mut self, text: &str, _images: &[(String, String)]) -> Result<(), String> {
+            self.sent.push(text.into());
+            Ok(())
+        }
+        fn recv(&mut self) -> crate::harness::Fut<'_, Option<super::Ev>> {
+            Box::pin(async { self.rx.recv().await })
+        }
+        fn interrupt(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            self.interrupted += 1;
+            let _ = self.tx.send(super::Ev::End(Some("cancelled".into())));
+            Box::pin(async { Ok(()) })
+        }
+        fn compact(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn close(&mut self) -> crate::harness::Fut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_clears_pending_messages_online_and_offline() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("seimei-disp-stop-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: Arc::new(crate::cost::Cost::new(&dir)),
+            push,
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
+        let mut t = super::Turns::new(d.clone());
+
+        // Offline: a queued message sets busy, and Interrupt drops pending and clears busy.
+        t.offline(super::Cmd::Deliver { text: "queued offline".into(), images: vec![], src: Some(super::Source::User(1)) });
+        assert!(t.busy && !t.pending.is_empty());
+        t.offline(super::Cmd::Interrupt);
+        assert!(!t.busy && t.pending.is_empty() && t.inputs.is_empty());
+
+        // Online: Interrupt clears any queued pending item and settles the cancelled turn as Stopped.
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut h = MockHarness { sent: vec![], interrupted: 0, rx: ev_rx, tx: ev_tx };
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Deliver { text: "run".into(), images: vec![], src: Some(super::Source::User(2)) }).unwrap();
+        cmd_tx.send(super::Cmd::Interrupt).unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            (t.busy, t.pending.len(), t.stopping, h.sent, h.interrupted)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let (busy, pending_len, stopping, sent, interrupted) = handle.await.unwrap();
+        assert!(!busy && pending_len == 0 && !stopping);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(interrupted, 1);
+        assert!(events.after(0).iter().any(|e| e["type"] == "system" && e["text"] == "Stopped"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Lowercase, one space between words.
@@ -1111,11 +1227,18 @@ impl Turns {
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Interrupt) => {
+                        self.pending.clear();
                         if self.connected && self.busy {
                             self.stopping = true;
                             if let Err(e) = h.interrupt().await {
+                                self.stopping = false;
                                 eprintln!("seimei: interrupt: {e}");
                             }
+                        } else if self.busy {
+                            self.inputs.clear();
+                            self.stopping = false;
+                            self.events.set_turn(Map::new());
+                            self.set(None, Some(false));
                         }
                     }
                     Some(Cmd::Handoff(tx)) => {
@@ -1173,6 +1296,17 @@ impl Turns {
 
     /// A command while there is no session: messages wait for the next one.
     fn offline(&mut self, cmd: Cmd) {
+        if matches!(cmd, Cmd::Interrupt) {
+            self.pending.clear();
+            self.inputs.clear();
+            self.stopping = false;
+            if self.busy {
+                self.events.add(json!({"type": "system", "text": "Stopped", "lane": "c"}));
+                self.events.set_turn(Map::new());
+                self.set(None, Some(false));
+            }
+            return;
+        }
         if let Some(c) = self.command(cmd) {
             self.pending.push(c);
         }
@@ -1213,6 +1347,7 @@ impl Turns {
     /// Returns the message to write.
     fn deliver(&mut self, mut text: String, images: Vec<(String, String)>, src: Option<Source>) -> Option<Content> {
         self.idle_due = None;
+        self.stopping = false;
         if !self.notes.is_empty() {
             let notes: Vec<String> =
                 self.notes.drain(..).map(|n| format!("- {}", n.rsplit('\0').next().unwrap_or(""))).collect();
@@ -1445,9 +1580,14 @@ impl Turns {
         if self.d.tools.offer.swap(false, Ordering::SeqCst) {
             let _ = self.d.tools.offer_on(None);
         }
+        let cancelled = self.stopping || failed.as_deref() == Some("cancelled");
+        if cancelled {
+            self.pending.clear();
+            self.inputs.clear();
+        }
         if let Some(why) = failed {
             let lane = self.events.turn().get("lane").cloned().unwrap_or(json!("c"));
-            if self.stopping {
+            if cancelled {
                 self.events.add(json!({"type": "system", "text": "Stopped", "lane": lane}));
             } else {
                 let text = format!("Turn failed: {}", crate::util::turn_error(&why));
