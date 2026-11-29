@@ -301,8 +301,18 @@ pub fn sh_quote(s: &str) -> String {
     shlex::try_quote(s).map_or_else(|_| "''".into(), |q| q.into_owned())
 }
 
-/// Returns unused 4 KB pages from glibc's arenas to the OS; a no-op elsewhere.
+static TRIM_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers an extra allocator purge callback invoked by `trim_heap` (e.g. jemalloc arena purge).
+pub fn on_trim(f: fn()) {
+    let _ = TRIM_HOOK.set(f);
+}
+
+/// Returns unused 4 KB pages from the allocator and glibc's C heap to the OS; a no-op elsewhere.
 pub fn trim_heap() {
+    if let Some(f) = TRIM_HOOK.get() {
+        f();
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
