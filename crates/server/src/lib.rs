@@ -1204,7 +1204,9 @@ async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response 
 
 async fn usage_view(State(app): Shared) -> Response {
     let _ = app.usage.refresh_agy(15.0).await;
-    ok(app.usage.snapshot())
+    let resp = ok(app.usage.snapshot());
+    seimei_core::util::trim_heap();
+    resp
 }
 
 /// Today's tokens per harness and per session, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
@@ -1213,7 +1215,9 @@ async fn usage_today(State(app): Shared) -> Response {
         let own = app.pool.own_sessions();
         app.usage.today(&app.cost, &seimei_core::agy::default_root(), &own)
     });
-    ok(today.await.unwrap_or_else(|_| json!({})))
+    let resp = ok(today.await.unwrap_or_else(|_| json!({})));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn cost_view(State(app): Shared) -> Response {
@@ -1222,12 +1226,16 @@ async fn cost_view(State(app): Shared) -> Response {
         me.cost.refresh();
         me.cost.summary(me.usage.week_resets())
     });
-    ok(summary.await.unwrap_or_else(|_| json!({})))
+    let resp = ok(summary.await.unwrap_or_else(|_| json!({})));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn metrics_view(State(app): Shared) -> Response {
     let rows = tokio::task::spawn_blocking(move || app.metrics(None)).await.unwrap_or_default();
-    ok(json!({"workers": rows}))
+    let resp = ok(json!({"workers": rows}));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 /// One shikigami's run so far, for the details sheet: kept off the page's own load, since pricing takes a while.
@@ -1236,7 +1244,9 @@ async fn worker_metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> Res
         return text(StatusCode::NOT_FOUND, "404: Not Found");
     }
     let rows = tokio::task::spawn_blocking(move || app.metrics(Some(&id))).await.unwrap_or_default();
-    ok(json!({"metrics": rows.into_iter().next()}))
+    let resp = ok(json!({"metrics": rows.into_iter().next()}));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn audit(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {

@@ -4,14 +4,14 @@
 mod setup;
 mod update;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// mimalloc keeps freed memory a second, commits whole arenas up front and allows THP; that left the server at 2-3x glibc's RSS.
-/// Run before main so the options take effect before the first arena mmap; ALLOW_THP=0 uses MADV_NOHUGEPAGE on mimalloc's own arenas, so children never inherit it.
+/// mimalloc keeps freed memory a second, commits whole arenas up front and allows THP.
+/// Run before main so the options take effect before the first arena mmap; ALLOW_THP=0 applies only to mimalloc's own arenas.
 /// The option numbers are mimalloc v3's `mi_option_t`.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 extern "C" fn tune_alloc() {
     const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
     const PURGE_DELAY: std::ffi::c_int = 15;
@@ -27,7 +27,23 @@ extern "C" fn tune_alloc() {
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Cap glibc to two arenas and keep large buffers on mmap so tokio threads do not fragment freed pages.
+/// Run before main so the options take effect before any thread allocates.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" fn tune_alloc() {
+    // M_TRIM_THRESHOLD (-1), M_MMAP_THRESHOLD (-3) and M_ARENA_MAX (-8) from glibc <malloc.h>.
+    const M_TRIM_THRESHOLD: libc::c_int = -1;
+    const M_MMAP_THRESHOLD: libc::c_int = -3;
+    const M_ARENA_MAX: libc::c_int = -8;
+    // SAFETY: mallopt updates glibc's global allocator tuning before any thread spawns.
+    unsafe {
+        libc::mallopt(M_ARENA_MAX, 2);
+        libc::mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+        libc::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
 #[used]
 #[unsafe(link_section = ".init_array")]
 static TUNE_ALLOC: extern "C" fn() = tune_alloc;
@@ -562,6 +578,19 @@ fn main() {
         });
         tokio::spawn(push.run());
         tokio::spawn(app.uploads.clone().run());
+        // Release startup churn and trim glibc arenas once a minute while idle.
+        seimei_core::util::trim_heap();
+        let (trim_d, trim_pool) = (app.dispatcher.clone(), app.pool.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if !trim_d.busy() && trim_pool.running() == 0 {
+                    seimei_core::util::trim_heap();
+                }
+            }
+        });
         let (d, pool, ev) = (app.dispatcher.clone(), app.pool.clone(), events.clone());
         let d2 = d.clone();
         tokio::spawn(update::restart_when_idle(
