@@ -254,7 +254,7 @@ impl CacheAgg {
             };
             ("explicit", sec, None, None, None)
         } else {
-            let (med, min_m, max_h) = kaplan_meier(&self.survival);
+            let (med, min_m, max_h) = pava_survival(&self.survival);
             ("lru", None, med, min_m, max_h)
         };
         let r2 = |x: f64| (x * 100.0).round() / 100.0;
@@ -282,9 +282,9 @@ impl CacheAgg {
     }
 }
 
-/// Kaplan-Meier 50% survival estimate across `(gap_sec, survived)` observations.
-/// Hits are right-censored at `gap_sec`; misses are failure events.
-pub fn kaplan_meier(obs: &[(u32, bool)]) -> (Option<f64>, Option<f64>, Option<f64>) {
+/// Non-increasing PAVA isotonic regression 50% survival estimate across `(gap_sec, hit)` observations.
+/// Cache probes are current-status data: a hit means `TTL >= gap`, a miss means `TTL < gap`.
+pub fn pava_survival(obs: &[(u32, bool)]) -> (Option<f64>, Option<f64>, Option<f64>) {
     if obs.is_empty() {
         return (None, None, None);
     }
@@ -296,27 +296,71 @@ pub fn kaplan_meier(obs: &[(u32, bool)]) -> (Option<f64>, Option<f64>, Option<f6
         .find(|&&(g, hit)| !hit && g >= 60)
         .or_else(|| sorted.iter().find(|&&(_, hit)| !hit))
         .map(|&(g, _)| g as f64);
-    let total = sorted.len();
-    let mut surv = 1.0_f64;
-    let mut median = None;
-    let mut i = 0;
-    while i < total {
-        let t = sorted[i].0;
-        let at_risk = total - i;
-        let mut misses = 0usize;
-        while i < total && sorted[i].0 == t {
-            if !sorted[i].1 {
-                misses += 1;
-            }
-            i += 1;
-        }
-        if misses > 0 {
-            surv *= 1.0 - (misses as f64 / at_risk as f64);
-            if median.is_none() && surv <= 0.5 {
-                median = Some(t as f64);
-            }
+
+    struct Block {
+        min_t: f64,
+        max_t: f64,
+        hits: u64,
+        count: u64,
+    }
+    impl Block {
+        fn rate(&self) -> f64 {
+            self.hits as f64 / self.count as f64
         }
     }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let t = sorted[i].0;
+        let mut hits = 0u64;
+        let mut count = 0u64;
+        while i < sorted.len() && sorted[i].0 == t {
+            if sorted[i].1 {
+                hits += 1;
+            }
+            count += 1;
+            i += 1;
+        }
+        let mut b = Block { min_t: t as f64, max_t: t as f64, hits, count };
+        // Pool adjacent blocks while the right block has a higher hit rate than the left.
+        while let Some(last) = blocks.last() {
+            if b.hits * last.count > last.hits * b.count {
+                let prev = blocks.pop().unwrap();
+                b = Block {
+                    min_t: prev.min_t,
+                    max_t: b.max_t,
+                    hits: prev.hits + b.hits,
+                    count: prev.count + b.count,
+                };
+            } else {
+                break;
+            }
+        }
+        blocks.push(b);
+    }
+
+    let median = match blocks.iter().position(|b| b.rate() < 0.5) {
+        None => None,
+        Some(0) => max_hit.map(|_| blocks[0].min_t),
+        Some(k) => {
+            let hi = &blocks[k - 1];
+            let lo = &blocks[k];
+            let hi_r = hi.rate();
+            let lo_r = lo.rate();
+            let t_hi = hi.max_t;
+            let t_lo = lo.min_t;
+            if (hi_r - 0.5).abs() < f64::EPSILON {
+                Some(t_hi)
+            } else if t_lo - t_hi > t_hi.max(600.0) {
+                // Skip interpolating across an unbracketed long idle gap (e.g. an overnight miss).
+                None
+            } else {
+                let frac = (hi_r - 0.5) / (hi_r - lo_r);
+                Some(t_hi + frac * (t_lo - t_hi))
+            }
+        }
+    };
     (median, min_miss, max_hit)
 }
 
@@ -1822,7 +1866,7 @@ mod tests {
     }
 
     #[test]
-    fn kaplan_meier_computes_median_survival_and_range() {
+    fn pava_survival_computes_median_and_ignores_overnight_gaps() {
         let obs = vec![
             (60, true),
             (120, true),
@@ -1838,14 +1882,41 @@ mod tests {
             (1200, false),
             (1800, false),
         ];
-        // Risk set at 420 is 8 (S=7/8=0.875), at 720 is 5 (S=0.70), at 960 is 3 (S=0.467 <= 0.5).
-        let (med, min_miss, max_hit) = kaplan_meier(&obs);
-        assert_eq!(med, Some(960.0));
+        // PAVA pools [420..600] to 2/3 and [720..900] to 1/2, then drops to 0 at 960.
+        let (med, min_miss, max_hit) = pava_survival(&obs);
+        assert_eq!(med, Some(900.0));
         assert_eq!(min_miss, Some(420.0));
         assert_eq!(max_hit, Some(900.0));
 
-        // All-hit right-censored sample has no median yet but reports max_hit.
-        let (med, min_miss, max_hit) = kaplan_meier(&[(60, true), (300, true), (600, true)]);
+        // Bracketed crossing interpolates linearly between the last >= 0.5 block and first < 0.5 block.
+        let (med, min_miss, max_hit) = pava_survival(&[
+            (60, true),
+            (300, true),
+            (600, true),
+            (900, false),
+            (1200, false),
+        ]);
+        assert_eq!(med, Some(750.0));
+        assert_eq!(min_miss, Some(900.0));
+        assert_eq!(max_hit, Some(600.0));
+
+        // Overnight miss far above max_hit must not inflate median into hours.
+        let (med, min_miss, max_hit) = pava_survival(&[
+            (60, true),
+            (120, true),
+            (240, false),
+            (300, false),
+            (600, true),
+            (1200, true),
+            (1800, true),
+            (14400, false),
+        ]);
+        assert_eq!(med, None);
+        assert_eq!(min_miss, Some(240.0));
+        assert_eq!(max_hit, Some(1800.0));
+
+        // All-hit sample has no median yet but reports max_hit.
+        let (med, min_miss, max_hit) = pava_survival(&[(60, true), (300, true), (600, true)]);
         assert_eq!((med, min_miss, max_hit), (None, None, Some(600.0)));
     }
 
@@ -1876,7 +1947,7 @@ mod tests {
         assert_eq!(lru.continuing_turns, 5);
         assert_eq!(lru.rebuilds, 4);
         assert_eq!((lru.idle, lru.mid_context, lru.compact, lru.eviction), (1, 1, 1, 1));
-        // Compaction must not enter Kaplan-Meier survival samples; only hit(60), evict(30), idle(650).
+        // Compaction must not enter PAVA survival samples; only hit(60), evict(30), idle(650).
         assert_eq!(lru.survival, vec![(60, true), (30, false), (650, false)]);
 
         // Explicit 1h TTL stream: miss past 1h is ttl, miss at 10m is eviction.
