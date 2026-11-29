@@ -462,7 +462,7 @@ impl Tools {
             "stop" => {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
                 let state = w.state();
-                if !ACTIVE.contains(&state.as_str()) {
+                if !crate::workers::stoppable(&state) {
                     return text(&format!("{} is not running ({state}).", w.name()), false);
                 }
                 w.stop().await;

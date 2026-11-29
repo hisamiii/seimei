@@ -262,6 +262,7 @@ async fn acp_shikigami() {
     let note =
         |from: usize| log(&w)[from..].iter().any(|e| e["text"] == "The message sent during the turn did not go.");
     assert!(note(from), "a message queued behind a stopped turn is said to be lost");
+    assert!(!said(&w, from).iter().any(|s| s.contains("too late")), "stopped worker must not run the queued turn");
 
     // A turn that fails says so of the message queued behind it too.
     let from = log(&w).len();
