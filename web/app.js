@@ -86,12 +86,16 @@ function thenGo(run) {
 }
 
 // Where the drawer's picks go.
-nav.go = go;
+nav.go = (tab) => (pageOpen() ? thenGo(() => go(tab)) : go(tab));
 nav.thread = openThread;
 nav.agent = openPage;
 nav.threadsArchive = () => {
-  go('threads');
-  openThreadsArch();
+  const openArch = () => {
+    go('threads');
+    openThreadsArch();
+  };
+  if (pageOpen()) thenGo(openArch);
+  else openArch();
 };
 // The send sheet's Show: from a thread's page back to the chat.
 hooks.home = () => (pageOpen() ? thenGo(() => go('chat')) : go('chat'));
@@ -116,9 +120,10 @@ window.addEventListener('popstate', () => {
 
 // ---------- header and drawer ----------
 
-// News for the user in seimei's chat while it is out of view: the drawer's seimei count, and the dot on a thread page's back button.
+// News for the user in seimei's chat while it is out of view: the drawer's seimei count, and the badge on a thread page's back button.
 const chatInView = () => S.tab === 'chat' && !pageOpen() && !document.hidden;
-hooks.seimeiNews = () => !chatInView() && (S.unread > 0 || waitingApprovals().length > 0);
+hooks.seimeiNewsCount = () => (chatInView() ? 0 : (S.unread || 0) + waitingApprovals().length);
+hooks.seimeiNews = () => hooks.seimeiNewsCount() > 0;
 
 function chrome() {
   const { asks } = agentCounts();
@@ -131,19 +136,24 @@ function chrome() {
   }
   if (chatInView()) S.unread = 0;
   $('title').textContent = TITLES[S.tab];
-  // The dispatcher on an ACP agent or Codex says which; the default harness goes without saying.
-  const harness = S.session.harness || '';
-  $('harness').hidden = S.tab !== 'chat' || !harness.startsWith('acp:');
-  $('harness').textContent = harness.replace(/^acp:/, 'on ');
+  // Show the active harness on the chat tab whenever the server reports one.
+  const harness = (S.session.harness || '').replace(/^acp:/, '').trim();
+  $('harness').hidden = S.tab !== 'chat' || !harness;
+  $('harness').textContent = harness ? `on ${harness}` : '';
   $('status').dataset.s = s;
   $('status-text').textContent = text;
   // Idle and working go without saying in the chat (its working line shows a turn); only problems and asks show.
   $('status').hidden = !text || (S.tab === 'chat' && (s === 'idle' || s === 'working'));
 
-  // The menu icon's dot: a thread answered, an agent asks, or seimei said something while the chat is out of view.
-  const news = S.threads.some((t) => t.unread > 0) || asks > 0 || (S.tab !== 'chat' && hooks.seimeiNews());
-  $('drawer-dot').hidden = !news;
-  $('drawer-btn').setAttribute('aria-label', news ? 'Open the menu, news' : 'Open the menu');
+  // The menu icon's count badge: unread threads, agents asking, or chat news while out of view.
+  const threadUnread = S.threads.reduce((a, t) => a + (t.unread || 0), 0);
+  const chatNews = S.tab !== 'chat' ? hooks.seimeiNewsCount() : 0;
+  const newsCount = asks + threadUnread + chatNews;
+  const badge = $('drawer-badge');
+  badge.hidden = !newsCount;
+  badge.textContent = newsCount > 99 ? '99+' : String(newsCount);
+  badge.classList.toggle('attn', asks > 0);
+  $('drawer-btn').setAttribute('aria-label', newsCount ? `Open the menu, ${newsCount} new` : 'Open the menu');
   if (S.tab === 'threads') renderThreads();
   renderDrawer();
 }

@@ -1,15 +1,16 @@
-// The navigation drawer (M3 modal): seimei, the recent side threads, agents and watches, files; usage and settings at its foot.
-// The menu icon opens it, and so does a sideways swipe anywhere; the phone's back button closes it.
-import { $, S, hooks, el, svg, short, when } from './util.js';
-import { fromWorker, fromSession, tile, tint, pageOpen } from './agents.js';
+// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, side threads, agents, watches, files; usage and settings at its foot.
+import { $, S, hooks, el, svg, fmtPct, short, when } from './util.js';
+import { fromWorker, fromSession, tile, pageOpen } from './agents.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
-import { tone, fmtPct } from './usage.js';
+import { tone } from './usage.js';
 import { sheet } from './sheet.js';
 
 const wrap = $('drawer');
 const list = $('drawer-list');
 const foot = $('drawer-foot');
+const desktop = matchMedia('(min-width: 1080px)');
+const isRail = () => desktop.matches;
 const CHEV = 'm9 6 6 6-6 6';
 const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 const FILES = 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01';
@@ -20,7 +21,7 @@ const RECENT = { threads: 3, agents: 4, watches: 3 };
 // Set by app.js: where a pick goes (a page, a thread, the threads archive).
 export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {} };
 
-export const drawerOpen = () => !wrap.hidden;
+export const drawerOpen = () => !isRail() && !wrap.hidden;
 
 function item(icon, label, { trail = null, on = false, cls = '', run }) {
   const b = el('button', `ditem sl${on ? ' on' : ''}${cls ? ` ${cls}` : ''}`);
@@ -76,7 +77,7 @@ function recentAgents() {
 }
 
 export function renderDrawer() {
-  if (wrap.hidden) return;
+  if (wrap.hidden && !isRail()) return;
   const tab = S.tab;
   const parts = [];
   const n = S.unread || 0;
@@ -86,7 +87,8 @@ export function renderDrawer() {
 
   parts.push(head('Side threads', () => nav.go('threads')));
   for (const t of S.threads.slice(0, RECENT.threads)) {
-    parts.push(item(svg(THR, 22), t.name, { run: () => nav.thread(t.id), trail: t.unread ? el('i', 'ndot') : null }));
+    parts.push(item(svg(THR, 22), t.name, { run: () => nav.thread(t.id),
+      trail: t.unread ? el('i', 'nbadge', t.unread > 99 ? '99+' : String(t.unread)) : null }));
   }
   if (S.threadsArchived) parts.push(item(svg(ARCH, 22), 'Archived', { cls: 'darch', run: () => nav.threadsArchive() }));
   parts.push(el('hr'));
@@ -95,7 +97,6 @@ export function renderDrawer() {
   for (const x of recentAgents()) {
     const name = el('b', null, x.name);
     const proj = el('small', null, x.project && x.project !== x.name ? x.project : '');
-    if (x.project) proj.style.color = tint(x.project);
     parts.push(item(miniTile(x), [name, proj], { cls: `ag ${x.state}`, run: () => nav.agent(x.kind, x.id),
       trail: el('time', null, x.state === 'done' ? when(x.since) : short(x.since)) }));
   }
@@ -129,7 +130,7 @@ hooks.drawer = renderDrawer;
 let after = null;
 
 export function openDrawer() {
-  if (!wrap.hidden || pageOpen() || !sheet.wrap.hidden) return;
+  if (isRail() || !wrap.hidden || pageOpen() || !sheet.wrap.hidden) return;
   wrap.hidden = false;
   history.pushState({ drawer: true }, '');
   renderDrawer();
@@ -138,15 +139,25 @@ export function openDrawer() {
 }
 
 function pick(run) {
+  if (isRail()) return run();
   after = run;
   closeDrawer();
 }
 
 export function closeDrawer() {
-  if (wrap.hidden) return;
+  if (isRail() || wrap.hidden) return;
   if (history.state?.drawer) history.back();
   else drawerGone();
 }
+
+desktop.addEventListener('change', () => {
+  if (isRail()) {
+    wrap.hidden = true;
+    renderDrawer();
+    loadWatches();
+  }
+});
+if (isRail()) requestAnimationFrame(() => { renderDrawer(); loadWatches(); });
 
 // popstate: the drawer's entry is gone; then the pick, if any.
 export function drawerGone() {
@@ -183,7 +194,7 @@ function takes(el, right) {
 
 document.addEventListener('touchstart', (e) => {
   swipe = null;
-  if (e.touches.length !== 1) return;
+  if (isRail() || e.touches.length !== 1) return;
   const open = !wrap.hidden;
   if (!open && (pageOpen() || !sheet.wrap.hidden)) return;
   const p = e.touches[0];
