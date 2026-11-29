@@ -704,36 +704,51 @@ async function submit(e) {
   autosize();
   tray();
   const answering = P.kind === 'session' && P.ask?.answerable;
-  const sent = P.kind === 'session' && !answering ? pend(text || files.map((a) => a.name).join(', ')) : null;
+  const sent = !answering ? pend(text || files.map((a) => a.name).join(', ')) : null;
   stick(true);
   await Promise.all(files.map((a) => a.upload).filter(Boolean));
   const ids = files.filter((a) => a.id).map((a) => a.id);
-  let r;
   const p = P;
-  if (P.kind === 'thread' && !P.id) r = await postJSON('api/threads', { text, files: ids, quote: P.row.quote?.id });
-  else if (P.kind === 'thread') r = await postJSON(`api/threads/${P.id}/send`, { text, files: ids });
-  else if (P.kind === 'worker') r = await postJSON(`api/workers/${encodeURIComponent(P.id)}/send`, { text, files: ids });
-  else if (answering) r = await postJSON(`api/sessions/${P.id}/answer`, { tool_id: P.ask.tool_id, text, files: ids });
-  else r = await postJSON(`api/sessions/${P.id}/send`, { text, files: ids });
+  if (!text && !ids.length) {
+    if (sent) unpend(sent);
+    if (P === p) {
+      note("Couldn't upload the attached file");
+      composerState();
+    }
+    return;
+  }
+  let r;
+  if (p.kind === 'thread' && !p.id) r = await postJSON('api/threads', { text, files: ids, quote: p.row.quote?.id });
+  else if (p.kind === 'thread') r = await postJSON(`api/threads/${p.id}/send`, { text, files: ids });
+  else if (p.kind === 'worker') r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids });
+  else if (answering) r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, text, files: ids });
+  else r = await postJSON(`api/sessions/${p.id}/send`, { text, files: ids });
   if (!r.ok) {
     if (sent) unpend(sent);
-    P.input.value = text;
-    P.files.unshift(...files.filter((a) => a.id));
-    tray();
-    autosize();
-    note(r.error);
+    if (P === p) {
+      if (!P.input.value) P.input.value = text;
+      P.files.unshift(...files.filter((a) => a.id));
+      tray();
+      autosize();
+      note(r.error);
+    }
     return;
   }
   files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+  if (P !== p) return;
   // The session held a relayed message for the user's OK: say where to give it.
   note(r.held ? r.note || 'It waits for your OK in the session.' : null, 'held');
   // The draft is a thread now: its log so far, and the stream's events for it from here.
-  if (r.thread && P === p && !P.id) {
+  if (r.thread && !P.id) {
     P.id = r.thread.id;
     P.row = { ...P.row, ...r.thread };
     hooks.threads?.();
     const h = await getJSON(`api/threads/${P.id}`);
-    if (h && P === p) add(h.events);
+    if (h && P === p) add(h.events, !!h.reset);
+  } else if (P.kind === 'worker' || P.kind === 'thread') {
+    // If the stream is quiet or missed the flash, catch up over HTTP so the sent message never stalls.
+    if (!S.online) refreshPage();
+    else if (sent) setTimeout(() => { if (P === p && P.pending.includes(sent)) refreshPage(); }, 800);
   }
   if (r.via === 'seimei') snack(r.held ? 'Held until you allow it in its terminal' : 'In its inbox');
   composerState();
@@ -771,23 +786,53 @@ function stick(force = false) {
 const KEEP_PAGE = 400;
 // What a session's timeline holds: a copy of another shape is drawn anew, so bump it when the server shows more of a transcript.
 const SHAPE = 3;
-function add(events) {
+function resetTimeline() {
+  P.thread.replaceChildren();
+  P.empty = el('div', 'note', 'Nothing yet');
+  P.thread.append(P.empty);
+  P.renderer = new Renderer(P.thread);
+  P.ids = new Set();
+  P.raw = [];
+  P.last = 0;
+  P.thread.append(...P.pending);
+}
+
+function add(events, reset = false) {
+  if (reset) resetTimeline();
   const fresh = events.filter((ev) => ev.id == null || !P.ids.has(String(ev.id)));
+  // A worker or thread catch-up fetch can overlap a newer stream flash: rebuild in id order so tool calls and results stay paired.
+  const outOfOrder = !reset && P.kind !== 'session' && fresh.some((ev) => typeof ev.id === 'number' && ev.id < P.last);
+  if (outOfOrder) {
+    const merged = P.raw.concat(fresh).sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).slice(-KEEP_PAGE);
+    resetTimeline();
+    for (const ev of merged) {
+      if (ev.id != null) P.ids.add(String(ev.id));
+      if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
+      P.renderer.add(ev);
+    }
+    if (merged.length) P.empty?.remove();
+    P.raw = merged;
+  } else {
+    for (const ev of fresh) {
+      if (ev.id != null) P.ids.add(String(ev.id));
+      if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
+      P.renderer.add(ev);
+    }
+    if (fresh.length) {
+      P.empty?.remove();
+      P.raw = P.raw.concat(fresh).slice(-KEEP_PAGE);
+    }
+  }
   for (const ev of fresh) {
-    if (ev.id != null) P.ids.add(String(ev.id));
-    if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
-    P.renderer.add(ev);
     // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
     if (ev.type === 'user' && P.pending.length) {
       const i = P.pending.findIndex((n) => n.textContent === ev.text);
       P.pending.splice(Math.max(i, 0), 1)[0].remove();
     }
   }
-  if (fresh.length) {
-    if (P.kind === 'thread') seenSoon();
-    P.empty?.remove();
+  if (fresh.length || reset) {
+    if (P.kind === 'thread' && fresh.length) seenSoon();
     P.thread.append(...P.pending);
-    P.raw = P.raw.concat(fresh).slice(-KEEP_PAGE);
     const p = P;
     if (p.id != null) keep.later(`${p.kind}-${p.id}`, () => ({ events: p.raw, last: p.last, next: p.next, row: p.row, shape: SHAPE }));
   }
@@ -796,32 +841,43 @@ function add(events) {
 // One poll at a time: only the latest one draws and schedules the next, so an older answer never moves the offset back.
 let pollTimer = 0;
 let pollRun = 0;
-// The poll whose read is on its way, and whether the transcript grew meanwhile: then one more read follows it.
+// The poll whose read is on its way, and whether new activity arrived meanwhile: then one more read follows it.
 let reading = 0;
 let again = false;
 async function poll(soon = false) {
-  clearTimeout(pollTimer);
   if (!P || P.kind !== 'session') return;
+  if (reading && reading === pollRun) {
+    again = true;
+    return;
+  }
+  clearTimeout(pollTimer);
   const p = P;
   const run = ++pollRun;
   if (soon) await new Promise((r) => setTimeout(r, 600));
-  if (run !== pollRun) return;
+  if (P !== p || run !== pollRun) return;
   reading = run;
-  const r = await getJSON(`api/sessions/${p.id}${p.next != null ? `?from=${p.next}` : ''}`, () => {
+  let r = await getJSON(`api/sessions/${p.id}${p.next != null ? `?from=${p.next}` : ''}`, () => {
     p.row = { ...p.row, reach: 'The session has ended', via: null };
   });
+  if (P !== p || run !== pollRun) {
+    if (reading === run) reading = 0;
+    return;
+  }
+  const sidChanged = r && p.row.session_id && r.session?.session_id && r.session.session_id !== p.row.session_id;
+  const shrunk = r && p.next != null && typeof r.next === 'number' && r.next < p.next;
+  if (r && (sidChanged || shrunk) && !r.reset) {
+    // The session went on in another transcript or shrunk: fetch fresh in place so any unsent draft stays intact.
+    keep.drop(`session-${p.id}`);
+    r = await getJSON(`api/sessions/${p.id}`);
+    if (r) r.reset = true;
+  }
   if (reading === run) reading = 0;
   if (P !== p || run !== pollRun) return;
-  if (r && ((p.next != null && r.next < p.next) || r.reset || r.session.session_id !== p.row.session_id)) {
-    // The session went on in another transcript, or ran far ahead: draw it again.
-    keep.drop(`session-${p.id}`);
-    return openPage('session', p.id);
-  }
   pollTimer = setTimeout(poll, document.hidden ? 8000 : 2000);
   if (!r) return composerState();
   p.next = r.next;
   p.row = { ...p.row, ...r.session, reach: r.reach, via: r.via };
-  add(r.events);
+  add(r.events, !!r.reset);
   p.renderer.live(r.doing && { ...r.doing, output: r.live?.output });
   question(r.ask);
   head();
@@ -832,9 +888,9 @@ async function poll(soon = false) {
     poll();
   }
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshPage(); });
 
-// The server saw the session's transcript grow: read on now rather than at the next poll.
+// The server saw the session change: read on now rather than at the next poll.
 export function sessionEvent(ev) {
   if (P?.kind !== 'session' || String(P.id) !== String(ev.pid)) return;
   if (reading && reading === pollRun) again = true;
@@ -848,9 +904,16 @@ setInterval(() => {
 
 export function sheetEvent(ev) {
   if ((P?.kind !== 'worker' && P?.kind !== 'thread') || P.id !== ev.worker) return;
+  const id = ev.ev?.id;
+  const prev = P.last;
+  const gap = typeof id === 'number' && prev > 0 && id > prev + 1 && P.gapAt !== id;
   add([ev.ev]);
   if (P.kind === 'thread') head();
   stick();
+  if (gap) {
+    P.gapAt = id;
+    refreshPage(prev);
+  }
 }
 
 // What the user saw of an open thread, told to the server a moment later (its unread count and push go by it).
@@ -1157,10 +1220,17 @@ function build(kind, id, row) {
 
 export async function openPage(kind, id) {
   const reopen = P && P.kind === kind && P.id === id;
+  clearTimeout(pollTimer);
+  pollRun++;
+  reading = 0;
+  again = false;
   // The page as last seen draws at once; the server then sends only what came since.
   const copy = keep.read(`${kind}-${id}`);
   const kept = kind === 'session' && copy?.shape !== SHAPE ? null : copy;
-  const live = kind === 'worker' ? S.workers.find((x) => x.id === id) : kind === 'thread' ? S.threads.find((x) => x.id === id) : null;
+  const listedNow = () => (kind === 'worker' ? S.workers.find((x) => x.id === id)
+    : kind === 'thread' ? S.threads.find((x) => x.id === id)
+    : S.sessions.find((x) => String(x.pid) === String(id)));
+  const live = listedNow();
   if (kept?.events) {
     build(kind, id, { ...kept.row, ...live });
     P.next = kept.next ?? null;
@@ -1173,8 +1243,10 @@ export async function openPage(kind, id) {
     : `api/sessions/${id}${kept?.next != null ? `?from=${kept.next}` : ''}`;
   let gone = false;
   let r = await getJSON(path, () => { gone = true; });
-  // A pid the system gave to another session since: that one is new here.
-  if (r && kind === 'session' && kept?.next != null && kept.row?.session_id && r.session.session_id !== kept.row.session_id) {
+  // A pid given to another session, or a transcript that shrank: load it fresh from the server.
+  const sidChanged = r && kind === 'session' && kept?.next != null && kept.row?.session_id && r.session.session_id !== kept.row.session_id;
+  const shrunk = r && kind === 'session' && kept?.next != null && typeof r.next === 'number' && r.next < kept.next;
+  if ((sidChanged || shrunk) && !r.reset) {
     r = await getJSON(`api/sessions/${id}`);
     if (r) r.reset = true;
   }
@@ -1185,16 +1257,17 @@ export async function openPage(kind, id) {
     if (kind === 'session' && P?.kind === kind && P.id === id) pollTimer = setTimeout(poll, 2000);
     return snack(kept ? 'Offline: this is the last copy' : "Couldn't reach the server");
   }
-  // Drawn anew when there was no copy, or the server says the copy is too old to extend.
+  // Drawn anew when there was no copy; an existing page resets in place so any draft stays intact.
+  const freshLive = listedNow();
   const rec = r.worker || r.thread;
-  if (!kept || r.reset) build(kind, id, kind !== 'session' ? { ...live, ...rec } : { ...r.session, reach: r.reach, via: r.via });
-  else P.row = kind !== 'session' ? { ...P.row, ...live, ...rec } : { ...P.row, ...r.session, reach: r.reach, via: r.via };
-  if (kind !== 'session') add(r.events);
+  if (!kept) build(kind, id, kind !== 'session' ? { ...freshLive, ...rec } : { ...freshLive, ...r.session, reach: r.reach, via: r.via });
+  else P.row = kind !== 'session' ? { ...P.row, ...freshLive, ...rec } : { ...P.row, ...freshLive, ...r.session, reach: r.reach, via: r.via };
+  if (kind !== 'session') add(r.events, !!r.reset);
   else {
     // A poll still on its way read from the old offset.
     pollRun++;
     P.next = r.next;
-    add(r.events);
+    add(r.events, !!r.reset);
     P.renderer.live(r.doing && { ...r.doing, output: r.live?.output });
     question(r.ask);
     if (r.session.session_id) markSeen(r.session);
@@ -1202,7 +1275,7 @@ export async function openPage(kind, id) {
     clearTimeout(pollTimer);
     pollTimer = setTimeout(poll, 2000);
   }
-  if (!kept || r.reset) shown(reopen);
+  if (!kept) shown(reopen);
   else {
     head();
     stick();
@@ -1231,15 +1304,17 @@ function shown(reopen) {
 }
 
 // Back online: the open page fetches what came while the stream was down.
-export async function refreshPage() {
+export async function refreshPage(after = null) {
   if (P?.kind === 'session') return poll();
   if (!P) return;
   const p = P;
   if (!p.id) return;
-  const r = await getJSON(`api/${p.kind}s/${encodeURIComponent(p.id)}?after=${p.last}`);
+  const r = await getJSON(`api/${p.kind}s/${encodeURIComponent(p.id)}?after=${after ?? p.last}`);
   if (!r || P !== p) return;
-  p.row = p.kind === 'thread' ? { ...p.row, ...r.thread } : { ...p.row, ...r.worker, ...S.workers.find((x) => x.id === p.id) };
-  add(r.events);
+  p.row = p.kind === 'thread'
+    ? { ...p.row, ...r.thread }
+    : { ...p.row, ...S.workers.find((x) => x.id === p.id), ...r.worker };
+  add(r.events, !!r.reset);
   head();
   stick();
 }
@@ -1258,6 +1333,9 @@ export const pageOpen = () => !sp.hidden;
 
 export function closePage() {
   clearTimeout(pollTimer);
+  pollRun++;
+  reading = 0;
+  again = false;
   clearTimeout(seenTimer);
   closeSheet(true);
   P?.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
