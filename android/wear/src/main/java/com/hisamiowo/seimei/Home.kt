@@ -6,6 +6,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,6 +38,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,13 +48,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -128,15 +132,24 @@ fun rememberLift(shown: Boolean): Lift {
 @Composable
 fun BoxScope.Header(vm: Model, lift: Lift, title: @Composable () -> Unit) {
     val t = LocalT.current
-    val f = lift.fraction()
-    if (f <= 0f) return
+    val visible by remember(lift) { derivedStateOf { lift.fraction() > 0f } }
+    if (!visible) return
+    val clickable by remember(lift) { derivedStateOf { lift.fraction() > .5f } }
+    val fade = remember(t.surface) { Brush.verticalGradient(0f to t.surface, .8f to t.surface, 1f to t.surface.copy(alpha = 0f)) }
     Box(
         Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 34.dp)
-            .background(Brush.verticalGradient(0f to t.surface, .8f to t.surface, 1f to t.surface.copy(alpha = 0f))).alpha(f),
+            .graphicsLayer { alpha = lift.fraction() }
+            .background(fade),
     )
     Row(
-        Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP - 2.dp).offset(y = (-12).dp * (1 - f)).alpha(f).height(28.dp)
-            .clip(RoundedCornerShape(14.dp)).clickable(enabled = f > .5f) { vm.push(Screen.Drawer) }.padding(horizontal = 8.dp),
+        Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP - 2.dp)
+            .graphicsLayer {
+                val f = lift.fraction()
+                alpha = f
+                translationY = (-12).dp.toPx() * (1f - f)
+            }
+            .height(28.dp)
+            .clip(RoundedCornerShape(14.dp)).clickable(enabled = clickable) { vm.push(Screen.Drawer) }.padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(Modifier.semantics { contentDescription = "Menu" }) {
@@ -169,7 +182,7 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
     val list = rememberLazyListState()
     val lift = rememberLift(false)
     val rows = vm.items.asReversed()
-    val liveHere = vm.live.isNotEmpty() && vm.liveLane == "c"
+    val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "c" } }
     val lead = (if (liveHere) 1 else 0) + vm.pending.size
     val newest = rows.firstOrNull()
     val follow = rememberFollow(list, if (liveHere) "live" else vm.pending.lastOrNull()?.cid ?: newest?.key, vm.sent,
@@ -209,7 +222,7 @@ fun TrajectoryPage(vm: Model, active: Boolean, goto: String?, done: () -> Unit) 
         if (i >= 0) list.scrollToItem(i)
         done()
     }
-    val liveHere = vm.live.isNotEmpty() && vm.liveLane == "t"
+    val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "t" } }
     val follow = rememberFollow(list, if (liveHere) "live" else rows.firstOrNull()?.key, 0)
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Box(Modifier.padding(bottom = PILL_BOTTOM + 4.dp)) {
@@ -411,8 +424,19 @@ private fun RecordingRow(d: Dictation) {
         Box(Modifier.size(24.dp).clip(CircleShape).clickable { d.drop() }.semantics { contentDescription = "Drop" }, contentAlignment = Alignment.Center) {
             Ico(Icons.close, 14.dp, t.text3)
         }
-        Row(Modifier.weight(1f).height(16.dp), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-            for (l in d.levels.takeLast(14)) Box(Modifier.width(2.dp).fillMaxHeight(.15f + .85f * l).clip(RoundedCornerShape(1.dp)).background(t.primary))
+        Canvas(Modifier.weight(1f).height(16.dp)) {
+            val ls = d.levels
+            if (ls.isEmpty()) return@Canvas
+            val start = (ls.size - 14).coerceAtLeast(0)
+            val barW = 2.dp.toPx()
+            val gap = 2.dp.toPx()
+            val rad = CornerRadius(1.dp.toPx())
+            for (i in start until ls.size) {
+                val left = (i - start) * (barW + gap)
+                if (left > size.width) break
+                val h = size.height * (.15f + .85f * ls[i])
+                drawRoundRect(t.primary, Offset(left, (size.height - h) / 2f), Size(barW, h), rad)
+            }
         }
         T("%d:%02d".format(d.seconds / 60, d.seconds % 60), size = SMALL0, color = t.text2, lines = 1)
         Box(Modifier.size(24.dp).clip(RoundedCornerShape(9.dp)).background(t.primary).clickable { d.stop() }
