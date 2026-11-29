@@ -9,6 +9,7 @@ import android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDEN
 import android.hardware.biometrics.BiometricPrompt
 import android.os.CancellationSignal
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.security.GeneralSecurityException
 import java.security.KeyPairGenerator
@@ -176,7 +177,9 @@ object DeviceKey {
      * A ScreenLock key throws UserNotAuthenticatedException until the screen lock was entered.
      */
     fun signer(): Signature = Signature.getInstance("SHA256withECDSA").apply {
-        initSign(store().getKey(ALIAS, null) as PrivateKey)
+        val key = store().getKey(ALIAS, null) as? PrivateKey
+            ?: throw KeyPermanentlyInvalidatedException("key missing")
+        initSign(key)
     }
 
     fun sign(signer: Signature, nonce: String): String {
