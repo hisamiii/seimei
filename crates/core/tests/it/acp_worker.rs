@@ -388,6 +388,154 @@ async fn acp_shikigami() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_multiplexed_shikigami() {
+    let base = std::env::temp_dir().join(format!("seimei-acpmux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work_a, work_b, fake) =
+        (base.join("state"), base.join("work-a"), base.join("work-b"), base.join("fake"));
+    for d in [&state, &work_a, &work_b, &fake] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let work_a = work_a.canonicalize().unwrap();
+    let work_b = work_b.canonicalize().unwrap();
+    let config = base.join("config");
+    std::fs::create_dir_all(config.join("seimei")).unwrap();
+    let mut env = crate::env::Env::lock();
+    env.set("XDG_CONFIG_HOME", &config);
+    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+    let approvals = Arc::new(Approvals::new(events.clone()));
+    let plugins = Arc::new(Plugins::load_at(&toml::Table::new(), &state, "seimei", &[]));
+    let parts = Parts {
+        events: events.clone(),
+        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
+        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
+        approvals: approvals.clone(),
+        audit: Arc::new(Audit::new(&state)),
+        terminal: String::new(),
+        plugins,
+    };
+    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
+    let mux = Agent {
+        command: root().join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+            ("FAKE_ACP_MUX".into(), "1".into()),
+            ("FAKE_ACP_STEER".into(), "1".into()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    pool.agents.set(BTreeMap::from([("mux".to_string(), mux)])).unwrap();
+
+    // Approve worker A's cards and deny worker B's cards based on worker name.
+    let (ev, a) = (events.clone(), approvals.clone());
+    tokio::spawn(async move {
+        let mut q = ev.subscribe();
+        while let Some(e) = q.recv().await {
+            if e["type"] == "approval" && e["aid"].is_string() {
+                let yes = e["who"] == "mux-a";
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                a.decide(e["aid"].as_str().unwrap(), yes, None, None);
+            }
+        }
+    });
+
+    let make = |name: &str, task: &str, cwd: &std::path::Path| Summon {
+        name: name.into(),
+        task: task.into(),
+        cwd: cwd.display().to_string(),
+        model: String::new(),
+        effort: None,
+        context: "256k".into(),
+        subagents: String::new(),
+        project: None,
+        link: None,
+        tools: vec![],
+        mode: None,
+        harness: Some("acp:mux".into()),
+        worktree: None,
+    };
+
+    // 1. Two concurrent shikigami share one OS process and keep distinct cwds.
+    let (wa, wb) = tokio::join!(
+        pool.summon(make("mux-a", "!cwd", &work_a)),
+        pool.summon(make("mux-b", "!cwd", &work_b)),
+    );
+    let (wa, wb) = (wa.unwrap(), wb.unwrap());
+    let (wa2, wb2) = (wa.clone(), wb.clone());
+    assert!(until(20, || wa2.state() == "done" && wb2.state() == "done").await);
+    assert_eq!(wa.rec().result, work_a.display().to_string());
+    assert_eq!(wb.rec().result, work_b.display().to_string());
+
+    let log_lines = || -> Vec<Value> {
+        std::fs::read_to_string(fake.join("log.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect()
+    };
+    let pids: std::collections::HashSet<i64> = log_lines().iter().filter_map(|l| l["pid"].as_i64()).collect();
+    assert_eq!(pids.len(), 1, "both shikigami share one ACP process");
+    let first_pid = *pids.iter().next().unwrap();
+
+    // 2. Concurrent permission cards and mid-turn steering stay isolated per worker.
+    let from_a = log(&wa).len();
+    let from_b = log(&wb).len();
+    wa.send("!tool echo a", None, vec![]).await.unwrap();
+    wb.send("!tool echo b", None, vec![]).await.unwrap();
+    assert!(until(20, || wa2.state() == "done" && wb2.state() == "done").await);
+    assert_eq!(said(&wa, from_a), ["Ran it (allow-once)."]);
+    assert_eq!(said(&wb, from_b), ["Did not run it (reject-once)."]);
+
+    let from_a = log(&wa).len();
+    let from_b = log(&wb).len();
+    wa.send("!steertool", None, vec![]).await.unwrap();
+    assert!(until(20, || log(&wa2)[from_a..].iter().any(|e| e["type"] == "tool" && e["tool_id"] == "call_s1")).await);
+    wb.send("!chunks", None, vec![]).await.unwrap();
+    wa.send("steer only a", None, vec![]).await.unwrap();
+    assert!(until(20, || wa2.state() == "done" && wb2.state() == "done").await);
+    assert_eq!(wa.rec().result, "Steered: steer only a");
+    assert_eq!(said(&wb, from_b), ["one two three"]);
+
+    // 3. Closing worker A sends session/close for A only and leaves worker B running on the same process.
+    let sid_a = wa.rec().session_id;
+    wa.let_go().await;
+    let (from_b, ok) = turn(&wb, "after a closed", "done").await;
+    assert!(ok);
+    assert_eq!(said(&wb, from_b), ["You said: after a closed"]);
+    let lines = log_lines();
+    let pids: std::collections::HashSet<i64> = lines.iter().filter_map(|l| l["pid"].as_i64()).collect();
+    assert_eq!(pids.len(), 1, "closing worker A kept the shared process alive for worker B");
+    assert!(
+        lines.iter().any(|l| l["dir"] == "in" && l["msg"]["method"] == "session/close" && l["msg"]["params"]["sessionId"] == sid_a),
+        "session/close sent for worker A"
+    );
+
+    // 4. Crashing the shared process fails active sessions and lets a new summon spawn a fresh shared process.
+    let from_b = log(&wb).len();
+    wb.send("!wait", None, vec![]).await.unwrap();
+    assert!(until(10, || said(&wb2, from_b) == ["Working."]).await);
+    wa.send("!crash", None, vec![]).await.unwrap();
+    assert!(until(20, || wa2.state() == "failed" && wb2.state() == "failed").await);
+    assert_eq!(wa.rec().summary, "Failed: the agent exited");
+    assert_eq!(wb.rec().summary, "Failed: the agent exited");
+
+    let wc = pool.summon(make("mux-c", "fresh process", &work_a)).await.unwrap();
+    let wc2 = wc.clone();
+    assert!(until(20, || wc2.state() == "done").await);
+    assert!(wc.rec().result.contains("fresh process"));
+    let pids_after: std::collections::HashSet<i64> = log_lines().iter().filter_map(|l| l["pid"].as_i64()).collect();
+    assert_eq!(pids_after.len(), 2, "a fresh process started after the crash");
+    assert!(pids_after.contains(&first_pid));
+
+    pool.close_all().await;
+    pool.acp.close_all().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The modes an ACP request meets, by tool class.
 #[test]
 fn acp_modes() {

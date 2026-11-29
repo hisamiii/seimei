@@ -544,7 +544,10 @@ fn main() {
                 // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
                 app.shutdown_streams();
                 // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
-                let agents = async { tokio::join!(dispatcher.close(), pool.close_all()) };
+                let agents = async {
+                    tokio::join!(dispatcher.close(), pool.close_all());
+                    pool.acp.close_all().await;
+                };
                 let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
                 tokio::spawn(async {
                     tokio::time::sleep(Duration::from_secs(5)).await;

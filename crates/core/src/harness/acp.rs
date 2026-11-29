@@ -64,7 +64,7 @@ impl Session {
         let side = || -> Arc<dyn acp::Handler> { Arc::new(Side { seimei: spec.handler.clone(), own: own(&spec) }) };
         let open = async |opts: &acp::Options| match a.protocol.as_str() {
             "codex" => codex::connect(opts.clone(), side()).await,
-            _ => acp::Client::connect(opts.clone(), side()).await,
+            _ => spec.acp.connect(opts.clone(), side()).await,
         };
         let mut client = match open(&opts).await {
             Ok(c) => c,

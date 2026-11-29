@@ -404,3 +404,96 @@ async fn run_steer(state: PathBuf, work: PathBuf, fake: PathBuf) {
     task.abort();
     let _ = task.await;
 }
+
+#[test]
+fn dispatcher_and_shikigami_share_one_acp_process() {
+    let base = std::env::temp_dir().join(format!("seimei-disp-mux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work, wwork, fake) =
+        (base.join("state"), base.join("work"), base.join("worker-work"), base.join("fake"));
+    for d in [&state, &work, &wwork, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut env = crate::env::Env::lock();
+    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_shared(state, work.canonicalize().unwrap(), wwork.canonicalize().unwrap(), fake));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf) {
+    let app = crate::dispatcher::app_on(&state, &work, "harness = \"acp:mux\"");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let agent = Agent {
+        command: root.join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+            ("FAKE_ACP_MUX".into(), "1".into()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    app.pool.agents.set(BTreeMap::from([("mux".to_string(), agent)])).unwrap();
+    tokio::spawn(app.pool.plugins.clone().listen(app.approvals.clone()));
+    let task = tokio::spawn(app.dispatcher.clone().run());
+
+    // Start the dispatcher session first, then summon a shikigami on the same ACP agent.
+    let evs = turn(&app, "dispatcher ready").await;
+    assert!(evs.iter().any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap().contains("dispatcher ready")));
+
+    let w = app
+        .pool
+        .summon(seimei_core::workers::Summon {
+            name: "muxw".into(),
+            task: "!cwd".into(),
+            cwd: wwork.display().to_string(),
+            model: String::new(),
+            effort: None,
+            context: "256k".into(),
+            subagents: String::new(),
+            project: None,
+            link: None,
+            tools: vec![],
+            mode: None,
+            harness: Some("acp:mux".into()),
+            worktree: None,
+        })
+        .await
+        .unwrap();
+    let w2 = w.clone();
+    assert!(until(20, || w2.state() == "done").await, "{}", w.state());
+    assert_eq!(w.rec().result, wwork.display().to_string());
+
+    // Closing the shikigami sends session/close for the shikigami only; the dispatcher keeps working on the same process.
+    let worker_sid = w.rec().session_id;
+    w.let_go().await;
+    let evs = turn(&app, "!call seimei tasks {}").await;
+    let said = evs.iter().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
+    let result: Value = serde_json::from_str(&said).unwrap();
+    assert!(result["content"].is_array() && result["isError"] != true, "{result}");
+
+    let raw = std::fs::read_to_string(fake.join("log.jsonl")).unwrap();
+    let lines: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let pids: std::collections::HashSet<i64> = lines.iter().filter_map(|l| l["pid"].as_i64()).collect();
+    assert_eq!(pids.len(), 1, "dispatcher and shikigami share one ACP process");
+    let inits = lines.iter().filter(|l| l["dir"] == "in" && l["msg"]["method"] == "initialize").count();
+    assert_eq!(inits, 1);
+    assert!(
+        lines.iter().any(|l| {
+            l["dir"] == "in"
+                && l["msg"]["method"] == "session/close"
+                && l["msg"]["params"]["sessionId"] == worker_sid
+        }),
+        "session/close sent for the shikigami"
+    );
+
+    app.dispatcher.close().await;
+    app.pool.close_all().await;
+    app.pool.acp.close_all().await;
+    let _ = task.await;
+}
