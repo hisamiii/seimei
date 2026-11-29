@@ -63,26 +63,31 @@ pub fn configured(cfg: &toml::Table, key: &str) -> String {
     }
 }
 
-/// seimei's own secrets in its data folder, and in the dev server's: what [approvals] deny_paths holds by default.
+/// seimei's own secrets in its data folder, and in the dev server's: always denied, before [approvals] deny_paths.
 pub(crate) const SECRETS: [&str; 7] =
     ["auth.json", "unlock", "push-vapid.pem", "kitty-rc.conf", "signing/", "firebase/", "secrets/"];
 
-/// The paths no agent of seimei's may read or edit, from [approvals] deny_paths: absolute or under `~`, a folder with a trailing `/`.
+/// The paths no agent of seimei's may read or edit: seimei's own secrets, then [approvals] deny_paths.
+/// A configured path is absolute or under `~`, a folder with a trailing `/`.
 pub fn deny_paths(cfg: &toml::Table) -> Vec<String> {
-    let Some(v) = cfg.get("deny_paths") else {
-        let data = crate::util::data_dir();
-        let dirs = [data.clone(), data.join("dev")];
-        return dirs.iter().flat_map(|d| SECRETS.map(|s| format!("{}/{s}", d.display()))).collect();
-    };
-    let mut out = vec![];
+    let data = crate::util::data_dir();
+    let dirs = [data.clone(), data.join("dev")];
+    let mut out: Vec<String> = dirs.iter().flat_map(|d| SECRETS.map(|s| format!("{}/{s}", d.display()))).collect();
+    let Some(v) = cfg.get("deny_paths") else { return out };
     for p in v.as_array().into_iter().flatten() {
         match p.as_str().map(crate::paths::expand) {
-            Some(p) if p.starts_with('/') => out.push(p),
-            _ => eprintln!("WARNING seimei.permissions: [approvals] deny_paths: {p} is not an absolute path; left out"),
+            Some(p) if !p.starts_with('/') => {
+                eprintln!("WARNING seimei.permissions: [approvals] deny_paths: {p} is not an absolute path; left out")
+            }
+            Some(p) if !out.contains(&p) => out.push(p),
+            Some(_) => {}
+            None => eprintln!("WARNING seimei.permissions: [approvals] deny_paths: {p} is not a path; left out"),
         }
     }
     if !v.is_array() {
-        eprintln!("WARNING seimei.permissions: [approvals] deny_paths is not a list; no paths are denied");
+        eprintln!(
+            "WARNING seimei.permissions: [approvals] deny_paths is not a list; only seimei's own secrets are denied"
+        );
     }
     out
 }
@@ -395,8 +400,17 @@ mod tests {
         assert_eq!(got.len(), 14);
         assert!(got.contains(&format!("{data}/auth.json")) && got.contains(&format!("{data}/dev/signing/")), "{got:?}");
         assert!(got.contains(&format!("{data}/secrets/")) && got.contains(&format!("{data}/dev/secrets/")), "{got:?}");
-        let cfg: toml::Table = "deny_paths = [\"~/.ssh/\", \"/etc/key\", \"rel/x\"]".parse().unwrap();
+    }
+
+    #[test]
+    fn configured_deny_paths_add_to_seimeis_secrets() {
+        let defaults = deny_paths(&toml::Table::new());
         let home = crate::paths::home().display().to_string();
-        assert_eq!(deny_paths(&cfg), [format!("{home}/.ssh/"), "/etc/key".to_string()]);
+        let again = format!("{}/secrets/", crate::util::data_dir().display());
+        let list = format!("deny_paths = [\"~/.ssh/\", \"/etc/key\", \"rel/x\", \"{again}\"]");
+        let got = deny_paths(&list.parse().unwrap());
+        assert_eq!(got[..defaults.len()], defaults[..], "seimei's own come first, whatever the list");
+        assert_eq!(got[defaults.len()..], [format!("{home}/.ssh/"), "/etc/key".to_string()], "{got:?}");
+        assert_eq!(deny_paths(&"deny_paths = \"/etc/key\"".parse().unwrap()), defaults, "not a list");
     }
 }
