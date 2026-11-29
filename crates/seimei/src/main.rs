@@ -17,14 +17,15 @@ struct MallocConf(*const std::ffi::c_char);
 // SAFETY: points to a static NUL-terminated string read only by jemalloc at startup.
 unsafe impl Sync for MallocConf {}
 
-/// Keep jemalloc to two arenas, fast 1s dirty decay, zero muzzy pages, no THP and no background threads.
+/// Keep jemalloc to one arena, immediate dirty/muzzy decay, 1 KB tcache cap, no THP and no background threads.
 #[cfg(target_os = "linux")]
 #[used]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-static MALLOC_CONF: MallocConf =
-    MallocConf(c"narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:0,thp:never,background_thread:false".as_ptr());
+static MALLOC_CONF: MallocConf = MallocConf(
+    c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache_max:1024,thp:never,background_thread:false".as_ptr(),
+);
 
-/// Purges unused dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL` = 4096).
+/// Flushes the calling thread's tcache and purges unused dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL` = 4096).
 #[cfg(target_os = "linux")]
 fn purge_jemalloc() {
     unsafe extern "C" {
@@ -36,8 +37,15 @@ fn purge_jemalloc() {
             newlen: libc::size_t,
         ) -> libc::c_int;
     }
-    // SAFETY: arena.4096.purge takes null output/input pointers and is thread-safe in jemalloc.
+    // SAFETY: thread.tcache.flush and arena.4096.purge take null pointers and are thread-safe in jemalloc.
     unsafe {
+        _rjem_mallctl(
+            c"thread.tcache.flush".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
         _rjem_mallctl(c"arena.4096.purge".as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
     }
 }
@@ -359,8 +367,13 @@ struct Sessions {
 }
 
 fn runtime(workers: usize) -> tokio::runtime::Runtime {
-    // Cap worker threads so high-core hosts do not spend tens of MB on idle per-thread heaps.
-    tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build().expect("a runtime")
+    // Cap async and blocking threads so high-core hosts do not spend tens of MB on idle per-thread heaps.
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .expect("a runtime")
 }
 
 fn main() {
@@ -434,7 +447,7 @@ fn main() {
         ([origin.clone()].into(), Some(auth))
     };
     // Bind the port first: a second server (a respawn while one runs) must stop here, before it replaces the plugin sockets, writes the event log or resumes the running server's shikigami.
-    let rt = runtime(4);
+    let rt = runtime(2);
     let listener = web_on.then(|| {
         rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
             .unwrap_or_else(|e| die(&format!("port {port}: {e}")))
@@ -620,7 +633,7 @@ fn main() {
         tokio::spawn(app.uploads.clone().run());
         // Release startup churn right away, again once boot tasks settle, and every minute while idle.
         seimei_core::util::trim_heap();
-        let (trim_d, trim_pool) = (app.dispatcher.clone(), app.pool.clone());
+        let (trim_d, trim_pool, trim_cost) = (app.dispatcher.clone(), app.pool.clone(), app.cost.clone());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
             seimei_core::util::trim_heap();
@@ -629,6 +642,7 @@ fn main() {
             loop {
                 tick.tick().await;
                 if !trim_d.busy() && trim_pool.running() == 0 {
+                    trim_cost.evict_idle();
                     seimei_core::util::trim_heap();
                 }
             }
@@ -748,6 +762,7 @@ mod alloc_tests {
         let narenas: u32 = read_opt(c"opt.narenas");
         let dirty: isize = read_opt(c"opt.dirty_decay_ms");
         let muzzy: isize = read_opt(c"opt.muzzy_decay_ms");
+        let tcache_max: usize = read_opt(c"opt.tcache_max");
         let bg: bool = read_opt(c"opt.background_thread");
         let thp_ptr: *const c_char = {
             let mut p: *const c_char = std::ptr::null();
@@ -765,11 +780,32 @@ mod alloc_tests {
             p
         };
         let thp = unsafe { CStr::from_ptr(thp_ptr) }.to_str().unwrap();
-        assert_eq!(narenas, 2);
-        assert_eq!(dirty, 1000);
+        assert_eq!(narenas, 1);
+        assert_eq!(dirty, 0);
         assert_eq!(muzzy, 0);
+        assert_eq!(tcache_max, 1024);
         assert_eq!(thp, "never");
         assert!(!bg);
+        let flush_rc = unsafe {
+            _rjem_mallctl(
+                c"thread.tcache.flush".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(flush_rc, 0, "mallctl thread.tcache.flush failed: {flush_rc}");
+        let purge_rc = unsafe {
+            _rjem_mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(purge_rc, 0, "mallctl arena.4096.purge failed: {purge_rc}");
         // Verify purge_jemalloc runs cleanly without error.
         super::purge_jemalloc();
     }

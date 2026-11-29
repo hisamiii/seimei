@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,8 @@ const RETAIN_RAW: f64 = 86400.0;
 const RETAIN_BUCKETS: f64 = 14.0 * 86400.0;
 const BUCKET_SECS: i64 = 3600;
 const CACHE_VERSION: u32 = 2;
+/// Drop the in-memory scan after two idle minutes; the next query reloads it from disk.
+const IDLE_EVICT: Duration = Duration::from_secs(120);
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -267,13 +270,13 @@ fn load_cache(path: &Path) -> Option<CacheFile> {
     (cache.version == CACHE_VERSION).then_some(cache)
 }
 
-fn save_cache(path: &Path, files: &HashMap<PathBuf, FileEntry>) {
+fn save_cache(path: &Path, files: &HashMap<PathBuf, FileEntry>) -> bool {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let cache = CacheFile { version: CACHE_VERSION, files: files.clone() };
-    let Ok(buf) = serde_json::to_vec(&cache) else { return };
+    let Ok(buf) = serde_json::to_vec(&cache) else { return false };
     let wrote = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -285,7 +288,9 @@ fn save_cache(path: &Path, files: &HashMap<PathBuf, FileEntry>) {
     })();
     if wrote.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return false;
     }
+    true
 }
 
 struct Message {
@@ -325,10 +330,35 @@ fn hash_id(id: &str) -> u64 {
     h.finish()
 }
 
+#[derive(Default)]
+struct CostState {
+    scan: Option<Scan>,
+    last_used: Option<Instant>,
+    dirty: bool,
+}
+
+impl CostState {
+    fn ensure_loaded(&mut self, cache_path: Option<&Path>) -> &mut Scan {
+        self.last_used = Some(Instant::now());
+        if self.scan.is_none() {
+            let mut scan = Scan::default();
+            if let Some(path) = cache_path
+                && let Some(cache) = load_cache(path)
+            {
+                scan.files = cache.files;
+                scan.rebuild_from_files();
+            }
+            self.scan = Some(scan);
+            self.dirty = false;
+        }
+        self.scan.as_mut().unwrap()
+    }
+}
+
 pub struct Cost {
     root: PathBuf,
     cache_path: Option<PathBuf>,
-    scan: Mutex<Scan>,
+    state: Mutex<CostState>,
 }
 
 fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -345,22 +375,44 @@ fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
 impl Cost {
     /// Over the harness's transcripts folder.
     pub fn new(projects: &Path) -> Cost {
-        Cost { root: projects.to_path_buf(), cache_path: None, scan: Mutex::new(Scan::default()) }
+        Cost { root: projects.to_path_buf(), cache_path: None, state: Mutex::new(CostState::default()) }
     }
 
     /// Over the harness's transcripts folder, persisting per-file summaries to cache_path.
+    /// Defers loading cost-cache.json until the first query so startup and idle runs hold no scan state in RAM.
     pub fn with_cache(projects: &Path, cache_path: PathBuf) -> Cost {
-        let mut scan = Scan::default();
-        if let Some(cache) = load_cache(&cache_path) {
-            scan.files = cache.files;
-            scan.rebuild_from_files();
+        Cost { root: projects.to_path_buf(), cache_path: Some(cache_path), state: Mutex::new(CostState::default()) }
+    }
+
+    /// Drops the in-memory scan after two idle minutes once any dirty cache is saved to disk.
+    pub fn evict_idle(&self) {
+        self.evict_if_idle(IDLE_EVICT);
+    }
+
+    fn evict_if_idle(&self, max_idle: Duration) {
+        let Some(ref path) = self.cache_path else { return };
+        let mut st = self.state.lock().unwrap();
+        if st.scan.is_none() {
+            return;
         }
-        Cost { root: projects.to_path_buf(), cache_path: Some(cache_path), scan: Mutex::new(scan) }
+        if st.last_used.is_some_and(|t| t.elapsed() < max_idle) {
+            return;
+        }
+        if st.dirty {
+            let Some(ref scan) = st.scan else { return };
+            if !save_cache(path, &scan.files) {
+                return;
+            }
+            st.dirty = false;
+        }
+        st.scan = None;
+        st.last_used = None;
     }
 
     /// Read what the transcripts gained since the last scan, at most every few seconds. Blocking: it reads files.
     pub fn refresh(&self) {
-        let mut s = self.scan.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        let s = st.ensure_loaded(self.cache_path.as_deref());
         let at = now();
         if at - s.scanned < RESCAN {
             return;
@@ -466,14 +518,19 @@ impl Cost {
         s.evict_older(cutoff_raw, cutoff_buckets);
         s.scanned = now();
 
-        if dirty && let Some(ref path) = self.cache_path {
-            save_cache(path, &s.files);
+        if dirty || st.dirty {
+            if let Some(ref path) = self.cache_path {
+                st.dirty = !save_cache(path, &st.scan.as_ref().unwrap().files);
+            } else {
+                st.dirty = true;
+            }
         }
     }
 
     /// Per session id, the spend of its messages in [start, end).
     pub fn sessions(&self, start: f64, end: f64) -> HashMap<String, Spend> {
-        let s = self.scan.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        let s = st.ensure_loaded(self.cache_path.as_deref());
         let mut out: HashMap<String, Spend> = HashMap::new();
         if start <= 0.0 && end.is_infinite() && end.is_sign_positive() {
             for (sid, spend) in &s.older_sessions {
@@ -493,11 +550,13 @@ impl Cost {
     }
 
     pub fn title(&self, session: &str) -> Option<String> {
-        self.scan.lock().unwrap().titles.get(session).cloned()
+        let mut st = self.state.lock().unwrap();
+        st.ensure_loaded(self.cache_path.as_deref()).titles.get(session).cloned()
     }
 
     pub fn folder(&self, session: &str) -> Option<String> {
-        self.scan.lock().unwrap().folders.get(session).cloned()
+        let mut st = self.state.lock().unwrap();
+        st.ensure_loaded(self.cache_path.as_deref()).folders.get(session).cloned()
     }
 
     /// Today, this week and all time: USD, messages and the per-model split, for the Usage tab.
@@ -506,7 +565,8 @@ impl Cost {
         let (day, week) = (day_start(at), week_start(at, resets_at));
         let periods = [("day", day), ("week", week), ("all", 0.0)];
         let mut out: Vec<(f64, u64, Map<String, Value>)> = vec![(0.0, 0, Map::new()); 3];
-        let s = self.scan.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        let s = st.ensure_loaded(self.cache_path.as_deref());
         let bump = |row: &mut Value, k: &str, by: u64| row[k] = json!(row[k].as_u64().unwrap_or(0) + by);
         let add_spend = |p: &mut (f64, u64, Map<String, Value>), model: &str, spend: &Spend| {
             p.0 += spend.usd;
@@ -846,7 +906,8 @@ mod tests {
 
         // Only the <24h message stays in Scan.messages; mid goes to buckets, old to older_*.
         {
-            let s = c.scan.lock().unwrap();
+            let st = c.state.lock().unwrap();
+            let s = st.scan.as_ref().unwrap();
             assert_eq!(s.messages.len(), 1);
             assert!(s.messages.contains_key("m-new-1"));
             assert_eq!(s.buckets.len(), 1);
@@ -925,9 +986,11 @@ mod tests {
 
         // Reload from disk cache and refresh: unchanged files are skipped and cache is not rewritten.
         let c2 = Cost::with_cache(&projects, cache_path.clone());
+        assert!(c2.state.lock().unwrap().scan.is_none());
         c2.refresh();
         {
-            let s = c2.scan.lock().unwrap();
+            let st = c2.state.lock().unwrap();
+            let s = st.scan.as_ref().unwrap();
             assert_eq!(s.seen_older.len(), 2);
             assert_eq!(s.messages.len(), 1);
             assert_eq!(s.buckets.len(), 1);
@@ -1054,12 +1117,13 @@ mod tests {
         let mut f = File::create(&b).unwrap();
         writeln!(f, "{}", msg_line("m-shared", "s-1", model, 1000, 80, recent_t)).unwrap();
         drop(f);
-        c.scan.lock().unwrap().scanned = 0.0;
+        c.state.lock().unwrap().scan.as_mut().unwrap().scanned = 0.0;
         c.refresh();
 
         // Only b's FileEntry should still own m-shared; evicting past 24h must fold it once.
         {
-            let mut s = c.scan.lock().unwrap();
+            let mut st = c.state.lock().unwrap();
+            let s = st.scan.as_mut().unwrap();
             assert!(!s.files[&a].messages.contains_key("m-shared"));
             assert!(s.files[&b].messages.contains_key("m-shared"));
             let future_raw = at + 2.0 * RETAIN_RAW;
@@ -1116,11 +1180,82 @@ mod tests {
         let mut f = File::create(projects.join("d.jsonl")).unwrap();
         writeln!(f, "{}", msg_line("m-old", "s-1", model, 1000, 200, old_t)).unwrap();
         drop(f);
-        c2.scan.lock().unwrap().scanned = 0.0;
+        c2.state.lock().unwrap().scan.as_mut().unwrap().scanned = 0.0;
         c2.refresh();
         let sess = c2.sessions(0.0, f64::INFINITY);
         assert_eq!(sess["s-1"].calls, 2);
         assert_eq!(sess["s-1"].output, 240);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_eviction_clears_ram_and_reloads_identical_totals() {
+        let dir = std::env::temp_dir().join(format!("seimei-cost-idle-{}", crate::util::uuid4()));
+        let projects = dir.join("projects");
+        let cache_path = dir.join("cost-cache.json");
+        std::fs::create_dir_all(&projects).unwrap();
+        let at = now();
+        let old_t = at - 30.0 * 86400.0;
+        let mid_t = at - 2.0 * 86400.0;
+        let recent_t = at - 60.0;
+        let model = PRICES[0].0;
+
+        let mut f = File::create(projects.join("old.jsonl")).unwrap();
+        writeln!(f, "{}", json!({"type": "custom-title", "sessionId": "s-old", "customTitle": "Evict Title"})).unwrap();
+        writeln!(f, "{}", msg_line("m-old", "s-old", model, 1000, 200, old_t)).unwrap();
+        drop(f);
+        let mut f = File::create(projects.join("mid.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m-mid", "s-mid", model, 800, 150, mid_t)).unwrap();
+        drop(f);
+        let mut f = File::create(projects.join("new.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m-new", "s-new", model, 2000, 300, recent_t)).unwrap();
+        drop(f);
+
+        let c = Cost::with_cache(&projects, cache_path.clone());
+        // Startup must stay lazy until the first refresh or query.
+        assert!(c.state.lock().unwrap().scan.is_none());
+        c.refresh();
+        assert!(c.state.lock().unwrap().scan.is_some());
+
+        let resets = Some(at + 4.0 * 86400.0);
+        let mut sum_before = c.summary(resets);
+        sum_before["scanned"] = json!(0);
+        let sess_before = c.sessions(0.0, f64::INFINITY);
+
+        // Freshly used state must not be evicted yet.
+        c.evict_idle();
+        assert!(c.state.lock().unwrap().scan.is_some());
+
+        // Mark dirty and remove the disk cache to verify eviction flushes dirty state before dropping RAM.
+        std::fs::remove_file(&cache_path).unwrap();
+        {
+            let mut st = c.state.lock().unwrap();
+            st.dirty = true;
+            if let Some(old_at) = Instant::now().checked_sub(IDLE_EVICT + Duration::from_secs(1)) {
+                st.last_used = Some(old_at);
+            }
+        }
+        if c.state.lock().unwrap().last_used.is_some_and(|t| t.elapsed() >= IDLE_EVICT) {
+            c.evict_idle();
+        } else {
+            c.evict_if_idle(Duration::ZERO);
+        }
+        assert!(c.state.lock().unwrap().scan.is_none());
+        assert!(cache_path.is_file());
+
+        // Next query reloads from cost-cache.json with identical totals and metadata.
+        let mut sum_after = c.summary(resets);
+        sum_after["scanned"] = json!(0);
+        assert!(c.state.lock().unwrap().scan.is_some());
+        assert_eq!(sum_before, sum_after);
+        let sess_after = c.sessions(0.0, f64::INFINITY);
+        assert_eq!(sess_before.len(), sess_after.len());
+        for (k, v) in &sess_before {
+            assert_eq!(v.calls, sess_after[k].calls);
+            assert_eq!(v.output, sess_after[k].output);
+        }
+        assert_eq!(c.title("s-old").as_deref(), Some("Evict Title"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
