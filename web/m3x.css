@@ -193,12 +193,12 @@
     color var(--effects-ms) var(--effects);
 }
 #usage .hsel button > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#usage .hsel button:first-child { border-radius: var(--shape-full) var(--shape-sm) var(--shape-sm) var(--shape-full); }
-#usage .hsel button:last-child { border-radius: var(--shape-sm) var(--shape-full) var(--shape-full) var(--shape-sm); }
+#usage .hsel button:first-child { border-radius: 24px var(--shape-sm) var(--shape-sm) 24px; }
+#usage .hsel button:last-child { border-radius: var(--shape-sm) 24px 24px var(--shape-sm); }
 #usage .hsel button:active { border-radius: var(--shape-md); }
 #usage .hsel button.on {
   background: var(--primary); color: var(--on-primary);
-  border-radius: var(--shape-full); font-weight: var(--w-emph);
+  border-radius: 24px; font-weight: var(--w-emph);
 }
 
 /* Section wrappers and headers */
@@ -250,12 +250,12 @@
     color var(--effects-ms) var(--effects);
 }
 #usage .uscope button::before { content: ""; position: absolute; inset: -6px 0; }
-#usage .uscope button:first-child { border-radius: var(--shape-full) var(--shape-sm) var(--shape-sm) var(--shape-full); }
-#usage .uscope button:last-child { border-radius: var(--shape-sm) var(--shape-full) var(--shape-full) var(--shape-sm); }
+#usage .uscope button:first-child { border-radius: 18px var(--shape-sm) var(--shape-sm) 18px; }
+#usage .uscope button:last-child { border-radius: var(--shape-sm) 18px 18px var(--shape-sm); }
 #usage .uscope button:active { border-radius: var(--shape-md); }
 #usage .uscope button.on {
   background: var(--tonal); color: var(--on-tonal);
-  border-radius: var(--shape-full); font-weight: var(--w-emph);
+  border-radius: 18px; font-weight: var(--w-emph);
 }
 
 /* Shared symmetric segmented stack (20px outer, 4px inner, 2px gap, uniform open detachment) */
@@ -641,9 +641,9 @@ body.offline .hello, body.offline #fp-card { display: none; }
   border-radius: var(--shape-sm);
   transition: border-radius var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-ms) var(--effects), color var(--effects-ms) var(--effects);
 }
-.tview button:first-child { border-radius: var(--shape-full) var(--shape-sm) var(--shape-sm) var(--shape-full); }
-.tview button:last-child { border-radius: var(--shape-sm) var(--shape-full) var(--shape-full) var(--shape-sm); }
-.tview button.on { background: var(--primary); color: var(--on-primary); border-radius: var(--shape-full); font-weight: var(--w-emph); }
+.tview button:first-child { border-radius: 24px var(--shape-sm) var(--shape-sm) 24px; }
+.tview button:last-child { border-radius: var(--shape-sm) 24px 24px var(--shape-sm); }
+.tview button.on { background: var(--primary); color: var(--on-primary); border-radius: 24px; font-weight: var(--w-emph); }
 
 /* Group headers: the count is the header's own tone, just lighter */
 .tg { margin: 20px 16px 8px; font-size: 14px; line-height: 20px; font-weight: var(--w-emph); color: var(--text-2); display: flex; align-items: baseline; gap: 8px; }
@@ -871,9 +871,9 @@ body.offline .hello, body.offline #fp-card { display: none; }
   transition: border-radius var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-ms) var(--effects), color var(--effects-ms) var(--effects);
 }
 .tseg button + button { border-left: 0; }
-.tseg button:first-child { border-radius: var(--shape-full) var(--shape-sm) var(--shape-sm) var(--shape-full); }
-.tseg button:last-child { border-radius: var(--shape-sm) var(--shape-full) var(--shape-full) var(--shape-sm); }
-.tseg button.on { background: var(--primary); color: var(--on-primary); border-radius: var(--shape-full); font-weight: var(--w-emph); }
+.tseg button:first-child { border-radius: 24px var(--shape-sm) var(--shape-sm) 24px; }
+.tseg button:last-child { border-radius: var(--shape-sm) 24px 24px var(--shape-sm); }
+.tseg button.on { background: var(--primary); color: var(--on-primary); border-radius: 24px; font-weight: var(--w-emph); }
 .ttile { border-radius: var(--shape-xl); }
 .tprev { border-radius: 22px; }
 .trow:has(.tdots) { flex-direction: column; align-items: flex-start; }
@@ -1239,7 +1239,9 @@ a.btn { text-decoration: none; }
 .tgrp.board.held > :first-child { border-top-left-radius: var(--shape-xs); border-top-right-radius: var(--shape-xs); }
 /* The top bar on scroll (app.js lift): it fills with surface-container once its screen has moved off its rest */
 .bar, .ltabs { transition: background-color var(--effects-ms, 200ms) var(--effects, ease); }
+.log, .page { transition: border-radius var(--effects-ms, 200ms) var(--effects, ease); }
 body.lifted .bar, body.lifted[data-tab="chat"] .ltabs { background: var(--container); }
+body.lifted .log, body.lifted .page { border-radius: 0; }
 /* Jump to latest (chat.js) lives on the chat lanes only; its bottom is set above the composer */
 body:not([data-tab="chat"]) .jump, body[data-lane="k"] .jump, body.spage-open .jump { display: none; }
 /* The one live region: read, not seen */
