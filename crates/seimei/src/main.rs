@@ -344,18 +344,23 @@ struct Sessions {
     terminal: Option<String>,
 }
 
+fn runtime(workers: usize) -> tokio::runtime::Runtime {
+    // Cap worker threads so high-core hosts do not spend tens of MB on idle per-thread heaps.
+    tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build().expect("a runtime")
+}
+
 fn main() {
     tune_alloc();
     let a = args();
     if a.command == "plugin" {
         // The agent's CLI starts it for a session: an MCP server on stdin and stdout.
         let name = a.plugin.clone().unwrap_or_else(|| die("usage: seimei plugin NAME"));
-        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime(2);
         return rt.block_on(seimei_core::plugins::serve_stdio(&name, &BUILTINS)).unwrap_or_else(|e| die(&e));
     }
     if a.command == "mcp" {
         // One of the user's own agent sessions starts it: its process tree tells seimei which session it is.
-        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime(2);
         return rt.block_on(seimei_core::plugins::serve_stdio("session", &BUILTINS)).unwrap_or_else(|e| die(&e));
     }
     if a.command == "browser-host" {
@@ -414,7 +419,7 @@ fn main() {
         ([origin.clone()].into(), Some(auth))
     };
     // Bind the port first: a second server (a respawn while one runs) must stop here, before it replaces the plugin sockets, writes the event log or resumes the running server's shikigami.
-    let rt = tokio::runtime::Runtime::new().expect("a runtime");
+    let rt = runtime(4);
     let listener = web_on.then(|| {
         rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
             .unwrap_or_else(|e| die(&format!("port {port}: {e}")))
