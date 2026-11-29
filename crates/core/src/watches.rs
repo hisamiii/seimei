@@ -71,6 +71,12 @@ pub fn mins(s: f64) -> String {
 
 /// Where a line for the dispatcher goes.
 pub type Line = Box<dyn Fn(&str) + Send + Sync>;
+/// Looks up a shikigami's current state by id, including released or aged-out workers omitted from `listing()`.
+pub type WorkerState = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+fn worker_done(state: &str) -> bool {
+    ENDED.contains(&state) || state == "released"
+}
 
 /// A new rule, as the watch tool asks for it.
 #[derive(Default)]
@@ -167,6 +173,8 @@ pub struct Watches {
     pub wake: OnceLock<Line>,
     /// What runs a command apart from seimei's service, so a restart of seimei does not end it; empty runs it as is.
     pub detach: OnceLock<Vec<String>>,
+    /// Looks up a shikigami's live state by id so `shikigami_all_done` observes released workers and add-time races.
+    pub worker_state: OnceLock<WorkerState>,
     /// A command seimei started ended: look now, not at the next tick.
     ended: Arc<tokio::sync::Notify>,
 }
@@ -184,6 +192,7 @@ impl Watches {
             plugins: OnceLock::new(),
             wake: OnceLock::new(),
             detach: OnceLock::new(),
+            worker_state: OnceLock::new(),
             ended: Arc::default(),
         }
     }
@@ -273,9 +282,30 @@ impl Watches {
             rules.push(rule.clone());
             save_json(&self.path, &*rules);
         }
-        // Those it waits on may all have ended already: it fires now.
-        if r.trigger == "shikigami_all_done" && self.all_ended(&rule) {
-            rule["fired"] = json!(true);
+        // Those it waits on may all have ended already (or ended between snapshotting and adding): refresh and fire now.
+        if r.trigger == "shikigami_all_done" {
+            if let Some(lookup) = self.worker_state.get() {
+                let mut rules = self.rules.lock().unwrap();
+                if let Some(stored) = rules.iter_mut().find(|x| x["id"] == rule["id"]) {
+                    let mut moved = false;
+                    for w in stored["shikigami"].as_array_mut().into_iter().flatten() {
+                        let id = w["id"].as_str().unwrap_or("");
+                        if let Some(state) = lookup(id)
+                            && w["state"].as_str() != Some(state.as_str())
+                        {
+                            w["state"] = json!(state);
+                            moved = true;
+                        }
+                    }
+                    if moved {
+                        rule["shikigami"] = stored["shikigami"].clone();
+                        save_json(&self.path, &*rules);
+                    }
+                }
+            }
+            if self.all_ended(&rule) {
+                rule["fired"] = json!(true);
+            }
         }
         Ok(rule)
     }
@@ -283,7 +313,7 @@ impl Watches {
     /// Fires a shikigami_all_done rule whose shikigami have all ended; false when some still work or it is gone.
     fn all_ended(&self, r: &Value) -> bool {
         let them = r["shikigami"].as_array().cloned().unwrap_or_default();
-        if !them.iter().all(|w| ENDED.contains(&w["state"].as_str().unwrap_or(""))) || !self.take(&r["id"]) {
+        if !them.iter().all(|w| worker_done(w["state"].as_str().unwrap_or(""))) || !self.take(&r["id"]) {
             return false;
         }
         let each: Vec<String> =
@@ -294,27 +324,42 @@ impl Watches {
 
     /// A worker listing: each shikigami_all_done rule takes its shikigami's states, and fires once they all ended.
     fn check_all_done(&self, list: &[Value]) {
-        let mut changed = vec![];
+        let mut ready = vec![];
+        let mut any_moved = false;
         {
             let mut rules = self.rules.lock().unwrap();
             for r in rules.iter_mut().filter(|r| r["trigger"] == "shikigami_all_done") {
                 let mut moved = false;
                 for w in r["shikigami"].as_array_mut().into_iter().flatten() {
-                    let row = list.iter().find(|x| x["id"] == w["id"]);
-                    if let Some(state) = row.map(|x| &x["state"]).filter(|s| **s != w["state"]) {
-                        w["state"] = state.clone();
+                    let id = w["id"].as_str().unwrap_or("");
+                    let state = list
+                        .iter()
+                        .find(|x| x["id"] == w["id"])
+                        .and_then(|x| x["state"].as_str())
+                        .map(String::from)
+                        .or_else(|| self.worker_state.get().and_then(|lookup| lookup(id)));
+                    if let Some(state) = state
+                        && w["state"].as_str() != Some(state.as_str())
+                    {
+                        w["state"] = json!(state);
                         moved = true;
                     }
                 }
                 if moved {
-                    changed.push(r.clone());
+                    any_moved = true;
+                }
+                let done = r["shikigami"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(|w| worker_done(w["state"].as_str().unwrap_or(""))));
+                if moved || done {
+                    ready.push(r.clone());
                 }
             }
-            if !changed.is_empty() {
+            if any_moved {
                 save_json(&self.path, &*rules);
             }
         }
-        for r in changed {
+        for r in ready {
             self.all_ended(&r);
         }
     }
@@ -587,7 +632,7 @@ impl Watches {
             "shikigami_all_done" => {
                 let them = r["shikigami"].as_array().cloned().unwrap_or_default();
                 let left: Vec<String> = (them.iter())
-                    .filter(|w| !ENDED.contains(&w["state"].as_str().unwrap_or("")))
+                    .filter(|w| !worker_done(w["state"].as_str().unwrap_or("")))
                     .map(|w| format!("{} ({})", as_text(&w["name"]), as_text(&w["state"])))
                     .collect();
                 let expires = mins(r["expires"].as_f64().unwrap_or(0.0) - at);
@@ -705,11 +750,16 @@ impl Watches {
                     } else {
                         as_text(&x["pid"])
                     };
-                    let q = x["question"].as_str().unwrap_or("").to_string();
                     let status = as_text(&x["status"]);
+                    let is_question = x["question"].as_bool() == Some(true);
+                    let q = if is_question {
+                        x["ask"].as_str().unwrap_or("").to_string()
+                    } else {
+                        x["question"].as_str().unwrap_or("").to_string()
+                    };
                     let asks = if !q.is_empty() {
                         q
-                    } else if status.starts_with("waiting") {
+                    } else if is_question || status.starts_with("waiting") {
                         Some(as_text(&x["waiting_text"]))
                             .filter(|t| !t.is_empty())
                             .unwrap_or("Waiting on the server".into())
@@ -740,6 +790,7 @@ impl Watches {
     pub fn tick_at(&self, at: f64) {
         self.check_times(at);
         self.check_commands();
+        self.check_all_done(&[]);
         // A rule with no expiry (a time or a command) stays until it fires or is removed.
         let past = |r: &Value| r["expires"].as_f64().is_some_and(|e| e <= at);
         let gone: Vec<Value> = {

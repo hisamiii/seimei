@@ -282,3 +282,108 @@ fn the_watch_tool_lists_every_trigger() {
     let names: Vec<&str> = TRIGGERS.iter().map(|(k, _)| *k).collect();
     assert_eq!(watch["inputSchema"]["properties"]["trigger"]["enum"], json!(names));
 }
+
+#[tokio::test]
+async fn session_asks_reads_bool_question_and_ask_text() {
+    let dir = std::env::temp_dir().join(format!("seimei-watch-ask-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let push = Push::new(
+        Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap()),
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+    );
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let t = told.clone();
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    w.add(NewRule {
+        trigger: "session_asks".into(),
+        target: "*".into(),
+        title: "{name}: {detail}".into(),
+        body: "{detail}".into(),
+        level: "normal".into(),
+        repeat: true,
+        hours: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    // Seed initial state: not asking.
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "s1", "pid": 1, "name": "box", "status": "busy", "question": false, "ask": null, "waiting_text": ""}
+    ]}));
+    assert!(told.lock().unwrap().is_empty());
+    // Boolean question=true with ask text and non-waiting status must fire with the ask text.
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "s1", "pid": 1, "name": "box", "status": "busy", "question": true, "ask": "Deploy now?\nExtra line", "waiting_text": "Waiting on the server"}
+    ]}));
+    let got: Vec<String> = std::mem::take(&mut *told.lock().unwrap());
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("\"box: Deploy now?\""), "{got:?}");
+    // Clear question, then test question=true with null ask and non-waiting status still fires.
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "s1", "pid": 1, "name": "box", "status": "busy", "question": false, "ask": null, "waiting_text": ""}
+    ]}));
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "s1", "pid": 1, "name": "box", "status": "busy", "question": true, "ask": null, "waiting_text": ""}
+    ]}));
+    let got: Vec<String> = std::mem::take(&mut *told.lock().unwrap());
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("\"box: Waiting on the server\""), "{got:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shikigami_all_done_observes_released_and_add_race() {
+    let dir = std::env::temp_dir().join(format!("seimei-watch-rel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let push = Push::new(
+        Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap()),
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+    );
+    let states: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
+    states.lock().unwrap().insert("i1".into(), "running".into());
+    states.lock().unwrap().insert("i2".into(), "running".into());
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let t = told.clone();
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    let st = states.clone();
+    let _ = w.worker_state.set(Box::new(move |id| st.lock().unwrap().get(id).cloned()));
+
+    // Startup race: caller snapshots "running", worker finishes before add() runs.
+    states.lock().unwrap().insert("i1".into(), "done".into());
+    let r = w
+        .add(NewRule {
+            trigger: "shikigami_all_done".into(),
+            note: "all done".into(),
+            hours: 1.0,
+            shikigami: vec![("i1".into(), "alpha".into(), "running".into())],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r["fired"], json!(true));
+    assert_eq!(std::mem::take(&mut *told.lock().unwrap()).len(), 1);
+
+    // Released worker omitted from workers flash event still fires via lookup callback.
+    states.lock().unwrap().insert("i2".into(), "running".into());
+    w.add(NewRule {
+        trigger: "shikigami_all_done".into(),
+        note: "after release".into(),
+        hours: 1.0,
+        shikigami: vec![("i2".into(), "beta".into(), "running".into())],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(told.lock().unwrap().is_empty());
+    states.lock().unwrap().insert("i2".into(), "released".into());
+    // listing() omits released workers, so list is empty.
+    w.handle(&json!({"type": "workers", "list": []}));
+    let got: Vec<String> = std::mem::take(&mut *told.lock().unwrap());
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("beta released"), "{got:?}");
+    assert!(w.rules().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

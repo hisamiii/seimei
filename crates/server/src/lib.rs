@@ -205,6 +205,8 @@ impl App {
         let tell = Box::new(move |line: &str| p.notify(line, false, None));
         let watches = Arc::new(Watches::new(&state.join("watches.json"), push.clone(), tell));
         let _ = watches.plugins.set(pool.plugins.clone());
+        let p = pool.clone();
+        let _ = watches.worker_state.set(Box::new(move |id| p.get(id).map(|w| w.state())));
         let line = Arc::new(seimei_core::voice::Line::default());
         let tools = Arc::new(Tools {
             line: line.clone(),
