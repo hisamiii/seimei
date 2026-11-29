@@ -142,7 +142,7 @@
 .tile { width: 44px; height: 44px; transition: border-radius var(--spring-ms) var(--spring); }
 .tile.ask { background: var(--warn); color: var(--on-warn); border-radius: var(--shape-lg); }
 .tile.work { border-radius: 50%; }
-.tile.work .loader > i { width: 28px; height: 28px; background: var(--c); }
+.tile.work .loader > i { width: 28px; height: 28px; }
 .tile.idle { border-radius: 50%; }
 .tile.done { border-radius: 50%; background: var(--container-high); }
 .agroup.done .agent { background: color-mix(in srgb, var(--container) 55%, var(--surface-low)); }
@@ -359,7 +359,6 @@ body.offline .hello, body.offline #fp-card { display: none; }
 
 /* ---------- Agents: working is primary, not the project's tint ---------- */
 .tile.work { background: var(--primary-container); }
-.tile.work .loader > i { background: var(--primary); }
 .tile.idle { background: var(--container-high); color: var(--text-2); }
 
 /* ---------- Login: one mark, no tile behind it, no rules around "or" ---------- */
@@ -682,6 +681,7 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 
 /* Pause infinite animations while the tab is hidden. */
 html.doc-hidden .loader > i,
+html.doc-hidden .loader > i::before,
 html.doc-hidden .tile.sh.work,
 html.doc-hidden .tr.k-run .prog i::before,
 html.doc-hidden .status[data-s="working"] .dot,
