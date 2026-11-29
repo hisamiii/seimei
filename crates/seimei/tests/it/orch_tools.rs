@@ -164,6 +164,11 @@ async fn run(state: PathBuf, work: PathBuf) {
     assert!(git(&repo, &["worktree", "list"]).lines().count() == 1);
     assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat/orch"]), "work");
     assert!(b.rec().worktree.unwrap().removed && app.pool.archive.worker(&b.rec()));
+    assert_eq!(b.rec().cwd, repo.join("sub").display().to_string());
+    // Follow-up message after removing the worktree still runs in the repo instead of failing with ENOENT.
+    assert!(b.send("!longreport", None, vec![]).await.is_ok());
+    let b2 = b.clone();
+    assert!(until(20, || b2.state() == "done").await, "{}", b.state());
 
     // A branch that exists is checked out as it is, never reset; a clean worktree goes without force.
     let (said, error) = call(&app, "summon", tree("again", "!longreport", &repo, "feat/orch")).await;
@@ -179,6 +184,7 @@ async fn run(state: PathBuf, work: PathBuf) {
     let (said, error) = call(&app, "archive", json!({"worker": "again", "remove_worktree": true})).await;
     assert!(!error && said.contains("Removed its worktree"), "{said}");
     assert!(!path.exists());
+    assert_eq!(g.rec().cwd, repo.display().to_string());
     let (said, error) = call(&app, "archive", json!({"worker": "reporter", "remove_worktree": true})).await;
     assert!(error && said.contains("reporter has no worktree of its own"), "{said}");
 }

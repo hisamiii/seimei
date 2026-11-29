@@ -362,6 +362,8 @@ pub struct Worker {
     cards: Mutex<BTreeMap<u64, String>>,
     /// Its own tool calls (not its subagents'): every style::EVERY of them hears the user's style again.
     calls: AtomicU64,
+    /// Serializes worktree removal against concurrent follow-up sends.
+    worktree_lock: tokio::sync::RwLock<()>,
 }
 
 impl Worker {
@@ -376,6 +378,7 @@ impl Worker {
             asked,
             cards: Mutex::new(BTreeMap::new()),
             calls,
+            worktree_lock: tokio::sync::RwLock::new(()),
         })
     }
 
@@ -589,6 +592,7 @@ impl Worker {
         if self.open_on_server().await {
             return Err(format!("{} is open on the server; message it there, or close that window first", self.name()));
         }
+        let _wt = self.worktree_lock.read().await;
         self.log.set_cache(crate::events::CACHE);
         let (done, rx) = oneshot::channel();
         self.cmd(Cmd::Send { text: text.into(), shown: shown.map(String::from), files, extra, done });
@@ -621,12 +625,13 @@ impl Worker {
     }
 
     /// Close its process, if one runs, and wait until it has exited: two agent processes must never run one session.
-    async fn close(self: &Arc<Self>) {
-        let running = self.tx.lock().unwrap().as_ref().is_some_and(|t| !t.is_closed());
-        if running {
+    async fn close(&self) {
+        let tx = self.tx.lock().unwrap().clone();
+        if let Some(tx) = tx.filter(|t| !t.is_closed()) {
             let (done, rx) = oneshot::channel();
-            self.cmd(Cmd::Close { done });
-            let _ = rx.await;
+            if tx.send(Cmd::Close { done }).is_ok() {
+                let _ = rx.await;
+            }
         }
     }
 
@@ -694,6 +699,7 @@ impl Worker {
         });
         self.add(json!({"type": "system", "text": "You took it over"}));
         let pool = self.pool();
+        pool.plugins.forget(&self.name(), Some(&self.id));
         let mut board = pool.board.lock().unwrap();
         if let Some(tid) = board.current(&self.id).map(|t| t.id.clone()) {
             let _ = board.update(&tid, &Fields { owner: Some("you".into()), ..Fields::default() });
@@ -996,6 +1002,7 @@ impl Session {
         if let Some(mut c) = self.acp.take() {
             c.close().await;
         }
+        self.pool.plugins.forget(&self.w.name(), Some(&self.w.id));
         self.turn = false;
         self.queued.clear();
         self.shells.clear();
@@ -1912,6 +1919,7 @@ impl Pool {
     /// Removes the folder of an ended shikigami's worktree, and says what it did; its branch stays.
     /// Changes not committed there keep it unless `force`: removing them cannot be undone.
     pub async fn remove_worktree(&self, w: &Worker, force: bool) -> Result<String, String> {
+        let _wt = w.worktree_lock.write().await;
         let name = w.name();
         let Some(wt) = w.rec().worktree else { return Err(format!("{name} has no worktree of its own")) };
         if wt.removed {
@@ -1932,10 +1940,20 @@ impl Pool {
                 ));
             }
         }
+        // Close any idle process still holding the worktree directory so follow-up sends start in the repo.
+        w.close().await;
         worktree::remove(&wt, force).await?;
         w.edit(|r| {
             if let Some(t) = r.worktree.as_mut() {
                 t.removed = true;
+            }
+            if let Ok(rel) = Path::new(&r.cwd).strip_prefix(&wt.path) {
+                let sub = Path::new(&wt.repo).join(rel);
+                r.cwd = if !rel.as_os_str().is_empty() && sub.is_dir() {
+                    sub.display().to_string()
+                } else {
+                    wt.repo.clone()
+                };
             }
         });
         self.changed();
@@ -2227,6 +2245,7 @@ impl Pool {
         self.summoned(&w, &s.task);
         if let Err(e) = w.send(&s.task, None, vec![]).await {
             // Its card is in the chat already: it shows as failed, not as starting for good.
+            self.plugins.forget(&w.name(), Some(&w.id));
             w.set("failed", |r| r.summary = first_line(&e, 160));
             self.events.add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
                 "text": chars(&e, 4000)}));
@@ -2428,12 +2447,13 @@ impl Pool {
         }
         let mut resumed = vec![];
         for w in self.all() {
-            if w.state() != "running" {
+            if !matches!(w.state().as_str(), "running" | "starting") {
                 continue;
             }
             w.log.close_open_tools("Interrupted by a restart");
             let recent: Vec<f64> = w.rec().resumes.into_iter().filter(|t| at - t < RESUME_WINDOW).collect();
             if recent.len() >= RESUME_CAP {
+                self.plugins.forget(&w.name(), Some(&w.id));
                 w.set("interrupted", |r| r.summary = "Interrupted by a restart".into());
                 self.report(&w, "interrupted", "");
                 continue;
@@ -2485,6 +2505,7 @@ impl Pool {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("seimei: resuming {} failed: {e}", w.name());
+                self.plugins.forget(&w.name(), Some(&w.id));
                 w.set("interrupted", |r| r.summary = "Interrupted by a restart".into());
                 self.report(&w, "interrupted", "");
                 false
@@ -2597,5 +2618,35 @@ mod tests {
         open_card(&mut open, 4, Some("d".into()));
         assert_eq!(open_card(&mut open, 3, Some("c".into())), None);
         assert_eq!(open_card(&mut open, 4, None), Some(Some("c".into())));
+    }
+
+    #[tokio::test]
+    async fn startup_resumes_starting_workers() {
+        let dir = std::env::temp_dir().join(format!("seimei-startup-starting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = json!([{
+            "id": "w1",
+            "name": "booter",
+            "state": "starting",
+            "task": "hello",
+            "cwd": dir.display().to_string(),
+            "session_id": "s1",
+            "started": false,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let resumed = pool.startup();
+        assert_eq!(resumed, vec!["booter".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

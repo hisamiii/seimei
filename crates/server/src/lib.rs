@@ -205,6 +205,8 @@ impl App {
         let tell = Box::new(move |line: &str| p.notify(line, false, None));
         let watches = Arc::new(Watches::new(&state.join("watches.json"), push.clone(), tell));
         let _ = watches.plugins.set(pool.plugins.clone());
+        let p = pool.clone();
+        let _ = watches.worker_state.set(Box::new(move |id| p.get(id).map(|w| w.state())));
         let line = Arc::new(seimei_core::voice::Line::default());
         let tools = Arc::new(Tools {
             line: line.clone(),
@@ -917,7 +919,9 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let Ok(limit) = q.get("limit").map(|l| l.parse::<i64>()).unwrap_or(Ok(200)) else {
         return bad_request();
     };
-    let events: Vec<Event> = app.events.before(before, limit.clamp(0, 1000) as usize);
+    let limit = limit.clamp(0, 1000) as usize;
+    let ev = app.events.clone();
+    let events: Vec<Event> = tokio::task::spawn_blocking(move || ev.before(before, limit)).await.unwrap_or_default();
     let events: Vec<Cow<Value>> = events.iter().map(|e| app.sized(e)).collect();
     ok(json!({"events": events, "last": app.events.last_id(), "state": app.state(), "workers": app.workers()["list"],
               "threads": app.pool.thread_listing()}))
@@ -969,7 +973,9 @@ async fn stream_events(
             let tx = tx.clone();
             async move { tx.send(Ok(b)).await.is_ok() }
         };
-        for ev in app.events.after(last) {
+        let ev = app.events.clone();
+        let missed = tokio::task::spawn_blocking(move || ev.after(last)).await.unwrap_or_default();
+        for ev in missed {
             if !send(sse(&app.sized(&ev))).await {
                 return;
             }
@@ -1378,13 +1384,22 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
     }
     let cid = Some(seimei_core::util::chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
     // A reply: the message of seimei's or the card (a report, a question, an approval) this one answers.
-    let reply = match &b["reply"] {
+    let reply_id = match &b["reply"] {
         Value::Number(n) => n.as_i64(),
         Value::String(t) => t.trim().parse().ok(),
         _ => None,
-    }
-    .and_then(|n| app.events.get(n))
-    .filter(|ev| !dispatcher::quoted(ev).0.is_empty());
+    };
+    let reply = match reply_id {
+        Some(n) => {
+            let ev = app.events.clone();
+            tokio::task::spawn_blocking(move || ev.get(n))
+                .await
+                .ok()
+                .flatten()
+                .filter(|ev| !dispatcher::quoted(ev).0.is_empty())
+        }
+        None => None,
+    };
     app.approvals.chat();
     app.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
     ok(json!({"ok": true}))
@@ -2043,6 +2058,53 @@ mod tests {
         assert_eq!(v["reset"], false);
         assert_eq!(v["events"].as_array().unwrap().len(), 1);
         assert_eq!(v["events"][0]["text"], "two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn history_and_gallery_serve_disk_fallback_events() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-hist-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        // Seed more than CACHE (64) events so history and gallery hit the disk-fallback scan via spawn_blocking.
+        events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+        for i in 0..80 {
+            events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
+        }
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+            })
+            .unwrap(),
+        );
+        let resp = history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["events"].as_array().unwrap().len(), 81);
+
+        let resp = threads::gallery(State(app)).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        assert_eq!(v["items"][0]["file"], "f1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

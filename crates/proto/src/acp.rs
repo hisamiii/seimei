@@ -333,12 +333,17 @@ impl Client {
         if v != PROTOCOL_VERSION {
             return Err(Error::Unsupported(format!("the agent speaks ACP version {v}, not {PROTOCOL_VERSION}")));
         }
-        let servers = if !opts.mcp_http_servers.is_empty() && self.supports_http_mcp() {
+        let http_ok = self.supports_http_mcp();
+        let servers = if !opts.mcp_http_servers.is_empty() && http_ok {
             &opts.mcp_http_servers
         } else {
             &opts.mcp_servers
         };
-        let mcp: Vec<Value> = servers.iter().map(McpServer::to_json).collect();
+        let mcp: Vec<Value> = servers
+            .iter()
+            .filter(|s| http_ok || matches!(s, McpServer::Stdio { .. }))
+            .map(McpServer::to_json)
+            .collect();
         let mut params = json!({"cwd": opts.cwd, "mcpServers": mcp});
         let r = match &opts.load {
             Some(id) => {

@@ -339,6 +339,11 @@ struct AcpSide {
 }
 
 impl acp::Handler for AcpSide {
+    /// Registers the subprocess PID immediately so stdio MCP calls during initialization pass process verification.
+    fn spawned(&self, pid: u32) {
+        self.w.pool().plugins.root(&self.w.name(), Some(&self.w.id), Some(pid));
+    }
+
     fn permission(&self, req: acp::PermissionRequest) -> BoxFuture<acp::Outcome> {
         let w = self.w.clone();
         let seq = w.asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -460,5 +465,40 @@ mod tests {
         };
         assert_eq!(shaped(&edit), ("Write".into(), json!({"file_path": "/tmp/a.rs"})));
         assert_eq!(acp_mode("acceptEdits", "Write", &own), Mode::Allow);
+    }
+
+    #[test]
+    fn acp_side_registers_root_pid_on_spawned() {
+        use seimei_proto::acp::Handler as _;
+        let dir = std::env::temp_dir().join(format!("seimei-acp-spawned-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = json!([{
+            "id": "w1",
+            "name": "acp-worker",
+            "state": "starting",
+            "task": "hello",
+            "cwd": dir.display().to_string(),
+            "session_id": "s1",
+            "started": false,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins: plugins.clone() };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let w = pool.get("w1").unwrap();
+        let _ = plugins.own_server(&w.name(), Some(&w.id));
+        let pid = std::process::id();
+        assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid));
+        AcpSide { w: w.clone() }.spawned(pid);
+        assert!(plugins.root_holds(&w.name(), Some(&w.id), pid));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

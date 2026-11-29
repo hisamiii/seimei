@@ -505,6 +505,61 @@ fn main() {
     rt.block_on(async move {
         app.approvals.startup();
         events.close_open_tools("Interrupted by a restart");
+        // Wire plugins and serve HTTP before launching any agent so `/_mcp/{plugin}` and plugins.sock are live at boot.
+        seimei::link(&app.pool.plugins);
+        let (pool, disp) = (app.pool.clone(), app.dispatcher.clone());
+        app.pool.plugins.start(Arc::new(seimei_core::plugins::Host {
+            state: state.clone(),
+            dev: a.dev,
+            events: events.clone(),
+            approvals: app.approvals.clone(),
+            notify: Box::new(move |line, urgent, key| pool.notify(line, urgent, Some(key))),
+            note: Box::new(move |t| disp.note(t, None)),
+        }));
+        if let Some(sock) = app.pool.plugins.bind_socket() {
+            tokio::spawn(app.pool.plugins.clone().listen_on(sock, app.approvals.clone()));
+        }
+        let stop = {
+            let app = app.clone();
+            let events = events.clone();
+            let dispatcher = app.dispatcher.clone();
+            let pool = app.pool.clone();
+            async move {
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+                tokio::select! {
+                    _ = term.recv() => {},
+                    _ = tokio::signal::ctrl_c() => {},
+                }
+                // A reply cut off mid-stream would vanish without a word.
+                if dispatcher.busy() {
+                    let text = "seimei restarted mid-reply; that turn was cut off.";
+                    events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
+                }
+                // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
+                app.shutdown_streams();
+                // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
+                let agents = async { tokio::join!(dispatcher.close(), pool.close_all()) };
+                let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    std::process::exit(0);
+                });
+            }
+        };
+        let server = match listener {
+            Some(listener) => {
+                let addr = listener.local_addr().ok();
+                let router = seimei_server::router(app.clone());
+                let handle = tokio::spawn(async move {
+                    axum::serve(listener, router).with_graceful_shutdown(stop).await.unwrap();
+                });
+                if let Some(addr) = addr {
+                    wait_http_ready(addr).await;
+                }
+                handle
+            }
+            None => tokio::spawn(stop),
+        };
         let mid_task = seimei_core::boot::mid_task(&app.pool);
         let resumed = app.pool.startup();
         if seimei_core::boot::rebooted(&state, std::path::Path::new(seimei_core::boot::BOOT_ID)) {
@@ -538,17 +593,6 @@ fn main() {
             });
         }
         tokio::spawn(app.watches.clone().run(events.clone()));
-        tokio::spawn(app.pool.plugins.clone().listen(app.approvals.clone()));
-        seimei::link(&app.pool.plugins);
-        let (pool, disp) = (app.pool.clone(), app.dispatcher.clone());
-        app.pool.plugins.start(Arc::new(seimei_core::plugins::Host {
-            state: state.clone(),
-            dev: a.dev,
-            events: events.clone(),
-            approvals: app.approvals.clone(),
-            notify: Box::new(move |line, urgent, key| pool.notify(line, urgent, Some(key))),
-            note: Box::new(move |t| disp.note(t, None)),
-        }));
         let wake = seimei_core::wake::WakeWatch::new(events.clone(), app.pool.clone());
         tokio::spawn(wake.run(std::time::Duration::from_secs(10)));
         // `systemctl --user kill -s USR1 seimei` from a key binding: end the turn.
@@ -601,43 +645,24 @@ fn main() {
                 ev.close();
             },
         ));
-        let stop = {
-            let app = app.clone();
-            let events = events.clone();
-            let dispatcher = app.dispatcher.clone();
-            let pool = app.pool.clone();
-            async move {
-                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-                tokio::select! {
-                    _ = term.recv() => {},
-                    _ = tokio::signal::ctrl_c() => {},
-                }
-                // A reply cut off mid-stream would vanish without a word.
-                if dispatcher.busy() {
-                    let text = "seimei restarted mid-reply; that turn was cut off.";
-                    events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
-                }
-                // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
-                app.shutdown_streams();
-                // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
-                let agents = async { tokio::join!(dispatcher.close(), pool.close_all()) };
-                let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
-                tokio::spawn(async {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    std::process::exit(0);
-                });
-            }
-        };
-        match listener {
-            Some(listener) => {
-                axum::serve(listener, seimei_server::router(app)).with_graceful_shutdown(stop).await.unwrap()
-            }
-            None => stop.await,
-        }
+        server.await.unwrap();
     });
     // A plain drop waits for every blocking thread, and a plugin's socket reader blocks until the plugin hangs up, so seimei would never exit.
     // Tasks still drop here (their children are killed); stuck readers end with the process.
     rt.shutdown_timeout(Duration::from_secs(5));
+}
+
+/// Waits until the HTTP server accepts and answers a request, so agents started next can reach `/_mcp/{plugin}`.
+async fn wait_http_ready(addr: std::net::SocketAddr) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+        s.write_all(b"GET /api/hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.ok()?;
+        let mut buf = [0u8; 32];
+        let n = s.read(&mut buf).await.ok()?;
+        (n > 0 && buf[..n].starts_with(b"HTTP/1.1 200")).then_some(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe).await.ok().flatten().is_some()
 }
 
 /// What the dispatcher reads from the rest at the start of a turn: where the task board and the shikigami disagree, and after a compaction the open board items and the shikigami at work.
@@ -747,5 +772,30 @@ mod alloc_tests {
         assert!(!bg);
         // Verify purge_jemalloc runs cleanly without error.
         super::purge_jemalloc();
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use axum::{Router, routing::get};
+
+    #[tokio::test]
+    async fn wait_http_ready_waits_for_serve_and_shuts_down() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let app = Router::new().route("/api/hello", get(|| async { "{\"seimei\":1}" }));
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        assert!(super::wait_http_ready(addr).await);
+        let _ = tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), server).await.unwrap().unwrap();
     }
 }
