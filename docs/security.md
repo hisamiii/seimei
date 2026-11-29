@@ -41,7 +41,9 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
 - The desktop plugin reads the user's clipboard only after their card, once per call.
 
-The music and queue plugins have no cards of their own. Writing tags, deleting a playlist and stopping the GPU holder go as the harness's permissions decide.
+The music, queue and watch plugins have no cards of their own. Writing tags, deleting a playlist, stopping the GPU holder and acting on the watch go as the harness's permissions decide.
+
+The watch plugin's accessibility service answers only adb's shell on the watch. It never sends the text of a password field and refuses to fill one.
 
 ### The audit log
 

@@ -1,0 +1,5 @@
+# The watch plugin, built into seimei: the harness starts `seimei plugin watch` for each session that has it.
+name = "watch"
+command = "seimei"
+args = ["plugin", "watch"]
+prompt = "prompt.md"

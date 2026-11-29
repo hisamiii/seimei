@@ -16,7 +16,7 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has four built-in plugins: desktop, browser, music and queue. Each one needs some programs on the server.
+seimei has five built-in plugins: desktop, browser, music, queue and watch. Each one needs some programs on the server.
 
 | plugin | what | needs |
 |---|---|---|
@@ -24,6 +24,7 @@ seimei has four built-in plugins: desktop, browser, music and queue. Each one ne
 | `browser` | tabs, page text and elements, acting on pages | the seimei extension in Firefox or Chromium |
 | `music` | Quod Libet and MPRIS players | the Quod Libet bridge for tags and playlists |
 | `queue` | GPU turns: one command holds the GPU at a time | claude-queue installed, with its shim and command prefix |
+| `watch` | the Wear OS watch: screen, taps, elements, apps, media, volume | adb, the watch app's adb relay and its accessibility service |
 
 The desktop plugin also keeps a layout memory and unlocks the screen. After a WM restart or a reboot, `layout-previous.json` in its state folder lists what was open, and seimei reopens what the user asks for. On niri, sway and Hyprland it also reads the clipboard and mako's notifications. On niri, KDE Plasma and GNOME it also runs the agent display, see [below](#the-agent-display-and-the-agent-browser).
 
@@ -118,6 +119,27 @@ Each backend talks to its desktop through that desktop's own interface.
 - **GNOME:** seimei's Shell extension in `plugins/desktop/gnome/`, because nothing outside the shell lists windows. It exports `org.seimei.Desktop.Call(s) -> s` on the session bus, with JSON in and out.
 
 The GNOME extension loads at the next login after setup installs it.
+
+### The watch
+
+The watch plugin drives the user's Wear OS watch over adb, through the watch app's [adb relay](watch-adb.md). Each call first connects adb to the watch, which wakes it.
+
+- `screen`, `tap` and `swipe` by pixels, `key`, `open` and `media` run adb shell commands: `screencap`, `input`, `am start`, `monkey`, `pm list packages`, `dumpsys media_session` and `cmd media_session dispatch`.
+- `ui_tree`, `tap` and `swipe` on an element, `set_text` and `volume` ask the watch app's accessibility service, seimei watch control.
+
+The service listens on the abstract socket `seimei_watch`, and the plugin reaches it with `adb forward`. It answers only adb's shell and root, so other apps on the watch cannot use it. It never sends the text of a password field and refuses to fill one.
+
+Turn the service on once in the watch's Settings > Accessibility, or over adb. `get` shows the services already on; keep them in the list, joined by `:`.
+
+```
+adb -s 127.0.0.1:5590 shell settings get secure enabled_accessibility_services
+adb -s 127.0.0.1:5590 shell settings put secure enabled_accessibility_services com.hisamiowo.seimei/com.hisamiowo.seimei.WatchControl
+adb -s 127.0.0.1:5590 shell settings put secure accessibility_enabled 1
+```
+
+`[plugins.watch] serial` is the adb device, by default `127.0.0.1:5590`, the relay's port. A dev server's relay is on 5591. A watch on USB or wifi works with its own serial, and adb connects first only to a network address.
+
+The link may be the phone's bluetooth, so a call takes seconds and a screenshot longer. A sleeping watch's screenshot is black until `key wake`. Settings may block the service of an app from outside the store. "Allow restricted settings" in the app's info lifts that, and the adb commands work without it. The debug build's package is `com.hisamiowo.seimei.debug`, and only one build at a time holds the socket.
 
 ### The GPU queue
 

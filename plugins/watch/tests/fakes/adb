@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""A fake adb for the watch plugin's tests: its folder, $FAKE_ADB, says what it answers and keeps a log of its calls.
+
+state: get-state's answer (default device); after_connect: the state `adb connect` leaves.
+screen.png: what screencap gives. port: what `forward tcp:0` prints. shell.json: {command line prefix: stdout}.
+log: one JSON line per call, its arguments.
+"""
+import json
+import os
+import sys
+
+d = os.environ["FAKE_ADB"]
+args = sys.argv[1:]
+with open(os.path.join(d, "log"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+
+
+def read(name, default=""):
+    try:
+        with open(os.path.join(d, name)) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return default
+
+
+if args[0] == "connect":
+    after = read("after_connect")
+    if after:
+        with open(os.path.join(d, "state"), "w") as f:
+            f.write(after)
+    print("connected to " + args[1])
+    sys.exit(0)
+if args[0] == "-s":
+    args = args[2:]
+cmd = args[0]
+if cmd == "get-state":
+    state = read("state", "device")
+    if state != "device":
+        print("error: device " + state, file=sys.stderr)
+        sys.exit(1)
+    print(state)
+elif cmd == "exec-out":
+    with open(os.path.join(d, "screen.png"), "rb") as f:
+        sys.stdout.buffer.write(f.read())
+elif cmd == "forward":
+    if args[1] == "tcp:0":
+        print(read("port"))
+elif cmd == "shell":
+    replies = json.loads(read("shell.json", "{}"))
+    line = args[1]
+    for prefix, out in replies.items():
+        if line.startswith(prefix):
+            sys.stdout.write(out)
+            break
+else:
+    print("fake adb: no such command: " + cmd, file=sys.stderr)
+    sys.exit(1)
