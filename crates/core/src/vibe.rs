@@ -3,14 +3,18 @@
 
 use std::path::{Path, PathBuf};
 
+use seimei_proto::BoxFuture;
 use serde_json::{Value, json};
 
-use crate::sessions::{self, Live, Own, Pending};
-use crate::transcripts::{self, summary};
+use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
+pub use crate::sessions::{inbox_path as inbox, inboxes};
+use crate::transcripts::summary;
 use crate::util::{as_text, chars, stamp, text_parts};
 
 /// The kind its rows carry in the session list.
 pub const KIND: &str = "vibe";
+/// Synthetic PID key band for Vibe sessions.
+const BAND: i64 = 2;
 /// The store format this reader knows, as CURRENT names it.
 const STORE: &str = "mistral.vibe.unified-session-store/v1";
 /// Vibe's question tool, after its tool group: an open call is a question waiting for the user.
@@ -21,6 +25,10 @@ const RESULT: usize = 4000;
 const BRIEF: usize = 60;
 const PEEK: usize = 400;
 const PAGE: usize = 200;
+
+/// SessionSource implementation for Vibe.
+pub struct Source;
+pub static SOURCE: Source = Source;
 
 /// A session a Vibe process holds open.
 pub struct Held {
@@ -52,22 +60,13 @@ fn lease_session(path: &Path) -> Option<(PathBuf, String)> {
 
 /// Every session a running Vibe process holds the lease of.
 pub fn held() -> Vec<Held> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-    let mut out = vec![];
-    for pid in dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok()) {
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
-        let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-        if !is_vibe(&args) {
-            continue;
-        }
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
-        for link in fds.flatten().filter_map(|f| std::fs::read_link(f.path()).ok()) {
+    sessions::scan_proc_fds(is_vibe, |pid, links, out| {
+        for link in links {
             if let Some((dir, sid)) = lease_session(&link) {
                 out.push(Held { pid, dir, sid });
             }
         }
-    }
-    out
+    })
 }
 
 fn doc(path: &Path) -> Result<Value, String> {
@@ -176,8 +175,24 @@ fn is_ask(e: &Value) -> bool {
 }
 
 /// The tool calls still open: an effect entry runs until Vibe marks it completed.
-fn open_calls(evs: &[Value]) -> Vec<&Value> {
-    evs.iter().filter(|e| e["type"] == "effect" && e["generationStatus"] != "completed").collect()
+fn open_calls(evs: &[Value]) -> Vec<OpenCall> {
+    evs.iter()
+        .filter(|e| e["type"] == "effect" && e["generationStatus"] != "completed")
+        .map(|c| {
+            let ask = is_ask(c);
+            let input = c["detail"]["input"].clone();
+            let what = summary(&input);
+            OpenCall {
+                id: as_text(&c["id"]),
+                since: c["createdAt"].as_f64().unwrap_or(0.0) / 1000.0,
+                ts: stamp(&c["createdAt"]),
+                name: if ask { ASK.to_string() } else { as_text(&c["title"]) },
+                input,
+                what,
+                is_ask: ask,
+            }
+        })
+        .collect()
 }
 
 fn said(e: &Value) -> Option<String> {
@@ -188,32 +203,17 @@ fn said(e: &Value) -> Option<String> {
 /// What the lists show of a session's history, in the shape of a transcript's brief: its last line, the call it runs and its open question.
 fn brief(evs: &[Value]) -> Value {
     let last = evs.iter().rev().find_map(said).unwrap_or_default();
-    let line: String = last.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect();
-    let (mut ask, mut doing) = (Value::Null, Value::Null);
-    for c in open_calls(evs) {
-        let (id, since) = (as_text(&c["id"]), c["createdAt"].as_f64().unwrap_or(0.0) / 1000.0);
-        if is_ask(c) {
-            ask = transcripts::question(&c["detail"]["input"]);
-            ask["answerable"] = json!(false);
-            ask["tool_id"] = json!(id);
-            ask["since"] = json!(since);
-        } else if doing.is_null() {
-            let what = summary(&c["detail"]["input"]);
-            doing = json!({"tool_id": id, "since": since, "tool": c["title"], "what": what});
-        }
-    }
-    json!({"line": line.trim_start_matches(['#', '*', ' ']), "ask": ask, "doing": doing})
+    sessions::outside_brief(&last, &open_calls(evs))
 }
 
 /// Whether a session list key is a Vibe session's.
 pub fn is_key(pid: i64) -> bool {
-    (2 << 32..3 << 32).contains(&pid)
+    sessions::in_key_band(BAND, pid)
 }
 
 /// The key a Vibe session's row has in the session list where other rows have a pid: above any pid and any dsh key, and the same on every scan.
 pub fn key(sid: &str) -> i64 {
-    let h = openssl::sha::sha256(sid.as_bytes());
-    (2 << 32) + i64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]))
+    sessions::synthetic_key(BAND, sid)
 }
 
 /// A held session as a row of the session list, or None for a subagent's, which belongs to its parent's row.
@@ -238,7 +238,7 @@ fn row(h: &Held) -> Option<Live> {
     let since = ms(&state["latestTurn"][if at_work { "startedAt" } else { "completedAt" }]);
     let title = [&s["title"], &meta["title"]].into_iter().find_map(|t| t.as_str().filter(|t| !t.trim().is_empty()));
     let mut rec = brief(entries(&state));
-    let screen = screen(h.pid);
+    let screen = crate::terminal::screen_of(h.pid);
     rec["vibe"] = json!({"dir": h.dir, "holder": h.pid, "screen": screen, "inbox": inbox(KIND, &h.sid)});
     // seimei types into the terminal window that shows it, as into the harness's own sessions.
     rec["reach"] = json!(crate::terminal::reachable(screen));
@@ -273,96 +273,6 @@ fn dir_of(row: &Live) -> Result<PathBuf, String> {
     row.rec["vibe"]["dir"].as_str().map(PathBuf::from).ok_or_else(|| "not a Vibe session".into())
 }
 
-/// The process whose terminal window shows the session: the server holding it is a child of the TUI, which runs in the window.
-fn screen(pid: i64) -> i64 {
-    let mut at = pid;
-    for _ in 0..8 {
-        let env = std::fs::read(format!("/proc/{at}/environ")).unwrap_or_default();
-        if env.split(|b| *b == 0).any(|v| v.starts_with(b"KITTY_WINDOW_ID=")) {
-            return at;
-        }
-        match crate::util::stat_field(at, 1).and_then(|p| p.parse::<i64>().ok()) {
-            Some(up) if up > 1 => at = up,
-            _ => break,
-        }
-    }
-    pid
-}
-
-/// The session's messaging socket, which speaks the harness's peer frame: $XDG_RUNTIME_DIR/seimei/vibe/<id>.sock.
-/// A dsh web session gets one too, under seimei/dsh.
-pub fn inbox(kind: &str, sid: &str) -> PathBuf {
-    crate::plugins::link::runtime_path(kind, false).with_extension("").join(format!("{sid}.sock"))
-}
-
-/// Serve a socket for each running Vibe and dsh web session, for good: a message on one is typed into the Vibe session's window, or prompted through dsh web's API.
-/// It goes past the dispatcher and does not wake it; the audit log keeps it.
-pub async fn inboxes(pool: std::sync::Arc<crate::workers::Pool>) {
-    use std::os::unix::fs::PermissionsExt;
-    let mut open: std::collections::HashMap<PathBuf, tokio::task::JoinHandle<()>> = Default::default();
-    loop {
-        let p = pool.clone();
-        let rows = tokio::task::spawn_blocking(move || {
-            let own = p.own_sessions();
-            let mut rows = live(&own);
-            rows.extend(crate::dsh_web::held(&own));
-            rows.extend(crate::agy::live(&own));
-            rows
-        })
-        .await
-        .unwrap_or_default();
-        let id = |r: &Live| inbox(&r.kind, &r.session_id);
-        open.retain(|path, task| {
-            let keep = rows.iter().any(|r| &id(r) == path);
-            if !keep {
-                task.abort();
-                let _ = std::fs::remove_file(path);
-            }
-            keep
-        });
-        for r in rows {
-            let path = id(&r);
-            if open.contains_key(&path) {
-                continue;
-            }
-            let dir = path.parent().expect("a folder");
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::remove_file(&path);
-            let Ok(listener) = tokio::net::UnixListener::bind(&path) else { continue };
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            open.insert(path, tokio::spawn(serve(listener, r, pool.clone())));
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    }
-}
-
-/// One session's socket: each frame's text typed in as the user's prompt. One-way, as SendMessage is: the sender gets no answer.
-async fn serve(listener: tokio::net::UnixListener, row: Live, pool: std::sync::Arc<crate::workers::Pool>) {
-    use tokio::io::AsyncBufReadExt;
-    while let Ok((s, _)) = listener.accept().await {
-        let mut lines = tokio::io::BufReader::new(s).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let Some((from, text)) = seimei_proto::peer::received(&line) else { continue };
-            pool.audit.message(&from, &row.session_id, &text);
-            let said = format!("[from {from}] {text}");
-            let sent = if row.in_dsh_web() {
-                let r = row.clone();
-                tokio::task::spawn_blocking(move || crate::dsh_web::send(&r, &said).map(|_| ()))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-            } else if row.in_agy() {
-                crate::agy::send(&row, &said).await
-            } else {
-                send(&row, &said).await
-            };
-            if let Err(e) = sent {
-                eprintln!("{} inbox {}: {e}", row.kind, row.session_id);
-            }
-        }
-    }
-}
-
 /// Type the user's message into the session's terminal window and send it.
 pub async fn send(row: &Live, text: &str) -> Result<(), String> {
     let pid = row.rec["vibe"]["screen"].as_i64().ok_or("not a Vibe session")?;
@@ -392,12 +302,7 @@ fn read(evs: &[Value], count: usize) -> Value {
             texts.push((t, x));
         }
     }
-    let pending: Vec<Pending> = (open_calls(evs).into_iter())
-        .map(|c| {
-            let name = if is_ask(c) { ASK.to_string() } else { as_text(&c["title"]) };
-            (as_text(&c["id"]), stamp(&c["createdAt"]), name, c["detail"]["input"].clone())
-        })
-        .collect();
+    let pending: Vec<Pending> = open_calls(evs).into_iter().map(|c| (c.id, c.ts, c.name, c.input)).collect();
     sessions::peek_value(&users, &texts, pending, ASK, count)
 }
 
@@ -451,19 +356,74 @@ fn page_events(evs: &[Value]) -> Vec<Value> {
 pub fn timeline(row: &Live, from: Option<u64>) -> Result<Value, String> {
     let state = state(&dir_of(row)?, PAGE)?;
     let evs = entries(&state);
-    let changed = |e: &Value| e["updatedAt"].as_u64().unwrap_or(0);
+    let changed = |e: &Value| e["updatedAt"].as_u64().or_else(|| e["createdAt"].as_u64()).unwrap_or(0);
     let next = evs.iter().map(changed).max().unwrap_or(0).max(from.unwrap_or(0));
+    let reset = from.is_some_and(|f| evs.len() >= PAGE && evs.first().is_some_and(|e| changed(e) > f));
     let shown: Vec<Value> = match from {
+        Some(_) if reset => evs.to_vec(),
         // The same millisecond again: an entry saved just after the last read is not lost.
         Some(f) => evs.iter().filter(|e| changed(e) >= f).cloned().collect(),
         None => evs.to_vec(),
     };
-    Ok(json!({"events": page_events(&shown), "next": next, "reset": false}))
+    Ok(json!({"events": page_events(&shown), "next": next, "reset": reset}))
 }
 
 /// The open question and the running call, read now: what the session's page shows under its events.
 pub fn now_open(row: &Live) -> Result<Value, String> {
     Ok(brief(entries(&state(&dir_of(row)?, BRIEF)?)))
+}
+
+impl SessionSource for Source {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn app(&self) -> &'static str {
+        "Vibe"
+    }
+
+    fn key_band(&self) -> i64 {
+        BAND
+    }
+
+    fn scan(&self, own: &Own) -> Vec<Live> {
+        live(own)
+    }
+
+    fn holder_pid(&self, row: &Live) -> Option<i64> {
+        row.rec["vibe"]["holder"].as_i64()
+    }
+
+    fn pid_text(&self, row: &Live) -> String {
+        format!("Vibe pid {}", as_text(&row.rec["vibe"]["holder"]))
+    }
+
+    fn peek(&self, row: &Live, count: usize) -> Result<Value, String> {
+        peek(row, count)
+    }
+
+    fn page(&self, row: &Live, from: Option<u64>) -> Result<(Value, Value), String> {
+        Ok((timeline(row, from)?, now_open(row)?))
+    }
+
+    fn send(&self, row: &Live, text: &str) -> BoxFuture<Result<SendOutcome, String>> {
+        let row = row.clone();
+        let text = text.to_string();
+        Box::pin(async move {
+            send(&row, &text).await?;
+            Ok(SendOutcome { via: None, note: None })
+        })
+    }
+
+    fn fingerprint(&self, row: &Live, _tick: u64) -> Option<u64> {
+        let dir = dir_of(row).ok()?;
+        let stamps = [
+            sessions::file_stamp(&dir.join("CURRENT")),
+            sessions::file_stamp(&dir.join("meta.json")),
+            sessions::dir_stamp(&dir.join("journal")),
+        ];
+        Some(sessions::mix_stamps(&stamps))
+    }
 }
 
 #[cfg(test)]
@@ -481,7 +441,7 @@ mod tests {
         assert!(r.active > 1e9 && r.since == r.active);
         assert_eq!(r.cwd, std::env::current_dir().unwrap().display().to_string());
         // The test runs in no window of its own here or in one: either way the walk ends on a real process.
-        assert!(std::path::Path::new(&format!("/proc/{}", screen(me))).exists());
+        assert!(std::path::Path::new(&format!("/proc/{}", crate::terminal::screen_of(me))).exists());
     }
 
     #[test]
@@ -683,5 +643,70 @@ mod tests {
         assert_eq!(status(&st(json!({"type": "failed", "message": "gone"}), Value::Null)), "failed: gone");
         assert_eq!(status(&st(json!({"type": "idle"}), json!({"status": "completed"}))), "idle");
         assert_eq!(status(&json!({})), "idle");
+    }
+
+    #[test]
+    fn timeline_falls_back_to_created_at_and_resets_on_old_cursor() {
+        let dir = std::env::temp_dir().join(format!("seimei-vibe-tl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("generations/g1")).unwrap();
+        std::fs::create_dir_all(dir.join("journal")).unwrap();
+        std::fs::write(dir.join("journal/0000000000000001.jsonl"), "").unwrap();
+        std::fs::write(
+            dir.join("CURRENT"),
+            json!({"generation": "g1", "store_format": STORE, "session_id": "v-tl"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("generations/g1/manifest.json"),
+            json!({
+                "projection_state": {"path": "projection-state.json"},
+                "recovery_journal_segment": {"first_sequence": 1, "path": "journal/0000000000000001.jsonl"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Entries with createdAt only (no updatedAt) still advance the cursor.
+        let mut ents = Vec::new();
+        for i in 1..=(PAGE + 5) {
+            ents.push(json!({
+                "id": format!("u{i}"),
+                "type": "message",
+                "createdAt": (i as u64) * 1000,
+                "generationStatus": "completed",
+                "role": "user",
+                "content": [{"type": "text", "text": format!("msg {i}")}]
+            }));
+        }
+        std::fs::write(
+            dir.join("generations/g1/projection-state.json"),
+            json!({"snapshot": {"session": {"status": {"type": "idle"}}, "history": {"entries": ents}}}).to_string(),
+        )
+        .unwrap();
+        let row = Live {
+            pid: key("v-tl"),
+            session_id: "v-tl".into(),
+            cwd: "/tmp".into(),
+            name: "vibe".into(),
+            status: "idle".into(),
+            since: 0.0,
+            active: 0.0,
+            kind: "vibe".into(),
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+            rec: json!({"vibe": {"dir": dir}}),
+        };
+        let full = timeline(&row, None).unwrap();
+        assert_eq!(full["next"], json!(((PAGE + 5) as u64) * 1000));
+        // A cursor older than the retained PAGE window signals reset.
+        let stale = timeline(&row, Some(1000)).unwrap();
+        assert_eq!(stale["reset"], json!(true));
+        // A recent cursor returns entries from that timestamp on (inclusive) without resetting.
+        let recent = timeline(&row, Some(((PAGE + 3) as u64) * 1000)).unwrap();
+        assert_eq!(recent["reset"], json!(false));
+        assert_eq!(recent["events"].as_array().unwrap().len(), 3);
+        assert_eq!(recent["events"][0]["text"], json!(format!("msg {}", PAGE + 3)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

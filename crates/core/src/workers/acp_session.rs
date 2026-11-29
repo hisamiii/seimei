@@ -74,9 +74,10 @@ impl Session {
         self.stopping = false;
         self.last_text.clear();
         self.message.clear();
+        let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text };
+        self.acp.as_ref().expect("a session").prompt_text(&prompt).map_err(|e| e.to_string())?;
+        self.fresh = false;
         self.w.set("running", |r| r.question = None);
-        let text = if std::mem::take(&mut self.fresh) { format!("{}\n{text}", self.w.prompt()) } else { text };
-        self.acp.as_ref().expect("a session").prompt_text(&text).map_err(|e| e.to_string())?;
         self.turn = true;
         Ok(())
     }

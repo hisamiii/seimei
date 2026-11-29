@@ -996,15 +996,25 @@ impl Session {
             c.close().await;
         }
         self.turn = false;
+        self.queued.clear();
         self.shells.clear();
         self.shell_wait = false;
     }
 
     /// The stream ended: the agent process is gone.
     async fn ended(&mut self) {
+        let dropped = self.queued.len();
         self.close().await;
         if let Some(done) = self.aside.take() {
             let _ = done.send(Err("its process exited".into()));
+        }
+        if dropped > 0 {
+            let text = if dropped == 1 {
+                "The message sent during the turn did not go.".to_string()
+            } else {
+                format!("The {dropped} messages sent during the turn did not go.")
+            };
+            self.w.add(json!({"type": "system", "text": text}));
         }
         if self.w.is_thread() && ACTIVE.contains(&self.w.state().as_str()) {
             self.w.add(json!({"type": "system", "level": "error", "text": "Its process exited mid-turn"}));
@@ -1056,6 +1066,16 @@ impl Session {
         extra: Map<String, Value>,
     ) -> Result<(), String> {
         self.idle = None;
+        // Warm a cold log back up when a finished or archived worker receives a new message.
+        self.w.log.set_cache(64);
+        // Only steer an already-connected live turn, not a cold resume after restart or idle wait.
+        let was_connected = self.client.is_some() || self.acp.is_some();
+        let running = self.client.is_some()
+            && self.w.state() == "running"
+            && self.grace.is_none()
+            && !self.shell_wait
+            && self.tasks.is_empty();
+        self.connect().await?;
         let mut ev = json!({"type": "user", "text": shown.unwrap_or_else(|| text.into())});
         if !files.is_empty() {
             ev["files"] = json!(files);
@@ -1063,21 +1083,43 @@ impl Session {
         for (k, v) in extra {
             ev[k] = v;
         }
-        self.w.add(ev);
-        self.connect().await?;
         // The user's style rides on every message, for the model only (its log has what the user saw).
-        let text = crate::style::with(text, &crate::style::text(self.pool.state()));
+        let styled = crate::style::with(text, &crate::style::text(self.pool.state()));
         if self.acp.is_some() {
-            return self.prompt_acp(text);
+            let sent = match self.prompt_acp(styled.clone()) {
+                Ok(()) => Ok(()),
+                Err(_) if was_connected && !self.turn => {
+                    self.close().await;
+                    self.connect().await?;
+                    self.prompt_acp(styled)
+                }
+                Err(e) => Err(e),
+            };
+            sent?;
+            self.w.add(ev);
+            return Ok(());
         }
         self.stopping = false;
-        // A turn that runs takes the message at once, not at its next step.
-        let running = self.w.state() == "running";
+        let sent = {
+            let client = self.client.as_ref().expect("a session");
+            if running { client.steer(json!(&styled)) } else { client.query(&styled) }
+        };
+        let (sent, cut) = match sent {
+            Ok(()) => (Ok(()), running),
+            // A previously connected child exited just before the write: reconnect once and send as a fresh turn.
+            Err(seimei_proto::Error::Closed) if was_connected => {
+                self.close().await;
+                self.connect().await?;
+                let client = self.client.as_ref().expect("a session");
+                (client.query(&styled), false)
+            }
+            Err(e) => (Err(e), false),
+        };
+        sent.map_err(|e| e.to_string())?;
+        self.w.add(ev);
         self.w.set("running", |r| r.question = None);
-        let client = self.client.as_ref().expect("a session");
-        let sent = if running { client.steer(json!(text)) } else { client.query(&text) };
-        self.cut |= running;
-        sent.map_err(|e| e.to_string())
+        self.cut |= cut;
+        Ok(())
     }
 
     async fn connect(&mut self) -> Result<(), String> {
@@ -1966,12 +2008,13 @@ impl Pool {
     /// show_image and send_file for one of the user's own sessions (`seimei mcp`): the session is the one whose process runs the caller.
     pub fn share_for(&self, pid: u32, tool: &str, args: &Value) -> Value {
         let own = self.own_sessions();
-        let mut rows = sessions::live(&own);
-        rows.extend(crate::agy::live(&own));
+        let rows = sessions::all(&own);
         // The nearest session up the caller's process tree: a session started inside another one is its own.
         let (mut p, mut found) = (pid as i64, None);
         for _ in 0..64 {
-            found = rows.iter().find(|s| s.pid == p || s.rec["agy"]["holder"].as_i64() == Some(p));
+            found = rows
+                .iter()
+                .find(|s| s.pid == p || sessions::source_for(s).and_then(|src| src.holder_pid(s)) == Some(p));
             match crate::util::stat_field(p, 1).and_then(|v| v.parse().ok()) {
                 _ if found.is_some() => break,
                 Some(parent) if parent > 1 => p = parent,

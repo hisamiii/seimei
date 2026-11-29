@@ -2,21 +2,24 @@
 //! seimei never writes there: a message goes into the session's terminal window instead.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use seimei_proto::BoxFuture;
 use serde_json::{Map, Value, json};
 
 use crate::cost::Spend;
-use crate::sessions::{self, Live, Own, Pending};
-use crate::transcripts::{self, summary};
+use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
+use crate::transcripts::summary;
 use crate::util::{as_text, chars, mtime, now};
 use crate::workers::Agent;
 
 /// The kind its rows carry in the session list.
 pub const KIND: &str = "agy";
+/// Synthetic PID key band for Antigravity CLI sessions.
+const BAND: i64 = 3;
 /// The name the Usage tab shows for its quota and tokens.
 pub const TITLE: &str = "Antigravity";
 /// Antigravity's question tool: an open call is a question waiting for the user.
@@ -29,6 +32,10 @@ const THOUGHT_CHARS: usize = 30000;
 const ASSISTANT_CHARS: usize = 40000;
 /// Tail read from a transcript for list rows, peeks and pages.
 const TAIL: u64 = 16 << 20;
+
+/// SessionSource implementation for Antigravity CLI.
+pub struct Source;
+pub static SOURCE: Source = Source;
 /// Subcommands of `agy` that are not interactive TUI sessions.
 const SUBCOMMANDS: [&str; 14] = [
     "acp",
@@ -79,33 +86,23 @@ fn presence_session(path: &Path) -> Option<(PathBuf, String)> {
 
 /// Every interactive session a running `agy` process holds the presence lock of.
 pub fn held() -> Vec<Held> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-    let mut out = vec![];
-    for pid in dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok()) {
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
-        let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-        if !is_agy(&args) {
-            continue;
-        }
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
-        for link in fds.flatten().filter_map(|f| std::fs::read_link(f.path()).ok()) {
+    sessions::scan_proc_fds(is_agy, |pid, links, out| {
+        for link in links {
             if let Some((root, sid)) = presence_session(&link) {
                 out.push(Held { pid, root, sid });
             }
         }
-    }
-    out
+    })
 }
 
 /// Whether a session list key is an `agy` session's.
 pub fn is_key(pid: i64) -> bool {
-    (3 << 32..4 << 32).contains(&pid)
+    sessions::in_key_band(BAND, pid)
 }
 
 /// The key an `agy` session's row has in the session list: above real pids, dsh keys and Vibe keys, stable across scans.
 pub fn key(sid: &str) -> i64 {
-    let h = openssl::sha::sha256(sid.as_bytes());
-    (3 << 32) + i64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]))
+    sessions::synthetic_key(BAND, sid)
 }
 
 /// Path to the conversation's compact transcript JSONL.
@@ -156,36 +153,37 @@ fn parse_pbtxt_title(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-/// Steps from the tail of `transcript.jsonl`; skips a split first line or an incomplete trailing line.
+/// Steps from the tail of `transcript.jsonl`, keeping the latest line for each `step_index`.
 fn read_steps(path: &Path) -> Result<Vec<Value>, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let len = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
-    let partial = len > TAIL;
-    if partial {
-        file.seek(SeekFrom::Start(len - TAIL)).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
-    if partial {
-        let _ = reader.read_until(b'\n', &mut buf);
-    }
-    let mut out = vec![];
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(t) {
-            out.push(v);
+    let raw = sessions::read_jsonl_tail(path, TAIL)?;
+    Ok(dedup_steps(raw))
+}
+
+/// Collapse duplicate lines for the same `step_index`, keeping the latest copy in place.
+fn dedup_steps(raw: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(raw.len());
+    let mut by_index: HashMap<u64, usize> = HashMap::new();
+    for step in raw {
+        if let Some(idx) = step["step_index"].as_u64() {
+            if let Some(&pos) = by_index.get(&idx) {
+                out[pos] = step;
+            } else {
+                by_index.insert(idx, out.len());
+                out.push(step);
+            }
+        } else {
+            out.push(step);
         }
     }
-    Ok(out)
+    out
+}
+
+/// Whether a step has reached a terminal state (or carries no status field).
+fn is_terminal(step: &Value) -> bool {
+    matches!(
+        step["status"].as_str().unwrap_or(""),
+        "" | "DONE" | "ERROR" | "FAILED" | "CANCELLED" | "CANCELED" | "SKIPPED"
+    )
 }
 
 /// Extract the user's words from a `USER_INPUT` step's `<USER_REQUEST>...</USER_REQUEST>` wrapper.
@@ -277,37 +275,33 @@ fn secs(v: &Value) -> f64 {
         .map_or(0.0, |dt| dt.timestamp_millis() as f64 / 1000.0)
 }
 
-/// Open tool call tracked across transcript steps.
-struct OpenCall {
-    id: String,
-    at: f64,
-    ts: String,
-    name: String,
-    args: Value,
-}
-
-/// Tool calls still awaiting a matching result step at the end of `steps`.
+/// Tool calls still awaiting a matching completed result step at the end of `steps`.
 fn open_calls(steps: &[Value]) -> Vec<OpenCall> {
     let mut open: VecDeque<OpenCall> = VecDeque::new();
     for step in steps {
         let idx = step["step_index"].as_u64().unwrap_or(0);
         let ts = as_text(&step["created_at"]);
-        let at = secs(&step["created_at"]);
+        let since = secs(&step["created_at"]);
         match step["type"].as_str().unwrap_or("") {
             "USER_INPUT" => open.clear(),
             "PLANNER_RESPONSE" => {
                 open.clear();
                 for (i, tc) in step["tool_calls"].as_array().into_iter().flatten().enumerate() {
+                    let name = as_text(&tc["name"]);
+                    let input = decode_args(&tc["args"]);
+                    let what = call_summary(&input);
                     open.push_back(OpenCall {
                         id: format!("c{idx}:{i}"),
-                        at,
+                        since,
                         ts: ts.clone(),
-                        name: as_text(&tc["name"]),
-                        args: decode_args(&tc["args"]),
+                        is_ask: name == ASK,
+                        name,
+                        input,
+                        what,
                     });
                 }
             }
-            "GENERIC" => {
+            "GENERIC" if is_terminal(step) => {
                 let _ = open.pop_front();
             }
             _ => {}
@@ -319,7 +313,7 @@ fn open_calls(steps: &[Value]) -> Vec<OpenCall> {
 /// Session status from its transcript steps: waiting on the user, busy, failed or idle.
 fn status(steps: &[Value]) -> String {
     let open = open_calls(steps);
-    if open.iter().any(|c| c.name == ASK) {
+    if open.iter().any(|c| c.is_ask) {
         return "waiting: question".into();
     }
     let Some(last) = steps.last() else {
@@ -351,35 +345,7 @@ fn assistant_text(step: &Value) -> Option<String> {
 /// What the lists show of a session's history, in the shape of a transcript's brief: last line, running call and open question.
 fn brief(steps: &[Value]) -> Value {
     let last = steps.iter().rev().find_map(assistant_text).unwrap_or_default();
-    let line: String = last.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect();
-    let (mut ask, mut doing) = (Value::Null, Value::Null);
-    for c in open_calls(steps) {
-        if c.name == ASK {
-            ask = transcripts::question(&c.args);
-            ask["answerable"] = json!(false);
-            ask["tool_id"] = json!(c.id);
-            ask["since"] = json!(c.at);
-        } else if doing.is_null() {
-            doing = json!({"tool_id": c.id, "since": c.at, "tool": c.name, "what": call_summary(&c.args)});
-        }
-    }
-    json!({"line": line.trim_start_matches(['#', '*', ' ']), "ask": ask, "doing": doing})
-}
-
-/// The process whose terminal window shows the session: walk up the tree to the process running in the terminal.
-fn screen(pid: i64) -> i64 {
-    let mut at = pid;
-    for _ in 0..8 {
-        let env = std::fs::read(format!("/proc/{at}/environ")).unwrap_or_default();
-        if env.split(|b| *b == 0).any(|v| v.starts_with(b"KITTY_WINDOW_ID=")) {
-            return at;
-        }
-        match crate::util::stat_field(at, 1).and_then(|p| p.parse::<i64>().ok()) {
-            Some(up) if up > 1 => at = up,
-            _ => break,
-        }
-    }
-    pid
+    sessions::outside_brief(&last, &open_calls(steps))
 }
 
 fn row(h: &Held) -> Option<Live> {
@@ -395,8 +361,9 @@ fn row(h: &Held) -> Option<Live> {
     let st = fault.as_ref().map_or_else(|| status(&steps), |e| format!("unreadable: {e}"));
     let title = annotation_title(&h.root, &h.sid);
     let mut rec = brief(&steps);
-    let scr = screen(h.pid);
-    rec["agy"] = json!({"transcript": path, "holder": h.pid, "screen": scr, "inbox": crate::vibe::inbox(KIND, &h.sid)});
+    let scr = crate::terminal::screen_of(h.pid);
+    rec["agy"] =
+        json!({"transcript": path, "holder": h.pid, "screen": scr, "inbox": sessions::inbox_path(KIND, &h.sid)});
     rec["reach"] = json!(crate::terminal::reachable(scr));
     let model = steps.iter().rev().find_map(|s| s["model"].as_str().filter(|m| !m.is_empty()).map(String::from));
     if let Some(m) = model {
@@ -462,7 +429,7 @@ fn read(steps: &[Value], count: usize) -> Value {
             texts.push((t, x));
         }
     }
-    let pending: Vec<Pending> = open_calls(steps).into_iter().map(|c| (c.id, c.ts, c.name, c.args)).collect();
+    let pending: Vec<Pending> = open_calls(steps).into_iter().map(|c| (c.id, c.ts, c.name, c.input)).collect();
     sessions::peek_value(&users, &texts, pending, ASK, count)
 }
 
@@ -474,6 +441,7 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
         let idx = step["step_index"].as_u64().unwrap_or(0);
         let t = secs(&step["created_at"]);
         let emit = from.is_none_or(|f| idx >= f);
+        let done = is_terminal(step);
         match step["type"].as_str().unwrap_or("") {
             "USER_INPUT" => {
                 open.clear();
@@ -485,13 +453,14 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
             "PLANNER_RESPONSE" => {
                 open.clear();
                 let thought = step["thinking"].as_str().unwrap_or("").trim();
-                if emit && !thought.is_empty() {
+                if emit && done && !thought.is_empty() {
                     out.push(
                         json!({"id": format!("t{idx}"), "type": "reasoning", "text": chars(thought, THOUGHT_CHARS), "t": t}),
                     );
                 }
                 if let Some(x) = assistant_text(step)
                     && emit
+                    && done
                 {
                     out.push(json!({"id": format!("a{idx}"), "type": "assistant", "text": chars(&x, ASSISTANT_CHARS), "t": t}));
                 }
@@ -505,7 +474,7 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
                     }
                 }
             }
-            "GENERIC" => {
+            "GENERIC" if done => {
                 let paired = open.pop_front();
                 if emit {
                     let text = as_text(&step["content"]);
@@ -549,8 +518,18 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
 pub fn timeline(row: &Live, from: Option<u64>) -> Result<Value, String> {
     let path = transcript_of(row)?;
     let steps = if path.exists() { read_steps(&path)? } else { vec![] };
-    let next = steps.iter().filter_map(|s| s["step_index"].as_u64()).max().map_or(0, |n| n + 1).max(from.unwrap_or(0));
-    Ok(json!({"events": page_events(&steps, from), "next": next, "reset": false}))
+    Ok(timeline_from_steps(&steps, from))
+}
+
+fn timeline_from_steps(steps: &[Value], from: Option<u64>) -> Value {
+    let first_open = steps.iter().filter(|s| !is_terminal(s)).filter_map(|s| s["step_index"].as_u64()).min();
+    let end = steps.iter().filter_map(|s| s["step_index"].as_u64()).max().map_or(0, |n| n + 1);
+    // Hold `next` at the earliest non-terminal step so in-progress steps emit once they finish.
+    let next = first_open.unwrap_or(end).max(from.unwrap_or(0));
+    let reset =
+        from.is_some_and(|f| steps.first().and_then(|s| s["step_index"].as_u64()).is_some_and(|first| first > f));
+    let events = page_events(steps, if reset { None } else { from });
+    json!({"events": events, "next": next, "reset": reset})
 }
 
 /// The open question and running call, read now: what the session's page shows under its events.
@@ -558,6 +537,56 @@ pub fn now_open(row: &Live) -> Result<Value, String> {
     let path = transcript_of(row)?;
     let steps = if path.exists() { read_steps(&path)? } else { vec![] };
     Ok(brief(&steps))
+}
+
+impl SessionSource for Source {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn app(&self) -> &'static str {
+        "Antigravity"
+    }
+
+    fn key_band(&self) -> i64 {
+        BAND
+    }
+
+    fn scan(&self, own: &Own) -> Vec<Live> {
+        live(own)
+    }
+
+    fn holder_pid(&self, row: &Live) -> Option<i64> {
+        row.rec["agy"]["holder"].as_i64()
+    }
+
+    fn pid_text(&self, row: &Live) -> String {
+        format!("agy pid {}", as_text(&row.rec["agy"]["holder"]))
+    }
+
+    fn peek(&self, row: &Live, count: usize) -> Result<Value, String> {
+        peek(row, count)
+    }
+
+    fn page(&self, row: &Live, from: Option<u64>) -> Result<(Value, Value), String> {
+        Ok((timeline(row, from)?, now_open(row)?))
+    }
+
+    fn send(&self, row: &Live, text: &str) -> BoxFuture<Result<SendOutcome, String>> {
+        let row = row.clone();
+        let text = text.to_string();
+        Box::pin(async move {
+            send(&row, &text).await?;
+            Ok(SendOutcome { via: None, note: None })
+        })
+    }
+
+    fn fingerprint(&self, row: &Live, _tick: u64) -> Option<u64> {
+        let base = row.rec["agy"]["transcript"].as_str().map(Path::new)?;
+        let compact = base.with_file_name("transcript.jsonl");
+        let full = base.with_file_name("transcript_full.jsonl");
+        Some(sessions::mix_stamps(&[sessions::file_stamp(&compact), sessions::file_stamp(&full)]))
+    }
 }
 
 /// Timeout for one `agy -p /usage --output-format json` quota query.
@@ -1244,5 +1273,52 @@ mod tests {
         assert_eq!(evs[5]["text"].as_str().unwrap().len(), 25_000);
         assert_eq!(evs[6]["type"], "tool");
         assert_eq!(evs[6]["summary"], "foo");
+    }
+
+    #[test]
+    fn timeline_holds_cursor_at_in_progress_step_and_emits_when_done() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-prog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let row = Live {
+            pid: key("s-prog"),
+            session_id: "s-prog".into(),
+            cwd: "/tmp".into(),
+            name: "agy".into(),
+            status: "busy".into(),
+            since: 0.0,
+            active: 0.0,
+            kind: "agy".into(),
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+            rec: json!({"agy": {"transcript": path}}),
+        };
+        // Step 0 is done; step 1 is still streaming and must not be skipped on the next poll.
+        let initial = [
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-11-28T12:00:00Z", "content": "hi"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "RUNNING",
+                "created_at": "2026-11-28T12:00:01Z", "content": "partial"}),
+        ];
+        std::fs::write(&path, initial.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        let tl1 = timeline(&row, None).unwrap();
+        assert_eq!(tl1["events"].as_array().unwrap().len(), 1);
+        assert_eq!(tl1["events"][0]["type"], "user");
+        assert_eq!(tl1["next"], json!(1), "cursor stops before the in-progress step");
+
+        // Later, step 1 completes with a newer line at the same step_index.
+        let mut all = initial.to_vec();
+        all.push(json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-11-28T12:00:02Z", "content": "finished answer"}));
+        std::fs::write(&path, all.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        let tl2 = timeline(&row, tl1["next"].as_u64()).unwrap();
+        assert_eq!(tl2["reset"], json!(false));
+        assert_eq!(tl2["events"].as_array().unwrap().len(), 1);
+        assert_eq!(tl2["events"][0]["type"], "assistant");
+        assert_eq!(tl2["events"][0]["text"], "finished answer");
+        assert_eq!(tl2["next"], json!(2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
