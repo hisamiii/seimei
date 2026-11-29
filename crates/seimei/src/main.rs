@@ -578,10 +578,12 @@ fn main() {
         });
         tokio::spawn(push.run());
         tokio::spawn(app.uploads.clone().run());
-        // Release startup churn and trim glibc arenas once a minute while idle.
+        // Release startup churn right away, again once boot tasks settle, and every minute while idle.
         seimei_core::util::trim_heap();
         let (trim_d, trim_pool) = (app.dispatcher.clone(), app.pool.clone());
         tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            seimei_core::util::trim_heap();
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             tick.tick().await;
             loop {
