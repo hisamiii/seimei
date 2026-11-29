@@ -12,7 +12,7 @@ const BARS = 24;
 const MAX_MS = 600000, IDLE_MS = 60000;
 // A phrase not back by then goes again, and the first answer wins: one call in about 25 takes seconds upstream.
 const SLOW_MS = 6000;
-let rec = null, busy = false, dictated = '';
+let rec = null, busy = false, starting = false, dictated = '';
 
 for (let i = 0; i < BARS; i++) level.append(document.createElement('i'));
 
@@ -47,40 +47,46 @@ function paint(s) {
 }
 
 async function start() {
-  if (busy) return;
+  if (busy || rec || starting) return;
+  starting = true;
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
   } catch {
     snack('Allow the microphone to dictate');
+    starting = false;
     return;
   }
-  const ctx = new AudioContext();
-  const src = ctx.createMediaStreamSource(stream);
-  const an = ctx.createAnalyser();
-  an.fftSize = 1024;
-  src.connect(an);
-  // The raw samples, in 20 ms frames for the phrase cutter; it runs only while connected, and writes silence.
-  const proc = ctx.createScriptProcessor(2048, 1, 1);
-  src.connect(proc);
-  proc.connect(ctx.destination);
-  const s = {
-    stream, ctx, an, proc, t0: performance.now(), heard: performance.now(), levels: Array(BARS).fill(0),
-    rate: ctx.sampleRate, per: Math.round(ctx.sampleRate / 50), carry: new Float32Array(0),
-    recording: true, slots: new Map(), next: 0, failed: [],
-    // Where the text goes: the cursor when the mic was tapped, then after each phrase.
-    at: input.selectionEnd ?? input.value.length,
-    // The draft before, for x; and where the newest phrase starts.
-    draft: input.value, said: '',
-  };
-  s.fresh = s.at;
-  s.cut = new Phrases({ send: (seq, frames) => send(s, seq, frames), cancel: (seq) => cancel(s, seq) });
-  proc.onaudioprocess = (e) => frames(s, e.inputBuffer.getChannelData(0));
-  rec = s;
-  s.cap = setTimeout(() => finish(true), MAX_MS);
-  show('rec');
-  paint(s);
-  tick();
+  try {
+    const ctx = new AudioContext();
+    const src = ctx.createMediaStreamSource(stream);
+    const an = ctx.createAnalyser();
+    an.fftSize = 1024;
+    src.connect(an);
+    // The raw samples, in 20 ms frames for the phrase cutter; it runs only while connected, and writes silence.
+    const proc = ctx.createScriptProcessor(2048, 1, 1);
+    src.connect(proc);
+    proc.connect(ctx.destination);
+    const s = {
+      stream, ctx, an, proc, t0: performance.now(), heard: performance.now(), levels: Array(BARS).fill(0),
+      rate: ctx.sampleRate, per: Math.round(ctx.sampleRate / 50), carry: new Float32Array(0),
+      recording: true, slots: new Map(), next: 0, failed: [],
+      // Where the text goes: the cursor when the mic was tapped, then after each phrase.
+      at: input.selectionEnd ?? input.value.length,
+      // The draft before, for x; and where the newest phrase starts.
+      draft: input.value, said: '',
+    };
+    s.fresh = s.at;
+    s.cut = new Phrases({ send: (seq, frames) => send(s, seq, frames), cancel: (seq) => cancel(s, seq) });
+    proc.onaudioprocess = (e) => frames(s, e.inputBuffer.getChannelData(0));
+    rec = s;
+    s.cap = setTimeout(() => finish(true), MAX_MS);
+    show('rec');
+    paint(s);
+    tick();
+  } finally {
+    starting = false;
+  }
 }
 
 function frames(s, x) {

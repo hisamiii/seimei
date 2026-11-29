@@ -47,10 +47,12 @@ export function threadSeen(id, last) {
 
 let archView = false;
 let archQuery = '';
+let archUI = null;
 export const threadsArchOpen = () => archView;
 export function closeThreadsArch() {
   archView = false;
   archQuery = '';
+  if (archUI) archUI.input.value = '';
   renderThreads();
 }
 export function openThreadsArch() {
@@ -91,42 +93,47 @@ function archRow(n) {
   return b;
 }
 
-function archPage() {
-  const list = (S.threadsAll || []).filter((t) => t.archived).map(fromThread);
-  const q = archQuery.trim().toLowerCase();
-  const hits = q ? list.filter((x) => x.find.some((f) => f && f.toLowerCase().includes(q))) : list;
+function ensureArchUI() {
+  if (archUI) return archUI;
   const head = el('div', 'ahead');
   const back = el('button', 'back sl');
   back.type = 'button';
   back.setAttribute('aria-label', 'Back to side threads');
   back.append(svg('M15 5l-7 7 7 7', 22));
   back.addEventListener('click', () => history.back());
-  head.append(back, el('h2', null, 'Archived'), el('span', 'count', q ? `${hits.length} of ${list.length}` : `${list.length}`));
+  const count = el('span', 'count');
+  head.append(back, el('h2', null, 'Archived'), count);
   const search = el('label', 'asearch');
   const input = el('input');
   input.type = 'search';
   input.placeholder = 'Search';
   input.setAttribute('aria-label', 'Search the archived threads');
-  input.value = archQuery;
   input.addEventListener('input', () => {
     archQuery = input.value;
-    const pos = input.selectionStart;
-    renderThreads();
-    const again = page.querySelector('.asearch input');
-    again.focus();
-    again.setSelectionRange(pos, pos);
+    renderArch();
   });
   search.append(svg('M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5', 20), input);
-  const parts = [head, search];
-  if (hits.length) parts.push(group(q ? 'Matches' : '', 'done', hits, q));
-  else parts.push(el('div', 'empty', q ? 'No matches' : 'Nothing archived. Quiet ones move here after a day.'));
-  return parts;
+  archUI = { head, count, search, input };
+  return archUI;
+}
+
+function renderArch() {
+  const ui = ensureArchUI();
+  const list = (S.threadsAll || []).filter((t) => t.archived).map(fromThread);
+  const q = archQuery.trim().toLowerCase();
+  const hits = q ? list.filter((x) => x.find.some((f) => f && f.toLowerCase().includes(q))) : list;
+  ui.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
+  if (ui.input.value !== archQuery) ui.input.value = archQuery;
+  if (page.firstElementChild !== ui.head) page.replaceChildren(ui.head, ui.search);
+  while (ui.search.nextSibling) ui.search.nextSibling.remove();
+  if (hits.length) page.append(group(q ? 'Matches' : '', 'done', hits, q));
+  else page.append(el('div', 'empty', q ? 'No matches' : 'Nothing archived. Quiet ones move here after a day.'));
 }
 
 export function renderThreads() {
   const top = page.scrollTop;
   if (archView) {
-    page.replaceChildren(...archPage());
+    renderArch();
     page.scrollTop = top;
     return;
   }

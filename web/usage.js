@@ -157,7 +157,7 @@ const ui = {
   scope: 'day',
   cacheScope: 'day',
   openSession: null,
-  openPeriod: null,
+  openPeriods: new Set(),
   showAllSessions: false,
   openPools: new Set(),
   cacheInvOpen: false,
@@ -414,7 +414,7 @@ function patchPicker(list, active) {
         if (activeHarness() === k) return;
         ui.harness = k;
         ui.openSession = null;
-        ui.openPeriod = null;
+        ui.openPeriods.clear();
         ui.showAllSessions = false;
         ui.openPools.clear();
         ui.cacheInvOpen = false;
@@ -1028,7 +1028,8 @@ function createWeekHeroNode() {
   let expandable = false;
   btn.addEventListener('click', () => {
     if (!expandable) return;
-    ui.openPeriod = ui.openPeriod === 'week' ? null : 'week';
+    if (ui.openPeriods.has('week')) ui.openPeriods.delete('week');
+    else ui.openPeriods.add('week');
     patchApi(activeHarness());
   });
 
@@ -1038,9 +1039,10 @@ function createWeekHeroNode() {
       const wk = hc.week || { usd: 0, models: {}, unpriced: [] };
       const stats = periodTotals(wk);
       expandable = stats.models.length > 1;
-      const isOpen = expandable && ui.openPeriod === 'week';
+      const isOpen = expandable && ui.openPeriods.has('week');
       seg.classList.toggle('open', isOpen);
       btn.classList.toggle('static', !expandable);
+      btn.classList.toggle('sl', expandable);
       btn.tabIndex = expandable ? 0 : -1;
       if (expandable) btn.setAttribute('aria-expanded', String(isOpen));
       else btn.removeAttribute('aria-expanded');
@@ -1106,7 +1108,8 @@ function createPeriodNode(periodKey) {
   let expandable = false;
   btn.addEventListener('click', () => {
     if (!expandable) return;
-    ui.openPeriod = ui.openPeriod === periodKey ? null : periodKey;
+    if (ui.openPeriods.has(periodKey)) ui.openPeriods.delete(periodKey);
+    else ui.openPeriods.add(periodKey);
     patchApi(activeHarness());
   });
 
@@ -1115,9 +1118,10 @@ function createPeriodNode(periodKey) {
     update(label, since, p) {
       const stats = periodTotals(p);
       expandable = stats.models.length > 1;
-      const isOpen = expandable && ui.openPeriod === periodKey;
+      const isOpen = expandable && ui.openPeriods.has(periodKey);
       seg.classList.toggle('open', isOpen);
       btn.classList.toggle('static', !expandable);
+      btn.classList.toggle('sl', expandable);
       btn.tabIndex = expandable ? 0 : -1;
       if (expandable) btn.setAttribute('aria-expanded', String(isOpen));
       else btn.removeAttribute('aria-expanded');
@@ -1296,7 +1300,10 @@ function patchCache(hkey) {
 
   dom.cacheCard.hitStrong.textContent = `${hitPct}%`;
   dom.cacheCard.hitStrong.className = heroTone !== 'ok' ? heroTone : '';
-  dom.cacheCard.saveStrong.textContent = `~${usd(Math.round(Number(c.saved_usd || 0)))}`;
+  const saved = Number(c.saved_usd || 0);
+  dom.cacheCard.saveStrong.textContent = saved > 0 && saved < 1
+    ? `~${usd(saved)}`
+    : `~$${Math.round(saved).toLocaleString('en-US')}`;
   const ttl = ttlDisplay(c);
   dom.cacheCard.ttlLbl.textContent = ttl.label;
   dom.cacheCard.ttlVal.textContent = ttl.val;
@@ -1387,30 +1394,4 @@ function syncChildren(parent, next) {
       parent.insertBefore(next[i], parent.children[i] || null);
     }
   }
-}
-
-// ---------- shared export for agents.js details sheet ----------
-
-export function metricFacts(m) {
-  const t = m.tokens || {};
-  const by = m.followups_by || {};
-  const from = [by.seimei && `${by.seimei} from seimei`, by.user && `${by.user} from you`].filter(Boolean);
-  const times = m.followups === 1 ? 'Once' : `${m.followups} times`;
-  const rounds = [
-    m.followups ? `${times} (${from.join(', ')})` : 'Never',
-    m.asks && `${m.asks} ${m.asks === 1 ? 'question' : 'questions'}`,
-  ].filter(Boolean).join(', ');
-  const tokParts = [
-    `${tok(t.input || 0)} in`,
-    `${tok(t.cache_read || 0)} cache read`,
-    t.cache_write ? `${tok(t.cache_write)} cache write` : null,
-    `${tok(t.output || 0)} out`,
-  ].filter(Boolean).join(', ');
-  return [
-    ['Cost', `${usd(m.usd || 0)}${m.adopted ? ', with its time as your session' : ''}`],
-    ['Tokens', tokParts],
-    ['Time', `${fmtDur(m.wall || 0)}, busy ${fmtDur(m.busy || 0)}`],
-    ['Reopened', rounds],
-    ...(m.tunes?.length ? [['Changes', m.tunes.map((x) => `${x.what} at ${clock(x.t)}`).join(', ')]] : []),
-  ];
 }

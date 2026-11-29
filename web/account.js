@@ -1,6 +1,6 @@
 // Settings: fingerprint login, the phone app and its pairing, this browser's notifications, the theme, the activity log, and logging out.
 import { deviceName, register, supported } from './passkey.js';
-import { $, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
+import { $, S, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
 import { main, toBottom } from './chat.js';
 import { sheet, sheetOpen, showSheet } from './sheet.js';
 import { openThemes } from './themepick.js';
@@ -8,6 +8,8 @@ import { openThemes } from './themepick.js';
 const card = $('fp-card');
 // Who is logged in (api/auth/me): without a login (a local server) there is nothing to pair or log out of.
 let me = null;
+let sheetReq = 0;
+const staleSheet = (req, view) => req !== sheetReq || S.tab !== 'settings' || (sheetOpen() && sheet.view !== view);
 
 export async function account() {
   const r = await fetch('api/auth/me').then((x) => x.json()).catch(() => null);
@@ -97,8 +99,9 @@ function b64url(s) {
 }
 
 async function openNotifications() {
+  const req = ++sheetReq;
   const info = await getJSON('api/push/web');
-  if (!info) return;
+  if (!info || staleSheet(req, 'notify')) return;
   const body = [el('h2', 'list', 'Notifications')];
   const block = el('div', 'pblock');
   block.append(el('p', 'usage-note', info.on
@@ -110,7 +113,7 @@ async function openNotifications() {
   } else if (ios && !info.on) {
     block.append(el('p', 'usage-note', 'On iPhone, add this page to the Home Screen first (Share, Add to Home Screen), then turn them on there'));
   } else {
-    const b = el('button', info.on ? 'btn text' : 'btn filled', info.on ? 'Turn off' : 'Turn on');
+    const b = el('button', info.on ? 'btn text sl' : 'btn filled sl', info.on ? 'Turn off' : 'Turn on');
     b.type = 'button';
     b.addEventListener('click', async () => {
       b.disabled = true;
@@ -156,8 +159,9 @@ function auditWhat(call) {
 }
 
 async function openAudit() {
+  const req = ++sheetReq;
   const r = await getJSON('api/audit?limit=300');
-  if (!r) return;
+  if (!r || staleSheet(req, 'audit')) return;
   const list = el('div', 'alist');
   let day = null;
   for (const c of r.calls) {
@@ -191,8 +195,9 @@ function mb(bytes) {
 }
 
 async function openPhones() {
+  const req = ++sheetReq;
   const [app, devs] = await Promise.all([getJSON('api/app'), getJSON('api/devices')]);
-  if (!app || !devs) return;
+  if (!app || !devs || staleSheet(req, 'phones')) return;
   clearInterval(pairTimer);
   const body = [el('h2', 'list', 'Phone app')];
 

@@ -1,6 +1,6 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
 import { md } from './md.js';
-import { $, S, hooks, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave } from './util.js';
+import { $, S, hooks, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
@@ -167,6 +167,14 @@ class Activity {
     this.node = el('div', 'activity');
     this.chip = el('button', 'chip sl');
     this.chip.type = 'button';
+    this.lead = null;
+    this.leadKey = null;
+    this.lbl = el('span');
+    this.clockEl = el('span', 'clock');
+    this.clockEl.hidden = true;
+    this.chev = svg(ICON.down);
+    this.chev.classList.add('chev');
+    this.chip.append(this.lbl, this.clockEl, this.chev);
     this.calls = el('div', 'calls');
     this.calls.hidden = true;
     this.node.append(this.chip, this.calls);
@@ -289,15 +297,17 @@ class Activity {
     }
     // A failure shows on the collapsed chip too, not only in its row.
     this.chip.classList.toggle('err', this.failed > 0);
-    const chev = svg(ICON.chev);
-    chev.classList.add('chev');
-    this.clock = this.live_ ? el('span', 'clock') : null;
-    this.chip.replaceChildren(
-      this.running ? loader('bare small') : svg(thoughtOnly ? ICONS.Think : iconFor(this.first)),
-      el('span', null, text.charAt(0).toUpperCase() + text.slice(1)),
-      ...(this.clock ? [this.clock] : []),
-      chev,
-    );
+    const nextKey = this.running ? 'run' : (thoughtOnly ? 'think' : iconFor(this.first));
+    if (nextKey !== this.leadKey) {
+      const nextLead = this.running ? loader('bare small') : svg(thoughtOnly ? ICONS.Think : iconFor(this.first));
+      if (this.lead) this.lead.replaceWith(nextLead);
+      else this.chip.prepend(nextLead);
+      this.lead = nextLead;
+      this.leadKey = nextKey;
+    }
+    this.lbl.textContent = text.charAt(0).toUpperCase() + text.slice(1);
+    this.clock = this.live_ ? this.clockEl : null;
+    this.clockEl.hidden = !this.live_;
     this.tick();
   }
 }
@@ -1173,7 +1183,7 @@ function slideOut(node, was, dir) {
   log.append(frame);
   leave(frame, `translateX(${-dir * 25}%)`).finished.finally(() => frame.remove());
   // Shared axis: the old lane is gone in the first third, the new one fades in after it, so the two never mix.
-  frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
+  if (!reduced()) frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
 }
 
 export function showLane(lane, goto = null) {
@@ -1207,7 +1217,8 @@ export function showLane(lane, goto = null) {
     slideOut(out, was, dir);
     const into = { c: thread, t: traj, k: $('tasks') }[lane];
     enter(into, `translateX(${dir * 25}%)`);
-    into.animate([{ opacity: 0 }, { opacity: 0, offset: 0.25 }, { opacity: 1 }], { duration: 300 });
+    if (!reduced()) into.animate([{ opacity: 0 }, { opacity: 0, offset: 0.25 }, { opacity: 1 }], { duration: 300 });
+    hooks.lift?.();
   }
   const node = goto && (lane === 't' ? traj : thread).querySelector(`[data-id="${goto}"]`);
   if (node) {
@@ -1225,6 +1236,7 @@ $('lt-tasks').addEventListener('click', () => showLane('k'));
 // ---------- history ----------
 
 let firstId = null;
+let loadingOlder = false;
 
 export function loadHistory(r) {
   r.events.forEach((ev) => route(ev));
@@ -1235,23 +1247,29 @@ export function loadHistory(r) {
 }
 
 async function loadOlder() {
-  older.disabled = true;
-  const r = await fetch(`api/history?before=${firstId}&limit=200`).then((x) => x.json()).catch(() => null);
-  older.disabled = false;
-  if (!r || !r.events.length) return;
-  const height = log.scrollHeight;
-  const anchor = older.nextSibling;
-  const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
-  const page = new Renderer(thread, anchor, { asks });
-  const pageT = new Renderer(traj, anchorT, { lane: 't', asks });
-  r.events.forEach((ev) => route(ev, page, pageT));
-  // Drop the day chip that now repeats right after the inserted page.
-  for (const a of [anchor, anchorT]) {
-    if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
+  if (loadingOlder || !firstId) return;
+  loadingOlder = true;
+  older.disabled = olderT.disabled = true;
+  try {
+    const r = await fetch(`api/history?before=${firstId}&limit=200`).then((x) => x.json()).catch(() => null);
+    if (!r || !r.events.length) return;
+    const height = log.scrollHeight;
+    const anchor = older.nextSibling;
+    const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
+    const page = new Renderer(thread, anchor, { asks });
+    const pageT = new Renderer(traj, anchorT, { lane: 't', asks });
+    r.events.forEach((ev) => route(ev, page, pageT));
+    // Drop the day chip that now repeats right after the inserted page.
+    for (const a of [anchor, anchorT]) {
+      if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
+    }
+    firstId = r.events[0].id;
+    older.hidden = olderT.hidden = firstId <= 1;
+    log.scrollTop += log.scrollHeight - height;
+  } finally {
+    loadingOlder = false;
+    older.disabled = olderT.disabled = false;
   }
-  firstId = r.events[0].id;
-  older.hidden = olderT.hidden = firstId <= 1;
-  log.scrollTop += log.scrollHeight - height;
 }
 older.addEventListener('click', loadOlder);
 olderT.addEventListener('click', loadOlder);
@@ -1516,6 +1534,8 @@ function renderAttachments() {
   });
   box.hidden = attachments.length === 0;
   updateComposer();
+  if (pinned) log.scrollTop = log.scrollHeight;
+  if (!jump.hidden) positionJump();
 }
 
 $('attach').addEventListener('click', () => $('file').click());

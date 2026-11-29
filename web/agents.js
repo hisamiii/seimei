@@ -226,11 +226,29 @@ export function row(x, q = '') {
     if (sheet.view !== 'rowmenu') rowMenu(x);
   });
   let timer = 0;
+  let startX = 0;
+  let startY = 0;
   b.addEventListener('pointerdown', (e) => {
     if (e.pointerType !== 'touch') return;
-    timer = setTimeout(() => { held = true; rowMenu(x); }, 550);
+    startX = e.clientX;
+    startY = e.clientY;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = 0;
+      if (!b.isConnected) return;
+      held = true;
+      rowMenu(x);
+    }, 550);
   });
-  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, () => clearTimeout(timer));
+  b.addEventListener('pointermove', (e) => {
+    if (timer && Math.hypot(e.clientX - startX, e.clientY - startY) > 10) {
+      clearTimeout(timer);
+      timer = 0;
+    }
+  });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
+    b.addEventListener(ev, () => { clearTimeout(timer); timer = 0; });
+  }
   return b;
 }
 
@@ -247,11 +265,13 @@ function group(title, cls, items, q) {
 export const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 let archView = false;
 let archQuery = '';
+let archUI = null;
 
 export const archOpen = () => archView;
 export function closeArch() {
   archView = false;
   archQuery = '';
+  if (archUI) archUI.input.value = '';
   renderAgents();
 }
 
@@ -317,42 +337,47 @@ function archRow(n) {
   return b;
 }
 
-function archPage() {
-  const list = archived();
-  const q = archQuery.trim().toLowerCase();
-  const hits = q ? list.filter((x) => x.find.some((f) => f && f.toLowerCase().includes(q))) : list;
+function ensureArchUI() {
+  if (archUI) return archUI;
   const head = el('div', 'ahead');
   const back = el('button', 'back sl');
   back.type = 'button';
   back.setAttribute('aria-label', 'Back to agents');
   back.append(svg('M15 5l-7 7 7 7', 22));
   back.addEventListener('click', () => history.back());
-  head.append(back, el('h2', null, 'Archived'), el('span', 'count', q ? `${hits.length} of ${list.length}` : `${list.length}`));
+  const count = el('span', 'count');
+  head.append(back, el('h2', null, 'Archived'), count);
   const search = el('label', 'asearch');
   const input = el('input');
   input.type = 'search';
   input.placeholder = 'Search';
   input.setAttribute('aria-label', 'Search the archive');
-  input.value = archQuery;
   input.addEventListener('input', () => {
     archQuery = input.value;
-    const pos = input.selectionStart;
-    renderAgents();
-    const again = page.querySelector('.asearch input');
-    again.focus();
-    again.setSelectionRange(pos, pos);
+    renderArch();
   });
   search.append(svg('M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5', 20), input);
-  const parts = [head, search];
-  if (hits.length) parts.push(group(q ? 'Matches' : '', 'done', hits, q));
-  else parts.push(el('div', 'empty', q ? 'No matches' : 'Nothing archived. Idle ones move here after 12 hours.'));
-  return parts;
+  archUI = { head, count, search, input };
+  return archUI;
+}
+
+function renderArch() {
+  const ui = ensureArchUI();
+  const list = archived();
+  const q = archQuery.trim().toLowerCase();
+  const hits = q ? list.filter((x) => x.find.some((f) => f && f.toLowerCase().includes(q))) : list;
+  ui.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
+  if (ui.input.value !== archQuery) ui.input.value = archQuery;
+  if (page.firstElementChild !== ui.head) page.replaceChildren(ui.head, ui.search);
+  while (ui.search.nextSibling) ui.search.nextSibling.remove();
+  if (hits.length) page.append(group(q ? 'Matches' : '', 'done', hits, q));
+  else page.append(el('div', 'empty', q ? 'No matches' : 'Nothing archived. Idle ones move here after 12 hours.'));
 }
 
 function renderAgents() {
   if (archView) {
     const top = page.scrollTop;
-    page.replaceChildren(...archPage());
+    renderArch();
     page.scrollTop = top;
     return;
   }
@@ -422,6 +447,26 @@ function ring(pct) {
   return b;
 }
 
+function syncRing(pct, onClick, hidden = false) {
+  const mode = pct == null ? 'info' : 'pct';
+  if (P.ringMode !== mode) {
+    const r = ring(pct);
+    r.addEventListener('click', () => P?.ringClick?.());
+    P.ring.replaceWith(r);
+    P.ring = r;
+    P.ringMode = mode;
+  } else if (mode === 'pct') {
+    const n = Math.max(0, Math.min(100, pct));
+    P.ring.setAttribute('aria-label', `Context ${n}% used`);
+    P.ring.querySelector('.f')?.setAttribute('stroke-dasharray', `${n} 100`);
+    const sp = P.ring.querySelector('span');
+    if (sp && sp.textContent !== String(n)) sp.textContent = String(n);
+    P.ring.classList.toggle('hot', n >= 80);
+  }
+  P.ringClick = onClick;
+  P.ring.hidden = hidden;
+}
+
 function head() {
   if (!P) return;
   if (P.kind === 'thread') return threadHead();
@@ -439,10 +484,7 @@ function head() {
   const word = { ask: 'Needs you', work: 'Working', idle: 'Idle', done: P.row.state ? stateText(P.row) : 'Done' }[x.state];
   const age = short(x.since).replace('now', '');
   sub.append(el('span', x.state, x.state === 'done' ? word : age ? `${word} ${age}` : word));
-  const r = ring(x.context);
-  r.addEventListener('click', details);
-  P.ring.replaceWith(r);
-  P.ring = r;
+  syncRing(x.context, details);
   if (P.kind === 'worker') {
     question(P.row.state === 'asking' ? { text: P.row.question } : null);
   }
@@ -470,11 +512,7 @@ function threadHead() {
   P.title.textContent = draft ? 'New side thread' : r.name;
   const word = draft ? 'New' : x.state === 'work' ? 'Working' : r.shikigami ? 'Shikigami' : 'Idle';
   P.sub.replaceChildren(el('span', x.state, [r.model && humanModel(r.model), word].filter(Boolean).join(', ')));
-  const ringEl = ring(draft ? null : x.context);
-  ringEl.addEventListener('click', () => !draft && threadDetails(P.row, threadChanged));
-  ringEl.hidden = draft;
-  P.ring.replaceWith(ringEl);
-  P.ring = ringEl;
+  syncRing(draft ? null : x.context, () => !draft && P && threadDetails(P.row, threadChanged), draft);
   P.hand.textContent = 'Send';
   P.hand.setAttribute('aria-label', 'Send to seimei');
   P.hand.hidden = draft || !!r.shikigami || !P.renderer.target.querySelector('.msg.assistant');
@@ -565,12 +603,15 @@ function question(ask) {
 }
 
 async function answer(body, btn) {
-  for (const b of P.qbox.querySelectorAll('button')) b.disabled = true;
+  const p = P;
+  if (!p) return false;
+  for (const b of p.qbox.querySelectorAll('button')) b.disabled = true;
   btn?.classList.add('picked');
-  const r = await postJSON(`api/sessions/${P.id}/answer`, { tool_id: P.ask.tool_id, ...body });
+  const r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, ...body });
+  if (P !== p) return false;
   if (!r.ok) {
     btn?.classList.remove('picked');
-    for (const b of P.qbox.querySelectorAll('button')) b.disabled = false;
+    for (const b of p.qbox.querySelectorAll('button')) b.disabled = false;
     note(r.error);
     return false;
   }
@@ -578,12 +619,12 @@ async function answer(body, btn) {
   poll(true);
   // The keys may not land on the server: if the same question is still open after 10 s, it can be answered again.
   btn?.append(el('span', 'sent', 'Sent'));
-  const key = P.askKey;
+  const key = p.askKey;
   setTimeout(() => {
-    if (!P || P.askKey !== key) return;
+    if (P !== p || p.askKey !== key) return;
     btn?.classList.remove('picked');
     btn?.querySelector('.sent')?.remove();
-    for (const b of P.qbox.querySelectorAll('button')) b.disabled = !P.ask?.answerable || !!P.row.reach;
+    for (const b of p.qbox.querySelectorAll('button')) b.disabled = !p.ask?.answerable || !!p.row.reach;
   }, 10000);
   return true;
 }
@@ -596,6 +637,7 @@ export async function postJSON(path, body) {
 }
 
 function note(text, cls = 'error') {
+  if (!P) return;
   P.note.textContent = text || '';
   P.note.className = `snote ${cls}`;
   P.note.hidden = !text;
@@ -632,8 +674,10 @@ function composerState() {
 const MAX_FILE = 50 << 20;
 
 function addFiles(list) {
+  const p = P;
+  if (!p) return;
   for (const f of list) {
-    if (P.files.length >= 10) break;
+    if (p.files.length >= 10) break;
     if (f.size > MAX_FILE) {
       note(`${f.name} is larger than 50 MB.`);
       continue;
@@ -647,10 +691,14 @@ function addFiles(list) {
       if (!r.ok || !body?.id) throw new Error(body?.error || 'upload failed');
       a.id = body.id;
     }).catch((e) => {
-      P?.files.splice(P.files.indexOf(a) >>> 0, P.files.includes(a) ? 1 : 0);
-      note(`Couldn't upload ${a.name}: ${e.message}`);
-    }).finally(() => { a.upload = null; tray(); });
-    P.files.push(a);
+      const idx = p.files.indexOf(a);
+      if (idx >= 0) p.files.splice(idx, 1);
+      if (P === p) note(`Couldn't upload ${a.name}: ${e.message}`);
+    }).finally(() => {
+      a.upload = null;
+      if (P === p) tray();
+    });
+    p.files.push(a);
   }
   tray();
 }
@@ -682,6 +730,7 @@ function tray() {
   });
   P.tray.hidden = !P.files.length;
   sendState();
+  stick();
 }
 
 const sessionStoppable = (r) => r.status === 'busy' && (r.stoppable ?? (!r.reach || r.kind === 'dsh'));
@@ -1141,6 +1190,8 @@ function changeSheet(w) {
   cancel.type = apply.type = 'button';
   cancel.addEventListener('click', () => details());
   apply.addEventListener('click', async () => {
+    const p = P;
+    if (!p) return;
     const body = {};
     if (pick.effort !== (w.effort_next || w.effort || w.effort_now)) body.effort = pick.effort;
     if (pick.model !== w.model) body.model = pick.model;
@@ -1149,6 +1200,7 @@ function changeSheet(w) {
     apply.disabled = true;
     const r = await postJSON(`api/workers/${encodeURIComponent(w.id)}/tune`, body);
     apply.disabled = false;
+    if (P !== p) return;
     if (!r.ok) {
       err.textContent = r.error || "Couldn't change it";
       err.hidden = false;
@@ -1235,7 +1287,7 @@ function taskRow(text, now) {
   ic.append(svg(ICON.list, 18));
   const txt = el('span', 'txt');
   txt.append(el('b', null, now ? `Now on ${now.id}` : 'Task'), el('span', 'preview', now ? now.title : text));
-  const chev = svg(ICON.chev, 20);
+  const chev = svg(ICON.down, 20);
   chev.classList.add('chev');
   headBtn.append(ic, txt, chev);
   const full = el('div', 'full', now ? `${now.title}\n\nFirst task: ${text}` : text);
@@ -1321,7 +1373,7 @@ function build(kind, id, row) {
 
   if (P) clearStopping(P);
   P?.grow?.disconnect();
-  P = { kind, id, row, title, sub, ring: r, hand, banner, badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
+  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), ids: new Set(), raw: [], last: 0, pending: [],
     stopping: false, stopTimer: 0 };
 
@@ -1353,7 +1405,10 @@ function build(kind, id, row) {
   stop.addEventListener('click', stopPage);
 }
 
+let openGen = 0;
+
 export async function openPage(kind, id) {
+  const gen = ++openGen;
   const reopen = P && P.kind === kind && P.id === id;
   clearTimeout(pollTimer);
   pollRun++;
@@ -1378,11 +1433,13 @@ export async function openPage(kind, id) {
     : `api/sessions/${id}${kept?.next != null ? `?from=${kept.next}` : ''}`;
   let gone = false;
   let r = await getJSON(path, () => { gone = true; });
+  if (gen !== openGen) return;
   // A pid given to another session, or a transcript that shrank: load it fresh from the server.
   const sidChanged = r && kind === 'session' && kept?.next != null && kept.row?.session_id && r.session.session_id !== kept.row.session_id;
   const shrunk = r && kind === 'session' && kept?.next != null && typeof r.next === 'number' && r.next < kept.next;
   if ((sidChanged || shrunk) && !r.reset) {
     r = await getJSON(`api/sessions/${id}`);
+    if (gen !== openGen) return;
     if (r) r.reset = true;
   }
   if (kept && P !== p) return;
@@ -1423,9 +1480,10 @@ let closing = null;
 let opener = null;
 function shown(reopen) {
   head();
+  const fresh = sp.hidden || closing !== null;
   closing?.cancel();
   closing = null;
-  if (sp.hidden) {
+  if (fresh) {
     opener = document.activeElement;
     sp.hidden = false;
     enter(sp, 'translateX(100%)');
@@ -1456,17 +1514,19 @@ export async function refreshPage(after = null) {
 
 export const openWorker = (id) => openPage('worker', id);
 export const openThread = (id) => openPage('thread', id);
-export const pageKind = () => (sp.hidden ? null : P?.kind);
+export const pageKind = () => (P ? P.kind : null);
 
 // A new side thread, from the top bar or about a message of seimei's (quote: its event id and text): a page with no thread yet.
 export function openDraft(quote = null) {
+  openGen++;
   build('thread', null, { name: '', model: '', state: 'new', quote });
   shown(false);
   requestAnimationFrame(() => P?.input.focus());
 }
-export const pageOpen = () => !sp.hidden;
+export const pageOpen = () => P !== null;
 
 export function closePage() {
+  openGen++;
   clearTimeout(pollTimer);
   pollRun++;
   reading = 0;
