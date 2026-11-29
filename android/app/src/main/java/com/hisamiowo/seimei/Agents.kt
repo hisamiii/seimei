@@ -593,11 +593,19 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     Modifier.weight(1f).padding(vertical = 6.dp), fontSize = 14.sp, lineHeight = 19.sp, color = LocalExtra.current.text2)
                 TextButton({ vm.setArchived(a, false) }) { Text("Unarchive") }
             }
-            // Like a chat: newest at the bottom, and a reader near the end follows it.
+            // Rows added below keep the first visible row in place, so follow is judged only while the list scrolls.
             val list = rememberLazyListState()
+            var follow by remember { mutableStateOf(true) }
+            LaunchedEffect(list) {
+                snapshotFlow { Triple(list.isScrollInProgress, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset) }
+                    .collect { (moving, i, off) -> if (moving) follow = i == 0 && off < 160 }
+            }
             val rows = pg.items.asReversed()
             LaunchedEffect(pg.items.lastOrNull()?.key, pg.sent.size, pg.ask?.str("tool_id"), pg.live?.str("tool_id")) {
-                if (list.firstVisibleItemIndex <= 2) list.scrollToItem(0)
+                if (follow) {
+                    list.scrollToItem(0)
+                    follow = true
+                }
             }
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true,
@@ -698,12 +706,12 @@ fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
         }
         if (pg.files.isNotEmpty()) Row(Modifier.padding(bottom = 8.dp).sideScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (d in pg.files) Box {
+            for (d in pg.files) Box(Modifier.clip(RoundedCornerShape(12.dp))) {
                 val preview = d.preview
-                if (preview != null) Image(preview, d.name, Modifier.size(64.dp).clip(RoundedCornerShape(12.dp)).alpha(if (d.uploading) .55f else 1f),
+                if (preview != null) Image(preview, d.name, Modifier.size(64.dp).alpha(if (d.uploading) .55f else 1f),
                     contentScale = ContentScale.Crop)
                 else Row(
-                    Modifier.height(64.dp).widthIn(max = 200.dp).clip(RoundedCornerShape(12.dp)).background(cs.surfaceContainerHigh)
+                    Modifier.height(64.dp).widthIn(max = 200.dp).background(cs.surfaceContainerHigh)
                         .padding(start = 12.dp, end = 30.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -713,7 +721,8 @@ fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
                     Text(d.name, fontSize = 13.sp, color = LocalExtra.current.text2, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 // A 44dp touch area in the corner around the small visible circle.
-                Box(Modifier.align(Alignment.TopEnd).size(44.dp).clickable { vm.pageDetach(d) }, contentAlignment = Alignment.TopEnd) {
+                Box(Modifier.align(Alignment.TopEnd).size(44.dp).clip(RoundedCornerShape(topEnd = 12.dp, bottomStart = 12.dp))
+                    .clickable { vm.pageDetach(d) }, contentAlignment = Alignment.TopEnd) {
                     Box(Modifier.padding(2.dp).size(22.dp).clip(CircleShape).background(Color.Black.copy(alpha = .6f)), contentAlignment = Alignment.Center) {
                         Icon(Icons.close, "Remove ${d.name}", Modifier.size(12.dp), tint = Color.White)
                     }

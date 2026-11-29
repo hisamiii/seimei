@@ -122,8 +122,12 @@ fun DraftField(
         local = TextFieldValue(next, TextRange(end))
         onChange(next)
         tint = TextRange(at + lead.length, end)
-        delay(2000)
-        tint = null
+    }
+    LaunchedEffect(tint) {
+        if (tint != null) {
+            delay(2000)
+            tint = null
+        }
     }
     BasicTextField(
         value = value,

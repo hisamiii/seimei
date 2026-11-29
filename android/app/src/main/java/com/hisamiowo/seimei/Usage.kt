@@ -6,8 +6,11 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -329,8 +332,8 @@ fun UsageTab(vm: Seimei) {
 
     var scope by remember(active) { mutableStateOf("day") }
     var cacheScope by remember(active) { mutableStateOf("day") }
-    var openSessionId by remember(active, scope) { mutableStateOf<String?>(null) }
-    var showAllSessions by remember(active, scope) { mutableStateOf(false) }
+    var openSessionId by remember(active) { mutableStateOf<String?>(null) }
+    var showAllSessions by remember(active) { mutableStateOf(false) }
     var openPeriod by remember(active) { mutableStateOf<String?>(null) }
     var openPoolIdx by remember(active) { mutableStateOf(-1) }
     var openCacheRow by remember(active) { mutableStateOf(-1) }
@@ -459,24 +462,32 @@ private fun ScopeToggle(scope: String, weekLabel: String, onScope: (String) -> U
             val inner by animateDpAsState(if (on) 24.dp else 8.dp, spec, label = "scorner")
             val start = if (i == 0) 24.dp else inner
             val end = if (i == items.lastIndex) 24.dp else inner
+            val src = remember { MutableInteractionSource() }
+            val shape = RoundedCornerShape(start, end, end, start)
             Box(
                 Modifier
                     .heightIn(min = 48.dp)
-                    .padding(vertical = 6.dp)
-                    .clip(RoundedCornerShape(start, end, end, start))
-                    .background(if (on) tk.tonal else tk.container)
-                    .selectable(on, role = Role.RadioButton) { onScope(item.first) },
+                    .selectable(on, interactionSource = src, indication = null, role = Role.RadioButton) { onScope(item.first) },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    item.second,
-                    color = if (on) tk.onTonal else tk.text2,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                )
+                Box(
+                    Modifier
+                        .height(36.dp)
+                        .clip(shape)
+                        .background(if (on) tk.tonal else tk.container)
+                        .indication(src, LocalIndication.current),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        item.second,
+                        color = if (on) tk.onTonal else tk.text2,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
             }
         }
     }

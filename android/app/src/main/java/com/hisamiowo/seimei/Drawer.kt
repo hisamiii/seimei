@@ -379,6 +379,8 @@ fun FilesTab(vm: Seimei) {
 
 @Composable
 fun SettingsTab(vm: Seimei) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
     var themes by remember { mutableStateOf(false) }
     if (themes) ThemeSheet(vm) { themes = false }
     var audit by remember { mutableStateOf(false) }
@@ -395,7 +397,7 @@ fun SettingsTab(vm: Seimei) {
         add(Triple("Activity log", Icons.shield) { audit = true })
         add(Triple("Log out", Icons.logout) { vm.logOut() })
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 24.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 24.dp)) {
         for ((i, row) in rows.withIndex()) {
             val (label, icon, run) = row
             val update = i == 0 && vm.release != null
