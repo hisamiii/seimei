@@ -22,9 +22,9 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }
 toml = "1.1.8"
 
-# glibc retains freed arenas under tokio's threads and musl's malloc is slow; Linux builds use mimalloc.
+# One allocator across glibc and musl Linux builds: jemalloc with bounded arenas, fast decay and no THP.
 [target.'cfg(target_os = "linux")'.dependencies]
-mimalloc = { version = "0.1.52", default-features = false }
+tikv-jemallocator = { version = "0.7.0", default-features = false, features = ["disable_initial_exec_tls"] }
 
 [dev-dependencies]
 futures-util = "0.3.34"

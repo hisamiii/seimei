@@ -191,15 +191,18 @@ impl WorkerEvents {
 
     pub fn get(&self) -> ByWorker {
         let mut c = self.cache.lock().unwrap();
-        let new = self.log.after(c.0);
-        if let Some(last) = new.last() {
-            c.0 = last["id"].as_i64().unwrap_or(c.0);
+        let upto = self.log.last_id();
+        if upto > c.0 {
+            let after = c.0;
             let map = Arc::make_mut(&mut c.1);
-            for e in new.iter().filter(|e| e["type"] == "worker") {
-                if let Some(w) = e["worker"].as_str().filter(|w| !w.is_empty()) {
-                    map.entry(w.to_string()).or_default().push((**e).clone());
+            self.log.for_each_matching(after, Some(upto), Some(b"\"worker\""), |e| {
+                if e["type"] == "worker"
+                    && let Some(w) = e["worker"].as_str().filter(|w| !w.is_empty())
+                {
+                    map.entry(w.to_string()).or_default().push(json!({"event": e["event"], "t": e["t"]}));
                 }
-            }
+            });
+            c.0 = upto;
         }
         c.1.clone()
     }

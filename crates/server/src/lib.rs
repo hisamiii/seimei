@@ -62,6 +62,11 @@ macro_rules! attempt {
 
 mod threads;
 
+/// Resolves once `App::shutdown_streams` fires, dropping the `!Send` watch guard immediately.
+pub(crate) async fn wait_shutdown(shut: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = shut.wait_for(|&v| v).await;
+}
+
 fn conflict(e: impl std::fmt::Display) -> Response {
     json_status(StatusCode::CONFLICT, json!({"error": e.to_string()}))
 }
@@ -124,6 +129,8 @@ pub struct App {
     pub voice: Option<Arc<seimei_core::voice::Voice>>,
     /// The watch's adb relay (docs/watch-adb.md): adb's connections waiting for their watch.
     pub adb: adb::Relay,
+    /// Signals open WebSocket streams to close on graceful server shutdown.
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 /// What the server is built from.
@@ -272,7 +279,20 @@ impl App {
             asr,
             voice,
             adb: Default::default(),
+            shutdown: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// Closes open SSE and WebSocket streams so graceful shutdown completes without hanging.
+    pub fn shutdown_streams(&self) {
+        self.events.close();
+        self.push.stream.close_all();
+        self.adb.close_waiting();
+        let _ = self.shutdown.send(true);
+    }
+
+    pub(crate) fn shutdown_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
     }
 
     /// Urgent: a phone paired, a passkey added, login data forged on the server.
@@ -916,7 +936,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
         .or_else(|| q.get("after").cloned())
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let mut sub = app.events.subscribe();
+    let mut sub = app.events.subscribe_client();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
     // A phone or browser with its stream open has the app on screen, so it gets no pushes meanwhile.
     let device = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
@@ -940,7 +960,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
 async fn stream_events(
     app: &App,
     headers: &HeaderMap,
-    sub: &mut mpsc::Receiver<Event>,
+    sub: &mut seimei_core::events::ClientSub,
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     mut last: i64,
 ) {
@@ -1093,10 +1113,15 @@ async fn push_ws(
     ws.on_upgrade(move |mut sock| async move {
         use axum::extract::ws::Message;
         let (id, mut rx) = app.push.stream.connect(&dev);
+        let mut shut = app.shutdown_rx();
         let mut beat = tokio::time::interval(Duration::from_secs(45));
         beat.tick().await;
         loop {
             tokio::select! {
+                _ = wait_shutdown(&mut shut) => {
+                    let _ = sock.send(Message::Close(None)).await;
+                    break;
+                }
                 msg = rx.recv() => match msg {
                     Some(text) => if sock.send(Message::Text(text.into())).await.is_err() { break },
                     // Dropped (unpaired, or the phone switched ways): close it.
@@ -1203,7 +1228,9 @@ async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response 
 
 async fn usage_view(State(app): Shared) -> Response {
     let _ = app.usage.refresh_agy(15.0).await;
-    ok(app.usage.snapshot())
+    let resp = ok(app.usage.snapshot());
+    seimei_core::util::trim_heap();
+    resp
 }
 
 /// Today's tokens per harness and per session, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
@@ -1212,7 +1239,9 @@ async fn usage_today(State(app): Shared) -> Response {
         let own = app.pool.own_sessions();
         app.usage.today(&app.cost, &seimei_core::agy::default_root(), &own)
     });
-    ok(today.await.unwrap_or_else(|_| json!({})))
+    let resp = ok(today.await.unwrap_or_else(|_| json!({})));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn cost_view(State(app): Shared) -> Response {
@@ -1221,12 +1250,16 @@ async fn cost_view(State(app): Shared) -> Response {
         me.cost.refresh();
         me.cost.summary(me.usage.week_resets())
     });
-    ok(summary.await.unwrap_or_else(|_| json!({})))
+    let resp = ok(summary.await.unwrap_or_else(|_| json!({})));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn metrics_view(State(app): Shared) -> Response {
     let rows = tokio::task::spawn_blocking(move || app.metrics(None)).await.unwrap_or_default();
-    ok(json!({"workers": rows}))
+    let resp = ok(json!({"workers": rows}));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 /// One shikigami's run so far, for the details sheet: kept off the page's own load, since pricing takes a while.
@@ -1235,14 +1268,18 @@ async fn worker_metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> Res
         return text(StatusCode::NOT_FOUND, "404: Not Found");
     }
     let rows = tokio::task::spawn_blocking(move || app.metrics(Some(&id))).await.unwrap_or_default();
-    ok(json!({"metrics": rows.into_iter().next()}))
+    let resp = ok(json!({"metrics": rows.into_iter().next()}));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn audit(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
     let path = app.audit.clone();
     let calls = tokio::task::spawn_blocking(move || seimei_core::audit::tail(&path, limit)).await.unwrap_or_default();
-    ok(json!({"calls": calls}))
+    let resp = ok(json!({"calls": calls}));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn workers_all(State(app): Shared) -> Response {

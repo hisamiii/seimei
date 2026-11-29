@@ -32,7 +32,6 @@ pub struct Think {
     url: String,
     key_file: PathBuf,
     zdr: bool,
-    http: reqwest::Client,
 }
 
 /// A guess: the lookups to run, each a tool name and its arguments.
@@ -43,8 +42,8 @@ pub struct Guess {
 
 impl Think {
     /// `api` is OpenRouter's API base.
-    pub fn new(model: &str, api: &str, key_file: PathBuf, zdr: bool, http: reqwest::Client) -> Think {
-        Think { model: model.into(), url: format!("{api}/chat/completions"), key_file, zdr, http }
+    pub fn new(model: &str, api: &str, key_file: PathBuf, zdr: bool) -> Think {
+        Think { model: model.into(), url: format!("{api}/chat/completions"), key_file, zdr }
     }
 
     pub async fn guess(&self, context: &str, words: &str) -> Result<Guess, String> {
@@ -61,8 +60,7 @@ impl Think {
         if self.zdr {
             body["provider"] = json!({"zdr": true});
         }
-        let r = (self
-            .http
+        let r = (crate::util::http_client()
             .post(&self.url)
             .timeout(Duration::from_secs(8))
             .bearer_auth(key.trim())

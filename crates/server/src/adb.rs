@@ -44,6 +44,10 @@ impl Relay {
     fn take(&self, id: u64) -> Option<oneshot::Sender<WebSocket>> {
         self.waiting.lock().unwrap().remove(&id)
     }
+
+    pub(crate) fn close_waiting(&self) {
+        self.waiting.lock().unwrap().clear();
+    }
 }
 
 /// Takes adb's connections on 127.0.0.1 until the process ends.
@@ -72,7 +76,7 @@ async fn serve(app: Arc<App>, tcp: TcpStream, port: u16) {
         return eprintln!("seimei: adb relay: no watch answered in {} s", ANSWER.as_secs());
     };
     eprintln!("seimei: adb relay: the watch connected");
-    let end = pipe(tcp, sock, IDLE).await;
+    let end = pipe(tcp, sock, IDLE, app.shutdown_rx()).await;
     eprintln!("seimei: adb relay: closed ({end})");
     if end == "idle" {
         // adb would connect again, and each try would wake the watch.
@@ -81,13 +85,19 @@ async fn serve(app: Arc<App>, tcp: TcpStream, port: u16) {
     }
 }
 
-/// Copies bytes both ways until one side closes ("closed", or the watch's reason) or nothing moves for `idle` ("idle").
-async fn pipe(tcp: TcpStream, mut sock: WebSocket, idle: Duration) -> String {
+/// Copies bytes both ways until one side closes ("closed", or the watch's reason), nothing moves for `idle` ("idle"), or server shutdown ("shutdown").
+async fn pipe(
+    tcp: TcpStream,
+    mut sock: WebSocket,
+    idle: Duration,
+    mut shut: tokio::sync::watch::Receiver<bool>,
+) -> String {
     let (mut rd, mut wr) = tcp.into_split();
     let mut buf = vec![0u8; 64 * 1024];
     let mut last = Instant::now();
     let end = loop {
         tokio::select! {
+            _ = crate::wait_shutdown(&mut shut) => break "shutdown".to_string(),
             n = rd.read(&mut buf) => match n {
                 Ok(0) | Err(_) => break "closed".to_string(),
                 Ok(n) => {
@@ -178,7 +188,8 @@ mod tests {
         let (id, rx) = relay.open();
         let (mut watch, _) = tokio_tungstenite::connect_async(format!("ws://{web_addr}/ws?id={id}")).await.unwrap();
         let sock = rx.await.unwrap();
-        let piped = tokio::spawn(pipe(tcp, sock, Duration::from_millis(300)));
+        let (_tx, shut) = tokio::sync::watch::channel(false);
+        let piped = tokio::spawn(pipe(tcp, sock, Duration::from_millis(300), shut));
 
         client.write_all(b"CNXN").await.unwrap();
         let got = watch.next().await.unwrap().unwrap();
@@ -216,10 +227,38 @@ mod tests {
         let (tcp, _) = adb.accept().await.unwrap();
         let (_, rx) = relay.open();
         let (mut watch, _) = tokio_tungstenite::connect_async(format!("ws://{web_addr}/ws")).await.unwrap();
-        let piped = tokio::spawn(pipe(tcp, rx.await.unwrap(), IDLE));
+        let (_tx, shut) = tokio::sync::watch::channel(false);
+        let piped = tokio::spawn(pipe(tcp, rx.await.unwrap(), IDLE, shut));
         let reason = "adbd is not listening on 5555";
         let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame { code: 1011.into(), reason: reason.into() };
         watch.send(T::Close(Some(frame))).await.unwrap();
         assert_eq!(piped.await.unwrap(), reason);
+    }
+
+    #[tokio::test]
+    async fn pipe_exits_promptly_on_shutdown_signal() {
+        let relay = Arc::new(Relay::default());
+        let r = relay.clone();
+        let router = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                let tx = r.take(1).unwrap();
+                ws.on_upgrade(move |s| async move {
+                    let _ = tx.send(s);
+                })
+            }),
+        );
+        let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_addr = web.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(web, router).await.unwrap() });
+        let adb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(adb.local_addr().unwrap()).await.unwrap();
+        let (tcp, _) = adb.accept().await.unwrap();
+        let (_, rx) = relay.open();
+        let (_watch, _) = tokio_tungstenite::connect_async(format!("ws://{web_addr}/ws")).await.unwrap();
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let piped = tokio::spawn(pipe(tcp, rx.await.unwrap(), IDLE, shut_rx));
+        let _ = shut_tx.send(true);
+        assert_eq!(piped.await.unwrap(), "shutdown");
     }
 }
