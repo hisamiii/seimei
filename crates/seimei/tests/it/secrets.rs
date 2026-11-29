@@ -162,7 +162,8 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     let said = after(&app, from).into_iter().find(|e| e["type"] == "assistant").unwrap();
     let said = said["text"].as_str().unwrap();
     assert!(said.starts_with(&format!("Given and saved in {} (mode 600)", file.display())), "{said}");
-    assert!(said.contains("token_file") && said.contains(&format!("\"$(cat {})\"", file.display())), "{said}");
+    let quoted = seimei_core::util::sh_quote(&file.display().to_string());
+    assert!(said.contains("token_file") && said.contains(&format!("TOKEN=\"$(cat {quoted})\" cmd")), "{said}");
     let outcome = after(&app, from).into_iter().find(|e| e["type"] == "approval_done").unwrap();
     assert_eq!(outcome["outcome"], "approved");
     let note = after(&app, from).into_iter().find(|e| e["type"] == "system").unwrap();
@@ -206,6 +207,11 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     let from = app.events.last_id();
     let task = ask(&app, json!({"name": "refused", "label": "A password", "reason": "a test"}));
     let aid = card(&app, from).await["aid"].as_str().unwrap().to_string();
+    // One card per name: a second ask while it waits is refused, with no card.
+    let twice = reply(ask(&app, json!({"name": "refused", "label": "Again", "reason": "a test"}))).await;
+    assert_eq!(twice, "Not asked: a card for refused is open already.");
+    let cards = after(&app, from).into_iter().filter(|e| e["type"] == "approval").count();
+    assert_eq!(cards, 1);
     let deny = json!({"decision": "deny"}).to_string();
     assert_eq!(http(port, "POST", format!("/api/approvals/{aid}"), with(&[]), deny).await.status, 200);
     assert_eq!(reply(task).await, "Not given: the user refused the card.");
