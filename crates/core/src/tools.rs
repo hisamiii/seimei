@@ -35,6 +35,8 @@ pub(crate) static SERVER: LazyLock<Value> =
 const MAX_RUNNING: usize = 5;
 /// A peek's text, at most: it lands in the dispatcher's context and stays there until a compaction.
 const PEEK_MAX: usize = 6000;
+/// A full peek's last message, at most: a whole report, still bounded.
+pub const PEEK_FULL_MAX: usize = 32_000;
 /// What summon must be told each time (rules.md: the sizing rule lives in the schema, not in memory).
 const SUMMON_PICKS: [&str; 4] = ["cwd", "model", "effort", "context"];
 const EFFORT_GUIDE: &str = "reasoning effort, picked per task: low (or the haiku model) for lookups; medium for \
@@ -216,6 +218,17 @@ pub fn capped(head: &str, lines: &[String], full: &str) -> String {
     }
     all.extend(out.into_iter().rev());
     all.join("\n")
+}
+
+/// head, then a shikigami's last message whole up to PEEK_FULL_MAX, saying where the rest is when it is longer.
+pub fn whole(head: &str, last: Option<&str>, full: &str) -> String {
+    let Some(last) = last else { return format!("{head}\nIt has sent no message yet.") };
+    let n = last.chars().count();
+    let mut out = format!("{head}\nIts last message, in full:\n{}", chars(last, PEEK_FULL_MAX));
+    if n > PEEK_FULL_MAX {
+        out += &format!("\n[... {} more characters left out; all of it is in {full}]", n - PEEK_FULL_MAX);
+    }
+    out
 }
 
 /// "12 min ago", "3 h ago", "2 d ago".
@@ -631,6 +644,23 @@ impl Tools {
             "workers" => self.workers(a),
             "peek" => {
                 let Some(w) = self.pool.find(&s("worker")) else { return text("No such shikigami.", true) };
+                let r = w.rec();
+                let path = r.started.then(|| transcript(&r.session_id, &r.cwd)).flatten();
+                let full = match path {
+                    Some(p) => format!("its transcript: {}", p.display()),
+                    None => format!("its log: {}", w.log.path().display()),
+                };
+                let task = chars(&r.task, 500);
+                let head = match self.pool.current(&w.id) {
+                    Some((id, title)) => {
+                        format!("{} ({}) is {}. Now on {id} {title}. First task: {task}", w.name(), w.id, w.state())
+                    }
+                    None => format!("{} ({}) is {}. Task: {task}", w.name(), w.id, w.state()),
+                };
+                if flag(&a["full"]) {
+                    let last = w.log.before(None, 500).into_iter().rev().find(|e| e["type"] == "assistant");
+                    return text(&whole(&head, last.map(|e| as_text(&e["text"])).as_deref(), &full), false);
+                }
                 let count = a["count"].as_i64().or_else(|| s("count").parse().ok()).unwrap_or(30).max(0) as usize;
                 let mut lines = vec![];
                 for ev in w.log.before(None, count) {
@@ -646,19 +676,6 @@ impl Tools {
                         _ => {}
                     }
                 }
-                let r = w.rec();
-                let path = r.started.then(|| transcript(&r.session_id, &r.cwd)).flatten();
-                let full = match path {
-                    Some(p) => format!("its transcript: {}", p.display()),
-                    None => format!("its log: {}", w.log.path().display()),
-                };
-                let task = chars(&r.task, 500);
-                let head = match self.pool.current(&w.id) {
-                    Some((id, title)) => {
-                        format!("{} ({}) is {}. Now on {id} {title}. First task: {task}", w.name(), w.id, w.state())
-                    }
-                    None => format!("{} ({}) is {}. Task: {task}", w.name(), w.id, w.state()),
-                };
                 text(&capped(&head, &lines, &full), false)
             }
             "show_image" | "send_file" => share(&self.events, &self.files, &self.uploads, name, a, json!({})),
