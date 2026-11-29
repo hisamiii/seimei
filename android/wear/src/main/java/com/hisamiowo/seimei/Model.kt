@@ -531,6 +531,8 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     /** Opens [s] from the drawer: the drawer goes, so back leads to the chat. */
     fun go(s: Screen) {
+        val pg = page
+        if (pg != null && (s !is Screen.Agent || s.kind != pg.kind || s.id != pg.id)) closePage()
         stack = stack.filter { it == Screen.Home }
         if (s != Screen.Home) push(s) else presence()
     }
