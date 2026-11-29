@@ -33,6 +33,29 @@ class StoreTest {
         assertEquals(listOf(500L), pg.raw.map { it.getLong("id") })
     }
 
+    @Test fun pageUpdatesStreamingEventsInPlaceWithoutDuplicates() {
+        val pg = Page("session", "99")
+        val thought = { text: String -> JSONObject().put("id", "t1").put("type", "reasoning").put("text", text).put("t", 1_800_000_000.0) }
+        pg.take(listOf(ev("u0", "hi").put("type", "user"), thought("thinking"), ev("a1", "hel")), reset = true)
+        assertEquals(3, pg.raw.size)
+        // Day divider + user + activity (reasoning) + assistant = 4 items.
+        assertEquals(4, pg.items.size)
+
+        // Streaming poll re-emits t1 and a1 with longer text: updates in place, no duplicate items.
+        pg.take(listOf(thought("thinking more"), ev("a1", "hello world")), reset = false)
+        assertEquals(3, pg.raw.size)
+        assertEquals(4, pg.items.size)
+        val act = pg.items[2] as Item.Activity
+        assertEquals("thinking more", (act.steps.single() as ActivityStep.Thought).text)
+        assertEquals("hello world", (pg.items[3] as Item.Msg).text)
+
+        // Unchanged re-emission keeps the same Chat instance and makes no duplicate rows.
+        val chat = pg.chat
+        pg.take(listOf(thought("thinking more"), ev("a1", "hello world")), reset = false)
+        assertTrue("unchanged re-emission keeps the same chat", chat === pg.chat)
+        assertEquals(4, pg.items.size)
+    }
+
     @Test fun savesOfOneKeyNeverMix() {
         val dir = Files.createTempDirectory("store").toFile()
         val s = Store(dir)

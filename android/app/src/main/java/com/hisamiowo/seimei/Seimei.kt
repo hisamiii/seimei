@@ -103,22 +103,51 @@ class Page(val kind: String, id: String) {
     /** Messages sent to a session, shown dimmed until its transcript has them. */
     val sent = mutableStateListOf<Pending>()
 
-    /** Adds what is new in [evs], or starts over with them ([reset]: the server sent a fresh copy). */
+    /** Adds what is new in [evs], updates streaming events with an existing id in place, or starts over on [reset]. */
     fun take(evs: List<JSONObject>, reset: Boolean) {
-        val fresh = if (reset) evs else Store.fresh(raw, evs)
         if (reset) {
             chat = Chat()
             last = 0L
             gapAt = 0L
+            raw = evs.takeLast(Store.PAGE_KEEP)
+            raw.forEach(chat::add)
+            for (e in evs) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
+            for (e in evs) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
+            items = chat.items.toList()
+            return
         }
-        val outOfOrder = !reset && kind != "session" && fresh.any { it.opt("id") is Number && it.getLong("id") < last }
+        val byId = HashMap<String, Int>(raw.size)
+        raw.forEachIndexed { i, e -> e.opt("id")?.toString()?.let { byId[it] = i } }
+        val merged = raw.toMutableList()
+        val fresh = ArrayList<JSONObject>()
+        var replaced = false
+        for (e in evs) {
+            val id = e.opt("id")?.toString()
+            val pos = id?.let(byId::get)
+            if (pos != null) {
+                val prev = merged[pos]
+                if (e.str("text") != prev.str("text") || e.str("summary") != prev.str("summary") || e.str("command") != prev.str("command")) {
+                    merged[pos] = e
+                    replaced = true
+                }
+            } else {
+                if (id != null) byId[id] = merged.size
+                merged.add(e)
+                fresh.add(e)
+            }
+        }
+        val outOfOrder = kind != "session" && fresh.any { it.opt("id") is Number && it.getLong("id") < last }
         if (outOfOrder) {
-            val all = (raw + fresh).sortedBy { if (it.opt("id") is Number) it.getLong("id") else Long.MAX_VALUE }
+            val all = merged.sortedBy { if (it.opt("id") is Number) it.getLong("id") else Long.MAX_VALUE }
             raw = all.takeLast(Store.PAGE_KEEP)
             chat = Chat()
             raw.forEach(chat::add)
+        } else if (replaced) {
+            raw = merged.takeLast(Store.PAGE_KEEP)
+            chat = Chat()
+            raw.forEach(chat::add)
         } else {
-            raw = (if (reset) fresh else raw + fresh).takeLast(Store.PAGE_KEEP)
+            raw = merged.takeLast(Store.PAGE_KEEP)
             fresh.forEach(chat::add)
         }
         // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
