@@ -988,11 +988,20 @@ impl Call {
                     return;
                 }
                 let what = [s("sub"), s("target")].into_iter().find(|x| !x.is_empty()).unwrap_or_default();
-                let msg = format!(
-                    "seimei needs the user's ok on the phone before it can go on with {}: it asks to {}. Tell the user in a sentence: the card is in the chat, and they tap Allow or Deny there.",
-                    a.topic,
-                    chars(&what, 120)
-                );
+                let msg = if s("action") == "secret" {
+                    // Never "say it to me": a secret spoken aloud would reach the transcript.
+                    format!(
+                        "seimei needs a secret from the user before it can go on with {}: {}. Tell the user in a sentence: the card is in the chat on the phone, and they type it there, never aloud.",
+                        a.topic,
+                        chars(ev["secret"]["label"].as_str().unwrap_or("a secret"), 80)
+                    )
+                } else {
+                    format!(
+                        "seimei needs the user's ok on the phone before it can go on with {}: it asks to {}. Tell the user in a sentence: the card is in the chat, and they tap Allow or Deny there.",
+                        a.topic,
+                        chars(&what, 120)
+                    )
+                };
                 self.replies.push_back(json!({"type": "generate_reply", "system_message": msg}));
             }
             "worker" if matches!(s("event").as_str(), "done" | "failed" | "asking") => {

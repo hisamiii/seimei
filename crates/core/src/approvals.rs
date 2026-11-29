@@ -88,7 +88,19 @@ impl Approvals {
         wait: Option<Duration>,
         remind: Option<Duration>,
     ) -> Answer {
-        let aid = hex(&random_bytes(4));
+        self.card_as(new_id(), what, who, worker, wait, remind).await
+    }
+
+    /// `card` under an id the caller made with new_id: a secret card's value is posted for that id.
+    pub async fn card_as(
+        &self,
+        aid: String,
+        what: Value,
+        who: &str,
+        worker: Option<&str>,
+        wait: Option<Duration>,
+        remind: Option<Duration>,
+    ) -> Answer {
         let (tx, mut rx) = oneshot::channel();
         self.waiting.lock().unwrap().insert(aid.clone(), tx);
         // Permission cards (with options) of seimei itself settle on a chat message.
@@ -133,6 +145,11 @@ impl Approvals {
         drop(guard);
         answer
     }
+}
+
+/// A new card id.
+pub fn new_id() -> String {
+    hex(&random_bytes(4))
 }
 
 /// Closes a card: forgets it and records how it ended (cancelled unless an answer was set).

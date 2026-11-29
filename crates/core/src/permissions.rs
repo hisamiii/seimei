@@ -64,7 +64,8 @@ pub fn configured(cfg: &toml::Table, key: &str) -> String {
 }
 
 /// seimei's own secrets in its data folder, and in the dev server's: what [approvals] deny_paths holds by default.
-const SECRETS: [&str; 6] = ["auth.json", "unlock", "push-vapid.pem", "kitty-rc.conf", "signing/", "firebase/"];
+pub(crate) const SECRETS: [&str; 7] =
+    ["auth.json", "unlock", "push-vapid.pem", "kitty-rc.conf", "signing/", "firebase/", "secrets/"];
 
 /// The paths no agent of seimei's may read or edit, from [approvals] deny_paths: absolute or under `~`, a folder with a trailing `/`.
 pub fn deny_paths(cfg: &toml::Table) -> Vec<String> {
@@ -391,8 +392,9 @@ mod tests {
     fn deny_paths_default_to_seimeis_secrets() {
         let data = crate::util::data_dir().display().to_string();
         let got = deny_paths(&toml::Table::new());
-        assert_eq!(got.len(), 12);
+        assert_eq!(got.len(), 14);
         assert!(got.contains(&format!("{data}/auth.json")) && got.contains(&format!("{data}/dev/signing/")), "{got:?}");
+        assert!(got.contains(&format!("{data}/secrets/")) && got.contains(&format!("{data}/dev/secrets/")), "{got:?}");
         let cfg: toml::Table = "deny_paths = [\"~/.ssh/\", \"/etc/key\", \"rel/x\"]".parse().unwrap();
         let home = crate::paths::home().display().to_string();
         assert_eq!(deny_paths(&cfg), [format!("{home}/.ssh/"), "/etc/key".to_string()]);
