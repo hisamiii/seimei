@@ -1858,6 +1858,9 @@ impl Pool {
 
     pub fn set_archived(&self, w: &Worker, on: bool) -> std::io::Result<()> {
         self.archive.set(&format!("w:{}", w.id), on)?;
+        if on {
+            w.log.set_cache(0);
+        }
         self.events.flash(self.listing());
         Ok(())
     }
@@ -2463,7 +2466,12 @@ fn load_records(state: &Path, kind: &str) -> std::io::Result<Vec<(Record, EventL
             }
         };
         if !rec.id.is_empty() {
-            let log = EventLog::open(&dir.join(format!("{}.jsonl", rec.id)))?;
+            let log_path = dir.join(format!("{}.jsonl", rec.id));
+            let log = if crate::archive::ENDED.contains(&rec.state.as_str()) {
+                EventLog::open_cold(&log_path)?
+            } else {
+                EventLog::open(&log_path)?
+            };
             out.push((rec, log));
         }
     }

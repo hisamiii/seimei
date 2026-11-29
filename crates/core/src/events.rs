@@ -32,6 +32,7 @@ pub struct EventLog {
 
 struct Inner {
     events: VecDeque<Event>,
+    cache_cap: usize,
     last_id: i64,
     has_older: bool,
     file: File,
@@ -45,52 +46,96 @@ fn id(ev: &Value) -> i64 {
     ev["id"].as_i64().unwrap_or(0)
 }
 
+fn repair_file(path: &Path, bad: usize) -> std::io::Result<()> {
+    let bytes = std::fs::read(path)?;
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".bad");
+    eprintln!(
+        "seimei: {}: {bad} broken line(s) left out; the file as it was is in {}",
+        path.display(),
+        Path::new(&aside).display()
+    );
+    std::fs::write(&aside, &bytes)?;
+    let tmp = path.with_extension("jsonl.tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
+        if serde_json::from_slice::<Value>(line).is_ok() {
+            f.write_all(line)?;
+            f.write_all(b"\n")?;
+        }
+    }
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
 impl EventLog {
     /// Loads the log. Lines that are not JSON (a write cut short by a full disk) are left out: the file as it was goes to <name>.bad, and the log is written again without them.
     pub fn open(path: &Path) -> std::io::Result<EventLog> {
+        Self::open_with_cache(path, CACHE)
+    }
+
+    /// Loads the log without keeping parsed events in memory; reads go to disk on demand.
+    pub fn open_cold(path: &Path) -> std::io::Result<EventLog> {
+        Self::open_with_cache(path, 0)
+    }
+
+    fn open_with_cache(path: &Path, cache_cap: usize) -> std::io::Result<EventLog> {
         let mut events: VecDeque<Event> = VecDeque::new();
         let mut last_id = 0;
         let mut has_older = false;
-        if let Ok(bytes) = std::fs::read(path) {
+        if let Ok(file) = File::open(path) {
+            let mut reader = BufReader::new(file);
+            let mut buf = Vec::new();
             let mut bad = 0;
-            let mut valid_lines: Vec<&[u8]> = vec![];
-            for line in bytes.split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
-                match serde_json::from_slice::<Value>(line) {
+            let mut missing_nl = false;
+            loop {
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if !buf.ends_with(b"\n") {
+                    missing_nl = true;
+                }
+                let trimmed = buf.trim_ascii();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_slice::<Value>(trimmed) {
                     Ok(ev) => {
                         last_id = id(&ev);
-                        if events.len() == CACHE {
-                            events.pop_front();
+                        if cache_cap == 0 {
                             has_older = true;
+                        } else {
+                            if events.len() == cache_cap {
+                                events.pop_front();
+                                has_older = true;
+                            }
+                            events.push_back(Arc::new(ev));
                         }
-                        events.push_back(Arc::new(ev));
-                        valid_lines.push(line);
                     }
                     Err(_) => bad += 1,
                 }
             }
-            if bad > 0 || !bytes.is_empty() && !bytes.ends_with(b"\n") {
-                let mut aside = path.as_os_str().to_owned();
-                aside.push(".bad");
-                eprintln!(
-                    "seimei: {}: {bad} broken line(s) left out; the file as it was is in {}",
-                    path.display(),
-                    Path::new(&aside).display()
-                );
-                std::fs::write(&aside, &bytes)?;
-                let tmp = path.with_extension("jsonl.tmp");
-                let mut f =
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-                for line in valid_lines {
-                    f.write_all(line)?;
-                    f.write_all(b"\n")?;
-                }
-                drop(f);
-                std::fs::rename(&tmp, path)?;
+            drop(reader);
+            if bad > 0 || missing_nl {
+                repair_file(path, bad)?;
             }
         }
         let file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
-        let inner = Mutex::new(Inner { events, last_id, has_older, file, subs: vec![], turn: Map::new() });
+        let inner = Mutex::new(Inner { events, cache_cap, last_id, has_older, file, subs: vec![], turn: Map::new() });
         Ok(EventLog { inner, path: path.into(), sub_wake: Notify::new() })
+    }
+
+    /// Adjust the in-memory cache cap, evicting older entries when lowered.
+    pub fn set_cache(&self, cap: usize) {
+        let mut g = self.inner.lock().unwrap();
+        g.cache_cap = cap;
+        while g.events.len() > cap {
+            g.events.pop_front();
+            g.has_older = true;
+        }
+        g.events.shrink_to_fit();
     }
 
     pub fn path(&self) -> &Path {
@@ -122,11 +167,15 @@ impl EventLog {
             }
         }
         g.last_id = next;
-        if g.events.len() == CACHE {
-            g.events.pop_front();
+        if g.cache_cap == 0 {
             g.has_older = true;
+        } else {
+            if g.events.len() == g.cache_cap {
+                g.events.pop_front();
+                g.has_older = true;
+            }
+            g.events.push_back(ev.clone());
         }
-        g.events.push_back(ev.clone());
         g.send(&ev);
         ev
     }
@@ -439,6 +488,31 @@ mod tests {
         assert_eq!(reopened.inner.lock().unwrap().events.len(), CACHE);
         assert_eq!(reopened.last_id(), n);
         assert_eq!(reopened.get(1).unwrap()["text"], "m1");
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn cold_log_serves_from_disk_without_caching() {
+        let (l, p) = log("cold");
+        for i in 1..=5 {
+            l.add(json!({"type": "user", "text": format!("m{i}")}));
+        }
+        l.set_cache(0);
+        assert_eq!(l.inner.lock().unwrap().events.len(), 0);
+        assert_eq!(l.last_id(), 5);
+        assert_eq!(l.get(3).unwrap()["text"], "m3");
+        assert_eq!(l.after(2).len(), 3);
+        assert_eq!(l.before(Some(4), 2).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(l.add(json!({"type": "user", "text": "m6"}))["id"], 6);
+        assert_eq!(l.inner.lock().unwrap().events.len(), 0);
+        drop(l);
+        let cold = EventLog::open_cold(&p).unwrap();
+        assert_eq!(cold.inner.lock().unwrap().events.len(), 0);
+        assert_eq!(cold.last_id(), 6);
+        assert_eq!(cold.get(1).unwrap()["text"], "m1");
+        assert_eq!(cold.get(6).unwrap()["text"], "m6");
+        assert_eq!(cold.after(4).len(), 2);
+        assert_eq!(cold.before(None, 3).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![4, 5, 6]);
         std::fs::remove_file(&p).unwrap();
     }
 }
