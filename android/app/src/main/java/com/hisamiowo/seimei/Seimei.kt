@@ -1758,7 +1758,34 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-    fun attach(uris: List<Uri>) {
+    /** A secret card's value, in its own POST: landed gets null once saved (or answered elsewhere), else the reason it was refused. */
+    fun giveSecret(aid: String, value: String, landed: (String?) -> Unit) {
+        viewModelScope.launch {
+            try {
+                api.post("api/approvals/$aid/secret", JSONObject().put("value", value))
+                landed(null)
+            } catch (e: IOException) {
+                // 409: answered elsewhere or expired, the event stream settles the card.
+                if (e is HttpError && e.code == 409) return@launch landed(null)
+                landed(errorOf(e))
+            }
+        }
+    }
+
+    /** Deletes a secret's file from Settings; done runs after, to list them again. */
+    fun deleteSecret(name: String, done: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                api.post("api/secrets/$name/delete")
+            } catch (e: IOException) {
+                // 404: already gone
+                if (!(e is HttpError && e.code == 404)) snack = "Couldn't delete $name: ${errorOf(e)}"
+            }
+            done()
+        }
+    }
+
+        fun attach(uris: List<Uri>) {
         viewModelScope.launch {
             for (uri in uris) {
                 if (attachments.count { it is Attachment.Photo } >= MAX_IMAGES) break
