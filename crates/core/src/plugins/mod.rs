@@ -136,6 +136,9 @@ pub struct Plugin {
     linked: bool,
 }
 
+type HttpInflightKey = (String, String, String);
+type HttpInflight = HashMap<HttpInflightKey, (u64, tokio::task::AbortHandle)>;
+
 /// The enabled plugins, built once from config at startup.
 pub struct Plugins {
     list: Vec<Plugin>,
@@ -152,7 +155,7 @@ pub struct Plugins {
     /// Session tokens and what each may do.
     tokens: Mutex<HashMap<String, Grant>>,
     /// In-flight HTTP MCP calls keyed by (token, plugin, requestId) so notifications/cancelled aborts them.
-    http_inflight: Mutex<HashMap<(String, String, String), (u64, tokio::task::AbortHandle)>>,
+    http_inflight: Mutex<HttpInflight>,
     http_seq: AtomicU64,
     /// The shikigami's own tools, for a session that reaches them through the socket; set by the worker pool.
     pub own: OnceLock<OwnTools>,
@@ -617,15 +620,11 @@ impl Plugins {
         let approvals = approvals.clone();
         let task = tokio::spawn(async move {
             if plugin_owned == "seimei" {
-                let Some(tools) = me.seimei.get() else {
-                    return None;
-                };
+                let tools = me.seimei.get()?;
                 return tools(msg).await;
             }
             if plugin_owned == "shikigami" {
-                let Some(worker) = grant.worker else {
-                    return None;
-                };
+                let worker = grant.worker?;
                 let spec = &crate::tools::SERVER["shikigami"];
                 let me2 = me.clone();
                 return crate::tools::serve(spec, msg, move |tool, args| async move {
@@ -637,9 +636,7 @@ impl Plugins {
                 })
                 .await;
             }
-            let Some(spec) = me.specs.get(&plugin_owned) else {
-                return None;
-            };
+            let spec = me.specs.get(&plugin_owned)?;
             let session =
                 Local { state: &me.state, approvals: &approvals, who: &grant.who, worker: grant.worker.as_deref() };
             let (me_ref, plugin_ref, session_ref) = (&me, plugin_owned.as_str(), &session);
