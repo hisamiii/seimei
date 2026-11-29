@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::approvals::{Approvals, new_id};
 use crate::events::EventLog;
 use crate::tools::text;
-use crate::util::{as_text, chars, flag, local_time, now, read_state, write_file, write_json};
+use crate::util::{as_text, chars, flag, local_time, now, read_state, sh_quote, write_file, write_json};
 
 /// A value's size cap, in bytes.
 pub const MAX_BYTES: usize = 16 << 10;
@@ -158,7 +158,14 @@ impl Secrets {
         let aid = new_id();
         let open = Open { name: name.clone(), label: label.clone(), multiline, given: None };
         // In the list before the card shows: a quick answer must find it.
-        self.open.lock().unwrap().insert(aid.clone(), open);
+        // One card per name: two would both say new, and the second would overwrite the first.
+        {
+            let mut cards = self.open.lock().unwrap();
+            if cards.values().any(|o| o.name == name) {
+                return text(&format!("Not asked: a card for {name} is open already."), true);
+            }
+            cards.insert(aid.clone(), open);
+        }
         let _forget = Forget { open: &self.open, aid: &aid };
         let mut detail = format!("{label}\n{reason}");
         if replaces {
@@ -169,9 +176,10 @@ impl Secrets {
         let wait = *self.approvals.wait.lock().unwrap();
         let answer = self.approvals.card_as(aid.clone(), what, "seimei", None, Some(wait), None).await;
         let given = self.open.lock().unwrap().remove(&aid).and_then(|o| o.given);
+        // What was saved decides: a value that came at the instant the card expired is still saved.
         match (answer.outcome, given) {
-            ("approved", Some(Ok(()))) => text(&saved(&path, replaces), false),
-            ("approved", Some(Err(e))) => text(&format!("The user gave it, but seimei could not save it: {e}"), true),
+            (_, Some(Ok(()))) => text(&saved(&path, replaces), false),
+            (_, Some(Err(e))) => text(&format!("The user gave it, but seimei could not save it: {e}"), true),
             ("denied", _) => text("Not given: the user refused the card.", false),
             ("expired", _) => text("Not given: the card expired with no answer.", false),
             (outcome, _) => text(&format!("Not given: the card was {outcome}."), false),
@@ -191,7 +199,11 @@ impl Secrets {
         }
         let saved = write_file(&path, value.as_bytes()).map_err(|e| format!("{}: {e}", path.display()));
         o.given = Some(saved.clone());
-        saved.map_err(Refused::Failed)?;
+        if let Err(e) = saved {
+            // The card already ends as given, so the chat says it was not saved.
+            self.events.add(json!({"type": "system", "text": format!("Secret {} could not be saved: {e}", o.name)}));
+            return Err(Refused::Failed(e));
+        }
         let mut rec = json!({"label": o.label, "t": now()});
         if !by.is_empty() {
             rec["by"] = json!(by);
@@ -271,19 +283,33 @@ impl Secrets {
 }
 
 /// What the agent gets once the value is saved: where it is and how to use it without seeing it.
+/// A command's arguments show in ps to every local user, so the value never goes there.
 fn saved(path: &Path, replaced: bool) -> String {
     let p = path.display();
+    let q = sh_quote(&p.to_string());
     let what = if replaced { "Replaced; the new value is in" } else { "Given and saved in" };
     format!(
-        "{what} {p} (mode 600). Use the path, never the value: as a plugin's *_file setting (token_file = \"{p}\"), \
-         or in a command as \"$(cat {p})\". Never print it, echo it or read it with a tool whose output you see: that \
-         puts it in the chat."
+        "{what} {p} (mode 600). Use the path, never the value. Best, let the program read the file itself: a plugin's \
+         *_file setting (token_file = \"{p}\"), or a program's stdin or file option (cmd < {q}, --password-stdin). \
+         Otherwise put it in an environment variable the program reads: TOKEN=\"$(cat {q})\" cmd. Never put the value \
+         in a command's arguments, where ps shows it to every local user, and never print it, echo it or read it with \
+         a tool whose output you see: that puts it in the chat."
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_advice_quotes_the_path_and_keeps_the_value_out_of_arguments() {
+        let said = saved(Path::new("/home/a b/secrets/x"), false);
+        assert!(
+            said.contains("cmd < '/home/a b/secrets/x'") && said.contains("TOKEN=\"$(cat '/home/a b/secrets/x')\" cmd"),
+            "{said}"
+        );
+        assert!(said.contains("ps shows it"), "{said}");
+    }
 
     #[test]
     fn names_are_plain_file_names() {
