@@ -61,6 +61,9 @@ data class Done(val outcome: String, val chosen: String, val note: String, val b
 data class ReplyTo(val id: Long, val text: String, val lane: String)
 
 private val CARD_VERB = mapOf("done" to "finished", "failed" to "failed", "asking" to "asks")
+private val LEAD_MARK = Regex("^[#>*\\-\\s]+")
+private val WHITESPACE = Regex("\\s+")
+private val HOME_PREFIX = Regex("^/home/[^/]+")
 
 /** A row the user can reply to (seimei's messages, report, question and approval cards), as the reply; else null. */
 fun Item.quote(lane: String): ReplyTo? {
@@ -68,7 +71,7 @@ fun Item.quote(lane: String): ReplyTo? {
     return when (this) {
         is Item.Msg -> if (role == "assistant") ReplyTo(id, text, lane) else null
         is Item.Worker -> CARD_VERB[event]?.let { verb ->
-            ReplyTo(id, "$name $verb: ${(text.lineSequence().firstOrNull { it.isNotBlank() } ?: "").replace(Regex("^[#>*\\-\\s]+"), "").trim()}", lane)
+            ReplyTo(id, "$name $verb: ${(text.lineSequence().firstOrNull { it.isNotBlank() } ?: "").replace(LEAD_MARK, "").trim()}", lane)
         }
         is Item.Approval -> ReplyTo(id, "$who wants to $target", lane)
         else -> null
@@ -78,7 +81,7 @@ fun Item.quote(lane: String): ReplyTo? {
 /** A chip quoting another message; a tap goes to it (lane "c": the chat, "t": the trajectory). */
 data class Anchor(val text: String, val goto: String, val lane: String)
 
-fun anchorText(text: String) = text.replace(Regex("\\s+"), " ").trim().let { if (it.length > 60) it.take(60) + "…" else it }
+fun anchorText(text: String) = text.replace(WHITESPACE, " ").trim().let { if (it.length > 60) it.take(60) + "…" else it }
 
 /** Events in lane "t" happened on their own (events.rs): the trajectory gets them whole, the chat a fold line. */
 fun JSONObject.inTraj() = str("lane") == "t"
@@ -485,4 +488,4 @@ fun elapsed(since: Double, now: Long = System.currentTimeMillis()): String {
     }
 }
 
-fun home(path: String) = path.replace(Regex("^/home/[^/]+"), "~")
+fun home(path: String) = path.replace(HOME_PREFIX, "~")

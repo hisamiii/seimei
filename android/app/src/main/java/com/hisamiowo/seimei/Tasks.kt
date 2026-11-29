@@ -197,10 +197,11 @@ fun TasksTab(vm: Seimei) {
             return@Column
         }
         val list = rememberLazyListState()
+        val nowBoard = remember(b) { now(b) }
         LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp)) {
             item(key = "view") { ViewSwitch(view) { view = it } }
-            if (view == "now") nowItems(vm, now(b), moreMine) { moreMine = true }
+            if (view == "now") nowItems(vm, nowBoard, moreMine) { moreMine = true }
             else allItems(vm, b, doneShown, pausedShown,
                 fold = { doneShown = if (it in doneShown) doneShown - it else doneShown + it },
                 paused = { pausedShown = !pausedShown })
@@ -347,7 +348,7 @@ private fun TaskArchive(vm: Seimei, b: Board?) {
         ((b?.done.orEmpty()).filter { it.id !in ids } + old).sortedByDescending { it.doneAt }
     }
     val q = vm.taskArchQuery.trim().lowercase()
-    val hits = if (q.isEmpty()) all else all.filter { t -> listOf(t.id, t.title, t.project, t.owner).any { it.lowercase().contains(q) } }
+    val hits = remember(all, q) { if (q.isEmpty()) all else all.filter { t -> listOf(t.id, t.title, t.project, t.owner).any { it.lowercase().contains(q) } } }
     LazyColumn(Modifier.fillMaxSize().then(gesture), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
         item("ahead") {
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -502,8 +503,10 @@ private fun StepBar(t: Task) {
     val track = LocalTokens.current.containerHighest
     val f = if (t.steps.isEmpty()) 0f else t.stepsDone.toFloat() / t.steps.size
     val still = reducedMotion()
-    val shift by rememberInfiniteTransition(label = "wave").animateFloat(0f, 1f,
-        infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "shift")
+    val shift = if (still || f <= 0f) null else rememberInfiniteTransition(label = "wave").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "shift",
+    )
+    val path = remember { Path() }
     Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f).height(10.dp).drawBehind {
             val u = 1.dp.toPx()
@@ -514,8 +517,8 @@ private fun StepBar(t: Task) {
             if (w > 0f) clipRect(0f, 0f, w, size.height) {
                 // The svg's path, M0 5 C 5 1.05 15 1.05 20 5 S 35 8.95 40 5, repeated from one wavelength before the start
                 val lam = 40 * u
-                val path = Path()
-                var x0 = -lam + (if (still) 0f else shift) * lam
+                path.rewind()
+                var x0 = -lam + (shift?.value ?: 0f) * lam
                 path.moveTo(x0, mid)
                 while (x0 < w + lam) {
                     path.cubicTo(x0 + 5 * u, mid - 3.95f * u, x0 + 15 * u, mid - 3.95f * u, x0 + 20 * u, mid)
@@ -593,12 +596,10 @@ private fun AllClear(vm: Seimei) {
     val since = remember(vm.board) { vm.board?.let(::board)?.tasks?.maxOfOrNull { it.doneAt }?.takeIf { it > 0 } ?: (System.currentTimeMillis() / 1000.0) }
     Row(Modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 68.dp).clip(RoundedCornerShape(28.dp)).background(tk.okContainer)
         .padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        // The very sunny tile arrives on the slow spring, then turns slowly
+        // The very sunny tile arrives on the slow spring and then stays still at idle.
         val arrive = remember { Animatable(if (reduced) 1f else .4f) }
-        LaunchedEffect(Unit) { arrive.animateTo(1f, spring(dampingRatio = .9f, stiffness = 200f)) }
-        val turn = if (reduced) 0f else rememberInfiniteTransition(label = "clear")
-            .animateFloat(0f, 360f, infiniteRepeatable(tween(24000, easing = LinearEasing)), label = "turn").value
-        Box(Modifier.size(40.dp).graphicsLayer { scaleX = arrive.value; scaleY = arrive.value; rotationZ = turn }
+        LaunchedEffect(Unit) { if (!reduced) arrive.animateTo(1f, spring(dampingRatio = .9f, stiffness = 200f)) }
+        Box(Modifier.size(40.dp).graphicsLayer { scaleX = arrive.value; scaleY = arrive.value }
             .clip(shape("very-sunny")).background(tk.ok), contentAlignment = Alignment.Center) {
             Icon(Icons.check, null, Modifier.size(24.dp), tint = tk.okContainer)
         }

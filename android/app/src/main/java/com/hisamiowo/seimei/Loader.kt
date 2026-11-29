@@ -13,13 +13,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -52,28 +52,25 @@ private fun spring(t: Float): Float {
 /** The loading indicator; with a container it sits in a primary-container circle, as the contained variant. */
 @Composable
 fun Loader(size: Dp = 48.dp, contained: Boolean = true, color: Color = MaterialTheme.colorScheme.primary, modifier: Modifier = Modifier) {
+    val reduced = reducedMotion()
     val run = rememberInfiniteTransition("loader")
-    val t by run.animateFloat(0f, 1f, infiniteRepeatable(tween(4900, easing = LinearEasing), RepeatMode.Restart), "t")
+    val t = run.animateFloat(0f, 1f, infiniteRepeatable(tween(if (reduced) 6000 else 4900, easing = LinearEasing), RepeatMode.Restart), "t")
+    val path = remember { Path() }
     Box(
         modifier.size(size).then(if (contained) Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(size * (38f / 48f)).rotate(720f * t)) {
-            val n = LOADER_SHAPES.size
-            val x = t * n
-            val i = x.toInt() % n
-            val f = spring(x - x.toInt())
-            val a = LOADER_SHAPES[i]
-            val b = LOADER_SHAPES[(i + 1) % n]
-            val path = Path()
-            var k = 0
-            while (k < a.size) {
-                val px = (a[k] + (b[k] - a[k]) * f) * this.size.width
-                val py = (a[k + 1] + (b[k + 1] - a[k + 1]) * f) * this.size.height
-                if (k == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                k += 2
+        Canvas(Modifier.size(size * (38f / 48f)).graphicsLayer { rotationZ = 720f * t.value }) {
+            if (reduced) {
+                val shape = LOADER_SHAPES[1]
+                writePolyPath(path, shape, shape, 0f, this.size.width, this.size.height)
+            } else {
+                val n = LOADER_SHAPES.size
+                val x = t.value * n
+                val i = x.toInt() % n
+                val f = spring(x - x.toInt())
+                writePolyPath(path, LOADER_SHAPES[i], LOADER_SHAPES[(i + 1) % n], f, this.size.width, this.size.height)
             }
-            path.close()
             drawPath(path, color)
         }
     }

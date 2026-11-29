@@ -46,20 +46,28 @@ fun phaseOf(name: String): Int {
     return (x % 96).toInt() * 50
 }
 
+/** Writes [from] morphed [t] of the way to [to] into [path], scaled to [width] x [height]. */
+fun writePolyPath(path: Path, from: FloatArray, to: FloatArray, t: Float, width: Float, height: Float) {
+    path.rewind()
+    var k = 0
+    while (k < from.size) {
+        val x = (from[k] + (to[k] - from[k]) * t) * width
+        val y = (from[k + 1] + (to[k + 1] - from[k + 1]) * t) * height
+        if (k == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        k += 2
+    }
+    path.close()
+}
+
 /** A library shape, or the morph [t] of the way from [from] to [to]. */
 class PolyShape(private val from: FloatArray, private val to: FloatArray = from, private val t: Float = 0f) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
         val p = Path()
-        var k = 0
-        while (k < from.size) {
-            val x = (from[k] + (to[k] - from[k]) * t) * size.width
-            val y = (from[k + 1] + (to[k + 1] - from[k + 1]) * t) * size.height
-            if (k == 0) p.moveTo(x, y) else p.lineTo(x, y)
-            k += 2
-        }
-        p.close()
+        writePolyPath(p, from, to, t, size.width, size.height)
         return Outline.Generic(p)
     }
 }
 
-fun shape(name: String) = PolyShape(SHAPES.getValue(name))
+private val SHAPE_CACHE: Map<String, PolyShape> = SHAPES.mapValues { PolyShape(it.value) }
+
+fun shape(name: String): PolyShape = SHAPE_CACHE.getValue(name)
