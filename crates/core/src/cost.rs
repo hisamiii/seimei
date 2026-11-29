@@ -408,7 +408,7 @@ fn record_turn(prev: Option<&CacheTurn>, cur: &CacheTurn, explicit_ttl: bool, ou
         return;
     }
 
-    let hit = cur.cache_read >= (prev_total as f64 * 0.9) as u64 || prev_total.saturating_sub(cur.cache_read) <= 2_049;
+    let hit = cur.cache_read >= (prev_total as f64 * 0.9) as u64 || prev_total.saturating_sub(cur.cache_read) <= 4_096;
     if hit {
         if !explicit_ttl && (1.0..=86_400.0).contains(&gap) {
             out.survival.push((gap.round() as u32, true));
@@ -416,7 +416,10 @@ fn record_turn(prev: Option<&CacheTurn>, cur: &CacheTurn, explicit_ttl: bool, ou
         return;
     }
 
-    let full_miss = cur.cache_read < 1_024;
+    // A globally-hot static system prompt (a few thousand tokens) still hits after full session eviction.
+    let full_miss = cur.cache_read < 1_024
+        || cur.cache_read * 10 < prev_total
+        || (cur.cache_read <= 10_240 && cur.cache_read * 5 < prev_total);
     out.rebuilds += 1;
     if !full_miss {
         out.mid_context += 1;
@@ -1962,5 +1965,26 @@ mod tests {
         let j = exp.to_json(true, vec![]);
         assert_eq!(j["ttl_kind"], "explicit");
         assert_eq!(j["explicit_ttl_sec"], 3600);
+    }
+
+    #[test]
+    fn system_prompt_only_cache_read_counts_as_full_miss() {
+        let turn = |t: f64, inp: u64, cr: u64| CacheTurn {
+            t,
+            model: "gemini-4-neon-high".into(),
+            input: inp,
+            cache_read: cr,
+            cache_write: 0,
+            write_1h: 0,
+            write_5m: 0,
+            output: 200,
+            compacted: false,
+        };
+        // 400k -> 5,614 cache read after 600s is only the static system prompt: full idle miss, not mid-context.
+        let turns = vec![turn(1000.0, 400_000, 0), turn(1600.0, 396_000, 5_614)];
+        let mut agg = CacheAgg::default();
+        fold_turns_since(&turns, 0.0, false, &mut agg);
+        assert_eq!((agg.idle, agg.mid_context, agg.eviction, agg.rebuilds), (1, 0, 0, 1));
+        assert_eq!(agg.survival, vec![(600, false)]);
     }
 }
