@@ -240,7 +240,7 @@ async fn cancel_ends_the_turn_and_answers_an_open_permission() {
 #[tokio::test]
 async fn modes_mcp_servers_and_refused_requests() {
     let mut o = options("modes");
-    o.mcp_servers = vec![McpServer {
+    o.mcp_servers = vec![McpServer::Stdio {
         name: "queue".into(),
         command: "/usr/bin/seimei".into(),
         args: vec!["plugin".into(), "queue".into()],

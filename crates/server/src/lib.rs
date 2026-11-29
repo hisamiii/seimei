@@ -439,7 +439,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/asr", get(asr::status).post(asr::transcribe))
         .route("/api/asr/edit", post(asr::edited))
         .route("/api/voice", get(voice::status))
-        .route("/api/voice/ws", get(voice::ws));
+        .route("/api/voice/ws", get(voice::ws))
+        .route("/_mcp/{plugin}", post(mcp_http));
     if app.auth.is_some() {
         r = r
             .route("/api/auth/password", post(login_password))
@@ -480,6 +481,28 @@ async fn not_found() -> Response {
     text(StatusCode::NOT_FOUND, "404: Not Found")
 }
 
+/// Streamable HTTP MCP endpoint for built-in plugins: localhost-only, authenticated by the session's bearer token.
+async fn mcp_http(
+    State(app): Shared,
+    UrlPath(plugin): UrlPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(token) = Auth::bearer(&headers) else {
+        return text(StatusCode::UNAUTHORIZED, "missing bearer token");
+    };
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        return bad_request();
+    };
+    match app.pool.plugins.handle_http_mcp(&plugin, &token, msg, &app.approvals).await {
+        Ok(Some(reply)) => ok(reply),
+        Ok(None) => StatusCode::ACCEPTED.into_response(),
+        Err(seimei_core::plugins::McpError::Unauthorized) => text(StatusCode::UNAUTHORIZED, "invalid session token"),
+        Err(seimei_core::plugins::McpError::Forbidden) => text(StatusCode::FORBIDDEN, "plugin not granted"),
+        Err(seimei_core::plugins::McpError::NotFound) => not_found().await,
+    }
+}
+
 fn host_of(headers: &HeaderMap) -> String {
     let h = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if let Some(rest) = h.strip_prefix('[') {
@@ -499,8 +522,14 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     }
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     let key = (method.as_str(), path.as_str());
+    // In-process MCP over localhost HTTP: never reachable via an external Host, authenticated by its own per-session bearer token.
+    let mcp = path.starts_with("/_mcp/");
+    if mcp && !matches!(host_of(req.headers()).as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return text(StatusCode::FORBIDDEN, "localhost only");
+    }
     // Never trust the peer address: cloudflared connects from localhost too.
-    let public = PUBLIC.contains(&key)
+    let public = mcp
+        || PUBLIC.contains(&key)
         || DEVICE_PUBLIC.contains(&key)
         || (method == Method::GET && path.starts_with("/static/"));
     if let Some(auth) = &app.auth
@@ -513,11 +542,11 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     if method == Method::POST {
         let declared: usize =
             req.headers().get(header::CONTENT_LENGTH).and_then(|h| h.to_str().ok()?.parse().ok()).unwrap_or(0);
-        if public && declared > PUBLIC_BODY {
+        if public && !mcp && declared > PUBLIC_BODY {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
         }
         // A bearer token is never sent on its own, so the app's calls need no Origin; cookies do.
-        let app_call = DEVICE_PUBLIC.contains(&key) || (app.auth.is_some() && Auth::bearer(req.headers()).is_some());
+        let app_call = mcp || DEVICE_PUBLIC.contains(&key) || (app.auth.is_some() && Auth::bearer(req.headers()).is_some());
         // Uploads stream raw bytes; the Origin check is what keeps other sites out.
         let body_type = match path.as_str() {
             "/api/upload" => "application/octet-stream",
@@ -530,7 +559,7 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         }
         // Body caps that also hold for chunked bodies. Uploads cap their own stream.
         if path != "/api/upload" {
-            let cap = if public {
+            let cap = if public && !mcp {
                 PUBLIC_BODY
             } else if path == "/api/send" {
                 SEND_BODY
@@ -1760,4 +1789,108 @@ async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Res
         app.dispatcher.note(&line, None);
     });
     ok(json!({"ok": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seimei_core::plugins::Plugins;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn post(port: u16, host: &str, path: &str, bearer: Option<&str>, body: &str) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let auth = bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        (code, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn mcp_http_route_roundtrip_and_auth() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-mcp-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        plugins.set_http_base(format!("http://127.0.0.1:{port}"));
+
+        let own = plugins.own_server("seimei", None);
+        let token = own["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_string();
+
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+            })
+            .unwrap(),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app)).await;
+        });
+
+        let host = format!("127.0.0.1:{port}");
+        // Non-localhost Host -> 403 Forbidden.
+        let (code, _) = post(port, "example.test", "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
+        assert_eq!(code, 403);
+
+        // Missing or invalid bearer token -> 401 Unauthorized.
+        let (code, _) = post(port, &host, "/_mcp/seimei", None, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
+        assert_eq!(code, 401);
+        let (code, _) = post(port, &host, "/_mcp/seimei", Some("bad-token"), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
+        assert_eq!(code, 401);
+
+        // initialize -> 200.
+        let (code, body) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).await;
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+
+        // notifications/initialized -> 202 Accepted.
+        let (code, _) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+        assert_eq!(code, 202);
+
+        // tools/list -> 200.
+        let (code, body) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).await;
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
+
+        // tools/call -> 200.
+        let (code, body) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}"#).await;
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["result"]["content"].is_array());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

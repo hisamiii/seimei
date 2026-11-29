@@ -172,7 +172,7 @@ async fn unasked_calls_and_interrupts() {
 #[tokio::test]
 async fn mcp_servers_and_requests_turned_down() {
     let mut o = options("mcp");
-    o.mcp_servers = vec![McpServer {
+    o.mcp_servers = vec![McpServer::Stdio {
         name: "shikigami".into(),
         command: "/usr/bin/seimei".into(),
         args: vec!["plugin".into(), "shikigami".into()],
