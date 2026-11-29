@@ -651,6 +651,18 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
     }
 
+    /// A time reads back exactly as it was written: a search's `before=<t>` cursor is compared with it.
+    /// serde_json without float_roundtrip reads this one 1 ULP high.
+    #[test]
+    fn times_read_back_exactly() {
+        let (_, p) = log("times");
+        let t = "1795962462.4995747";
+        std::fs::write(&p, format!("{{\"id\":1,\"type\":\"user\",\"text\":\"hi\",\"t\":{t}}}\n")).unwrap();
+        let l = EventLog::open(&p).unwrap();
+        assert_eq!(l.get(1).unwrap()["t"].as_f64(), t.parse().ok());
+        std::fs::remove_file(&p).unwrap();
+    }
+
     #[tokio::test]
     async fn subscribers_get_events_and_flashes() {
         let (l, p) = log("subs");
