@@ -602,6 +602,7 @@ fn main() {
             },
         ));
         let stop = {
+            let app = app.clone();
             let events = events.clone();
             let dispatcher = app.dispatcher.clone();
             let pool = app.pool.clone();
@@ -616,8 +617,8 @@ fn main() {
                     let text = "seimei restarted mid-reply; that turn was cut off.";
                     events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
                 }
-                // End every open stream, so clients notice at once and the shutdown is not held up by them.
-                events.close();
+                // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
+                app.shutdown_streams();
                 // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
                 let agents = async { tokio::join!(dispatcher.close(), pool.close_all()) };
                 let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
