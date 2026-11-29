@@ -23,8 +23,10 @@ use crate::workers::harness::{FAST, LONG};
 const US_ONLY: f64 = 1.1;
 const WEB_SEARCH: f64 = 10.0 / 1000.0;
 const RESCAN: f64 = 10.0;
-/// Messages older than this are folded into totals; day, week and recent 5-hour windows stay inside it.
-const RETAIN: f64 = 14.0 * 86400.0;
+/// Raw messages stay for 24 hours; 24h-14d messages roll up into hourly buckets, and older ones fold into all-time totals.
+const RETAIN_RAW: f64 = 86400.0;
+const RETAIN_BUCKETS: f64 = 14.0 * 86400.0;
+const BUCKET_SECS: i64 = 3600;
 
 /// What pricing and the totals read from one API message's usage record.
 #[derive(Clone, Default)]
@@ -163,10 +165,12 @@ struct Scan {
     /// Recent messages by id; the line with the most output wins, since streamed messages are written once per content block.
     /// A subagent's calls count for its parent session.
     messages: HashMap<String, Message>,
-    /// Messages older than RETAIN, folded by price-row key (or raw model id) and by session id.
+    /// Messages between RETAIN_RAW and RETAIN_BUCKETS, rolled up by (hour_ts, session, model_key).
+    buckets: HashMap<(i64, Arc<str>, Arc<str>), Spend>,
+    /// Messages older than RETAIN_BUCKETS, folded by price-row key (or raw model id) and by session id.
     older_by_model: HashMap<Arc<str>, Spend>,
     older_sessions: HashMap<Arc<str>, Spend>,
-    /// Hashed message ids already folded into older_*, so resumed sessions do not double-count them.
+    /// Hashed message ids already folded into buckets or older_*, so resumed sessions do not double-count them.
     seen_older: HashSet<u64>,
     /// Shared strings for model names and session ids.
     interned: HashSet<Arc<str>>,
@@ -211,7 +215,8 @@ impl Cost {
         if at - s.scanned < RESCAN {
             return;
         }
-        let cutoff = at - RETAIN;
+        let cutoff_raw = at - RETAIN_RAW;
+        let cutoff_buckets = at - RETAIN_BUCKETS;
         let mut files = vec![];
         jsonl_files(&self.root, &mut files);
         let mut buf = Vec::new();
@@ -222,8 +227,11 @@ impl Cost {
                 off = 0;
             }
             if meta.len() > off {
-                let old_file =
-                    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).is_some_and(|d| d.as_secs_f64() < cutoff);
+                let old_file = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .is_some_and(|d| d.as_secs_f64() < cutoff_raw);
                 let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 if let Ok(mut file) = File::open(&f)
                     && file.seek(SeekFrom::Start(off)).is_ok()
@@ -246,13 +254,13 @@ impl Cost {
                         }
                     }
                     if let Some(map) = local {
-                        s.merge_old_file(map, cutoff);
+                        s.merge_old_file(map, cutoff_raw, cutoff_buckets);
                     }
                 }
             }
             s.offsets.insert(f, (meta.ino(), off));
         }
-        s.evict_older(cutoff);
+        s.evict_older(cutoff_raw, cutoff_buckets);
         s.scanned = now();
     }
 
@@ -262,6 +270,12 @@ impl Cost {
         let mut out: HashMap<String, Spend> = HashMap::new();
         if start <= 0.0 && end.is_infinite() && end.is_sign_positive() {
             for (sid, spend) in &s.older_sessions {
+                out.entry(sid.to_string()).or_default().merge(spend);
+            }
+        }
+        for ((hour, sid, _), spend) in &s.buckets {
+            let t = *hour as f64;
+            if start <= t && t < end {
                 out.entry(sid.to_string()).or_default().merge(spend);
             }
         }
@@ -287,8 +301,7 @@ impl Cost {
         let mut out: Vec<(f64, u64, Map<String, Value>)> = vec![(0.0, 0, Map::new()); 3];
         let s = self.scan.lock().unwrap();
         let bump = |row: &mut Value, k: &str, by: u64| row[k] = json!(row[k].as_u64().unwrap_or(0) + by);
-        for (model, spend) in &s.older_by_model {
-            let p = &mut out[2];
+        let add_spend = |p: &mut (f64, u64, Map<String, Value>), model: &str, spend: &Spend| {
             p.0 += spend.usd;
             p.1 += spend.calls;
             let row = p.2.entry(model.to_string()).or_insert_with(
@@ -300,6 +313,17 @@ impl Cost {
             bump(row, "output", spend.output);
             bump(row, "cache_read", spend.cache_read);
             bump(row, "cache_write", spend.cache_write);
+        };
+        for (model, spend) in &s.older_by_model {
+            add_spend(&mut out[2], model, spend);
+        }
+        for ((hour, _, model), spend) in &s.buckets {
+            let t = *hour as f64;
+            for (i, (_, start)) in periods.iter().enumerate() {
+                if t >= *start {
+                    add_spend(&mut out[i], model, spend);
+                }
+            }
         }
         for m in s.messages.values() {
             let (usd, key) = cost(&m.model, &m.tokens);
@@ -353,7 +377,7 @@ impl Scan {
         a
     }
 
-    fn fold(&mut self, id: &str, m: &Message) {
+    fn fold(&mut self, id: &str, m: &Message, cutoff_buckets: f64) {
         if !self.seen_older.insert(hash_id(id)) {
             return;
         }
@@ -362,13 +386,18 @@ impl Scan {
             Some(k) => self.intern(k),
             None => m.model.clone(),
         };
-        self.older_by_model.entry(model_key).or_default().add(usd, &m.tokens);
-        self.older_sessions.entry(m.session.clone()).or_default().add(usd, &m.tokens);
+        if m.t >= cutoff_buckets {
+            let hour = (m.t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
+            self.buckets.entry((hour, m.session.clone(), model_key)).or_default().add(usd, &m.tokens);
+        } else {
+            self.older_by_model.entry(model_key).or_default().add(usd, &m.tokens);
+            self.older_sessions.entry(m.session.clone()).or_default().add(usd, &m.tokens);
+        }
     }
 
-    fn merge_old_file(&mut self, local: HashMap<String, Message>, cutoff: f64) {
+    fn merge_old_file(&mut self, local: HashMap<String, Message>, cutoff_raw: f64, cutoff_buckets: f64) {
         for (id, m) in local {
-            if m.t >= cutoff {
+            if m.t >= cutoff_raw {
                 if self.seen_older.contains(&hash_id(&id)) {
                     continue;
                 }
@@ -377,16 +406,26 @@ impl Scan {
                 }
                 self.messages.insert(id, m);
             } else if !self.messages.contains_key(&id) {
-                self.fold(&id, &m);
+                self.fold(&id, &m, cutoff_buckets);
             }
         }
     }
 
-    fn evict_older(&mut self, cutoff: f64) {
-        let old_ids: Vec<String> = self.messages.iter().filter(|(_, m)| m.t < cutoff).map(|(k, _)| k.clone()).collect();
+    fn evict_older(&mut self, cutoff_raw: f64, cutoff_buckets: f64) {
+        let old_ids: Vec<String> =
+            self.messages.iter().filter(|(_, m)| m.t < cutoff_raw).map(|(k, _)| k.clone()).collect();
         for id in old_ids {
             if let Some(m) = self.messages.remove(&id) {
-                self.fold(&id, &m);
+                self.fold(&id, &m, cutoff_buckets);
+            }
+        }
+        let old_buckets: Vec<(i64, Arc<str>, Arc<str>)> =
+            self.buckets.keys().filter(|(h, _, _)| (*h as f64) < cutoff_buckets).cloned().collect();
+        for key in old_buckets {
+            if let Some(spend) = self.buckets.remove(&key) {
+                let (_, sid, model_key) = key;
+                self.older_by_model.entry(model_key).or_default().merge(&spend);
+                self.older_sessions.entry(sid).or_default().merge(&spend);
             }
         }
     }
@@ -495,10 +534,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let at = now();
         let old_t = at - 30.0 * 86400.0;
+        let mid_t = at - 2.0 * 86400.0;
         let recent_t = at - 60.0;
         let model = PRICES[0].0;
 
-        // Old transcript with streamed chunks (same id, larger output wins) and a second old message.
+        // Old transcript (>14d) with streamed chunks (same id, larger output wins) and a second old message.
         let old_path = dir.join("old.jsonl");
         let mut f = File::create(&old_path).unwrap();
         writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 10, old_t)).unwrap();
@@ -506,43 +546,60 @@ mod tests {
         writeln!(f, "{}", msg_line("m-old-2", "s-old", model, 500, 100, old_t)).unwrap();
         drop(f);
 
-        // Recent transcript repeats m-old-1 (resumed session) and adds a new recent message.
+        // Mid-age transcript (24h..14d): rolls up into hourly buckets, stays in week and windowed sessions.
+        let mid_path = dir.join("mid.jsonl");
+        let mut f = File::create(&mid_path).unwrap();
+        writeln!(f, "{}", msg_line("m-mid-1", "s-mid", model, 800, 150, mid_t)).unwrap();
+        drop(f);
+
+        // Recent transcript (<24h) repeats m-old-1 and m-mid-1 (resumed session) and adds a new recent message.
         let recent_path = dir.join("recent.jsonl");
         let mut f = File::create(&recent_path).unwrap();
         writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 200, old_t)).unwrap();
+        writeln!(f, "{}", msg_line("m-mid-1", "s-mid", model, 800, 150, mid_t)).unwrap();
         writeln!(f, "{}", msg_line("m-new-1", "s-new", model, 2000, 300, recent_t)).unwrap();
         drop(f);
 
         let c = Cost::new(&dir);
         c.refresh();
 
-        // Only the recent message stays in Scan.messages; old messages are folded.
+        // Only the <24h message stays in Scan.messages; mid goes to buckets, old to older_*.
         {
             let s = c.scan.lock().unwrap();
             assert_eq!(s.messages.len(), 1);
             assert!(s.messages.contains_key("m-new-1"));
-            assert_eq!(s.seen_older.len(), 2);
+            assert_eq!(s.buckets.len(), 1);
+            assert_eq!(s.seen_older.len(), 3);
         }
 
-        // Summary: day/week have only m-new-1; all has m-old-1 (200 out), m-old-2 (100 out), m-new-1 (300 out).
-        let sum = c.summary(None);
+        // Summary: day has only m-new-1; week has m-mid-1 + m-new-1 (resets_at 4d from now -> week_start 3d ago); all has all 4.
+        let sum = c.summary(Some(at + 4.0 * 86400.0));
         assert_eq!(sum["day"]["messages"], 1);
         assert_eq!(sum["day"]["models"][model]["output"], 300);
-        assert_eq!(sum["week"]["messages"], 1);
-        assert_eq!(sum["all"]["messages"], 3);
-        assert_eq!(sum["all"]["models"][model]["input"], 3500);
-        assert_eq!(sum["all"]["models"][model]["output"], 600);
+        assert_eq!(sum["week"]["messages"], 2);
+        assert_eq!(sum["week"]["models"][model]["output"], 450);
+        assert_eq!(sum["all"]["messages"], 4);
+        assert_eq!(sum["all"]["models"][model]["input"], 4300);
+        assert_eq!(sum["all"]["models"][model]["output"], 750);
 
-        // Windowed sessions returns only recent; all-time sessions includes both old and recent.
+        // Windowed sessions returns recent for last hour, mid for a 5h window around mid_t, and all 3 for all-time.
         let win = c.sessions(at - 3600.0, f64::INFINITY);
         assert_eq!(win.len(), 1);
         assert_eq!(win["s-new"].calls, 1);
         assert_eq!(win["s-new"].output, 300);
 
+        let mid_hour = ((mid_t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS) as f64;
+        let mid_win = c.sessions(mid_hour - 3600.0, mid_hour + 4.0 * 3600.0);
+        assert_eq!(mid_win.len(), 1);
+        assert_eq!(mid_win["s-mid"].calls, 1);
+        assert_eq!(mid_win["s-mid"].output, 150);
+
         let all = c.sessions(0.0, f64::INFINITY);
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 3);
         assert_eq!(all["s-old"].calls, 2);
         assert_eq!(all["s-old"].output, 300);
+        assert_eq!(all["s-mid"].calls, 1);
+        assert_eq!(all["s-mid"].output, 150);
         assert_eq!(all["s-new"].calls, 1);
         assert_eq!(all["s-new"].output, 300);
 
