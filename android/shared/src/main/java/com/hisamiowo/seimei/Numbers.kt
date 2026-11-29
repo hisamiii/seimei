@@ -9,8 +9,8 @@ import java.util.Locale
 val WINDOWS = listOf("five_hour" to "5-hour", "seven_day" to "Weekly")
 private val WINDOW_NAMES = WINDOWS.toMap()
 
-/** Utilization fraction (0.0..1.0) formatted as a percentage with two decimal places. */
-fun pct(u: Double): String = "%.2f%%".format(Locale.US, u * 100.0)
+/** Utilization fraction (0.0..1.0) formatted as a whole-number percentage. */
+fun pct(u: Double): String = "${Math.round(u * 100.0)}%"
 
 /** Usage windows to display, in order: all provider-labeled buckets for Antigravity, or the standard pair plus any labeled window. */
 fun usageWindows(u: JSONObject?): List<Triple<String, String, JSONObject>> {
@@ -57,19 +57,26 @@ private val MODEL_VER_1 = Regex("-(\\d+)$")
 fun modelName(k: String): String = k.removePrefix("claude-").replace(MODEL_VER_2, " $1.$2").replace(MODEL_VER_1, " $1")
     .replaceFirstChar { it.uppercase() }
 
-fun resetText(t: Double): String {
-    val mins = maxOf(0L, Math.round((t * 1000 - System.currentTimeMillis()) / 60000.0))
-    val left = when {
-        mins < 60 -> "$mins min"
-        mins < 2880 -> "${mins / 60} h ${mins % 60} min"
-        else -> "${Math.round(mins / 1440.0)} days"
+/** Compact duration from minutes: 40m, 2h, 1h 52m, 3d. */
+private fun compactMinutes(mins: Long): String = when {
+    mins < 60 -> "${mins}m"
+    mins < 2880 -> {
+        val h = mins / 60
+        val rem = mins % 60
+        if (rem == 0L) "${h}h" else "${h}h ${rem}m"
     }
+    else -> "${Math.round(mins / 1440.0)}d"
+}
+
+fun resetText(t: Double, nowMs: Long = System.currentTimeMillis()): String {
+    val mins = maxOf(0L, Math.round((t * 1000 - nowMs) / 60000.0))
+    val left = compactMinutes(mins)
     val d = Instant.ofEpochMilli((t * 1000).toLong()).atZone(ZoneId.systemDefault())
     val at = if (dayOf(t) == java.time.LocalDate.now()) clock(t) else d.format(DateTimeFormatter.ofPattern("EEE")) + " " + clock(t)
     return "Resets $at, in $left"
 }
 
 fun span(sec: Double): String {
-    val m = Math.round(sec / 60).toInt()
-    return if (sec < 60) "${Math.round(sec)} s" else if (m < 60) "$m min" else "${m / 60} h ${"%02d".format(m % 60)} min"
+    val s = maxOf(0L, Math.round(sec))
+    return if (s < 60) "${s}s" else compactMinutes(Math.round(sec / 60.0))
 }
