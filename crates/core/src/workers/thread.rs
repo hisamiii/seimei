@@ -153,13 +153,21 @@ impl Session {
     pub(super) fn thread_end(&mut self, msg: &ResultMessage) {
         let said = split_title(msg.result.as_deref().unwrap_or("")).1.trim().to_string();
         let text = if said.is_empty() { self.last_text.trim().to_string() } else { said };
-        self.turn_text = false;
         let stopped = std::mem::take(&mut self.stopping);
-        if msg.is_error && !stopped {
-            let why = crate::util::turn_error(if text.is_empty() { &msg.subtype } else { &text });
+        let error = msg.is_error.then(|| crate::util::turn_error(if text.is_empty() { &msg.subtype } else { &text }));
+        self.thread_finish(text, error, stopped);
+    }
+
+    /// Settles a side thread's turn from either the default harness or an ACP agent.
+    pub(super) fn thread_finish(&mut self, text: String, error: Option<String>, stopped: bool) {
+        self.turn_text = false;
+        let failed = error.is_some();
+        if let Some(why) = error
+            && !stopped
+        {
             self.w.add(json!({"type": "system", "level": "error", "text": format!("Turn failed: {why}")}));
         }
-        let answered = !msg.is_error && !stopped && !text.is_empty();
+        let answered = !failed && !stopped && !text.is_empty();
         self.w.set("idle", |r| {
             if answered {
                 r.summary = first_line(&text, 160);
@@ -178,11 +186,45 @@ impl Session {
             return;
         }
         self.idle = None;
+        let was_connected = self.client.is_some() || self.acp.is_some();
         if let Err(e) = self.connect().await {
             let _ = done.send(Err(e));
             return;
         }
         let text = crate::style::with(text, &crate::style::text(self.pool.state()));
+        if self.acp.is_some() {
+            self.thought.clear();
+            self.last_text.clear();
+            self.message.clear();
+            self.stopping = false;
+            self.stop_due = None;
+            let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text.clone() };
+            let sent = match self.acp.as_ref().expect("a session").prompt_text(&prompt) {
+                Ok(()) => Ok(()),
+                Err(_) if was_connected && !self.turn => {
+                    self.close().await;
+                    if let Err(e) = self.connect().await {
+                        let _ = done.send(Err(e));
+                        return;
+                    }
+                    let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text };
+                    self.acp.as_ref().expect("a session").prompt_text(&prompt)
+                }
+                Err(e) => Err(e),
+            };
+            match sent {
+                Ok(()) => {
+                    self.fresh = false;
+                    self.turn = true;
+                    self.aside = Some(done);
+                }
+                Err(e) => {
+                    let _ = done.send(Err(e.to_string()));
+                    self.go_idle();
+                }
+            }
+            return;
+        }
         match self.client.as_ref().expect("a session").query(&text) {
             Ok(()) => self.aside = Some(done),
             Err(e) => {
@@ -241,17 +283,28 @@ impl Pool {
             return Err("a thread starts with a message".into());
         }
         let at = now();
+        let harness = self.thread_harness().map(String::from);
+        let model = match harness.as_deref().and_then(|h| self.agent(h).map(|a| (h, a))) {
+            Some((h, a)) => match (self.thread_model.get(), a.model.as_ref()) {
+                (Some(m), _) if a.models.is_empty() || a.models.iter().any(|x| x == m) => m.clone(),
+                (_, Some(m)) => m.clone(),
+                _ if !a.models.is_empty() => a.models[0].clone(),
+                _ => h.to_string(),
+            },
+            None => crate::plan::get().work.clone(),
+        };
         let rec = Record {
             id: hex(&random_bytes(4)),
             name: thread_name(t.shown.as_deref().unwrap_or(&t.text)),
             task: t.shown.clone().unwrap_or_else(|| t.text.clone()),
             cwd: home().display().to_string(),
-            model: crate::plan::get().work.clone(),
+            model,
             subagents: crate::plan::get().quick.clone(),
             session_id: uuid4(),
             state: "starting".into(),
             created: at,
             updated: at,
+            harness,
             thread: Some(Thread {
                 quote: t.quote.clone(),
                 by: if t.by_seimei { "seimei".into() } else { String::new() },

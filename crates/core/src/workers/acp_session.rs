@@ -13,16 +13,20 @@ impl Session {
             .ok_or(format!("no ACP agent {agent} in config [agents]"))?;
         let r = self.w.rec();
         let (name, started) = (r.name.clone(), r.started);
-        let groups = self.w.granted();
-        let plugins = &self.pool.plugins;
-        let mut http = Map::from_iter([("shikigami".into(), json!({}))]);
-        http.extend(plugins.servers(&name, Some(&self.w.id), Some(&groups)));
-        http.insert("shikigami".into(), Value::Object(plugins.own_server(&name, Some(&self.w.id))));
-        let mut stdio = Map::from_iter([("shikigami".into(), json!({}))]);
-        stdio.extend(plugins.stdio_servers(&name, Some(&self.w.id), Some(&groups)));
-        stdio.insert("shikigami".into(), Value::Object(plugins.own_stdio_server(&name, Some(&self.w.id))));
-        let mcp = acp_servers(stdio);
-        let mcp_http = acp_servers(http);
+        let thread = self.w.is_thread();
+        let (mcp, mcp_http) = if thread {
+            (vec![], vec![])
+        } else {
+            let groups = self.w.granted();
+            let plugins = &self.pool.plugins;
+            let mut http = Map::from_iter([("shikigami".into(), json!({}))]);
+            http.extend(plugins.servers(&name, Some(&self.w.id), Some(&groups)));
+            http.insert("shikigami".into(), Value::Object(plugins.own_server(&name, Some(&self.w.id))));
+            let mut stdio = Map::from_iter([("shikigami".into(), json!({}))]);
+            stdio.extend(plugins.stdio_servers(&name, Some(&self.w.id), Some(&groups)));
+            stdio.insert("shikigami".into(), Value::Object(plugins.own_stdio_server(&name, Some(&self.w.id))));
+            (acp_servers(stdio), acp_servers(http))
+        };
         // ACP sessions share one process per agent config, so their process env stays session-neutral.
         let mut env = self.pool.plugins.env(if a.protocol == "codex" { &name } else { "seimei" });
         env.extend(a.env);
@@ -48,7 +52,9 @@ impl Session {
         let mut c = c.map_err(|e| format!("{agent}: {e}"))?;
         // Its log has the history a loaded session replays.
         c.drain();
-        self.pool.plugins.root(&name, Some(&self.w.id), c.pid());
+        if !thread {
+            self.pool.plugins.root(&name, Some(&self.w.id), c.pid());
+        }
         if !started {
             let sid = c.session_id.clone();
             self.w.edit(|r| {
@@ -103,6 +109,15 @@ impl Session {
         if text.trim().is_empty() {
             return;
         }
+        if self.aside.is_some() {
+            self.message.push_str(&text);
+            self.last_text = self.message.clone();
+            return;
+        }
+        let text = self.w.titled(&text);
+        if text.trim().is_empty() {
+            return;
+        }
         self.w.add(json!({"type": "assistant", "text": text}));
         self.w.doing(json!({"text": first_line(&text, 160)}));
         self.message.push_str(&text);
@@ -112,6 +127,9 @@ impl Session {
     /// Its thought so far, as one update event.
     pub(super) fn flush_thought(&mut self) {
         let text = std::mem::take(&mut self.thought);
+        if self.aside.is_some() {
+            return;
+        }
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -148,20 +166,24 @@ impl Session {
                         let (who, worker, session) = (&r.name, Some(self.w.id.as_str()), &r.session_id);
                         let call = Call { who, worker, session, agent: None, id: &t.id, tool: &tool, input: &input };
                         self.pool.audit.call(call);
-                        let (name, summary) = tool_line(&t);
-                        let mut ev = json!({"type": "tool", "tool_id": t.id, "name": name, "summary": summary});
-                        if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
-                            ev["command"] = json!(cmd);
+                        if self.aside.is_none() {
+                            let (name, summary) = tool_line(&t);
+                            let mut ev = json!({"type": "tool", "tool_id": t.id, "name": name, "summary": summary});
+                            if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
+                                ev["command"] = json!(cmd);
+                            }
+                            self.w.add(ev);
+                            self.w.doing(json!({"name": name, "summary": summary}));
                         }
-                        self.w.add(ev);
-                        self.w.doing(json!({"name": name, "summary": summary}));
                     }
                     Update::ToolCallUpdate(t) if matches!(t.status.as_str(), "completed" | "failed") => {
-                        let text = t.content.join("\n");
-                        self.w.add(json!({"type": "tool_result", "tool_id": t.id, "error": t.status == "failed",
-                            "text": text}));
+                        if self.aside.is_none() {
+                            let text = t.content.join("\n");
+                            self.w.add(json!({"type": "tool_result", "tool_id": t.id, "error": t.status == "failed",
+                                "text": text}));
+                        }
                     }
-                    Update::Plan(entries) => self.plan_steps(&entries),
+                    Update::Plan(entries) if !self.w.is_thread() && self.aside.is_none() => self.plan_steps(&entries),
                     _ => {}
                 }
             }
@@ -237,13 +259,23 @@ impl Session {
             let key = self.pool.harness_key(r.harness.as_deref());
             self.pool.usage.turn(&label, &key, &r.session_id, usage.as_ref(), fresh);
         }
+        if let Some(done) = self.aside.take() {
+            let said = split_title(&self.last_text).1.trim().to_string();
+            let res = match end {
+                Ok(r) if r == "end_turn" => Ok(said),
+                Ok(r) | Err(r) => Err(crate::util::turn_error(if said.is_empty() { &r } else { &said })),
+            };
+            let _ = done.send(res);
+            self.go_idle();
+            return;
+        }
         if self.acp_agy {
             for text in self.pool.usage.check_agy_cache(None, &r.session_id) {
                 self.w.add(json!({"type": "system", "level": "warn", "text": text}));
             }
             self.pool.usage.nudge();
         }
-        let stopped = self.stopping || end.as_deref() == Ok("cancelled");
+        let stopped = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
         if !stopped && end.is_ok() && !self.queued.is_empty() {
             let queued = std::mem::take(&mut self.queued);
             if self.prompt_acp(queued.join("\n\n")).is_ok() {
@@ -252,6 +284,20 @@ impl Session {
             self.queued = queued;
         }
         let unsent = self.drop_queued();
+        if self.w.is_thread() {
+            let text = split_title(&self.last_text).1.trim().to_string();
+            let error = match &end {
+                Ok(reason) if reason == "end_turn" => None,
+                Ok(reason) | Err(reason) => Some(match reason.as_str() {
+                    "max_tokens" => "Ran out of tokens".to_string(),
+                    "max_turn_requests" => "Hit its limit of model requests for a turn".to_string(),
+                    "refusal" => "Refused".to_string(),
+                    r => crate::util::turn_error(if text.is_empty() { r } else { &text }),
+                }),
+            };
+            self.thread_finish(text, error, stopped);
+            return;
+        }
         let text = self.last_text.trim().to_string();
         let state = self.w.state();
         if state == "asking" && !stopped {
@@ -360,10 +406,12 @@ pub fn shaped(t: &acp::ToolCall) -> (String, Value) {
         (c, _) => c,
     };
     let url = s("url").or_else(|| s("Url"));
+    let query = s("query").or_else(|| s("Query"));
     match (kind, command, path) {
         ("execute", Some(c), _) => ("Bash".into(), json!({"command": c})),
         ("edit" | "delete" | "move", _, Some(p)) => ("Write".into(), json!({"file_path": p})),
         ("read" | "search", _, Some(p)) => ("Read".into(), json!({"file_path": p})),
+        ("search", _, None) if query.is_some() => ("WebSearch".into(), raw),
         ("fetch", _, _) if url.is_some() => ("WebFetch".into(), json!({"url": url})),
         (kind, _, _) => (if kind.is_empty() { "tool".into() } else { kind.into() }, raw),
     }
@@ -389,7 +437,9 @@ struct AcpSide {
 impl acp::Handler for AcpSide {
     /// Registers the subprocess PID immediately so stdio MCP calls during initialization pass process verification.
     fn spawned(&self, pid: u32) {
-        self.w.pool().plugins.root(&self.w.name(), Some(&self.w.id), Some(pid));
+        if !self.w.is_thread() {
+            self.w.pool().plugins.root(&self.w.name(), Some(&self.w.id), Some(pid));
+        }
     }
 
     fn permission(&self, req: acp::PermissionRequest) -> BoxFuture<acp::Outcome> {
@@ -402,6 +452,16 @@ impl acp::Handler for AcpSide {
             let Some(allow) = pick("allow_once") else { return reject };
             let (tool, input) = shaped(&req.tool);
             let r = w.rec();
+            if w.is_thread() {
+                return match acp_thread_mode(&tool, &input, Path::new(&r.cwd), &pool.denied()) {
+                    Mode::Allow => acp::Outcome::Selected(allow),
+                    Mode::Deny(why) => {
+                        w.add(json!({"type": "system", "text": format!("Refused {tool} without a card: {why}.")}));
+                        reject
+                    }
+                    Mode::Card => reject,
+                };
+            }
             let mode = w.mode();
             let own = [vec!["mcp__shikigami".into()], pool.plugins.allowed(Some(&w.granted()))].concat();
             match acp_mode(&mode, &tool, &own) {
@@ -473,6 +533,78 @@ pub fn acp_mode(mode: &str, tool: &str, own: &[String]) -> Mode {
     }
 }
 
+/// Normalizes `.` and `..` in an absolute path without requiring it to exist on disk.
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether a path matches any entry in `[approvals] deny_paths` (file or trailing-slash folder).
+fn matches_denied(candidate: &Path, denied: &[String]) -> bool {
+    let s = candidate.to_string_lossy();
+    denied.iter().any(|d| {
+        if let Some(dir) = d.strip_suffix('/') {
+            s == dir || s.starts_with(d)
+        } else {
+            s == d.as_str()
+        }
+    })
+}
+
+/// Whether an ACP tool call's input targets any path in `[approvals] deny_paths`.
+fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
+    if denied.is_empty() {
+        return false;
+    }
+    const KEYS: [&str; 9] = [
+        "file_path",
+        "path",
+        "abs_path",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "SearchPath",
+        "SearchDirectory",
+        "DirectoryPath",
+    ];
+    for key in KEYS {
+        let Some(raw) = input[key].as_str().filter(|s| !s.is_empty()) else { continue };
+        let expanded = PathBuf::from(crate::paths::expand(raw));
+        let full = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
+        let clean = lexical_clean(&full);
+        if matches_denied(&clean, denied) {
+            return true;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&clean)
+            && matches_denied(&canon, denied)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Side-thread permission check for ACP agents: look-up tools only, denied paths blocked, never a card.
+pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String]) -> Mode {
+    if !THREAD_TOOLS.contains(&tool) {
+        return Mode::Deny("side threads are read-only".into());
+    }
+    if path_denied(input, cwd, denied) {
+        return Mode::Deny("that path is denied".into());
+    }
+    Mode::Allow
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +645,33 @@ mod tests {
         };
         assert_eq!(shaped(&edit), ("Write".into(), json!({"file_path": "/tmp/a.rs"})));
         assert_eq!(acp_mode("acceptEdits", "Write", &own), Mode::Allow);
+
+        let search = acp::ToolCall {
+            id: "c4".into(),
+            name: "search_web".into(),
+            title: "Search".into(),
+            kind: "search".into(),
+            input: Some(json!({"query": "rust async"})),
+            ..acp::ToolCall::default()
+        };
+        assert_eq!(shaped(&search), ("WebSearch".into(), json!({"query": "rust async"})));
+    }
+
+    #[test]
+    fn acp_thread_mode_allows_lookups_and_blocks_writes_and_denied_paths() {
+        let denied = vec!["/srv/auth.json".to_string(), "/srv/signing/".to_string()];
+        let cwd = Path::new("/srv");
+        assert_eq!(acp_thread_mode("Read", &json!({"file_path": "/etc/hostname"}), cwd, &denied), Mode::Allow);
+        assert_eq!(acp_thread_mode("WebSearch", &json!({"query": "rust"}), cwd, &denied), Mode::Allow);
+        assert_eq!(acp_thread_mode("WebFetch", &json!({"url": "https://example.com"}), cwd, &denied), Mode::Allow);
+        assert!(matches!(acp_thread_mode("Bash", &json!({"command": "ls"}), cwd, &denied), Mode::Deny(_)));
+        assert!(matches!(acp_thread_mode("Write", &json!({"file_path": "/tmp/x"}), cwd, &denied), Mode::Deny(_)));
+        assert!(matches!(acp_thread_mode("Read", &json!({"file_path": "/srv/auth.json"}), cwd, &denied), Mode::Deny(_)));
+        assert!(matches!(acp_thread_mode("Read", &json!({"file_path": "auth.json"}), cwd, &denied), Mode::Deny(_)));
+        assert!(matches!(
+            acp_thread_mode("Grep", &json!({"SearchPath": "/srv/sub/../signing/key.pem"}), cwd, &denied),
+            Mode::Deny(_)
+        ));
     }
 
     #[test]

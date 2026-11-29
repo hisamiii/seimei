@@ -196,6 +196,12 @@ impl App {
             plugins,
         };
         let pool = Pool::new(state, &shikigami, &disp.about, parts)?;
+        if disp.harness.starts_with("acp:") {
+            let _ = pool.thread_harness.set(disp.harness.clone());
+        }
+        if let Some(m) = &disp.explicit_model {
+            let _ = pool.thread_model.set(m.clone());
+        }
         let (files, uploads) = (pool.files.clone(), pool.uploads.clone());
         let p = pool.clone();
         let _ = audit.tell.set(Box::new(move |w, line, urgent, key| p.tell(w, line, urgent, key)));

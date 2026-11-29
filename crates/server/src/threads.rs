@@ -195,11 +195,19 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
     let contexts = seimei_core::plan::get().contexts();
     let context = if contexts.contains(&"256k") { "256k" } else { contexts[0] };
     let name = Some(as_text(&b["name"])).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| w.name());
+    let harness = w.rec().harness.clone().or_else(|| app.pool.default_harness().map(String::from));
+    let model = match harness.as_deref().and_then(|h| app.pool.agent(h)) {
+        Some(a) => {
+            let v = as_text(&b["model"]);
+            if !a.models.is_empty() && a.models.iter().any(|m| m == &v) { v } else { String::new() }
+        }
+        None => pick("model", &MODELS, &w.rec().model),
+    };
     let s = Summon {
         name,
         task: as_text(&b["task"]),
         cwd: as_text(&b["cwd"]),
-        model: pick("model", &MODELS, &w.rec().model),
+        model,
         effort: Some(pick("effort", &EFFORTS, "high")),
         context: context.into(),
         subagents: String::new(),
@@ -207,7 +215,7 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
         link: None,
         tools: vec![],
         mode: None,
-        harness: None,
+        harness: w.rec().harness.clone(),
         worktree: None,
     };
     match app.pool.thread_to_shikigami(&w, s).await {
