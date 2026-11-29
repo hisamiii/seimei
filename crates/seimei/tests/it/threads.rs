@@ -1,12 +1,13 @@
 //! Side threads on the fake agent CLI, wired as the server wires them: a thread from a chat message, its title, unread, its summary, sending it to seimei, archive, the dispatcher's threads tool and offer, a shikigami made from it, and a restart.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use seimei_core::workers::{NewThread, Quote, Summon, Worker};
+use seimei_core::workers::{Agent, NewThread, Quote, Summon, Worker};
 use serde_json::{Map, Value, json};
 
-use crate::dispatcher::{after, app, turn, until};
+use crate::dispatcher::{after, app, app_on, turn, until};
 
 fn log(w: &Worker) -> Vec<Value> {
     w.log.after(0).iter().map(|e| (**e).clone()).collect()
@@ -171,4 +172,100 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     assert_eq!((again.name(), again.state()), ("fake topic".to_string(), "idle".to_string()));
     assert_eq!(second.pool.threads().len(), 2);
     assert!(second.pool.all().iter().all(|x| !x.is_thread()));
+}
+
+#[test]
+fn acp_threads_on_the_fake_agent() {
+    let base = std::env::temp_dir().join(format!("seimei-threads-acp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut env = crate::env::Env::lock();
+    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    env.set("SEIMEI_BATCH", "0.2");
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_acp(state, work.canonicalize().unwrap(), fake));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let denied = state.join("auth.json");
+    let make = || {
+        let app = app_on(&state, &work, "harness = \"acp:fake\"");
+        let agent = Agent {
+            command: root.join("tests/fakes/acp.py").display().to_string(),
+            args: vec![],
+            env: vec![
+                ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+                ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+            ],
+            protocol: "acp".into(),
+            model: Some("agent-default".into()),
+            models: vec!["agent-default".into(), "opus".into()],
+        };
+        app.pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
+        app.pool.deny_paths.set(vec![denied.display().to_string()]).unwrap();
+        app
+    };
+
+    let first = make();
+    let pool = first.pool.clone();
+
+    // Picks the dispatcher's ACP harness and model, strips the leading title line, and renames the thread.
+    let t = NewThread { text: "!say title: acp tangent\\nfound the answer".into(), ..NewThread::default() };
+    let w = pool.start_thread(t).await.unwrap();
+    assert!(idle(&w).await);
+    assert_eq!(w.rec().harness.as_deref(), Some("acp:fake"));
+    assert_eq!(w.rec().model, "opus");
+    assert_eq!(w.name(), "acp tangent");
+    let last = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
+    assert_eq!(last["text"], "found the answer");
+
+    // No MCP servers are attached to a side thread.
+    pool.thread_say(&w, "!mcp", None, vec![], false, Map::new()).await.unwrap();
+    assert!(idle(&w).await);
+    let mcp = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
+    assert_eq!(mcp["text"], "[]");
+
+    // Commands are denied without a card; reads are allowed except on denied paths.
+    pool.thread_say(&w, "!tool ls", None, vec![], false, Map::new()).await.unwrap();
+    assert!(idle(&w).await);
+    assert!(log(&w).iter().any(|e| e["type"] == "system" && e["text"].as_str().unwrap_or("").contains("Refused Bash")));
+    assert!(first.events.after(0).iter().all(|e| e["type"] != "approval"));
+
+    pool.thread_say(&w, "!dshcall read_file {\"Path\": \"/etc/hostname\"}", None, vec![], false, Map::new())
+        .await
+        .unwrap();
+    assert!(idle(&w).await);
+    let read_ok = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
+    assert!(read_ok["text"].as_str().unwrap_or("").starts_with("Ran it"), "{read_ok}");
+
+    let secret = format!("!dshcall read_file {{\"Path\": \"{}\"}}", denied.display());
+    pool.thread_say(&w, &secret, None, vec![], false, Map::new()).await.unwrap();
+    assert!(idle(&w).await);
+    let read_no = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
+    assert!(read_no["text"].as_str().unwrap_or("").starts_with("Did not run it"), "{read_no}");
+
+    // Quiet summary returns the answer without leaving events in the thread's log.
+    let before = log(&w).len();
+    let summary = pool.thread_summary(&w).await.unwrap();
+    assert!(summary.contains("The user sends this thread"), "{summary}");
+    assert!(idle(&w).await);
+    assert_eq!(log(&w).len(), before);
+
+    // Restart keeps the ACP thread record, harness, and model.
+    pool.close_all().await;
+    pool.acp.close_all().await;
+    drop(first);
+    let second = make();
+    let again = second.pool.thread(&w.id).unwrap();
+    assert_eq!(again.name(), "acp tangent");
+    assert_eq!(again.rec().harness.as_deref(), Some("acp:fake"));
+    assert_eq!(again.rec().model, "opus");
 }

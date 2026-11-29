@@ -21,7 +21,7 @@ POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer to
 
 The dispatcher and every shikigami run as the user, with Bash, in the permission mode set in config. The harness's own permissions decide each tool call, and its permission prompts become cards in every mode except bypass.
 
-A side thread can only look things up: web search, web fetch, Read, Grep and Glob, in Claude Code's dontAsk mode with no MCP servers. Every other tool is denied without a card, and the denied paths apply to it too.
+A side thread can only look things up: web search, web fetch, Read, Grep and Glob, with no MCP servers. Claude Code runs in dontAsk mode and ACP agents enforce the same read-only policy. Every other tool and every denied path is refused without a card.
 
 ### Denied paths
 

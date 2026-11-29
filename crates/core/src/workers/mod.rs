@@ -1804,6 +1804,9 @@ pub struct Pool {
     pub agents: OnceLock<BTreeMap<String, Agent>>,
     /// The default harness for shikigami when summon names none (config [workers] harness), set once at startup.
     pub default_harness: OnceLock<String>,
+    /// The dispatcher's ACP harness and explicit model, for side threads; set once at startup.
+    pub thread_harness: OnceLock<String>,
+    pub thread_model: OnceLock<String>,
     /// The paths no agent may read or edit (config [approvals] deny_paths), set once at startup.
     pub deny_paths: OnceLock<Vec<String>>,
     batch: Mutex<Batch>,
@@ -1851,6 +1854,8 @@ impl Pool {
                 acp: Arc::new(acp::Pool::new().with_cwd(home())),
                 agents: OnceLock::new(),
                 default_harness: OnceLock::new(),
+                thread_harness: OnceLock::new(),
+                thread_model: OnceLock::new(),
                 deny_paths: OnceLock::new(),
                 batch: Mutex::new(vec![]),
                 flushing: AtomicBool::new(false),
@@ -1877,6 +1882,16 @@ impl Pool {
     /// The configured default shikigami harness (an acp:<name> entry), or None for the default harness.
     pub fn default_harness(&self) -> Option<&str> {
         self.default_harness.get().map(String::as_str).filter(|h| h.starts_with("acp:"))
+    }
+
+    /// The ACP harness side threads run on: the dispatcher's when it is an ACP agent, else the workers' default.
+    pub fn thread_harness(&self) -> Option<&str> {
+        self.thread_harness
+            .get()
+            .map(String::as_str)
+            .filter(|h| h.starts_with("acp:"))
+            .or_else(|| self.default_harness())
+            .filter(|h| self.agent(h).is_some())
     }
 
     /// A harness setting's key in usage.json (see `usage::harness_key`).

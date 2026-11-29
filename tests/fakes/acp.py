@@ -217,6 +217,8 @@ def turn(sid: str, text: str, req_id: int) -> str:
         say(sid, f"mode {sessions[sid]['mode']}")
     elif cmd == "!cwd":
         say(sid, sessions[sid]["cwd"])
+    elif cmd == "!say":
+        say(sid, rest.replace("\\n", "\n"))
     else:
         say(sid, f"You said: {text}")
     return "end_turn"
