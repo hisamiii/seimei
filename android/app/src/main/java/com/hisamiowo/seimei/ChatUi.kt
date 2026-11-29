@@ -644,7 +644,8 @@ fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
 @Composable
 fun Md(src: String, size: Int = 16, color: Color = MaterialTheme.colorScheme.onSurface, select: Boolean = true) {
     val colors = MdColors(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.surfaceContainerHigh)
-    val blocks = remember(src, colors) { Markdown(colors).parse(src) }
+    val stream = remember(colors) { MdStream(Markdown(colors)) }
+    val blocks = remember(src, stream) { stream.parse(src) }
     if (select) SelectionContainer { Blocks(blocks, size, color) } else Blocks(blocks, size, color)
 }
 

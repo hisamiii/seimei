@@ -14,6 +14,7 @@ import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.UserNotAuthenticatedException
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.runtime.getValue
@@ -39,6 +40,8 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.security.GeneralSecurityException
+import java.security.ProviderException
 import java.util.Base64
 
 enum class Phase { Pair, Locked, Ready }
@@ -347,11 +350,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         viewModelScope.launch {
             api = Api(server)
             try {
-                val fp = canFingerprint(activity)
-                if (!fp && !BuildConfig.TEST_KEY) {
-                    authError = "Set up a fingerprint on this phone first (Settings, Security)"
-                    return@launch
-                }
+                val guard = keyGuard(activity)
                 forgetConversations()
                 val claimCode = if (password.isEmpty()) code else {
                     try {
@@ -364,10 +363,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     }
                     api.postAsPage("api/devices/pair").getString("code")
                 }
-                val pub = withContext(Dispatchers.Default) { DeviceKey.create(fp) }
+                val pub = withContext(Dispatchers.Default) { DeviceKey.create(guard) }
                 val r = api.post("api/devices/claim", JSONObject().put("code", claimCode).put("name", name.trim()).put("public_key", pub))
                 prefs.server = server
-                prefs.keyAuth = fp
+                prefs.keyGuard = guard
                 prefs.device = r.getString("device")
                 api.endPageSession()
                 phase = Phase.Locked
@@ -387,6 +386,12 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             } catch (e: IOException) {
                 DeviceKey.delete()
                 authError = "Couldn't reach ${server.substringAfter("://")}"
+            } catch (e: GeneralSecurityException) {
+                DeviceKey.delete()
+                authError = "This phone's keystore couldn't make the key (${e.message})"
+            } catch (e: ProviderException) {
+                DeviceKey.delete()
+                authError = "This phone's keystore couldn't make the key (${e.message})"
             } finally {
                 withContext(NonCancellable) { api.endPageSession() }
                 authBusy = false
@@ -407,21 +412,31 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     if (e.code == 401) return@launch unpaired("This phone was unpaired on the server. Pair it again with a new code.")
                     throw e
                 }
-                val signer = try {
-                    DeviceKey.signer()
-                } catch (e: KeyPermanentlyInvalidatedException) {
-                    return@launch unpaired("A fingerprint was added or removed on this phone, so it needs pairing again")
-                }
-                val ready = if (prefs.keyAuth) {
-                    when (val u = fingerprint(activity, signer)) {
-                        is Unlock.Ok -> u.signer
-                        Unlock.Cancelled -> return@launch
-                        is Unlock.Failed -> {
-                            authError = u.why
-                            return@launch
+                val guard = prefs.keyGuard
+                val unlocked = try {
+                    when (guard) {
+                        KeyGuard.Fingerprint -> fingerprint(activity, DeviceKey.signer())
+                        KeyGuard.ScreenLock -> {
+                            // Before the prompt, so a removed screen lock leads to pairing again, not to a prompt that cannot work.
+                            try {
+                                DeviceKey.signer()
+                            } catch (e: UserNotAuthenticatedException) {
+                            }
+                            screenLock(activity)
                         }
+                        KeyGuard.Open -> Unlock.Ok(DeviceKey.signer())
                     }
-                } else signer
+                } catch (e: KeyPermanentlyInvalidatedException) {
+                    return@launch unpaired(guard.invalidated)
+                }
+                val ready = when (unlocked) {
+                    is Unlock.Ok -> unlocked.signer
+                    Unlock.Cancelled -> return@launch
+                    is Unlock.Failed -> {
+                        authError = unlocked.why
+                        return@launch
+                    }
+                }
                 val sig = DeviceKey.sign(ready, nonce)
                 val r = api.post("api/devices/login", JSONObject().put("device", device).put("nonce", nonce).put("signature", sig))
                 api.token = r.getString("token")
@@ -435,6 +450,8 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 authError = "Login failed (${e.code})"
             } catch (e: IOException) {
                 authError = "Couldn't reach the server"
+            } catch (e: GeneralSecurityException) {
+                authError = "The key of this phone didn't sign (${e.message})"
             } finally {
                 authBusy = false
             }
@@ -529,10 +546,15 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         viewModelScope.launch(Dispatchers.IO) { store.clear() }
     }
 
-    /** Menu, then Log out: the app locks; the fingerprint or the password lets the user back in. */
-    fun logOut() = lock()
+    /** Logged out from the menu: the lock screen waits for a tap, even for a key that nothing guards. */
+    var loggedOut by mutableStateOf(false)
+        private set
 
-    private fun lock() {
+    /** Menu, then Log out: the app locks; the device key or the password lets the user back in. */
+    fun logOut() = lock(byHand = true)
+
+    private fun lock(byHand: Boolean = false) {
+        loggedOut = byHand
         stream?.cancel()
         api.closeStream()
         api.token = null
@@ -576,7 +598,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         installAllowed = Updater.canInstall(getApplication())
         if (phase != Phase.Ready) return
         if (System.currentTimeMillis() - lastCheck > 60_000) checkUpdate()
-        // Back after a while away: ask for the fingerprint again.
+        // Back after a while away: lock again.
         if (backgroundSince > 0 && System.currentTimeMillis() - backgroundSince > LOCK_AFTER) return lock()
         connect()
         sendSeed()
@@ -1677,7 +1699,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     // ---------- sharing from other apps ----------
 
-    /** What another app shared, held until the fingerprint unlock when the app was locked. */
+    /** What another app shared, held until the unlock when the app was locked. */
     private var pendingShare: Shared? = null
 
     /** Shared text joins the draft and shared files the attachments; nothing goes out until the user taps Send. */

@@ -328,6 +328,16 @@ class MarkdownTest {
         assertEquals(listOf("1", "2"), t.rows[0].map { it.text })
     }
 
+    @Test fun streamMatchesWholeParse() {
+        // Every prefix, as a reply streams in char by char: lists over blank lines, a table under a paragraph, an open fence, CRLF.
+        val doc = "# Plan\r\n\nintro **bold** and a | pipe\n|---|---|\n| 1 | 2 |\n\n- one\n\n  more of one\n- two\n  1. sub\n\n" +
+            "after the list\n> quote\n> on\n\n```kotlin\nval x = 1\n\nval y = 2\n```\n---\nsee [docs](https://x.org/a) *end*\n\n- a\n\n- b\n\ntext\na | b\n|-x is no table\n"
+        val stream = MdStream(md)
+        for (n in 0..doc.length) assertEquals("prefix $n", md.parse(doc.take(n)), stream.parse(doc.take(n)))
+        // A new text that does not extend the old one starts over.
+        assertEquals(md.parse("other\n\n- x"), stream.parse("other\n\n- x"))
+    }
+
     @Test fun inlineLinks() {
         val s = md.inline("see [the docs](https://x.org/a) or https://y.org/b. and snake_case_name, 2*3*4")
         assertEquals("see the docs or https://y.org/b. and snake_case_name, 2*3*4", s.text)

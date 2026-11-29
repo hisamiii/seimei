@@ -385,7 +385,7 @@ private fun Buttons(vm: Model, text: String, target: String, mic: () -> Unit, on
     val d = vm.dictation
     Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
         if (vm.asrOn) Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-            if (d.state == Dictation.State.TRANSCRIBING && d.target == target) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            if (d.state == Dictation.State.TRANSCRIBING && d.target == target && !ambient()) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
             else Box(Modifier.size(24.dp).clip(CircleShape).clickable(enabled = d.state == Dictation.State.IDLE, onClick = mic)
                 .semantics { contentDescription = "Dictate" }, contentAlignment = Alignment.Center) { Ico(Icons.mic, 18.dp, t.text3) }
         }

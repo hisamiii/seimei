@@ -89,12 +89,21 @@ class Page(val kind: String, val id: String) {
     internal var last = 0L
     internal var poll: Job? = null
     internal val poke = Channel<Unit>(Channel.CONFLATED)
+    // Events drawn into chat since it was last drawn anew from raw.
+    private var drawn = 0
 
     fun take(evs: List<JSONObject>, reset: Boolean) {
         val fresh = if (reset) evs else Store.fresh(raw, evs)
-        if (reset) chat = Chat()
         raw = (if (reset) fresh else raw + fresh).takeLast(Store.PAGE_KEEP)
-        fresh.forEach(chat::add)
+        // The rows stay bounded on a long session: past the cap they are drawn anew from the events raw keeps.
+        if (reset || drawn + fresh.size > DRAWN_MAX) {
+            chat = Chat()
+            raw.forEach(chat::add)
+            drawn = raw.size
+        } else {
+            fresh.forEach(chat::add)
+            drawn += fresh.size
+        }
         for (e in fresh) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
         for (e in fresh) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
         items = chat.items.toList()
@@ -102,6 +111,11 @@ class Page(val kind: String, val id: String) {
 }
 
 enum class Phase { Pair, Ready }
+
+// The most events the chat and a page draw before they drop the oldest and draw the rest anew.
+// It bounds the watch's memory on a long session, and costs a redraw only once per a few hundred events.
+private const val EVENTS_MAX = Store.CHAT_KEEP * 2
+private const val DRAWN_MAX = Store.PAGE_KEEP * 3 / 2
 
 class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
     val prefs = Prefs(app)
@@ -433,8 +447,14 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
             if (type == "assistant") live = ""
             if (type == "user" && ev.str("cid").isNotEmpty()) pending.removeAll { it.cid == ev.str("cid") }
             events.add(ev)
-            route(ev)
-            publish()
+            if (events.size > EVENTS_MAX) {
+                // What a restart would show: the events saved for the next start.
+                events = ArrayList(events.takeLast(Store.CHAT_KEEP))
+                rebuild()
+            } else {
+                route(ev)
+                publish()
+            }
             if (type == "approval_done") Notify.settled(getApplication(), ev.str("aid"))
             saveChat()
             return

@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -26,6 +28,8 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.wear.compose.foundation.BasicSwipeToDismissBox
 import androidx.wear.compose.foundation.rememberSwipeToDismissBoxState
 import androidx.wear.compose.foundation.CurvedTextStyle
+import androidx.wear.compose.foundation.LocalAmbientModeManager
+import androidx.wear.compose.foundation.rememberAmbientModeManager
 import androidx.wear.compose.material3.TimeText
 import androidx.wear.compose.material3.timeTextCurvedText
 import kotlinx.coroutines.delay
@@ -45,15 +49,19 @@ class MainActivity : ComponentActivity() {
         })
         take(intent)
         setContent {
-            WearTheme(vm.theme) {
-                val t = LocalT.current
-                Box(Modifier.fillMaxSize().background(t.surface)) {
-                    if (vm.phase == Phase.Pair) PairScreen(vm) else Nav(vm)
-                    TimeText(contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 6.dp)) { time ->
-                        timeTextCurvedText(time, CurvedTextStyle(color = t.text2, fontSize = SMALL, fontWeight = FontWeight.Medium, fontFamily = Sans))
+            // Watching ambient mode makes the app own its look there: it stays on screen, dimmed and without animations.
+            CompositionLocalProvider(LocalAmbientModeManager provides rememberAmbientModeManager()) {
+                WearTheme(vm.theme) {
+                    val t = LocalT.current
+                    Box(Modifier.fillMaxSize().background(t.surface)) {
+                        if (vm.phase == Phase.Pair) PairScreen(vm) else Nav(vm)
+                        TimeText(contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 6.dp)) { time ->
+                            timeTextCurvedText(time, CurvedTextStyle(color = t.text2, fontSize = SMALL, fontWeight = FontWeight.Medium, fontFamily = Sans))
+                        }
+                        if (vm.phase == Phase.Ready) Rim(vm, usageArc = vm.stack.last() != Screen.Usage)
+                        Snack(vm)
+                        if (ambient()) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .5f)))
                     }
-                    if (vm.phase == Phase.Ready) Rim(vm, usageArc = vm.stack.last() != Screen.Usage)
-                    Snack(vm)
                 }
             }
         }
