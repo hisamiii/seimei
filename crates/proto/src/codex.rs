@@ -111,10 +111,19 @@ async fn open(c: &mut Client, opts: &Options, turn: &Turn) -> Result<(), Error> 
     c.rpc.send(json!({"jsonrpc": "2.0", "method": "initialized"}))?;
     let mut config = Map::new();
     for m in &opts.mcp_servers {
-        let env: Map<String, Value> = m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-        let server =
-            json!({"command": m.command, "args": m.args, "env": env, "default_tools_approval_mode": "approve"});
-        config.insert(format!("mcp_servers.{}", m.name), server);
+        match m {
+            crate::acp::McpServer::Stdio { name, command, args, env } => {
+                let env: Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                let server =
+                    json!({"command": command, "args": args, "env": env, "default_tools_approval_mode": "approve"});
+                config.insert(format!("mcp_servers.{name}"), server);
+            }
+            crate::acp::McpServer::Http { name, url, headers } => {
+                let headers: Map<String, Value> = headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                let server = json!({"url": url, "http_headers": headers, "default_tools_approval_mode": "approve"});
+                config.insert(format!("mcp_servers.{name}"), server);
+            }
+        }
     }
     let mut params = json!({"cwd": opts.cwd, "approvalPolicy": "untrusted", "config": config});
     if let Some(i) = &opts.instructions {

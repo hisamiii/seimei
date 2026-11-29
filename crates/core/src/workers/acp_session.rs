@@ -15,10 +15,14 @@ impl Session {
         let (name, started) = (r.name.clone(), r.started);
         let groups = self.w.granted();
         let plugins = &self.pool.plugins;
-        let mut servers = Map::from_iter([("shikigami".into(), json!({}))]);
-        servers.extend(plugins.servers(&name, Some(&self.w.id), Some(&groups)));
-        servers.insert("shikigami".into(), Value::Object(plugins.own_server(&name, Some(&self.w.id))));
-        let mcp = acp_servers(servers);
+        let mut http = Map::from_iter([("shikigami".into(), json!({}))]);
+        http.extend(plugins.servers(&name, Some(&self.w.id), Some(&groups)));
+        http.insert("shikigami".into(), Value::Object(plugins.own_server(&name, Some(&self.w.id))));
+        let mut stdio = Map::from_iter([("shikigami".into(), json!({}))]);
+        stdio.extend(plugins.stdio_servers(&name, Some(&self.w.id), Some(&groups)));
+        stdio.insert("shikigami".into(), Value::Object(plugins.own_stdio_server(&name, Some(&self.w.id))));
+        let mcp = acp_servers(stdio);
+        let mcp_http = acp_servers(http);
         let mut env = self.pool.plugins.env(&name);
         env.extend(a.env);
         let is_agy = crate::agy::is_binary(Path::new(&a.command));
@@ -30,6 +34,7 @@ impl Session {
             env,
             env_remove: vec![],
             mcp_servers: mcp,
+            mcp_http_servers: mcp_http,
             load: started.then(|| r.session_id.clone()),
             model,
             instructions: None,
@@ -225,18 +230,23 @@ impl Session {
     }
 }
 
-/// The granted plugins as an ACP agent takes them: stdio servers only (an agent need not speak HTTP MCP).
+/// The granted plugins as an ACP agent takes them: stdio or Streamable HTTP servers.
 pub(crate) fn acp_servers(servers: Map<String, Value>) -> Vec<acp::McpServer> {
     let strs = |v: &Value| -> Vec<String> {
         v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
     };
+    let pairs = |v: &Value| -> Vec<(String, String)> {
+        (v.as_object().into_iter().flatten())
+            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+            .collect()
+    };
     (servers.into_iter())
         .filter_map(|(name, e)| {
+            if let Some(url) = e["url"].as_str() {
+                return Some(acp::McpServer::Http { name, url: url.to_string(), headers: pairs(&e["headers"]) });
+            }
             let command = e["command"].as_str()?.to_string();
-            let env = (e["env"].as_object().into_iter().flatten())
-                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                .collect();
-            Some(acp::McpServer { name, command, args: strs(&e["args"]), env })
+            Some(acp::McpServer::Stdio { name, command, args: strs(&e["args"]), env: pairs(&e["env"]) })
         })
         .collect()
 }

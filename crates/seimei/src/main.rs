@@ -447,6 +447,12 @@ fn main() {
     let about = cfg.host.about.as_str();
     let disp = dispatcher::Config::new(&disp, &configured(&cfg.approvals, "dispatcher"), about, a.dev);
     let (disp_harness, disp_model) = (disp.harness.clone(), disp.model.clone());
+    let plugins = Arc::new(Plugins::load(&cfg.plugins, &state, &BUILTINS).about(about));
+    if let Some(l) = &listener
+        && let Ok(addr) = l.local_addr()
+    {
+        plugins.set_http_base(format!("http://127.0.0.1:{}", addr.port()));
+    }
     let setup = seimei_server::Setup {
         events: events.clone(),
         auth,
@@ -459,7 +465,7 @@ fn main() {
         terminal: cfg.sessions.terminal.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| {
             setup::terminal_default(std::env::var("TERMINAL").ok().as_deref(), setup::on_path).into()
         }),
-        plugins: Arc::new(Plugins::load(&cfg.plugins, &state, &BUILTINS).about(about)),
+        plugins,
         asr: Some(seimei_core::asr::Asr::new(seimei_core::asr::Config::from_toml(cfg.asr.as_ref()), &state)),
         voice: seimei_core::voice::Config::from_toml(cfg.voice.as_ref()),
     };
