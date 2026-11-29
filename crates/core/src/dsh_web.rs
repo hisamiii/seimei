@@ -388,7 +388,13 @@ fn page_events(evs: &[Value]) -> Vec<Value> {
             }
             "tool/call" => {
                 let id = as_text(&d["callId"]);
-                out.push(json!({"id": id, "type": "tool", "name": d["name"], "tool_id": id, "summary": summary(&input(e)), "t": t}));
+                let inp = input(e);
+                let sum = summary(&inp);
+                let mut ev = json!({"id": id, "type": "tool", "name": d["name"], "tool_id": id, "summary": sum, "t": t});
+                if let Some(cmd) = crate::transcripts::full_command(&inp, &sum) {
+                    ev["command"] = json!(cmd);
+                }
+                out.push(ev);
             }
             "tool/result" => {
                 let (id, text) = (as_text(&d["message"]["toolCallId"]), text_parts(&d["message"]["content"]));
@@ -684,7 +690,8 @@ mod tests {
             ev(6, "turn/end", json!({"reason": {"kind": "completed"}})),
             ev(7, "turn/end", json!({"reason": {"kind": "error", "error": {"message": "400"}}})),
         ];
-        let kinds: Vec<(String, String)> = page_events(&evs)
+        let rendered = page_events(&evs);
+        let kinds: Vec<(String, String)> = rendered
             .iter()
             .map(|e| (as_text(&e["type"]), as_text(e.get("text").unwrap_or(&e["summary"]))))
             .collect();
@@ -697,6 +704,14 @@ mod tests {
             ("system", "Failed: 400"),
         ];
         assert_eq!(kinds, want.map(|(a, b)| (a.to_string(), b.to_string())));
+        // Short single-line command omits the command field; multi-line keeps the full script.
+        assert!(rendered[3].get("command").is_none());
+        let multi = page_events(&[ev(
+            8,
+            "tool/call",
+            json!({"callId": "c2", "name": "bash", "arguments": "{\"command\":\"cd /tmp\\nls -la\"}"}),
+        )]);
+        assert_eq!((multi[0]["summary"].as_str(), multi[0]["command"].as_str()), (Some("cd /tmp"), Some("cd /tmp\nls -la")));
         let b = brief(&evs[..4]);
         assert_eq!(
             (b["line"].as_str(), b["doing"]["tool"].as_str(), b["doing"]["since"].as_f64()),

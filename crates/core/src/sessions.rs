@@ -778,8 +778,13 @@ pub fn timeline(path: &Path, start: Option<u64>, events: usize) -> Value {
             } else if b["type"] == "tool_use" {
                 let inp = input_of(b);
                 let id = b["id"].as_str().map_or_else(|| format!("{uid}:{i}"), String::from);
-                out.push(json!({"id": id, "type": "tool", "name": b["name"], "tool_id": b["id"],
-                    "summary": summary(&inp), "t": t}));
+                let sum = summary(&inp);
+                let mut ev = json!({"id": id, "type": "tool", "name": b["name"], "tool_id": b["id"],
+                    "summary": sum, "t": t});
+                if let Some(cmd) = transcripts::full_command(&inp, &sum) {
+                    ev["command"] = json!(cmd);
+                }
+                out.push(ev);
             }
         }
     }
@@ -1673,5 +1678,26 @@ mod tests {
         next_ask[0]["ask_detail"]["tool_id"] = json!("t2");
         assert_ne!(list_sig(&base), list_sig(&renamed_sid));
         assert_ne!(list_sig(&base), list_sig(&next_ask));
+    }
+
+    #[test]
+    fn timeline_attaches_full_command_only_when_it_differs_from_summary() {
+        let dir = std::env::temp_dir().join(format!("seimei-tl-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let rows = [
+            json!({"type": "assistant", "uuid": "u1", "timestamp": "2026-11-28T12:00:00Z", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}},
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "echo hi\necho bye"}}
+            ]}}),
+        ];
+        std::fs::write(&path, rows.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
+        let evs = timeline(&path, None, 20)["events"].as_array().unwrap().clone();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0]["summary"], "ls");
+        assert!(evs[0].get("command").is_none());
+        assert_eq!(evs[1]["summary"], "echo hi");
+        assert_eq!(evs[1]["command"], "echo hi\necho bye");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
