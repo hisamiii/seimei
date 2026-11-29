@@ -24,6 +24,7 @@ DSH_OPTIONS = [{"optionId": "allow-once", "name": "Allow once", "kind": "allow_o
                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}]
 
 out_lock = threading.Lock()
+state_lock = threading.Lock()
 waiting: dict = {}  # id of a request to the client -> queue for its answer
 cancelled: set = set()  # sessions whose turn the client cancelled
 steerable: dict = {}  # sid -> {"steered": Event, "tool_done": Event} for an active steerable turn
@@ -47,9 +48,10 @@ def send(msg: dict):
 
 def ask(method: str, params: dict) -> dict:
     """A request to the client; its answer (result or error)."""
-    next_id[0] += 1
-    i, q = next_id[0], queue.Queue()
-    waiting[i] = q
+    with state_lock:
+        next_id[0] += 1
+        i, q = next_id[0], queue.Queue()
+        waiting[i] = q
     send({"id": i, "method": method, "params": params})
     return q.get()
 
@@ -61,13 +63,20 @@ def update(sid: str, u: dict):
 def say(sid: str, text: str, kind: str = "agent_message_chunk"):
     update(sid, {"sessionUpdate": kind, "content": {"type": "text", "text": text}})
     if kind != "agent_thought_chunk":
-        sessions[sid]["history"].append([kind, text])
+        with state_lock:
+            s = sessions.get(sid)
+            if s is not None:
+                s["history"].append([kind, text])
 
 
 def save(sid: str):
-    s = sessions[sid]
+    with state_lock:
+        s = sessions.get(sid)
+        if s is None:
+            return
+        data = {"cwd": s["cwd"], "history": list(s["history"])}
     (DIR / "sessions").mkdir(parents=True, exist_ok=True)
-    (DIR / "sessions" / f"{sid}.json").write_text(json.dumps({"cwd": s["cwd"], "history": s["history"]}))
+    (DIR / "sessions" / f"{sid}.json").write_text(json.dumps(data))
 
 
 def turn(sid: str, text: str, req_id: int) -> str:
@@ -206,6 +215,8 @@ def turn(sid: str, text: str, req_id: int) -> str:
         say(sid, json.dumps(r.get("error") or r.get("result")))
     elif cmd == "!mode":
         say(sid, f"mode {sessions[sid]['mode']}")
+    elif cmd == "!cwd":
+        say(sid, sessions[sid]["cwd"])
     else:
         say(sid, f"You said: {text}")
     return "end_turn"
@@ -273,15 +284,21 @@ def prompt(i, p: dict):
 def handle(msg: dict):
     i, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
     if method is None:  # an answer to one of ours
-        q = waiting.pop(msg.get("id"), None)
+        with state_lock:
+            q = waiting.pop(msg.get("id"), None)
         if q:
             q.put(msg)
         return
     if method == "initialize":
         caps = {"loadSession": not os.environ.get("FAKE_ACP_NO_LOAD"), "promptCapabilities": {"image": True},
                 "mcpCapabilities": {"http": False, "sse": False}}
+        scaps = {}
         if os.environ.get("FAKE_ACP_RESUME"):
-            caps["sessionCapabilities"] = {"resume": {}}
+            scaps["resume"] = {}
+        if os.environ.get("FAKE_ACP_MUX"):
+            scaps["close"] = {}
+        if scaps:
+            caps["sessionCapabilities"] = scaps
         name = "Antigravity ACP Server" if os.environ.get("FAKE_ACP_STEER") else "fake-acp"
         send({"id": i, "result": {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": [],
                                   "agentInfo": {"name": name, "version": "0.1.0"}}})
@@ -303,7 +320,8 @@ def handle(msg: dict):
                     crash.unlink()
                     os._exit(3)
                 history = json.loads(f.read_text())["history"]
-        sessions[sid] = {"cwd": p["cwd"], "mcp": p.get("mcpServers") or [], "mode": "ask", "history": []}
+        with state_lock:
+            sessions[sid] = {"cwd": p["cwd"], "mcp": p.get("mcpServers") or [], "mode": "ask", "history": []}
         if os.environ.get("FAKE_ACP_EARLY_MCP"):
             sessions[sid]["early"] = mcp_call(sid, os.environ["FAKE_ACP_EARLY_MCP"], "tools/list", {})
         for kind, text in history:
@@ -313,6 +331,15 @@ def handle(msg: dict):
             res["sessionId"] = sid
             save(sid)
         send({"id": i, "result": res})
+    elif method == "session/close":
+        sid = p.get("sessionId")
+        cancelled.add(sid)
+        with state_lock:
+            st = steerable.pop(sid, None)
+            sessions.pop(sid, None)
+        if st is not None:
+            st["steered"].set()
+        send({"id": i, "result": {}})
     elif method == "session/prompt":
         threading.Thread(target=prompt, args=(i, p), daemon=True).start()
     elif method == "session/cancel":
