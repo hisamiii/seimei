@@ -1418,12 +1418,26 @@ fun Composer(vm: Seimei) {
             }
             Spacer(Modifier.width(8.dp))
             val typing = vm.draft.isNotBlank() || vm.attachments.isNotEmpty()
+            var stopping by remember { mutableStateOf(false) }
+            LaunchedEffect(vm.busy) { if (!vm.busy) stopping = false }
+            LaunchedEffect(stopping) {
+                if (stopping) {
+                    delay(3000)
+                    stopping = false
+                }
+            }
             if (vm.busy && !typing) {
                 // The square Stop on the tonal FAB, 16 corners
-                Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(cs.primaryContainer)
-                    .clickable(onClickLabel = "Stop", onClick = vm::interrupt).semantics { contentDescription = "Stop" },
+                Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
+                    .background(if (stopping) cs.onSurface.copy(alpha = .12f) else cs.primaryContainer)
+                    .clickable(enabled = !stopping, onClickLabel = if (stopping) "Stopping" else "Stop") {
+                        stopping = true
+                        vm.interrupt { stopping = false }
+                    }
+                    .semantics { contentDescription = if (stopping) "Stopping" else "Stop" },
                     contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(16.dp).clip(RoundedCornerShape(4.dp)).background(cs.onPrimaryContainer))
+                    Box(Modifier.size(16.dp).clip(RoundedCornerShape(4.dp))
+                        .background(if (stopping) cs.onSurface.copy(alpha = .38f) else cs.onPrimaryContainer))
                 }
             } else if (vm.voiceOn && !typing) TalkButton(vm)
             else {

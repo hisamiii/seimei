@@ -444,7 +444,6 @@ function head() {
   P.ring.replaceWith(r);
   P.ring = r;
   if (P.kind === 'worker') {
-    P.stop.hidden = !ACTIVE.has(P.row.state) || P.row.state === 'asking';
     question(P.row.state === 'asking' ? { text: P.row.question } : null);
   }
   const can = P.kind === 'worker' ? P.row.started !== false && !['released', 'starting'].includes(P.row.state)
@@ -479,7 +478,6 @@ function threadHead() {
   P.hand.textContent = 'Send';
   P.hand.setAttribute('aria-label', 'Send to seimei');
   P.hand.hidden = draft || !!r.shikigami || !P.renderer.target.querySelector('.msg.assistant');
-  P.stop.hidden = x.state !== 'work';
   const news = hooks.seimeiNewsCount?.() || 0;
   P.badge.hidden = !news;
   P.badge.textContent = news > 99 ? '99+' : String(news);
@@ -686,17 +684,59 @@ function tray() {
   sendState();
 }
 
+const sessionStoppable = (r) => r.status === 'busy' && (r.stoppable ?? (!r.reach || r.kind === 'dsh'));
+
+function canStop() {
+  if (!P) return false;
+  if (P.kind === 'thread') return ACTIVE.has(P.row.state);
+  if (P.kind === 'worker') return ACTIVE.has(P.row.state) && P.row.state !== 'asking';
+  return P.kind === 'session' && sessionStoppable(P.row);
+}
+
+function clearStopping(p) {
+  p.stopping = false;
+  clearTimeout(p.stopTimer);
+  p.stopTimer = 0;
+}
+
 function sendState() {
   if (!P) return;
   const typing = P.input.value.trim() !== '' || P.files.length > 0;
+  const stop = canStop();
+  if (!stop && P.stopping) clearStopping(P);
   P.send.disabled = P.input.disabled || !typing;
-  if (P.kind === 'thread') {
-    P.stop.hidden = !ACTIVE.has(P.row.state) || typing;
-    P.send.hidden = !P.stop.hidden;
-  } else if (P.kind === 'worker') {
-    // Asking: the answer goes through Send (disabled until typed); Stop is in the details sheet.
-    P.stop.hidden = !ACTIVE.has(P.row.state) || P.row.state === 'asking' || typing;
-    P.send.hidden = !P.stop.hidden;
+  // Asking: the answer goes through Send (disabled until typed); Stop is in the details sheet.
+  P.stop.hidden = !stop || typing;
+  P.send.hidden = !P.stop.hidden;
+  P.stop.disabled = !!P.stopping;
+  P.stop.classList.toggle('stopping', !!P.stopping);
+  P.stop.setAttribute('aria-label', P.stopping ? 'Stopping' : 'Stop');
+}
+
+async function stopPage() {
+  if (!P || P.stopping) return;
+  const p = P;
+  p.stopping = true;
+  sendState();
+  clearTimeout(p.stopTimer);
+  // Allow a retry if the turn stays active past a short wait.
+  p.stopTimer = setTimeout(() => {
+    if (P === p && p.stopping) {
+      clearStopping(p);
+      sendState();
+    }
+  }, 3000);
+  const path = p.kind === 'thread' ? `api/threads/${p.id}/stop`
+    : p.kind === 'worker' ? `api/workers/${encodeURIComponent(p.id)}/stop`
+    : `api/sessions/${p.id}/stop`;
+  const r = await postJSON(path, {});
+  if (P !== p) return;
+  if (!r.ok) {
+    clearStopping(p);
+    sendState();
+    snack(r.error || "Couldn't stop right now");
+  } else if (p.kind === 'session') {
+    poll(true);
   }
 }
 
@@ -1035,7 +1075,8 @@ function details() {
   body.push(facts);
   const actions = el('div', 'dactions');
   if (P.kind === 'worker' && !['laptop', 'released'].includes(r.state) && r.started !== false) actions.append(laptopButton(r));
-  if (P.kind === 'worker' && ACTIVE.has(r.state)) actions.append(stopButton(r));
+  if (P.kind === 'worker' && ACTIVE.has(r.state)) actions.append(stopButton(r, 'worker', P.id));
+  if (P.kind === 'session' && sessionStoppable(r)) actions.append(stopButton(r, 'session', P.id));
   const x = P.kind === 'worker' ? fromWorker(r) : fromSession(r);
   if (x.state === 'done' || x.state === 'idle') {
     const b = el('button', 'dbtn tonal sl');
@@ -1125,14 +1166,32 @@ function changeSheet(w) {
   showSheet('change');
 }
 
-function stopButton(w) {
+function stopButton(w, kind, id) {
   const b = el('button', 'dbtn stop sl');
   b.type = 'button';
   const sq = el('span', 'square');
   b.append(sq, el('span', null, `Stop ${w.name}`));
   b.addEventListener('click', async () => {
     b.disabled = true;
-    await postJSON(`api/workers/${encodeURIComponent(w.id)}/stop`, {});
+    const path = kind === 'session' ? `api/sessions/${id}/stop` : `api/workers/${encodeURIComponent(id)}/stop`;
+    const r = await postJSON(path, {});
+    if (!r.ok) {
+      b.disabled = false;
+      return snack(r.error || "Couldn't stop right now");
+    }
+    if (P && P.kind === kind && String(P.id) === String(id)) {
+      const p = P;
+      p.stopping = true;
+      sendState();
+      clearTimeout(p.stopTimer);
+      p.stopTimer = setTimeout(() => {
+        if (P === p && p.stopping) {
+          clearStopping(p);
+          sendState();
+        }
+      }, 3000);
+      if (kind === 'session') poll(true);
+    }
     closeSheet();
   });
   return b;
@@ -1260,9 +1319,11 @@ function build(kind, id, row) {
   banner.hidden = true;
   sp.replaceChildren(bar, banner, main, foot);
 
+  if (P) clearStopping(P);
   P?.grow?.disconnect();
   P = { kind, id, row, title, sub, ring: r, hand, banner, badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
-    files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), ids: new Set(), raw: [], last: 0, pending: [] };
+    files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), ids: new Set(), raw: [], last: 0, pending: [],
+    stopping: false, stopTimer: 0 };
 
   // As in the chat: only a move up lets go, since a late scroll event can see a thread that grew below.
   let lastTop = 0;
@@ -1289,7 +1350,7 @@ function build(kind, id, row) {
     }
   });
   form.addEventListener('submit', submit);
-  stop.addEventListener('click', () => postJSON(kind === 'thread' ? `api/threads/${P.id}/stop` : `api/workers/${encodeURIComponent(id)}/stop`, {}));
+  stop.addEventListener('click', stopPage);
 }
 
 export async function openPage(kind, id) {
@@ -1412,6 +1473,7 @@ export function closePage() {
   again = false;
   clearTimeout(seenTimer);
   closeSheet(true);
+  if (P) clearStopping(P);
   P?.grow?.disconnect();
   P?.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   P = null;

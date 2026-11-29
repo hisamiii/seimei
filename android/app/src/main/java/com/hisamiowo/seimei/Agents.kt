@@ -482,6 +482,10 @@ fun ContextRing(pct: Int?, onClick: () -> Unit) {
     }
 }
 
+private fun sessionStoppable(pg: Page): Boolean =
+    pg.kind == "session" && pg.row.str("status") == "busy" &&
+        if (pg.row.has("stoppable")) pg.row.optBoolean("stoppable") else (pg.reach == null || pg.row.str("kind") == "dsh")
+
 /** Why the composer cannot type into this session, or null. */
 fun blocked(pg: Page): String? {
     if (pg.kind == "worker") return null
@@ -754,14 +758,31 @@ fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
             Spacer(Modifier.width(8.dp))
             val typing = pg.draft.isNotBlank() || pg.files.isNotEmpty()
             // Asking: the answer goes through Send; Stop is in the details sheet.
-            val runs = if (pg.kind == "thread") pg.row.str("state") in setOf("running", "starting")
-                else pg.kind == "worker" && pg.row.str("state") in ACTIVE && pg.row.str("state") != "asking"
+            val runs = when (pg.kind) {
+                "thread" -> pg.row.str("state") in setOf("running", "starting")
+                "worker" -> pg.row.str("state") in ACTIVE && pg.row.str("state") != "asking"
+                "session" -> sessionStoppable(pg)
+                else -> false
+            }
+            LaunchedEffect(runs) { if (!runs) pg.stopping = false }
+            LaunchedEffect(pg.stopping) {
+                if (pg.stopping) {
+                    delay(3000)
+                    pg.stopping = false
+                }
+            }
             if (runs && !typing) {
                 // The square Stop: 16 corners on primary-container
-                Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(cs.primaryContainer)
-                    .clickable(onClickLabel = "Stop") { vm.workerStop(pg.id, pg.kind) }.semantics { contentDescription = "Stop" },
+                Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
+                    .background(if (pg.stopping) cs.onSurface.copy(alpha = .12f) else cs.primaryContainer)
+                    .clickable(enabled = !pg.stopping, onClickLabel = if (pg.stopping) "Stopping" else "Stop") {
+                        pg.stopping = true
+                        vm.workerStop(pg.id, pg.kind) { pg.stopping = false }
+                    }
+                    .semantics { contentDescription = if (pg.stopping) "Stopping" else "Stop" },
                     contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(14.dp).clip(RoundedCornerShape(4.dp)).background(cs.onPrimaryContainer))
+                    Box(Modifier.size(14.dp).clip(RoundedCornerShape(4.dp))
+                        .background(if (pg.stopping) cs.onSurface.copy(alpha = .38f) else cs.onPrimaryContainer))
                 }
             } else {
                 FilledIconButton(vm::pageSend, Modifier.size(52.dp), enabled = typing && why == null) {
@@ -952,11 +973,12 @@ fun Details(vm: Seimei, pg: Page) {
             }
             error?.let { Text("Couldn't open ${r.str("name")} on the server: $it", style = MaterialTheme.typography.bodySmall, color = cs.error) }
         }
-        if (pg.kind == "worker" && state in ACTIVE) {
+        if ((pg.kind == "worker" && state in ACTIVE) || sessionStoppable(pg)) {
             FilledTonalButton({
-                vm.workerStop(pg.id)
+                pg.stopping = true
+                vm.workerStop(pg.id, pg.kind) { pg.stopping = false }
                 pg.details = false
-            }, Modifier.fillMaxWidth().heightIn(min = 48.dp), colors = ButtonDefaults.filledTonalButtonColors(
+            }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !pg.stopping, colors = ButtonDefaults.filledTonalButtonColors(
                 containerColor = cs.error.copy(alpha = .16f).compositeOver(cs.surfaceContainer), contentColor = cs.error)) {
                 Box(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(cs.error))
                 Spacer(Modifier.width(8.dp))
