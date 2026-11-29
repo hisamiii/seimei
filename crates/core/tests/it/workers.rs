@@ -1,6 +1,6 @@
 //! tests/cases/workers.json: the shikigami helpers.
 
-use seimei_core::tools::{capped, summon_problem};
+use seimei_core::tools::{PEEK_FULL_MAX, capped, summon_problem, whole};
 use seimei_core::workers::{Batch, Out, Record, first_line, flushed, queue, slug, split_title, thread_name, title_of};
 use serde_json::{Value, json};
 
@@ -75,4 +75,19 @@ fn worker_cases() {
         eprintln!("FAIL {f}");
     }
     assert!(fails.is_empty(), "workers.json: {} failed", fails.len());
+}
+
+/// A full peek gives the last message whole up to PEEK_FULL_MAX, and says where the rest is past it.
+#[test]
+fn a_full_peek_keeps_the_last_message_whole() {
+    let report = "A sentence of the report. ".repeat(200);
+    let got = whole("runner (w1) is done. Task: t", Some(&report), "its log: /x.jsonl");
+    assert_eq!(got, format!("runner (w1) is done. Task: t\nIts last message, in full:\n{report}"));
+
+    let huge = "y".repeat(PEEK_FULL_MAX + 10);
+    let got = whole("h", Some(&huge), "its log: /x.jsonl");
+    let want = format!("h\nIts last message, in full:\n{}", "y".repeat(PEEK_FULL_MAX));
+    assert_eq!(got, format!("{want}\n[... 10 more characters left out; all of it is in its log: /x.jsonl]"));
+
+    assert_eq!(whole("h", None, "f"), "h\nIt has sent no message yet.");
 }

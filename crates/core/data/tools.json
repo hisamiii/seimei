@@ -136,7 +136,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Read a shikigami's recent messages and tool calls.",
+   "description": "Read a shikigami's recent messages and tool calls, each message cut at 1500 characters. full: true gives its last message whole instead (up to 32000 characters), like a long report.",
    "inputSchema": {
     "properties": {
      "worker": {
@@ -146,6 +146,11 @@
      "count": {
       "type": "integer",
       "default": 30
+     },
+     "full": {
+      "type": "boolean",
+      "default": false,
+      "description": "only its last message, whole"
      }
     },
     "required": [
