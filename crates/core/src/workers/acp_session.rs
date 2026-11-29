@@ -23,7 +23,8 @@ impl Session {
         stdio.insert("shikigami".into(), Value::Object(plugins.own_stdio_server(&name, Some(&self.w.id))));
         let mcp = acp_servers(stdio);
         let mcp_http = acp_servers(http);
-        let mut env = self.pool.plugins.env(&name);
+        // ACP sessions share one process per agent config, so their process env stays session-neutral.
+        let mut env = self.pool.plugins.env(if a.protocol == "codex" { &name } else { "seimei" });
         env.extend(a.env);
         let is_agy = crate::agy::is_binary(Path::new(&a.command));
         let model = Some(r.model.clone()).filter(|m| !m.is_empty() && !m.starts_with("acp:")).or(a.model);
@@ -42,7 +43,7 @@ impl Session {
         let handler: Arc<dyn acp::Handler> = Arc::new(AcpSide { w: self.w.clone() });
         let c = match a.protocol.as_str() {
             "codex" => codex::connect(opts, handler).await,
-            _ => acp::Client::connect(opts, handler).await,
+            _ => self.pool.acp.connect(opts, handler).await,
         };
         let mut c = c.map_err(|e| format!("{agent}: {e}"))?;
         // Its log has the history a loaded session replays.
