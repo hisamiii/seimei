@@ -1,6 +1,6 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
 import { md } from './md.js';
-import { $, S, hooks, el, svg, clock, dayKey, dayLabel, home, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave } from './util.js';
+import { $, S, hooks, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
@@ -285,7 +285,7 @@ class Activity {
       if (now) counts.set(now, counts.get(now) - 1);
       const parts = [...counts].filter(([, n]) => n > 0).map(([name, n]) => phrase(name, n));
       if (now) parts.push(`${doing(now)}…`);
-      text = parts.join(', ') + (this.failed ? ` · ${this.failed} failed` : '');
+      text = parts.join(', ') + (this.failed ? `, ${this.failed} failed` : '');
     }
     // A failure shows on the collapsed chip too, not only in its row.
     this.chip.classList.toggle('err', this.failed > 0);
@@ -315,7 +315,7 @@ export const loader = (cls = '', color = null) => {
 const ASK = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
 const CHEV = 'M9.5 6l6 6-6 6';
 // The model as its product name ("opus" as "Opus"), then the effort
-const model = (ev) => [ev.model && cap(ev.model), ev.effort].filter(Boolean).join(' · ');
+const model = (ev) => [ev.model && humanModel(ev.model), ev.effort && humanEffort(ev.effort)].filter(Boolean).join(', ');
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
 
@@ -385,7 +385,8 @@ function workerCard(ev) {
     clipWatch.observe(body);
   }
   const foot = el('div', 'foot');
-  const open = el('button', 'btn tonal sl morph', `Open ${ev.name}`);
+  const open = el('button', 'btn tonal sl morph', 'Open');
+  open.setAttribute('aria-label', `Open ${ev.name}`);
   const answer = el('button', 'btn filled sl morph', 'Answer');
   open.type = answer.type = 'button';
   answer.dataset.answer = '1';
@@ -438,7 +439,7 @@ function approvalSub(ev) {
   if (ev.action !== 'command') return SUB[ev.action] || '';
   const words = new Set((ev.detail || '').split(/[\s'"=]+/));
   const s = (S.sessions || []).find((x) => x.name && words.has(x.name));
-  return s ? `session ${s.name}${s.project ? ` · ${s.project}` : ''}` : '';
+  return s ? `session ${s.name}${s.project ? ` (${s.project})` : ''}` : '';
 }
 
 // An edit's detail: the path, a blank line, then a diff (- and + lines) or the new file.
@@ -459,12 +460,13 @@ function choice(o) {
   b.type = 'button';
   if (o.kind === 'rule' && o.rule) {
     b.append(o.label.startsWith('Always') ? 'Always allow ' : 'Allow ', el('code', null, o.rule), ' ', el('small', null, o.where || ''));
-    if (o.broad) b.append(' ', el('small', 'warn', '· runs any code'));
+    if (o.broad) b.append(' ', el('small', 'warn', 'runs any code'));
+  } else if (o.kind === 'choice') {
+    b.append(el('b', null, o.label));
+    if (o.sub) b.append(el('small', null, o.sub));
   } else if (o.where && o.label.endsWith(o.where)) {
     b.append(o.label.slice(0, -o.where.length).trim(), ' ', el('small', null, o.where));
   } else b.textContent = o.label;
-  // A question's option may explain itself
-  if (o.kind === 'choice' && o.sub) b.append(' ', el('small', null, o.sub));
   return b;
 }
 
@@ -647,8 +649,8 @@ export function fileChip(f, t, from = null) {
   const ic = el('span', 'ic');
   ic.append(svg(fileIcon(f.kind), 20));
   const txt = el('span', 'txt');
-  const what = from ? `${from} · ${size(f.size)}` : `${size(f.size)} · ${KIND_LABEL[f.kind] || 'File'}`;
-  txt.append(el('b', null, f.name), el('small', null, expired ? 'Expired' : what));
+  const what = from ? `${from}, ${size(f.size)}` : `${size(f.size)} ${KIND_LABEL[f.kind] || 'File'}`;
+  txt.append(el('b', null, f.name), el('small', null, expired ? `${what} (Expired)` : what));
   a.append(ic, txt);
   if (!expired) a.append(svg('M12 4v11M7 10.5l5 5 5-5M5 20h14', 18));
   return a;
@@ -702,17 +704,17 @@ function shown(ev) {
 function limitText(ev) {
   const name = { five_hour: '5-hour', seven_day: 'Weekly' }[ev.window] || ev.window;
   // A warning comes when usage runs ahead of pace for the window, at any level, so it says how much is used.
-  const used = typeof ev.utilization === 'number' ? `${(ev.utilization * 100).toFixed(2)}% used, ` : '';
+  const used = typeof ev.utilization === 'number' ? `${fmtPct(ev.utilization)} used, ` : '';
   const what =
     ev.status === 'rejected' ? 'limit reached' : ev.status === 'allowed' ? 'limit cleared' : `${used}ahead of pace`;
-  return `${name} ${what}${ev.resets_at && ev.status !== 'allowed' ? `, resets ${resets(ev.resets_at)}` : ''}`;
+  return `${name} ${what}${ev.resets_at && ev.status !== 'allowed' ? `. Resets ${resets(ev.resets_at)}` : ''}`;
 }
 
-// "16:00" today, "thu 16:00" on another day.
+// "8:32 PM" today, "Tue 8:32 PM" on another day.
 function resets(t) {
   const d = new Date(t * 1000);
   if (d.toDateString() === new Date().toDateString()) return clock(t);
-  return `${d.toLocaleDateString('en', { weekday: 'short' }).toLowerCase()} ${clock(t)}`;
+  return `${d.toLocaleDateString('en', { weekday: 'short' })} ${clock(t)}`;
 }
 
 // A system line repeated within this many seconds counts up on the first one instead of showing again.
@@ -815,8 +817,12 @@ export class Renderer {
   }
 
   trig(ev) {
-    if (ev.why && ev.why === this.said) return;
-    this.put(el('div', 'trig', ev.why ? `after ${ev.why}` : 'on its own'));
+    const label = foldLabel(ev);
+    if (ev.why && (ev.why === this.said || ev.why === label)) return;
+    const text = ev.why ? `after ${ev.why}` : 'on its own';
+    const prev = this.before ? this.before.previousElementSibling : this.target.lastElementChild;
+    if (prev?.classList.contains('trig') && prev.textContent === text) return;
+    this.put(el('div', 'trig', text));
   }
 
   daily(ev) {
@@ -983,7 +989,10 @@ export class Renderer {
       }
       const node = workerCard(ev);
       if (!node) return;
-      node.dataset.said = foldLabel(ev);
+      const saidLabel = foldLabel(ev);
+      node.dataset.said = saidLabel;
+      const prev = this.before ? this.before.previousElementSibling : this.target.lastElementChild;
+      if (saidLabel && prev?.classList.contains('trig') && prev.textContent === `after ${saidLabel}`) prev.remove();
       const card = this.put(node);
       if (ev.event === 'asking') this.asks.set(ev.worker, card);
       if (VERB[ev.event]) replyable(card, ev, `${ev.name} ${VERB[ev.event]}: ${firstLine(ev.text)}`);

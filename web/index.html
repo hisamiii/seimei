@@ -17,18 +17,22 @@
 </head>
 <body>
 <header class="bar">
-  <button class="icon-btn lead sl" id="drawer-btn" type="button" aria-label="Open the menu" aria-haspopup="dialog"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg><i class="ndot" id="drawer-dot" hidden></i></button>
-  <div class="titles">
-    <h1 id="title">seimei</h1><span class="harness" id="harness" hidden></span>
-    <span class="status" id="status" data-s="connecting"><span class="dot"></span><span id="status-text">connecting</span></span>
+  <div class="bar-inner">
+    <button class="icon-btn lead sl" id="drawer-btn" type="button" aria-label="Open the menu" aria-haspopup="dialog"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg><i class="nbadge" id="drawer-badge" hidden></i></button>
+    <div class="titles">
+      <h1 id="title">seimei</h1><span class="harness" id="harness" hidden></span>
+      <span class="status" id="status" data-s="connecting"><span class="dot"></span><span id="status-text">connecting</span></span>
+    </div>
+    <button class="icon-btn sl" id="new-thread" type="button" aria-label="New side thread" title="New side thread"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5V12M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5z"/></svg></button>
   </div>
-  <button class="icon-btn sl" id="new-thread" type="button" aria-label="New side thread" title="New side thread"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5V12M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5z"/></svg></button>
 </header>
 
 <nav class="ltabs" id="ltabs" role="tablist" aria-label="Chat, trajectory, or tasks">
-  <button class="ltab sl on" type="button" role="tab" id="lt-chat" aria-selected="true">Chat</button>
-  <button class="ltab sl" type="button" role="tab" id="lt-traj" aria-selected="false">Trajectory</button>
-  <button class="ltab sl" type="button" role="tab" id="lt-tasks" aria-selected="false">Tasks</button>
+  <div class="ltabs-inner">
+    <button class="ltab sl on" type="button" role="tab" id="lt-chat" aria-selected="true">Chat</button>
+    <button class="ltab sl" type="button" role="tab" id="lt-traj" aria-selected="false">Trajectory</button>
+    <button class="ltab sl" type="button" role="tab" id="lt-tasks" aria-selected="false">Tasks</button>
+  </div>
 </nav>
 
 <main class="log" id="log" aria-label="Chat">
@@ -40,7 +44,11 @@
     <p class="traj-empty" id="traj-empty">Nothing yet</p>
   </div>
   <div class="tasks" id="tasks" hidden></div>
-  <div class="hello" id="hello" hidden></div>
+  <div class="hello" id="hello" hidden>
+    <span class="hello-mark"><i class="glyph g40" aria-hidden="true"></i></span>
+    <b>seimei</b>
+    <p>Ask anything, or hand off a task</p>
+  </div>
   <div class="working" id="working" hidden><span class="loader"><i></i></span><span>Working…</span></div>
   <section class="card" id="fp-card" hidden>
     <span class="badge"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M7 20c.6-1.6 1-3.6 1-6.5a4 4 0 0 1 8 0c0 1.2-.1 2.4-.3 3.5M11.2 21c.5-2 .8-4.5.8-7.5M4.5 16.5c.3-1 .5-2 .5-3a7 7 0 0 1 12-4.9M19 11c.2.8.2 1.7.1 2.6M15 20.5c.3-.8.5-1.6.6-2.5"/></svg></span>
@@ -91,9 +99,10 @@
   <button class="fab speed sl" type="button" id="call-speed"></button>
   <button class="fab end sl" type="button" id="call-end" aria-label="Hang up"><svg width="30" height="30" viewBox="3 5 18 14" fill="currentColor" aria-hidden="true"><path d="M12 9.5c-2.6 0-5 .6-7.2 1.7-.6.3-.9.9-.9 1.6v2.3c0 .7.6 1.2 1.3 1.1l3.1-.6c.6-.1 1-.6 1-1.2v-1.7c1.7-.5 3.7-.5 5.4 0v1.7c0 .6.4 1.1 1 1.2l3.1.6c.7.1 1.3-.4 1.3-1.1v-2.3c0-.7-.3-1.3-.9-1.6A16 16 0 0 0 12 9.5z"/></svg></button>
 </div>
+</div>
+
 <div class="sr" id="say" role="status"></div>
 <div class="snack" id="snack" role="status" hidden></div>
-</div>
 
 <section class="spage" id="spage" aria-label="Agent" hidden></section>
 

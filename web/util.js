@@ -136,6 +136,31 @@ export const short = (t) => {
   return s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
 };
 
+export const ago = (t) => {
+  const s = Math.max(0, Date.now() / 1000 - t);
+  return s < 60 ? 'just now' : `${short(t)} ago`;
+};
+
+// Compact duration: 12s, 40m, 1h 52m, 1h, 3d.
+export function duration(sec) {
+  const s = Math.max(0, Math.round(sec || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  if (m < 2880) {
+    const h = Math.floor(m / 60);
+    const rem = m % 60;
+    return rem ? `${h}h ${rem}m` : `${h}h`;
+  }
+  return `${Math.round(m / 1440)}d`;
+}
+
+export const fmtPct = (u) => `${Math.round(Number(u || 0) * 100)}%`;
+
+const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', default: 'Default' };
+export const humanEffort = (v) => EFFORT_LABELS[v] || (v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Default');
+export const humanModel = (v) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Default');
+
 // "at 10:28 PM" today, "on 18 Oct at 10:28 PM" another day.
 export function at(t) {
   const d = new Date(t * 1000);
@@ -205,10 +230,12 @@ function snackPlace() {
   const s = $('snack');
   const page = document.querySelector('#spage:not([hidden]) .scomposer');
   const bottom = document.querySelector('body > .bottom');
-  const base = page || (getComputedStyle(bottom).display === 'contents' ? $('composer') : bottom);
-  const top = base && base.offsetParent !== null || base === bottom ? base.getBoundingClientRect().top : innerHeight;
-  // 44 over the composer, 32 over the navigation bar
-  const gap = page || $('composer').offsetParent ? 44 : 32;
+  const bottomStyle = bottom ? getComputedStyle(bottom) : null;
+  const bottomShown = bottomStyle && bottomStyle.display !== 'none';
+  const base = page || (bottomShown ? (bottomStyle.display === 'contents' ? $('composer') : bottom) : null);
+  const top = base && (base.offsetParent !== null || base === bottom) ? base.getBoundingClientRect().top : innerHeight;
+  // 44 over the composer, 32 over the navigation bar, 16 on pages without a bottom dock
+  const gap = page || (bottomShown && $('composer').offsetParent) ? 44 : bottomShown ? 32 : 16;
   s.style.bottom = `${Math.max(16, innerHeight - top + gap)}px`;
 }
 // The keyboard, the navigation bar stepping aside or a page opening move that edge while the bar shows
@@ -356,6 +383,7 @@ export const ICON = {
   list: 'M8 7h11M8 12h11M8 17h7M4.5 7h.01M4.5 12h.01M4.5 17h.01',
   save: 'M12 4v11M7 10.5l5 5 5-5M5 19.5h14',
   close: 'M6 6l12 12M18 6L6 18',
+  spark: 'M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z',
 };
 
 vsave.append(svg(ICON.save, 20));
