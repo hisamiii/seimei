@@ -775,7 +775,7 @@ fun ActivityChip(a: Item.Activity, live: JSONObject? = null) {
 /** One thinking or update block interleaved inside an expanded activity group. */
 @Composable
 fun ThoughtRow(text: String, expandedByDefault: Boolean = false) {
-    var open by remember { mutableStateOf(expandedByDefault) }
+    var open by remember { mutableStateOf(false) }
     val showFull = open || expandedByDefault
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
@@ -1370,11 +1370,11 @@ fun Composer(vm: Seimei) {
         }
         if (vm.attachments.isNotEmpty()) Row(Modifier.padding(bottom = 8.dp).sideScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (a in vm.attachments) Box {
+            for (a in vm.attachments) Box(Modifier.clip(RoundedCornerShape(12.dp))) {
                 when (a) {
-                    is Attachment.Photo -> Image(a.preview, null, Modifier.size(64.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
+                    is Attachment.Photo -> Image(a.preview, null, Modifier.size(64.dp), contentScale = ContentScale.Crop)
                     is Attachment.Doc -> Row(
-                        Modifier.height(64.dp).widthIn(max = 200.dp).clip(RoundedCornerShape(12.dp)).background(cs.surfaceContainerHigh)
+                        Modifier.height(64.dp).widthIn(max = 200.dp).background(cs.surfaceContainerHigh)
                             .padding(start = 12.dp, end = 30.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1385,7 +1385,8 @@ fun Composer(vm: Seimei) {
                     }
                 }
                 // A 44dp touch area in the corner around the small visible circle.
-                Box(Modifier.align(Alignment.TopEnd).size(44.dp).clickable { vm.detach(a) }, contentAlignment = Alignment.TopEnd) {
+                Box(Modifier.align(Alignment.TopEnd).size(44.dp).clip(RoundedCornerShape(topEnd = 12.dp, bottomStart = 12.dp))
+                    .clickable { vm.detach(a) }, contentAlignment = Alignment.TopEnd) {
                     Box(Modifier.padding(2.dp).size(22.dp).clip(CircleShape).background(Color.Black.copy(alpha = .6f)), contentAlignment = Alignment.Center) {
                         Icon(Icons.close, "Remove", Modifier.size(12.dp), tint = Color.White)
                     }

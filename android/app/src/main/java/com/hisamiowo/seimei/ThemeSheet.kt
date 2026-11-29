@@ -130,7 +130,7 @@ private fun Tile(name: String, sub: String, t: Tokens, picked: Boolean, usable: 
 /** A chat bubble, a reply and a permission card, drawn in [t]. */
 @Composable
 private fun Preview(t: Tokens) {
-    Column(Modifier.fillMaxWidth().heightIn(min = 150.dp).clip(RoundedCornerShape(15.dp)).background(t.surface)
+    Column(Modifier.fillMaxWidth().heightIn(min = 150.dp).clip(RoundedCornerShape(22.dp)).background(t.surface)
         .padding(start = 10.dp, end = 10.dp, top = 12.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Text("ship it", Modifier.align(Alignment.End).clip(RoundedCornerShape(12.dp, 12.dp, 3.dp, 12.dp)).background(t.primaryContainer)
             .padding(horizontal = 10.dp, vertical = 5.dp), color = t.onPrimaryContainer, style = MaterialTheme.typography.labelMedium)
