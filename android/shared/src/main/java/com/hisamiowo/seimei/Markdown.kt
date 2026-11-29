@@ -112,16 +112,22 @@ class Markdown(private val c: MdColors) {
         return Block.Bullets(isOrdered, first, blocks) to i
     }
 
-    fun parse(src: String): List<Block> {
-        val ls = src.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+    fun parse(src: String): List<Block> = blocks(norm(src).split('\n'), null)
+
+    /** The blocks of [ls]; [starts] gets the line each block starts on. */
+    internal fun blocks(ls: List<String>, starts: MutableList<Int>?): List<Block> {
         val out = ArrayList<Block>()
         var i = 0
         while (i < ls.size) {
             val line = ls[i]
+            if (line.isBlank()) {
+                i++
+                continue
+            }
+            starts?.add(i)
             val fence = FENCE.find(line)
             val heading = HEADING.matchEntire(line)
             when {
-                line.isBlank() -> i++
                 fence != null -> {
                     val mark = fence.groupValues[1]
                     val body = ArrayList<String>()
@@ -168,5 +174,44 @@ class Markdown(private val c: MdColors) {
 
     companion object {
         val CODE_EM = androidx.compose.ui.unit.TextUnit(0.9f, androidx.compose.ui.unit.TextUnitType.Em)
+
+        internal fun norm(src: String) = src.replace("\r\n", "\n").replace('\r', '\n')
+    }
+}
+
+/**
+ * Parses a text that grows at its end, like a reply as it streams in, with the same result as [Markdown.parse].
+ * Each call reparses only from the first block that the new text can still change.
+ */
+class MdStream(private val md: Markdown) {
+    private var src = ""
+    private var blocks = emptyList<Block>()
+    // The char offset of each block's first line, and of the second-to-last newline, in the normalized text.
+    private var starts = IntArray(0)
+    private var firm = -1
+
+    fun parse(src: String): List<Block> {
+        // Where a block ends depends on its own lines and at most the first two lines of the next block.
+        // So the blocks before a block are final once that block's first two lines are complete: it starts at or before firm.
+        var keep = 0
+        if (src.startsWith(this.src)) while (keep + 1 < starts.size && starts[keep + 1] <= firm) keep++
+        val from = if (keep > 0) starts[keep] else 0
+        val text = Markdown.norm(src)
+        val ls = text.substring(from).split('\n')
+        val at = ArrayList<Int>()
+        val tail = md.blocks(ls, at)
+        val offs = IntArray(ls.size)
+        var o = from
+        for (k in ls.indices) {
+            offs[k] = o
+            o += ls[k].length + 1
+        }
+        val old = starts
+        starts = IntArray(keep + at.size) { if (it < keep) old[it] else offs[at[it - keep]] }
+        blocks = blocks.subList(0, keep) + tail
+        val last = text.lastIndexOf('\n')
+        firm = if (last > 0) text.lastIndexOf('\n', last - 1) else -1
+        this.src = src
+        return blocks
     }
 }

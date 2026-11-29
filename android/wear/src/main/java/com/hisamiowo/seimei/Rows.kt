@@ -50,7 +50,8 @@ import kotlinx.coroutines.withContext
 fun Md(src: String, color: Color = LocalT.current.text) {
     val t = LocalT.current
     val colors = MdColors(t.primary, t.containerHigh)
-    val blocks = remember(src, colors) { Markdown(colors).parse(src) }
+    val stream = remember(colors) { MdStream(Markdown(colors)) }
+    val blocks = remember(src, stream) { stream.parse(src) }
     Blocks(blocks, color)
 }
 
