@@ -801,6 +801,7 @@ impl Dispatcher {
                     (delay, failures) = (Duration::from_secs(1), 0);
                     let why = t.session(&mut *session, &mut rx).await;
                     session.close().await;
+                    t.cancel_handoff();
                     if let Some(done) = t.closing.take() {
                         t.set(Some(false), Some(false));
                         let _ = done.send(());
@@ -939,6 +940,8 @@ struct Turns {
     handoff: Option<(oneshot::Sender<()>, String)>,
     /// A handoff asked for during a turn: it is asked once the turn ends.
     handoff_later: Option<oneshot::Sender<()>>,
+    /// Whether `handoff: "start"` was already emitted for the pending or active handoff.
+    handoff_marked: bool,
     /// The connected session's id, for the audit and rate limits.
     session: String,
     /// seimei stops: who waits for the session to close.
@@ -1000,6 +1003,7 @@ impl Turns {
             seed: false,
             handoff: None,
             handoff_later: None,
+            handoff_marked: false,
             session: String::new(),
             closing: None,
         }
@@ -1007,8 +1011,8 @@ impl Turns {
 
     /// A session connected: when it is new in place of one that could not be resumed, its first message is seeded with the handoff and the After compaction block.
     fn rolled(&mut self, new: bool) {
-        // A handoff turn the last session did not finish: its waiter hears back now.
-        (self.handoff, self.handoff_later) = (None, None);
+        // A handoff turn the last session did not finish: close its marker and release any waiter.
+        self.cancel_handoff();
         let handoff = self.d.state.join("handoff.md");
         if !new {
             let _ = std::fs::remove_file(&handoff);
@@ -1026,17 +1030,37 @@ impl Turns {
         }
     }
 
+    /// Marks a handoff as started once so deploy.sh holds off even if the current turn is silent.
+    fn mark_handoff_start(&mut self) {
+        if !self.handoff_marked {
+            self.handoff_marked = true;
+            let text = "Writing a handoff: this harness cannot resume the session after the restart.";
+            self.events.add(json!({"type": "system", "lane": "t", "handoff": "start", "text": text}));
+        }
+    }
+
+    /// Closes an unfinished or deferred handoff when the session exits before handed_off() runs.
+    fn cancel_handoff(&mut self) {
+        (self.handoff, self.handoff_later) = (None, None);
+        if std::mem::take(&mut self.handoff_marked) {
+            let text = "Handoff interrupted; the next session goes on from the notes.";
+            self.events.add(json!({"type": "system", "lane": "t", "handoff": "done", "text": text}));
+        }
+    }
+
     /// A planned restart on a harness that cannot resume: a turn of its own asks for the Must survive section.
     fn ask_handoff(&mut self, tx: oneshot::Sender<()>, h: &mut dyn Harness) -> Result<(), String> {
         if h.resumes() || !self.connected {
             return Ok(());
         }
         if self.busy {
-            self.handoff_later = Some(tx);
+            if self.handoff.is_none() {
+                self.mark_handoff_start();
+                self.handoff_later = Some(tx);
+            }
             return Ok(());
         }
-        let text = "Writing a handoff: this harness cannot resume the session after the restart.";
-        self.events.add(json!({"type": "system", "lane": "t", "handoff": "start", "text": text}));
+        self.mark_handoff_start();
         self.handoff = Some((tx, String::new()));
         let ask = format!(
             "[seimei] seimei restarts now, and this harness cannot resume your session. The next session starts from your \
@@ -1053,6 +1077,7 @@ impl Turns {
     /// The handoff turn ended: what it said is handoff.md.
     fn handed_off(&mut self) {
         let Some((tx, said)) = self.handoff.take() else { return };
+        self.handoff_marked = false;
         let text = if said.trim().is_empty() {
             "The handoff turn said nothing; the next session goes on from the notes."
         } else {
