@@ -17,15 +17,15 @@ struct MallocConf(*const std::ffi::c_char);
 // SAFETY: points to a static NUL-terminated string read only by jemalloc at startup.
 unsafe impl Sync for MallocConf {}
 
-/// Keep jemalloc to one arena, immediate dirty/muzzy decay, 1 KB tcache cap, no THP and no background threads.
+/// Keep jemalloc to one arena, immediate dirty/muzzy decay, no tcache, no THP and no background threads.
 #[cfg(target_os = "linux")]
 #[used]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 static MALLOC_CONF: MallocConf = MallocConf(
-    c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache_max:1024,thp:never,background_thread:false".as_ptr(),
+    c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false,thp:never,background_thread:false".as_ptr(),
 );
 
-/// Flushes the calling thread's tcache and purges unused dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL` = 4096).
+/// Purges unused dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL` = 4096).
 #[cfg(target_os = "linux")]
 fn purge_jemalloc() {
     unsafe extern "C" {
@@ -37,15 +37,8 @@ fn purge_jemalloc() {
             newlen: libc::size_t,
         ) -> libc::c_int;
     }
-    // SAFETY: thread.tcache.flush and arena.4096.purge take null pointers and are thread-safe in jemalloc.
+    // SAFETY: arena.4096.purge takes null pointers and is thread-safe in jemalloc.
     unsafe {
-        _rjem_mallctl(
-            c"thread.tcache.flush".as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        );
         _rjem_mallctl(c"arena.4096.purge".as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
     }
 }
@@ -633,7 +626,8 @@ fn main() {
         tokio::spawn(app.uploads.clone().run());
         // Release startup churn right away, again once boot tasks settle, and every minute while idle.
         seimei_core::util::trim_heap();
-        let (trim_d, trim_pool, trim_cost) = (app.dispatcher.clone(), app.pool.clone(), app.cost.clone());
+        let (trim_d, trim_pool, trim_cost, trim_asr) =
+            (app.dispatcher.clone(), app.pool.clone(), app.cost.clone(), app.asr.clone());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
             seimei_core::util::trim_heap();
@@ -643,6 +637,9 @@ fn main() {
                 tick.tick().await;
                 if !trim_d.busy() && trim_pool.running() == 0 {
                     trim_cost.evict_idle();
+                    if let Some(asr) = &trim_asr {
+                        asr.evict_idle();
+                    }
                     seimei_core::util::trim_heap();
                 }
             }
@@ -762,7 +759,7 @@ mod alloc_tests {
         let narenas: u32 = read_opt(c"opt.narenas");
         let dirty: isize = read_opt(c"opt.dirty_decay_ms");
         let muzzy: isize = read_opt(c"opt.muzzy_decay_ms");
-        let tcache_max: usize = read_opt(c"opt.tcache_max");
+        let tcache: bool = read_opt(c"opt.tcache");
         let bg: bool = read_opt(c"opt.background_thread");
         let thp_ptr: *const c_char = {
             let mut p: *const c_char = std::ptr::null();
@@ -783,19 +780,9 @@ mod alloc_tests {
         assert_eq!(narenas, 1);
         assert_eq!(dirty, 0);
         assert_eq!(muzzy, 0);
-        assert_eq!(tcache_max, 1024);
+        assert!(!tcache);
         assert_eq!(thp, "never");
         assert!(!bg);
-        let flush_rc = unsafe {
-            _rjem_mallctl(
-                c"thread.tcache.flush".as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        assert_eq!(flush_rc, 0, "mallctl thread.tcache.flush failed: {flush_rc}");
         let purge_rc = unsafe {
             _rjem_mallctl(
                 c"arena.4096.purge".as_ptr(),

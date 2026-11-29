@@ -8,7 +8,7 @@ pub mod vocab;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -110,11 +110,12 @@ pub struct Context {
 }
 
 const ASR_TIMEOUT: Duration = Duration::from_secs(30);
+const DICT_IDLE: Duration = Duration::from_secs(120);
 
 pub struct Asr {
     pub cfg: Config,
     dir: PathBuf,
-    dict: RwLock<Arc<Dict>>,
+    dict: Mutex<Option<(Arc<Dict>, Instant)>>,
     repos: Mutex<HashMap<(PathBuf, String), Vec<String>>>,
     sent: Mutex<()>,
 }
@@ -123,13 +124,7 @@ impl Asr {
     pub fn new(cfg: Config, state: &Path) -> Arc<Asr> {
         let dir = state.join("asr");
         let _ = std::fs::create_dir_all(&dir);
-        Arc::new(Asr {
-            dict: RwLock::new(Arc::new(Dict::load(&dir))),
-            cfg,
-            dir,
-            repos: Mutex::default(),
-            sent: Mutex::default(),
-        })
+        Arc::new(Asr { dict: Mutex::new(None), cfg, dir, repos: Mutex::default(), sent: Mutex::default() })
     }
 
     pub fn dir(&self) -> &Path {
@@ -141,8 +136,24 @@ impl Asr {
         std::fs::read_to_string(&self.cfg.key_file).is_ok_and(|k| !k.trim().is_empty())
     }
 
+    /// Loads the dictionary on demand so idle boots do not hold ~70k word strings in RAM.
     fn dict(&self) -> Arc<Dict> {
-        self.dict.read().unwrap().clone()
+        let mut g = self.dict.lock().unwrap();
+        if let Some((d, at)) = g.as_mut() {
+            *at = Instant::now();
+            return d.clone();
+        }
+        let d = Arc::new(Dict::load(&self.dir));
+        *g = Some((d.clone(), Instant::now()));
+        d
+    }
+
+    /// Drops the cached dictionary after DICT_IDLE without dictation; next use reloads from disk.
+    pub fn evict_idle(&self) {
+        let mut g = self.dict.lock().unwrap();
+        if g.as_ref().is_some_and(|(_, at)| at.elapsed() >= DICT_IDLE) {
+            *g = None;
+        }
     }
 
     /// The list for this request, ranked and capped, each term with its source; and voxtral's one-line description.
@@ -364,7 +375,7 @@ impl Asr {
             }
         }
         if fetched {
-            *self.dict.write().unwrap() = Arc::new(Dict::load(&self.dir));
+            *self.dict.lock().unwrap() = None;
             crate::util::trim_heap();
         }
         loop {
@@ -375,7 +386,7 @@ impl Asr {
                 .and_then(|t| t.elapsed().ok())
                 .map_or(f64::MAX, |d| d.as_secs_f64() / 3600.0);
             let hour: u32 = chrono::Local::now().format("%H").to_string().parse().unwrap_or(12);
-            if self.dict().ready() && (age > 30.0 || ((2..6).contains(&hour) && age > 20.0)) {
+            if (age > 30.0 || ((2..6).contains(&hour) && age > 20.0)) && self.dict().ready() {
                 let me = self.clone();
                 let _ = tokio::task::spawn_blocking(move || me.build_auto()).await;
             }
