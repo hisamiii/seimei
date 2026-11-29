@@ -780,6 +780,11 @@ mod tests {
         assert!(l.inner.lock().unwrap().file.is_some());
         l.set_cache(0);
         assert!(l.inner.lock().unwrap().file.is_none());
+        // Restoring the cache cap lets resumed/unarchived logs cache new events again.
+        l.set_cache(CACHE);
+        assert_eq!(l.add(json!({"type": "user", "text": "warm"}))["id"], 23);
+        assert_eq!(l.inner.lock().unwrap().events.len(), 1);
+        assert_eq!(l.get(23).unwrap()["text"], "warm");
 
         // Corrupt tail with missing trailing newline: repairs file and recovers last valid id.
         let broken = base.join("broken.jsonl");
