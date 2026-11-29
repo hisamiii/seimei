@@ -195,6 +195,8 @@ function handle(ev) {
 // ---------- connection ----------
 
 let source = null;
+let retryTimer = 0;
+let connGen = 0;
 // Set once the page has its history (or the kept chat): before that, a stream from id 0 would replay the whole log.
 let ready = false;
 let awayTimer = 0;
@@ -215,10 +217,15 @@ function lost() {
 
 function connect() {
   if (!ready) return;
+  clearTimeout(retryTimer);
+  retryTimer = 0;
+  const gen = ++connGen;
   source?.close();
   lastSeen = Date.now();
-  source = new EventSource(`api/stream?after=${lastId}`);
-  source.onopen = () => {
+  const es = new EventSource(`api/stream?after=${lastId}`);
+  source = es;
+  es.onopen = () => {
+    if (gen !== connGen) return;
     // The board's changes while away went by on the stream: fetch it whole.
     loadTasks();
     refreshPage();
@@ -227,17 +234,28 @@ function connect() {
     lastSeen = Date.now();
     render();
   };
-  source.onmessage = (e) => {
+  es.onmessage = (e) => {
+    if (gen !== connGen) return;
     lastSeen = Date.now();
     handle(JSON.parse(e.data));
   };
-  source.onerror = () => {
+  es.onerror = () => {
+    if (gen !== connGen) return;
     lost();
     // The browser retries unless the server refused outright, and EventSource cannot see why: ask whether the session is still valid.
-    if (source.readyState === EventSource.CLOSED) {
+    if (es.readyState === EventSource.CLOSED) {
+      const again = () => {
+        if (gen !== connGen) return;
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(connect, 10000);
+      };
       fetch('api/auth/me')
-        .then((r) => (r.status === 401 ? location.reload() : setTimeout(connect, 10000)))
-        .catch(() => setTimeout(connect, 10000));
+        .then((r) => {
+          if (gen !== connGen) return;
+          if (r.status === 401) location.reload();
+          else again();
+        })
+        .catch(again);
     }
   };
 }

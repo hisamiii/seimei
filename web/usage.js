@@ -46,15 +46,15 @@ function harnesses() {
   return out;
 }
 
-function picker(list) {
+function picker(list, active) {
   const box = el('div', 'hsel');
   box.setAttribute('role', 'radiogroup');
   box.setAttribute('aria-label', 'Harness');
   for (const [k, title] of [['all', 'All'], ...list]) {
-    const b = el('button', `sl${pick === k ? ' on' : ''}`, title);
+    const b = el('button', `sl${active === k ? ' on' : ''}`, title);
     b.type = 'button';
     b.setAttribute('role', 'radio');
-    b.setAttribute('aria-checked', String(pick === k));
+    b.setAttribute('aria-checked', String(active === k));
     b.addEventListener('click', () => {
       pick = k;
       try { localStorage.setItem(PICK, k); } catch {}
@@ -65,7 +65,8 @@ function picker(list) {
   return box;
 }
 
-const shows = (k) => pick === 'all' || pick === k;
+const activePick = (list = harnesses()) => (pick !== 'all' && list.has(pick) ? pick : 'all');
+const shows = (k, active = activePick()) => active === 'all' || active === k;
 
 let usageAt = 0;
 async function loadUsage() {
@@ -106,12 +107,12 @@ function meter(label, w) {
 export function renderUsage() {
   const usage = S.usage;
   const list = harnesses();
-  if (pick !== 'all' && !list.has(pick)) pick = 'all';
+  const active = activePick(list);
   const body = [];
-  if (list.size > 1) body.push(picker(list));
+  if (list.size > 1) body.push(picker(list, active));
   // A server without by_harness has one set of windows.
   const by = usage?.by_harness || (usage?.windows ? { [usage.harness || '']: usage } : {});
-  const shown = Object.entries(by).filter(([k]) => shows(k));
+  const shown = Object.entries(by).filter(([k]) => shows(k, active));
   for (const [k, h] of shown) {
     const windows = windowList(h);
     if (!windows.length) continue;
@@ -124,7 +125,7 @@ export function renderUsage() {
   if (!body.some((b) => b.classList.contains('quota'))) body.push(el('p', 'usage-note', 'No usage yet'));
   body.push(todaySection());
   // Hidden once loaded empty: a server whose sessions all run on harnesses without prices.
-  if (shows(cost?.harness ?? '') && (!cost || cost.all.messages)) body.push(costSection());
+  if (shows(cost?.harness ?? '', active) && (!cost || cost.all.messages)) body.push(costSection());
   body.push(metricsSection());
   page.replaceChildren(...body);
   loadUsage();
@@ -295,10 +296,12 @@ async function loadCost() {
   costAt = Date.now();
   const r = await getJSON('api/cost');
   if (!r?.all) return;
+  const had = harnesses().has(r.harness);
   cost = r;
   if (S.tab !== 'usage') return;
   const old = page.querySelector('.cost');
-  if (old) old.replaceWith(costSection());
+  if (!had && r.harness && r.all.messages) renderUsage();
+  else if (old) old.replaceWith(costSection());
   else if (shows(cost.harness)) renderUsage();
 }
 
