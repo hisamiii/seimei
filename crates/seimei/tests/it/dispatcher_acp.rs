@@ -92,6 +92,39 @@ async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert_eq!(reply["text"], "one two three");
     assert!(prompts(&fake)[1].0.starts_with("!chunks"));
 
+    // Thought chunks buffer into update events between tool calls and still flash thinking.
+    let mut sub = first.events.subscribe();
+    let evs = turn(&first, "!thinksteps").await;
+    let mut saw_thinking = false;
+    while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(10), sub.recv()).await {
+        if e["type"] == "thinking" {
+            saw_thinking = true;
+            break;
+        }
+    }
+    assert!(saw_thinking, "first thought chunk flashes thinking");
+    let seq: Vec<(&str, &str)> = evs
+        .iter()
+        .filter_map(|e| {
+            let kind = e["type"].as_str()?;
+            match kind {
+                "update" | "assistant" => Some((kind, e["text"].as_str()?)),
+                "tool" => Some((kind, e["name"].as_str()?)),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        seq,
+        [
+            ("update", "Checking the files."),
+            ("tool", "Bash"),
+            ("tool", "Bash"),
+            ("update", "Wrapping up."),
+            ("assistant", "All set."),
+        ]
+    );
+
     // A message sent mid-turn waits for the turn's end, then goes as a turn of its own.
     let from = first.events.last_id();
     first.dispatcher.send("!slow", &[], vec![], &[], None, None);

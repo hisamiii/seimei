@@ -74,6 +74,7 @@ impl Session {
         self.stopping = false;
         self.last_text.clear();
         self.message.clear();
+        self.thought.clear();
         let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text };
         self.acp.as_ref().expect("a session").prompt_text(&prompt).map_err(|e| e.to_string())?;
         self.fresh = false;
@@ -95,20 +96,37 @@ impl Session {
         self.last_text = self.message.clone();
     }
 
+    /// Its thought so far, as one update event.
+    pub(super) fn flush_thought(&mut self) {
+        let text = std::mem::take(&mut self.thought);
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.w.add(json!({"type": "update", "text": text}));
+    }
+
     pub(super) fn acp_event(&mut self, ev: acp::Event) {
         use acp::{Event, Update};
         match ev {
             Event::Update(Update::Text(t)) => {
+                self.flush_thought();
                 self.chunk.push_str(&t);
                 self.chunk_until = Some(Instant::now() + CHUNK_PAUSE);
             }
-            // Its thinking stays out of the log, as the default harness's does.
-            Event::Update(Update::Thought(_)) => {}
+            Event::Update(Update::Thought(t)) => {
+                if !t.trim().is_empty() && !self.chunk.is_empty() {
+                    self.said();
+                    self.message.clear();
+                }
+                self.thought.push_str(&t);
+            }
             // Codex's own bookkeeping: no break in what it says.
             Event::Update(Update::Usage(u)) => self.acp_usage = Some(u),
             Event::Update(Update::RateLimits(_) | Update::Compacted) => {}
             Event::Update(u) => {
                 self.said();
+                self.flush_thought();
                 self.message.clear();
                 match u {
                     Update::ToolCall(t) => {
@@ -132,6 +150,7 @@ impl Session {
             }
             Event::TurnEnd(end) => {
                 self.said();
+                self.flush_thought();
                 self.turn = false;
                 self.turn_ended(end);
             }

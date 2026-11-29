@@ -903,6 +903,8 @@ struct Session {
     /// The agent's text so far, said in chunks: one assistant event once something else comes, or a pause.
     chunk: String,
     chunk_until: Option<Instant>,
+    /// The agent's thought so far, said in chunks: one update event once something else comes.
+    thought: String,
     /// The message the chunks make so far (a pause may say it in parts): its report is all of it.
     message: String,
     /// A new ACP session: its first prompt carries the shikigami prompt.
@@ -949,6 +951,7 @@ impl Session {
             queued: vec![],
             chunk: String::new(),
             chunk_until: None,
+            thought: String::new(),
             message: String::new(),
             fresh: false,
             stopping: false,
@@ -1005,6 +1008,9 @@ impl Session {
         self.pool.plugins.forget(&self.w.name(), Some(&self.w.id));
         self.turn = false;
         self.queued.clear();
+        self.chunk.clear();
+        self.chunk_until = None;
+        self.thought.clear();
         self.shells.clear();
         self.shell_wait = false;
     }

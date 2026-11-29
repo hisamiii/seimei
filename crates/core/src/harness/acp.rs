@@ -22,6 +22,8 @@ pub struct Session {
     waiting: Vec<(String, Vec<(String, String)>)>,
     /// The reply so far, whole once something else comes.
     reply: String,
+    /// The thought so far, whole once something else comes.
+    thought: String,
     thinking: bool,
     /// Codex's latest token use of the thread, for the turn's end, and the model it runs.
     usage: Option<Value>,
@@ -88,6 +90,7 @@ impl Session {
             turn: false,
             waiting: vec![],
             reply: String::new(),
+            thought: String::new(),
             thinking: false,
             usage: None,
             model,
@@ -113,6 +116,9 @@ impl Session {
             self.client.prompt_text(&text)
         };
         sent.map_err(|e| e.to_string())?;
+        self.reply.clear();
+        self.thought.clear();
+        self.thinking = false;
         self.turn = true;
         self.queue.push_back(Ev::Step);
         Ok(())
@@ -120,39 +126,55 @@ impl Session {
 
     /// The reply that streamed, as a whole, once something else comes.
     fn said(&mut self) {
-        self.thinking = false;
         let text = std::mem::take(&mut self.reply);
         if !text.trim().is_empty() {
             self.queue.push_back(Ev::Reply(text));
         }
     }
 
+    /// The thought that streamed, as one update once something else comes.
+    fn flush_thought(&mut self) {
+        self.thinking = false;
+        let text = std::mem::take(&mut self.thought);
+        let text = text.trim();
+        if !text.is_empty() {
+            self.queue.push_back(Ev::Update(text.to_string()));
+        }
+    }
+
     fn read(&mut self, ev: Event) {
         match ev {
             Event::Update(Update::Text(t)) => {
-                self.thinking = false;
+                self.flush_thought();
                 self.reply.push_str(&t);
                 self.queue.push_back(Ev::Text(t));
             }
-            Event::Update(Update::Thought(_)) => {
+            Event::Update(Update::Thought(t)) => {
                 if !self.thinking {
+                    if t.trim().is_empty() {
+                        return;
+                    }
                     self.said();
                     self.thinking = true;
                     self.queue.push_back(Ev::Thinking);
                 }
+                self.thought.push_str(&t);
             }
             Event::Update(Update::ToolCall(t)) => {
                 self.said();
+                self.flush_thought();
                 let (name, input) = shaped(&t);
                 self.queue.push_back(Ev::Tool { id: t.id, name, input, agent: None });
             }
             Event::Update(Update::ToolCallUpdate(t)) if matches!(t.status.as_str(), "completed" | "failed") => {
                 self.said();
+                self.flush_thought();
                 let error = t.status == "failed";
                 self.queue.push_back(Ev::Result { id: t.id, text: t.content.join("\n"), error });
             }
             Event::Update(Update::Compacted) => {
                 self.said();
+                self.flush_thought();
                 self.queue.push_back(Ev::Compacted);
             }
             Event::Update(Update::Usage(u)) => self.usage = Some(u),
@@ -160,6 +182,7 @@ impl Session {
             Event::Update(_) => {}
             Event::TurnEnd(end) => {
                 self.said();
+                self.flush_thought();
                 self.turn = false;
                 if let Some(u) = self.usage.take() {
                     let session = self.client.session_id.clone();

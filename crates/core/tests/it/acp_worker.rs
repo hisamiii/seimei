@@ -120,6 +120,33 @@ async fn acp_shikigami() {
     assert_eq!(said(&w, from), ["one two three"]);
     assert_eq!(w.rec().result, "one two three");
 
+    // Thought chunks buffer into update events between tool calls, skipping whitespace-only thoughts.
+    let (from, ok) = turn(&w, "!thinksteps", "done").await;
+    assert!(ok);
+    let evs = log(&w);
+    let seq: Vec<(&str, &str)> = evs[from..]
+        .iter()
+        .filter_map(|e| {
+            let kind = e["type"].as_str()?;
+            match kind {
+                "update" | "assistant" => Some((kind, e["text"].as_str()?)),
+                "tool" => Some((kind, e["summary"].as_str()?)),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        seq,
+        [
+            ("update", "Checking the files."),
+            ("tool", "Run ls"),
+            ("tool", "Run pwd"),
+            ("update", "Wrapping up."),
+            ("assistant", "All set."),
+        ]
+    );
+    assert_eq!(w.rec().result, "All set.");
+
     // A pause mid-message says it in parts; the report is all of it.
     let (from, ok) = turn(&w, "!slow", "done").await;
     assert!(ok);
