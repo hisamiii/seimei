@@ -1,7 +1,9 @@
 //! tests/cases/workers.json: the shikigami helpers.
 
 use seimei_core::tools::{PEEK_FULL_MAX, capped, summon_problem, whole};
-use seimei_core::workers::{Batch, Out, Record, first_line, flushed, queue, slug, split_title, thread_name, title_of};
+use seimei_core::workers::{
+    Batch, Out, Record, first_line, flushed, queue, slug, split_title, stoppable, thread_name, title_of,
+};
 use serde_json::{Value, json};
 
 #[test]
@@ -90,4 +92,14 @@ fn a_full_peek_keeps_the_last_message_whole() {
     assert_eq!(got, format!("{want}\n[... 10 more characters left out; all of it is in its log: /x.jsonl]"));
 
     assert_eq!(whole("h", None, "f"), "h\nIt has sent no message yet.");
+}
+
+#[test]
+fn stoppable_includes_starting_and_active_states() {
+    for s in ["starting", "running", "asking"] {
+        assert!(stoppable(s), "{s} should be stoppable");
+    }
+    for s in ["done", "stopped", "failed", "parked", ""] {
+        assert!(!stoppable(s), "{s} should not be stoppable");
+    }
 }

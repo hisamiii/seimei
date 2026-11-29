@@ -85,6 +85,7 @@ impl Session {
             self.thought.clear();
         }
         self.stopping = false;
+        self.stop_due = None;
         self.last_text.clear();
         self.message.clear();
         let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text };
@@ -192,8 +193,22 @@ impl Session {
         }
     }
 
+    /// Drops queued ACP messages and records a system note so nothing disappears silently.
+    pub(super) fn drop_queued(&mut self) -> String {
+        let n = self.queued.len();
+        self.queued.clear();
+        let unsent = match n {
+            0 => return String::new(),
+            1 => " The message sent during the turn did not go.".to_string(),
+            n => format!(" The {n} messages sent during the turn did not go."),
+        };
+        self.w.add(json!({"type": "system", "text": unsent.trim()}));
+        unsent
+    }
+
     /// A turn ended with its stop reason (or the agent failed): the next queued message goes on, else it reports.
     pub(super) fn turn_ended(&mut self, end: Result<String, String>) {
+        self.stop_due = None;
         let fresh = self.w.edit(|r| {
             r.turns += 1;
             r.turns == 1
@@ -229,19 +244,14 @@ impl Session {
             self.pool.usage.nudge();
         }
         let stopped = self.stopping || end.as_deref() == Ok("cancelled");
-        let queued = std::mem::take(&mut self.queued);
-        if !stopped && end.is_ok() && !queued.is_empty() && self.prompt_acp(queued.join("\n\n")).is_ok() {
-            return;
+        if !stopped && end.is_ok() && !self.queued.is_empty() {
+            let queued = std::mem::take(&mut self.queued);
+            if self.prompt_acp(queued.join("\n\n")).is_ok() {
+                return;
+            }
+            self.queued = queued;
         }
-        // Messages that came during the turn and cannot go on: said, never dropped quietly.
-        let unsent = match queued.len() {
-            0 => String::new(),
-            1 => " The message sent during the turn did not go.".to_string(),
-            n => format!(" The {n} messages sent during the turn did not go."),
-        };
-        if !unsent.is_empty() {
-            self.w.add(json!({"type": "system", "text": unsent.trim()}));
-        }
+        let unsent = self.drop_queued();
         let text = self.last_text.trim().to_string();
         let state = self.w.state();
         if state == "asking" && !stopped {
