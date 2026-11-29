@@ -21,7 +21,7 @@ use crate::plugins::Plugins;
 use crate::push::Push;
 use crate::util::{as_text, chars, hex, local_time, now, random_bytes, read_json, save_json, stat_field};
 
-pub const TRIGGERS: [(&str, &str); 10] = [
+pub const TRIGGERS: [(&str, &str); 11] = [
     ("shikigami_done", "a shikigami (target: its name, or * for any) finishes its task"),
     ("shikigami_failed", "a shikigami fails"),
     ("shikigami_asks", "a shikigami asks a question"),
@@ -44,9 +44,13 @@ pub const TRIGGERS: [(&str, &str); 10] = [
         "after_reboot",
         "wakes you after the machine reboots, with what ran before (session and message: resume a session of the user's they approved the reboot for)",
     ),
+    (
+        "after_restart",
+        "wakes you after seimei restarts (including after a deploy, once deploy.sh finishes verifying), with your note",
+    ),
 ];
 /// The triggers that wake the dispatcher with its note; a title pings the user too.
-pub const WAKES: [&str; 4] = ["command_exits", "time", "after_reboot", "shikigami_all_done"];
+pub const WAKES: [&str; 5] = ["command_exits", "time", "after_reboot", "after_restart", "shikigami_all_done"];
 /// A command's exit code goes to its exit file: the code survives seimei's restarts, unlike a child's status.
 const RUN: &str = "sh -c \"$1\"; echo $? > \"$2\"";
 /// A command's output is kept this long after it ends, for a later look.
@@ -257,6 +261,12 @@ impl Watches {
                 }
                 rule["by"] = json!(r.by);
                 rule["session"] = r.session;
+            }
+            "after_restart" => {
+                if r.note.trim().is_empty() && r.title.trim().is_empty() {
+                    return Err("after_restart needs a note for you, or a title to ping the user".into());
+                }
+                rule["by"] = json!(r.by);
             }
             "shikigami_all_done" => {
                 if r.shikigami.is_empty() {
@@ -517,6 +527,33 @@ impl Watches {
         taken
     }
 
+    /// After seimei starts: fire every armed after_restart rule created before this start (and not yet expired).
+    pub fn fire_after_restart(&self, started_at: f64, deploy: &str) -> usize {
+        let due = |r: &Value| {
+            r["trigger"] == "after_restart"
+                && r["created"].as_f64().is_some_and(|c| c <= started_at)
+                && r["expires"].as_f64().is_none_or(|e| e > started_at)
+        };
+        let taken: Vec<Value> = {
+            let mut rules = self.rules.lock().unwrap();
+            let (taken, kept): (Vec<Value>, Vec<Value>) = rules.drain(..).partition(due);
+            if !taken.is_empty() {
+                *rules = kept;
+                save_json(&self.path, &*rules);
+            }
+            taken
+        };
+        let what = if deploy.is_empty() {
+            "seimei restarted.".to_string()
+        } else {
+            format!("seimei restarted. {deploy}")
+        };
+        for r in &taken {
+            self.woke(r, &what, "");
+        }
+        taken.len()
+    }
+
     /// The rules as they are now.
     pub fn rules(&self) -> Vec<Value> {
         self.rules.lock().unwrap().clone()
@@ -557,6 +594,15 @@ impl Watches {
                         "reboot",
                         head,
                         if by.is_empty() { "seimei".into() } else { format!("left by {by}") },
+                        &r["created"],
+                    )
+                }
+                "after_restart" => {
+                    let head = or(&note, or(&title, "after a restart".into()));
+                    (
+                        "reboot",
+                        head,
+                        if by.is_empty() { "after restart".into() } else { format!("after restart · {by}") },
                         &r["created"],
                     )
                 }
@@ -642,6 +688,11 @@ impl Watches {
                 let due = local_time(r["due"].as_f64().unwrap_or(0.0), "%a %Y-%m-%d %H:%M");
                 let every = r["every"].as_f64().map(|e| format!(", then every {}", mins(e))).unwrap_or_default();
                 format!("{id}: time {target}, next {due}{every}")
+            }
+            "after_restart" => {
+                let by =
+                    Some(as_text(&r["by"])).filter(|b| !b.is_empty()).map(|b| format!(" from {b}")).unwrap_or_default();
+                format!("{id}: after_restart{by}, expires in {}", mins(r["expires"].as_f64().unwrap_or(0.0) - at))
             }
             _ => {
                 let by =
