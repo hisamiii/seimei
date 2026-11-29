@@ -136,9 +136,14 @@ fn make_thumb(src: &Path, out: &Path, is_webp: bool) -> Option<()> {
     cfg.quality = 82.0;
     cfg.method = 4;
     let webp = enc.encode_advanced(&cfg).ok()?;
-    let tmp = out.with_extension("tmp");
-    std::fs::write(&tmp, &*webp).ok()?;
-    std::fs::rename(&tmp, out).ok()
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = out.with_extension(format!("tmp.{}.{n}", std::process::id()));
+    if std::fs::write(&tmp, &*webp).is_err() || std::fs::rename(&tmp, out).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    Some(())
 }
 
 /// A GIF with more than one frame, or a WebP with the animation flag.
@@ -181,5 +186,37 @@ mod tests {
         assert!(f.dims("../x.png").is_none() && f.dims("0123.png").is_none());
         assert_eq!(f.sizes.lock().unwrap().len(), 1, "only stored files are cached");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_thumbs_write_distinct_temp_files() {
+        let dir = std::env::temp_dir().join(format!("seimei-files-race-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = std::sync::Arc::new(Files::new(&dir));
+        let mut img = image::RgbImage::new(1600, 1200);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([(x * 5 % 251) as u8, (y * 11 % 241) as u8, ((x + y) % 256) as u8]);
+        }
+        let mut png = vec![];
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let (name, _) = f.save(&png).unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (f, name) = (f.clone(), name.clone());
+                std::thread::spawn(move || f.thumb(&name).unwrap())
+            })
+            .collect();
+        for t in threads {
+            let p = t.join().unwrap();
+            assert!(p.to_string_lossy().ends_with("-1280.webp"));
+            assert_eq!(imagesize::size(&p).unwrap().width, 1280);
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&f.thumbs)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
