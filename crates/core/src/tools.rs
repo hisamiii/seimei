@@ -951,6 +951,7 @@ impl Tools {
                     every: arg(a, "every"),
                     session: Value::Null,
                     by: String::new(),
+                    shikigami: vec![],
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
                 // An unknown trigger is the first thing to hear about, then a missing title.
@@ -966,11 +967,24 @@ impl Tools {
                     rule.session =
                         json!({"id": s.session_id, "name": s.name, "cwd": s.cwd, "message": arg(a, "message")});
                 }
+                if rule.trigger == "shikigami_all_done" && rule.target != "*" {
+                    for key in rule.target.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                        let Some(w) = self.pool.find(key) else {
+                            return text(&format!("Could not add: no shikigami \"{key}\"."), true);
+                        };
+                        if !rule.shikigami.iter().any(|(id, _, _)| *id == w.id) {
+                            rule.shikigami.push((w.id.clone(), w.name(), w.state()));
+                        }
+                    }
+                }
                 let r = match self.watches.add(rule) {
                     Ok(r) => r,
                     Err(e) => return text(&format!("Could not add: {e}"), true),
                 };
                 let id = r["id"].as_str().unwrap_or("");
+                if r["fired"] == true {
+                    return text(&format!("Added {id}: they have all ended already, so it fired now."), false);
+                }
                 if wakes {
                     return text(&format!("Added {}.", Watches::wake_line(&r, now())), false);
                 }

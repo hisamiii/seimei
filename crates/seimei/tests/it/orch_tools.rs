@@ -1,4 +1,4 @@
-//! The dispatcher's tools for running shikigami, called as the harness calls them, on the fake CLI: peek in full.
+//! The dispatcher's tools for running shikigami, called as the harness calls them, on the fake CLI: peek in full, and a watch on all of a group ending.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -61,4 +61,29 @@ async fn run(state: PathBuf, work: PathBuf) {
     assert!(!error, "{whole}");
     assert!(whole.ends_with(&format!("Its last message, in full:\n{report}")), "{whole}");
     assert!(!whole.contains("[user]"), "{whole}");
+
+    // shikigami_all_done: names must be known, and the rule waits for the one still running.
+    tokio::spawn(app.watches.clone().run(app.events.clone()));
+    let (said, error) = call(&app, "summon", summon("runner", "!run", &work)).await;
+    assert!(!error, "{said}");
+    let runner = app.pool.find("runner").unwrap();
+    let r2 = runner.clone();
+    assert!(until(20, || r2.state() == "running").await, "{}", runner.state());
+    let all =
+        |target: &str| json!({"action": "add", "trigger": "shikigami_all_done", "target": target, "note": "merge"});
+    let (said, error) = call(&app, "watch", all("reporter, ghost")).await;
+    assert!(error && said == "Could not add: no shikigami \"ghost\".", "{said}");
+    let (said, error) = call(&app, "watch", all(&format!("reporter,{}", runner.id))).await;
+    assert!(!error && said.contains("shikigami_all_done reporter,runner, waiting on runner (running)"), "{said}");
+    assert_eq!(app.watches.rules().len(), 1);
+    // The runner is stopped: every one has ended, and the rule fires and goes.
+    let (said, _) = call(&app, "stop", json!({"worker": "runner"})).await;
+    assert!(said.starts_with("Stopping runner"), "{said}");
+    assert!(until(20, || app.watches.rules().is_empty()).await, "{:?}", app.watches.rules());
+    assert_eq!(runner.state(), "stopped");
+
+    // All of them ended already: it fires as it is added.
+    let (said, error) = call(&app, "watch", all("reporter,runner")).await;
+    assert!(!error && said.ends_with("they have all ended already, so it fired now."), "{said}");
+    assert!(app.watches.rules().is_empty());
 }
