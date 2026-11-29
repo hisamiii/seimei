@@ -111,6 +111,68 @@ mod tests {
         assert!(!asks("Why did it fail? The cache was stale.\n\nFixed and deployed."));
         assert!(!asks("Noted."));
     }
+
+    struct FailingHarness {
+        fail_on: usize,
+        sent: Vec<String>,
+    }
+
+    impl super::Harness for FailingHarness {
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+        fn session_id(&self) -> String {
+            "s".into()
+        }
+        fn resumes(&self) -> bool {
+            true
+        }
+        fn send(&mut self, text: &str, _images: &[(String, String)]) -> Result<(), String> {
+            if self.sent.len() == self.fail_on {
+                return Err("broken pipe".into());
+            }
+            self.sent.push(text.into());
+            Ok(())
+        }
+        fn recv(&mut self) -> crate::harness::Fut<'_, Option<super::Ev>> {
+            Box::pin(async { None })
+        }
+        fn interrupt(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn compact(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn close(&mut self) -> crate::harness::Fut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[test]
+    fn failed_send_preserves_message_and_unsent_pending_order() {
+        let msg = |t: &str| super::Content { text: t.into(), images: vec![] };
+        let mut pending = vec![msg("m1"), msg("m2"), msg("m3")];
+        let mut h = FailingHarness { fail_on: 1, sent: vec![] };
+        assert_eq!(super::flush_pending(&mut pending, &mut h), Err("broken pipe".into()));
+        assert_eq!(h.sent, ["m1"]);
+        let left: Vec<&str> = pending.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(left, ["m2", "m3"]);
+
+        // A live send failure also re-queues at the front ahead of any older pending items.
+        let mut h2 = FailingHarness { fail_on: 0, sent: vec![] };
+        assert_eq!(super::send_or_requeue(&mut pending, msg("m0"), &mut h2), Err("broken pipe".into()));
+        let left: Vec<&str> = pending.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(left, ["m0", "m2", "m3"]);
+
+        // Reconnected harness delivers all preserved items in exact order.
+        let mut ok = FailingHarness { fail_on: 99, sent: vec![] };
+        assert_eq!(super::flush_pending(&mut pending, &mut ok), Ok(()));
+        assert_eq!(ok.sent, ["m0", "m2", "m3"]);
+        assert!(pending.is_empty());
+    }
 }
 
 /// Lowercase, one space between words.
@@ -890,6 +952,31 @@ enum After {
     Idle,
 }
 
+/// Sends queued messages in order; on error, restores the failed item and any unsent tail at the front.
+fn flush_pending(pending: &mut Vec<Content>, h: &mut dyn Harness) -> Result<(), String> {
+    let mut drained = std::mem::take(pending).into_iter();
+    while let Some(c) = drained.next() {
+        if let Err(e) = h.send(&c.text, &c.images) {
+            let mut retry = Vec::with_capacity(1 + drained.len() + pending.len());
+            retry.push(c);
+            retry.extend(drained);
+            retry.append(pending);
+            *pending = retry;
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Sends one message; on error, places it at the front of `pending` so the next session delivers it.
+fn send_or_requeue(pending: &mut Vec<Content>, c: Content, h: &mut dyn Harness) -> Result<(), String> {
+    if let Err(e) = h.send(&c.text, &c.images) {
+        pending.insert(0, c);
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl Turns {
     fn new(d: Arc<Dispatcher>) -> Turns {
         Turns {
@@ -989,10 +1076,8 @@ impl Turns {
 
     /// A connected session until the agent exits; returns why it ended.
     async fn session(&mut self, h: &mut dyn Harness, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> String {
-        for c in std::mem::take(&mut self.pending) {
-            if let Err(e) = h.send(&c.text, &c.images) {
-                return e;
-            }
+        if let Err(e) = flush_pending(&mut self.pending, h) {
+            return e;
         }
         loop {
             let notes_due = self.notes_due;
@@ -1018,7 +1103,7 @@ impl Turns {
                     }
                     Some(cmd) => {
                         if let Some(c) = self.command(cmd)
-                            && let Err(e) = h.send(&c.text, &c.images)
+                            && let Err(e) = send_or_requeue(&mut self.pending, c, h)
                         {
                             return e;
                         }
@@ -1046,7 +1131,7 @@ impl Turns {
                         let notes: Vec<&str> = self.notes.iter().map(|n| n.rsplit('\0').next().unwrap_or(n)).collect();
                         let src = Some(Source::Event("notes waited 30 min".into(), class(&notes.join("\n"))));
                         if let Some(c) = self.deliver(String::new(), vec![], src)
-                            && let Err(e) = h.send(&c.text, &c.images)
+                            && let Err(e) = send_or_requeue(&mut self.pending, c, h)
                         {
                             return e;
                         }
