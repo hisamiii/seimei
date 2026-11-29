@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use crate::paths::home;
 use crate::util::{chars, read_tail, uuid4};
 
+/// The harness's key in usage.json and the name the Usage tab shows for it.
+pub const KIND: &str = "claude";
+pub const TITLE: &str = "Claude";
 /// The Claude Code version seimei's protocol client was built against; older ones may lack parts of it.
 pub const TESTED: (u32, u32) = (2, 1);
 /// Built-in tools no session of seimei's has a use for: scheduling, notebooks, worktree switching, remote triggers, design sync, and pushes (seimei pings through notify).

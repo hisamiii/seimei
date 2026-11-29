@@ -464,6 +464,7 @@ fn main() {
         .and_then(|v| v.as_str())
         .filter(|h| !h.is_empty())
         .map(String::from);
+    app.usage.set_primary(&seimei_core::usage::harness_key(Some(&disp_harness), Some(&agents)));
     if let Some(poll) = seimei_core::agy::quota_config(&disp_harness, &disp_model, worker_harness.as_deref(), &agents) {
         app.usage.enable_agy(poll);
     }

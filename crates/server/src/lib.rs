@@ -400,6 +400,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/interrupt", post(interrupt))
         .route("/api/approvals/{aid}", post(decide))
         .route("/api/usage", get(usage_view))
+        .route("/api/usage/today", get(usage_today))
         .route("/api/cost", get(cost_view))
         .route("/api/metrics", get(metrics_view))
         .route("/api/audit", get(audit))
@@ -1172,6 +1173,15 @@ async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response 
 async fn usage_view(State(app): Shared) -> Response {
     let _ = app.usage.refresh_agy(15.0).await;
     ok(app.usage.snapshot())
+}
+
+/// Today's tokens per harness and per session, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
+async fn usage_today(State(app): Shared) -> Response {
+    let today = tokio::task::spawn_blocking(move || {
+        let own = app.pool.own_sessions();
+        app.usage.today(&app.cost, &seimei_core::agy::default_root(), &own)
+    });
+    ok(today.await.unwrap_or_else(|_| json!({})))
 }
 
 async fn cost_view(State(app): Shared) -> Response {

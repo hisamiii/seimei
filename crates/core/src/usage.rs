@@ -1,7 +1,7 @@
-//! Account usage: the plan's rolling windows as the harness reports them, today's tokens per seimei session, and
+//! Account usage: each harness's rolling windows as it reports them, today's tokens per session, and
 //! (with cost.rs) what each session spent at API prices and what 1% of the 5-hour window costs, now and before.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -11,9 +11,11 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
 use crate::agy::{self, QuotaPoll};
-use crate::cost::Cost;
+use crate::cost::{Cost, Spend};
 use crate::events::EventLog;
+use crate::sessions::Own;
 use crate::util::{append_line, local_time, now, read_json, save_json};
+use crate::workers::{Agent, harness};
 
 const NAMES: [(&str, &str); 2] = [("five_hour", "5-hour"), ("seven_day", "Weekly")];
 const WARN_AT: [f64; 2] = [0.8, 0.95];
@@ -42,28 +44,104 @@ fn today() -> String {
     Local::now().date_naive().to_string()
 }
 
-/// usage.json: the windows as last read, the warnings given, the 5-hour history and today's tokens per session.
+/// The usage.json key a harness setting's readings go under: an ACP agent's name, `agy` for any agent that runs it, else the built-in harness.
+pub fn harness_key(setting: Option<&str>, agents: Option<&BTreeMap<String, Agent>>) -> String {
+    let Some(name) = setting.and_then(|h| h.strip_prefix("acp:")) else { return harness::KIND.into() };
+    if agents.and_then(|a| a.get(name)).is_some_and(|a| agy::is_binary(Path::new(&a.command))) {
+        return agy::KIND.into();
+    }
+    name.into()
+}
+
+/// How the Usage tab and the usage tool name a harness.
+pub fn harness_title(key: &str) -> String {
+    match key {
+        agy::KIND => agy::TITLE.into(),
+        harness::KIND => harness::TITLE.into(),
+        _ => {
+            let mut c = key.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        }
+    }
+}
+
+/// The highest share used in each 5-hour window, by its reset time; the last 60 windows.
+fn peak(history: &mut Value, resets: f64, used: f64) {
+    let h = history.as_object_mut().expect("history is an object");
+    let k = (resets as i64).to_string();
+    let best = h.get(&k).and_then(Value::as_f64).unwrap_or(0.0).max(used);
+    h.insert(k, json!(best));
+    let mut keys: Vec<i64> = h.keys().filter_map(|k| k.parse().ok()).collect();
+    keys.sort();
+    for old in keys.iter().take(keys.len().saturating_sub(60)) {
+        h.remove(&old.to_string());
+    }
+}
+
+/// Who a session is, from seimei's label for it: its name and "seimei", "shikigami" or "thread".
+fn owner(label: &str) -> (String, &'static str) {
+    if let Some(n) = label.strip_prefix("shikigami ") {
+        return (n.into(), "shikigami");
+    }
+    if let Some(n) = label.strip_prefix("side thread ") {
+        return (n.into(), "thread");
+    }
+    ("seimei".into(), "seimei")
+}
+
+/// One session's tokens today. who: "seimei", "shikigami", "thread", or "yours" for the user's own.
+struct Row {
+    harness: String,
+    id: String,
+    name: String,
+    who: &'static str,
+    /// At API prices, for a harness with a price table.
+    usd: Option<f64>,
+    spend: Spend,
+}
+
+impl Row {
+    fn json(&self) -> Value {
+        let s = &self.spend;
+        json!({
+            "harness": self.harness, "id": self.id, "name": self.name, "who": self.who,
+            "usd": self.usd.map(|u| (u * 100.0).round() / 100.0), "calls": s.calls, "input": s.input,
+            "output": s.output, "cache_read": s.cache_read, "cache_write": s.cache_write,
+        })
+    }
+
+    fn total_in(&self) -> u64 {
+        self.spend.input + self.spend.cache_read + self.spend.cache_write
+    }
+}
+
+/// usage.json: per harness, its windows as last read, the warnings given and the 5-hour history; and today's tokens per session.
+/// Each harness keeps its own windows: one harness's reading never replaces another's.
 pub struct Usage {
     path: PathBuf,
-    /// rate-limits.jsonl: every reading as it came, with its time and session, so the windows' course can be shown.
+    /// rate-limits.jsonl: every reading as it came, with its time, harness and session, so the windows' course can be shown.
     log: PathBuf,
     events: Option<Arc<EventLog>>,
     data: Mutex<Value>,
+    /// The dispatcher's harness: the top-level windows older clients read are its own.
+    primary: OnceLock<String>,
     /// Antigravity quota polling configuration, when the active harness uses `agy`.
     agy: OnceLock<QuotaPoll>,
     /// Serializes `agy /usage` subprocess polls and holds the last successful fetch time.
     agy_last: tokio::sync::Mutex<f64>,
     /// Wakes the background quota poller after a turn finishes.
     agy_wake: Arc<Notify>,
+    /// Today's tokens per Antigravity session, from its transcripts.
+    agy_tally: Mutex<agy::Tally>,
 }
 
 impl Usage {
     pub fn new(state: &Path, events: Option<Arc<EventLog>>) -> Usage {
         let path = state.join("usage.json");
         let mut data = read_json(&path).filter(Value::is_object).unwrap_or_else(|| json!({}));
-        // history: the highest share used in each 5-hour window, by its reset time.
+        Usage::migrate(&mut data);
         // seen: the running totals the harness last reported per session, which give each turn's share.
-        for k in ["windows", "warned", "history", "seen", "agy_cache"] {
+        for k in ["by_harness", "seen", "agy_cache"] {
             if !data[k].is_object() {
                 data[k] = json!({});
             }
@@ -73,10 +151,34 @@ impl Usage {
             log: state.join("rate-limits.jsonl"),
             events,
             data: Mutex::new(data),
+            primary: OnceLock::new(),
             agy: OnceLock::new(),
             agy_last: tokio::sync::Mutex::new(0.0),
             agy_wake: Arc::new(Notify::new()),
+            agy_tally: Mutex::new(agy::Tally::default()),
         }
+    }
+
+    /// An older usage.json held one harness's windows at the top level: they move under that harness.
+    fn migrate(d: &mut Value) {
+        if d["by_harness"].is_object() {
+            return;
+        }
+        let key = if d["source"] == agy::KIND { agy::KIND } else { harness::KIND };
+        let mut h = Map::new();
+        let m = d.as_object_mut().expect("usage.json is an object");
+        for k in ["windows", "status", "updated", "source", "history", "warned"] {
+            if let Some(v) = m.shift_remove(k) {
+                h.insert(k.into(), v);
+            }
+        }
+        let read = h.get("windows").and_then(Value::as_object).is_some_and(|w| !w.is_empty());
+        d["by_harness"] = if read { json!({key: h}) } else { json!({}) };
+    }
+
+    /// Set the dispatcher's harness key (see `harness_key`); without one, the built-in harness is the primary.
+    pub fn set_primary(&self, key: &str) {
+        let _ = self.primary.set(key.into());
     }
 
     /// Enable Antigravity quota polling via `agy -p /usage --output-format json`.
@@ -99,7 +201,7 @@ impl Usage {
             return Ok(false);
         }
         let (windows, status) = agy::fetch_quota(cfg).await?;
-        self.set_windows("agy", windows, &status, "agy");
+        self.set_windows(agy::KIND, windows, &status, agy::KIND);
         *last = now();
         Ok(true)
     }
@@ -129,79 +231,128 @@ impl Usage {
         }
     }
 
-    fn snap(d: &mut Value) -> Value {
-        Usage::roll(d);
-        let at = now();
-        let mut windows = d["windows"].clone();
-        // A window past its reset has started over; the next reading fills it in.
-        for w in windows.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
-            if w["resets_at"].as_f64().is_some_and(|r| r > 0.0 && r <= at) {
-                w["utilization"] = json!(0.0);
-                w["stale"] = json!(true);
+    /// One harness's entry in usage.json, made on first use.
+    fn entry<'a>(d: &'a mut Value, key: &str) -> &'a mut Value {
+        let h = &mut d["by_harness"][key];
+        for k in ["windows", "history", "warned"] {
+            if !h[k].is_object() {
+                h[k] = json!({});
             }
         }
+        h
+    }
+
+    /// The harness the top-level windows show: the primary once it has a reading, else the one read last.
+    fn main_key(&self, d: &Value) -> Option<String> {
+        let by = d["by_harness"].as_object()?;
+        let read = |h: &Value| h["windows"].as_object().is_some_and(|w| !w.is_empty());
+        let primary = self.primary.get().map_or(harness::KIND, String::as_str);
+        if by.get(primary).is_some_and(read) {
+            return Some(primary.into());
+        }
+        let updated = |h: &Value| h["updated"].as_f64().unwrap_or(0.0);
+        by.iter().filter(|(_, h)| read(h)).max_by(|a, b| updated(a.1).total_cmp(&updated(b.1))).map(|(k, _)| k.clone())
+    }
+
+    fn snap(&self, d: &mut Value) -> Value {
+        Usage::roll(d);
+        let at = now();
+        let main = self.main_key(d);
+        let mut keys: Vec<String> = main.iter().cloned().collect();
+        keys.extend(
+            d["by_harness"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.keys())
+                .filter(|k| main.as_ref() != Some(k))
+                .cloned(),
+        );
+        let mut by = Map::new();
+        for k in keys {
+            let h = &d["by_harness"][&k];
+            let mut windows = h["windows"].clone();
+            if windows.as_object().is_none_or(|w| w.is_empty()) {
+                continue;
+            }
+            // A window past its reset has started over; the next reading fills it in.
+            for w in windows.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+                if w["resets_at"].as_f64().is_some_and(|r| r > 0.0 && r <= at) {
+                    w["utilization"] = json!(0.0);
+                    w["stale"] = json!(true);
+                }
+            }
+            let title = harness_title(&k);
+            by.insert(
+                k,
+                json!({"title": title, "source": h["source"], "windows": windows, "status": h["status"], "updated": h["updated"]}),
+            );
+        }
+        let top = main.as_ref().and_then(|k| by.get(k)).cloned().unwrap_or_else(|| json!({"windows": {}}));
         json!({
             "type": "usage",
-            "source": d["source"],
-            "windows": windows,
-            "status": d["status"],
-            "updated": d["updated"],
+            "harness": main,
+            "source": top["source"],
+            "windows": top["windows"],
+            "status": top["status"],
+            "updated": top["updated"],
+            "by_harness": by,
             "today": d["today"],
         })
     }
 
     /// The Usage tab's view.
     pub fn snapshot(&self) -> Value {
-        Usage::snap(&mut self.data.lock().unwrap())
+        self.snap(&mut self.data.lock().unwrap())
     }
 
-    /// The weekly window's reset, for the cost summary's week.
+    /// The built-in harness's weekly reset, for the cost summary's week.
     pub fn week_resets(&self) -> Option<f64> {
-        self.data.lock().unwrap()["windows"]["seven_day"]["resets_at"].as_f64().filter(|&r| r > 0.0)
+        let d = self.data.lock().unwrap();
+        d["by_harness"][harness::KIND]["windows"]["seven_day"]["resets_at"].as_f64().filter(|&r| r > 0.0)
     }
 
     fn changed(&self, d: &mut Value) {
         save_json(&self.path, d);
         if let Some(ev) = &self.events {
-            ev.flash(Usage::snap(d));
+            ev.flash(self.snap(d));
         }
     }
 
-    /// Replace all quota windows from a complete provider snapshot (e.g. Antigravity's `/usage`).
-    pub fn set_windows(&self, source: &str, windows: Map<String, Value>, status: &str, from: &str) {
-        let line = json!({"t": (now() * 10.0).round() / 10.0, "from": from, "source": source, "status": status, "windows": windows});
+    /// A window's label for a warning: with the harness's name when another harness has readings too.
+    fn warn_label(d: &Value, key: &str, label: String) -> String {
+        let others = d["by_harness"].as_object().is_some_and(|m| m.keys().any(|k| k != key));
+        if others { format!("{} {label}", harness_title(key)) } else { label }
+    }
+
+    /// Replace one harness's windows from a complete provider snapshot (e.g. Antigravity's `/usage`).
+    pub fn set_windows(&self, key: &str, windows: Map<String, Value>, status: &str, from: &str) {
+        let line = json!({"t": (now() * 10.0).round() / 10.0, "from": from, "harness": key, "status": status, "windows": windows});
         if let Err(e) = append_line(&self.log, &line.to_string()) {
             eprintln!("seimei: usage: {}: {e}", self.log.display());
         }
         let mut d = self.data.lock().unwrap();
-        d["windows"] = Value::Object(windows.clone());
-        for (key, w) in &windows {
+        Usage::entry(&mut d, key)["windows"] = Value::Object(windows.clone());
+        for (wkey, w) in &windows {
             let Some(used) = w["utilization"].as_f64() else { continue };
             let resets = w["resets_at"].as_f64().filter(|&r| r > 0.0);
-            if let Some(r) = resets.filter(|_| key == "five_hour") {
-                let h = d["history"].as_object_mut().expect("history is an object");
-                let k = (r as i64).to_string();
-                let best = h.get(&k).and_then(Value::as_f64).unwrap_or(0.0).max(used);
-                h.insert(k, json!(best));
-                let mut keys: Vec<i64> = h.keys().filter_map(|k| k.parse().ok()).collect();
-                keys.sort();
-                for old in keys.iter().take(keys.len().saturating_sub(60)) {
-                    h.remove(&old.to_string());
-                }
+            if let Some(r) = resets.filter(|_| wkey == "five_hour") {
+                peak(&mut Usage::entry(&mut d, key)["history"], r, used);
             }
-            let label = window_label(key, w);
-            self.warn(&mut d, key, &label, used, resets);
+            let label = Usage::warn_label(&d, key, window_label(wkey, w));
+            self.warn(&mut d, key, wkey, &label, used, resets);
         }
-        d["source"] = json!(source);
-        d["status"] = json!(status);
-        d["updated"] = json!(now());
+        let h = Usage::entry(&mut d, key);
+        h["source"] = json!(key);
+        h["status"] = json!(status);
+        h["updated"] = json!(now());
         self.changed(&mut d);
     }
 
-    /// From a rate-limit event (from: the dispatcher, "seimei", or a shikigami's name; session: its session id): every window's share used and its reset.
+    /// From a rate-limit event of one harness (from: the dispatcher, "seimei", or a shikigami's name; session: its session id): every window's share used and its reset.
     /// Each reading is also appended to rate-limits.jsonl.
-    pub fn limit(&self, raw: &Value, from: &str, session: &str) {
-        let line = json!({"t": (now() * 10.0).round() / 10.0, "from": from, "session": session, "info": raw});
+    pub fn limit(&self, raw: &Value, key: &str, from: &str, session: &str) {
+        let line =
+            json!({"t": (now() * 10.0).round() / 10.0, "from": from, "harness": key, "session": session, "info": raw});
         if let Err(e) = append_line(&self.log, &line.to_string()) {
             eprintln!("seimei: usage: {}: {e}", self.log.display());
         }
@@ -213,33 +364,28 @@ impl Usage {
         {
             windows.insert(kind.into(), json!({"utilization": raw["utilization"], "resetsAt": raw["resetsAt"]}));
         }
-        for (key, w) in windows {
+        for (wkey, w) in windows {
             let Some(used) = w["utilization"].as_f64() else { continue };
             let resets = w["resetsAt"].as_f64();
-            d["windows"][&key] = json!({"utilization": w["utilization"], "resets_at": w["resetsAt"]});
-            if let Some(r) = resets.filter(|_| key == "five_hour") {
-                let h = d["history"].as_object_mut().expect("history is an object");
-                let k = (r as i64).to_string();
-                let best = h.get(&k).and_then(Value::as_f64).unwrap_or(0.0).max(used);
-                h.insert(k, json!(best));
-                let mut keys: Vec<i64> = h.keys().filter_map(|k| k.parse().ok()).collect();
-                keys.sort();
-                for old in keys.iter().take(keys.len().saturating_sub(60)) {
-                    h.remove(&old.to_string());
-                }
+            let h = Usage::entry(&mut d, key);
+            h["windows"][&wkey] = json!({"utilization": w["utilization"], "resets_at": w["resetsAt"]});
+            if let Some(r) = resets.filter(|_| wkey == "five_hour") {
+                peak(&mut h["history"], r, used);
             }
-            let label = name(&key).to_string();
-            self.warn(&mut d, &key, &label, used, resets);
+            let label = Usage::warn_label(&d, key, name(&wkey).to_string());
+            self.warn(&mut d, key, &wkey, &label, used, resets);
         }
-        d["source"] = Value::Null;
-        d["status"] = raw["status"].clone();
-        d["updated"] = json!(now());
+        let h = Usage::entry(&mut d, key);
+        h["source"] = Value::Null;
+        h["status"] = raw["status"].clone();
+        h["updated"] = json!(now());
         self.changed(&mut d);
     }
 
     /// One chat note per threshold per window period.
-    fn warn(&self, d: &mut Value, key: &str, label: &str, used: f64, resets: Option<f64>) {
-        let mut warned = d["warned"][key].clone();
+    fn warn(&self, d: &mut Value, key: &str, wkey: &str, label: &str, used: f64, resets: Option<f64>) {
+        let h = Usage::entry(d, key);
+        let mut warned = h["warned"][wkey].clone();
         if warned["resets_at"].as_f64() != resets || !warned["at"].is_array() {
             warned = json!({"resets_at": resets, "at": []});
         }
@@ -255,12 +401,12 @@ impl Usage {
                 ev.add(json!({"type": "system", "level": "warn", "text": text, "clock": clock}));
             }
         }
-        d["warned"][key] = warned;
+        h["warned"][wkey] = warned;
     }
 
-    /// Add one finished turn's tokens to today's tally.
+    /// Add one finished turn's tokens to today's tally. key: the session's harness (see `harness_key`).
     /// A session seen for the first time only counts when it is fresh; otherwise its totals hold history from before seimei watched it.
-    pub fn turn(&self, label: &str, session: &str, model_usage: Option<&Value>, fresh: bool) {
+    pub fn turn(&self, label: &str, key: &str, session: &str, model_usage: Option<&Value>, fresh: bool) {
         let Some(models) = model_usage.and_then(Value::as_object).filter(|m| !m.is_empty()) else { return };
         let fields = [
             ("input", "inputTokens"),
@@ -295,6 +441,7 @@ impl Usage {
         if !s.is_object() {
             *s = json!({"turns": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0});
         }
+        s["harness"] = json!(key);
         s["turns"] = json!(s["turns"].as_i64().unwrap_or(0) + 1);
         for (k, v) in turn {
             s[&k] = json!(s[&k].as_i64().unwrap_or(0) + v);
@@ -365,49 +512,194 @@ impl Usage {
         notices
     }
 
-    /// Plain text for the dispatcher's usage tool. names: session id to the name to show.
-    pub fn report(&self, cost: Option<&Cost>, names: &HashMap<String, String>) -> String {
-        let snap = self.snapshot();
-        let is_agy = snap["source"] == "agy";
-        let mut lines = vec![];
-        for (key, w) in snap["windows"].as_object().into_iter().flatten() {
-            let label = window_label(key, w);
-            let stale = if w["stale"] == true { " (reset since the last reading)" } else { "" };
-            let used = pct(w["utilization"].as_f64().unwrap_or(0.0));
-            let reset_part = match w["resets_at"].as_f64().filter(|&r| r > 0.0) {
-                Some(r) => format!(", resets {}", local_time(r, "%a %H:%M")),
-                None => String::new(),
-            };
-            lines.push(format!("{label} window: {used}% used{reset_part}{stale}"));
+    /// Every session's tokens today, largest output first: seimei's and the user's own, from each harness's transcripts on this server.
+    /// A harness with no transcripts here counts from the turns seimei saw. agy_root: Antigravity's data folder. Blocking: it reads files.
+    fn today_rows(&self, cost: &Cost, agy_root: &Path, own: &Own) -> Vec<Row> {
+        let day = crate::cost::day_start(now());
+        cost.refresh();
+        let mut rows = vec![];
+        for (sid, s) in cost.sessions(day, f64::INFINITY) {
+            let (name, who) = own.get(&sid).map_or_else(|| (session_name(cost, &sid, own), "yours"), |l| owner(l));
+            rows.push(Row { harness: harness::KIND.into(), id: sid, name, who, usd: Some(s.usd), spend: s });
         }
-        match snap["updated"].as_f64() {
-            Some(t) if is_agy => lines.push(format!("Last reading {} (Antigravity quota).", local_time(t, "%H:%M"))),
-            Some(t) => {
-                lines.push(format!("Last reading {} (readings come with session turns).", local_time(t, "%H:%M")))
+        let agy_rows = self.agy_tally.lock().unwrap().since(agy_root, day);
+        for (sid, s) in agy_rows {
+            let (name, who) = own.get(&sid).map_or_else(
+                || {
+                    let short: String = sid.chars().take(8).collect();
+                    (
+                        agy::annotation_title(agy_root, &sid)
+                            .map_or_else(|| short.clone(), |t| format!("{t} ({short})")),
+                        "yours",
+                    )
+                },
+                |l| owner(l),
+            );
+            rows.push(Row { harness: agy::KIND.into(), id: sid, name, who, usd: None, spend: s });
+        }
+        let today = self.snapshot()["today"]["sessions"].clone();
+        for (label, t) in today.as_object().into_iter().flatten() {
+            let key = t["harness"].as_str().unwrap_or(harness::KIND);
+            if key == harness::KIND || key == agy::KIND {
+                continue;
             }
-            None => lines.push("No reading yet; one arrives with the next session start or limit change.".into()),
+            let n = |k: &str| t[k].as_u64().unwrap_or(0);
+            let spend = Spend {
+                calls: n("turns"),
+                input: n("input"),
+                output: n("output"),
+                cache_read: n("cache_read"),
+                cache_write: n("cache_write"),
+                ..Spend::default()
+            };
+            let (name, who) = owner(label);
+            rows.push(Row { harness: key.into(), id: String::new(), name, who, usd: None, spend });
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r.spend.output));
+        rows
+    }
+
+    /// Today per harness and per session, for the Usage tab. own: seimei's sessions by id. Blocking: it reads files.
+    pub fn today(&self, cost: &Cost, agy_root: &Path, own: &Own) -> Value {
+        let rows = self.today_rows(cost, agy_root, own);
+        let main = self.main_key(&self.data.lock().unwrap());
+        let mut harnesses = Map::new();
+        if let Some(m) = main.filter(|m| rows.iter().any(|r| &r.harness == m)) {
+            harnesses.insert(m, Value::Null);
+        }
+        for r in &rows {
+            let h = harnesses.entry(r.harness.clone()).or_insert(Value::Null);
+            if h.is_null() {
+                *h = json!({"title": harness_title(&r.harness), "sessions": 0, "usd": null, "calls": 0,
+                    "input": 0, "output": 0, "cache_read": 0, "cache_write": 0});
+            }
+            let bump = |h: &mut Value, k: &str, by: u64| h[k] = json!(h[k].as_u64().unwrap_or(0) + by);
+            bump(h, "sessions", 1);
+            bump(h, "calls", r.spend.calls);
+            bump(h, "input", r.spend.input);
+            bump(h, "output", r.spend.output);
+            bump(h, "cache_read", r.spend.cache_read);
+            bump(h, "cache_write", r.spend.cache_write);
+            if let Some(u) = r.usd {
+                h["usd"] = json!(((h["usd"].as_f64().unwrap_or(0.0) + u) * 100.0).round() / 100.0);
+            }
+        }
+        let sessions: Vec<Value> = rows.iter().map(Row::json).collect();
+        json!({"type": "usage_today", "day_start": crate::cost::day_start(now()), "harnesses": harnesses, "sessions": sessions})
+    }
+
+    /// Plain text for the dispatcher's usage tool. own: seimei's sessions by id, to name them.
+    pub fn report(&self, cost: Option<&Cost>, own: &Own) -> String {
+        let snap = self.snapshot();
+        let by = snap["by_harness"].as_object().cloned().unwrap_or_default();
+        let several = by.len() > 1;
+        let mut lines = vec![];
+        for (key, h) in &by {
+            let title = harness_title(key);
+            if several {
+                lines.push(format!("{title} quota:"));
+            }
+            for (wkey, w) in h["windows"].as_object().into_iter().flatten() {
+                let label = window_label(wkey, w);
+                let stale = if w["stale"] == true { " (reset since the last reading)" } else { "" };
+                let used = pct(w["utilization"].as_f64().unwrap_or(0.0));
+                let reset_part = match w["resets_at"].as_f64().filter(|&r| r > 0.0) {
+                    Some(r) => format!(", resets {}", local_time(r, "%a %H:%M")),
+                    None => String::new(),
+                };
+                lines.push(format!("{label} window: {used}% used{reset_part}{stale}"));
+            }
+            match h["updated"].as_f64() {
+                Some(t) if h["source"].is_string() => {
+                    lines.push(format!("Last reading {} ({title} quota).", local_time(t, "%H:%M")))
+                }
+                Some(t) => {
+                    lines.push(format!("Last reading {} (readings come with session turns).", local_time(t, "%H:%M")))
+                }
+                None => {}
+            }
+        }
+        if by.is_empty() {
+            lines.push("No reading yet; one arrives with the next session start or limit change.".into());
         }
         let mut sessions: Vec<(&String, &Value)> =
             snap["today"]["sessions"].as_object().into_iter().flatten().collect();
         if !sessions.is_empty() {
+            let key = |s: &Value| s["harness"].as_str().unwrap_or(harness::KIND).to_string();
+            let mixed = sessions.iter().any(|(_, s)| key(s) != key(sessions[0].1));
             lines.push("Today, tokens per seimei session (output / input incl. cache):".into());
             let n = |s: &Value, k: &str| s[k].as_i64().unwrap_or(0);
             sessions.sort_by_key(|(_, s)| -n(s, "output"));
             for (label, s) in sessions {
                 let total_in = n(s, "input") + n(s, "cache_read") + n(s, "cache_write");
                 let turns = n(s, "turns");
+                let on = if mixed { format!(" on {}", harness_title(&key(s))) } else { String::new() };
                 lines.push(format!(
-                    "- {label}: {} / {} over {turns} turn{}",
+                    "- {label}{on}: {} / {} over {turns} turn{}",
                     thousands(n(s, "output")),
                     thousands(total_in),
                     if turns == 1 { "" } else { "s" }
                 ));
             }
         }
-        if !is_agy && let Some(c) = cost {
-            lines.extend(self.spend(c, names));
+        if let Some(c) = cost {
+            let rows = self.today_rows(c, &agy::default_root(), own);
+            lines.extend(Usage::per_harness(&rows));
+            if by.contains_key(harness::KIND) || rows.iter().any(|r| r.harness == harness::KIND) {
+                lines.extend(self.spend(c, own));
+            }
         }
         lines.join("\n")
+    }
+
+    /// Today's totals per harness, then the sessions of each harness the API-price lines below leave out.
+    fn per_harness(rows: &[Row]) -> Vec<String> {
+        if rows.is_empty() {
+            return vec![];
+        }
+        let mut keys: Vec<&str> = vec![];
+        for r in rows {
+            if !keys.contains(&r.harness.as_str()) {
+                keys.push(&r.harness);
+            }
+        }
+        let mut lines = vec![
+            String::new(),
+            "Today on this server per harness, seimei's sessions and your own (output / input incl. cache):".into(),
+        ];
+        for key in &keys {
+            let of: Vec<&Row> = rows.iter().filter(|r| r.harness == *key).collect();
+            let out: u64 = of.iter().map(|r| r.spend.output).sum();
+            let total_in: u64 = of.iter().map(|r| r.total_in()).sum();
+            let usd = of.iter().filter_map(|r| r.usd).reduce(|a, b| a + b);
+            let usd = usd.map_or_else(String::new, |u| format!(", ${u:.2} at API prices"));
+            let n = of.len();
+            lines.push(format!(
+                "- {}: {n} session{}, {} / {}{usd}",
+                harness_title(key),
+                if n == 1 { "" } else { "s" },
+                k(out as f64),
+                k(total_in as f64)
+            ));
+        }
+        for key in keys.iter().filter(|k| **k != harness::KIND) {
+            lines.push(format!("{} sessions today (output / input incl. cache / calls):", harness_title(key)));
+            let of: Vec<&Row> = rows.iter().filter(|r| r.harness == *key).collect();
+            for r in of.iter().take(TOP) {
+                lines.push(format!(
+                    "- {} [{}]: {} / {} / {}",
+                    r.name,
+                    r.who,
+                    k(r.spend.output as f64),
+                    k(r.total_in() as f64),
+                    r.spend.calls
+                ));
+            }
+            if of.len() > TOP {
+                lines.push(format!("- {} more", of.len() - TOP));
+            }
+        }
+        lines
     }
 
     /// What each session spent this window and today, and the price of 1% of the 5-hour window.
@@ -415,10 +707,14 @@ impl Usage {
         c.refresh();
         let at = now();
         let hm = |t: f64| local_time(t, "%H:%M");
-        let mut lines = vec![String::new(), "At API prices (this server only, each API call counted once):".into()];
+        let mut lines = vec![
+            String::new(),
+            format!("{} at API prices (this server only, each API call counted once):", harness::TITLE),
+        ];
         let (five, history) = {
             let d = self.data.lock().unwrap();
-            (d["windows"]["five_hour"].clone(), d["history"].clone())
+            let h = &d["by_harness"][harness::KIND];
+            (h["windows"]["five_hour"].clone(), h["history"].clone())
         };
         let start = five["resets_at"].as_f64().filter(|&r| r > at).map(|r| r - FIVE);
         let mut windows: Vec<(String, f64, f64, f64)> = vec![];
@@ -519,8 +815,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let u = Usage::new(&dir, None);
         let r = json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1793030000});
-        u.limit(&r, "seimei", "s1");
-        u.limit(&r, "dev", "s2");
+        u.limit(&r, harness::KIND, "seimei", "s1");
+        u.limit(&r, harness::KIND, "dev", "s2");
         let lines: Vec<Value> = std::fs::read_to_string(dir.join("rate-limits.jsonl"))
             .unwrap()
             .lines()
@@ -528,20 +824,23 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!((lines[1]["from"].as_str(), lines[1]["session"].as_str()), (Some("dev"), Some("s2")));
+        assert_eq!(lines[1]["harness"], harness::KIND);
         assert_eq!(lines[0]["info"]["utilization"], 0.42);
         assert!(lines[0]["t"].as_f64().unwrap() > 1.7e9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn set_windows_replaces_old_windows_and_reports_two_decimals() {
+    fn set_windows_replaces_its_own_windows_and_reports_two_decimals() {
         let dir = std::env::temp_dir().join(format!("seimei-usage-agy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let u = Usage::new(&dir, None);
-        // Seed a legacy window that should be cleared once a full provider snapshot lands.
-        let legacy = json!({"status": "allowed", "rateLimitType": "seven_day_overage_included", "utilization": 0.06, "resetsAt": 1795100400});
-        u.limit(&legacy, "seimei", "s0");
+        u.set_primary(agy::KIND);
+        // An earlier snapshot's window goes once a full provider snapshot lands.
+        let mut old = Map::new();
+        old.insert("seven_day_overage_included".into(), json!({"utilization": 0.06, "resets_at": 1795100400.0}));
+        u.set_windows(agy::KIND, old, "allowed", "agy");
 
         let mut windows = Map::new();
         windows.insert(
@@ -553,10 +852,11 @@ mod tests {
             json!({"label": "Gemini Weekly", "utilization": 0.0155317, "resets_at": 1996473004.0}),
         );
         windows.insert("3p-5h".into(), json!({"label": "3P 5-hour", "utilization": 0.0, "resets_at": null}));
-        u.set_windows("agy", windows, "allowed", "agy");
+        u.set_windows(agy::KIND, windows, "allowed", "agy");
 
         let snap = u.snapshot();
         assert_eq!(snap["source"], "agy");
+        assert_eq!(snap["harness"], "agy");
         assert!(snap["windows"].get("seven_day_overage_included").is_none());
         let report = u.report(None, &HashMap::new());
         assert!(report.contains("Gemini 5-hour window: 5.64% used, resets "), "{report}");
@@ -564,6 +864,189 @@ mod tests {
         assert!(report.contains("3P 5-hour window: 0.00% used\n"), "{report}");
         assert!(report.contains("(Antigravity quota)."), "{report}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn quota(five: f64, week: f64) -> Map<String, Value> {
+        let mut w = Map::new();
+        w.insert("five_hour".into(), json!({"label": "Gemini 5-hour", "utilization": five, "resets_at": 1995886204.0}));
+        w.insert("seven_day".into(), json!({"label": "Gemini Weekly", "utilization": week, "resets_at": 1996473004.0}));
+        w
+    }
+
+    #[test]
+    fn a_rate_limit_event_never_overwrites_another_harness() {
+        let dir = std::env::temp_dir().join(format!("seimei-usage-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = Usage::new(&dir, None);
+        u.set_primary(agy::KIND);
+        u.set_windows(agy::KIND, quota(0.05, 0.015), "allowed", "agy");
+        let five =
+            json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1995880000});
+        let week =
+            json!({"status": "allowed", "rateLimitType": "seven_day", "utilization": 0.73, "resetsAt": 1996470000});
+        u.limit(&five, harness::KIND, "dev", "s1");
+        u.limit(&week, harness::KIND, "dev", "s1");
+
+        let check = |snap: &Value| {
+            // The top level is the primary harness's, for clients that read one set of windows.
+            assert_eq!(snap["harness"], "agy");
+            assert_eq!(snap["windows"]["five_hour"]["utilization"], 0.05);
+            assert_eq!(snap["windows"]["seven_day"]["utilization"], 0.015);
+            let by = &snap["by_harness"];
+            assert_eq!(by["agy"]["windows"]["seven_day"]["utilization"], 0.015);
+            assert_eq!(by["agy"]["title"], "Antigravity");
+            assert_eq!(by["agy"]["source"], "agy");
+            assert_eq!(by[harness::KIND]["windows"]["five_hour"]["utilization"], 0.42);
+            assert_eq!(by[harness::KIND]["windows"]["seven_day"]["utilization"], 0.73);
+            assert_eq!(by[harness::KIND]["title"], harness::TITLE);
+            assert_eq!(by.as_object().unwrap().keys().next().map(String::as_str), Some("agy"));
+        };
+        let snap = u.snapshot();
+        check(&snap);
+        // Both harnesses serialize and read back as they were.
+        let text = serde_json::to_string(&snap).unwrap();
+        check(&serde_json::from_str(&text).unwrap());
+        let again = Usage::new(&dir, None);
+        again.set_primary(agy::KIND);
+        check(&again.snapshot());
+
+        // A new Antigravity snapshot leaves the other harness alone.
+        u.set_windows(agy::KIND, quota(0.1, 0.02), "allowed", "agy");
+        let snap = u.snapshot();
+        assert_eq!(snap["windows"]["five_hour"]["utilization"], 0.1);
+        assert_eq!(snap["by_harness"][harness::KIND]["windows"]["seven_day"]["utilization"], 0.73);
+
+        let report = u.report(None, &HashMap::new());
+        assert!(report.contains("Antigravity quota:\nGemini 5-hour window: 10.00% used"), "{report}");
+        assert!(report.contains(&format!("{} quota:\n5-hour window: 42.00% used", harness::TITLE)), "{report}");
+        assert!(report.contains("Weekly window: 73.00% used"), "{report}");
+        assert!(report.contains("Gemini Weekly window: 2.00% used"), "{report}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_top_level_falls_back_to_the_harness_read_last() {
+        let dir = std::env::temp_dir().join(format!("seimei-usage-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = Usage::new(&dir, None);
+        // The built-in harness is the primary but has no reading yet.
+        u.set_windows(agy::KIND, quota(0.3, 0.1), "allowed", "agy");
+        assert_eq!(u.snapshot()["harness"], "agy");
+        assert_eq!(u.snapshot()["windows"]["five_hour"]["utilization"], 0.3);
+        let five =
+            json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.5, "resetsAt": 1995880000});
+        u.limit(&five, harness::KIND, "seimei", "s1");
+        assert_eq!(u.snapshot()["harness"], harness::KIND);
+        assert_eq!(u.snapshot()["windows"]["five_hour"]["utilization"], 0.5);
+        assert_eq!(u.week_resets(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_usage_file_moves_under_its_harness() {
+        let dir = std::env::temp_dir().join(format!("seimei-usage-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = json!({
+            "source": "agy", "status": "allowed", "updated": 1990000000.0,
+            "windows": {"five_hour": {"utilization": 0.2, "resets_at": 1995886204.0}},
+            "history": {"1995886204": 0.2}, "warned": {}, "seen": {},
+        });
+        std::fs::write(dir.join("usage.json"), old.to_string()).unwrap();
+        let u = Usage::new(&dir, None);
+        let snap = u.snapshot();
+        assert_eq!(snap["by_harness"]["agy"]["windows"]["five_hour"]["utilization"], 0.2);
+        assert_eq!(snap["windows"]["five_hour"]["utilization"], 0.2);
+        assert!(u.data.lock().unwrap().get("windows").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn harness_keys_follow_the_setting() {
+        let mut agents = BTreeMap::new();
+        let agent = |cmd: &str| Agent { command: cmd.into(), ..Agent::default() };
+        agents.insert("gem".to_string(), agent("/usr/bin/agy"));
+        agents.insert("codex".to_string(), agent("codex-acp"));
+        assert_eq!(harness_key(None, Some(&agents)), harness::KIND);
+        assert_eq!(harness_key(Some(harness::KIND), Some(&agents)), harness::KIND);
+        assert_eq!(harness_key(Some("acp:gem"), Some(&agents)), "agy");
+        assert_eq!(harness_key(Some("acp:codex"), Some(&agents)), "codex");
+        assert_eq!(harness_key(Some("acp:gone"), None), "gone");
+        assert_eq!(harness_title("codex"), "Codex");
+    }
+
+    #[test]
+    fn today_counts_every_session_by_harness() {
+        let base = std::env::temp_dir().join(format!("seimei-usage-today-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (state, projects, agy_root) = (base.join("state"), base.join("projects/p"), base.join("agy"));
+        for d in [&state, &projects] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let t = chrono::Utc::now().to_rfc3339();
+        let msg = |sid: &str, id: &str, out: u64| {
+            json!({"sessionId": sid, "timestamp": t, "message": {"id": id, "model": "claude-haiku-4-5",
+                "usage": {"input_tokens": 1000, "output_tokens": out, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
+            .to_string()
+        };
+        std::fs::write(projects.join("mine.jsonl"), msg("mine", "m1", 500) + "\n").unwrap();
+        std::fs::write(projects.join("dev.jsonl"), msg("dev-sid", "m2", 900) + "\n").unwrap();
+        let transcript = agy_root.join("brain/gsid/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let step = |idx: u64, out: u64| {
+            json!({"step_index": idx, "type": "PLANNER_RESPONSE", "created_at": t, "model": "gemini-4-neon-low",
+                "input_tokens": 300, "cache_read_tokens": 2000, "output_tokens": out})
+            .to_string()
+        };
+        // Step 2 is written twice: it counts once, with its last line.
+        let old = json!({"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": "2001-01-01T00:00:00Z", "input_tokens": 9, "output_tokens": 9});
+        let lines = [old.to_string(), step(1, 40), step(2, 10), step(2, 60)];
+        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+
+        let u = Usage::new(&state, None);
+        let codex = json!({"m": {"inputTokens": 50, "outputTokens": 70, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}});
+        u.turn("shikigami cx", "codex", "c1", Some(&codex), true);
+        let cost = Cost::new(&base.join("projects"));
+        let own: Own = [("dev-sid".to_string(), "shikigami dev".to_string())].into();
+        let v = u.today(&cost, &agy_root, &own);
+        let rows = v["sessions"].as_array().unwrap();
+        let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+        assert_eq!((row("dev-sid")["who"].as_str(), row("dev-sid")["name"].as_str()), (Some("shikigami"), Some("dev")));
+        assert_eq!(row("mine")["who"], "yours");
+        assert_eq!(row("mine")["harness"], harness::KIND);
+        let g = row("gsid");
+        assert_eq!((g["harness"].as_str(), g["who"].as_str()), (Some("agy"), Some("yours")));
+        assert_eq!(
+            (g["calls"].as_u64(), g["output"].as_u64(), g["cache_read"].as_u64()),
+            (Some(2), Some(100), Some(4000))
+        );
+        assert!(g["usd"].is_null());
+        let cx = rows.iter().find(|r| r["harness"] == "codex").unwrap();
+        assert_eq!(
+            (cx["name"].as_str(), cx["who"].as_str(), cx["output"].as_u64()),
+            (Some("cx"), Some("shikigami"), Some(70))
+        );
+        let h = &v["harnesses"];
+        assert_eq!((h[harness::KIND]["sessions"].as_u64(), h[harness::KIND]["output"].as_u64()), (Some(2), Some(1400)));
+        assert!(h[harness::KIND]["usd"].as_f64().unwrap() > 0.0);
+        assert_eq!(h["agy"]["title"], "Antigravity");
+        assert_eq!(h["agy"]["output"], 100);
+        assert_eq!(h["codex"]["output"], 70);
+
+        let mut lines = vec![];
+        lines.extend(Usage::per_harness(&u.today_rows(&cost, &agy_root, &own)));
+        let text = lines.join("\n");
+        assert!(text.contains(&format!("- {}: 2 sessions, 1k / 2k, $", harness::TITLE)), "{text}");
+        assert!(text.contains("- Antigravity: 1 session, 100 / 5k\n"), "{text}");
+        assert!(
+            text.contains(
+                "Antigravity sessions today (output / input incl. cache / calls):\n- gsid [yours]: 100 / 5k / 2"
+            ),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

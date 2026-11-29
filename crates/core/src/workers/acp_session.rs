@@ -175,7 +175,8 @@ impl Session {
             None
         };
         if usage.is_some() {
-            self.pool.usage.turn(&label, &r.session_id, usage.as_ref(), fresh);
+            let key = self.pool.harness_key(r.harness.as_deref());
+            self.pool.usage.turn(&label, &key, &r.session_id, usage.as_ref(), fresh);
         }
         if self.acp_agy {
             for text in self.pool.usage.check_agy_cache(None, &r.session_id) {

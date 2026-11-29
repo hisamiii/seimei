@@ -29,7 +29,7 @@ impl Listener for Heard {
     fn session_id(&self) -> Option<String> {
         None
     }
-    fn rate_limit(&self, _info: &Value, _from: &str, _session: &str) {}
+    fn rate_limit(&self, _info: &Value, _harness: &str, _from: &str, _session: &str) {}
 }
 
 #[test]

@@ -1213,7 +1213,7 @@ impl Session {
             }
             Message::RateLimit(info) => {
                 if let Some(d) = self.pool.dispatcher.get() {
-                    d.rate_limit(&info, &self.w.name(), &self.w.rec().session_id);
+                    d.rate_limit(&info, harness::KIND, &self.w.name(), &self.w.rec().session_id);
                 }
             }
             _ => {}
@@ -1327,7 +1327,7 @@ impl Session {
             r.turns == 1
         });
         let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, self.w.name());
-        self.pool.usage.turn(&label, &msg.session_id, msg.model_usage.as_ref(), fresh);
+        self.pool.usage.turn(&label, harness::KIND, &msg.session_id, msg.model_usage.as_ref(), fresh);
         if let Some(done) = self.aside.take() {
             let said = split_title(msg.result.as_deref().unwrap_or("")).1.trim().to_string();
             let _ = done.send(if msg.is_error { Err(crate::util::turn_error(&said)) } else { Ok(said) });
@@ -1618,8 +1618,8 @@ pub trait Listener: Send + Sync {
     fn note(&self, text: &str, key: Option<&str>);
     /// Its session id, once it has one.
     fn session_id(&self) -> Option<String>;
-    /// A rate-limit reading from a shikigami's session (from: its name).
-    fn rate_limit(&self, info: &Value, from: &str, session: &str);
+    /// A rate-limit reading from a shikigami's session (harness: its key in usage.json, from: its name).
+    fn rate_limit(&self, info: &Value, harness: &str, from: &str, session: &str);
 }
 
 /// All shikigami, workers.json and the line of events they send the dispatcher.
@@ -1728,6 +1728,11 @@ impl Pool {
     /// The configured default shikigami harness (an acp:<name> entry), or None for the default harness.
     pub fn default_harness(&self) -> Option<&str> {
         self.default_harness.get().map(String::as_str).filter(|h| h.starts_with("acp:"))
+    }
+
+    /// A harness setting's key in usage.json (see `usage::harness_key`).
+    pub fn harness_key(&self, setting: Option<&str>) -> String {
+        crate::usage::harness_key(setting, self.agents.get())
     }
 
     /// The configured ACP agent for a harness name ("acp:<name>"), if any.
@@ -1868,7 +1873,9 @@ impl Pool {
             let log: Vec<Value> = w.log.before(None, 100_000).iter().map(|e| (**e).clone()).collect();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
             let s = spend.get(&rec.session_id);
-            out.push(metrics::worker(&rec, &log, evs, s, at));
+            let mut m = metrics::worker(&rec, &log, evs, s, at);
+            m["harness"] = json!(self.harness_key(rec.harness.as_deref()));
+            out.push(m);
         }
         out
     }
