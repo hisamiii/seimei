@@ -1990,10 +1990,14 @@ impl Pool {
         }
     }
 
-    /// Metrics for every shikigami (or one), newest first. Blocking: it prices transcripts.
+    /// Metrics for every shikigami (or one), newest first. Blocking: it prices transcripts across all harnesses.
     pub fn metrics(&self, cost: &Cost, events: &WorkerEvents, only: Option<&str>) -> Vec<Value> {
         cost.refresh();
-        let spend = cost.sessions(0.0, f64::INFINITY);
+        let mut spend = cost.sessions(0.0, f64::INFINITY);
+        let extra = self.usage.extra_sessions(&crate::agy::default_root(), &crate::usage_cache::default_codex_root());
+        for (sid, s) in extra {
+            spend.entry(sid).or_default().merge(&s);
+        }
         let by_worker = events.get();
         let at = now();
         let mut out = vec![];
@@ -2005,6 +2009,70 @@ impl Pool {
             let mut m = metrics::worker(&rec, &log, evs, s, at);
             m["harness"] = json!(self.harness_key(rec.harness.as_deref()));
             out.push(m);
+        }
+        out
+    }
+
+    /// Per-session metadata for all shikigami and side threads, keyed by session id, for Usage enrichment.
+    pub fn session_meta(&self, events: &WorkerEvents) -> HashMap<String, crate::usage::SessionMeta> {
+        let by_worker = events.get();
+        let at = now();
+        let mut out = HashMap::new();
+        for w in self.all() {
+            let rec = w.rec();
+            if rec.state == "released" || rec.session_id.is_empty() {
+                continue;
+            }
+            let log = w.log.scan_user_events();
+            let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
+            let m = metrics::worker(&rec, &log, evs, None, at);
+            out.insert(
+                rec.session_id,
+                crate::usage::SessionMeta {
+                    worker_id: Some(rec.id),
+                    thread_id: None,
+                    state: rec.state,
+                    model: rec.model,
+                    effort: rec.effort.unwrap_or_default(),
+                    context: rec.context_cap,
+                    cwd: rec.cwd,
+                    wall_sec: m["wall"].as_f64().unwrap_or(0.0),
+                    busy_sec: m["busy"].as_f64().unwrap_or(0.0),
+                    reopened: m["reopened"] == true,
+                    followups: m["followups"].as_u64().unwrap_or(0) as usize,
+                    followups_seimei: m["followups_by"]["seimei"].as_u64().unwrap_or(0) as usize,
+                    followups_user: m["followups_by"]["user"].as_u64().unwrap_or(0) as usize,
+                    asks: m["asks"].as_u64().unwrap_or(0) as usize,
+                },
+            );
+        }
+        for w in self.threads() {
+            let rec = w.rec();
+            if rec.session_id.is_empty() {
+                continue;
+            }
+            let log = w.log.scan_user_events();
+            let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
+            let m = metrics::worker(&rec, &log, evs, None, at);
+            out.insert(
+                rec.session_id,
+                crate::usage::SessionMeta {
+                    worker_id: None,
+                    thread_id: Some(rec.id),
+                    state: rec.state,
+                    model: rec.model,
+                    effort: rec.effort.unwrap_or_default(),
+                    context: rec.context_cap,
+                    cwd: rec.cwd,
+                    wall_sec: m["wall"].as_f64().unwrap_or(0.0),
+                    busy_sec: m["busy"].as_f64().unwrap_or(0.0),
+                    reopened: false,
+                    followups: 0,
+                    followups_seimei: 0,
+                    followups_user: 0,
+                    asks: 0,
+                },
+            );
         }
         out
     }
