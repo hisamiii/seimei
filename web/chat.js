@@ -28,9 +28,10 @@ export const following = () => pinned;
 // Only a move up lets go: a scroll event can come late (a background tab fires it on return), after the thread grew below.
 let lastTop = 0;
 log.addEventListener('scroll', () => {
-  pinned = nearBottom() || (pinned && log.scrollTop >= lastTop);
-  lastTop = log.scrollTop;
-  jumpState();
+  const sh = log.scrollHeight, st = log.scrollTop, ch = log.clientHeight;
+  pinned = (sh - st - ch < 120) || (pinned && st >= lastTop);
+  lastTop = st;
+  jumpState(sh, st, ch);
 }, { passive: true });
 
 // Jump to latest: while the reader is scrolled up, a button above the composer counts the rows that came in below.
@@ -41,17 +42,34 @@ jump.type = 'button';
 jump.hidden = true;
 jump.append(svg('M12 5v14M6 13l6 6 6-6', 20), el('span', null, 'Latest'), el('b'));
 document.body.append(jump);
-function jumpState() {
-  if (pinned) missed = 0;
-  const show = !pinned && S.lane !== 'k' && log.scrollHeight - log.scrollTop - log.clientHeight > log.clientHeight / 2;
-  jump.hidden = !show;
+function positionJump() {
+  const c = document.getElementById('composer')?.getBoundingClientRect();
+  if (c?.height) jump.style.bottom = `${Math.round(innerHeight - c.top + 28)}px`;
+}
+function jumpState(sh, st, ch) {
+  if (pinned) {
+    missed = 0;
+    if (!jump.hidden) jump.hidden = true;
+    return;
+  }
+  if (S.lane === 'k') {
+    if (!jump.hidden) jump.hidden = true;
+    return;
+  }
+  if (sh === undefined) {
+    sh = log.scrollHeight;
+    st = log.scrollTop;
+    ch = log.clientHeight;
+  }
+  const show = sh - st - ch > ch / 2;
+  const revealed = show && jump.hidden;
+  if (jump.hidden === show) jump.hidden = !show;
   if (!show) return;
   const b = jump.querySelector('b');
   b.hidden = !missed;
   b.textContent = String(missed);
   jump.setAttribute('aria-label', missed ? `Jump to latest, ${missed} new` : 'Jump to latest');
-  const c = document.getElementById('composer')?.getBoundingClientRect();
-  if (c?.height) jump.style.bottom = `${Math.round(innerHeight - c.top + 28)}px`;
+  if (revealed) positionJump();
 }
 jump.addEventListener('click', () => {
   const view = log.getBoundingClientRect();
@@ -62,7 +80,10 @@ jump.addEventListener('click', () => {
   }
   log.scrollTo({ top: log.scrollHeight, behavior: 'smooth' });
 });
-addEventListener('resize', jumpState);
+addEventListener('resize', () => {
+  jumpState();
+  if (!jump.hidden) positionJump();
+});
 // Pictures loading, fonts swapping in and card buttons all grow the thread after it is drawn.
 const grow = new ResizeObserver(() => { if (pinned) log.scrollTop = log.scrollHeight; });
 grow.observe(thread);
@@ -339,10 +360,14 @@ function workerCard(ev) {
 // Long card bodies get "Show more", right under the text (above a question's buttons).
 // Watched while the card lives: a card drawn on a hidden tab has no size yet, and a new text size can clip a body or free it.
 const clipWatch = new ResizeObserver((entries) => {
+  // Batch layout reads before DOM writes so a burst of cards does not thrash layout.
+  const updates = [];
   for (const { target: body } of entries) {
     const card = body.parentElement;
-    if (!body.clientHeight || card.classList.contains('open')) continue;
-    const clipped = body.scrollHeight > body.clientHeight + 4;
+    if (!card || !body.clientHeight || card.classList.contains('open')) continue;
+    updates.push([card, body, body.scrollHeight > body.clientHeight + 4]);
+  }
+  for (const [card, body, clipped] of updates) {
     card.classList.toggle('clipped', clipped);
     let more = card.querySelector(':scope > .more');
     if (clipped && !more) {
@@ -985,16 +1010,22 @@ export function render() {
 }
 
 export function clearLive() {
+  if (frame) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  }
+  stickLive = false;
   live?.remove();
   live = null;
   liveText = '';
 }
 
 let frame = 0;
+let stickLive = false;
 // Streaming text of the running turn, in the lane the turn belongs to.
 export function onDelta(text, lane) {
-  const stick = nearBottom();
   if (!live) {
+    stickLive = nearBottom();
     live = el('div', 'msg assistant live');
     (lane === 't' ? traj : thread).append(live);
     render();
@@ -1003,6 +1034,8 @@ export function onDelta(text, lane) {
   if (!frame) {
     frame = requestAnimationFrame(() => {
       frame = 0;
+      const stick = stickLive || nearBottom();
+      stickLive = false;
       if (live) live.innerHTML = md(liveText);
       if (stick) toBottom();
     });
@@ -1156,6 +1189,7 @@ olderT.addEventListener('click', loadOlder);
 export function autosize() {
   input.style.height = 'auto';
   input.style.height = `${Math.min(input.scrollHeight, 168)}px`;
+  if (!jump.hidden) positionJump();
 }
 
 // The draft survives reloads; it lives only in this browser.
