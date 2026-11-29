@@ -63,7 +63,7 @@ private fun Blocks(blocks: List<Block>, color: Color) {
             is Block.Para -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans)
             is Block.Heading -> Text(b.text, color = color, fontSize = if (b.level <= 2) TITLE else BODY, lineHeight = BODY_LH,
                 fontWeight = FontWeight.SemiBold, fontFamily = Sans)
-            is Block.Code -> Text(b.text, color = color, fontSize = 10.5.sp, lineHeight = 14.sp, fontFamily = FontFamily.Monospace, softWrap = false,
+            is Block.Code -> Text(b.text, color = color, fontSize = SMALL0, lineHeight = 14.sp, fontFamily = FontFamily.Monospace, softWrap = false,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surfaceLowest)
                     .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
             is Block.Quote -> Row {
@@ -98,14 +98,15 @@ private fun Blocks(blocks: List<Block>, color: Color) {
 fun Chip(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, bold: String = "", onClick: (() -> Unit)? = null) {
     val t = LocalT.current
     Row(
-        Modifier.heightIn(min = 30.dp).clip(RoundedCornerShape(8.dp)).background(t.container)
-            .let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(start = 8.dp, end = 5.dp),
+        Modifier.heightIn(min = if (onClick != null) 44.dp else 32.dp)
+            .clip(RoundedCornerShape(if (onClick != null) 14.dp else 8.dp)).background(t.container)
+            .let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(start = 10.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (icon != null) Ico(icon, 13.dp, t.text2)
+        if (icon != null) Ico(icon, 14.dp, t.text2)
         if (bold.isNotEmpty()) T(bold, size = BODY, weight = FontWeight.Medium, lines = 1)
         T(text, Modifier.weight(1f, fill = false), SMALL, if (bold.isEmpty()) t.text2 else t.text3, lines = 1)
-        if (onClick != null) Ico(Icons.chev, 15.dp, t.text3)
+        if (onClick != null) Ico(Icons.chev, 16.dp, t.text3)
     }
 }
 
@@ -201,7 +202,7 @@ fun ApprovalCard(a: Item.Approval, vm: Model) {
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         T(title, Modifier.padding(horizontal = 2.dp), BODY, if (open) t.text else t.text2, FontWeight.SemiBold, 4, BODY_LH)
-        if (a.detail.isNotEmpty()) Text(a.detail.take(400), color = if (open) t.text else t.text2, fontSize = 10.5.sp, lineHeight = 14.sp,
+        if (a.detail.isNotEmpty()) Text(a.detail.take(400), color = if (open) t.text else t.text2, fontSize = SMALL0, lineHeight = 14.sp,
             fontFamily = FontFamily.Monospace, maxLines = 6,
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surface).padding(horizontal = 6.dp, vertical = 3.dp))
         if (open) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -214,23 +215,38 @@ fun ApprovalCard(a: Item.Approval, vm: Model) {
                 vm.decide(a, true) { sent = null }
             }
         } else {
-            val word = when (a.outcome ?: if (sent == true) "approved" else "denied") {
+            val outcome = a.outcome ?: if (sent == true) "approved" else "denied"
+            val word = when (outcome) {
                 "approved" -> "Allowed"
                 "denied" -> "Denied"
                 "expired" -> "Expired"
                 else -> "Canceled"
             }
-            T(word + if (a.outcome == null) "…" else "", Modifier.padding(horizontal = 2.dp), SMALL, t.text3, FontWeight.Medium, 1)
+            val tone = when (outcome) {
+                "approved" -> t.ok
+                "denied", "expired" -> t.error
+                else -> t.text3
+            }
+            T(word + if (a.outcome == null) "…" else "", Modifier.padding(horizontal = 2.dp), SMALL, tone, FontWeight.Medium, 1)
         }
     }
 }
 
 @Composable
-fun Pill(label: String, bg: Color, fg: Color, modifier: Modifier = Modifier, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, onClick: () -> Unit) =
-    Row(modifier.height(30.dp).clip(RoundedCornerShape(15.dp)).background(bg).clickable(onClick = onClick),
+fun Pill(
+    label: String,
+    bg: Color,
+    fg: Color,
+    modifier: Modifier = Modifier,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    minHeight: Dp = 44.dp,
+    onClick: () -> Unit,
+) =
+    Row(modifier.heightIn(min = minHeight).clip(RoundedCornerShape(minHeight / 2)).background(bg).clickable(onClick = onClick)
+        .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
         if (icon != null) {
-            Ico(icon, 15.dp, fg)
+            Ico(icon, 16.dp, fg)
             Box(Modifier.width(5.dp))
         }
         T(label, size = SMALL1, color = fg, weight = FontWeight.Medium, lines = 1)
