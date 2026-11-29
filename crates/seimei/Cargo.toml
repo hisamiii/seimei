@@ -22,8 +22,8 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }
 toml = "1.1.8"
 
-# glibc retains freed arenas under tokio's threads and musl's malloc is slow; Linux builds use mimalloc.
-[target.'cfg(target_os = "linux")'.dependencies]
+# musl's malloc is slow under concurrent threads; glibc uses the system allocator with M_ARENA_MAX and malloc_trim.
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false }
 
 [dev-dependencies]
