@@ -106,7 +106,12 @@ async fn run(app: Arc<App>, req: Request, client: &str) -> Response {
     if wav.len() < 44 || &wav[..4] != b"RIFF" {
         return text(StatusCode::BAD_REQUEST, "a WAV, please");
     }
-    let ctx = context(&app, &h, &client);
+    let ctx = tokio::task::spawn_blocking({
+        let (app, h, client) = (app.clone(), h.clone(), client.clone());
+        move || context(&app, &h, &client)
+    })
+    .await
+    .unwrap_or_default();
     match asr.transcribe(&wav, &ctx).await {
         Ok(v) => ok(v),
         Err(e) => json_status(StatusCode::BAD_GATEWAY, json!({"error": e})),
@@ -142,7 +147,9 @@ async fn local_context(State(app): Shared, req: Request) -> Response {
     };
     let Ok(b) = serde_json::from_slice::<Value>(&bytes) else { return text(StatusCode::BAD_REQUEST, "JSON, please") };
     let Some(asr) = app.asr.clone() else { return text(StatusCode::SERVICE_UNAVAILABLE, "dictation is off") };
-    let ctx = context(&app, &b["hint"], "dictate");
+    let hint = b["hint"].clone();
+    let app2 = app.clone();
+    let ctx = tokio::task::spawn_blocking(move || context(&app2, &hint, "dictate")).await.unwrap_or_default();
     let (list, desc) = asr.list(&ctx);
     let mut out = json!({
         "context": {"chat": ctx.chat, "agent": ctx.agent, "names": ctx.names, "board": ctx.board},

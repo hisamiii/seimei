@@ -253,7 +253,13 @@ async fn rollover(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let from = first.events.last_id();
     first.dispatcher.send("!slow", &[], vec![], &[], None, None);
     assert!(until(20, || first.dispatcher.busy()).await);
-    tokio::time::timeout(Duration::from_secs(20), first.dispatcher.handoff()).await.unwrap();
+    let h = tokio::spawn({
+        let d = first.dispatcher.clone();
+        async move { d.handoff().await }
+    });
+    // Deferred handoff emits handoff=start right away while the slow turn still runs.
+    assert!(until(20, || after(&first, from).iter().any(|e| e.get("handoff") == Some(&json!("start")))).await);
+    tokio::time::timeout(Duration::from_secs(20), h).await.unwrap().unwrap();
     let evs = after(&first, from);
     let marks: Vec<&Value> = evs.iter().filter_map(|e| e.get("handoff")).collect();
     assert_eq!(marks, [&json!("start"), &json!("done")], "{evs:?}");
