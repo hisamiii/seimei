@@ -34,15 +34,27 @@ def seed():
     if EMPTY:
         return
     now = time.time()
-    # Usage windows
-    (state / "usage.json").write_text(json.dumps({"windows": {
-        "five_hour": {"utilization": 0.82, "resets_at": int(now + 5400)},
-        "seven_day": {"utilization": 0.37, "resets_at": int(now + 3 * 86400)},
-        "seven_day_opus": {"utilization": 0.12, "resets_at": int(now + 3 * 86400)}},
-        "warned": {}, "seen": {}, "status": "allowed", "updated": now - 120,
+    # Usage windows: the default harness's, and an ACP agent's full quota snapshot.
+    agy_window = lambda label, used, off: {"label": label, "utilization": used, "remaining": 1 - used, "resets_at": int(now + off)}
+    (state / "usage.json").write_text(json.dumps({"by_harness": {
+        "claude": {"windows": {
+            "five_hour": {"utilization": 0.82, "resets_at": int(now + 5400)},
+            "seven_day": {"utilization": 0.37, "resets_at": int(now + 3 * 86400)},
+            "seven_day_opus": {"utilization": 0.12, "resets_at": int(now + 3 * 86400)}},
+            "warned": {}, "history": {}, "status": "allowed", "updated": now - 120},
+        "agy": {"source": "agy", "windows": {
+            "five_hour": agy_window("Gemini 5-hour", 0.24, 7200),
+            "seven_day": agy_window("Gemini Weekly", 0.09, 4 * 86400)},
+            "warned": {}, "history": {}, "status": "allowed", "updated": now - 60}},
+        "seen": {},
         "today": {"date": time.strftime("%Y-%m-%d"), "sessions": {
             "seimei": {"turns": 41, "input": 9120, "output": 220000, "cache_read": 31000000, "cache_write": 900000},
             "shikigami app-tester": {"turns": 3, "input": 800, "output": 12000, "cache_read": 2000000, "cache_write": 90000}}}}))
+    # One of the user's own Antigravity sessions today, read through ANTIGRAVITY_APP_DATA_DIR.
+    agy_log = FAKE / "agy" / "brain" / "5f1c0de2-agy" / ".system_generated" / "logs" / "transcript.jsonl"
+    agy_log.parent.mkdir(parents=True)
+    agy_log.write_text("".join(json.dumps({"step_index": i, "type": "PLANNER_RESPONSE", "created_at": ts(900 - i * 60),
+        "model": "gemini-4-neon-low", "input_tokens": 3000, "cache_read_tokens": 40000 + i * 2000, "output_tokens": 1200}) + "\n" for i in range(6)))
     # Workers
     recs = []
     def worker(name, st, cwd=f"{HOME}/src/seimei", model="opus", summary="", question=None, age=600, tokens=None, evs=(), wid=None):

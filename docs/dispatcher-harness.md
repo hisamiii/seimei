@@ -168,7 +168,7 @@ The main risk is that the session which summons everything else runs under anoth
 - ACP's resume and usage are unstable, and Codex's app-server schema moves. Each harness pins a tested version, like `TESTED` for Claude Code.
 - A rollover keeps only what the handoff and the block carry: the session's working context resets.
 - Off Claude Code the checklist does not shape the agent's own compaction summary, so what the notes miss may be lost.
-- Usage on other harnesses shows tokens only: the price table is per model of the default harness.
+- Usage on other harnesses shows tokens only: the price table is per model of the default harness. The Usage tab picks a harness, or shows them all side by side.
 
 ## 8. Decisions
 

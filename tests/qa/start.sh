@@ -24,7 +24,7 @@ for v in $(env | grep -o '^CLAUDE[A-Z_]*'); do unset "$v"; done
 export XDG_CONFIG_HOME="$here/cfg" XDG_DATA_HOME="$here/data$empty" XDG_RUNTIME_DIR="$here/run" \
     CLAUDE_CONFIG_DIR="$here/fakeclaude$empty" CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
     SEIMEI_CLAUDE="$root/tests/fakes/claude.py" SEIMEI_BATCH=0.5 PATH="$root/tests/fakes/bin:$PATH" \
-    FAKE_CLAUDE_LOG="$here/delivered.log" FAKE_KITTEN_LOG="$here/typed.log" FAKE_TERMINAL_LOG="$here/released.log"
+    ANTIGRAVITY_APP_DATA_DIR="$here/fakeclaude$empty/agy" FAKE_CLAUDE_LOG="$here/delivered.log" FAKE_KITTEN_LOG="$here/typed.log" FAKE_TERMINAL_LOG="$here/released.log"
 server=${SEIMEI_SERVER:-"$root/target/debug/seimei"}
 login=; keep=
 for a in "$@"; do [ "$a" = --login ] && login=1; [ "$a" = --keep ] && keep=1; done
