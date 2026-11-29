@@ -1000,7 +1000,15 @@ impl Watcher {
                 }
                 Err(e) => eprintln!("seimei: session scan failed: {e}"),
             }
-            tokio::time::sleep(Duration::from_secs(4)).await;
+            let wait = if self.events.has_subscribers() {
+                Duration::from_secs(4)
+            } else {
+                Duration::from_secs(12)
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.events.wait_subscriber(), if wait > Duration::from_secs(4) => {}
+            }
         }
     }
 
@@ -1008,6 +1016,9 @@ impl Watcher {
     pub async fn follow(self: Arc<Self>) {
         let mut sizes = HashMap::new();
         loop {
+            if !self.events.has_subscribers() {
+                self.events.wait_subscriber().await;
+            }
             tokio::time::sleep(FOLLOW).await;
             let paths = self.transcripts.lock().unwrap().clone();
             let now: Vec<(i64, u64)> =
