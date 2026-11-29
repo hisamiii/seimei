@@ -66,7 +66,7 @@ fun SecretsSheet(vm: Seimei, done: () -> Unit) {
     var asking by remember { mutableStateOf<String?>(null) }
     val tk = LocalTokens.current
     Sheet(done, "Secrets") {
-        Text("An agent asks for a token, password or key on a card; the value goes to a file only you and seimei can read, never to the chat",
+        Text("An agent asks for a token, password or key on a card; the value goes to a file your agents use by path, never to the chat",
             fontSize = 14.sp, lineHeight = 20.sp, color = tk.text3)
         val all = r?.optJSONArray("secrets").objects()
         if (r == null) Text("Loading…", fontSize = 14.sp, color = tk.text3)
@@ -91,7 +91,7 @@ fun SecretsSheet(vm: Seimei, done: () -> Unit) {
         AlertDialog(
             onDismissRequest = { asking = null },
             title = { Text("Delete $name?") },
-            text = { Text("seimei and its plugins can no longer use it; an agent asks for it again if it needs it") },
+            text = { Text("The file is removed. A plugin that read it keeps it until seimei restarts; revoke it at its service if it may have leaked") },
             confirmButton = {
                 TextButton({
                     asking = null
