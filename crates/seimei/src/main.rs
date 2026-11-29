@@ -4,14 +4,14 @@
 mod setup;
 mod update;
 
-#[cfg(target_env = "musl")]
+#[cfg(target_os = "linux")]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// mimalloc keeps freed memory a second and commits whole arenas up front; with THP on that left the server at 2-3x glibc's RSS.
 /// So give memory back at once and commit as used; turning THP off instead would need a prctl that every child inherits.
 /// The option numbers are mimalloc v3's `mi_option_t`.
-#[cfg(target_env = "musl")]
+#[cfg(target_os = "linux")]
 fn tune_alloc() {
     const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
     const PURGE_DELAY: std::ffi::c_int = 15;
@@ -25,7 +25,7 @@ fn tune_alloc() {
     }
 }
 
-#[cfg(not(target_env = "musl"))]
+#[cfg(not(target_os = "linux"))]
 fn tune_alloc() {}
 
 use std::collections::HashSet;

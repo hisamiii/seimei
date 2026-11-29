@@ -2,7 +2,7 @@
 //! seimei never writes there: a message goes into the session's terminal window instead.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::cost::Spend;
 use crate::sessions::{self, Live, Own, Pending};
 use crate::transcripts::{self, summary};
-use crate::util::{as_text, chars, mtime, now, read_tail};
+use crate::util::{as_text, chars, mtime, now};
 use crate::workers::Agent;
 
 /// The kind its rows carry in the session list.
@@ -158,16 +158,25 @@ fn parse_pbtxt_title(raw: &str) -> Option<String> {
 
 /// Steps from the tail of `transcript.jsonl`; skips a split first line or an incomplete trailing line.
 fn read_steps(path: &Path) -> Result<Vec<Value>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let partial = meta.len() > TAIL;
-    let buf = read_tail(path, TAIL).map_err(|e| format!("{}: {e}", path.display()))?;
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text.lines();
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+    let partial = len > TAIL;
     if partial {
-        let _ = lines.next();
+        file.seek(SeekFrom::Start(len - TAIL)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    if partial {
+        let _ = reader.read_until(b'\n', &mut buf);
     }
     let mut out = vec![];
-    for line in lines {
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let t = line.trim();
         if t.is_empty() {
             continue;
