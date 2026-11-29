@@ -315,6 +315,17 @@ pub fn trim_heap() {
     }
 }
 
+/// Shared lazy HTTP client: one TLS trust store across push, ASR and voice, built on first outbound request.
+pub fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_idle_timeout(std::time::Duration::from_secs(300))
+            .build()
+            .expect("an HTTP client")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

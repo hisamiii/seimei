@@ -128,26 +128,18 @@ pub fn secret_hash(secret: &str) -> String {
     sha256_hex(secret.as_bytes())
 }
 
-fn http() -> reqwest::Client {
-    reqwest::Client::builder().timeout(Duration::from_secs(20)).build().expect("an HTTP client")
-}
+const PUSH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// FCM HTTP v1 with a service account: a signed JWT buys an hour-long access token.
 pub struct Fcm {
     key_path: PathBuf,
     pub base: String,
     token: Mutex<(String, f64)>,
-    http: reqwest::Client,
 }
 
 impl Fcm {
     pub fn new(key_path: PathBuf) -> Fcm {
-        Fcm {
-            key_path,
-            base: "https://fcm.googleapis.com".into(),
-            token: Mutex::new((String::new(), 0.0)),
-            http: http(),
-        }
+        Fcm { key_path, base: "https://fcm.googleapis.com".into(), token: Mutex::new((String::new(), 0.0)) }
     }
 
     /// False without a service account file: FCM phones get nothing then.
@@ -175,9 +167,9 @@ impl Fcm {
         let mut s = Signer::new(MessageDigest::sha256(), &pk).map_err(|e| e.to_string())?;
         let sig = s.sign_oneshot_to_vec(format!("{head}.{claims}").as_bytes()).map_err(|e| e.to_string())?;
         let assertion = format!("{head}.{claims}.{}", b64url(&sig));
-        let r = self
-            .http
+        let r = crate::util::http_client()
             .post(&token_uri)
+            .timeout(PUSH_TIMEOUT)
             .form(&[("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), ("assertion", &assertion)])
             .send()
             .await
@@ -200,7 +192,14 @@ impl Fcm {
             let msg = json!({"message": {"token": device_token, "data": data,
                              "android": {"priority": "high", "ttl": format!("{ttl}s"), "collapse_key": data["tag"]}}});
             let url = format!("{}/v1/projects/{}/messages:send", self.base, key["project_id"].as_str().unwrap_or(""));
-            let r = self.http.post(url).json(&msg).bearer_auth(access).send().await.map_err(|e| e.to_string())?;
+            let r = crate::util::http_client()
+                .post(url)
+                .timeout(PUSH_TIMEOUT)
+                .json(&msg)
+                .bearer_auth(access)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
             let status = r.status().as_u16();
             if status == 200 {
                 return Ok("ok");
@@ -226,7 +225,6 @@ pub struct WebPush {
     contact: String,
     key: Mutex<Option<EcKey<Private>>>,
     jwts: Mutex<HashMap<String, (String, f64)>>,
-    http: reqwest::Client,
 }
 
 impl WebPush {
@@ -236,7 +234,7 @@ impl WebPush {
         } else {
             "mailto:seimei@localhost".into()
         };
-        WebPush { key_path, contact, key: Mutex::new(None), jwts: Mutex::new(HashMap::new()), http: http() }
+        WebPush { key_path, contact, key: Mutex::new(None), jwts: Mutex::new(HashMap::new()) }
     }
 
     /// The VAPID key, made and saved (0600) on first use. A file that does not parse is kept as .bad, so the new key outlives a restart.
@@ -309,9 +307,9 @@ impl WebPush {
             let tag = data.get("tag").and_then(Value::as_str).unwrap_or("");
             // A later message on the same topic replaces one still waiting (Topic allows 32 url-safe chars).
             let topic: String = b64url(&openssl::sha::sha256(tag.as_bytes())).chars().take(32).collect();
-            let r = self
-                .http
+            let r = crate::util::http_client()
                 .post(endpoint)
+                .timeout(PUSH_TIMEOUT)
                 .header("Content-Encoding", "aes128gcm")
                 .header("Content-Type", "application/octet-stream")
                 .header("TTL", ttl.to_string())
