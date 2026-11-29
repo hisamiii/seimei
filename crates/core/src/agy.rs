@@ -35,6 +35,8 @@ const ASSISTANT_CHARS: usize = 40000;
 const TAIL: u64 = 16 << 20;
 /// Tail read from a transcript for list rows and briefs.
 const BRIEF_TAIL: u64 = 512 << 10;
+/// Maximum timeline events returned per session page response (matching `sessions::timeline` and client `PAGE_KEEP`).
+const PAGE_EVENTS: usize = 400;
 /// Maximum entries kept in the per-path brief cache.
 const BRIEF_CACHE_CAP: usize = 64;
 /// Maximum entries kept in the parsed tail-step cache for active views.
@@ -709,9 +711,14 @@ fn timeline_from_steps(steps: &[Value], from: Option<u64>) -> Value {
     let end = steps.iter().filter_map(|s| s["step_index"].as_u64()).max().map_or(0, |n| n + 1);
     // Hold `next` at the earliest non-terminal step in the active turn so live steps emit once they finish, without letting stale RUNNING steps from earlier turns pin `next` in the past.
     let next = first_open.unwrap_or(end).max(from.unwrap_or(0));
-    let reset =
+    let mut reset =
         from.is_some_and(|f| steps.first().and_then(|s| s["step_index"].as_u64()).is_some_and(|first| first > f));
-    let events = page_events(steps, if reset { None } else { from });
+    let mut events = page_events(steps, if reset { None } else { from });
+    if events.len() > PAGE_EVENTS {
+        let drop = events.len() - PAGE_EVENTS;
+        events.drain(..drop);
+        reset = true;
+    }
     json!({"events": events, "next": next, "reset": reset})
 }
 
@@ -1654,5 +1661,14 @@ mod tests {
         live.push(json!({"step_index": 21, "type": "GENERIC", "status": "RUNNING", "content": "active"}));
         let tl_live = timeline_from_steps(&live, Some(21));
         assert_eq!(tl_live["next"], 21);
+
+        // More than PAGE_EVENTS caps to the newest PAGE_EVENTS and flags reset=true so clients drop stale history.
+        let many: Vec<Value> = (0..(PAGE_EVENTS as u64 + 50))
+            .map(|i| json!({"step_index": i, "type": "PLANNER_RESPONSE", "status": "DONE", "content": format!("m{i}")}))
+            .collect();
+        let capped = timeline_from_steps(&many, Some(0));
+        assert_eq!(capped["events"].as_array().unwrap().len(), PAGE_EVENTS);
+        assert_eq!(capped["reset"], true);
+        assert_eq!(capped["events"].as_array().unwrap().last().unwrap()["text"], format!("m{}", PAGE_EVENTS + 49));
     }
 }
