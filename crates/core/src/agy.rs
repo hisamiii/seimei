@@ -409,6 +409,12 @@ pub async fn send(row: &Live, text: &str) -> Result<(), String> {
     crate::terminal::type_plain(pid, text, &[]).await
 }
 
+/// Press Escape in the session's terminal window to interrupt its active turn.
+pub async fn stop(row: &Live) -> Result<(), String> {
+    let pid = row.rec["agy"]["screen"].as_i64().ok_or("not an agy session")?;
+    crate::terminal::interrupt(pid, None).await
+}
+
 /// Last prompts and assistant texts, open questions and tool calls still running, in the shape of `sessions::peek`.
 pub fn peek(row: &Live, count: usize) -> Result<Value, String> {
     let path = transcript_of(row)?;
@@ -584,6 +590,11 @@ impl SessionSource for Source {
             send(&row, &text).await?;
             Ok(SendOutcome { via: None, note: None })
         })
+    }
+
+    fn stop(&self, row: &Live) -> BoxFuture<Result<(), String>> {
+        let row = row.clone();
+        Box::pin(async move { stop(&row).await })
     }
 
     fn fingerprint(&self, row: &Live, _tick: u64) -> Option<u64> {

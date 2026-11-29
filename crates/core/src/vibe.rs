@@ -281,6 +281,12 @@ pub async fn send(row: &Live, text: &str) -> Result<(), String> {
     crate::terminal::type_plain(pid, text, steer_keys(&now.unwrap_or_default())).await
 }
 
+/// Press Escape in the session's terminal window to interrupt its active turn.
+pub async fn stop(row: &Live) -> Result<(), String> {
+    let pid = row.rec["vibe"]["screen"].as_i64().ok_or("not a Vibe session")?;
+    crate::terminal::interrupt(pid, None).await
+}
+
 /// While a turn runs, Vibe queues a sent message; Enter on the empty prompt then steers the queue into that turn.
 fn steer_keys(status: &str) -> &'static [&'static str] {
     if status == "busy" { &["enter"] } else { &[] }
@@ -417,6 +423,11 @@ impl SessionSource for Source {
             send(&row, &text).await?;
             Ok(SendOutcome { via: None, note: None })
         })
+    }
+
+    fn stop(&self, row: &Live) -> BoxFuture<Result<(), String>> {
+        let row = row.clone();
+        Box::pin(async move { stop(&row).await })
     }
 
     fn fingerprint(&self, row: &Live, _tick: u64) -> Option<u64> {
