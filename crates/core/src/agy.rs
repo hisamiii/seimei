@@ -694,9 +694,20 @@ pub fn timeline(row: &Live, from: Option<u64>) -> Result<Value, String> {
 }
 
 fn timeline_from_steps(steps: &[Value], from: Option<u64>) -> Value {
-    let first_open = steps.iter().filter(|s| !is_terminal(s)).filter_map(|s| s["step_index"].as_u64()).min();
+    let last_turn = steps
+        .iter()
+        .rev()
+        .find(|s| matches!(s["type"].as_str(), Some("PLANNER_RESPONSE" | "USER_INPUT")))
+        .and_then(|s| s["step_index"].as_u64())
+        .unwrap_or(0);
+    let first_open = steps
+        .iter()
+        .filter(|s| !is_terminal(s))
+        .filter_map(|s| s["step_index"].as_u64())
+        .filter(|&idx| idx >= last_turn)
+        .min();
     let end = steps.iter().filter_map(|s| s["step_index"].as_u64()).max().map_or(0, |n| n + 1);
-    // Hold `next` at the earliest non-terminal step so in-progress steps emit once they finish.
+    // Hold `next` at the earliest non-terminal step in the active turn so live steps emit once they finish, without letting stale RUNNING steps from earlier turns pin `next` in the past.
     let next = first_open.unwrap_or(end).max(from.unwrap_or(0));
     let reset =
         from.is_some_and(|f| steps.first().and_then(|s| s["step_index"].as_u64()).is_some_and(|first| first > f));
@@ -1625,5 +1636,23 @@ mod tests {
         assert!(open3["doing"].is_null());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_ignores_stale_running_steps_before_latest_turn() {
+        let steps = vec![
+            json!({"step_index": 10, "type": "GENERIC", "status": "RUNNING", "content": "bg task"}),
+            json!({"step_index": 20, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "moved on"}),
+        ];
+        let tl = timeline_from_steps(&steps, None);
+        assert_eq!(tl["next"], 21);
+        let poll = timeline_from_steps(&steps, Some(21));
+        assert_eq!(poll["events"].as_array().unwrap().len(), 0);
+        assert_eq!(poll["next"], 21);
+
+        let mut live = steps;
+        live.push(json!({"step_index": 21, "type": "GENERIC", "status": "RUNNING", "content": "active"}));
+        let tl_live = timeline_from_steps(&live, Some(21));
+        assert_eq!(tl_live["next"], 21);
     }
 }
