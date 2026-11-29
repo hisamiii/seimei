@@ -654,10 +654,10 @@ body.offline .hello, body.offline #fp-card { display: none; }
 
 /* Segmented groups: 2px gaps, big outer corners, small inner ones */
 .tgrp { display: flex; flex-direction: column; gap: 2px; }
-.tgrp > * { border-radius: var(--shape-xs); background: var(--container); }
+.tgrp > * { --row-bg: var(--container); border-radius: var(--shape-xs); background: var(--row-bg); }
 .tgrp > :first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
 .tgrp > :last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
-.tgrp.needs > * { background: var(--warn-container); }
+.tgrp.needs > * { --row-bg: var(--warn-container); background: var(--row-bg); }
 
 /* A row: optional tile, title, supporting line, optional bar. One text edge for rows without a tile. */
 .tr { display: flex; align-items: center; gap: 16px; min-height: 64px; padding: 12px 16px; color: var(--text); }
@@ -724,7 +724,7 @@ body.offline .hello, body.offline #fp-card { display: none; }
 .prow .sw, .tr .ts .sw { color: var(--warn); font-weight: 500; }
 .prow .sn { color: var(--primary); }
 .prow.open { background: var(--container-high) !important; }
-.tgrp.board > .in { background: var(--container-high); }
+.tgrp.board > .in { --row-bg: var(--container-high); background: var(--row-bg); }
 .tgrp.board > .tr.in { padding-left: 16px; gap: 12px; min-height: 56px; }
 .tgrp.board > .tfold.in { padding-left: 24px; gap: 16px; color: var(--text-3); }
 .tgrp.board > .tr.k-ask { background: var(--warn-container); }
@@ -1027,6 +1027,15 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
   animation: wave 1.2s linear infinite;
 }
 .tr.k-run .prog::after { height: 4px; }
+.tr.k-run .prog.zero i, .tr.k-run .prog.ind i {
+  z-index: 1;
+  background: var(--row-bg, var(--container));
+  box-shadow: -4px 0 0 var(--row-bg, var(--container)), 4px 0 0 var(--row-bg, var(--container));
+}
+.tr.k-run .prog.zero i::after, .tr.k-run .prog.ind i::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(90deg, var(--row-bg, var(--container)) 0, transparent 5px, transparent calc(100% - 5px), var(--row-bg, var(--container)) 100%);
+}
 @keyframes wave { from { transform: translateX(0); } to { transform: translateX(40px); } }
 @media (prefers-reduced-motion: reduce) { .tr.k-run .prog i::before { animation: none; } }
 
