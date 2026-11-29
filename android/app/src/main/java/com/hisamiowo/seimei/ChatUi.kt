@@ -132,6 +132,11 @@ import kotlinx.coroutines.delay
 import org.json.JSONObject
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.text.TextStyle
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.WindowManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.ImeAction
@@ -1278,6 +1283,28 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     }
 }
 
+/** Secret cards waiting on screen. While there is one, the window is FLAG_SECURE: a key pasted in clear stays out of
+ * screenshots, screen recording, casting and the recents picture. */
+private var secureCards = 0
+
+@Composable
+fun SecureWhile(on: Boolean) {
+    val ctx = LocalContext.current
+    DisposableEffect(on, ctx) {
+        val window = if (on) ctx.activity()?.window else null
+        if (window != null && secureCards++ == 0) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            if (window != null && --secureCards == 0) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+}
+
+private tailrec fun Context.activity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.activity()
+    else -> null
+}
+
 /** A secret card: the value is typed here and goes in its own POST, never into the chat; Refuse denies the card. */
 @Composable
 fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
@@ -1289,6 +1316,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
     val haptic = LocalHapticFeedback.current
     // Settled anywhere, the card lets go of what was typed
     LaunchedEffect(a.outcome) { if (a.outcome != null) value = "" }
+    SecureWhile(a.outcome == null)
     val (bg, fg) = when (a.outcome) {
         null -> cs.primaryContainer to cs.onPrimaryContainer
         "approved" -> OK_BG to ex.ok
@@ -1332,7 +1360,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
                         focusedContainerColor = cs.surfaceContainerHigh, unfocusedContainerColor = cs.surfaceContainerHigh,
                         focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
                     ))
-                Text(error.ifEmpty { "It goes to a file only seimei reads, never to the chat" }, fontSize = 12.sp, lineHeight = 16.sp,
+                Text(error.ifEmpty { "It goes to a file your agents use by path, never to the chat" }, fontSize = 12.sp, lineHeight = 16.sp,
                     color = if (error.isEmpty()) ex.text3 else cs.error, modifier = Modifier.padding(horizontal = 4.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
