@@ -274,7 +274,9 @@ impl Watch {
     async fn service(&self, req: Value) -> Result<Value, String> {
         let port = lossy(&self.adb(&["forward", "tcp:0", SOCKET], 30).await?);
         let port: u16 = port.parse().map_err(|_| format!("adb forward: {port}"))?;
+        let mut guard = ForwardGuard::new(self.serial.clone(), port);
         let got = ask(port, &req).await;
+        guard.disarm();
         let _ = self.adb(&["forward", "--remove", &format!("tcp:{port}")], 20).await;
         got
     }
@@ -438,6 +440,48 @@ impl Watch {
     }
 }
 
+/// Removes a dynamic adb forward when the request future is cancelled mid-flight.
+struct ForwardGuard {
+    serial: String,
+    port: u16,
+    armed: bool,
+    remove: fn(&str, u16),
+}
+
+impl ForwardGuard {
+    fn new(serial: String, port: u16) -> ForwardGuard {
+        ForwardGuard { serial, port, armed: true, remove: spawn_forward_remove }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForwardGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            (self.remove)(&self.serial, self.port);
+        }
+    }
+}
+
+fn spawn_forward_remove(serial: &str, port: u16) {
+    let args = ["-s".to_string(), serial.to_string(), "forward".into(), "--remove".into(), format!("tcp:{port}")];
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            let _ = run(&args, 20).await;
+        });
+    } else {
+        let _ = std::process::Command::new("adb")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
 /// One JSON line each way on the forwarded socket. adb closes it at once when nothing on the watch listens.
 async fn ask(port: u16, req: &Value) -> Result<Value, String> {
     let conn = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(("127.0.0.1", port))).await;
@@ -490,5 +534,24 @@ mod tests {
         assert_eq!(playback("PLAYING(3)"), "playing");
         assert_eq!(playback("FAST_FORWARDING(4)"), "fast-forwarding");
         assert_eq!(playback("11"), "state 11");
+    }
+
+    #[test]
+    fn forward_guard_removes_port_only_when_cancelled() {
+        use std::sync::Mutex;
+        static REMOVED: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+        fn record(serial: &str, port: u16) {
+            REMOVED.lock().unwrap().push((serial.to_string(), port));
+        }
+        REMOVED.lock().unwrap().clear();
+        {
+            let mut g = ForwardGuard { serial: "s1".into(), port: 41234, armed: true, remove: record };
+            g.disarm();
+        }
+        assert!(REMOVED.lock().unwrap().is_empty());
+        {
+            let _g = ForwardGuard { serial: "s1".into(), port: 41235, armed: true, remove: record };
+        }
+        assert_eq!(*REMOVED.lock().unwrap(), vec![("s1".to_string(), 41235)]);
     }
 }
