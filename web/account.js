@@ -1,4 +1,4 @@
-// Settings: fingerprint login, the phone app and its pairing, this browser's notifications, the theme, the activity log, and logging out.
+// Settings: fingerprint login, the phone app and its pairing, this browser's notifications, the theme, the activity log, the secrets, and logging out.
 import { deviceName, register, supported } from './passkey.js';
 import { $, S, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
 import { main, toBottom } from './chat.js';
@@ -33,6 +33,7 @@ const ICONS = {
   notify: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0',
   theme: 'M12 21a9 9 0 1 1 0-18c4.97 0 9 3.58 9 8 0 2.76-2.24 4-4.5 4H15a2 2 0 0 0-1.5 3.3A1.6 1.6 0 0 1 12 21zM7.5 11.5v.01M10 7.5v.01M14.5 7.5v.01M17 11v.01',
   audit: 'M12 3 4.5 6v5.5c0 4.4 3.1 8.2 7.5 9.5 4.4-1.3 7.5-5.1 7.5-9.5V6L12 3zM9 12h6M9 15.5h4',
+  secrets: 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01',
   logout: 'M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11',
 };
 
@@ -64,7 +65,9 @@ export function renderSettings() {
   if (auth && canPush()) general.push(row('notify', 'Notifications', openNotifications, { chev: true }));
   general.push(row('audit', 'Activity log', openAudit, { chev: true }));
   const parts = [group('Appearance & device', general)];
-  if (auth && supported()) parts.push(group('Security', [row('passkey', 'Add fingerprint login', addPasskey)]));
+  const security = [row('secrets', 'Secrets', openSecrets, { chev: true })];
+  if (auth && supported()) security.unshift(row('passkey', 'Add fingerprint login', addPasskey));
+  parts.push(group('Security', security));
   if (auth) parts.push(group(null, [row('logout', 'Log out', () => post('api/auth/logout', {}).finally(toLogin), { danger: true })]));
   $('settings').replaceChildren(...parts);
 }
@@ -184,6 +187,34 @@ async function openAudit() {
   if (!r.calls.length) list.append(el('p', 'usage-note', 'Nothing yet'));
   sheet.body.replaceChildren(el('h2', 'list', 'Activity log'), list);
   showSheet('audit');
+}
+
+// The secrets given on seimei's cards: name, label, when and from where, never a value.
+async function openSecrets() {
+  const r = await getJSON('api/secrets');
+  if (!r) return;
+  const list = el('div', 'alist');
+  for (const s of r.secrets) {
+    const row = el('div', 'prow');
+    const text = el('div', 'ptext');
+    const from = s.by ? ` from ${s.by}` : '';
+    text.append(el('b', null, s.label ? `${s.label} (${s.name})` : s.name), el('span', null, `Given ${when(s.t)}${from}`));
+    const del = el('button', 'btn text', 'Delete');
+    del.type = 'button';
+    del.addEventListener('click', async () => {
+      const body = 'seimei and its plugins can no longer use it; an agent asks for it again if it needs it';
+      if (!await ask({ headline: `Delete ${s.name}?`, body, confirm: 'Delete' })) return;
+      const ok = await post(`api/secrets/${encodeURIComponent(s.name)}/delete`, {}).then(() => true, () => false);
+      if (!ok) snack("Couldn't delete it");
+      openSecrets();
+    });
+    row.append(text, del);
+    list.append(row);
+  }
+  const note = 'An agent asks for a token, password or key on a card; the value goes to a file only you and seimei can read, never to the chat';
+  sheet.body.replaceChildren(el('h2', 'list', 'Secrets'), el('p', 'usage-note', note),
+    r.secrets.length ? list : el('p', 'usage-note', 'None yet'));
+  showSheet('secrets');
 }
 
 // ---------- phone app ----------
