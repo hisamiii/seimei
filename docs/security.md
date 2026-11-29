@@ -9,7 +9,7 @@ seimei listens on 127.0.0.1 only, and serves only the Host names of its configur
 The service worker is `/sw.js`, and it holds no data. There are two kinds of session:
 
 - **Browsers:** a 30-day `__Host-` cookie after the password or a passkey. The cookie is Lax, HttpOnly and Secure.
-- **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its keystore. The fingerprint unlocks the key, and the token lives only in the app's memory.
+- **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its keystore. The fingerprint unlocks the key for each login. A phone without one uses its screen lock instead, and a device without a screen lock uses the key unguarded. The token lives only in the app's memory.
 
 POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB.
 
