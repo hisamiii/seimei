@@ -915,7 +915,7 @@ function resetTimeline() {
   P.empty = el('div', 'note', 'Nothing yet');
   P.thread.append(P.empty);
   P.renderer = new Renderer(P.thread);
-  P.ids = new Set();
+  P.byId = new Map();
   P.raw = [];
   P.last = 0;
   P.thread.append(...P.pending);
@@ -923,14 +923,28 @@ function resetTimeline() {
 
 function add(events, reset = false) {
   if (reset) resetTimeline();
-  const fresh = events.filter((ev) => ev.id == null || !P.ids.has(String(ev.id)));
+  const fresh = [];
+  let updated = false;
+  for (const ev of events) {
+    const key = ev.id != null ? String(ev.id) : null;
+    const prev = key != null ? P.byId.get(key) : null;
+    if (!prev) {
+      fresh.push(ev);
+    } else if (ev.text !== prev.text || ev.summary !== prev.summary || ev.command !== prev.command) {
+      const i = P.raw.indexOf(prev);
+      if (i >= 0) P.raw[i] = ev;
+      P.byId.set(key, ev);
+      P.renderer.update(ev);
+      updated = true;
+    }
+  }
   // A worker or thread catch-up fetch can overlap a newer stream flash: rebuild in id order so tool calls and results stay paired.
   const outOfOrder = !reset && P.kind !== 'session' && fresh.some((ev) => typeof ev.id === 'number' && ev.id < P.last);
   if (outOfOrder) {
     const merged = P.raw.concat(fresh).sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).slice(-KEEP_PAGE);
     resetTimeline();
     for (const ev of merged) {
-      if (ev.id != null) P.ids.add(String(ev.id));
+      if (ev.id != null) P.byId.set(String(ev.id), ev);
       if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
       P.renderer.add(ev);
     }
@@ -938,7 +952,7 @@ function add(events, reset = false) {
     P.raw = merged;
   } else {
     for (const ev of fresh) {
-      if (ev.id != null) P.ids.add(String(ev.id));
+      if (ev.id != null) P.byId.set(String(ev.id), ev);
       if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
       P.renderer.add(ev);
     }
@@ -954,7 +968,7 @@ function add(events, reset = false) {
       P.pending.splice(Math.max(i, 0), 1)[0].remove();
     }
   }
-  if (fresh.length || reset) {
+  if (fresh.length || updated || reset) {
     if (P.kind === 'thread' && fresh.length) seenSoon();
     P.thread.append(...P.pending);
     const p = P;
@@ -1374,7 +1388,7 @@ function build(kind, id, row) {
   if (P) clearStopping(P);
   P?.grow?.disconnect();
   P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
-    files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), ids: new Set(), raw: [], last: 0, pending: [],
+    files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, pending: [],
     stopping: false, stopTimer: 0 };
 
   // As in the chat: only a move up lets go, since a late scroll event can see a thread that grew below.

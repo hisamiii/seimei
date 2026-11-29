@@ -222,10 +222,12 @@ class Activity {
     this.thoughts++;
     const row = el('button', 'thought-row sl');
     row.type = 'button';
-    row.append(svg(ICONS.Think, 16), el('span', null, text));
+    const span = el('span', null, text);
+    row.append(svg(ICONS.Think, 16), span);
     row.addEventListener('click', () => row.classList.toggle('open'));
     this.calls.append(row);
     this.label();
+    return span;
   }
 
   // The call still running, under the chip: its command and its last output lines, and how long it has run.
@@ -803,6 +805,8 @@ export class Renderer {
     this.activity = null;
     this.tools = new Map();
     this.notes = new Map();
+    // Drawn events by id, so streaming reasoning and assistant messages update in place.
+    this.byId = new Map();
     // Shikigami whose "asks" card is still open: any later event about them settles it.
     this.asks = asks;
     // Chat: the open fold line, the last message of the user's, and whether something sits after it.
@@ -894,6 +898,30 @@ export class Renderer {
     this.liveAct?.tick();
   }
 
+  // Update a streaming reasoning or assistant event in place when its step grows on a later poll.
+  update(ev) {
+    const hit = ev.id != null && this.byId.get(String(ev.id));
+    if (!hit) return false;
+    if ((ev.type === 'reasoning' || ev.type === 'update') && hit.span) {
+      const text = (ev.text || '').trim();
+      if (text) hit.span.textContent = text;
+      return true;
+    }
+    if (ev.type === 'assistant' && hit.node) {
+      if (ev.text) said.set(ev.id, ev.text);
+      const re = hit.node.querySelector(':scope > .re');
+      const rbtn = hit.node.querySelector(':scope > .rbtn');
+      const replyBtn = hit.node.querySelector(':scope > .reply-btn');
+      hit.node.innerHTML = md(ev.text || '');
+      if (re) hit.node.prepend(re);
+      if (rbtn) hit.node.append(rbtn);
+      if (replyBtn) hit.node.append(replyBtn);
+      if (quotable.has(ev.id)) quotable.get(ev.id).text = ev.text || '';
+      return true;
+    }
+    return false;
+  }
+
   // seimei's offer of a side thread: a tonal button under the reply it is about.
   offer(ev) {
     const at = this.target.querySelector(`[data-id="${ev.re}"]`);
@@ -949,7 +977,8 @@ export class Renderer {
         this.activity = new Activity();
         this.put(this.activity.node);
       }
-      this.activity.addThought(text);
+      const span = this.activity.addThought(text);
+      if (ev.id != null) this.byId.set(String(ev.id), { type: ev.type, span });
       return;
     }
     this.activity = null;
@@ -964,6 +993,7 @@ export class Renderer {
       // In a side thread: what seimei wrote to it, over its message
       if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from));
       const node = this.put(message(ev));
+      if (ev.type === 'assistant' && ev.id != null) this.byId.set(String(ev.id), { type: 'assistant', node });
       if (ev.type === 'user' && ev.voice) this.spoken.add(ev.id);
       if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
       if (ev.type === 'user') {
