@@ -5,14 +5,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
 
 use chrono::{Datelike, Local, TimeZone};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::util::now;
@@ -27,9 +26,14 @@ const RESCAN: f64 = 10.0;
 const RETAIN_RAW: f64 = 86400.0;
 const RETAIN_BUCKETS: f64 = 14.0 * 86400.0;
 const BUCKET_SECS: i64 = 3600;
+const CACHE_VERSION: u32 = 1;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 
 /// What pricing and the totals read from one API message's usage record.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Tokens {
     pub input: u64,
     pub output: u64,
@@ -37,10 +41,15 @@ pub struct Tokens {
     /// All cache writes, as the record's total gives them.
     pub cache_write: u64,
     /// The split by cache lifetime, when the record has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     write_5m: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
     write_1h: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fast: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     us: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
     web: u64,
 }
 
@@ -118,7 +127,7 @@ pub fn week_start(at: f64, resets_at: Option<f64>) -> f64 {
 }
 
 /// One session's spend: USD, API calls, the four token kinds and the summed context of its calls.
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Spend {
     pub usd: f64,
     pub calls: u64,
@@ -151,6 +160,126 @@ impl Spend {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedMessage {
+    t: f64,
+    model: String,
+    tokens: Tokens,
+    session: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct BucketEntry {
+    hour: i64,
+    session: String,
+    model: String,
+    spend: Spend,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct FileEntry {
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    messages: HashMap<String, CachedMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    buckets: Vec<BucketEntry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    older_by_model: HashMap<String, Spend>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    older_sessions: HashMap<String, Spend>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    titles: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    folders: HashMap<String, String>,
+}
+
+impl FileEntry {
+    fn add_bucket(&mut self, hour: i64, session: &str, model: &str, usd: f64, tokens: &Tokens) {
+        if let Some(b) = self.buckets.iter_mut().find(|b| b.hour == hour && b.session == session && b.model == model) {
+            b.spend.add(usd, tokens);
+        } else {
+            let mut spend = Spend::default();
+            spend.add(usd, tokens);
+            self.buckets.push(BucketEntry { hour, session: session.to_string(), model: model.to_string(), spend });
+        }
+    }
+
+    fn fold_msg(&mut self, m: &Message, cutoff_buckets: f64) {
+        let (usd, key) = cost(&m.model, &m.tokens);
+        let model_key = key.unwrap_or(&m.model);
+        if m.t >= cutoff_buckets {
+            let hour = (m.t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
+            self.add_bucket(hour, &m.session, model_key, usd, &m.tokens);
+        } else {
+            self.older_by_model.entry(model_key.to_string()).or_default().add(usd, &m.tokens);
+            self.older_sessions.entry(m.session.to_string()).or_default().add(usd, &m.tokens);
+        }
+    }
+
+    fn evict(&mut self, cutoff_raw: f64, cutoff_buckets: f64) {
+        let old_ids: Vec<String> =
+            self.messages.iter().filter(|(_, m)| m.t < cutoff_raw).map(|(k, _)| k.clone()).collect();
+        for id in old_ids {
+            if let Some(cm) = self.messages.remove(&id) {
+                let (usd, key) = cost(&cm.model, &cm.tokens);
+                let model_key = key.unwrap_or(&cm.model);
+                if cm.t >= cutoff_buckets {
+                    let hour = (cm.t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
+                    self.add_bucket(hour, &cm.session, model_key, usd, &cm.tokens);
+                } else {
+                    self.older_by_model.entry(model_key.to_string()).or_default().add(usd, &cm.tokens);
+                    self.older_sessions.entry(cm.session).or_default().add(usd, &cm.tokens);
+                }
+            }
+        }
+        let mut kept = Vec::with_capacity(self.buckets.len());
+        for b in self.buckets.drain(..) {
+            if (b.hour as f64) < cutoff_buckets {
+                self.older_by_model.entry(b.model).or_default().merge(&b.spend);
+                self.older_sessions.entry(b.session).or_default().merge(&b.spend);
+            } else {
+                kept.push(b);
+            }
+        }
+        self.buckets = kept;
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CacheFile {
+    version: u32,
+    files: HashMap<PathBuf, FileEntry>,
+}
+
+fn load_cache(path: &Path) -> Option<CacheFile> {
+    let bytes = std::fs::read(path).ok()?;
+    let cache: CacheFile = serde_json::from_slice(&bytes).ok()?;
+    (cache.version == CACHE_VERSION).then_some(cache)
+}
+
+fn save_cache(path: &Path, files: &HashMap<PathBuf, FileEntry>) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let cache = CacheFile { version: CACHE_VERSION, files: files.clone() };
+    let Ok(buf) = serde_json::to_vec(&cache) else { return };
+    let wrote = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(&buf)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if wrote.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 struct Message {
     t: f64,
     model: Arc<str>,
@@ -160,8 +289,8 @@ struct Message {
 
 #[derive(Default)]
 struct Scan {
-    /// Per transcript: (inode, bytes read).
-    offsets: HashMap<PathBuf, (u64, u64)>,
+    /// Per transcript: cached metadata and finalized spend summary.
+    files: HashMap<PathBuf, FileEntry>,
     /// Recent messages by id; the line with the most output wins, since streamed messages are written once per content block.
     /// A subagent's calls count for its parent session.
     messages: HashMap<String, Message>,
@@ -188,6 +317,7 @@ fn hash_id(id: &str) -> u64 {
 
 pub struct Cost {
     root: PathBuf,
+    cache_path: Option<PathBuf>,
     scan: Mutex<Scan>,
 }
 
@@ -205,7 +335,17 @@ fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
 impl Cost {
     /// Over the harness's transcripts folder.
     pub fn new(projects: &Path) -> Cost {
-        Cost { root: projects.to_path_buf(), scan: Mutex::new(Scan::default()) }
+        Cost { root: projects.to_path_buf(), cache_path: None, scan: Mutex::new(Scan::default()) }
+    }
+
+    /// Over the harness's transcripts folder, persisting per-file summaries to cache_path.
+    pub fn with_cache(projects: &Path, cache_path: PathBuf) -> Cost {
+        let mut scan = Scan::default();
+        if let Some(cache) = load_cache(&cache_path) {
+            scan.files = cache.files;
+            scan.rebuild_from_files();
+        }
+        Cost { root: projects.to_path_buf(), cache_path: Some(cache_path), scan: Mutex::new(scan) }
     }
 
     /// Read what the transcripts gained since the last scan, at most every few seconds. Blocking: it reads files.
@@ -217,27 +357,60 @@ impl Cost {
         }
         let cutoff_raw = at - RETAIN_RAW;
         let cutoff_buckets = at - RETAIN_BUCKETS;
-        let mut files = vec![];
-        jsonl_files(&self.root, &mut files);
-        let mut buf = Vec::new();
-        for f in files {
+        let mut raw_files = vec![];
+        jsonl_files(&self.root, &mut raw_files);
+        let mut disk_files = Vec::with_capacity(raw_files.len());
+        let mut disk_set = HashSet::with_capacity(raw_files.len());
+        for f in raw_files {
             let Ok(meta) = std::fs::metadata(&f) else { continue };
-            let (ino, mut off) = s.offsets.get(&f).copied().unwrap_or((meta.ino(), 0));
-            if ino != meta.ino() || meta.len() < off {
-                off = 0;
+            disk_set.insert(f.clone());
+            disk_files.push((f, meta.ino(), meta.len(), meta.mtime()));
+        }
+
+        // Drop deleted, replaced (inode changed), or truncated files before scanning new bytes.
+        let mut dirty = false;
+        let mut invalidated = false;
+        s.files.retain(|path, _| {
+            if !disk_set.contains(path) {
+                invalidated = true;
+                return false;
             }
-            if meta.len() > off {
-                let old_file = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .is_some_and(|d| d.as_secs_f64() < cutoff_raw);
-                let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            true
+        });
+        for (f, ino, len, _) in &disk_files {
+            if let Some(entry) = s.files.get(f)
+                && (entry.ino != *ino || *len < entry.len)
+            {
+                s.files.remove(f);
+                invalidated = true;
+            }
+        }
+        if invalidated {
+            dirty = true;
+            s.seen_older.clear();
+            s.rebuild_from_files();
+        }
+
+        let mut buf = Vec::new();
+        for (f, ino, len, mtime) in disk_files {
+            if let Some(entry) = s.files.get(&f)
+                && entry.ino == ino
+                && entry.len == len
+                && entry.mtime == mtime
+            {
+                continue;
+            }
+            let start_off = s.files.get(&f).map_or(0, |e| e.len);
+            let mut off = start_off;
+            if len > off {
+                let stem = f.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut local = HashMap::new();
+                let mut local_titles = HashMap::new();
+                let mut local_folders = HashMap::new();
                 if let Ok(mut file) = File::open(&f)
                     && file.seek(SeekFrom::Start(off)).is_ok()
                 {
                     let mut reader = BufReader::new(file);
-                    let mut local = old_file.then(HashMap::new);
                     loop {
                         buf.clear();
                         let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
@@ -247,21 +420,43 @@ impl Cost {
                         }
                         off += n as u64;
                         let line = buf[..n - 1].strip_suffix(b"\r").unwrap_or(&buf[..n - 1]);
-                        if let Some(map) = local.as_mut() {
-                            s.line_into(line, &stem, map);
-                        } else {
-                            s.line(line, &stem);
-                        }
-                    }
-                    if let Some(map) = local {
-                        s.merge_old_file(map, cutoff_raw, cutoff_buckets);
+                        s.line_into(line, &stem, &mut local, &mut local_titles, &mut local_folders);
                     }
                 }
+                let mut entry = s.files.remove(&f).unwrap_or_default();
+                entry.ino = ino;
+                entry.len = off;
+                entry.mtime = mtime;
+                for (sid, t) in local_titles {
+                    s.titles.insert(sid.clone(), t.clone());
+                    entry.titles.insert(sid, t);
+                }
+                for (sid, cwd) in local_folders {
+                    s.folders.entry(sid.clone()).or_insert_with(|| cwd.clone());
+                    entry.folders.entry(sid).or_insert(cwd);
+                }
+                s.merge_file(local, &mut entry, cutoff_raw, cutoff_buckets);
+                s.files.insert(f, entry);
+                if off > start_off {
+                    dirty = true;
+                }
+            } else if let Some(entry) = s.files.get_mut(&f) {
+                entry.mtime = mtime;
+            } else {
+                s.files.insert(f, FileEntry { ino, len, mtime, ..FileEntry::default() });
+                dirty = true;
             }
-            s.offsets.insert(f, (meta.ino(), off));
+        }
+
+        for entry in s.files.values_mut() {
+            entry.evict(cutoff_raw, cutoff_buckets);
         }
         s.evict_older(cutoff_raw, cutoff_buckets);
         s.scanned = now();
+
+        if dirty && let Some(ref path) = self.cache_path {
+            save_cache(path, &s.files);
+        }
     }
 
     /// Per session id, the spend of its messages in [start, end).
@@ -377,9 +572,48 @@ impl Scan {
         a
     }
 
-    fn fold(&mut self, id: &str, m: &Message, cutoff_buckets: f64) {
+    fn rebuild_from_files(&mut self) {
+        self.messages.clear();
+        self.buckets.clear();
+        self.older_by_model.clear();
+        self.older_sessions.clear();
+        self.titles.clear();
+        self.folders.clear();
+        let files: Vec<FileEntry> = self.files.values().cloned().collect();
+        for entry in files {
+            for (sid, t) in entry.titles {
+                self.titles.insert(sid, t);
+            }
+            for (sid, cwd) in entry.folders {
+                self.folders.entry(sid).or_insert(cwd);
+            }
+            for (model, spend) in entry.older_by_model {
+                let k = self.intern(&model);
+                self.older_by_model.entry(k).or_default().merge(&spend);
+            }
+            for (sid, spend) in entry.older_sessions {
+                let k = self.intern(&sid);
+                self.older_sessions.entry(k).or_default().merge(&spend);
+            }
+            for b in entry.buckets {
+                let sid = self.intern(&b.session);
+                let model = self.intern(&b.model);
+                self.buckets.entry((b.hour, sid, model)).or_default().merge(&b.spend);
+            }
+            for (id, cm) in entry.messages {
+                if self.messages.get(&id).is_some_and(|o| o.tokens.output >= cm.tokens.output) {
+                    continue;
+                }
+                let model = self.intern(&cm.model);
+                let session = self.intern(&cm.session);
+                self.messages.insert(id, Message { t: cm.t, model, tokens: cm.tokens, session });
+            }
+        }
+    }
+
+    fn fold(&mut self, id: &str, m: &Message, cutoff_buckets: f64) -> bool {
         if !self.seen_older.insert(hash_id(id)) {
-            return;
+            return false;
         }
         let (usd, key) = cost(&m.model, &m.tokens);
         let model_key = match key {
@@ -393,20 +627,42 @@ impl Scan {
             self.older_by_model.entry(model_key).or_default().add(usd, &m.tokens);
             self.older_sessions.entry(m.session.clone()).or_default().add(usd, &m.tokens);
         }
+        true
     }
 
-    fn merge_old_file(&mut self, local: HashMap<String, Message>, cutoff_raw: f64, cutoff_buckets: f64) {
-        for (id, m) in local {
+    fn merge_file(
+        &mut self,
+        local: HashMap<String, Message>,
+        entry: &mut FileEntry,
+        cutoff_raw: f64,
+        cutoff_buckets: f64,
+    ) {
+        for (id, mut m) in local {
             if m.t >= cutoff_raw {
                 if self.seen_older.contains(&hash_id(&id)) {
                     continue;
                 }
-                if self.messages.get(&id).is_some_and(|o| o.tokens.output >= m.tokens.output) {
+                let old = self.messages.get(&id);
+                if old.is_some_and(|o| o.tokens.output >= m.tokens.output) {
                     continue;
                 }
+                if m.t == 0.0
+                    && let Some(o) = old
+                {
+                    m.t = o.t;
+                }
+                entry.messages.insert(
+                    id.clone(),
+                    CachedMessage {
+                        t: m.t,
+                        model: m.model.to_string(),
+                        tokens: m.tokens.clone(),
+                        session: m.session.to_string(),
+                    },
+                );
                 self.messages.insert(id, m);
-            } else if !self.messages.contains_key(&id) {
-                self.fold(&id, &m, cutoff_buckets);
+            } else if !self.messages.contains_key(&id) && self.fold(&id, &m, cutoff_buckets) {
+                entry.fold_msg(&m, cutoff_buckets);
             }
         }
     }
@@ -430,7 +686,13 @@ impl Scan {
         }
     }
 
-    fn parse_line(&mut self, line: &[u8], stem: &str) -> Option<(String, Message)> {
+    fn parse_line(
+        &mut self,
+        line: &[u8],
+        stem: &str,
+        titles: &mut HashMap<String, String>,
+        folders: &mut HashMap<String, String>,
+    ) -> Option<(String, Message)> {
         // Most of a transcript is tool output: parse only the lines that can count.
         if !has(line, b"\"usage\"") && !has(line, b"\"custom-title\"") && !has(line, b"\"agent-name\"") {
             return None;
@@ -441,7 +703,7 @@ impl Scan {
             if let Some(t) =
                 [&d["customTitle"], &d["agentName"]].iter().find_map(|v| v.as_str().filter(|t| !t.is_empty()))
             {
-                self.titles.insert(sid.to_string(), t.to_string());
+                titles.insert(sid.to_string(), t.to_string());
             }
             return None;
         }
@@ -462,32 +724,22 @@ impl Scan {
             .map(|t| t.timestamp_millis() as f64 / 1000.0)
             .unwrap_or(0.0);
         if let Some(cwd) = d["cwd"].as_str().filter(|c| !c.is_empty()) {
-            self.folders.entry(sid.to_string()).or_insert_with(|| cwd.to_string());
+            folders.entry(sid.to_string()).or_insert_with(|| cwd.to_string());
         }
         let model = self.intern(model);
         let session = self.intern(sid);
         Some((id.to_string(), Message { t, model, tokens, session }))
     }
 
-    fn line(&mut self, line: &[u8], stem: &str) {
-        let Some((id, mut msg)) = self.parse_line(line, stem) else { return };
-        if self.seen_older.contains(&hash_id(&id)) {
-            return;
-        }
-        let old = self.messages.get(&id);
-        if old.is_some_and(|o| o.tokens.output >= msg.tokens.output) {
-            return;
-        }
-        if msg.t == 0.0
-            && let Some(o) = old
-        {
-            msg.t = o.t;
-        }
-        self.messages.insert(id, msg);
-    }
-
-    fn line_into(&mut self, line: &[u8], stem: &str, target: &mut HashMap<String, Message>) {
-        let Some((id, mut msg)) = self.parse_line(line, stem) else { return };
+    fn line_into(
+        &mut self,
+        line: &[u8],
+        stem: &str,
+        target: &mut HashMap<String, Message>,
+        titles: &mut HashMap<String, String>,
+        folders: &mut HashMap<String, String>,
+    ) {
+        let Some((id, mut msg)) = self.parse_line(line, stem, titles, folders) else { return };
         let old = target.get(&id);
         if old.is_some_and(|o| o.tokens.output >= msg.tokens.output) {
             return;
@@ -602,6 +854,151 @@ mod tests {
         assert_eq!(all["s-mid"].output, 150);
         assert_eq!(all["s-new"].calls, 1);
         assert_eq!(all["s-new"].output, 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_roundtrip_matches_and_skips_unchanged_files() {
+        let dir = std::env::temp_dir().join(format!("seimei-cost-cache-{}", crate::util::uuid4()));
+        let projects = dir.join("projects");
+        let cache_path = dir.join("cost-cache.json");
+        std::fs::create_dir_all(&projects).unwrap();
+        let at = now();
+        let old_t = at - 30.0 * 86400.0;
+        let mid_t = at - 2.0 * 86400.0;
+        let recent_t = at - 60.0;
+        let model = PRICES[0].0;
+
+        let mut f = File::create(projects.join("old.jsonl")).unwrap();
+        writeln!(f, "{}", json!({"type": "custom-title", "sessionId": "s-old", "customTitle": "Old Title"})).unwrap();
+        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 200, old_t)).unwrap();
+        drop(f);
+
+        let mut f = File::create(projects.join("mid.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m-mid-1", "s-mid", model, 800, 150, mid_t)).unwrap();
+        drop(f);
+
+        let mut f = File::create(projects.join("recent.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 200, old_t)).unwrap();
+        writeln!(f, "{}", msg_line("m-new-1", "s-new", model, 2000, 300, recent_t)).unwrap();
+        drop(f);
+
+        let c1 = Cost::with_cache(&projects, cache_path.clone());
+        c1.refresh();
+        let meta1 = std::fs::metadata(&cache_path).unwrap();
+        assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
+
+        let resets = Some(at + 4.0 * 86400.0);
+        let mut sum1 = c1.summary(resets);
+        sum1["scanned"] = json!(0);
+        let sess1 = c1.sessions(0.0, f64::INFINITY);
+
+        // Reload from disk cache and refresh: unchanged files are skipped and cache is not rewritten.
+        let c2 = Cost::with_cache(&projects, cache_path.clone());
+        c2.refresh();
+        {
+            let s = c2.scan.lock().unwrap();
+            assert!(s.seen_older.is_empty());
+            assert_eq!(s.messages.len(), 1);
+            assert_eq!(s.buckets.len(), 1);
+        }
+        let meta2 = std::fs::metadata(&cache_path).unwrap();
+        assert_eq!(meta1.ino(), meta2.ino());
+
+        let mut sum2 = c2.summary(resets);
+        sum2["scanned"] = json!(0);
+        assert_eq!(sum1, sum2);
+        let sess2 = c2.sessions(0.0, f64::INFINITY);
+        assert_eq!(sess1.len(), sess2.len());
+        for (k, v) in &sess1 {
+            assert_eq!(v.calls, sess2[k].calls);
+            assert_eq!(v.output, sess2[k].output);
+        }
+        assert_eq!(c2.title("s-old").as_deref(), Some("Old Title"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_invalidates_on_append_replace_and_delete() {
+        let dir = std::env::temp_dir().join(format!("seimei-cost-inv-{}", crate::util::uuid4()));
+        let projects = dir.join("projects");
+        let cache_path = dir.join("cost-cache.json");
+        std::fs::create_dir_all(&projects).unwrap();
+        let at = now();
+        let recent_t = at - 60.0;
+        let model = PRICES[0].0;
+
+        let a_path = projects.join("a.jsonl");
+        let b_path = projects.join("b.jsonl");
+        let mut f = File::create(&a_path).unwrap();
+        writeln!(f, "{}", msg_line("m-a-1", "s-a", model, 1000, 100, recent_t)).unwrap();
+        drop(f);
+        let mut f = File::create(&b_path).unwrap();
+        writeln!(f, "{}", msg_line("m-b-1", "s-b", model, 1000, 200, recent_t)).unwrap();
+        drop(f);
+
+        let c1 = Cost::with_cache(&projects, cache_path.clone());
+        c1.refresh();
+
+        // Append to a.jsonl.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&a_path).unwrap();
+        writeln!(f, "{}", msg_line("m-a-2", "s-a", model, 500, 50, recent_t)).unwrap();
+        drop(f);
+
+        let c2 = Cost::with_cache(&projects, cache_path.clone());
+        c2.refresh();
+        let sess = c2.sessions(0.0, f64::INFINITY);
+        assert_eq!(sess["s-a"].calls, 2);
+        assert_eq!(sess["s-a"].output, 150);
+        assert_eq!(sess["s-b"].output, 200);
+
+        // Replace b.jsonl with a new inode.
+        let tmp_b = projects.join("b.tmp");
+        let mut f = File::create(&tmp_b).unwrap();
+        writeln!(f, "{}", msg_line("m-b-new", "s-b", model, 1000, 400, recent_t)).unwrap();
+        drop(f);
+        std::fs::rename(&tmp_b, &b_path).unwrap();
+
+        let c3 = Cost::with_cache(&projects, cache_path.clone());
+        c3.refresh();
+        let sess = c3.sessions(0.0, f64::INFINITY);
+        assert_eq!(sess["s-b"].calls, 1);
+        assert_eq!(sess["s-b"].output, 400);
+
+        // Delete b.jsonl.
+        std::fs::remove_file(&b_path).unwrap();
+        let c4 = Cost::with_cache(&projects, cache_path.clone());
+        c4.refresh();
+        let sess = c4.sessions(0.0, f64::INFINITY);
+        assert!(!sess.contains_key("s-b"));
+        assert_eq!(sess["s-a"].output, 150);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_cache_falls_back_to_fresh_scan() {
+        let dir = std::env::temp_dir().join(format!("seimei-cost-corrupt-{}", crate::util::uuid4()));
+        let projects = dir.join("projects");
+        let cache_path = dir.join("cost-cache.json");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(&cache_path, b"{not valid json!!!").unwrap();
+
+        let at = now();
+        let model = PRICES[0].0;
+        let mut f = File::create(projects.join("one.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m-1", "s-1", model, 1000, 250, at - 60.0)).unwrap();
+        drop(f);
+
+        let c = Cost::with_cache(&projects, cache_path.clone());
+        c.refresh();
+        let sess = c.sessions(0.0, f64::INFINITY);
+        assert_eq!(sess["s-1"].calls, 1);
+        assert_eq!(sess["s-1"].output, 250);
+        // Cache file is repaired on disk.
+        assert!(load_cache(&cache_path).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
