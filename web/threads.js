@@ -1,6 +1,6 @@
 // Side threads: their list and archive, and the sheets of a thread's page (details, its model, send to seimei, make it a shikigami).
 // The page itself is the agent page's (agents.js, kind 'thread').
-import { $, S, hooks, el, svg, at, home, getJSON, snack } from './util.js';
+import { $, S, hooks, el, svg, at, home, humanEffort, humanModel, getJSON, snack } from './util.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { row, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows } from './agents.js';
 
@@ -175,18 +175,22 @@ const fail = (err, text) => {
 export function threadDetails(r, changed) {
   const titles = el('div', 'dhead');
   titles.append(el('h2', null, r.name), el('div', 'sub', 'Side thread'));
+  const parts = [titles];
+  if (!r.shikigami) {
+    const tunes = el('div', 'tunes m3x-seg');
+    const b = el('button', 'tune-row sl');
+    b.type = 'button';
+    b.append(el('span', 'tk', 'Model'), el('span', 'tv', humanModel(r.model)), svg(CHEV, 18));
+    b.addEventListener('click', () => modelSheet(r, changed));
+    tunes.append(b);
+    parts.push(tunes);
+  }
   const facts = el('dl', 'kv');
   const fact = (k, v) => v && facts.append(el('dt', null, k), el('dd', null, v));
-  if (r.shikigami) fact('Model', r.model);
-  else {
-    const dd = el('dd', 'tune sl');
-    dd.append(el('span', null, r.model || 'default'), svg(CHEV, 16));
-    dd.tabIndex = 0;
-    dd.addEventListener('click', () => modelSheet(r, changed));
-    facts.append(el('dt', 'tune', 'Model'), dd);
-  }
+  if (r.shikigami) fact('Model', humanModel(r.model));
   fact('Context', r.context != null && `${r.context}% used`);
   fact('Started', cap(at(r.created).replace(/^at /, 'today at ')));
+  parts.push(facts);
   const actions = el('div', 'dactions');
   if (!r.shikigami) {
     const make = el('button', 'dbtn sl');
@@ -200,16 +204,27 @@ export function threadDetails(r, changed) {
   arch.append(svg(ARCH, 18), el('span', null, r.archived ? 'Unarchive' : 'Archive'));
   arch.addEventListener('click', () => { closeSheet(); setArchived(fromThread(r), !r.archived); });
   actions.append(arch);
-  sheet.body.replaceChildren(titles, facts, actions);
+  parts.push(actions);
+  sheet.body.replaceChildren(...parts);
   showSheet('details');
 }
 
-function seg(values, pick, set) {
+function seg(values, pick, set, labelOf) {
   const box = el('div', 'seg');
+  box.setAttribute('role', 'radiogroup');
   for (const v of values) {
-    const b = el('button', `sl${pick === v ? ' on' : ''}`, v);
+    const b = el('button', `sl${pick === v ? ' on' : ''}`, labelOf(v));
     b.type = 'button';
-    b.addEventListener('click', () => { set(v); box.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); });
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-checked', String(pick === v));
+    b.addEventListener('click', () => {
+      set(v);
+      box.querySelectorAll('button').forEach((x) => {
+        const on = x === b;
+        x.classList.toggle('on', on);
+        x.setAttribute('aria-checked', String(on));
+      });
+    });
     box.append(b);
   }
   return box;
@@ -228,7 +243,7 @@ function modelSheet(r, changed) {
     changed(next);
     threadDetails(next, changed);
   });
-  sheet.body.replaceChildren(el('h2', 'change-h', `Change ${r.name}`), el('p', 'lab', 'Model'), seg(MODELS, model, (v) => { model = v; }),
+  sheet.body.replaceChildren(el('h2', 'change-h', `Change ${r.name}`), el('p', 'lab', 'Model'), seg(MODELS, model, (v) => { model = v; }, humanModel),
     el('p', 'hint', 'From its next message. A new model rebuilds the cache once.'), err, btns);
   showSheet('change');
 }
@@ -297,8 +312,8 @@ async function shikigamiSheet(r, changed) {
   task.addEventListener('input', () => { ok.disabled = !task.value.trim(); });
   sheet.body.replaceChildren(el('h2', 'change-h', 'Make this a shikigami'),
     el('p', 'lab', 'Name'), name, el('p', 'lab', 'Folder'), folder,
-    el('p', 'lab', 'Model'), seg(MODELS, pick.model, (v) => { pick.model = v; }),
-    el('p', 'lab', 'Effort'), seg(EFFORTS, pick.effort, (v) => { pick.effort = v; }),
+    el('p', 'lab', 'Model'), seg(MODELS, pick.model, (v) => { pick.model = v; }, humanModel),
+    el('p', 'lab', 'Effort'), seg(EFFORTS, pick.effort, (v) => { pick.effort = v; }, humanEffort),
     el('p', 'lab', 'Task'), task, err, btns);
   showSheet('tshiki');
 }

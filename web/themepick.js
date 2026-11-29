@@ -33,20 +33,22 @@ async function tile(name, p) {
     return b;
   }
   const ph = phoneSeed();
-  if (ph) {
-    sub.textContent = `From ${ph.from || 'the phone'}'s wallpaper`;
-    return b;
-  }
-  // No phone has sent its wallpaper's color yet: pick a seed here.
-  sub.textContent = 'Seed color';
-  const input = el('input', 'tseed');
-  input.type = 'color';
-  input.value = seedOf(p);
-  input.setAttribute('aria-label', 'Material You seed color');
-  input.addEventListener('click', (e) => e.stopPropagation());
-  input.addEventListener('change', () => pick({ theme: name, seed: input.value }));
-  sub.append(input);
+  sub.textContent = ph ? `From ${ph.from || 'the phone'}'s wallpaper` : 'Custom seed';
   return b;
+}
+
+function seedRow(p) {
+  const seed = seedOf(p);
+  const dot = el('label', 'tdot tseed-dot on');
+  dot.title = 'Pick seed color';
+  dot.style.setProperty('background', seed);
+  const input = el('input');
+  input.type = 'color';
+  input.value = seed;
+  input.setAttribute('aria-label', 'Material You seed color');
+  input.addEventListener('change', () => pick({ theme: 'material-you', seed: input.value }));
+  dot.append(input);
+  return h('div', 'trow', el('span', 'trl', 'Seed color'), dot);
 }
 
 async function accents(p) {
@@ -69,15 +71,20 @@ async function accents(p) {
 async function render() {
   const p = prefs();
   const seg = el('div', 'tseg');
+  seg.setAttribute('role', 'radiogroup');
+  seg.setAttribute('aria-label', 'Color mode');
   for (const [m, label] of MODES) {
-    const b = el('button', m === p.mode ? 'on' : '', label);
+    const b = el('button', `sl${m === p.mode ? ' on' : ''}`, label);
     b.type = 'button';
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-checked', String(m === p.mode));
     b.addEventListener('click', () => pick({ mode: m }));
     seg.append(b);
   }
   const grid = h('div', 'tgrid', ...(await Promise.all(THEMES.map((n) => tile(n, p)))));
   const body = [el('h2', 'list', 'Theme'), h('div', 'trow', seg), grid];
   if (p.theme === 'catppuccin') body.push(await accents(p));
+  else if (p.theme === 'material-you' && !phoneSeed()) body.push(seedRow(p));
   if (sheet.view === 'theme') sheet.body.replaceChildren(...body);
 }
 

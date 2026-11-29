@@ -1,8 +1,7 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, el, svg, clock, at as atTime, home, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave } from './util.js';
-import { Renderer, doing as doingPhrase, elapsed, loader } from './chat.js';
+import { $, S, hooks, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave } from './util.js';
+import { Renderer, doing as doingPhrase, elapsed } from './chat.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
-import { metricFacts } from './usage.js';
 import { current as themeNow } from './theme.js';
 import { THR, threadDetails, sendSheet, threadSeen } from './threads.js';
 
@@ -37,7 +36,7 @@ function workerLine(w) {
 function sessionLine(d) {
   if (!d) return '';
   const what = d.tool === 'Bash' ? d.what : `${doingPhrase(d.tool)}: ${d.what}`;
-  return `${d.tool === 'Bash' ? what : cap(what)}${d.since ? ` · ${elapsed(d.since).split(' ')[0]}` : ''}`;
+  return `${d.tool === 'Bash' ? what : cap(what)}${d.since ? `, ${elapsed(d.since).split(' ')[0]}` : ''}`;
 }
 
 // ---------- the user's own sessions: which turns are new to them ----------
@@ -144,7 +143,7 @@ export function fromThread(t) {
   const line = work ? (t.doing ? workerLine({ doing: t.doing }) : 'Working') : t.shikigami ? 'Became a shikigami' : (t.last || '');
   return {
     kind: 'thread', id: t.id, name: t.name, context: t.context, state: work ? 'work' : 'idle', since: t.updated, line,
-    icon: THR, archived: !!t.archived, fresh: t.unread > 0, sent: t.sent, find: [t.name, t.last, t.quote],
+    icon: THR, archived: !!t.archived, unread: t.unread || 0, fresh: t.unread > 0, sent: t.sent, find: [t.name, t.last, t.quote],
   };
 }
 
@@ -168,13 +167,13 @@ const CLOCK = 'M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 8v4l2.5 2';
 const END = { stopped: 'M7.5 7.5h9v9h-9z', interrupted: 'M4 12a8 8 0 1 0 2.4-5.7M4 4.5v4h4' };
 
 export function tile(x) {
-  // A live one wears its identity shape (a working one turns and pulses); finished ones are plain circles
+  // A live one wears its identity shape (a working one rotates its shape behind an upright glyph); finished ones are circles
   const live = x.state !== 'done';
   const t = el('span', `tile${live ? ' sh' : ''} ${x.state}${x.bad ? ' bad' : ''}`);
   t.style.setProperty('--c', tint(x.project));
   if (live) wearShape(t, x.name);
   if (x.state === 'work') {
-    t.append(loader('bare small'));
+    t.append(svg(x.icon || ICON.spark, 20));
     return t;
   }
   const icon = x.icon || (x.state === 'ask' ? Q_ICON : x.state === 'idle' ? CLOCK : x.bad ? 'M12 7v6M12 17v.01' : END[x.end] || ICON.check);
@@ -193,23 +192,25 @@ export function marked(text, q) {
 }
 
 export function row(x, q = '') {
-  const b = el('button', `agent sl ${x.state}${x.archived ? ' arch' : ''}`);
+  const b = el('button', `agent sl ${x.state}${x.bad ? ' bad' : ''}${x.archived ? ' arch' : ''}`);
   b.type = 'button';
   const top = el('span', 'top');
   top.append(el('b', null, x.name));
-  if (x.sent) top.append(el('span', 'tag sent', 'sent'));
-  const t = el('time', x.fresh ? 'fresh' : null, x.state === 'done' ? when(x.since) : short(x.since));
+  const t = el('time', null, x.state === 'done' ? when(x.since) : short(x.since));
   top.append(t);
+  const unread = x.unread || (x.fresh ? 1 : 0);
+  if (unread) top.append(el('i', 'nbadge', unread > 99 ? '99+' : String(unread)));
   const sub = el('span', 'sub');
   if (x.project && x.project !== x.name) {
     const p = el('span', 'proj', x.project);
     p.style.color = tint(x.project);
-    sub.append(p, x.line ? ' · ' : '');
+    sub.append(p, x.line ? ' - ' : '');
   }
   // A search match in the task, not the line: show the task around it.
   const hit = q && !x.line.toLowerCase().includes(q) && x.find.find((f) => f && f !== x.name && f.toLowerCase().includes(q));
   const line = el('span', 'line');
-  line.append(...marked(hit || x.line, q));
+  const lineText = hit || x.line || (x.sent ? 'Sent' : '');
+  line.append(...marked(lineText, q));
   sub.append(line);
   const txt = el('span', 'txt');
   txt.append(top, sub);
@@ -433,10 +434,11 @@ function head() {
   if (x.project && x.project !== x.name) {
     const p = el('b', null, x.project);
     p.style.color = tint(x.project);
-    sub.append(p, ' · ');
+    sub.append(p, ', ');
   }
   const word = { ask: 'Needs you', work: 'Working', idle: 'Idle', done: P.row.state ? stateText(P.row) : 'Done' }[x.state];
-  sub.append(el('span', x.state, x.state === 'done' ? word : [word, short(x.since).replace('now', '')].filter(Boolean).join(' · ')));
+  const age = short(x.since).replace('now', '');
+  sub.append(el('span', x.state, x.state === 'done' ? word : age ? `${word} ${age}` : word));
   const r = ring(x.context);
   r.addEventListener('click', details);
   P.ring.replaceWith(r);
@@ -468,7 +470,7 @@ function threadHead() {
   const x = fromThread({ ...r, id: P.id });
   P.title.textContent = draft ? 'New side thread' : r.name;
   const word = draft ? 'New' : x.state === 'work' ? 'Working' : r.shikigami ? 'Shikigami' : 'Idle';
-  P.sub.replaceChildren(el('span', x.state, [r.model, word].filter(Boolean).join(' · ')));
+  P.sub.replaceChildren(el('span', x.state, [r.model && humanModel(r.model), word].filter(Boolean).join(', ')));
   const ringEl = ring(draft ? null : x.context);
   ringEl.addEventListener('click', () => !draft && threadDetails(P.row, threadChanged));
   ringEl.hidden = draft;
@@ -478,7 +480,9 @@ function threadHead() {
   P.hand.setAttribute('aria-label', 'Send to seimei');
   P.hand.hidden = draft || !!r.shikigami || !P.renderer.target.querySelector('.msg.assistant');
   P.stop.hidden = x.state !== 'work';
-  P.dot.hidden = !hooks.seimeiNews?.();
+  const news = hooks.seimeiNewsCount?.() || 0;
+  P.badge.hidden = !news;
+  P.badge.textContent = news > 99 ? '99+' : String(news);
   P.banner.hidden = !r.archived && !r.shikigami;
   if (r.shikigami) {
     const open = el('button', 'sl', 'Open');
@@ -536,6 +540,7 @@ function question(ask) {
   if (!ask) return composerState();
   const top = el('div', 'qhead');
   const ic = el('span', 'qic');
+  wearShape(ic, P.row.name);
   ic.append(svg(Q_ICON, 18));
   const t = el('span', 'qt');
   const q = ask.questions?.[0];
@@ -956,6 +961,24 @@ function seenSoon() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && P?.kind === 'thread') seenSoon(); });
 
+const fmtTok = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
+const fmtUsd = (n) => `$${n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2)}`;
+
+function workerMetrics(m) {
+  const t = m.tokens;
+  const by = [m.followups_by.seimei && `${m.followups_by.seimei} from seimei`, m.followups_by.user && `${m.followups_by.user} from you`].filter(Boolean);
+  const times = m.followups === 1 ? 'Once' : `${m.followups} times`;
+  const rounds = [m.followups ? `${times} (${by.join(', ')})` : 'Never', m.asks && `${m.asks} ${m.asks === 1 ? 'question' : 'questions'}`]
+    .filter(Boolean).join(', ');
+  return [
+    ['Cost', `${fmtUsd(m.usd)}${m.adopted ? ', with its time as your session' : ''}`],
+    ['Tokens', `${fmtTok(t.input)} in, ${fmtTok(t.cache_read)} read, ${fmtTok(t.cache_write)} write, ${fmtTok(t.output)} out`],
+    ['Time', `${duration(m.wall)}, busy ${duration(m.busy)}`],
+    ['Reopened', rounds],
+    ...(m.tunes?.length ? [['Changes', m.tunes.map((x) => `${x.what} at ${clock(x.t)}`).join(', ')]] : []),
+  ];
+}
+
 function details() {
   const r = P.row;
   const body = [];
@@ -968,27 +991,36 @@ function details() {
     w.append(svg(LOCK, 16), el('span', null, `Needs you: ${r.card.replace(/^wants to /, '').split(':')[0]}`));
     body.push(w);
   }
-  // Facts as a quiet key/value list; what can be done sits below as buttons.
+  // Tunable controls as full-width 48px clickable segmented action rows.
+  const tunable = P.kind === 'worker' && !['released', 'laptop'].includes(r.state);
+  const effort = r.effort || r.effort_now;
+  const effortText = r.effort_next ? `${humanEffort(effort)} -> ${humanEffort(r.effort_next)} next turn`
+    : effort ? `${humanEffort(effort)}${r.effort || P.kind !== 'worker' ? '' : ' (default)'}` : 'Default';
+  if (tunable) {
+    const tunes = el('div', 'tunes m3x-seg');
+    const tuneRow = (k, v) => {
+      const b = el('button', 'tune-row sl');
+      b.type = 'button';
+      b.append(el('span', 'tk', k), el('span', 'tv', v || 'Default'), svg(CHEV, 18));
+      b.addEventListener('click', () => changeSheet(r));
+      tunes.append(b);
+    };
+    tuneRow('Model', humanModel(r.model));
+    tuneRow('Effort', effortText);
+    tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Default');
+    body.push(tunes);
+  }
+  // Read-only facts as a quiet key/value list; actions sit below as buttons.
   const facts = el('dl', 'kv');
   const fact = (k, v, cls) => v && facts.append(el('dt', null, k), el('dd', cls, v));
-  // Model, effort and permissions of a live shikigami open the Change sheet.
-  const tunable = P.kind === 'worker' && !['released', 'laptop'].includes(r.state);
-  const tune = (k, v) => {
-    if (!tunable) return fact(k, v);
-    const dd = el('dd', 'tune sl');
-    dd.append(el('span', null, v || 'default'), svg(CHEV, 16));
-    dd.tabIndex = 0;
-    dd.addEventListener('click', () => changeSheet(r));
-    facts.append(el('dt', 'tune', k), dd);
-  };
   fact('Folder', home(r.cwd), 'mono');
   const wt = r.worktree;
-  fact('Worktree', wt && `${wt.branch} of ${home(wt.repo)}${wt.removed ? ' · removed' : ''}`, 'mono');
-  tune('Model', r.model);
-  const effort = r.effort || r.effort_now;
-  tune('Effort', r.effort_next ? `${effort || 'default'} → ${r.effort_next} at its next turn`
-    : effort && `${effort}${r.effort || P.kind !== 'worker' ? '' : ' · default'}`);
-  if (P.kind === 'worker') tune('Permissions', MODE_LABEL[r.mode] || r.mode);
+  fact('Worktree', wt && `${wt.branch} of ${home(wt.repo)}${wt.removed ? ' (removed)' : ''}`, 'mono');
+  if (!tunable) {
+    fact('Model', r.model && humanModel(r.model));
+    fact('Effort', effort && effortText);
+    if (P.kind === 'worker') fact('Permissions', MODE_LABEL[r.mode] || r.mode);
+  }
   fact('Compacts at', r.context_cap);
   fact('Subagents', r.subagents);
   fact('Context', r.context != null && `${r.context}% used`);
@@ -997,7 +1029,7 @@ function details() {
   if (P.kind === 'worker') {
     const id = P.id;
     getJSON(`api/workers/${encodeURIComponent(id)}/metrics`).then((m) => {
-      if (m?.metrics && P?.id === id && facts.isConnected) for (const [k, v] of metricFacts(m.metrics)) fact(k, v);
+      if (m?.metrics && P?.id === id && facts.isConnected) for (const [k, v] of workerMetrics(m.metrics)) fact(k, v);
     });
   }
   body.push(facts);
@@ -1014,7 +1046,7 @@ function details() {
   }
   if (actions.childElementCount) body.push(actions);
   if (P.kind === 'worker' && r.task) body.push(taskRow(r.task, r.now));
-  if (P.kind === 'session') body.push(el('p', 'usage-note', r.via === 'seimei' ? 'seimei writes messages to its Claude Code inbox: this terminal can\'t be typed into' : r.via === 'job' ? 'Messages go to its background job as your replies, as in the agent view' : r.reach || 'Typed into its terminal on the server'));
+  if (P.kind === 'session') body.push(el('p', 'usage-note', r.via === 'seimei' ? 'seimei writes messages to its agent inbox: this terminal can\'t be typed into' : r.via === 'job' ? 'Messages go to its background job as your replies, as in the agent view' : r.reach || 'Typed into its terminal on the server'));
   sheet.body.replaceChildren(...body);
   showSheet('details');
 }
@@ -1023,18 +1055,28 @@ const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1
 const CHEV = 'M9 6l6 6-6 6';
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MODELS = ['opus', 'sonnet', 'haiku'];
-const MODE_LABEL = { plan: 'Plan first', default: 'Ask first', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: "Only what's allowed", bypassPermissions: 'Bypass' };
-const MODE_NOTE = { acceptEdits: 'Commands still ask', auto: 'Claude Code decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
+const MODE_LABEL = { plan: 'Plan', default: 'Default', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: "Only what's allowed", bypassPermissions: 'Bypass' };
+const MODE_NOTE = { plan: 'Propose a plan first', default: 'Ask before edits and commands', acceptEdits: 'Commands still ask', auto: 'Agent decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
 
 // One sheet for effort, model and permissions: only the user changes these here (seimei's tune tool does effort and model).
 function changeSheet(w) {
   const pick = { effort: w.effort_next || w.effort || w.effort_now || 'high', model: w.model, mode: w.mode };
-  const seg = (key, values) => {
+  const seg = (key, values, labelOf) => {
     const row = el('div', 'seg');
+    row.setAttribute('role', 'radiogroup');
     for (const v of values) {
-      const b = el('button', `sl${pick[key] === v ? ' on' : ''}`, v);
+      const b = el('button', `sl${pick[key] === v ? ' on' : ''}`, labelOf(v));
       b.type = 'button';
-      b.addEventListener('click', () => { pick[key] = v; row.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); });
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', String(pick[key] === v));
+      b.addEventListener('click', () => {
+        pick[key] = v;
+        row.querySelectorAll('button').forEach((x) => {
+          const on = x === b;
+          x.classList.toggle('on', on);
+          x.setAttribute('aria-checked', String(on));
+        });
+      });
       row.append(b);
     }
     return row;
@@ -1077,7 +1119,7 @@ function changeSheet(w) {
   const btns = el('div', 'dbtns');
   btns.append(cancel, apply);
   sheet.body.replaceChildren(el('h2', 'change-h', `Change ${w.name}`),
-    el('p', 'lab', 'Effort'), seg('effort', EFFORTS), el('p', 'lab', 'Model'), seg('model', MODELS),
+    el('p', 'lab', 'Effort'), seg('effort', EFFORTS, humanEffort), el('p', 'lab', 'Model'), seg('model', MODELS, humanModel),
     el('p', 'hint', 'From its next turn. A new model rebuilds the cache once.'),
     el('p', 'lab', 'Permissions'), modes, err, btns);
   showSheet('change');
@@ -1154,10 +1196,10 @@ function build(kind, id, row) {
   back.setAttribute('aria-label', 'Back');
   back.append(svg('M15 5l-7 7 7 7', 22));
   back.addEventListener('click', () => history.back());
-  // News in seimei's chat while away from it, as the navigation's dot was
-  const dot = el('i', 'ndot');
-  dot.hidden = true;
-  back.append(dot);
+  // News in seimei's chat while away from it, as a numeric count badge.
+  const badge = el('i', 'nbadge');
+  badge.hidden = true;
+  back.append(badge);
   const titles = el('div', 'titles');
   const title = el('h1');
   const sub = el('div', 'sub');
@@ -1219,7 +1261,7 @@ function build(kind, id, row) {
   sp.replaceChildren(bar, banner, main, foot);
 
   P?.grow?.disconnect();
-  P = { kind, id, row, title, sub, ring: r, hand, banner, dot, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
+  P = { kind, id, row, title, sub, ring: r, hand, banner, badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), ids: new Set(), raw: [], last: 0, pending: [] };
 
   // As in the chat: only a move up lets go, since a late scroll event can see a thread that grew below.

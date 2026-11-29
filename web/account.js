@@ -1,6 +1,6 @@
 // Settings: fingerprint login, the phone app and its pairing, this browser's notifications, the theme, the activity log, and logging out.
 import { deviceName, register, supported } from './passkey.js';
-import { $, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask } from './util.js';
+import { $, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
 import { main, toBottom } from './chat.js';
 import { sheet, showSheet } from './sheet.js';
 import { openThemes } from './themepick.js';
@@ -34,23 +34,37 @@ const ICONS = {
   logout: 'M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11',
 };
 
-// The Settings page: what the account menu held, one row each.
+// The Settings page: M3E segmented lists with trailing chevrons for sheet openers and a separate logout row.
 export function renderSettings() {
-  const row = (icon, label, run) => {
-    const b = el('button', 'mopt sl');
+  const row = (icon, label, run, { chev = false, danger = false } = {}) => {
+    const b = el('button', `mopt sl${danger ? ' danger' : ''}`);
     b.type = 'button';
     b.append(svg(ICONS[icon], 22), el('span', null, label));
+    if (chev) {
+      const c = svg(ICON.chev, 20);
+      c.classList.add('chev');
+      b.append(c);
+    }
     b.addEventListener('click', run);
     return b;
   };
+  const group = (title, items) => {
+    const sec = el('section');
+    if (title) sec.append(el('h2', 'sgrp-h', title));
+    const seg = el('div', 'm3x-seg');
+    seg.append(...items);
+    sec.append(seg);
+    return sec;
+  };
   const auth = !!me?.auth;
-  const rows = [];
-  if (auth && supported()) rows.push(row('passkey', 'Add fingerprint login', addPasskey));
-  if (auth) rows.push(row('phone', 'Phone app', openPhones));
-  if (auth && canPush()) rows.push(row('notify', 'Notifications', openNotifications));
-  rows.push(row('theme', 'Theme', openThemes), row('audit', 'Activity log', openAudit));
-  if (auth) rows.push(row('logout', 'Log out', () => post('api/auth/logout', {}).finally(toLogin)));
-  $('settings').replaceChildren(...rows);
+  const general = [row('theme', 'Theme', openThemes, { chev: true })];
+  if (auth) general.push(row('phone', 'Phone app', openPhones, { chev: true }));
+  if (auth && canPush()) general.push(row('notify', 'Notifications', openNotifications, { chev: true }));
+  general.push(row('audit', 'Activity log', openAudit, { chev: true }));
+  const parts = [group('Appearance & device', general)];
+  if (auth && supported()) parts.push(group('Security', [row('passkey', 'Add fingerprint login', addPasskey)]));
+  if (auth) parts.push(group(null, [row('logout', 'Log out', () => post('api/auth/logout', {}).finally(toLogin), { danger: true })]));
+  $('settings').replaceChildren(...parts);
 }
 
 async function addPasskey() {
@@ -152,7 +166,11 @@ async function openAudit() {
       day = d;
       list.append(el('div', 'aday', dayLabel(c.t)));
     }
-    const row = el('div', 'arow');
+    const row = el('div', c.failed ? 'arow bad' : 'arow');
+    row.tabIndex = 0;
+    const toggle = () => row.classList.toggle('open');
+    row.addEventListener('click', toggle);
+    row.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
     const top = el('div', 'atop');
     top.append(el('time', null, clock(c.t)), el('b', null, c.who), el('span', 'tool', c.tool.replace(/^mcp__.+?__/, '')));
     if (c.failed) top.append(el('span', 'tag', 'Failed'));
@@ -178,19 +196,19 @@ async function openPhones() {
   clearInterval(pairTimer);
   const body = [el('h2', 'list', 'Phone app')];
 
-  const get = el('div', 'pblock');
+  const block = el('div', 'pblock');
+  const acts = el('div', 'pacts');
   if (app.available) {
-    const a = el('a', 'btn tonal', 'Download the app');
+    block.append(el('p', 'usage-note', `Android ${app.version} (${mb(app.size)})`));
+    const a = el('a', 'btn tonal sl', 'Download the app');
     a.href = 'api/app/seimei.apk';
     a.setAttribute('download', 'seimei.apk');
-    get.append(el('p', 'usage-note', `Android ${app.version} · ${mb(app.size)}`), a);
+    acts.append(a);
   } else {
-    get.append(el('p', 'usage-note', 'Not built yet'));
+    block.append(el('p', 'usage-note', 'Not built yet'));
   }
-  body.push(get);
 
-  const pair = el('div', 'pblock');
-  const pairBtn = el('button', 'btn filled', 'Pair a phone');
+  const pairBtn = el('button', 'btn filled sl', 'Pair a phone');
   pairBtn.type = 'button';
   const codeBox = el('div', 'pcode');
   codeBox.hidden = true;
@@ -204,7 +222,7 @@ async function openPhones() {
     const left = el('p', 'usage-note');
     // The address to type in the app's first step: this page's own, without https:// (the app adds it).
     const addr = el('div', 'paddr');
-    const copy = el('button', 'btn text', 'Copy');
+    const copy = el('button', 'btn text sl', 'Copy');
     copy.type = 'button';
     copy.addEventListener('click', () => navigator.clipboard?.writeText(location.host).then(() => snack('Copied'), () => null));
     addr.append(el('code', null, location.host), copy);
@@ -224,16 +242,20 @@ async function openPhones() {
     tick();
     pairTimer = setInterval(tick, 1000);
   });
-  pair.append(pairBtn, codeBox);
-  body.push(pair);
+  acts.append(pairBtn);
+  block.append(acts, codeBox);
+  body.push(block);
 
   const list = el('div', 'alist');
   for (const d of devs.devices) {
     const row = el('div', 'prow');
     const text = el('div', 'ptext');
-    text.append(el('b', null, d.name),
-      el('span', null, d.this ? `This phone · paired ${when(d.created)}` : d.used ? `Opened ${when(d.used)} · paired ${when(d.created)}` : `Paired ${when(d.created)}`));
-    const un = el('button', 'btn text', 'Unpair');
+    const meta = el('div', 'pmeta');
+    meta.append(el('span', null, `Paired ${when(d.created)}`));
+    if (d.this) meta.append(el('span', null, 'This phone'));
+    else if (d.used) meta.append(el('span', null, `Last seen ${when(d.used)}`));
+    text.append(el('b', null, d.name), meta);
+    const un = el('button', 'btn text danger sl', 'Unpair');
     un.type = 'button';
     un.addEventListener('click', async () => {
       if (!await ask({ headline: `Unpair ${d.name}?`, body: 'It needs a new pairing code to come back', confirm: 'Unpair' })) return;
