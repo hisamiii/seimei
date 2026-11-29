@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,8 @@ const TURN: [&str; 6] = ["assistant", "update", "tool", "tool_result", "image", 
 const QUEUE: usize = 2000;
 /// Recent events kept parsed in memory per log; older history is read from disk on demand.
 const CACHE: usize = 64;
+/// Initial tail window when reading a cold log's last id from EOF.
+const TAIL_CHUNK: u64 = 8192;
 
 /// The append-only event log (events.jsonl): everything the pages show, with rising ids.
 /// They start at 1, or where a cleared log took over the old one's last id, so clients that resume from that id miss nothing.
@@ -35,11 +37,15 @@ struct Inner {
     cache_cap: usize,
     last_id: i64,
     has_older: bool,
-    file: File,
+    file: Option<File>,
     subs: Vec<mpsc::Sender<Event>>,
     /// The running dispatcher turn: {"lane": "c", "re": id of the user message it answers} or {"lane": "t", "turn":
     /// id, "why": what started it}; {} between turns. The dispatcher sets it.
     turn: Map<String, Value>,
+}
+
+fn open_append(path: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)
 }
 
 fn id(ev: &Value) -> i64 {
@@ -86,9 +92,75 @@ impl EventLog {
         Self::open_with_cache(path, CACHE)
     }
 
-    /// Loads the log without keeping parsed events in memory; reads go to disk on demand.
+    /// Loads the log without keeping parsed events or an open append FD in memory; seeks from EOF for `last_id`.
     pub fn open_cold(path: &Path) -> std::io::Result<EventLog> {
-        Self::open_with_cache(path, 0)
+        let mut last_id = 0;
+        let mut has_older = false;
+        match File::open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(mut file) => {
+                let len = file.metadata()?.len();
+                if len > 0 {
+                    let mut window = TAIL_CHUNK.min(len);
+                    let mut buf = Vec::new();
+                    let (missing_nl, bad) = loop {
+                        let start = len.saturating_sub(window);
+                        file.seek(SeekFrom::Start(start))?;
+                        buf.clear();
+                        file.read_to_end(&mut buf)?;
+                        let missing_nl = buf.last() != Some(&b'\n');
+                        let mut bad = 0usize;
+                        // When start > 0, bytes before the first newline may be a cut line; scan only complete lines.
+                        let trusted = if start == 0 {
+                            &buf[..]
+                        } else {
+                            match buf.iter().position(|&b| b == b'\n') {
+                                Some(pos) => &buf[pos + 1..],
+                                None => &[],
+                            }
+                        };
+                        let mut found = None;
+                        for line in trusted.rsplit(|&b| b == b'\n') {
+                            let trimmed = line.trim_ascii();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            match serde_json::from_slice::<Value>(trimmed) {
+                                Ok(ev) => {
+                                    found = Some(id(&ev));
+                                    break;
+                                }
+                                Err(_) => bad += 1,
+                            }
+                        }
+                        if let Some(last) = found {
+                            last_id = last;
+                            has_older = true;
+                            break (missing_nl, bad);
+                        }
+                        if start == 0 {
+                            break (missing_nl, bad);
+                        }
+                        window = window.saturating_mul(2).min(len);
+                    };
+                    drop(file);
+                    if bad > 0 || missing_nl {
+                        repair_file(path, bad)?;
+                    }
+                }
+            }
+        }
+        let inner = Mutex::new(Inner {
+            events: VecDeque::new(),
+            cache_cap: 0,
+            last_id,
+            has_older,
+            file: None,
+            subs: vec![],
+            turn: Map::new(),
+        });
+        Ok(EventLog { inner, path: path.into(), sub_wake: Notify::new() })
     }
 
     fn open_with_cache(path: &Path, cache_cap: usize) -> std::io::Result<EventLog> {
@@ -134,7 +206,7 @@ impl EventLog {
                 repair_file(path, bad)?;
             }
         }
-        let file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+        let file = Some(open_append(path)?);
         let inner = Mutex::new(Inner { events, cache_cap, last_id, has_older, file, subs: vec![], turn: Map::new() });
         Ok(EventLog { inner, path: path.into(), sub_wake: Notify::new() })
     }
@@ -148,6 +220,9 @@ impl EventLog {
             g.has_older = true;
         }
         g.events.shrink_to_fit();
+        if cap == 0 {
+            g.file = None;
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -170,12 +245,20 @@ impl EventLog {
         ev.insert("t".into(), json!(now()));
         let ev = Arc::new(Value::Object(ev));
         let line = format!("{ev}\n");
-        let len = g.file.metadata().map(|m| m.len());
-        if let Err(e) = g.file.write_all(line.as_bytes()) {
-            eprintln!("seimei: {}: {e}", self.path.display());
-            // No half line: the next event must start on a line of its own.
-            if let Ok(len) = len {
-                let _ = g.file.set_len(len);
+        if g.file.is_none() {
+            match open_append(&self.path) {
+                Ok(f) => g.file = Some(f),
+                Err(e) => eprintln!("seimei: {}: {e}", self.path.display()),
+            }
+        }
+        if let Some(file) = g.file.as_mut() {
+            let len = file.metadata().map(|m| m.len());
+            if let Err(e) = file.write_all(line.as_bytes()) {
+                eprintln!("seimei: {}: {e}", self.path.display());
+                // No half line: the next event must start on a line of its own.
+                if let Ok(len) = len {
+                    let _ = file.set_len(len);
+                }
             }
         }
         g.last_id = next;
@@ -627,5 +710,64 @@ mod tests {
         });
         assert_eq!(workers, vec![3]);
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn open_cold_tail_seek_and_lazy_fd() {
+        let base = std::env::temp_dir().join(format!("seimei-events-cold-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Missing file: last_id 0, no open FD, file not created until add().
+        let missing = base.join("missing.jsonl");
+        let l = EventLog::open_cold(&missing).unwrap();
+        assert_eq!(l.last_id(), 0);
+        assert!(!l.inner.lock().unwrap().has_older);
+        assert!(l.inner.lock().unwrap().file.is_none());
+        assert!(!missing.exists());
+        assert_eq!(l.add(json!({"type": "user", "text": "a"}))["id"], 1);
+        assert!(l.inner.lock().unwrap().file.is_some());
+        assert!(missing.exists());
+
+        // Empty file: last_id 0, no older events, no open FD.
+        let empty = base.join("empty.jsonl");
+        std::fs::write(&empty, "").unwrap();
+        let l = EventLog::open_cold(&empty).unwrap();
+        assert_eq!(l.last_id(), 0);
+        assert!(!l.inner.lock().unwrap().has_older);
+        assert!(l.inner.lock().unwrap().file.is_none());
+
+        // Multi-line file with a long last line (> TAIL_CHUNK) and trailing blank lines.
+        let long = base.join("long.jsonl");
+        let big = "x".repeat(20_000);
+        let mut raw = String::new();
+        for i in 1..=20 {
+            raw.push_str(&format!("{{\"id\":{i},\"type\":\"user\",\"text\":\"m{i}\"}}\n"));
+        }
+        raw.push_str(&format!("{{\"id\":21,\"type\":\"assistant\",\"text\":\"{big}\"}}\n\n   \n\n"));
+        std::fs::write(&long, raw).unwrap();
+        let l = EventLog::open_cold(&long).unwrap();
+        assert_eq!(l.last_id(), 21);
+        assert!(l.inner.lock().unwrap().has_older);
+        assert!(l.inner.lock().unwrap().file.is_none());
+        assert_eq!(l.get(21).unwrap()["text"], big);
+        assert_eq!(l.add(json!({"type": "user", "text": "after"}))["id"], 22);
+        assert!(l.inner.lock().unwrap().file.is_some());
+        l.set_cache(0);
+        assert!(l.inner.lock().unwrap().file.is_none());
+
+        // Corrupt tail with missing trailing newline: repairs file and recovers last valid id.
+        let broken = base.join("broken.jsonl");
+        let broken_raw = "{\"id\":1,\"type\":\"user\",\"text\":\"ok\"}\n{\"id\":2,\"type\":\"user\",\"text\":\"cut";
+        std::fs::write(&broken, broken_raw).unwrap();
+        let l = EventLog::open_cold(&broken).unwrap();
+        assert_eq!(l.last_id(), 1);
+        assert!(l.inner.lock().unwrap().has_older);
+        assert!(l.inner.lock().unwrap().file.is_none());
+        assert!(base.join("broken.jsonl.bad").exists());
+        assert_eq!(l.add(json!({"type": "user", "text": "next"}))["id"], 2);
+        assert_eq!(EventLog::open_cold(&broken).unwrap().last_id(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
