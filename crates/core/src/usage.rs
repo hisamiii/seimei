@@ -79,6 +79,25 @@ fn peak(history: &mut Value, resets: f64, used: f64) {
     }
 }
 
+fn entry_label<'a>(slot: &'a str, v: &'a Value) -> &'a str {
+    v["label"].as_str().filter(|s| !s.is_empty()).unwrap_or(slot)
+}
+
+fn entry_harness(v: &Value) -> &str {
+    v["harness"].as_str().filter(|s| !s.is_empty()).unwrap_or(harness::KIND)
+}
+
+/// Picks the `today.sessions` key for `(label, harness)`, keeping plain `label` when uncontested.
+fn session_slot(sessions: &Map<String, Value>, label: &str, key: &str) -> String {
+    if let Some((k, _)) = sessions.iter().find(|(k, v)| entry_label(k, v) == label && entry_harness(v) == key) {
+        return k.clone();
+    }
+    if !sessions.contains_key(label) {
+        return label.to_string();
+    }
+    format!("{label} ({key})")
+}
+
 /// Who a session is, from seimei's label for it: its name and "seimei", "shikigami" or "thread".
 fn owner(label: &str) -> (String, &'static str) {
     if let Some(n) = label.strip_prefix("shikigami ") {
@@ -468,9 +487,16 @@ impl Usage {
             turn = totals.iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(0))).collect();
         }
         Usage::roll(&mut d);
-        let s = &mut d["today"]["sessions"][label];
+        let slot = {
+            let sessions = d["today"]["sessions"].as_object().expect("today.sessions is an object");
+            session_slot(sessions, label, key)
+        };
+        let s = &mut d["today"]["sessions"][&slot];
         if !s.is_object() {
             *s = json!({"turns": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0});
+        }
+        if slot != label {
+            s["label"] = json!(label);
         }
         s["harness"] = json!(key);
         s["turns"] = json!(s["turns"].as_i64().unwrap_or(0) + 1);
@@ -594,8 +620,8 @@ impl Usage {
 
     fn collect_other_today(&self, rows: &mut Vec<Row>) {
         let today = self.snapshot()["today"]["sessions"].clone();
-        for (label, t) in today.as_object().into_iter().flatten() {
-            let key = t["harness"].as_str().unwrap_or(harness::KIND);
+        for (slot, t) in today.as_object().into_iter().flatten() {
+            let key = entry_harness(t);
             if key == harness::KIND || key == agy::KIND {
                 continue;
             }
@@ -608,7 +634,7 @@ impl Usage {
                 cache_write: n("cache_write"),
                 ..Spend::default()
             };
-            let (name, who) = owner(label);
+            let (name, who) = owner(entry_label(slot, t));
             rows.push(Row { harness: key.into(), id: String::new(), name, who, usd: None, spend });
         }
     }
@@ -679,15 +705,15 @@ impl Usage {
         let mut sessions: Vec<(&String, &Value)> =
             snap["today"]["sessions"].as_object().into_iter().flatten().collect();
         if !sessions.is_empty() {
-            let key = |s: &Value| s["harness"].as_str().unwrap_or(harness::KIND).to_string();
-            let mixed = sessions.iter().any(|(_, s)| key(s) != key(sessions[0].1));
+            let mixed = sessions.iter().any(|(_, s)| entry_harness(s) != entry_harness(sessions[0].1));
             lines.push("Today, tokens per seimei session (output / input incl. cache):".into());
             let n = |s: &Value, k: &str| s[k].as_i64().unwrap_or(0);
             sessions.sort_by_key(|(_, s)| -n(s, "output"));
-            for (label, s) in sessions {
+            for (slot, s) in sessions {
                 let total_in = n(s, "input") + n(s, "cache_read") + n(s, "cache_write");
                 let turns = n(s, "turns");
-                let on = if mixed { format!(" on {}", harness_title(&key(s))) } else { String::new() };
+                let label = entry_label(slot, s);
+                let on = if mixed { format!(" on {}", harness_title(entry_harness(s))) } else { String::new() };
                 lines.push(format!(
                     "- {label}{on}: {} / {} over {turns} turn{}",
                     thousands(n(s, "output")),
@@ -1161,6 +1187,45 @@ mod tests {
                  gemini-4-hydrogen-medium)"
             ]
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn switching_harness_mid_day_keeps_per_harness_tallies_separate() {
+        let base = std::env::temp_dir().join(format!("seimei-usage-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (state, projects, agy_root) = (base.join("state"), base.join("projects"), base.join("agy"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+
+        let u = Usage::new(&state, None);
+        let tok = |inp: i64, out: i64| {
+            json!({"m": {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}})
+        };
+        // Dispatcher runs on built-in harness, then switches to codex, then has another turn on each.
+        u.turn("seimei", harness::KIND, "s-builtin", Some(&tok(100, 500)), true);
+        u.turn("seimei", "codex", "s-codex", Some(&tok(20, 80)), true);
+        u.turn("seimei", "codex", "s-codex", Some(&tok(40, 140)), true);
+        u.turn("seimei", harness::KIND, "s-builtin", Some(&tok(150, 700)), true);
+
+        let snap = u.snapshot();
+        let sessions = snap["today"]["sessions"].as_object().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!((sessions["seimei"]["harness"].as_str(), sessions["seimei"]["output"].as_i64()), (Some(harness::KIND), Some(700)));
+        assert_eq!(
+            (sessions["seimei (codex)"]["harness"].as_str(), sessions["seimei (codex)"]["output"].as_i64()),
+            (Some("codex"), Some(140))
+        );
+
+        // today() attributes only the 140 codex output tokens to codex, never the 700 built-in tokens.
+        let cost = Cost::new(&projects);
+        let v = u.today(&cost, &agy_root, &HashMap::new());
+        assert_eq!(v["harnesses"]["codex"]["output"], 140);
+        assert_eq!(v["harnesses"]["codex"]["calls"], 2);
+        let report = u.report(None, &HashMap::new());
+        assert!(report.contains(&format!("- seimei on {}: 700 / 150 over 2 turns", harness::TITLE)), "{report}");
+        assert!(report.contains("- seimei on Codex: 140 / 40 over 2 turns"), "{report}");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
