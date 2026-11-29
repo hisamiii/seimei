@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
@@ -19,7 +20,7 @@ const TURN: [&str; 6] = ["assistant", "update", "tool", "tool_result", "image", 
 /// A stalled client loses its stream past this many queued events; it reconnects and replays from its last id.
 const QUEUE: usize = 2000;
 /// Recent events kept parsed in memory per log; older history is read from disk on demand.
-const CACHE: usize = 64;
+pub const CACHE: usize = 64;
 /// Initial tail window when reading a cold log's last id from EOF.
 const TAIL_CHUNK: u64 = 8192;
 
@@ -29,7 +30,26 @@ const TAIL_CHUNK: u64 = 8192;
 pub struct EventLog {
     inner: Mutex<Inner>,
     path: PathBuf,
+    clients: Arc<AtomicUsize>,
     sub_wake: Notify,
+}
+
+/// An external UI client's event stream handle; decrements the live client count when dropped.
+pub struct ClientSub {
+    rx: mpsc::Receiver<Event>,
+    clients: Arc<AtomicUsize>,
+}
+
+impl ClientSub {
+    pub async fn recv(&mut self) -> Option<Event> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for ClientSub {
+    fn drop(&mut self) {
+        self.clients.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct Inner {
@@ -160,7 +180,7 @@ impl EventLog {
             subs: vec![],
             turn: Map::new(),
         });
-        Ok(EventLog { inner, path: path.into(), sub_wake: Notify::new() })
+        Ok(EventLog { inner, path: path.into(), clients: Arc::new(AtomicUsize::new(0)), sub_wake: Notify::new() })
     }
 
     fn open_with_cache(path: &Path, cache_cap: usize) -> std::io::Result<EventLog> {
@@ -208,7 +228,7 @@ impl EventLog {
         }
         let file = Some(open_append(path)?);
         let inner = Mutex::new(Inner { events, cache_cap, last_id, has_older, file, subs: vec![], turn: Map::new() });
-        Ok(EventLog { inner, path: path.into(), sub_wake: Notify::new() })
+        Ok(EventLog { inner, path: path.into(), clients: Arc::new(AtomicUsize::new(0)), sub_wake: Notify::new() })
     }
 
     /// Adjust the in-memory cache cap, evicting older entries when lowered.
@@ -280,22 +300,27 @@ impl EventLog {
         self.inner.lock().unwrap().send(&Arc::new(ev));
     }
 
-    /// Live events from now on, stored and flashed. A subscriber that falls QUEUE events behind is dropped.
+    /// Live events from now on, stored and flashed, for internal listeners. A subscriber that falls QUEUE events behind is dropped.
     pub fn subscribe(&self) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel(QUEUE);
         self.inner.lock().unwrap().subs.push(tx);
-        self.sub_wake.notify_waiters();
         rx
     }
 
-    /// True while at least one live subscriber is attached.
-    pub fn has_subscribers(&self) -> bool {
-        let mut g = self.inner.lock().unwrap();
-        g.subs.retain(|q| !q.is_closed());
-        !g.subs.is_empty()
+    /// Live events for an external UI stream; tracked separately so internal listeners do not defeat idle gating.
+    pub fn subscribe_client(&self) -> ClientSub {
+        let rx = self.subscribe();
+        self.clients.fetch_add(1, Ordering::AcqRel);
+        self.sub_wake.notify_waiters();
+        ClientSub { rx, clients: self.clients.clone() }
     }
 
-    /// Waits until a subscriber attaches.
+    /// True while at least one external UI client stream is attached.
+    pub fn has_subscribers(&self) -> bool {
+        self.clients.load(Ordering::Acquire) > 0
+    }
+
+    /// Waits until an external UI client stream attaches.
     pub async fn wait_subscriber(&self) {
         loop {
             let notified = self.sub_wake.notified();
@@ -455,7 +480,7 @@ impl EventLog {
             return g.events.range(end.saturating_sub(limit)..end).cloned().collect();
         }
         drop(g);
-        let mut ring: VecDeque<Event> = VecDeque::with_capacity(limit);
+        let mut ring: VecDeque<Event> = VecDeque::with_capacity(limit.min(4096));
         if let Ok(file) = File::open(&self.path) {
             for line in BufReader::new(file).lines().map_while(Result::ok) {
                 let t = line.trim();
@@ -769,5 +794,44 @@ mod tests {
         assert_eq!(EventLog::open_cold(&broken).unwrap().last_id(), 2);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn before_with_usize_max_does_not_overflow_when_has_older() {
+        let (l, p) = log("max");
+        let n = (CACHE as i64) + 10;
+        for i in 1..=n {
+            l.add(json!({"type": "user", "text": format!("m{i}")}));
+        }
+        assert!(l.inner.lock().unwrap().has_older);
+        let all = l.before(None, usize::MAX);
+        assert_eq!(all.len(), n as usize);
+        assert_eq!(id(&all[0]), 1);
+        assert_eq!(id(all.last().unwrap()), n);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn internal_subscribers_do_not_count_as_ui_clients() {
+        let (l, p) = log("clients");
+        let l = Arc::new(l);
+        let _internal = l.subscribe();
+        assert!(!l.has_subscribers());
+
+        let waiter = tokio::spawn({
+            let l = l.clone();
+            async move { l.wait_subscriber().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        let mut client = l.subscribe_client();
+        assert!(l.has_subscribers());
+        waiter.await.unwrap();
+        l.add(json!({"type": "user", "text": "hi"}));
+        assert_eq!(client.recv().await.unwrap()["text"], "hi");
+        drop(client);
+        assert!(!l.has_subscribers());
+        let _ = std::fs::remove_file(&p);
     }
 }

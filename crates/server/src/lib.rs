@@ -917,7 +917,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
         .or_else(|| q.get("after").cloned())
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let mut sub = app.events.subscribe();
+    let mut sub = app.events.subscribe_client();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
     // A phone or browser with its stream open has the app on screen, so it gets no pushes meanwhile.
     let device = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
@@ -941,7 +941,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
 async fn stream_events(
     app: &App,
     headers: &HeaderMap,
-    sub: &mut mpsc::Receiver<Event>,
+    sub: &mut seimei_core::events::ClientSub,
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     mut last: i64,
 ) {
