@@ -640,6 +640,7 @@ fn main() {
                 tick.tick().await;
                 if !trim_d.busy() && trim_pool.running() == 0 {
                     trim_cost.evict_idle();
+                    seimei_core::agy::evict_idle();
                     if let Some(asr) = &trim_asr {
                         asr.evict_idle();
                     }

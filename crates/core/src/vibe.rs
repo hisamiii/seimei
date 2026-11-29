@@ -268,6 +268,33 @@ pub fn live(own: &Own) -> Vec<Live> {
     out
 }
 
+/// Bare rows for running Vibe sessions so inbox sockets work without reading full session histories.
+fn held_rows(own: &Own) -> Vec<Live> {
+    let mut out = vec![];
+    for h in held().into_iter().filter(|h| !own.contains_key(&h.sid)) {
+        let meta = doc(&h.dir.join("meta.json")).unwrap_or_default();
+        if !meta["parent_session_id"].is_null() {
+            continue;
+        }
+        let screen = crate::terminal::screen_of(h.pid);
+        out.push(Live {
+            name: h.sid.clone(),
+            pid: key(&h.sid),
+            session_id: h.sid.clone(),
+            status: String::new(),
+            since: 0.0,
+            active: 0.0,
+            cwd: String::new(),
+            kind: KIND.into(),
+            rec: json!({"vibe": {"dir": h.dir, "holder": h.pid, "screen": screen, "inbox": inbox(KIND, &h.sid)}}),
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+        });
+    }
+    out
+}
+
 /// The store folder of a row's session.
 fn dir_of(row: &Live) -> Result<PathBuf, String> {
     row.rec["vibe"]["dir"].as_str().map(PathBuf::from).ok_or_else(|| "not a Vibe session".into())
@@ -365,7 +392,10 @@ fn page_events(evs: &[Value]) -> Vec<Value> {
 /// next is the newest entry's update time in milliseconds: an entry that changes later comes again, with new events under new ids.
 pub fn timeline(row: &Live, from: Option<u64>) -> Result<Value, String> {
     let state = state(&dir_of(row)?, PAGE)?;
-    let evs = entries(&state);
+    Ok(timeline_from_entries(entries(&state), from))
+}
+
+fn timeline_from_entries(evs: &[Value], from: Option<u64>) -> Value {
     let changed = |e: &Value| e["updatedAt"].as_u64().or_else(|| e["createdAt"].as_u64()).unwrap_or(0);
     let next = evs.iter().map(changed).max().unwrap_or(0).max(from.unwrap_or(0));
     let reset = from.is_some_and(|f| evs.len() >= PAGE && evs.first().is_some_and(|e| changed(e) > f));
@@ -375,7 +405,7 @@ pub fn timeline(row: &Live, from: Option<u64>) -> Result<Value, String> {
         Some(f) => evs.iter().filter(|e| changed(e) >= f).cloned().collect(),
         None => evs.to_vec(),
     };
-    Ok(json!({"events": page_events(&shown), "next": next, "reset": reset}))
+    json!({"events": page_events(&shown), "next": next, "reset": reset})
 }
 
 /// The open question and the running call, read now: what the session's page shows under its events.
@@ -400,6 +430,10 @@ impl SessionSource for Source {
         live(own)
     }
 
+    fn inbox_rows(&self, own: &Own) -> Vec<Live> {
+        held_rows(own)
+    }
+
     fn holder_pid(&self, row: &Live) -> Option<i64> {
         row.rec["vibe"]["holder"].as_i64()
     }
@@ -413,7 +447,10 @@ impl SessionSource for Source {
     }
 
     fn page(&self, row: &Live, from: Option<u64>) -> Result<(Value, Value), String> {
-        Ok((timeline(row, from)?, now_open(row)?))
+        let state = state(&dir_of(row)?, PAGE)?;
+        let evs = entries(&state);
+        let open = brief(&evs[evs.len().saturating_sub(BRIEF)..]);
+        Ok((timeline_from_entries(evs, from), open))
     }
 
     fn send(&self, row: &Live, text: &str) -> BoxFuture<Result<SendOutcome, String>> {
