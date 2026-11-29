@@ -1,7 +1,7 @@
 //! The user's sessions in Antigravity CLI (`agy`): found by the presence locks its processes hold, read from its transcript on disk.
 //! seimei never writes there: a message goes into the session's terminal window instead.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use crate::cost::Spend;
 use crate::sessions::{self, Live, Own, Pending};
 use crate::transcripts::{self, summary};
 use crate::util::{as_text, chars, mtime, now, read_tail};
@@ -16,6 +17,8 @@ use crate::workers::Agent;
 
 /// The kind its rows carry in the session list.
 pub const KIND: &str = "agy";
+/// The name the Usage tab shows for its quota and tokens.
+pub const TITLE: &str = "Antigravity";
 /// Antigravity's question tool: an open call is a question waiting for the user.
 const ASK: &str = "ask_question";
 /// A tool result on the page, at most.
@@ -122,7 +125,7 @@ fn view_transcript_path(root: &Path, sid: &str) -> PathBuf {
 }
 
 /// Conversation title from `<root>/annotations/<sid>.pbtxt` (`title:"..."`).
-fn annotation_title(root: &Path, sid: &str) -> Option<String> {
+pub fn annotation_title(root: &Path, sid: &str) -> Option<String> {
     let raw = std::fs::read_to_string(root.join("annotations").join(format!("{sid}.pbtxt"))).ok()?;
     parse_pbtxt_title(&raw)
 }
@@ -832,6 +835,75 @@ pub fn read_step_usage(root: Option<&Path>, sid: &str, after_step: Option<u64>) 
         }
     }
     out
+}
+
+/// Per session, the tokens its transcript's steps used since a start time, for the Usage tab's sessions today.
+/// A transcript whose size and time did not change since the last read is not read again.
+#[derive(Default)]
+pub struct Tally {
+    files: HashMap<PathBuf, (u64, f64, f64, Spend)>,
+}
+
+impl Tally {
+    /// Every session under `root` with steps since `start`, by session id. Blocking: it reads files.
+    pub fn since(&mut self, root: &Path, start: f64) -> Vec<(String, Spend)> {
+        let mut out = vec![];
+        let mut seen = HashMap::new();
+        for e in std::fs::read_dir(root.join("brain")).into_iter().flatten().flatten() {
+            let sid = e.file_name().to_string_lossy().into_owned();
+            let path = transcript_path(root, &sid);
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let changed = mtime(&path);
+            if changed < start {
+                continue;
+            }
+            let spend = match self.files.remove(&path) {
+                Some(c) if (c.0, c.1, c.2) == (meta.len(), changed, start) => c.3,
+                _ => steps_since(&path, start),
+            };
+            if spend.calls > 0 {
+                out.push((sid, spend.clone()));
+            }
+            seen.insert(path, (meta.len(), changed, start, spend));
+        }
+        self.files = seen;
+        out
+    }
+}
+
+/// The tokens of a transcript's `PLANNER_RESPONSE` steps made at or after `start`, each step counted once.
+fn steps_since(path: &Path, start: f64) -> Spend {
+    let Ok(file) = std::fs::File::open(path) else { return Spend::default() };
+    let mut steps: BTreeMap<u64, [u64; 3]> = BTreeMap::new();
+    for (i, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
+        if !line.contains("\"PLANNER_RESPONSE\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v["type"] != "PLANNER_RESPONSE" {
+            continue;
+        }
+        let t = v["created_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        if t.is_none_or(|t| (t.timestamp_millis() as f64 / 1000.0) < start) {
+            continue;
+        }
+        let n = |k: &str| v[k].as_u64().unwrap_or(0);
+        let tokens = [n("input_tokens"), n("output_tokens"), n("cache_read_tokens")];
+        if tokens == [0; 3] {
+            continue;
+        }
+        // A step written twice keeps its last line; a step without an index counts on its own.
+        steps.insert(v["step_index"].as_u64().unwrap_or(u64::MAX - i as u64), tokens);
+    }
+    let mut s = Spend::default();
+    for [input, output, cache_read] in steps.into_values() {
+        s.calls += 1;
+        s.input += input;
+        s.output += output;
+        s.cache_read += cache_read;
+        s.context += input + cache_read;
+    }
+    s
 }
 
 fn format_gap(sec: f64) -> String {

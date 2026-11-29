@@ -1,7 +1,6 @@
 //! The dispatcher's own tools, served in-process as the `seimei` MCP server: the harness sends each JSON-RPC message as an `mcp_message` control request.
 //! data/tools.json is the server the harness sees (initialize and tools/list, the descriptions being prompt text).
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -499,9 +498,11 @@ impl Tools {
             "usage" => {
                 let _ = self.usage.refresh_agy(15.0).await;
                 let me = self.clone();
-                tokio::task::spawn_blocking(move || text(&me.usage.report(Some(&me.cost), &HashMap::new()), false))
-                    .await
-                    .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
+                tokio::task::spawn_blocking(move || {
+                    text(&me.usage.report(Some(&me.cost), &me.pool.own_sessions()), false)
+                })
+                .await
+                .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
             }
             _ => {
                 let (me, name, a) = (self.clone(), name.to_string(), a.clone());
@@ -666,7 +667,7 @@ impl Tools {
                 let (t, error) = self.board.lock().unwrap().tool(a);
                 text(&t, error)
             }
-            "usage" => text(&self.usage.report(Some(&self.cost), &HashMap::new()), false),
+            "usage" => text(&self.usage.report(Some(&self.cost), &self.pool.own_sessions()), false),
             "notify" => {
                 let level = Some(s("level")).filter(|l| !l.is_empty()).unwrap_or("normal".into());
                 let key = Some(s("key")).filter(|k| !k.is_empty());

@@ -253,7 +253,7 @@ impl Cost {
         }
         let round = |x: f64| (x * 100.0).round() / 100.0;
         let mut doc = json!({
-            "type": "cost", "day_start": day, "week_start": week, "prices_checked": PRICES_CHECKED,
+            "type": "cost", "harness": crate::workers::harness::KIND, "day_start": day, "week_start": week, "prices_checked": PRICES_CHECKED,
             "scanned": s.scanned,
             "note": "Claude Code on this server only; other machines on the account are not included.",
         });

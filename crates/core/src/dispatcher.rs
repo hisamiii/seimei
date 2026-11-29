@@ -279,8 +279,8 @@ enum Cmd {
     Interrupt,
     /// A planned restart: a session the harness cannot resume writes its handoff, then the sender hears back.
     Handoff(oneshot::Sender<()>),
-    /// A shikigami's rate limit event: limits are shared by the dispatcher and every worker (one account).
-    RateLimit(Value, String, String),
+    /// A shikigami's rate limit event (info, harness key, from, session): each harness keeps its own windows.
+    RateLimit(Value, String, String, String),
     /// seimei stops: the session closes for good, then the sender hears back.
     Close(oneshot::Sender<()>),
 }
@@ -372,8 +372,8 @@ impl crate::workers::Listener for Dispatcher {
     fn session_id(&self) -> Option<String> {
         Dispatcher::session_id(self)
     }
-    fn rate_limit(&self, info: &Value, from: &str, session: &str) {
-        Dispatcher::rate_limit(self, info, from, session)
+    fn rate_limit(&self, info: &Value, harness: &str, from: &str, session: &str) {
+        Dispatcher::rate_limit(self, info, harness, from, session)
     }
 }
 
@@ -651,8 +651,13 @@ impl Dispatcher {
         }
     }
 
-    pub fn rate_limit(&self, info: &Value, from: &str, session: &str) {
-        let _ = self.tx.send(Cmd::RateLimit(info.clone(), from.into(), session.into()));
+    pub fn rate_limit(&self, info: &Value, harness: &str, from: &str, session: &str) {
+        let _ = self.tx.send(Cmd::RateLimit(info.clone(), harness.into(), from.into(), session.into()));
+    }
+
+    /// Its harness's key in usage.json.
+    fn harness_key(&self) -> String {
+        crate::usage::harness_key(Some(&self.cfg.harness), self.tools.pool.agents.get())
     }
 
     /// Whether the dispatcher runs on Antigravity (`agy`).
@@ -1095,8 +1100,8 @@ impl Turns {
             }
             // No session to hand off.
             Cmd::Interrupt | Cmd::Handoff(_) | Cmd::Close(_) => None,
-            Cmd::RateLimit(info, from, session) => {
-                self.rate_limit(&info, &from, &session);
+            Cmd::RateLimit(info, harness, from, session) => {
+                self.rate_limit(&info, &harness, &from, &session);
                 None
             }
         }
@@ -1240,7 +1245,7 @@ impl Turns {
                 self.events.add(json!({"type": "system", "text": "Older context was compacted"}));
             }
             Ev::Usage(session, usage) => {
-                self.d.usage.turn("seimei", &session, usage.as_ref(), false);
+                self.d.usage.turn("seimei", &self.d.harness_key(), &session, usage.as_ref(), false);
                 if self.d.is_agy() {
                     for text in self.d.usage.check_agy_cache(None, &session) {
                         self.events.add(json!({"type": "system", "level": "warn", "text": text}));
@@ -1249,7 +1254,7 @@ impl Turns {
             }
             Ev::RateLimit(info) => {
                 let session = self.session.clone();
-                self.rate_limit(&info, "seimei", &session)
+                self.rate_limit(&info, &self.d.harness_key(), "seimei", &session)
             }
             Ev::End(failed) => {
                 self.d.usage.nudge();
@@ -1465,15 +1470,16 @@ impl Turns {
         out
     }
 
-    /// Limits are shared by the dispatcher and every worker: one account.
-    fn rate_limit(&mut self, info: &Value, from: &str, session: &str) {
-        self.d.usage.limit(info, from, session);
+    /// Limits are shared by the dispatcher and every worker on the same harness: one account each.
+    fn rate_limit(&mut self, info: &Value, harness: &str, from: &str, session: &str) {
+        self.d.usage.limit(info, harness, from, session);
         let window = info["rateLimitType"].as_str().filter(|w| !w.is_empty()).unwrap_or("unknown").to_string();
-        let prev = self.rate_limits.get(&window).and_then(|w| w["status"].as_str().map(String::from));
+        let key = format!("{harness}/{window}");
+        let prev = self.rate_limits.get(&key).and_then(|w| w["status"].as_str().map(String::from));
         let now = json!({"status": info["status"], "resets_at": info["resetsAt"], "utilization": info["utilization"]});
-        self.rate_limits.insert(window.clone(), now.clone());
+        self.rate_limits.insert(key, now.clone());
         if info["status"].as_str() != Some(prev.as_deref().unwrap_or("allowed")) {
-            let mut ev = json!({"type": "rate_limit", "window": window});
+            let mut ev = json!({"type": "rate_limit", "window": window, "harness": harness});
             for (k, v) in now.as_object().into_iter().flatten() {
                 ev[k] = v.clone();
             }
