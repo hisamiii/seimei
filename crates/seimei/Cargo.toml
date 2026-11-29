@@ -15,6 +15,7 @@ seimei-plugin-browser = { path = "../../plugins/browser" }
 seimei-plugin-desktop = { path = "../../plugins/desktop" }
 seimei-plugin-music = { path = "../../plugins/music" }
 seimei-plugin-queue = { path = "../../plugins/queue" }
+seimei-plugin-watch = { path = "../../plugins/watch" }
 seimei-server = { path = "../server" }
 serde.workspace = true
 serde_json.workspace = true
