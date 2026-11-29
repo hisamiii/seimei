@@ -25,6 +25,7 @@ debug = false
 # Release binaries are what `seimei update` installs: small and whole-program optimized.
 # Panics still unwind: tokio catches a panicking task or request handler and the server lives on, where abort would end every running shikigami.
 [profile.release]
+opt-level = "s"
 strip = true
 lto = "fat"
 codegen-units = 1
