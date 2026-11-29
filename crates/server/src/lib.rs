@@ -120,7 +120,7 @@ pub struct App {
     /// The dispatcher's watch rules.
     pub watches: Arc<Watches>,
     pub usage: Arc<Usage>,
-    cost: Arc<Cost>,
+    pub cost: Arc<Cost>,
     worker_events: Arc<WorkerEvents>,
     audit: PathBuf,
     /// Dictation (docs/asr.md); None when `[asr]` is off.
