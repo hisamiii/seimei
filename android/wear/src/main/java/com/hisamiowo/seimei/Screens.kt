@@ -31,6 +31,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -42,9 +43,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -73,14 +76,20 @@ fun Screen(state: LazyListState = rememberLazyListState(), top: Dp = 34.dp, cont
     }
 }
 
-/** Relative times move on by themselves. */
+private val DAY_FMT = DateTimeFormatter.ofPattern("EEE")
+
+/** Relative times move on by themselves while awake; paused in ambient mode. */
 @Composable
-fun ticking(): Long = produceState(System.currentTimeMillis()) {
-    while (true) {
-        delay(30_000)
-        value = System.currentTimeMillis()
-    }
-}.value
+fun ticking(): Long {
+    val amb = ambient()
+    return produceState(System.currentTimeMillis(), amb) {
+        if (amb) return@produceState
+        while (true) {
+            delay(30_000)
+            value = System.currentTimeMillis()
+        }
+    }.value
+}
 
 private fun ago(a: Agent) = if (a.state == "done") whenText(a.since) else short(a.since)
 
@@ -267,8 +276,8 @@ fun AgentPage(vm: Model, pg: Page) {
 @Composable
 private fun androidx.compose.foundation.layout.BoxScope.PageHeader(lift: Lift, a: Agent, now: Long) {
     val t = LocalT.current
-    val f = lift.fraction()
-    if (f <= 0f) return
+    val visible by remember(lift) { derivedStateOf { lift.fraction() > 0f } }
+    if (!visible) return
     val word = when (a.state) {
         "ask" -> "Needs you"
         "work" -> "Working"
@@ -276,10 +285,13 @@ private fun androidx.compose.foundation.layout.BoxScope.PageHeader(lift: Lift, a
         else -> "Idle"
     }
     val ago = short(a.since).also { now }
-    Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 30.dp)
-        .background(androidx.compose.ui.graphics.Brush.verticalGradient(0f to t.surface, .8f to t.surface, 1f to t.surface.copy(alpha = 0f))))
-    Row(Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP, start = 30.dp, end = 30.dp).offset(y = (-12).dp * (1 - f)),
-        verticalAlignment = Alignment.CenterVertically) {
+    val fade = remember(t.surface) { Brush.verticalGradient(0f to t.surface, .8f to t.surface, 1f to t.surface.copy(alpha = 0f)) }
+    Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 30.dp).background(fade))
+    Row(
+        Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP, start = 30.dp, end = 30.dp)
+            .graphicsLayer { translationY = (-12).dp.toPx() * (1f - lift.fraction()) },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         T(a.name, Modifier.weight(1f, fill = false), BODY_H, t.text, FontWeight.Medium, 1)
         T("  " + if (a.state == "done" || ago == "now") word else "$word · $ago", size = LABEL, lines = 1,
             color = when (a.state) { "ask" -> t.warn; "work" -> t.primary; else -> t.text3 })
@@ -344,7 +356,7 @@ fun Usage(vm: Model) {
         if (cost != null) {
             item("h-cost") { Label("At API prices", t.text2, Modifier.padding(top = 6.dp)) }
             val since = cost.optDouble("week_start").let { java.time.Instant.ofEpochMilli((it * 1000).toLong()).atZone(java.time.ZoneId.systemDefault())
-                .format(DateTimeFormatter.ofPattern("EEE")) + " " + clock(it) }
+                .format(DAY_FMT) + " " + clock(it) }
             val rows = listOf(Triple("day", "Today", ""), Triple("week", "This week", "Since $since"), Triple("all", "All time", ""))
                 .filter { cost.optJSONObject(it.first) != null }
             itemsIndexed(rows, key = { _, r -> "c" + r.first }) { i, (key, label, sub) ->

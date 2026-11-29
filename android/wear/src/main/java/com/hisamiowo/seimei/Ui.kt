@@ -25,7 +25,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -84,18 +84,22 @@ val Sans = FontFamily(listOf(400, 500, 600, 700).map { w ->
 /** The theme's tokens; the watch is always dark. */
 val LocalT = staticCompositionLocalOf { MOCHA }
 
+private val WearTypography = Typography(defaultFontFamily = Sans)
+
 @Composable
 fun WearTheme(name: String, content: @Composable () -> Unit) {
     val ctx = LocalContext.current
     val t = remember(name) { fixedTokens(ctx, if (name in THEMES && name != "material-you") name else "catppuccin", true, null) }
-    val cs = ColorScheme(
-        primary = t.primary, primaryDim = t.primary, primaryContainer = t.primaryContainer, onPrimary = t.onPrimary,
-        onPrimaryContainer = t.onPrimaryContainer, secondary = t.primary, secondaryContainer = t.tonal, onSecondaryContainer = t.onTonal,
-        tertiary = t.warn, onTertiary = t.onWarn, surfaceContainerLow = t.surfaceLow, surfaceContainer = t.container,
-        surfaceContainerHigh = t.containerHigh, onSurface = t.text, onSurfaceVariant = t.text2, outline = t.outline,
-        outlineVariant = t.containerHighest, background = t.surface, onBackground = t.text, error = t.error,
-    )
-    MaterialTheme(colorScheme = cs, typography = Typography(defaultFontFamily = Sans)) {
+    val cs = remember(t) {
+        ColorScheme(
+            primary = t.primary, primaryDim = t.primary, primaryContainer = t.primaryContainer, onPrimary = t.onPrimary,
+            onPrimaryContainer = t.onPrimaryContainer, secondary = t.primary, secondaryContainer = t.tonal, onSecondaryContainer = t.onTonal,
+            tertiary = t.warn, onTertiary = t.onWarn, surfaceContainerLow = t.surfaceLow, surfaceContainer = t.container,
+            surfaceContainerHigh = t.containerHigh, onSurface = t.text, onSurfaceVariant = t.text2, outline = t.outline,
+            outlineVariant = t.containerHighest, background = t.surface, onBackground = t.text, error = t.error,
+        )
+    }
+    MaterialTheme(colorScheme = cs, typography = WearTypography) {
         CompositionLocalProvider(LocalT provides t, LocalTokens provides t, content = content)
     }
 }
@@ -149,12 +153,20 @@ fun CircleRow(modifier: Modifier = Modifier, inset: Dp = 2.dp, widest: Dp = 166.
 /** Fades the top [top] and bottom [bottom] of a scrolling list into the background. */
 fun Modifier.fadeEdges(top: Dp, bottom: Dp = 0.dp) = this
     .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-    .drawWithContent {
-        drawContent()
+    .drawWithCache {
         val h = size.height
-        // The outer half of each edge is gone, the inner half ramps in: rows under the clock or the usage arc stay unread.
-        if (top > 0.dp) drawRect(Brush.verticalGradient(0f to Color.Transparent, top.toPx() / 2 / h to Color.Transparent, top.toPx() / h to Color.Black), blendMode = BlendMode.DstIn)
-        if (bottom > 0.dp) drawRect(Brush.verticalGradient(1f - bottom.toPx() / h to Color.Black, 1f - bottom.toPx() / 2 / h to Color.Transparent, 1f to Color.Transparent), blendMode = BlendMode.DstIn)
+        val topBrush = if (top > 0.dp && h > 0f) {
+            Brush.verticalGradient(0f to Color.Transparent, top.toPx() / 2 / h to Color.Transparent, top.toPx() / h to Color.Black)
+        } else null
+        val bottomBrush = if (bottom > 0.dp && h > 0f) {
+            Brush.verticalGradient(1f - bottom.toPx() / h to Color.Black, 1f - bottom.toPx() / 2 / h to Color.Transparent, 1f to Color.Transparent)
+        } else null
+        onDrawWithContent {
+            drawContent()
+            // The outer half of each edge is gone, the inner half ramps in: rows under the clock or the usage arc stay unread.
+            if (topBrush != null) drawRect(topBrush, blendMode = BlendMode.DstIn)
+            if (bottomBrush != null) drawRect(bottomBrush, blendMode = BlendMode.DstIn)
+        }
     }
 
 /** Turns the crown or bezel into scrolling for [state]; the list takes the focus once shown. */
@@ -204,7 +216,7 @@ fun Tile(a: Agent, size: Dp) {
         "idle" -> t.containerHighest to t.text2
         else -> t.containerHigh to t.text2
     }
-    val shape = if (a.state == "done") CircleShape else PolyShape(SHAPES.getValue(shapeOf(a.name)))
+    val shape = if (a.state == "done") CircleShape else shape(shapeOf(a.name))
     Box(Modifier.size(size).clip(shape).background(bg), contentAlignment = Alignment.Center) {
         when (a.state) {
             "ask" -> Ico(Icons.question, size * .5f, fg)

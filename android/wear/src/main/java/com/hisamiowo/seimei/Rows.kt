@@ -165,13 +165,15 @@ fun ItemRow(it: Item, vm: Model, lane: String, onFold: (String) -> Unit = {}) {
     }
 }
 
+private val DAY_LABEL_FMT = java.time.format.DateTimeFormatter.ofPattern("EEE d MMM")
+
 private fun dayLabel(t: Double): String {
     val d = dayOf(t)
     val today = java.time.LocalDate.now()
     return when (d) {
         today -> "Today"
         today.minusDays(1) -> "Yesterday"
-        else -> d.format(java.time.format.DateTimeFormatter.ofPattern("EEE d MMM"))
+        else -> d.format(DAY_LABEL_FMT)
     }
 }
 
