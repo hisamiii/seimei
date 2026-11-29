@@ -6,6 +6,7 @@ import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { renderTasks } from './tasks.js';
 import { sentDictated } from './mic.js';
+import { tintLoader } from './loader.js';
 
 const log = $('log');
 const thread = $('thread');
@@ -268,9 +269,10 @@ class Activity {
 
 // ---------- cards ----------
 
-export const loader = (cls = '') => {
+export const loader = (cls = '', color = null) => {
   const l = el('span', `loader ${cls}`.trim());
   l.append(el('i'));
+  if (color) tintLoader(l, color);
   return l;
 };
 

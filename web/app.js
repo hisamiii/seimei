@@ -11,6 +11,7 @@ import { account } from './account.js';
 import './voice.js';
 import { sheet, closeSheet } from './sheet.js';
 import { init as initTheme, phone as phoneTheme } from './theme.js';
+import { initLoader } from './loader.js';
 
 let lastId = 0;
 // The chat's events as they came (the last KEEP_CHAT), kept in this browser for the next visit.
@@ -356,4 +357,5 @@ async function start() {
 }
 
 initTheme();
+initLoader();
 start();
