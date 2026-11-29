@@ -645,16 +645,32 @@ impl Plugins {
         }
     }
 
-    /// The socket plugins raise cards through and forward calls to: one JSON line in, one out. {token, op: "card", card} gets {outcome}; {token, op: "call", plugin, tool, args} runs a hosted plugin's tool and gets its result.
-    /// The token must come from its session's process tree, and a call from a session given that plugin.
-    pub async fn listen(self: Arc<Self>, approvals: Arc<Approvals>) {
+    /// Binds the plugin Unix socket before spawning the accept loop, so sessions started next can connect immediately.
+    pub fn bind_socket(&self) -> Option<tokio::net::UnixListener> {
         let _ = std::fs::remove_file(&self.socket);
         let listener = match tokio::net::UnixListener::bind(&self.socket) {
             Ok(l) => l,
-            Err(e) => return eprintln!("seimei: plugin socket {}: {e}", self.socket.display()),
+            Err(e) => {
+                eprintln!("seimei: plugin socket {}: {e}", self.socket.display());
+                return None;
+            }
         };
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600));
+        Some(listener)
+    }
+
+    /// The socket plugins raise cards through and forward calls to: one JSON line in, one out. {token, op: "card", card} gets {outcome}; {token, op: "call", plugin, tool, args} runs a hosted plugin's tool and gets its result.
+    /// The token must come from its session's process tree, and a call from a session given that plugin.
+    pub async fn listen(self: Arc<Self>, approvals: Arc<Approvals>) {
+        let Some(listener) = self.bind_socket() else {
+            return;
+        };
+        self.listen_on(listener, approvals).await;
+    }
+
+    /// Serves plugin requests on an already-bound Unix socket.
+    pub async fn listen_on(self: Arc<Self>, listener: tokio::net::UnixListener, approvals: Arc<Approvals>) {
         while let Ok((sock, _)) = listener.accept().await {
             let (me, approvals) = (self.clone(), approvals.clone());
             let pid = sock.peer_cred().ok().and_then(|c| c.pid()).map(|p| p as u32);
