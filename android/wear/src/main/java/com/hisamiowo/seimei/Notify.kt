@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
+import androidx.compose.ui.graphics.toArgb
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
@@ -85,7 +86,7 @@ object Notify {
         val open = PendingIntent.getActivity(ctx, tag.hashCode(), Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val body = d["body"].orEmpty()
-        val n = Notification.Builder(ctx, kind).setSmallIcon(R.drawable.ic_notify).setColor(MAUVE)
+        val n = Notification.Builder(ctx, kind).setSmallIcon(R.drawable.ic_notify).setColor(accent(ctx))
             .setContentTitle(d["title"].orEmpty()).setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
             .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(d["alert"] != "1")
             .setCategory(if (tag == "reply") Notification.CATEGORY_MESSAGE else Notification.CATEGORY_REMINDER)
@@ -104,7 +105,11 @@ object Notify {
         nm.notify(tag, 0, n.build())
     }
 
-    private const val MAUVE = 0xFFCBA6F7.toInt()
+    /** Active dark theme primary ARGB for watch notifications, falling back to Mocha mauve. */
+    private fun accent(ctx: Context): Int = runCatching {
+        val name = Prefs(ctx).theme.takeIf { it in THEMES && it != "material-you" } ?: "catppuccin"
+        fixedTokens(ctx, name, true, null).primary.toArgb()
+    }.getOrElse { MOCHA.primary.toArgb() }
 }
 
 class FcmService : FirebaseMessagingService() {

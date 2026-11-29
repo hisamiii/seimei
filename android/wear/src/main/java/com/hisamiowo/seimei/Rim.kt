@@ -9,14 +9,15 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -26,9 +27,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.hisamiowo.seimei.shared.R as SharedR
 
 // The status rim (mockup v5): thin arcs in the screen's edge, outside the content's circle.
 // Angles count clockwise from 12 o'clock, in degrees; lengths are in 480 px units of the round screen.
@@ -51,7 +54,14 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
         run.animateFloat(.25f, .8f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse), "pulse")
     } else null
     val idle = mix(t.containerHighest, t.text3, .55f)
-    val paint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER } }
+    val ctx = LocalContext.current
+    val paint = remember(ctx) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = runCatching { ctx.resources.getFont(SharedR.font.google_sans_flex) }.getOrNull()
+            fontFeatureSettings = "tnum"
+        }
+    }
     val path = remember { android.graphics.Path() }
     Box(Modifier.fillMaxSize()) {
         Canvas(Modifier.fillMaxSize()) {
@@ -76,10 +86,12 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
                 drawIntoCanvas { it.nativeCanvas.drawTextOnPath(pct(share.toDouble()), path, 0f, 0f, paint) }
             }
         }
-        // The left edge is the agents' door: a strip where the arcs are.
+        // The left edge is the agents' door: a 48dp-wide touch target with ripple affordance over the rim arcs.
         if (states.isNotEmpty()) Box(
-            Modifier.offset(0.dp, 46.dp).size(26.dp, 70.dp).semantics { contentDescription = "Agents" }
-                .clickable(remember { MutableInteractionSource() }, null) { vm.push(Screen.Agents) },
+            Modifier.offset(0.dp, 40.dp).size(48.dp, 84.dp)
+                .clip(RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp))
+                .clickable(onClickLabel = "Agents") { vm.push(Screen.Agents) }
+                .semantics { contentDescription = "Agents" },
         )
     }
 }

@@ -69,7 +69,7 @@ fun CallBar(c: VoiceCall, vm: Model) {
                 vm.nextSpeed()
                 sped++
             }, contentAlignment = Alignment.Center) {
-            T(text, size = SMALL1, color = if (showSpeed || c.talking) t.primary else t.text2, weight = FontWeight.Medium, lines = 1, align = TextAlign.Center)
+            T(text, size = SMALL1, color = if (showSpeed || c.talking) t.primary else t.text2, weight = FontWeight.Medium, lines = 1, align = TextAlign.Center, tnum = true)
         }
         IconButton(
             c::hangUp, Modifier.size(24.dp), colors = IconButtonDefaults.filledIconButtonColors(containerColor = t.error, contentColor = t.surface),

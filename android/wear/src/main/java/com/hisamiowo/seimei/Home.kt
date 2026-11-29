@@ -128,7 +128,7 @@ fun rememberLift(shown: Boolean): Lift {
     return remember { Lift(shown, h) }
 }
 
-/** The header row: the menu (with its dot when something waits), and the title. */
+/** The header row: the menu (with a numeric badge when something waits), and the title. */
 @Composable
 fun BoxScope.Header(vm: Model, lift: Lift, title: @Composable () -> Unit) {
     val t = LocalT.current
@@ -137,31 +137,32 @@ fun BoxScope.Header(vm: Model, lift: Lift, title: @Composable () -> Unit) {
     val clickable by remember(lift) { derivedStateOf { lift.fraction() > .5f } }
     val fade = remember(t.surface) { Brush.verticalGradient(0f to t.surface, .8f to t.surface, 1f to t.surface.copy(alpha = 0f)) }
     Box(
-        Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 34.dp)
+        Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 40.dp)
             .graphicsLayer { alpha = lift.fraction() }
             .background(fade),
     )
+    val count = newsCount(vm)
     Row(
-        Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP - 2.dp)
+        Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP - 6.dp)
             .graphicsLayer {
                 val f = lift.fraction()
                 alpha = f
                 translationY = (-12).dp.toPx() * (1f - f)
             }
-            .height(28.dp)
-            .clip(RoundedCornerShape(14.dp)).clickable(enabled = clickable) { vm.push(Screen.Drawer) }.padding(horizontal = 8.dp),
+            .heightIn(min = 44.dp)
+            .clip(CircleShape).clickable(enabled = clickable) { vm.push(Screen.Drawer) }.padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(Modifier.semantics { contentDescription = "Menu" }) {
-            Ico(Icons.menu, 16.dp, t.text)
-            if (news(vm)) Box(Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-1).dp).size(5.dp).clip(CircleShape).background(t.primary))
-        }
+        Ico(Icons.menu, 18.dp, if (count > 0) t.primary else t.text, desc = if (count > 0) "Menu, $count waiting" else "Menu")
         title()
+        if (count > 0) CountBadge(count)
     }
 }
 
-/** The menu's dot: a thread or an agent has news. */
-fun news(vm: Model) = vm.threads.any { it.optInt("unread") > 0 } || vm.agents().any { it.state == "ask" }
+/** Total waiting items shown on the menu badge: unread threads and agents asking. */
+fun newsCount(vm: Model): Int = vm.threads.sumOf { maxOf(0, it.optInt("unread")) } + vm.agents().count { it.state == "ask" }
+
+fun news(vm: Model) = newsCount(vm) > 0
 
 /** A log that ends at the bottom (the newest last), cut and faded under the clock; [room] keeps its oldest row clear of the header. */
 @Composable
@@ -283,9 +284,9 @@ fun BoxScope.JumpDown(state: LazyListState, f: Follow, open: Int = -1) {
     if (f.on) return
     val t = LocalT.current
     val scope = rememberCoroutineScope()
-    // A 26dp circle in a 40dp touch area.
+    // A 28dp circle in a 48dp touch area.
     Box(
-        Modifier.align(Alignment.BottomCenter).size(40.dp).clip(CircleShape)
+        Modifier.align(Alignment.BottomCenter).size(48.dp).clip(CircleShape)
             .clickable {
                 scope.launch {
                     val last = state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -299,7 +300,7 @@ fun BoxScope.JumpDown(state: LazyListState, f: Follow, open: Int = -1) {
             .semantics { contentDescription = "Jump to latest" },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(26.dp).clip(CircleShape).background(t.containerHighest), contentAlignment = Alignment.Center) { Ico(Icons.down, 14.dp, t.text) }
+        Box(Modifier.size(28.dp).clip(CircleShape).background(t.containerHighest), contentAlignment = Alignment.Center) { Ico(Icons.down, 14.dp, t.text) }
     }
 }
 
@@ -438,7 +439,7 @@ private fun RecordingRow(d: Dictation) {
                 drawRoundRect(t.primary, Offset(left, (size.height - h) / 2f), Size(barW, h), rad)
             }
         }
-        T("%d:%02d".format(d.seconds / 60, d.seconds % 60), size = SMALL0, color = t.text2, lines = 1)
+        T("%d:%02d".format(d.seconds / 60, d.seconds % 60), size = SMALL0, color = t.text2, lines = 1, tnum = true)
         Box(Modifier.size(24.dp).clip(RoundedCornerShape(9.dp)).background(t.primary).clickable { d.stop() }
             .semantics { contentDescription = "Stop dictating" }, contentAlignment = Alignment.Center) {
             Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(t.onPrimary))

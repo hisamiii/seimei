@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
@@ -102,53 +103,54 @@ fun Drawer(vm: Model) {
     ticking()
     @Composable
     fun Head(label: String, to: Screen) = CircleRow(inset = 6.dp) {
-        Row(Modifier.height(16.dp).clip(RoundedCornerShape(8.dp)).clickable { vm.go(to) }.padding(start = 8.dp, end = 6.dp),
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(24.dp)).clickable { vm.go(to) }.padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            T(label, Modifier.weight(1f), LABEL, t.text2, FontWeight.SemiBold, 1)
-            Ico(Icons.chev, 14.dp, t.text3)
+            T(label, Modifier.weight(1f), SMALL, t.text2, FontWeight.SemiBold, 1)
+            Ico(Icons.chev, 16.dp, t.text3)
         }
     }
 
     @Composable
-    fun Rule() = Box(Modifier.height(6.6.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
+    fun Rule() = Box(Modifier.height(8.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
         Box(Modifier.padding(horizontal = 46.dp).fillMaxWidth().height(1.dp).background(t.containerHigh))
     }
 
     @Composable
-    fun Time(s: String) = T(s, size = SMALL0, color = t.text3, lines = 1)
+    fun Time(s: String) = T(s, size = SMALL0, color = t.text3, lines = 1, tnum = true)
 
     Screen(top = 34.dp) {
         item("seimei") {
-            ListRow("seimei", bg = t.containerHigh, lead = { Glyph(18.dp) }) { vm.go(Screen.Home) }
+            ListRow("seimei", bg = t.primaryContainer, color = t.onPrimaryContainer, lead = { Glyph(20.dp) }) { vm.go(Screen.Home) }
         }
         item("r1") { Rule() }
         item("h-threads") { Head("Side threads", Screen.Threads) }
         items(vm.threads.take(3), key = { "t" + it.str("id") }) { th ->
-            ListRow(th.str("name"), lead = { Ico(Icons.thread, 16.dp) }, trail = if (th.optInt("unread") > 0) ({ Dot() }) else null) {
+            val u = th.optInt("unread")
+            ListRow(th.str("name"), lead = { Ico(Icons.thread, 18.dp) }, trail = if (u > 0) ({ CountBadge(u) }) else null) {
                 vm.go(Screen.Agent("thread", th.str("id")))
             }
         }
-        if (vm.threadsArchived > 0) item("arch") { ListRow("Archived", lead = { Ico(Icons.shelf, 16.dp) }) { vm.go(Screen.Threads) } }
+        if (vm.threadsArchived > 0) item("arch") { ListRow("Archived", lead = { Ico(Icons.shelf, 18.dp) }) { vm.go(Screen.Threads) } }
         item("r2") { Rule() }
         item("h-agents") { Head("Agents", Screen.Agents) }
         items(vm.recentAgents(4), key = { "a" + it.kind + it.id }) { a ->
-            ListRow(a.name, lead = { Tile(a, 16.dp) }, trail = { Time(ago(a)) }) { vm.go(Screen.Agent(a.kind, a.id)) }
+            ListRow(a.name, lead = { Tile(a, 20.dp) }, trail = { Time(ago(a)) }) { vm.go(Screen.Agent(a.kind, a.id)) }
         }
         item("r3") { Rule() }
         item("h-watches") { Head("Watches", Screen.Watches) }
         items(vm.watches.take(3), key = { "w" + it.str("id") }) { w ->
-            ListRow(w.str("title"), lead = { Ico(Icons.watch[w.str("group")] ?: Icons.watch.getValue("ping"), 16.dp) },
+            ListRow(w.str("title"), lead = { Ico(Icons.watch[w.str("group")] ?: Icons.watch.getValue("ping"), 18.dp) },
                 trail = if (w.str("group") == "time") ({ Time(due(w.optDouble("at"))) }) else null) { vm.go(Screen.Watches) }
         }
         item("r4") { Rule() }
-        item("files") { ListRow("Files", lead = { Ico(Icons.files, 16.dp) }) { vm.go(Screen.Files) } }
+        item("files") { ListRow("Files", lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) } }
         item("r5") { Rule() }
         item("usage") {
             val w = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
-            ListRow("Usage", lead = { UsageRing(w?.optDouble("utilization", 0.0) ?: 0.0, 16.dp) },
+            ListRow("Usage", lead = { UsageRing(w?.optDouble("utilization", 0.0) ?: 0.0, 18.dp) },
                 trail = w?.let { { Time(pct(it.optDouble("utilization"))) } }) { vm.go(Screen.Usage) }
         }
-        item("settings") { ListRow("Settings", lead = { Ico(Icons.tune, 16.dp) }) { vm.go(Screen.Settings) } }
+        item("settings") { ListRow("Settings", lead = { Ico(Icons.tune, 18.dp) }) { vm.go(Screen.Settings) } }
     }
 }
 
@@ -206,22 +208,23 @@ fun Agents(vm: Model) {
 fun AgentRow(a: Agent, shape: androidx.compose.ui.graphics.Shape, onClick: () -> Unit) {
     val t = LocalT.current
     val ask = a.state == "ask"
-    CircleRow(Modifier.padding(bottom = 1.dp), inset = if (ask) 0.dp else 3.dp) {
+    CircleRow(Modifier.padding(bottom = 2.dp), inset = if (ask) 0.dp else 3.dp) {
         Row(
-            Modifier.height(if (ask) 33.dp else 26.dp).clip(shape).background(if (ask) t.warnContainer else t.container).clickable(onClick = onClick)
-                .padding(start = 8.dp, end = 10.dp),
+            Modifier.fillMaxWidth().heightIn(min = if (ask) 52.dp else 48.dp).clip(shape)
+                .background(if (ask) t.warnContainer else t.container).clickable(onClick = onClick)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Tile(a, 20.dp)
+            Tile(a, 24.dp)
             if (ask) Column(Modifier.weight(1f)) {
                 T(a.name, size = BODY, color = t.onWarnContainer, weight = FontWeight.Bold, lines = 1)
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     T(a.line, Modifier.weight(1f), SMALL, t.onWarnContainer, lines = 1)
-                    T(ago(a), size = SMALL0, color = t.onWarnContainer.copy(alpha = .8f), lines = 1)
+                    T(ago(a), size = SMALL0, color = t.onWarnContainer.copy(alpha = .8f), lines = 1, tnum = true)
                 }
             } else {
                 T(a.name, Modifier.weight(1f), BODY, t.text, FontWeight.Medium, 1)
-                T(ago(a), size = SMALL0, color = t.text3, lines = 1)
+                T(ago(a), size = SMALL0, color = t.text3, lines = 1, tnum = true)
             }
         }
     }
@@ -311,11 +314,11 @@ private fun Question(vm: Model, ask: JSONObject) {
         val opts = q?.optJSONArray("options").objects()
         for ((i, o) in opts.withIndex()) {
             val n = i + 1
-            Box(Modifier.fillMaxWidth().clip(segment(i + 1, opts.size + 1)).background(if (picked == n) t.primaryContainer else t.container)
+            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(i + 1, opts.size + 1)).background(if (picked == n) t.primaryContainer else t.container)
                 .clickable(enabled = picked == 0 && ask.optBoolean("answerable", true)) {
                     picked = n
                     vm.pageAnswer(n) { ok -> if (!ok) picked = 0 }
-                }.padding(8.dp)) {
+                }.padding(horizontal = 10.dp, vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
                 T(o.str("label"), size = BODY, color = t.text, lines = 3)
             }
         }
@@ -348,8 +351,8 @@ fun Usage(vm: Model) {
             val rows = today.keys().asSequence().map { it to today.getJSONObject(it) }.sortedByDescending { it.second.optLong("output") }.toList()
             itemsIndexed(rows, key = { _, r -> "s" + r.first }) { i, (name, s) ->
                 val turns = s.optInt("turns")
-                UsageRow(name.removePrefix("shikigami "), "${tokens(s.optLong("output"))} out · ${tokens(s.optLong("input") + s.optLong("cache_read") + s.optLong("cache_write"))} in",
-                    segment(i, rows.size)) { T("$turns ${if (turns == 1) "turn" else "turns"}", size = SMALL0, color = t.text3, lines = 1) }
+                UsageRow(name.removePrefix("shikigami "), "${tokens(s.optLong("output"))} out, ${tokens(s.optLong("input") + s.optLong("cache_read") + s.optLong("cache_write"))} in",
+                    segment(i, rows.size)) { T("$turns ${if (turns == 1) "turn" else "turns"}", size = SMALL0, color = t.text3, lines = 1, tnum = true) }
             }
         }
         val cost = if (isAgy) null else vm.cost
@@ -361,8 +364,8 @@ fun Usage(vm: Model) {
                 .filter { cost.optJSONObject(it.first) != null }
             itemsIndexed(rows, key = { _, r -> "c" + r.first }) { i, (key, label, sub) ->
                 val p = cost.getJSONObject(key)
-                UsageRow(label, listOf(sub, "%,d API calls".format(java.util.Locale.US, p.optLong("messages"))).filter { it.isNotEmpty() }.joinToString(" · "),
-                    segment(i, rows.size)) { T(usd(p.optDouble("usd")), size = BODY1, weight = FontWeight.SemiBold, lines = 1) }
+                UsageRow(label, listOf(sub, "%,d calls".format(java.util.Locale.US, p.optLong("messages"))).filter { it.isNotEmpty() }.joinToString(", "),
+                    segment(i, rows.size)) { T(usd(p.optDouble("usd")), size = BODY1, weight = FontWeight.SemiBold, lines = 1, tnum = true) }
             }
         }
     }
@@ -371,12 +374,12 @@ fun Usage(vm: Model) {
 @Composable
 private fun UsageRow(title: String, sub: String, shape: androidx.compose.ui.graphics.Shape, trail: @Composable () -> Unit) {
     val t = LocalT.current
-    CircleRow(Modifier.padding(bottom = 1.4.dp)) {
-        Row(Modifier.height(32.dp).clip(shape).background(t.container).padding(horizontal = 7.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Column(Modifier.weight(1f)) {
-                T(title, size = BODY, weight = FontWeight.Medium, lines = 1, lineHeight = 15.sp)
-                T(sub, size = LABEL, color = t.text3, lines = 1, lineHeight = 12.sp)
+    CircleRow(Modifier.padding(bottom = 2.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape).background(t.container).padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                T(title, size = BODY, weight = FontWeight.Medium, lines = 1)
+                T(sub, size = LABEL, color = t.text3, lines = 2, tnum = true)
             }
             trail()
         }
@@ -399,10 +402,10 @@ private fun Gauge(util: Double, label: String, resets: Double) {
             if (fill < 233f) drawArc(t.containerHighest, 150f + fill + 7f, 240f - fill - 7f, false, tl, s, style = Stroke(w, cap = StrokeCap.Round))
             if (fill > 0f) drawArc(tone, 150f, fill, false, tl, s, style = Stroke(w, cap = StrokeCap.Round))
         }
-        T(pct(util), Modifier.align(Alignment.TopCenter).padding(top = 24.dp), 14.sp, tone, FontWeight.SemiBold, 1)
+        T(pct(util), Modifier.align(Alignment.TopCenter).padding(top = 24.dp), 14.sp, tone, FontWeight.SemiBold, 1, tnum = true)
         Column(Modifier.align(Alignment.TopCenter).padding(top = 51.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             T(label, size = SMALL, weight = FontWeight.SemiBold, lines = 1)
-            if (resets > 0) T(resetText(resets).substringAfter(", "), size = LABEL, color = t.text2, lines = 1, align = TextAlign.Center)
+            if (resets > 0) T(resetText(resets).substringAfter(", "), size = LABEL, color = t.text2, lines = 1, align = TextAlign.Center, tnum = true)
         }
     }
 }
@@ -424,10 +427,12 @@ fun Threads(vm: Model) {
 }
 
 @Composable
-private fun ThreadRow(vm: Model, th: JSONObject) =
-    ListRow(th.str("name"), lead = { Ico(Icons.thread, 16.dp) }, trail = if (th.optInt("unread") > 0) ({ Dot() }) else null) {
+private fun ThreadRow(vm: Model, th: JSONObject) {
+    val u = th.optInt("unread")
+    ListRow(th.str("name"), lead = { Ico(Icons.thread, 18.dp) }, trail = if (u > 0) ({ CountBadge(u) }) else null) {
         vm.push(Screen.Agent("thread", th.str("id")))
     }
+}
 
 @Composable
 fun Watches(vm: Model) {
@@ -441,8 +446,8 @@ fun Watches(vm: Model) {
             if (rows.isEmpty()) continue
             item("h$g") { Label(title, t.text3) }
             items(rows, key = { "w" + it.str("id") }) { w ->
-                ListRow(w.str("title"), lead = { Ico(Icons.watch[g] ?: Icons.watch.getValue("ping"), 16.dp) },
-                    trail = if (g == "time") ({ T(due(w.optDouble("at")), size = SMALL0, color = t.text3, lines = 1) }) else null)
+                ListRow(w.str("title"), lead = { Ico(Icons.watch[g] ?: Icons.watch.getValue("ping"), 18.dp) },
+                    trail = if (g == "time") ({ T(due(w.optDouble("at")), size = SMALL0, color = t.text3, lines = 1, tnum = true) }) else null)
             }
         }
     }
@@ -457,7 +462,17 @@ fun Files(vm: Model) {
         for (f in items.orEmpty().take(40)) item("f" + f.str("file")) {
             Box(Modifier.width(LOG_W).padding(vertical = 3.dp)) {
                 if (f.str("type") == "image") Picture(f.str("file"), "", vm)
-                else Chip(f.str("name"), Icons.doc)
+                else Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Ico(Icons.doc, 16.dp, t.text3)
+                    Column(Modifier.weight(1f)) {
+                        T(f.str("name"), size = BODY, color = t.text2, lines = 2)
+                        val bytes = f.optLong("bytes")
+                        if (bytes > 0) T(sizeText(bytes), size = LABEL, color = t.text3, lines = 1, tnum = true)
+                    }
+                }
             }
         }
     }
@@ -469,13 +484,19 @@ fun SettingsScreen(vm: Model) {
     Screen {
         item("h") { Label("Theme", t.text2) }
         items(THEMES.filter { it != "material-you" }, key = { it }) { name ->
-            ListRow(name.replace('-', ' ').cap(), lead = { if (vm.theme == name) Ico(Icons.check, 16.dp, t.primary) }) { vm.pickTheme(name) }
+            val picked = vm.theme == name
+            ListRow(
+                name.replace('-', ' ').cap(),
+                bg = if (picked) t.primaryContainer else t.container,
+                color = if (picked) t.onPrimaryContainer else t.text,
+                lead = { if (picked) Ico(Icons.check, 18.dp, t.onPrimaryContainer) },
+            ) { vm.pickTheme(name) }
         }
         item("server") {
             T(vm.prefs.server.substringAfter("://").trimEnd('/'), Modifier.padding(top = 10.dp, start = 30.dp, end = 30.dp), SMALL, t.text3, lines = 2,
                 align = TextAlign.Center)
         }
-        item("version") { T(BuildConfig.VERSION_NAME, size = LABEL, color = t.text3, lines = 1) }
+        item("version") { T(BuildConfig.VERSION_NAME, size = LABEL, color = t.text3, lines = 1, tnum = true) }
     }
 }
 
@@ -493,13 +514,18 @@ fun PairScreen(vm: Model) {
         item("g1") { Gap(8.dp) }
         if (editServer) item("server") { Field(server, { server = it }, "Server address", KeyboardType.Uri) }
         else item("server") {
-            T(server.substringAfter("://").trimEnd('/'), Modifier.clickable { editServer = true }.padding(4.dp), SMALL, t.text3, lines = 1)
+            Box(
+                Modifier.heightIn(min = 48.dp).clip(CircleShape).clickable { editServer = true }.padding(horizontal = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                T(server.substringAfter("://").trimEnd('/'), size = SMALL, color = t.text2, lines = 1)
+            }
         }
         item("g2") { Gap(4.dp) }
         item("code") { Field(code, { code = it }, "Pairing code", KeyboardType.Password) }
         item("g3") { Gap(8.dp) }
         item("go") {
-            Pill(if (vm.pairBusy) "Pairing…" else "Pair", t.primary, t.onPrimary, Modifier.width(110.dp)) { vm.pair(server, code) }
+            Pill(if (vm.pairBusy) "Pairing…" else "Pair", t.primary, t.onPrimary, Modifier.width(124.dp), minHeight = 48.dp) { vm.pair(server, code) }
         }
         vm.pairError?.let { e -> item("err") { T(e, Modifier.padding(top = 6.dp, start = 24.dp, end = 24.dp), SMALL, t.error, align = TextAlign.Center) } }
     }
@@ -510,11 +536,11 @@ private fun Field(text: String, onChange: (String) -> Unit, hint: String, type: 
     val t = LocalT.current
     // No suggestions: the code mixes letters and digits, and the keyboard keeps its digit key in reach.
     BasicTextField(
-        text, onChange, Modifier.width(150.dp), singleLine = true,
+        text, onChange, Modifier.width(156.dp), singleLine = true,
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = type, imeAction = ImeAction.Done),
         textStyle = TextStyle(color = t.text, fontSize = BODY, fontFamily = Sans, textAlign = TextAlign.Center), cursorBrush = SolidColor(t.primary),
         decorationBox = { field ->
-            Box(Modifier.fillMaxWidth().height(32.dp).clip(RoundedCornerShape(16.dp)).background(t.containerHigh).padding(horizontal = 12.dp),
+            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(24.dp)).background(t.containerHigh).padding(horizontal = 14.dp),
                 contentAlignment = Alignment.Center) {
                 if (text.isEmpty()) T(hint, size = SMALL1, color = t.text3, lines = 1)
                 field()
