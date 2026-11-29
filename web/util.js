@@ -97,6 +97,17 @@ export function svg(path, size = 16) {
   return s;
 }
 
+// The message a link or a search hit leads to, centred and flashed: its own node, not the day chip or lead-in line drawn with its id.
+export function flash(root, id) {
+  const node = root.querySelector(`[data-id="${id}"]:not(.day, .trig, .evline)`) || root.querySelector(`[data-id="${id}"]`);
+  if (!node) return null;
+  node.scrollIntoView({ block: 'center' });
+  node.classList.remove('flash');
+  void node.offsetWidth;
+  node.classList.add('flash');
+  return node;
+}
+
 export const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 export const dayKey = (t) => new Date(t * 1000).toDateString();
 export const home = (p) => (p || '').replace(/^\/home\/[^/]+/, '~');

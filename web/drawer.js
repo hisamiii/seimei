@@ -1,10 +1,11 @@
-// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, side threads, agents, watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, side threads, agents, watches, files; usage and settings at its foot.
 import { $, S, hooks, el, svg, fmtPct, short, when } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen } from './agents.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
 import { tone } from './usage.js';
 import { sheetOpen } from './sheet.js';
+import { SEARCH } from './search.js';
 
 const wrap = $('drawer');
 const panel = $('drawer-nav');
@@ -21,8 +22,8 @@ const TUNE = 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 1
 // How many recent rows each section shows; its header opens the rest.
 const RECENT = { threads: 3, agents: 4, watches: 3 };
 
-// Set by app.js: where a pick goes (a page, a thread, the threads archive).
-export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {} };
+// Set by app.js: where a pick goes (a page, a thread, the threads archive, a search hit in the chat).
+export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {}, chatEvent: () => {} };
 
 // What a pick does once the drawer's history entry is gone (app.js runs it from popstate).
 let after = null;
@@ -126,6 +127,7 @@ const watchNodes = new Map();
 function ensureUI() {
   if (ui) return ui;
   const seimei = item(glyph(), 'seimei', { run: () => nav.go('chat') });
+  const search = item(svg(SEARCH, 22), 'Search', { run: () => nav.go('search') });
   const hrs = [el('hr'), el('hr'), el('hr'), el('hr')];
   const hdThreads = head('Side threads', () => nav.go('threads'));
   const darch = item(svg(ARCH, 22), 'Archived', { cls: 'darch', run: () => nav.threadsArchive() });
@@ -141,7 +143,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { seimei, hrs, hdThreads, darch, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { seimei, search, hrs, hdThreads, darch, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -152,7 +154,8 @@ export function renderDrawer() {
   const parts = [];
   setOn(d.seimei, tab === 'chat');
   setBadge(d.seimei, S.unread || 0);
-  parts.push(d.seimei, d.hrs[0], d.hdThreads);
+  setOn(d.search, tab === 'search');
+  parts.push(d.seimei, d.search, d.hrs[0], d.hdThreads);
 
   const liveThreads = new Set();
   for (const t of S.threads.slice(0, RECENT.threads)) {

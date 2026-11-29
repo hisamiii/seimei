@@ -23,6 +23,7 @@ pub mod plan;
 pub mod plugins;
 pub mod push;
 pub mod recall;
+pub mod search;
 pub mod sessions;
 pub mod style;
 pub mod tasks;

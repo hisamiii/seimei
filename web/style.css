@@ -899,6 +899,10 @@ body.spage-open { overflow: hidden; }
 .asearch input::-webkit-search-cancel-button { filter: invert(.7); }
 .asearch:focus-within { box-shadow: inset 0 0 0 2px var(--primary); }
 mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
+/* Search: a hit shows up to three lines of what was said around its matches */
+.agent.shit { align-items: flex-start; }
+.agent.shit .sub { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow-wrap: anywhere; }
+.agent.shit .who { color: var(--text-2); font-weight: 500; }
 .archbar { flex: none; display: flex; align-items: center; gap: 12px; width: calc(100% - 32px); max-width: 720px; margin: 0 auto 4px; padding: 8px 8px 8px 14px; border-radius: 16px; background: var(--container); color: var(--text-2); font-size: 14px; line-height: 1.4; }
 .archbar[hidden] { display: none; }
 .archbar svg { flex: none; color: var(--text-3); }
