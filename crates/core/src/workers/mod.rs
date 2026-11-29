@@ -699,6 +699,7 @@ impl Worker {
         });
         self.add(json!({"type": "system", "text": "You took it over"}));
         let pool = self.pool();
+        pool.plugins.forget(&self.name(), Some(&self.id));
         let mut board = pool.board.lock().unwrap();
         if let Some(tid) = board.current(&self.id).map(|t| t.id.clone()) {
             let _ = board.update(&tid, &Fields { owner: Some("you".into()), ..Fields::default() });
@@ -1001,6 +1002,7 @@ impl Session {
         if let Some(mut c) = self.acp.take() {
             c.close().await;
         }
+        self.pool.plugins.forget(&self.w.name(), Some(&self.w.id));
         self.turn = false;
         self.queued.clear();
         self.shells.clear();
@@ -2243,6 +2245,7 @@ impl Pool {
         self.summoned(&w, &s.task);
         if let Err(e) = w.send(&s.task, None, vec![]).await {
             // Its card is in the chat already: it shows as failed, not as starting for good.
+            self.plugins.forget(&w.name(), Some(&w.id));
             w.set("failed", |r| r.summary = first_line(&e, 160));
             self.events.add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
                 "text": chars(&e, 4000)}));
@@ -2450,6 +2453,7 @@ impl Pool {
             w.log.close_open_tools("Interrupted by a restart");
             let recent: Vec<f64> = w.rec().resumes.into_iter().filter(|t| at - t < RESUME_WINDOW).collect();
             if recent.len() >= RESUME_CAP {
+                self.plugins.forget(&w.name(), Some(&w.id));
                 w.set("interrupted", |r| r.summary = "Interrupted by a restart".into());
                 self.report(&w, "interrupted", "");
                 continue;
@@ -2501,6 +2505,7 @@ impl Pool {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("seimei: resuming {} failed: {e}", w.name());
+                self.plugins.forget(&w.name(), Some(&w.id));
                 w.set("interrupted", |r| r.summary = "Interrupted by a restart".into());
                 self.report(&w, "interrupted", "");
                 false
