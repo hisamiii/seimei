@@ -49,17 +49,18 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
     val share = five?.optDouble("utilization", 0.0)?.toFloat()?.coerceIn(0f, 1f)
     val pulse = if (states.firstOrNull() == "ask") {
         val run = rememberInfiniteTransition("rim")
-        run.animateFloat(.25f, .8f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse), "pulse").value
-    } else 0f
+        run.animateFloat(.25f, .8f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse), "pulse")
+    } else null
     val idle = mix(t.containerHighest, t.text3, .55f)
     val paint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER } }
+    val path = remember { android.graphics.Path() }
     Box(Modifier.fillMaxSize()) {
         Canvas(Modifier.fillMaxSize()) {
             val k = size.minDimension / 480f
             var a = FIRST
             for ((i, s) in states.withIndex()) {
                 val c = when (s) { "ask" -> t.warn; "work" -> t.primary; else -> idle }
-                if (i == 0 && s == "ask") arc(a - SEG, SEG, R, 16f * k, c.copy(alpha = .35f * pulse), k)
+                if (i == 0 && s == "ask") arc(a - SEG, SEG, R, 16f * k, c.copy(alpha = .35f * (pulse?.value ?: 0f)), k)
                 arc(a - SEG, SEG, R, W * k, c, k)
                 a -= SEG + GAP
             }
@@ -67,9 +68,8 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
                 arc(157f, 46f, R, W * k, t.containerHigh, k)
                 if (share > 0f) arc(203f - share * 46f, share * 46f, R, W * k, if (share >= .9f) t.error else t.text3, k)
                 val r = (R - 12f) * k
-                val path = android.graphics.Path().apply {
-                    addArc(center.x - r, center.y - r, center.x + r, center.y + r, 212f - 90f, -64f)
-                }
+                path.reset()
+                path.addArc(center.x - r, center.y - r, center.x + r, center.y + r, 212f - 90f, -64f)
                 paint.textSize = 17f * k
                 paint.color = t.text3.toArgb()
                 paint.isFakeBoldText = false
