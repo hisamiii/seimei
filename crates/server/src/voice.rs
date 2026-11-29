@@ -43,11 +43,16 @@ pub async fn ws(
     ws.on_upgrade(move |mut sock| async move {
         let (up_tx, up_rx) = mpsc::channel(QUEUE);
         let (down_tx, mut down_rx) = mpsc::channel(QUEUE);
+        let mut shut = app.shutdown_rx();
         // The page's speed setting, kept on the device: `?speed=1.2`.
         let speed = q.get("speed").and_then(|s| s.parse().ok());
         let call = tokio::spawn(voice.call(up_rx, down_tx, speed));
         loop {
             tokio::select! {
+                _ = crate::wait_shutdown(&mut shut) => {
+                    let _ = sock.send(Message::Close(None)).await;
+                    break;
+                }
                 msg = sock.recv() => match msg {
                     Some(Ok(Message::Binary(pcm))) => {
                         let _ = up_tx.try_send(Up::Audio(pcm.to_vec()));

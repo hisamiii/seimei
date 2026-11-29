@@ -398,6 +398,11 @@ impl Stream {
         g.live.remove(dev);
     }
 
+    /// Closes every open background push stream, for graceful server shutdown.
+    pub fn close_all(&self) {
+        self.inner.lock().unwrap().live.clear();
+    }
+
     pub fn live_devices(&self) -> Vec<String> {
         self.inner.lock().unwrap().live.iter().filter(|(_, s)| !s.is_empty()).map(|(d, _)| d.clone()).collect()
     }
@@ -970,6 +975,18 @@ mod tests {
         s.send("W", &msg("approval:1", "x"), 0);
         s.send("W", &msg("approval:2", "y"), 60);
         assert_eq!(s.waiting("W"), ["approval:2"]);
+    }
+
+    #[tokio::test]
+    async fn close_all_ends_every_open_stream() {
+        let s = Stream::default();
+        let (_, mut rx1) = s.connect("phone-1");
+        let (_, mut rx2) = s.connect("phone-2");
+        assert_eq!(s.live_devices().len(), 2);
+        s.close_all();
+        assert!(s.live_devices().is_empty());
+        assert!(rx1.recv().await.is_none());
+        assert!(rx2.recv().await.is_none());
     }
 
     #[test]

@@ -63,6 +63,11 @@ macro_rules! attempt {
 
 mod threads;
 
+/// Resolves once `App::shutdown_streams` fires, dropping the `!Send` watch guard immediately.
+pub(crate) async fn wait_shutdown(shut: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = shut.wait_for(|&v| v).await;
+}
+
 fn conflict(e: impl std::fmt::Display) -> Response {
     json_status(StatusCode::CONFLICT, json!({"error": e.to_string()}))
 }
@@ -125,6 +130,8 @@ pub struct App {
     pub voice: Option<Arc<seimei_core::voice::Voice>>,
     /// The watch's adb relay (docs/watch-adb.md): adb's connections waiting for their watch.
     pub adb: adb::Relay,
+    /// Signals open WebSocket streams to close on graceful server shutdown.
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 /// What the server is built from.
@@ -273,7 +280,20 @@ impl App {
             asr,
             voice,
             adb: Default::default(),
+            shutdown: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// Closes open SSE and WebSocket streams so graceful shutdown completes without hanging.
+    pub fn shutdown_streams(&self) {
+        self.events.close();
+        self.push.stream.close_all();
+        self.adb.close_waiting();
+        let _ = self.shutdown.send(true);
+    }
+
+    pub(crate) fn shutdown_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
     }
 
     /// Urgent: a phone paired, a passkey added, login data forged on the server.
@@ -1094,10 +1114,15 @@ async fn push_ws(
     ws.on_upgrade(move |mut sock| async move {
         use axum::extract::ws::Message;
         let (id, mut rx) = app.push.stream.connect(&dev);
+        let mut shut = app.shutdown_rx();
         let mut beat = tokio::time::interval(Duration::from_secs(45));
         beat.tick().await;
         loop {
             tokio::select! {
+                _ = wait_shutdown(&mut shut) => {
+                    let _ = sock.send(Message::Close(None)).await;
+                    break;
+                }
                 msg = rx.recv() => match msg {
                     Some(text) => if sock.send(Message::Text(text.into())).await.is_err() { break },
                     // Dropped (unpaired, or the phone switched ways): close it.
