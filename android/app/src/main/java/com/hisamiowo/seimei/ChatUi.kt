@@ -132,6 +132,12 @@ import kotlinx.coroutines.delay
 import org.json.JSONObject
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.graphics.SolidColor
 
 // ---------- the chat list ----------
@@ -382,7 +388,7 @@ fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false,
         is Item.Note -> NotePill(item.text + if (item.n > 1) "  ×${item.n}" else "", item.level)
         is Item.Activity -> ActivityChip(item, live)
         is Item.Worker -> WorkerCard(item, vm)
-        is Item.Approval -> ApprovalCard(item, vm)
+        is Item.Approval -> item.secret.let { s -> if (s != null) SecretCard(item, s, vm) else ApprovalCard(item, vm) }
         is Item.Sent -> Column(Modifier.fillMaxWidth()) {
             Sharer(item.from, item.worker, "sent you a file", vm)
             FileChip(vm, item.file, Modifier.widthIn(max = 320.dp), expired = expired(item.t))
@@ -1034,6 +1040,13 @@ val OUTCOME = mapOf("approved" to "Allowed", "denied" to "Denied", "expired" to 
 fun settledText(a: Item.Approval): String {
     val d = a.done
     val o = a.outcome ?: return ""
+    val secret = a.secret
+    if (secret != null) return when (o) {
+        "approved" -> "Given, saved as ${secret.name}"
+        "denied" -> "Refused"
+        "expired" -> "No answer in time, not given"
+        else -> OUTCOME[o] ?: o
+    }
     // seimei's AskUserQuestion: what was answered, or that it was left
     if (a.action == "question") return when (o) {
         "approved" -> "Answered: " + (d?.chosen?.ifEmpty { null } ?: "“${d?.note.orEmpty()}”")
@@ -1261,6 +1274,87 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
                     }
                 }
             }
+        }
+    }
+}
+
+/** A secret card: the value is typed here and goes in its own POST, never into the chat; Refuse denies the card. */
+@Composable
+fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
+    val cs = MaterialTheme.colorScheme
+    val ex = LocalExtra.current
+    var value by remember(a.aid) { mutableStateOf("") }
+    var sent by remember(a.aid) { mutableStateOf("") }
+    var error by remember(a.aid) { mutableStateOf("") }
+    val haptic = LocalHapticFeedback.current
+    // Settled anywhere, the card lets go of what was typed
+    LaunchedEffect(a.outcome) { if (a.outcome != null) value = "" }
+    val (bg, fg) = when (a.outcome) {
+        null -> cs.primaryContainer to cs.onPrimaryContainer
+        "approved" -> OK_BG to ex.ok
+        else -> BAD_BG to cs.error
+    }
+    // The server's reason when it refused the value (empty, too long, a line break in one line); the card stays open.
+    fun landed(err: String?) {
+        sent = ""
+        if (err == null) value = "" else error = err
+        haptic.performHapticFeedback(if (err == null) HapticFeedbackType.Confirm else HapticFeedbackType.Reject)
+    }
+    fun give() {
+        if (sent.isNotEmpty() || value.isBlank()) return
+        sent = "give"
+        error = ""
+        vm.giveSecret(a.aid, value, ::landed)
+    }
+    Card(highlight = a.outcome == null, corner = 28.dp, pad = 16.dp) {
+        CardHead(Icons.key, bg, fg, "${a.who} asks for a secret", "saved as ${s.name}", big = true)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(s.label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = if (a.outcome == null) cs.onSurface else ex.text2)
+            if (a.outcome == null) {
+                Text(s.reason, fontSize = 13.sp, lineHeight = 19.sp, color = ex.text2)
+                if (s.replaces) Text("It replaces the secret given before as ${s.name}.", fontSize = 13.sp, lineHeight = 19.sp,
+                    color = LocalTokens.current.onWarnContainer)
+            }
+        }
+        if (a.outcome == null) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                // A password field, or a box of many lines for a key; the keyboard learns nothing and suggests nothing.
+                TextField(value, { value = it; error = "" }, Modifier.fillMaxWidth(),
+                    placeholder = { Text(if (s.multiline) "Paste it here" else "Type or paste it here") },
+                    singleLine = !s.multiline, minLines = if (s.multiline) 3 else 1, maxLines = if (s.multiline) 6 else 1,
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp),
+                    visualTransformation = if (s.multiline) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false,
+                        imeAction = if (s.multiline) ImeAction.Default else ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { give() }),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = cs.surfaceContainerHigh, unfocusedContainerColor = cs.surfaceContainerHigh,
+                        focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+                    ))
+                Text(error.ifEmpty { "It goes to a file only seimei reads, never to the chat" }, fontSize = 12.sp, lineHeight = 16.sp,
+                    color = if (error.isEmpty()) ex.text3 else cs.error, modifier = Modifier.padding(horizontal = 4.dp))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton({
+                    if (sent.isEmpty()) {
+                        sent = "refuse"
+                        vm.decide(a.aid, false, landed = { ok -> haptic.performHapticFeedback(if (ok) HapticFeedbackType.Confirm else HapticFeedbackType.Reject) }) { sent = "" }
+                    }
+                }, Modifier.weight(1f).heightIn(min = 52.dp).alpha(if (sent == "give") .38f else 1f)) {
+                    BusyLabel("Refuse", sent == "refuse")
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(::give, Modifier.weight(1.4f).heightIn(min = 52.dp).alpha(if (sent == "refuse") .38f else 1f),
+                    enabled = value.isNotBlank() || sent == "give") {
+                    Icon(Icons.check, null, Modifier.size(20.dp).alpha(if (sent == "give") 0f else 1f))
+                    Spacer(Modifier.width(8.dp))
+                    BusyLabel("Give", sent == "give")
+                }
+            }
+        } else {
+            Text(settledText(a), fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium,
+                color = if (a.outcome == "approved") ex.ok else cs.error, modifier = Modifier.padding(vertical = 10.dp))
         }
     }
 }
