@@ -105,12 +105,10 @@ pub async fn connect(opts: Options, handler: Arc<dyn Handler>) -> Result<Client,
     Ok(c)
 }
 
-async fn open(c: &mut Client, opts: &Options, turn: &Turn) -> Result<(), Error> {
-    let info = json!({"name": "seimei", "title": "seimei", "version": env!("CARGO_PKG_VERSION")});
-    c.init = c.request("initialize", json!({"clientInfo": info, "capabilities": {}})).await?;
-    c.rpc.send(json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+fn mcp_config(opts: &Options) -> Map<String, Value> {
     let mut config = Map::new();
-    for m in &opts.mcp_servers {
+    let servers = if !opts.mcp_http_servers.is_empty() { &opts.mcp_http_servers } else { &opts.mcp_servers };
+    for m in servers {
         match m {
             crate::acp::McpServer::Stdio { name, command, args, env } => {
                 let env: Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
@@ -125,6 +123,14 @@ async fn open(c: &mut Client, opts: &Options, turn: &Turn) -> Result<(), Error> 
             }
         }
     }
+    config
+}
+
+async fn open(c: &mut Client, opts: &Options, turn: &Turn) -> Result<(), Error> {
+    let info = json!({"name": "seimei", "title": "seimei", "version": env!("CARGO_PKG_VERSION")});
+    c.init = c.request("initialize", json!({"clientInfo": info, "capabilities": {}})).await?;
+    c.rpc.send(json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+    let config = mcp_config(opts);
     let mut params = json!({"cwd": opts.cwd, "approvalPolicy": "untrusted", "config": config});
     if let Some(i) = &opts.instructions {
         params["developerInstructions"] = json!(i);
@@ -503,5 +509,41 @@ mod tests {
             .map(|l| serde_json::from_str::<Value>(&l).unwrap()["method"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(methods, ["turn/start", "turn/interrupt"], "the cancel reaches the running turn");
+    }
+
+    #[test]
+    fn mcp_config_prefers_http_servers_and_falls_back_to_stdio() {
+        let stdio = crate::acp::McpServer::Stdio {
+            name: "seimei".into(),
+            command: "seimei".into(),
+            args: vec!["plugin".into(), "seimei".into()],
+            env: vec![],
+        };
+        let http = crate::acp::McpServer::Http {
+            name: "seimei".into(),
+            url: "http://127.0.0.1:8417/_mcp/seimei".into(),
+            headers: vec![("Authorization".into(), "Bearer tok".into())],
+        };
+        let mut opts = Options {
+            program: "codex".into(),
+            args: vec![],
+            cwd: std::path::PathBuf::from("."),
+            env: vec![],
+            env_remove: vec![],
+            mcp_servers: vec![stdio.clone()],
+            mcp_http_servers: vec![http],
+            load: None,
+            model: None,
+            instructions: None,
+        };
+        let cfg = mcp_config(&opts);
+        assert_eq!(cfg["mcp_servers.seimei"]["url"], json!("http://127.0.0.1:8417/_mcp/seimei"));
+        assert_eq!(cfg["mcp_servers.seimei"]["http_headers"]["Authorization"], json!("Bearer tok"));
+        assert!(cfg["mcp_servers.seimei"].get("command").is_none());
+
+        opts.mcp_http_servers.clear();
+        let fallback = mcp_config(&opts);
+        assert_eq!(fallback["mcp_servers.seimei"]["command"], json!("seimei"));
+        assert!(fallback["mcp_servers.seimei"].get("url").is_none());
     }
 }
