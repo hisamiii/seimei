@@ -1930,7 +1930,7 @@ impl Pool {
         let mut out = vec![];
         for w in self.newest_first().into_iter().filter(|w| only.is_none_or(|id| w.id == id)) {
             let rec = w.rec();
-            let log: Vec<Value> = w.log.before(None, 100_000).iter().map(|e| (**e).clone()).collect();
+            let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
             let s = spend.get(&rec.session_id);
             let mut m = metrics::worker(&rec, &log, evs, s, at);

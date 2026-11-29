@@ -46,6 +46,18 @@ fn id(ev: &Value) -> i64 {
     ev["id"].as_i64().unwrap_or(0)
 }
 
+fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[derive(serde::Deserialize)]
+struct UserLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    t: Option<f64>,
+    text: Option<String>,
+}
+
 fn repair_file(path: &Path, bad: usize) -> std::io::Result<()> {
     let bytes = std::fs::read(path)?;
     let mut aside = path.as_os_str().to_owned();
@@ -257,7 +269,7 @@ impl EventLog {
             return g.events.get(i).filter(|e| id(e) == want).cloned();
         }
         drop(g);
-        self.scan_disk(|ev| id(&ev) == want).into_iter().next()
+        self.scan_disk(|ev| id(ev) == want).into_iter().next()
     }
 
     /// Ids rise but may have gaps (a line lost to a full disk), so this searches rather than counts.
@@ -268,7 +280,82 @@ impl EventLog {
             return g.events.range(start..).cloned().collect();
         }
         drop(g);
-        self.scan_disk(|ev| id(&ev) > last)
+        self.scan_disk(|ev| id(ev) > last)
+    }
+
+    /// Streams events with id > `after` (and <= `upto` when given); `needle` prefilters raw disk lines before JSON parsing.
+    pub fn for_each_matching(&self, after: i64, upto: Option<i64>, needle: Option<&[u8]>, mut visit: impl FnMut(Value)) {
+        let g = self.inner.lock().unwrap();
+        if !g.has_older || g.events.front().is_some_and(|e| id(e) <= after) {
+            let start = g.events.partition_point(|e| id(e) <= after);
+            let cached: Vec<Event> =
+                g.events.range(start..).take_while(|e| upto.is_none_or(|u| id(e) <= u)).cloned().collect();
+            drop(g);
+            for ev in cached {
+                visit((*ev).clone());
+            }
+            return;
+        }
+        drop(g);
+        let Ok(file) = File::open(&self.path) else { return };
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+            if n == 0 {
+                break;
+            }
+            let trimmed = buf.trim_ascii();
+            if trimmed.is_empty() || needle.is_some_and(|n| !has_bytes(trimmed, n)) {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_slice::<Value>(trimmed) else { continue };
+            let eid = id(&ev);
+            if eid <= after {
+                continue;
+            }
+            if upto.is_some_and(|u| eid > u) {
+                break;
+            }
+            visit(ev);
+        }
+    }
+
+    /// Streams only `type == "user"` events (`t` and `text`) without materializing the rest of a worker log.
+    pub fn scan_user_events(&self) -> Vec<Value> {
+        let g = self.inner.lock().unwrap();
+        if !g.has_older {
+            return g
+                .events
+                .iter()
+                .filter(|e| e["type"] == "user")
+                .map(|e| json!({"type": "user", "t": e["t"], "text": e["text"]}))
+                .collect();
+        }
+        drop(g);
+        let Ok(file) = File::open(&self.path) else { return vec![] };
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        loop {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+            if n == 0 {
+                break;
+            }
+            let trimmed = buf.trim_ascii();
+            if trimmed.is_empty()
+                || (!has_bytes(trimmed, b"\"type\":\"user\"") && !has_bytes(trimmed, b"\"type\": \"user\""))
+            {
+                continue;
+            }
+            let Ok(u) = serde_json::from_slice::<UserLine>(trimmed) else { continue };
+            if u.kind.as_deref() == Some("user") {
+                out.push(json!({"type": "user", "t": u.t.unwrap_or(0.0), "text": u.text.unwrap_or_default()}));
+            }
+        }
+        out
     }
 
     /// Up to `limit` stored events before id `first` (the newest when None), oldest first: the page's scrollback.
@@ -513,6 +600,32 @@ mod tests {
         assert_eq!(cold.get(6).unwrap()["text"], "m6");
         assert_eq!(cold.after(4).len(), 2);
         assert_eq!(cold.before(None, 3).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![4, 5, 6]);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn streaming_scans_filter_without_loading_other_events() {
+        let (l, p) = log("stream");
+        l.add(json!({"type": "user", "text": "first"}));
+        l.add(json!({"type": "tool_result", "text": "contains \"type\":\"user\" in output"}));
+        l.add(json!({"type": "worker", "worker": "w1", "event": "done", "text": "big report"}));
+        l.add(json!({"type": "user", "text": "second"}));
+        let hot: Vec<String> = l.scan_user_events().iter().map(|e| e["text"].as_str().unwrap().into()).collect();
+        assert_eq!(hot, vec!["first", "second"]);
+        drop(l);
+
+        let cold = EventLog::open_cold(&p).unwrap();
+        let cold_users: Vec<String> =
+            cold.scan_user_events().iter().map(|e| e["text"].as_str().unwrap().into()).collect();
+        assert_eq!(cold_users, vec!["first", "second"]);
+
+        let mut workers = vec![];
+        cold.for_each_matching(0, Some(3), Some(b"\"worker\""), |e| {
+            if e["type"] == "worker" {
+                workers.push(id(&e));
+            }
+        });
+        assert_eq!(workers, vec![3]);
         std::fs::remove_file(&p).unwrap();
     }
 }
