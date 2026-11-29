@@ -75,6 +75,21 @@ def turn(sid: str, text: str) -> str:
     if cmd == "!think":
         say(sid, "Thinking it over.", "agent_thought_chunk")
         say(sid, "Done thinking.")
+    elif cmd == "!thinksteps":
+        for part in ["Checking ", "the files."]:
+            say(sid, part, "agent_thought_chunk")
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_t1", "title": "Run ls", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "ls"}})
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_t1", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "a.rs"}}]})
+        say(sid, "   \n  ", "agent_thought_chunk")
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_t2", "title": "Run pwd", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "pwd"}})
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_t2", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "/work"}}]})
+        for part in ["Wrapping ", "up."]:
+            say(sid, part, "agent_thought_chunk")
+        say(sid, "All set.")
     elif cmd == "!chunks":
         for part in ["one ", "two ", "three"]:
             say(sid, part)
