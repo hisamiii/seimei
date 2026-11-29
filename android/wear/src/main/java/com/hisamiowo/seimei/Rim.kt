@@ -47,7 +47,7 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
     val states = vm.agents().map { it.state }.sortedBy { listOf("ask", "work", "idle").indexOf(it) }.take(MAX_ARCS)
     val five = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
     val share = five?.optDouble("utilization", 0.0)?.toFloat()?.coerceIn(0f, 1f)
-    val pulse = if (states.firstOrNull() == "ask") {
+    val pulse = if (states.firstOrNull() == "ask" && !ambient()) {
         val run = rememberInfiniteTransition("rim")
         run.animateFloat(.25f, .8f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse), "pulse")
     } else null

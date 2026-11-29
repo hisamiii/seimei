@@ -51,6 +51,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.AmbientMode
+import androidx.wear.compose.foundation.LocalAmbientModeManager
 import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
 import androidx.wear.compose.foundation.rotary.rotaryScrollable
 import androidx.wear.compose.material3.ColorScheme
@@ -97,6 +99,10 @@ fun WearTheme(name: String, content: @Composable () -> Unit) {
         CompositionLocalProvider(LocalT provides t, LocalTokens provides t, content = content)
     }
 }
+
+/** True while the watch is in ambient mode, where nothing may animate. */
+@Composable
+fun ambient() = LocalAmbientModeManager.current?.currentAmbientMode is AmbientMode.Ambient
 
 /** A line of text in the watch's scale. */
 @Composable

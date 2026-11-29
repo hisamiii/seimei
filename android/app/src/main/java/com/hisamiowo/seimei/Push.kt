@@ -53,11 +53,11 @@ object Push {
     @Volatile
     var onChat = true
 
-    /** The fingerprint-unlocked session, while the app's process lives; null once it locks or the phone unpairs. */
+    /** The unlocked session, while the app's process lives; null once it locks or the phone unpairs. */
     @Volatile
     var live: Api? = null
 
-    /** When the app would ask for the fingerprint again (it left the screen LOCK_AFTER ago). */
+    /** When the app would lock again (it left the screen LOCK_AFTER ago). */
     @Volatile
     var lockAt = Long.MAX_VALUE
 

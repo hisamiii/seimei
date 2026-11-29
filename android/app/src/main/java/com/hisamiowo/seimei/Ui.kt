@@ -422,12 +422,14 @@ object CodeFormat : VisualTransformation {
 }
 
 /**
- * The lock screen, bottom-aligned: the seiman and "seimei", Use fingerprint, "or", then the password and Log in.
+ * The lock screen, bottom-aligned: the seiman and "seimei", the key's button (Use fingerprint), "or", then the password and Log in.
  * The password logs in as the web page does; the phone's key stays for the next time.
  */
 @Composable
 fun LockScreen(vm: Seimei, activity: Activity) {
-    LaunchedEffect(Unit) { vm.unlock(activity) }
+    val guard = remember { vm.prefs.keyGuard }
+    // A key that nothing guards unlocks at once, unless the user logged out by hand.
+    LaunchedEffect(Unit) { if (guard != KeyGuard.Open || !vm.loggedOut) vm.unlock(activity) }
     // Not rememberSaveable: the password never goes into saved state.
     var password by remember { mutableStateOf("") }
     val cs = MaterialTheme.colorScheme
@@ -443,9 +445,9 @@ fun LockScreen(vm: Seimei, activity: Activity) {
         }
         Text("seimei", fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Medium, letterSpacing = (-.56).sp)
         Button({ vm.unlock(activity) }, enabled = !vm.authBusy, modifier = Modifier.fillMaxWidth().height(56.dp), shape = CircleShape) {
-            Icon(Icons.fingerprint, null, Modifier.size(20.dp))
+            Icon(if (guard == KeyGuard.Fingerprint) Icons.fingerprint else Icons.lock, null, Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Use fingerprint", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(guard.button, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         }
         Text("or", fontSize = 12.sp, lineHeight = 16.sp, color = x.text3)
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

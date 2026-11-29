@@ -1,13 +1,16 @@
 package com.hisamiowo.seimei
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import android.hardware.biometrics.BiometricPrompt
 import android.os.CancellationSignal
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.security.GeneralSecurityException
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
@@ -27,10 +30,10 @@ class Prefs(ctx: Context) {
     var device: String?
         get() = p.getString("device", null)
         set(v) = p.edit().putString("device", v).apply()
-    /** Whether the device key needs the fingerprint (false only for debug test keys). */
-    var keyAuth: Boolean
-        get() = p.getBoolean("keyAuth", true)
-        set(v) = p.edit().putBoolean("keyAuth", v).apply()
+    /** What unlocks the device key. Pairings from before this setting kept a boolean: true for the fingerprint. */
+    var keyGuard: KeyGuard
+        get() = KeyGuard.of(p.getString("keyGuard", null), p.getBoolean("keyAuth", true))
+        set(v) = p.edit().putString("keyGuard", v.pref).remove("keyAuth").apply()
     /** The theme: one of THEMES. */
     var theme: String
         get() = p.getString("theme", null) ?: "catppuccin"
@@ -93,9 +96,38 @@ class Prefs(ctx: Context) {
 
 val b64url: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
 
+/** What unlocks the device key: the strongest way the phone has when it pairs. */
+enum class KeyGuard(val pref: String, val button: String, val invalidated: String) {
+    /** A fresh strong biometric for each signature: a stolen unlocked phone still cannot open seimei. */
+    Fingerprint("fingerprint", "Use fingerprint", "A fingerprint was added or removed on this phone, so it needs pairing again"),
+    /** The screen lock's PIN, pattern or password, entered at most SCREEN_LOCK_SECONDS before the signature. */
+    ScreenLock("screen", "Use screen lock", "The screen lock of this phone was removed, so it needs pairing again"),
+    /** Nothing: without a screen lock, whoever holds the device can use it anyway. The key still never leaves the keystore. */
+    Open("open", "Unlock", "The key of this phone is gone, so it needs pairing again");
+
+    companion object {
+        fun pick(strongBiometric: Boolean, screenLock: Boolean) = when {
+            strongBiometric -> Fingerprint
+            screenLock -> ScreenLock
+            else -> Open
+        }
+
+        fun of(pref: String?, legacyAuth: Boolean) = entries.firstOrNull { it.pref == pref } ?: if (legacyAuth) Fingerprint else Open
+    }
+}
+
+/** The guard a key made now would get. A screen lock is what the keystore needs for a key that asks for one. */
+fun keyGuard(ctx: Context): KeyGuard = KeyGuard.pick(
+    ctx.getSystemService(BiometricManager::class.java).canAuthenticate(BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS,
+    ctx.getSystemService(KeyguardManager::class.java).isDeviceSecure,
+)
+
+/** The screen lock prompt takes no CryptoObject here, so the key accepts a screen lock entered this many seconds before. */
+const val SCREEN_LOCK_SECONDS = 15
+
 /**
  * The phone's identity: an EC P-256 key in the Android keystore.
- * It never leaves the secure hardware, and each use needs a fresh fingerprint, so a stolen unlocked phone still cannot open seimei.
+ * It never leaves the secure hardware; its KeyGuard says what unlocks it.
  */
 object DeviceKey {
     private const val ALIAS = "seimei-device"
@@ -110,16 +142,23 @@ object DeviceKey {
     }
 
     /** Makes a new key and returns its public half (SPKI DER, base64url). */
-    fun create(fingerprint: Boolean): String {
+    fun create(guard: KeyGuard): String {
         delete()
         val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
             .setDigests(KeyProperties.DIGEST_SHA256)
             .apply {
-                if (fingerprint) {
-                    setUserAuthenticationRequired(true)
-                    setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
-                    setInvalidatedByBiometricEnrollment(true)
+                when (guard) {
+                    KeyGuard.Fingerprint -> {
+                        setUserAuthenticationRequired(true)
+                        setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                        setInvalidatedByBiometricEnrollment(true)
+                    }
+                    KeyGuard.ScreenLock -> {
+                        setUserAuthenticationRequired(true)
+                        setUserAuthenticationParameters(SCREEN_LOCK_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL)
+                    }
+                    KeyGuard.Open -> {}
                 }
             }
             .build()
@@ -128,7 +167,10 @@ object DeviceKey {
         return b64url.encodeToString(gen.generateKeyPair().public.encoded)
     }
 
-    /** A signer bound to the key. Throws KeyPermanentlyInvalidatedException after a new fingerprint was enrolled. */
+    /**
+     * A signer bound to the key. Throws KeyPermanentlyInvalidatedException after a new fingerprint or a removed screen lock.
+     * A ScreenLock key throws UserNotAuthenticatedException until the screen lock was entered.
+     */
     fun signer(): Signature = Signature.getInstance("SHA256withECDSA").apply {
         initSign(store().getKey(ALIAS, null) as PrivateKey)
     }
@@ -138,9 +180,6 @@ object DeviceKey {
         return b64url.encodeToString(signer.sign())
     }
 }
-
-fun canFingerprint(ctx: Context): Boolean =
-    ctx.getSystemService(BiometricManager::class.java).canAuthenticate(BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
 
 sealed interface Unlock {
     data class Ok(val signer: Signature) : Unlock
@@ -168,6 +207,39 @@ suspend fun fingerprint(activity: Activity, signer: Signature): Unlock = suspend
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 val s = result.cryptoObject?.signature
                 finish(if (s != null) Unlock.Ok(s) else Unlock.Failed("The fingerprint didn't unlock the key"))
+            }
+
+            override fun onAuthenticationError(code: Int, msg: CharSequence) {
+                val cancelled = code == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED || code == BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                finish(if (cancelled) Unlock.Cancelled else Unlock.Failed(msg.toString()))
+            }
+        })
+}
+
+/**
+ * Shows the screen lock prompt; a success lets the key sign for SCREEN_LOCK_SECONDS.
+ * The prompt has no Cancel button: Android does not allow one beside the screen lock, whose own screen has a back gesture.
+ */
+suspend fun screenLock(activity: Activity): Unlock = suspendCoroutine { cont ->
+    var done = false
+    fun finish(u: Unlock) {
+        if (!done) {
+            done = true
+            cont.resume(u)
+        }
+    }
+    val prompt = BiometricPrompt.Builder(activity)
+        .setTitle("Open seimei")
+        .setAllowedAuthenticators(DEVICE_CREDENTIAL)
+        .build()
+    prompt.authenticate(CancellationSignal(), activity.mainExecutor,
+        object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                finish(try {
+                    Unlock.Ok(DeviceKey.signer())
+                } catch (e: GeneralSecurityException) {
+                    Unlock.Failed("The screen lock didn't unlock the key")
+                })
             }
 
             override fun onAuthenticationError(code: Int, msg: CharSequence) {
