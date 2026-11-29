@@ -345,6 +345,7 @@ impl Asr {
 
     /// Fetch missing dictionaries, then rebuild the auto list between 2 and 6 at night, or once it is 30 h old.
     pub async fn nightly(self: Arc<Self>) {
+        let mut fetched = false;
         for (name, url) in vocab::DICS {
             let p = self.dir.join(name);
             if p.exists() {
@@ -354,15 +355,18 @@ impl Asr {
                 Ok(r) if r.status().is_success() => {
                     if let Ok(b) = r.bytes().await {
                         let part = p.with_extension("part");
-                        if std::fs::write(&part, &b).is_ok() {
-                            let _ = std::fs::rename(&part, &p);
+                        if std::fs::write(&part, &b).is_ok() && std::fs::rename(&part, &p).is_ok() {
+                            fetched = true;
                         }
                     }
                 }
                 _ => eprintln!("seimei: asr: could not fetch {url}; rare words wait for it"),
             }
         }
-        *self.dict.write().unwrap() = Arc::new(Dict::load(&self.dir));
+        if fetched {
+            *self.dict.write().unwrap() = Arc::new(Dict::load(&self.dir));
+            crate::util::trim_heap();
+        }
         loop {
             let auto = self.dir.join("words-auto.txt");
             let age = std::fs::metadata(&auto)

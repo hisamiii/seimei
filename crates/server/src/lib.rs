@@ -1253,7 +1253,9 @@ async fn audit(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> 
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
     let path = app.audit.clone();
     let calls = tokio::task::spawn_blocking(move || seimei_core::audit::tail(&path, limit)).await.unwrap_or_default();
-    ok(json!({"calls": calls}))
+    let resp = ok(json!({"calls": calls}));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn workers_all(State(app): Shared) -> Response {
