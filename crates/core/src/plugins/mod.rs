@@ -437,6 +437,17 @@ impl Plugins {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn root_holds(&self, who: &str, worker: Option<&str>, pid: u32) -> bool {
+        self.tokens
+            .lock()
+            .unwrap()
+            .values()
+            .find(|g| g.who == who && g.worker.as_deref() == worker)
+            .and_then(|g| g.root.as_ref())
+            .is_some_and(|r| r.holds(pid))
+    }
+
     /// Drop a session's token and abort any in-flight HTTP MCP calls made with it.
     pub fn forget(&self, who: &str, worker: Option<&str>) {
         let mut revoked = vec![];
