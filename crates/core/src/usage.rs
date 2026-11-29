@@ -14,6 +14,7 @@ use crate::agy::{self, QuotaPoll};
 use crate::cost::{Cost, Spend};
 use crate::events::EventLog;
 use crate::sessions::Own;
+use crate::usage_cache::AgyUsageCache;
 use crate::util::{append_line, local_time, now, read_json, save_json};
 use crate::workers::{Agent, harness};
 
@@ -115,6 +116,54 @@ impl Row {
     }
 }
 
+/// Antigravity quota polling and persistent transcript tally state.
+struct AgyState {
+    poll: OnceLock<QuotaPoll>,
+    last: tokio::sync::Mutex<f64>,
+    wake: Arc<Notify>,
+    tally: Mutex<AgyUsageCache>,
+}
+
+impl AgyState {
+    fn new(state: &Path) -> AgyState {
+        AgyState {
+            poll: OnceLock::new(),
+            last: tokio::sync::Mutex::new(0.0),
+            wake: Arc::new(Notify::new()),
+            tally: Mutex::new(AgyUsageCache::open(state.join("agy-usage-cache.json"))),
+        }
+    }
+
+    fn enable(&self, cfg: QuotaPoll) {
+        let _ = self.poll.set(cfg);
+    }
+
+    fn enabled(&self) -> bool {
+        self.poll.get().is_some()
+    }
+
+    fn nudge(&self) {
+        if self.enabled() {
+            self.wake.notify_one();
+        }
+    }
+
+    async fn fetch_if_due(&self, min_age: f64) -> Result<Option<(Map<String, Value>, String)>, String> {
+        let Some(cfg) = self.poll.get() else { return Ok(None) };
+        let mut last = self.last.lock().await;
+        if min_age > 0.0 && *last > 0.0 && now() - *last < min_age {
+            return Ok(None);
+        }
+        let res = agy::fetch_quota(cfg).await?;
+        *last = now();
+        Ok(Some(res))
+    }
+
+    fn today(&self, root: &Path, day: f64) -> Vec<(String, Spend)> {
+        self.tally.lock().unwrap().since(root, day)
+    }
+}
+
 /// usage.json: per harness, its windows as last read, the warnings given and the 5-hour history; and today's tokens per session.
 /// Each harness keeps its own windows: one harness's reading never replaces another's.
 pub struct Usage {
@@ -125,14 +174,7 @@ pub struct Usage {
     data: Mutex<Value>,
     /// The dispatcher's harness: the top-level windows older clients read are its own.
     primary: OnceLock<String>,
-    /// Antigravity quota polling configuration, when the active harness uses `agy`.
-    agy: OnceLock<QuotaPoll>,
-    /// Serializes `agy /usage` subprocess polls and holds the last successful fetch time.
-    agy_last: tokio::sync::Mutex<f64>,
-    /// Wakes the background quota poller after a turn finishes.
-    agy_wake: Arc<Notify>,
-    /// Today's tokens per Antigravity session, from its transcripts.
-    agy_tally: Mutex<agy::Tally>,
+    agy: AgyState,
 }
 
 impl Usage {
@@ -152,10 +194,7 @@ impl Usage {
             events,
             data: Mutex::new(data),
             primary: OnceLock::new(),
-            agy: OnceLock::new(),
-            agy_last: tokio::sync::Mutex::new(0.0),
-            agy_wake: Arc::new(Notify::new()),
-            agy_tally: Mutex::new(agy::Tally::default()),
+            agy: AgyState::new(state),
         }
     }
 
@@ -183,32 +222,24 @@ impl Usage {
 
     /// Enable Antigravity quota polling via `agy -p /usage --output-format json`.
     pub fn enable_agy(&self, cfg: QuotaPoll) {
-        let _ = self.agy.set(cfg);
+        self.agy.enable(cfg);
     }
 
-    /// Ask the Antigravity quota poller to refresh soon (debounced by `AGY_MIN_GAP`).
+    /// Ask any polled harness quota tracker to refresh soon (debounced by `AGY_MIN_GAP`).
     pub fn nudge(&self) {
-        if self.agy.get().is_some() {
-            self.agy_wake.notify_one();
-        }
+        self.agy.nudge();
     }
 
     /// Refresh Antigravity quota if configured and older than `min_age` seconds; returns whether a fresh reading landed.
     pub async fn refresh_agy(&self, min_age: f64) -> Result<bool, String> {
-        let Some(cfg) = self.agy.get() else { return Ok(false) };
-        let mut last = self.agy_last.lock().await;
-        if min_age > 0.0 && *last > 0.0 && now() - *last < min_age {
-            return Ok(false);
-        }
-        let (windows, status) = agy::fetch_quota(cfg).await?;
+        let Some((windows, status)) = self.agy.fetch_if_due(min_age).await? else { return Ok(false) };
         self.set_windows(agy::KIND, windows, &status, agy::KIND);
-        *last = now();
         Ok(true)
     }
 
     /// Background task: poll Antigravity quota on startup, periodically, and after turns end.
     pub async fn poll_loop(self: Arc<Self>) {
-        if self.agy.get().is_none() {
+        if !self.agy.enabled() {
             return;
         }
         if let Err(e) = self.refresh_agy(0.0).await {
@@ -217,7 +248,7 @@ impl Usage {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(AGY_POLL) => {}
-                _ = self.agy_wake.notified() => {}
+                _ = self.agy.wake.notified() => {}
             }
             if let Err(e) = self.refresh_agy(AGY_MIN_GAP).await {
                 eprintln!("seimei: usage: {e}");
@@ -449,6 +480,18 @@ impl Usage {
         self.changed(&mut d);
     }
 
+    /// Seed any harness-specific prompt-cache tracker when resuming a session.
+    pub fn on_session_resume(&self, harness: &str, session: &str) {
+        if harness == agy::KIND {
+            self.seed_agy_cache(None, session);
+        }
+    }
+
+    /// Return any harness-specific prompt-cache invalidation notices after a turn.
+    pub fn check_prompt_cache(&self, harness: &str, session: &str) -> Vec<String> {
+        if harness == agy::KIND { self.check_agy_cache(None, session) } else { vec![] }
+    }
+
     /// Seed the cache tracker for a resumed Antigravity session if not yet tracked, so historical steps do not spam.
     pub fn seed_agy_cache(&self, root: Option<&Path>, session: &str) {
         if session.is_empty() {
@@ -516,14 +559,24 @@ impl Usage {
     /// A harness with no transcripts here counts from the turns seimei saw. agy_root: Antigravity's data folder. Blocking: it reads files.
     fn today_rows(&self, cost: &Cost, agy_root: &Path, own: &Own) -> Vec<Row> {
         let day = crate::cost::day_start(now());
-        cost.refresh();
         let mut rows = vec![];
+        self.collect_builtin_today(cost, day, own, &mut rows);
+        self.collect_agy_today(agy_root, day, own, &mut rows);
+        self.collect_other_today(&mut rows);
+        rows.sort_by_key(|r| std::cmp::Reverse(r.spend.output));
+        rows
+    }
+
+    fn collect_builtin_today(&self, cost: &Cost, day: f64, own: &Own, rows: &mut Vec<Row>) {
+        cost.refresh();
         for (sid, s) in cost.sessions(day, f64::INFINITY) {
             let (name, who) = own.get(&sid).map_or_else(|| (session_name(cost, &sid, own), "yours"), |l| owner(l));
             rows.push(Row { harness: harness::KIND.into(), id: sid, name, who, usd: Some(s.usd), spend: s });
         }
-        let agy_rows = self.agy_tally.lock().unwrap().since(agy_root, day);
-        for (sid, s) in agy_rows {
+    }
+
+    fn collect_agy_today(&self, agy_root: &Path, day: f64, own: &Own, rows: &mut Vec<Row>) {
+        for (sid, s) in self.agy.today(agy_root, day) {
             let (name, who) = own.get(&sid).map_or_else(
                 || {
                     let short: String = sid.chars().take(8).collect();
@@ -537,6 +590,9 @@ impl Usage {
             );
             rows.push(Row { harness: agy::KIND.into(), id: sid, name, who, usd: None, spend: s });
         }
+    }
+
+    fn collect_other_today(&self, rows: &mut Vec<Row>) {
         let today = self.snapshot()["today"]["sessions"].clone();
         for (label, t) in today.as_object().into_iter().flatten() {
             let key = t["harness"].as_str().unwrap_or(harness::KIND);
@@ -555,8 +611,6 @@ impl Usage {
             let (name, who) = owner(label);
             rows.push(Row { harness: key.into(), id: String::new(), name, who, usd: None, spend });
         }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.spend.output));
-        rows
     }
 
     /// Today per harness and per session, for the Usage tab. own: seimei's sessions by id. Blocking: it reads files.
