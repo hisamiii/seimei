@@ -1,0 +1,136 @@
+package com.hisamiowo.seimei
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import org.json.JSONObject
+
+// The Search tab (api/search): what was said in the chat, the side threads and the shikigami, newest first; a hit opens where it was said.
+
+/** How long typing pauses before it searches. */
+private const val WAIT_MS = 250L
+
+@Composable
+fun SearchTab(vm: Seimei) {
+    val x = LocalExtra.current
+    val list = rememberLazyListState()
+    LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
+    LaunchedEffect(vm.searchQuery) {
+        val q = vm.searchQuery.trim()
+        if (q == vm.searched) return@LaunchedEffect
+        delay(WAIT_MS)
+        vm.search(q)
+    }
+    val days = vm.searchHits.groupBy { dayOf(it.optDouble("t")) }
+    LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
+        item("field") {
+            TextField(vm.searchQuery, { vm.searchQuery = it }, Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp), singleLine = true,
+                placeholder = { Text("Search") },
+                leadingIcon = { Icon(Icons.search, null, Modifier.size(20.dp)) },
+                trailingIcon = { if (vm.searchQuery.isNotEmpty()) IconButton({ vm.searchQuery = "" }) { Icon(Icons.close, "Clear the search", Modifier.size(18.dp)) } },
+                shape = RoundedCornerShape(24.dp), colors = fieldColors())
+        }
+        for ((day, hits) in days) {
+            item("d$day") { GroupTitle(dayLabel(hits.first().optDouble("t")), x.text3) }
+            itemsIndexed(hits, key = { _, h -> "h-${h.str("in")}-${h.str("log")}-${h.optLong("id")}" }) { i, h -> HitRow(h, i, hits.size) { vm.openHit(h) } }
+        }
+        if (vm.searchMore) item("more") {
+            Box(Modifier.fillMaxWidth().padding(top = 12.dp), contentAlignment = Alignment.Center) {
+                FilledTonalButton({ vm.search(vm.searched, more = true) }) { Text("Older matches") }
+            }
+        }
+        if (vm.searchHits.isEmpty()) item("none") {
+            val first = vm.searched.isEmpty()
+            Column(Modifier.fillMaxWidth().padding(start = 32.dp, end = 32.dp, top = 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(if (first) "Search your history" else "No matches", fontWeight = FontWeight.Medium, fontSize = 16.sp)
+                Text(if (first) "What you, seimei, the side threads and the shikigami said" else "Every word has to be in the message",
+                    Modifier.padding(top = 6.dp), fontSize = 14.sp, color = x.text3, textAlign = TextAlign.Center)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HitRow(h: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val x = LocalExtra.current
+    val where = h.str("in")
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 2.dp).heightIn(min = 64.dp).clip(segment(i, n)).background(cs.surfaceContainer).clickable(onClick = onClick)
+            .padding(start = 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+    ) {
+        Box(Modifier.size(44.dp).clip(CircleShape).background(if (where == "chat") cs.primaryContainer else cs.surfaceContainerHigh),
+            contentAlignment = Alignment.Center) {
+            if (where == "chat") Glyph(26.dp)
+            else Icon(if (where == "thread") Icons.thread else Icons.agents, null, Modifier.size(20.dp), tint = x.text2)
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (where == "chat") "seimei" else h.str("name"), Modifier.weight(1f, fill = false), fontSize = 16.sp, lineHeight = 24.sp,
+                    fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val tag = when (where) {
+                    "thread" -> "Side thread"
+                    "worker" -> "Shikigami"
+                    else -> if (h.str("lane") == "t") "Trajectory" else ""
+                }
+                if (tag.isNotEmpty()) Text(tag, Modifier.padding(start = 8.dp).clip(CircleShape).background(cs.surfaceContainerHigh)
+                    .padding(horizontal = 7.dp, vertical = 1.dp), fontSize = 11.sp, color = x.text2)
+                Spacer(Modifier.weight(1f))
+                Text(clock(h.optDouble("t")), Modifier.padding(start = 8.dp), fontSize = 12.sp, color = x.text3)
+            }
+            Text(snippet(h, cs.primary, cs.onSurface, x.text2), fontSize = 14.sp, lineHeight = 20.sp, color = x.text3, maxLines = 3,
+                overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/** A hit's words around its matches, the matches marked; the user's own words open with "You:". */
+private fun snippet(h: JSONObject, mark: Color, strong: Color, who: Color): AnnotatedString = buildAnnotatedString {
+    if (h.str("type") == "user" || (h.str("type") == "voice" && h.str("who") == "user")) {
+        withStyle(SpanStyle(color = who, fontWeight = FontWeight.Medium)) { append("You: ") }
+    }
+    val parts = h.optJSONArray("parts") ?: return@buildAnnotatedString
+    for (i in 0 until parts.length()) {
+        val p = parts.optString(i)
+        if (i % 2 == 1) withStyle(SpanStyle(background = mark.copy(alpha = 0.3f), color = strong)) { append(p) } else append(p)
+    }
+}

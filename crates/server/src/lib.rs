@@ -408,6 +408,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sw.js", get(service_worker))
         .route("/api/hello", get(hello))
         .route("/api/history", get(history))
+        .route("/api/search", get(search))
         .route("/api/stream", get(stream))
         .route("/api/auth/me", get(me))
         .route("/api/app", get(app_info))
@@ -926,6 +927,34 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let events: Vec<Cow<Value>> = events.iter().map(|e| app.sized(e)).collect();
     ok(json!({"events": events, "last": app.events.last_id(), "state": app.state(), "workers": app.workers()["list"],
               "threads": app.pool.thread_listing()}))
+}
+
+/// Hits per search page.
+const HITS: usize = 50;
+
+/// History search (docs/architecture.md): the chat, the side threads and the shikigami, newest first, paged by `before` (a time).
+async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
+    let before = match q.get("before").filter(|b| !b.is_empty()).map(|b| b.parse::<f64>()) {
+        None => None,
+        Some(Ok(b)) if b.is_finite() => Some(b),
+        Some(_) => return bad_request(),
+    };
+    let query = q.get("q").cloned().unwrap_or_default();
+    let (hits, more) = tokio::task::spawn_blocking(move || {
+        use seimei_core::search::{Log, search};
+        let all = usize::MAX;
+        let chat = Log { kind: "chat", id: String::new(), name: String::new(), events: app.events.before(None, all) };
+        let mut logs = vec![chat];
+        for (kind, ws) in [("thread", app.pool.threads()), ("worker", app.pool.all())] {
+            for w in ws {
+                logs.push(Log { kind, id: w.id.clone(), name: w.name(), events: w.log.before(None, all) });
+            }
+        }
+        search(&logs, &query, before, HITS)
+    })
+    .await
+    .unwrap_or_default();
+    ok(json!({"hits": hits, "more": more}))
 }
 
 fn sse(ev: &Value) -> Bytes {

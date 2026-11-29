@@ -114,6 +114,14 @@ Push goes to phones only while they are away, so the server holds pushes while t
 
 A browser turns on notifications in Settings, under Notifications. The page subscribes through the Push API, and `/sw.js` shows what comes while the page is closed or its tab is hidden. The subscription ends with the browser's login. Opening the page clears what it shows. A browser gets no take-backs, because it would show an empty notification.
 
+## Search
+
+Search, in the drawer, finds the messages in the chat, the side threads and the shikigami that hold every word of a query, in any case, newest first. It reads what was said: the user's and seimei's messages, voice turns, reports, notes and captions. Tool calls and their output stay out.
+
+`GET /api/search?q=` scans the logs the server already holds in memory, so there is no index to keep in step. A page holds 50 hits, and `before=<t>`, the last hit's time, gives the next. Each hit is `{in, log, name, id, t, type, lane, parts}`, where `in` is `chat`, `thread` or `worker` and `parts` alternate plain and matched text around the first match.
+
+A hit in the chat opens the chat at its message, loading earlier history until it is in. A hit in a side thread or a shikigami opens its page. The web page also scrolls to the message when it is among the 400 the page loads.
+
 ## Cards
 
 A card holds a tool call until the user answers it on the phone or the web. Cards come from three sources.
@@ -199,6 +207,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `plan.rs`: the `[models]` plan.
 - `style.rs`: the user's writing style, from `style.md` in the state folder.
 - `recall.rs`: what survives a compaction.
+- `search.rs`: the history search over the chat, side threads and shikigami.
 
 `crates/core/src` also holds the checks:
 
@@ -221,7 +230,7 @@ The binary, the server and the clients:
 
 - `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, and `adb.rs` the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
-- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
+- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic.
 
 ## Tests
