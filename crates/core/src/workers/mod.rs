@@ -1693,8 +1693,11 @@ impl Pool {
     pub fn new(state: &Path, mode: &str, about: &str, parts: Parts) -> std::io::Result<Arc<Pool>> {
         let dir = state.join("workers");
         let path = state.join("workers.json");
-        let logs = load_records(state, "workers")?;
-        let threads = load_records(state, "threads")?;
+        let archive = Archive::new(&state.join("archive.json"));
+        let logs = load_records(state, "workers", |r| crate::archive::ENDED.contains(&r.state.as_str()))?;
+        let threads = load_records(state, "threads", |r| {
+            crate::archive::ENDED.contains(&r.state.as_str()) || archive.thread(r)
+        })?;
         let pool = Arc::new_cyclic(|me: &Weak<Pool>| {
             let workers = logs.into_iter().map(|(rec, log)| Worker::new(rec, log, me.clone())).collect();
             let threads = threads.into_iter().map(|(rec, log)| Worker::new(rec, log, me.clone())).collect();
@@ -1702,7 +1705,7 @@ impl Pool {
                 me: me.clone(),
                 workers: Mutex::new(workers),
                 threads: Mutex::new(threads),
-                archive: Archive::new(&state.join("archive.json")),
+                archive,
                 aliases: Aliases::new(&state.join("aliases.json")),
                 mode: mode.into(),
                 about: about.into(),
@@ -2449,7 +2452,7 @@ impl Pool {
 }
 
 /// The records in <kind>.json with their logs in <kind>/; a record that does not parse is left out, its file kept as <kind>.json.bad.
-fn load_records(state: &Path, kind: &str) -> std::io::Result<Vec<(Record, EventLog)>> {
+fn load_records(state: &Path, kind: &str, cold: impl Fn(&Record) -> bool) -> std::io::Result<Vec<(Record, EventLog)>> {
     let dir = state.join(kind);
     std::fs::create_dir_all(&dir)?;
     let path = state.join(format!("{kind}.json"));
@@ -2467,11 +2470,7 @@ fn load_records(state: &Path, kind: &str) -> std::io::Result<Vec<(Record, EventL
         };
         if !rec.id.is_empty() {
             let log_path = dir.join(format!("{}.jsonl", rec.id));
-            let log = if crate::archive::ENDED.contains(&rec.state.as_str()) {
-                EventLog::open_cold(&log_path)?
-            } else {
-                EventLog::open(&log_path)?
-            };
+            let log = if cold(&rec) { EventLog::open_cold(&log_path)? } else { EventLog::open(&log_path)? };
             out.push((rec, log));
         }
     }

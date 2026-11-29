@@ -2,16 +2,20 @@
 //! Reads every transcript in the harness's folder (seimei, shikigami and the user's own sessions), counts each API message once by its id (resumed sessions repeat messages) and prices it with the harness's table.
 //! Other machines on the same account are not included.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use chrono::{Datelike, Local, TimeZone};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::util::{now, read_from};
+use crate::util::now;
 
 pub use crate::workers::harness::{PRICES, PRICES_CHECKED};
 use crate::workers::harness::{FAST, LONG};
@@ -19,6 +23,8 @@ use crate::workers::harness::{FAST, LONG};
 const US_ONLY: f64 = 1.1;
 const WEB_SEARCH: f64 = 10.0 / 1000.0;
 const RESCAN: f64 = 10.0;
+/// Messages older than this are folded into totals; day, week and recent 5-hour windows stay inside it.
+const RETAIN: f64 = 14.0 * 86400.0;
 
 /// What pricing and the totals read from one API message's usage record.
 #[derive(Clone, Default)]
@@ -131,26 +137,49 @@ impl Spend {
         self.cache_read += u.cache_read;
         self.cache_write += u.cache_write;
     }
+
+    fn merge(&mut self, other: &Spend) {
+        self.usd += other.usd;
+        self.calls += other.calls;
+        self.context += other.context;
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+    }
 }
 
 struct Message {
     t: f64,
-    model: String,
+    model: Arc<str>,
     tokens: Tokens,
-    session: String,
+    session: Arc<str>,
 }
 
 #[derive(Default)]
 struct Scan {
     /// Per transcript: (inode, bytes read).
     offsets: HashMap<PathBuf, (u64, u64)>,
-    /// By message id; the line with the most output wins, since streamed messages are written once per content block.
+    /// Recent messages by id; the line with the most output wins, since streamed messages are written once per content block.
     /// A subagent's calls count for its parent session.
     messages: HashMap<String, Message>,
+    /// Messages older than RETAIN, folded by price-row key (or raw model id) and by session id.
+    older_by_model: HashMap<Arc<str>, Spend>,
+    older_sessions: HashMap<Arc<str>, Spend>,
+    /// Hashed message ids already folded into older_*, so resumed sessions do not double-count them.
+    seen_older: HashSet<u64>,
+    /// Shared strings for model names and session ids.
+    interned: HashSet<Arc<str>>,
     /// Session titles (from /rename or the peer name) and folders, for sessions no longer running.
     titles: HashMap<String, String>,
     folders: HashMap<String, String>,
     scanned: f64,
+}
+
+fn hash_id(id: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish()
 }
 
 pub struct Cost {
@@ -178,30 +207,52 @@ impl Cost {
     /// Read what the transcripts gained since the last scan, at most every few seconds. Blocking: it reads files.
     pub fn refresh(&self) {
         let mut s = self.scan.lock().unwrap();
-        if now() - s.scanned < RESCAN {
+        let at = now();
+        if at - s.scanned < RESCAN {
             return;
         }
+        let cutoff = at - RETAIN;
         let mut files = vec![];
         jsonl_files(&self.root, &mut files);
+        let mut buf = Vec::new();
         for f in files {
             let Ok(meta) = std::fs::metadata(&f) else { continue };
             let (ino, mut off) = s.offsets.get(&f).copied().unwrap_or((meta.ino(), 0));
             if ino != meta.ino() || meta.len() < off {
                 off = 0;
             }
-            if meta.len() > off
-                && let Ok(data) = read_from(&f, off)
-            {
-                // Only whole lines; a line still being written is read next time.
-                let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            if meta.len() > off {
+                let old_file =
+                    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).is_some_and(|d| d.as_secs_f64() < cutoff);
                 let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                for line in data[..end].split(|&b| b == b'\n') {
-                    s.line(line, &stem);
+                if let Ok(mut file) = File::open(&f)
+                    && file.seek(SeekFrom::Start(off)).is_ok()
+                {
+                    let mut reader = BufReader::new(file);
+                    let mut local = old_file.then(HashMap::new);
+                    loop {
+                        buf.clear();
+                        let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+                        if n == 0 || !buf.ends_with(b"\n") {
+                            // Only whole lines; a line still being written is read next time.
+                            break;
+                        }
+                        off += n as u64;
+                        let line = buf[..n - 1].strip_suffix(b"\r").unwrap_or(&buf[..n - 1]);
+                        if let Some(map) = local.as_mut() {
+                            s.line_into(line, &stem, map);
+                        } else {
+                            s.line(line, &stem);
+                        }
+                    }
+                    if let Some(map) = local {
+                        s.merge_old_file(map, cutoff);
+                    }
                 }
-                off += end as u64;
             }
             s.offsets.insert(f, (meta.ino(), off));
         }
+        s.evict_older(cutoff);
         s.scanned = now();
     }
 
@@ -209,8 +260,13 @@ impl Cost {
     pub fn sessions(&self, start: f64, end: f64) -> HashMap<String, Spend> {
         let s = self.scan.lock().unwrap();
         let mut out: HashMap<String, Spend> = HashMap::new();
+        if start <= 0.0 && end.is_infinite() && end.is_sign_positive() {
+            for (sid, spend) in &s.older_sessions {
+                out.entry(sid.to_string()).or_default().merge(spend);
+            }
+        }
         for m in s.messages.values().filter(|m| start <= m.t && m.t < end) {
-            out.entry(m.session.clone()).or_default().add(cost(&m.model, &m.tokens).0, &m.tokens);
+            out.entry(m.session.to_string()).or_default().add(cost(&m.model, &m.tokens).0, &m.tokens);
         }
         out
     }
@@ -230,6 +286,21 @@ impl Cost {
         let periods = [("day", day), ("week", week), ("all", 0.0)];
         let mut out: Vec<(f64, u64, Map<String, Value>)> = vec![(0.0, 0, Map::new()); 3];
         let s = self.scan.lock().unwrap();
+        let bump = |row: &mut Value, k: &str, by: u64| row[k] = json!(row[k].as_u64().unwrap_or(0) + by);
+        for (model, spend) in &s.older_by_model {
+            let p = &mut out[2];
+            p.0 += spend.usd;
+            p.1 += spend.calls;
+            let row = p.2.entry(model.to_string()).or_insert_with(
+                || json!({"usd": 0.0, "messages": 0, "input": 0, "cache_write": 0, "cache_read": 0, "output": 0}),
+            );
+            row["usd"] = json!(row["usd"].as_f64().unwrap_or(0.0) + spend.usd);
+            bump(row, "messages", spend.calls);
+            bump(row, "input", spend.input);
+            bump(row, "output", spend.output);
+            bump(row, "cache_read", spend.cache_read);
+            bump(row, "cache_write", spend.cache_write);
+        }
         for m in s.messages.values() {
             let (usd, key) = cost(&m.model, &m.tokens);
             for (i, (_, start)) in periods.iter().enumerate() {
@@ -239,10 +310,9 @@ impl Cost {
                 let p = &mut out[i];
                 p.0 += usd;
                 p.1 += 1;
-                let row = p.2.entry(key.unwrap_or(&m.model)).or_insert_with(
+                let row = p.2.entry(key.unwrap_or(&m.model).to_string()).or_insert_with(
                     || json!({"usd": 0.0, "messages": 0, "input": 0, "cache_write": 0, "cache_read": 0, "output": 0}),
                 );
-                let bump = |row: &mut Value, k: &str, by: u64| row[k] = json!(row[k].as_u64().unwrap_or(0) + by);
                 row["usd"] = json!(row["usd"].as_f64().unwrap_or(0.0) + usd);
                 bump(row, "messages", 1);
                 bump(row, "input", m.tokens.input);
@@ -274,45 +344,208 @@ fn has(line: &[u8], what: &[u8]) -> bool {
 }
 
 impl Scan {
-    fn line(&mut self, line: &[u8], stem: &str) {
-        // Most of a transcript is tool output: parse only the lines that can count.
-        if !has(line, b"\"usage\"") && !has(line, b"\"custom-title\"") && !has(line, b"\"agent-name\"") {
+    fn intern(&mut self, s: &str) -> Arc<str> {
+        if let Some(existing) = self.interned.get(s) {
+            return existing.clone();
+        }
+        let a: Arc<str> = Arc::from(s);
+        self.interned.insert(a.clone());
+        a
+    }
+
+    fn fold(&mut self, id: &str, m: &Message) {
+        if !self.seen_older.insert(hash_id(id)) {
             return;
         }
-        let Ok(d) = serde_json::from_slice::<Value>(line) else { return };
-        let sid = d["sessionId"].as_str().unwrap_or(stem).to_string();
+        let (usd, key) = cost(&m.model, &m.tokens);
+        let model_key = match key {
+            Some(k) => self.intern(k),
+            None => m.model.clone(),
+        };
+        self.older_by_model.entry(model_key).or_default().add(usd, &m.tokens);
+        self.older_sessions.entry(m.session.clone()).or_default().add(usd, &m.tokens);
+    }
+
+    fn merge_old_file(&mut self, local: HashMap<String, Message>, cutoff: f64) {
+        for (id, m) in local {
+            if m.t >= cutoff {
+                if self.seen_older.contains(&hash_id(&id)) {
+                    continue;
+                }
+                if self.messages.get(&id).is_some_and(|o| o.tokens.output >= m.tokens.output) {
+                    continue;
+                }
+                self.messages.insert(id, m);
+            } else if !self.messages.contains_key(&id) {
+                self.fold(&id, &m);
+            }
+        }
+    }
+
+    fn evict_older(&mut self, cutoff: f64) {
+        let old_ids: Vec<String> = self.messages.iter().filter(|(_, m)| m.t < cutoff).map(|(k, _)| k.clone()).collect();
+        for id in old_ids {
+            if let Some(m) = self.messages.remove(&id) {
+                self.fold(&id, &m);
+            }
+        }
+    }
+
+    fn parse_line(&mut self, line: &[u8], stem: &str) -> Option<(String, Message)> {
+        // Most of a transcript is tool output: parse only the lines that can count.
+        if !has(line, b"\"usage\"") && !has(line, b"\"custom-title\"") && !has(line, b"\"agent-name\"") {
+            return None;
+        }
+        let Ok(d) = serde_json::from_slice::<Value>(line) else { return None };
+        let sid = d["sessionId"].as_str().unwrap_or(stem);
         if matches!(d["type"].as_str(), Some("custom-title" | "agent-name")) {
             if let Some(t) =
                 [&d["customTitle"], &d["agentName"]].iter().find_map(|v| v.as_str().filter(|t| !t.is_empty()))
             {
-                self.titles.insert(sid, t.to_string());
+                self.titles.insert(sid.to_string(), t.to_string());
             }
-            return;
+            return None;
         }
         let m = &d["message"];
         let (Some(id), Some(u)) =
             (m["id"].as_str().filter(|i| !i.is_empty()), m.get("usage").filter(|u| u.is_object()))
         else {
-            return;
+            return None;
         };
         let model = m["model"].as_str().unwrap_or("");
         if model.starts_with('<') {
-            return;
+            return None;
         }
         let tokens = Tokens::from_json(u);
-        let old = self.messages.get(id);
-        if old.is_some_and(|o| o.tokens.output >= tokens.output) {
-            return;
-        }
         let t = d["timestamp"]
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.timestamp_millis() as f64 / 1000.0)
-            .or(old.map(|o| o.t))
             .unwrap_or(0.0);
         if let Some(cwd) = d["cwd"].as_str().filter(|c| !c.is_empty()) {
-            self.folders.entry(sid.clone()).or_insert_with(|| cwd.to_string());
+            self.folders.entry(sid.to_string()).or_insert_with(|| cwd.to_string());
         }
-        self.messages.insert(id.to_string(), Message { t, model: model.to_string(), tokens, session: sid });
+        let model = self.intern(model);
+        let session = self.intern(sid);
+        Some((id.to_string(), Message { t, model, tokens, session }))
+    }
+
+    fn line(&mut self, line: &[u8], stem: &str) {
+        let Some((id, mut msg)) = self.parse_line(line, stem) else { return };
+        if self.seen_older.contains(&hash_id(&id)) {
+            return;
+        }
+        let old = self.messages.get(&id);
+        if old.is_some_and(|o| o.tokens.output >= msg.tokens.output) {
+            return;
+        }
+        if msg.t == 0.0
+            && let Some(o) = old
+        {
+            msg.t = o.t;
+        }
+        self.messages.insert(id, msg);
+    }
+
+    fn line_into(&mut self, line: &[u8], stem: &str, target: &mut HashMap<String, Message>) {
+        let Some((id, mut msg)) = self.parse_line(line, stem) else { return };
+        let old = target.get(&id);
+        if old.is_some_and(|o| o.tokens.output >= msg.tokens.output) {
+            return;
+        }
+        if msg.t == 0.0
+            && let Some(o) = old
+        {
+            msg.t = o.t;
+        }
+        target.insert(id, msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn ts(secs: f64) -> String {
+        chrono::DateTime::from_timestamp(secs as i64, 0).unwrap().to_rfc3339()
+    }
+
+    fn msg_line(id: &str, session: &str, model: &str, input: u64, output: u64, t: f64) -> String {
+        json!({
+            "sessionId": session,
+            "timestamp": ts(t),
+            "message": {
+                "id": id,
+                "model": model,
+                "usage": {
+                    "input_tokens": input,
+                    "output_tokens": output,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn rollup_matches_full_and_dedupes_across_old_and_recent() {
+        let dir = std::env::temp_dir().join(format!("seimei-cost-test-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = now();
+        let old_t = at - 30.0 * 86400.0;
+        let recent_t = at - 60.0;
+        let model = PRICES[0].0;
+
+        // Old transcript with streamed chunks (same id, larger output wins) and a second old message.
+        let old_path = dir.join("old.jsonl");
+        let mut f = File::create(&old_path).unwrap();
+        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 10, old_t)).unwrap();
+        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 200, old_t)).unwrap();
+        writeln!(f, "{}", msg_line("m-old-2", "s-old", model, 500, 100, old_t)).unwrap();
+        drop(f);
+
+        // Recent transcript repeats m-old-1 (resumed session) and adds a new recent message.
+        let recent_path = dir.join("recent.jsonl");
+        let mut f = File::create(&recent_path).unwrap();
+        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 200, old_t)).unwrap();
+        writeln!(f, "{}", msg_line("m-new-1", "s-new", model, 2000, 300, recent_t)).unwrap();
+        drop(f);
+
+        let c = Cost::new(&dir);
+        c.refresh();
+
+        // Only the recent message stays in Scan.messages; old messages are folded.
+        {
+            let s = c.scan.lock().unwrap();
+            assert_eq!(s.messages.len(), 1);
+            assert!(s.messages.contains_key("m-new-1"));
+            assert_eq!(s.seen_older.len(), 2);
+        }
+
+        // Summary: day/week have only m-new-1; all has m-old-1 (200 out), m-old-2 (100 out), m-new-1 (300 out).
+        let sum = c.summary(None);
+        assert_eq!(sum["day"]["messages"], 1);
+        assert_eq!(sum["day"]["models"][model]["output"], 300);
+        assert_eq!(sum["week"]["messages"], 1);
+        assert_eq!(sum["all"]["messages"], 3);
+        assert_eq!(sum["all"]["models"][model]["input"], 3500);
+        assert_eq!(sum["all"]["models"][model]["output"], 600);
+
+        // Windowed sessions returns only recent; all-time sessions includes both old and recent.
+        let win = c.sessions(at - 3600.0, f64::INFINITY);
+        assert_eq!(win.len(), 1);
+        assert_eq!(win["s-new"].calls, 1);
+        assert_eq!(win["s-new"].output, 300);
+
+        let all = c.sessions(0.0, f64::INFINITY);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all["s-old"].calls, 2);
+        assert_eq!(all["s-old"].output, 300);
+        assert_eq!(all["s-new"].calls, 1);
+        assert_eq!(all["s-new"].output, 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
