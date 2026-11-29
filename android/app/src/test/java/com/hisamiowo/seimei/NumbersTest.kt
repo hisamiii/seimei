@@ -5,10 +5,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NumbersTest {
-    @Test fun pctFormatsWholeNumbers() {
+    @Test fun pctFormatsWholeAndFractionalNumbers() {
         assertEquals("0%", pct(0.0))
+        assertEquals("0%", pct(-0.05))
+        assertEquals("0%", pct(0.00001))
+        assertEquals("0.4%", pct(0.004))
+        assertEquals("0.45%", pct(0.0045))
+        assertEquals("1.5%", pct(0.015))
+        assertEquals("10%", pct(0.10))
+        assertEquals("13.7%", pct(0.137))
+        assertEquals("18%", pct(0.18))
         assertEquals("42%", pct(0.42))
-        assertEquals("43%", pct(0.426))
+        assertEquals("42.6%", pct(0.426))
         assertEquals("100%", pct(1.0))
     }
 

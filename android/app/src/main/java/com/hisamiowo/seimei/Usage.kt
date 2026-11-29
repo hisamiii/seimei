@@ -103,15 +103,6 @@ private fun errorTextColor(): Color {
     return mix(tk.error, tk.onErrorContainer, 0.55f)
 }
 
-private fun usagePct(u: Double): String {
-    val p = max(0.0, u * 100.0)
-    return when {
-        p < 0.05 -> "0%"
-        p < 10.0 -> "%.1f%%".format(Locale.US, p)
-        else -> "${p.roundToInt()}%"
-    }
-}
-
 private fun fmtTok(n: Long): String = when {
     n >= 1_000_000_000L -> {
         val v = n / 1e9
@@ -567,7 +558,7 @@ private fun QuotaSection(
                                             for ((wk, wv) in pool.windows) {
                                                 val lbl = cardWindowLabel(wk, wv, pool.name).lowercase(Locale.US)
                                                 Text(
-                                                    "${usagePct(wv.optDouble("utilization", 0.0))} $lbl",
+                                                    "${pct(wv.optDouble("utilization", 0.0))} $lbl",
                                                     fontSize = 12.sp,
                                                     lineHeight = 16.sp,
                                                     color = tk.text3,
@@ -705,7 +696,7 @@ private fun QuotaCardBody(label: String, w: JSONObject, spanSec: Double, compact
         }
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                usagePct(used),
+                pct(used),
                 fontSize = if (compact) 28.sp else 36.sp,
                 lineHeight = if (compact) 36.sp else 44.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -1273,7 +1264,7 @@ private fun ApiEquivalentSection(
                 val footLeft = when {
                     wkUtil == null -> "${fmtTok(outTok)} out, ${fmtTok(inTok)} in"
                     canProj -> "~${usd(y.optDouble("per_pct"))} per 1%"
-                    else -> "${usagePct(wkUtil)} of weekly"
+                    else -> "${pct(wkUtil)} of weekly"
                 }
                 val modelSplit = if (expandable && !isOpen) {
                     val denom = if (wkUsd > 0.0) wkUsd else 1.0

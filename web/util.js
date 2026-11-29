@@ -155,7 +155,7 @@ export function duration(sec) {
   return `${Math.round(m / 1440)}d`;
 }
 
-export const fmtPct = (u) => `${Math.round(Number(u || 0) * 100)}%`;
+export const fmtPct = (u) => `${Number(Math.max(0, Number(u || 0) * 100).toFixed(2))}%`;
 
 const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', default: 'Default' };
 export const humanEffort = (v) => EFFORT_LABELS[v] || (v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Default');

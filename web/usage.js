@@ -1,5 +1,5 @@
 // The Usage tab: harness picker, pool-grouped quota, unified sessions, API-equivalent yield, and cache telemetry.
-import { $, S, hooks, el, svg, clock, getJSON, home, wearShape, ICON } from './util.js';
+import { $, S, hooks, el, svg, clock, fmtPct, getJSON, home, wearShape, ICON } from './util.js';
 import { nav } from './drawer.js';
 
 const page = $('usage');
@@ -18,12 +18,7 @@ const PATH_OPEN = 'M5 12h14M13 6l6 6-6 6';
 // Usage stays neutral until 80% warn and 90% error.
 export const tone = (u) => (u >= 0.9 ? 'bad' : u >= 0.8 ? 'warn' : 'ok');
 
-// Whole percentages at >=10% and 0%, one decimal below 10%.
-export const fmtPct = (u) => {
-  const p = Math.max(0, Number(u || 0) * 100);
-  if (p < 0.05) return '0%';
-  return p < 10 ? `${p.toFixed(1)}%` : `${Math.round(p)}%`;
-};
+export { fmtPct };
 
 const usd = (n) => {
   const v = Number(n || 0);
