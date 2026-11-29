@@ -96,6 +96,10 @@
        "bypassPermissions"
       ],
       "description": "its permission mode; default: the one set in config. Only the same or stricter (plan first, or only what's allowed)."
+     },
+     "worktree": {
+      "type": "string",
+      "description": "a branch name, like feat/foo: it works in a git worktree of its own on that branch (made from the HEAD of cwd's checkout when new), so it never shares a checkout. For code changes while another writer works in the same repo."
      }
     },
     "required": [
@@ -136,7 +140,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Read a shikigami's recent messages and tool calls.",
+   "description": "Read a shikigami's recent messages and tool calls, each message cut at 1500 characters. full: true gives its last message whole instead (up to 32000 characters), like a long report.",
    "inputSchema": {
     "properties": {
      "worker": {
@@ -146,6 +150,11 @@
      "count": {
       "type": "integer",
       "default": 30
+     },
+     "full": {
+      "type": "boolean",
+      "default": false,
+      "description": "only its last message, whole"
      }
     },
     "required": [
@@ -199,6 +208,34 @@
     "type": "object"
    },
    "name": "stop"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Archive a shikigami that has ended (done, failed, stopped or interrupted), as the user's Archive action does: it leaves the list, and a later message still brings it back. remove_worktree: true also removes the folder of the worktree summon made for it; its branch and commits stay. A worktree with changes not committed is kept unless force: true.",
+   "inputSchema": {
+    "properties": {
+     "worker": {
+      "type": "string",
+      "description": "id or name"
+     },
+     "remove_worktree": {
+      "type": "boolean",
+      "default": false
+     },
+     "force": {
+      "type": "boolean",
+      "default": false,
+      "description": "with remove_worktree: drop its changes not committed too"
+     }
+    },
+    "required": [
+     "worker"
+    ],
+    "type": "object"
+   },
+   "name": "archive"
   },
   {
    "_meta": {
@@ -564,7 +601,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Watch rules: ping the user when something happens, or wake yourself later, without waiting for it. action add (trigger, target, title, body, level, key, reply, hours, repeat, note, every, session, message), list, or remove (id). Triggers: shikigami_done: a shikigami (target: its name, or * for any) finishes its task; shikigami_failed: a shikigami fails; shikigami_asks: a shikigami asks a question; shikigami_ends: a shikigami ends in any way: done, failed, stopped, interrupted; session_asks: one of the user's sessions (target: its name, or *) asks a question or waits on a prompt; session_idle: a session finishes its turn (busy -> idle); command_exits: seimei runs target as a shell command, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it); time: wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given; after_reboot: wakes you after the machine reboots, with what ran before (session and message: resume a session of the user's they approved the reboot for). {name} and {detail} in title/body are filled in. A ping rule fires once unless repeat, expires after hours (default 24, max 168), and you hear when it fires or expires. command_exits, time and after_reboot start a turn of yours with note instead, and ping the user only when given a title; only after_reboot expires.",
+   "description": "Watch rules: ping the user when something happens, or wake yourself later, without waiting for it. action add (trigger, target, title, body, level, key, reply, hours, repeat, note, every, session, message), list, or remove (id). Triggers: shikigami_done: a shikigami (target: its name, or * for any) finishes its task; shikigami_failed: a shikigami fails; shikigami_asks: a shikigami asks a question; shikigami_ends: a shikigami ends in any way: done, failed, stopped, interrupted; shikigami_all_done: every shikigami in target (names or ids, comma-separated) has ended in any way, counting those that ended before the rule, and it fires once; session_asks: one of the user's sessions (target: its name, or *) asks a question or waits on a prompt; session_idle: a session finishes its turn (busy -> idle); command_exits: seimei runs target as a shell command, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it); time: wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given; after_reboot: wakes you after the machine reboots, with what ran before (session and message: resume a session of the user's they approved the reboot for). {name} and {detail} in title/body are filled in. A ping rule fires once unless repeat, expires after hours (default 24, max 168), and you hear when it fires or expires. command_exits, time, after_reboot and shikigami_all_done start a turn of yours with note instead, and ping the user only when given a title; of those only after_reboot and shikigami_all_done expire.",
    "inputSchema": {
     "properties": {
      "action": {
@@ -582,6 +619,7 @@
        "shikigami_failed",
        "shikigami_asks",
        "shikigami_ends",
+       "shikigami_all_done",
        "session_asks",
        "session_idle",
        "command_exits",
@@ -591,7 +629,7 @@
      },
      "target": {
       "type": "string",
-      "description": "shikigami or session name, * for any; the shell command for command_exits; when for time"
+      "description": "shikigami or session name, * for any; names or ids, comma-separated, for shikigami_all_done; the shell command for command_exits; when for time"
      },
      "title": {
       "type": "string",
@@ -627,7 +665,7 @@
      },
      "note": {
       "type": "string",
-      "description": "command_exits, time, after_reboot: what you want to hear when it fires, like what to do next"
+      "description": "command_exits, time, after_reboot, shikigami_all_done: what you want to hear when it fires, like what to do next"
      },
      "every": {
       "type": "string",

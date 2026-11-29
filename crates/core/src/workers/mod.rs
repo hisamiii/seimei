@@ -43,11 +43,13 @@ use crate::util::{as_text, chars, far, hex, now, random_bytes, read_state, save_
 mod acp_session;
 pub mod claude; // lint: allow scoped-name
 mod thread;
+pub mod worktree;
 pub(crate) use acp_session::acp_servers;
 pub use acp_session::{Mode, acp_mode, shaped};
 pub use claude as harness; // lint: allow scoped-name
 use harness::transcript;
 pub use thread::{NewThread, Quote, THREAD_AUTO, THREAD_TOOLS, Thread, split_title, thread_name};
+pub use worktree::Worktree;
 
 const PROMPT: &str = "\
 # You are a shikigami
@@ -202,7 +204,11 @@ fn brief_of(r: &Record) -> Value {
         Some(cap) if used > 0.0 => json!((100.0 * used / cap).round()),
         _ => b["context"].clone(),
     };
-    let project = if b["project"].is_string() { b["project"].clone() } else { json!(project_of(&format!("{cwd}/x"))) };
+    let project = if b["project"].is_string() {
+        b["project"].clone()
+    } else {
+        json!(project_of(&format!("{}/x", r.project_dir())))
+    };
     json!({"project": project, "context": context, "effort_now": b["effort"]})
 }
 
@@ -293,6 +299,8 @@ pub struct Record {
     pub released: Option<Released>,
     /// The name of the user's session it was adopted from.
     pub adopted: Option<String>,
+    /// The git worktree summon made for it; cwd is in it.
+    pub worktree: Option<Worktree>,
     /// A side thread's own fields; None for a shikigami.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<Thread>,
@@ -327,6 +335,11 @@ pub struct Released {
 }
 
 impl Record {
+    /// The folder its project is named from: the checkout its worktree came from, else its cwd.
+    pub fn project_dir(&self) -> &str {
+        self.worktree.as_ref().map_or(&self.cwd, |t| &t.repo)
+    }
+
     /// A record from workers.json, where null stands for unset.
     pub fn parse(mut v: Value) -> serde_json::Result<Record> {
         if let Some(o) = v.as_object_mut() {
@@ -477,6 +490,12 @@ impl Worker {
         let subagents = if r.subagents.is_empty() { &crate::plan::get().quick } else { &r.subagents };
         let mut text =
             PROMPT.replace("{name}", &r.name).replace("{subagents}", subagents).replace("{about}", &pool.about);
+        if let Some(t) = r.worktree.as_ref().filter(|t| !t.removed) {
+            text += &format!(
+                "You work in a git worktree of your own, {}, on branch {} of {}: commit your work there, on that branch.\n",
+                t.path, t.branch, t.repo
+            );
+        }
         let notes = pool.plugins.worker_notes();
         if !notes.is_empty() {
             text += &format!("{notes}\n");
@@ -1508,6 +1527,8 @@ pub struct Summon {
     pub mode: Option<String>,
     /// The default harness (None) or acp:<agent>, an agent from config [agents].
     pub harness: Option<String>,
+    /// A branch: it works in a git worktree of its own on it, made from cwd's checkout.
+    pub worktree: Option<String>,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -1793,7 +1814,7 @@ impl Pool {
             "effort": r.effort, "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
             "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "started": r.started,
-            "archived": self.archive.worker(r)});
+            "archived": self.archive.worker(r), "worktree": r.worktree});
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
             out["now"] = json!({"id": id, "title": title});
@@ -1839,6 +1860,39 @@ impl Pool {
         self.archive.set(&format!("w:{}", w.id), on)?;
         self.events.flash(self.listing());
         Ok(())
+    }
+
+    /// Removes the folder of an ended shikigami's worktree, and says what it did; its branch stays.
+    /// Changes not committed there keep it unless `force`: removing them cannot be undone.
+    pub async fn remove_worktree(&self, w: &Worker, force: bool) -> Result<String, String> {
+        let name = w.name();
+        let Some(wt) = w.rec().worktree else { return Err(format!("{name} has no worktree of its own")) };
+        if wt.removed {
+            return Ok(format!("its worktree {} was removed already", wt.path));
+        }
+        if !crate::archive::ENDED.contains(&w.state().as_str()) {
+            return Err(format!("{name} is {}: its worktree is in use", w.state()));
+        }
+        if !force && Path::new(&wt.path).exists() {
+            let dirty = worktree::changes(&wt).await?;
+            if !dirty.is_empty() {
+                let shown: Vec<&str> = dirty.iter().take(5).map(String::as_str).collect();
+                let more = if dirty.len() > 5 { format!(" and {} more", dirty.len() - 5) } else { String::new() };
+                return Err(format!(
+                    "{} has changes not committed ({}{more}); commit them, or pass force to drop them",
+                    wt.path,
+                    shown.join(", ")
+                ));
+            }
+        }
+        worktree::remove(&wt, force).await?;
+        w.edit(|r| {
+            if let Some(t) = r.worktree.as_mut() {
+                t.removed = true;
+            }
+        });
+        self.changed();
+        Ok(format!("removed its worktree {}; the branch {} stays in {}", wt.path, wt.branch, wt.repo))
     }
 
     /// Auto-archiving needs no event: tell the pages when a shikigami's 12 hours or a thread's 24 run out.
@@ -1990,7 +2044,7 @@ impl Pool {
     /// Its task on the board: the one seimei named, or a new one (project from its folder unless given).
     fn file(&self, w: &Worker, title: &str, project: Option<&str>, link: Option<&str>) -> Result<(), String> {
         let r = w.rec();
-        let cwd = &r.cwd;
+        let cwd = r.project_dir();
         let project = project.map(String::from).or_else(|| project_of(&format!("{cwd}/x"))).unwrap_or_else(|| {
             if Path::new(&cwd) == home() {
                 "home".into()
@@ -2072,7 +2126,15 @@ impl Pool {
             (None, _) => s.model.clone(),
         };
         let subagents = if s.subagents.is_empty() { crate::plan::get().quick.clone() } else { s.subagents.clone() };
-        let cwd = path.display().to_string();
+        let id = hex(&random_bytes(4));
+        let (cwd, tree) = match s.worktree.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            Some(branch) => {
+                let at = self.state.join("worktrees").join(format!("{id}-{name}"));
+                let (wt, inner) = worktree::add(&path, branch, &at).await?;
+                (inner.display().to_string(), Some(wt))
+            }
+            None => (path.display().to_string(), None),
+        };
         let mut tools: Vec<String> = vec![];
         for t in &s.tools {
             if !tools.contains(t) {
@@ -2080,7 +2142,7 @@ impl Pool {
             }
         }
         let rec = Record {
-            id: hex(&random_bytes(4)),
+            id,
             name: name.clone(),
             task: s.task.clone(),
             cwd: cwd.clone(),
@@ -2095,14 +2157,24 @@ impl Pool {
             mode: s.mode.clone(),
             harness: harness.map(String::from),
             tools,
+            worktree: tree.clone(),
             ..Record::default()
         };
-        let w = self.add_worker(rec.clone())?;
+        // Never started: no record and no new worktree stay behind.
+        let undo = async |e: String| {
+            if let Some(wt) = &tree {
+                let _ = worktree::remove(wt, true).await;
+            }
+            Err(e)
+        };
+        let w = match self.add_worker(rec.clone()) {
+            Ok(w) => w,
+            Err(e) => return undo(e).await,
+        };
         if let Err(e) = self.file(&w, &title_of(&s.task, &name), s.project.as_deref(), s.link.as_deref()) {
-            // Never started: no record stays behind.
             self.workers.lock().unwrap().retain(|x| x.id != w.id);
             let _ = std::fs::remove_file(self.dir.join(format!("{}.jsonl", w.id)));
-            return Err(e);
+            return undo(e).await;
         }
         self.summoned(&w, &s.task);
         if let Err(e) = w.send(&s.task, None, vec![]).await {

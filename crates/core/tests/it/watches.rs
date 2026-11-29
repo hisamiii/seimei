@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use seimei_core::events::EventLog;
 use seimei_core::push::{Fcm, Push, WebPush};
-use seimei_core::watches::{NewRule, Watches};
+use seimei_core::watches::{NewRule, TRIGGERS, Watches};
 use serde_json::{Value, json};
 
 #[test]
@@ -55,6 +55,7 @@ fn watch_cases() {
                 every: s("every"),
                 session: a["session"].clone(),
                 by: s("by"),
+                shikigami: vec![],
             };
             match w.add(rule) {
                 Ok(r) => {
@@ -178,4 +179,106 @@ fn a_command_outlives_a_restart_and_remove_stops_it() {
     assert!(gone(pid) && sleeper.iter().all(|p| gone(*p)), "{pid} {sleeper:?}");
     assert!(w.rules().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// shikigami_all_done fires once, when every listed shikigami has ended: those that ended before the rule count, and one that runs again is waited for.
+#[test]
+fn all_done_fires_once_when_every_listed_shikigami_ended() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _rt = rt.enter();
+    let dir = std::env::temp_dir().join(format!("seimei-alldone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let told = Arc::new(Mutex::new(Vec::<String>::new()));
+    let t = told.clone();
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    let them = |states: &[(&str, &str, &str)]| -> Vec<(String, String, String)> {
+        states.iter().map(|(i, n, s)| (i.to_string(), n.to_string(), s.to_string())).collect()
+    };
+    let rule = |shikigami, note: &str, title: &str| NewRule {
+        trigger: "shikigami_all_done".into(),
+        target: "ignored".into(),
+        note: note.into(),
+        title: title.into(),
+        level: "normal".into(),
+        hours: 24.0,
+        shikigami,
+        ..Default::default()
+    };
+    let list = |rows: &[(&str, &str, &str)]| {
+        let rows: Vec<Value> = rows.iter().map(|(i, n, s)| json!({"id": i, "name": n, "state": s})).collect();
+        json!({"type": "workers", "list": rows})
+    };
+    let said = || std::mem::take(&mut *told.lock().unwrap());
+
+    // It needs names, and a note or a title.
+    let e = w.add(rule(vec![], "n", "")).unwrap_err();
+    assert!(e.contains("names or ids in target"), "{e}");
+    let e = w.add(rule(them(&[("i1", "alpha", "running")]), "", "")).unwrap_err();
+    assert!(e.contains("a note for you, or a title"), "{e}");
+
+    // beta ended before the rule; alpha and gamma still run.
+    let r = w
+        .add(rule(them(&[("i1", "alpha", "running"), ("i2", "beta", "done"), ("i3", "gamma", "asking")]), "merge", ""))
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    assert_eq!((r["target"].as_str(), r.get("fired")), (Some("alpha,beta,gamma"), None));
+    let line = w.listing();
+    assert!(line.contains("shikigami_all_done alpha,beta,gamma, waiting on alpha (running), gamma (asking)"), "{line}");
+    assert!(line.contains("note: merge"), "{line}");
+
+    // alpha fails and gamma is stopped, beta runs again meanwhile: nothing yet.
+    w.handle(&list(&[("i1", "alpha", "failed"), ("i2", "beta", "running"), ("i3", "gamma", "asking")]));
+    w.handle(&list(&[("i1", "alpha", "failed"), ("i2", "beta", "running"), ("i3", "gamma", "stopped")]));
+    assert!(said().is_empty());
+    assert_eq!(w.rules().len(), 1);
+
+    // A listing without beta changes nothing; then beta ends: it fires, once, with each one's end.
+    w.handle(&list(&[("i1", "alpha", "failed")]));
+    assert!(said().is_empty());
+    w.handle(&list(&[("i2", "beta", "interrupted")]));
+    let want = format!(
+        "watch {id} fired: every shikigami you listed has ended: alpha failed, beta interrupted, gamma stopped.\nYour note: merge"
+    );
+    assert_eq!(said(), [want]);
+    assert!(w.rules().is_empty());
+    w.handle(&list(&[("i2", "beta", "running")]));
+    w.handle(&list(&[("i2", "beta", "done")]));
+    assert!(said().is_empty());
+
+    // All of them ended before the rule: it fires as it is added, and pings with a title.
+    let r = w.add(rule(them(&[("i1", "alpha", "failed"), ("i2", "beta", "done")]), "", "{name} all ended")).unwrap();
+    assert_eq!(r["fired"], json!(true));
+    let got = said();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("alpha failed, beta done.\nPinged the user \"alpha,beta all ended\""), "{got:?}");
+    assert!(w.rules().is_empty());
+
+    // A rule kept over a restart still fires.
+    let r = w.add(rule(them(&[("i1", "alpha", "running")]), "go on", "")).unwrap();
+    drop(w);
+    let t = told.clone();
+    let push = Push::new(
+        Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap()),
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+    );
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    w.handle(&list(&[("i1", "alpha", "done")]));
+    let got = said();
+    assert!(got.len() == 1 && got[0].starts_with(&format!("watch {} fired", r["id"].as_str().unwrap())), "{got:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The watch tool's description lists every trigger as TRIGGERS words it: the plugins' triggers are spliced in there.
+#[test]
+fn the_watch_tool_lists_every_trigger() {
+    let tools: Value = serde_json::from_str(include_str!("../../data/tools.json")).unwrap();
+    let watch = tools["tools"].as_array().unwrap().iter().find(|t| t["name"] == "watch").unwrap();
+    let listed: Vec<String> = TRIGGERS.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+    assert!(watch["description"].as_str().unwrap().contains(&listed.join("; ")));
+    let names: Vec<&str> = TRIGGERS.iter().map(|(k, _)| *k).collect();
+    assert_eq!(watch["inputSchema"]["properties"]["trigger"]["enum"], json!(names));
 }

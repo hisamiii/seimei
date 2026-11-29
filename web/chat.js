@@ -98,6 +98,7 @@ function phrase(name, n) {
   if (name === 'mcp__seimei__peek') return n === 1 ? 'looked in on a shikigami' : `looked in on shikigami ${n} times`;
   if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
   if (name === 'mcp__seimei__stop') return 'stopped a shikigami';
+  if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
   if (name === 'mcp__seimei__show_image') return n === 1 ? 'showed you an image' : `showed you ${n} images`;
   if (name === 'mcp__seimei__send_file') return n === 1 ? 'sent you a file' : `sent you ${n} files`;
   if (name === 'mcp__seimei__browser_tabs') return 'looked at your tabs';
