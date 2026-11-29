@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -64,11 +65,15 @@ fun CallBar(c: VoiceCall, vm: Model) {
             c.state == "connecting" || c.state == "reconnecting" -> c.label
             else -> time
         }
-        Box(Modifier.weight(1f).height(24.dp).padding(horizontal = 4.dp).clip(RoundedCornerShape(12.dp))
-            .clickable(onClickLabel = "Speed") {
-                vm.nextSpeed()
-                sped++
-            }, contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(15.dp))
+                .clickable(onClickLabel = "Speed") {
+                    vm.nextSpeed()
+                    sped++
+                }
+                .padding(horizontal = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
             T(text, size = SMALL1, color = if (showSpeed || c.talking) t.primary else t.text2, weight = FontWeight.Medium, lines = 1, align = TextAlign.Center, tnum = true)
         }
         IconButton(
