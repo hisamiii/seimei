@@ -1022,16 +1022,29 @@ function route(ev, chat = main, t = trail) {
 // ---------- live state ----------
 
 let lastComposer = '';
+let stopping = false;
+let stopTimer = 0;
+
+function clearStopping() {
+  stopping = false;
+  clearTimeout(stopTimer);
+  stopTimer = 0;
+}
+
 export function updateComposer() {
+  if (!S.session.busy && stopping) clearStopping();
   const typing = input.value.trim() !== '' || attachments.length > 0;
   const stop = !!(S.session.busy && !typing);
   // An empty composer offers a voice call in place of a send that could not send.
   const talk = !!(S.voice && !typing && !stop);
   const send = !stop && !talk;
-  const key = `${typing}:${stop}:${talk}:${send}`;
+  const key = `${typing}:${stop}:${talk}:${send}:${stopping}`;
   if (key === lastComposer) return;
   lastComposer = key;
   stopBtn.hidden = !stop;
+  stopBtn.disabled = stopping;
+  stopBtn.classList.toggle('stopping', stopping);
+  stopBtn.setAttribute('aria-label', stopping ? 'Stopping' : 'Stop');
   talkBtn.hidden = !talk;
   sendBtn.hidden = !send;
   sendBtn.disabled = !typing;
@@ -1389,7 +1402,25 @@ input.addEventListener('keydown', (e) => {
     $('composer').requestSubmit();
   }
 });
-stopBtn.addEventListener('click', () => post('api/interrupt', {}).catch(() => {}));
+stopBtn.addEventListener('click', async () => {
+  if (stopping || !S.session.busy) return;
+  stopping = true;
+  updateComposer();
+  // Re-enable after a short fallback so the user can retry if the turn stays busy.
+  stopTimer = setTimeout(() => {
+    if (!stopping) return;
+    clearStopping();
+    updateComposer();
+  }, 3000);
+  try {
+    await post('api/interrupt', {});
+  } catch {
+    if (!stopping) return;
+    clearStopping();
+    updateComposer();
+    snack("Couldn't stop right now");
+  }
+});
 
 // ---------- images ----------
 

@@ -342,6 +342,7 @@ body.offline .thread { opacity: .45; transition: opacity .4s; }
 /* M3 disabled: 12% on-surface container, 38% content. */
 .fab:disabled { background: color-mix(in srgb, var(--text) 12%, transparent); color: color-mix(in srgb, var(--text) 38%, transparent); cursor: default; }
 .fab .square { width: 14px; height: 14px; border-radius: 4px; background: currentColor; }
+.fab.stopping .square { animation: pulse 1s ease-in-out infinite; }
 body.offline .composer { opacity: .5; pointer-events: none; }
 
 @media (min-width: 900px) {

@@ -87,6 +87,7 @@ class Page(val kind: String, id: String) {
     /** The hint's name for this chat (docs/asr.md): "w:<id>" or "s:<pid>". */
     val chatKey get() = (when (kind) { "worker" -> "w:"; "thread" -> "t:"; else -> "s:" }) + id
     var details by mutableStateOf(false)
+    var stopping by mutableStateOf(false)
     /** A shikigami's run so far (metrics.rs), fetched when its details open. */
     var metrics by mutableStateOf<JSONObject?>(null)
     internal var chat = Chat()
@@ -1528,11 +1529,17 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-    fun workerStop(id: String, kind: String = "worker") {
+    fun workerStop(id: String, kind: String = "worker", onFail: () -> Unit = {}) {
         viewModelScope.launch {
             try {
                 api.post("api/${kind}s/$id/stop")
+                if (kind == "session") page?.takeIf { it.kind == "session" && it.id == id }?.poke?.trySend(Unit)
+            } catch (e: HttpError) {
+                snack = runCatching { JSONObject(e.body).optString("error") }.getOrNull()?.ifEmpty { null } ?: errorOf(e)
+                onFail()
             } catch (e: IOException) {
+                snack = errorOf(e)
+                onFail()
             }
         }
     }
@@ -1692,11 +1699,13 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-    fun interrupt() {
+    fun interrupt(onFail: () -> Unit = {}) {
         viewModelScope.launch {
             try {
                 api.post("api/interrupt")
             } catch (e: IOException) {
+                snack = errorOf(e)
+                onFail()
             }
         }
     }
