@@ -461,6 +461,13 @@ pub fn send(row: &Live, text: &str) -> Result<String, String> {
     })
 }
 
+/// Interrupt the session's running turn through dsh web's cancel endpoint.
+pub fn cancel(row: &Live) -> Result<(), String> {
+    let s = server_of(row)?;
+    call(&s, "session/cancel", json!({"request": {"sessionId": row.session_id}}))?;
+    Ok(())
+}
+
 /// Lightweight API state fingerprint for `follow`, throttled to every 4th tick (~1 s).
 fn api_stamp(row: &Live, tick: u64) -> u64 {
     if !tick.is_multiple_of(4)
@@ -535,6 +542,17 @@ impl SessionSource for Source {
         Box::pin(async move {
             let how = tokio::task::spawn_blocking(move || send(&row, &text)).await.map_err(|e| e.to_string())??;
             Ok(SendOutcome { via: Some("dsh"), note: Some(how) })
+        })
+    }
+
+    fn can_stop(&self, _row: &Live) -> bool {
+        true
+    }
+
+    fn stop(&self, row: &Live) -> BoxFuture<Result<(), String>> {
+        let row = row.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || cancel(&row)).await.map_err(|e| e.to_string())?
         })
     }
 
@@ -732,5 +750,40 @@ mod tests {
         assert_eq!(status(&st(false, json!([])), &failed), "failed: 400: bad");
         assert_eq!(status(&st(false, json!([])), &done), "idle");
         assert_eq!(status(&json!({}), &[]), "idle");
+    }
+
+    #[test]
+    fn cancel_posts_session_cancel_with_cookie_and_source_is_stoppable() {
+        use std::net::TcpListener;
+        let dir = std::env::temp_dir().join(format!("seimei-dsh-cancel-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret_b64 = b64url(&[9u8; 32]);
+        std::fs::write(
+            dir.join(".credentials.yaml"),
+            format!("client-connection/browser-session:\n  secret: \"{secret_b64}\"\n"),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"result":{"ok":true,"value":{"accepted":true}}}"#;
+            let resp = format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            req
+        });
+        let r = row("busy", json!({"dsh": {"port": port, "home": dir, "server": 1}}));
+        assert!(SOURCE.can_stop(&r));
+        assert_eq!(cancel(&r), Ok(()));
+        let req = srv.join().unwrap();
+        assert!(req.starts_with("POST /api/session/cancel HTTP/1.0\r\n"));
+        assert!(req.contains("\"sessionId\":\"session-a\""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -415,6 +415,21 @@ pub async fn key(w: &Window, key: &str) -> Result<(), String> {
     rc(w, "send-key", &[key], None).await.map(|_| ())
 }
 
+/// Press Escape in the session's window to interrupt its active turn without closing the session.
+/// named: for a parked or attached terminal, the session its window must show right now.
+pub async fn interrupt(pid: i64, named: Option<&str>) -> Result<(), String> {
+    let w = window(pid)?;
+    if let Some(name) = named {
+        let now = rc(&w, "get-text", &["--ansi"], None).await?;
+        let w2 = w.clone();
+        let t = tokio::task::spawn_blocking(move || title(&w2)).await.map_err(|e| e.to_string())??;
+        if !titled(&t, name) && ruled(&now).is_none_or(|r| r != name.trim()) {
+            return Err("The session's terminal shows something else right now.".into());
+        }
+    }
+    key(&w, "escape").await
+}
+
 /// Send text to the window as it is, no Enter added.
 pub async fn text(w: &Window, data: &str) -> Result<(), String> {
     rc(w, "send-text", &[], Some(data)).await.map(|_| ())
