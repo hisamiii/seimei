@@ -145,7 +145,7 @@ export function renderThreads() {
   page.replaceChildren(...parts);
   page.scrollTop = top;
 }
-setInterval(() => { if (S.tab === 'threads' && !archView) renderThreads(); }, 30000);
+setInterval(() => { if (!document.hidden && S.tab === 'threads' && !archView) renderThreads(); }, 30000);
 
 // ---------- a thread's sheets ----------
 

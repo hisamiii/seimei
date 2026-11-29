@@ -47,12 +47,16 @@ function show(tab) {
 
 // The top bar fills with surface-container once its screen has moved off its rest (M3 app bars on scroll).
 // The chat rests at its end; the other pages at their top.
+let liftFrame = 0;
 function lift() {
   const sc = pages[S.tab];
   const off = S.tab === 'chat' && S.lane !== 'k' ? !nearBottom() : sc.scrollTop > 0;
   document.body.classList.toggle('lifted', off);
 }
-for (const t of TABS) pages[t].addEventListener('scroll', lift, { passive: true });
+function liftSoon() {
+  if (!liftFrame) liftFrame = requestAnimationFrame(() => { liftFrame = 0; lift(); });
+}
+for (const t of TABS) pages[t].addEventListener('scroll', liftSoon, { passive: true });
 
 // Chat is home: other pages sit one step of history above it, so the phone's back button returns to the chat.
 function go(tab) {
@@ -286,7 +290,10 @@ function resume() {
     }
   }, GRACE);
 }
+const syncHidden = () => document.documentElement.classList.toggle('doc-hidden', document.hidden);
+syncHidden();
 document.addEventListener('visibilitychange', () => {
+  syncHidden();
   // A hidden page is away: this browser's notifications (if on) take over until it shows again.
   fetch('api/presence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view: document.hidden ? 'hidden' : 'chat' }) }).catch(() => null);
   if (document.hidden) return;

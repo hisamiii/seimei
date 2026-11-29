@@ -158,7 +158,7 @@ function changed() {
   hooks.chrome();
   if (S.tab === 'agents') renderAgents();
 }
-setInterval(() => { if (S.tab === 'agents') renderAgents(); }, 30000);
+setInterval(() => { if (!document.hidden && S.tab === 'agents' && !archView && !pageOpen()) renderAgents(); }, 30000);
 
 // ---------- the list ----------
 
@@ -168,7 +168,7 @@ const CLOCK = 'M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 8v4l2.5 2';
 const END = { stopped: 'M7.5 7.5h9v9h-9z', interrupted: 'M4 12a8 8 0 1 0 2.4-5.7M4 4.5v4h4' };
 
 export function tile(x) {
-  // A live one wears its identity shape (a working one morphs it); finished ones are plain circles
+  // A live one wears its identity shape (a working one turns and pulses); finished ones are plain circles
   const live = x.state !== 'done';
   const t = el('span', `tile${live ? ' sh' : ''} ${x.state}${x.bad ? ' bad' : ''}`);
   t.style.setProperty('--c', tint(x.project));
@@ -873,7 +873,7 @@ async function poll(soon = false) {
   }
   if (reading === run) reading = 0;
   if (P !== p || run !== pollRun) return;
-  pollTimer = setTimeout(poll, document.hidden ? 8000 : 2000);
+  if (!document.hidden) pollTimer = setTimeout(poll, 2000);
   if (!r) return composerState();
   p.next = r.next;
   p.row = { ...p.row, ...r.session, reach: r.reach, via: r.via };
@@ -898,7 +898,7 @@ export function sessionEvent(ev) {
 }
 
 setInterval(() => {
-  if (!P) return;
+  if (!P || document.hidden) return;
   P.renderer.tick();
 }, 1000);
 
@@ -1188,6 +1188,7 @@ function build(kind, id, row) {
   banner.hidden = true;
   sp.replaceChildren(bar, banner, main, foot);
 
+  P?.grow?.disconnect();
   P = { kind, id, row, title, sub, ring: r, hand, banner, dot, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), ids: new Set(), raw: [], last: 0, pending: [] };
 
@@ -1197,7 +1198,8 @@ function build(kind, id, row) {
     if (P) P.pinned = nearBottom() || (P.pinned && main.scrollTop >= lastTop);
     lastTop = main.scrollTop;
   }, { passive: true });
-  new ResizeObserver(() => stick()).observe(thread);
+  P.grow = new ResizeObserver(() => stick());
+  P.grow.observe(thread);
   attach.addEventListener('click', () => file.click());
   file.addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
   input.addEventListener('input', () => { autosize(); sendState(); });
@@ -1338,6 +1340,7 @@ export function closePage() {
   again = false;
   clearTimeout(seenTimer);
   closeSheet(true);
+  P?.grow?.disconnect();
   P?.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   P = null;
   const done = () => {
