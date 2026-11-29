@@ -889,6 +889,8 @@ function details() {
     facts.append(el('dt', 'tune', k), dd);
   };
   fact('Folder', home(r.cwd), 'mono');
+  const wt = r.worktree;
+  fact('Worktree', wt && `${wt.branch} of ${home(wt.repo)}${wt.removed ? ' · removed' : ''}`, 'mono');
   tune('Model', r.model);
   const effort = r.effort || r.effort_now;
   tune('Effort', r.effort_next ? `${effort || 'default'} → ${r.effort_next} at its next turn`

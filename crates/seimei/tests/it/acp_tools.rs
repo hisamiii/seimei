@@ -88,6 +88,7 @@ async fn acp_own_tools() {
             tools: vec![],
             mode: None,
             harness: Some("acp:fake".into()),
+            worktree: None,
         })
         .await
         .unwrap();

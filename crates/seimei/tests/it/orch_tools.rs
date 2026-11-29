@@ -1,4 +1,4 @@
-//! The dispatcher's tools for running shikigami, called as the harness calls them, on the fake CLI: peek in full, and a watch on all of a group ending.
+//! The dispatcher's tools for running shikigami, called as the harness calls them, on the fake CLI: peek in full, a watch on all of a group ending, and a shikigami in a worktree of its own that archive removes.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +14,13 @@ async fn call(app: &seimei_server::App, tool: &str, args: Value) -> (String, boo
     let reply = tokio::time::timeout(Duration::from_secs(20), serve(msg)).await.unwrap().unwrap();
     let r = &reply["result"];
     (r["content"][0]["text"].as_str().unwrap_or("").to_string(), r["isError"] == true)
+}
+
+/// git in `dir`, which must work: its trimmed stdout.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 /// A summon with every pick made.
@@ -35,6 +42,13 @@ fn orchestration_tools_on_the_fake_cli() {
     env.set("CLAUDE_CONFIG_DIR", &agent);
     env.set("XDG_CONFIG_HOME", base.join("cfg"));
     env.set("XDG_RUNTIME_DIR", base.join("run"));
+    // The user's own git config (signing, hooks) stays out of the test repo.
+    env.set("GIT_CONFIG_GLOBAL", "/dev/null");
+    env.set("GIT_CONFIG_NOSYSTEM", "1");
+    env.set("GIT_AUTHOR_NAME", "test");
+    env.set("GIT_AUTHOR_EMAIL", "test@example.invalid");
+    env.set("GIT_COMMITTER_NAME", "test");
+    env.set("GIT_COMMITTER_EMAIL", "test@example.invalid");
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(run(state, work.canonicalize().unwrap()));
     drop(rt);
@@ -86,4 +100,85 @@ async fn run(state: PathBuf, work: PathBuf) {
     let (said, error) = call(&app, "watch", all("reporter,runner")).await;
     assert!(!error && said.ends_with("they have all ended already, so it fired now."), "{said}");
     assert!(app.watches.rules().is_empty());
+
+    // summon with worktree: a checkout of its own on a new branch, at the same subfolder, under the state folder.
+    let repo = work.join("repo");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("sub/readme.txt"), "hi\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "first"]);
+    let tree = |name: &str, task: &str, cwd: &Path, branch: &str| {
+        let mut a = summon(name, task, cwd);
+        a["worktree"] = json!(branch);
+        a
+    };
+    let (said, error) = call(&app, "summon", tree("builder", "!run", &repo.join("sub"), "feat/orch")).await;
+    assert!(!error && said.contains("in its own worktree on branch feat/orch"), "{said}");
+    let b = app.pool.find("builder").unwrap();
+    let wt = b.rec().worktree.expect("its worktree in the record");
+    let path = state.join("worktrees").join(format!("{}-builder", b.id));
+    assert_eq!(
+        (wt.path.as_str(), wt.repo.as_str(), wt.branch.as_str()),
+        (path.to_str().unwrap(), repo.to_str().unwrap(), "feat/orch")
+    );
+    assert_eq!(b.rec().cwd, path.join("sub").display().to_string());
+    assert_eq!(git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]), "feat/orch");
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), git(&repo, &["rev-parse", "HEAD"]));
+    assert_eq!(app.pool.info(&b.rec())["worktree"]["branch"], json!("feat/orch"));
+    assert!(b.prompt().contains(&format!("You work in a git worktree of your own, {}, on branch feat/orch", wt.path)));
+    let (list, _) = call(&app, "workers", json!({})).await;
+    assert!(list.contains(&format!("(worktree on feat/orch of {})", repo.display())), "{list}");
+
+    // A branch git refuses, or a folder in no checkout: an error, and no record.
+    let (said, error) = call(&app, "summon", tree("bad", "t", &repo, "no..dots")).await;
+    assert!(error && said.contains("not a branch name"), "{said}");
+    let (said, error) = call(&app, "summon", tree("bad", "t", &state, "feat/x")).await;
+    assert!(error && said.contains("needs a git checkout"), "{said}");
+    assert!(app.pool.find("bad").is_none());
+
+    // archive refuses a shikigami that still works.
+    let b2 = b.clone();
+    assert!(until(20, || b2.state() == "running").await, "{}", b.state());
+    let (said, error) = call(&app, "archive", json!({"worker": "builder", "remove_worktree": true})).await;
+    assert!(error && said.contains("has not ended (running)"), "{said}");
+    call(&app, "stop", json!({"worker": "builder"})).await;
+    let b2 = b.clone();
+    assert!(until(20, || b2.state() == "stopped").await, "{}", b.state());
+
+    // A commit there stays on the branch; a file not committed keeps the worktree, and nothing is archived.
+    std::fs::write(path.join("done.txt"), "done\n").unwrap();
+    git(&path, &["add", "done.txt"]);
+    git(&path, &["commit", "-qm", "work"]);
+    std::fs::write(path.join("scratch.txt"), "draft\n").unwrap();
+    let (said, error) = call(&app, "archive", json!({"worker": "builder", "remove_worktree": true})).await;
+    assert!(error && said.contains("has changes not committed (?? scratch.txt)"), "{said}");
+    assert!(path.join("scratch.txt").exists() && !app.pool.archive.worker(&b.rec()));
+
+    // force drops them: the folder goes, the branch and its commit stay, and it is archived.
+    let (said, error) =
+        call(&app, "archive", json!({"worker": "builder", "remove_worktree": true, "force": true})).await;
+    assert!(!error && said.starts_with("Archived builder. Removed its worktree"), "{said}");
+    assert!(said.contains("the branch feat/orch stays in"), "{said}");
+    assert!(!path.exists());
+    assert!(git(&repo, &["worktree", "list"]).lines().count() == 1);
+    assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat/orch"]), "work");
+    assert!(b.rec().worktree.unwrap().removed && app.pool.archive.worker(&b.rec()));
+
+    // A branch that exists is checked out as it is, never reset; a clean worktree goes without force.
+    let (said, error) = call(&app, "summon", tree("again", "!longreport", &repo, "feat/orch")).await;
+    assert!(!error, "{said}");
+    let g = app.pool.find("again").unwrap();
+    let g2 = g.clone();
+    assert!(until(20, || g2.state() == "done").await, "{}", g.state());
+    let path = PathBuf::from(g.rec().worktree.unwrap().path);
+    assert!(path.join("done.txt").exists());
+    let (said, error) = call(&app, "archive", json!({"worker": "again"})).await;
+    assert!(!error && said.contains("Its worktree") && said.contains("stays; remove_worktree removes it"), "{said}");
+    assert!(path.exists());
+    let (said, error) = call(&app, "archive", json!({"worker": "again", "remove_worktree": true})).await;
+    assert!(!error && said.contains("Removed its worktree"), "{said}");
+    assert!(!path.exists());
+    let (said, error) = call(&app, "archive", json!({"worker": "reporter", "remove_worktree": true})).await;
+    assert!(error && said.contains("reporter has no worktree of its own"), "{said}");
 }

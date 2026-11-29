@@ -96,6 +96,10 @@
        "bypassPermissions"
       ],
       "description": "its permission mode; default: the one set in config. Only the same or stricter (plan first, or only what's allowed)."
+     },
+     "worktree": {
+      "type": "string",
+      "description": "a branch name, like feat/foo: it works in a git worktree of its own on that branch (made from the HEAD of cwd's checkout when new), so it never shares a checkout. For code changes while another writer works in the same repo."
      }
     },
     "required": [
@@ -204,6 +208,34 @@
     "type": "object"
    },
    "name": "stop"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Archive a shikigami that has ended (done, failed, stopped or interrupted), as the user's Archive action does: it leaves the list, and a later message still brings it back. remove_worktree: true also removes the folder of the worktree summon made for it; its branch and commits stay. A worktree with changes not committed is kept unless force: true.",
+   "inputSchema": {
+    "properties": {
+     "worker": {
+      "type": "string",
+      "description": "id or name"
+     },
+     "remove_worktree": {
+      "type": "boolean",
+      "default": false
+     },
+     "force": {
+      "type": "boolean",
+      "default": false,
+      "description": "with remove_worktree: drop its changes not committed too"
+     }
+    },
+    "required": [
+     "worker"
+    ],
+    "type": "object"
+   },
+   "name": "archive"
   },
   {
    "_meta": {
