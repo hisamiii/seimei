@@ -30,4 +30,4 @@ The watch holds nothing open for the relay: it is woken only when adb connects. 
 - **Slow links.** A relay waits for its bytes to drain once 1 MB is queued, as the bluetooth proxy is slow.
 - **A daily limit.** Wear OS runs this kind of service for at most 6 hours a day.
 
-The code is `crates/server/src/adb.rs` on the server and `AdbRelay.kt` in the watch app.
+The code is `crates/server/src/adb.rs` on the server and `AdbRelay.kt` in the watch app. The watch plugin drives the watch through the relay, see [plugins.md](plugins.md#the-watch).

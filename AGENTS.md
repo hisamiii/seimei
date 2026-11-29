@@ -13,7 +13,7 @@ The server is one Rust binary. The default harness is Claude Code; ACP agents an
   - `core`: state, login, push and the audit log. `core/src/workers/claude.rs` is the Claude Code adapter, `core/src/plugins/` the plugin host, and `core/data/tools.json` seimei's own MCP tools.
   - `server`: the HTTP routes.
   - `seimei`: the binary. Its `src/lib.rs` lists the plugins built in.
-- `plugins/`: the plugins. Each holds its crate, manifest, prompt, tools, tests and connector: `desktop`, `browser`, `music`, `queue`, and `template` to copy for a plugin of your own. The browser extension is in `plugins/browser/extension/`.
+- `plugins/`: the plugins. Each holds its crate, manifest, prompt, tools, tests and connector: `desktop`, `browser`, `music`, `queue`, `watch`, and `template` to copy for a plugin of your own. The browser extension is in `plugins/browser/extension/`.
 - `web/`: the web page, built into the binary. Plain JS and CSS, no build step.
 - `android/`: the app, in Kotlin.
 - `contrib/`: the release script and its minisign key, the theme generator and the dsh profile. `contrib/maintainer/` is one maintainer's deploy.
