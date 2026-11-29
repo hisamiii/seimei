@@ -999,7 +999,9 @@ export function render() {
   if (away && $('away').hidden) requestAnimationFrame(toBottom);
   $('away').hidden = !away;
   if (S.awaySince) $('away-since').textContent = `Since ${clock(S.awaySince / 1000)}. Reconnects on its own.`;
-  working.hidden = !(S.online && S.session.busy && !live) || s === 'waiting';
+  const hideWorking = !(S.online && S.session.busy && !live) || s === 'waiting';
+  if (working.hidden && !hideWorking && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
+  working.hidden = hideWorking;
   const typing = input.value.trim() !== '' || attachments.length > 0;
   stopBtn.hidden = !(S.session.busy && !typing);
   // An empty composer offers a voice call in place of a send that could not send.
