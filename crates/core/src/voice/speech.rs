@@ -33,7 +33,6 @@ pub struct Tts {
     url: String,
     key_file: PathBuf,
     zdr: bool,
-    http: reqwest::Client,
     heygen: Option<HeyGen>,
     /// OpenRouter speaks when HeyGen fails.
     fallback: bool,
@@ -67,17 +66,12 @@ fn rest_for(status: Option<u16>, retry_after: Option<u64>) -> Duration {
     }
 }
 
-/// One client for the call's requests: the warm-up at the call's start opens the connections that pre-think and speech then find warm.
-pub fn client() -> reqwest::Client {
-    reqwest::Client::builder().pool_idle_timeout(Duration::from_secs(300)).build().expect("an http client")
-}
-
 impl Tts {
     /// `api` is OpenRouter's API base.
-    pub fn new(model: &str, voice: &str, api: &str, key_file: PathBuf, zdr: bool, http: reqwest::Client) -> Tts {
+    pub fn new(model: &str, voice: &str, api: &str, key_file: PathBuf, zdr: bool) -> Tts {
         let url = format!("{api}/audio/speech");
         let (model, voice) = (model.into(), voice.into());
-        Tts { model, voice, url, key_file, zdr, http, heygen: None, fallback: true, rest: Mutex::new(None) }
+        Tts { model, voice, url, key_file, zdr, heygen: None, fallback: true, rest: Mutex::new(None) }
     }
 
     /// Speaks with a HeyGen account's voice first; `fallback` lets OpenRouter's voice speak when HeyGen fails.
@@ -92,9 +86,8 @@ impl Tts {
         let mut urls = vec![self.url.clone()];
         urls.extend(self.heygen.as_ref().map(|h| h.url.clone()));
         for url in urls {
-            let http = self.http.clone();
             tokio::spawn(async move {
-                let _ = http.get(url).timeout(Duration::from_secs(5)).send().await;
+                let _ = crate::util::http_client().get(url).timeout(Duration::from_secs(5)).send().await;
             });
         }
     }
@@ -129,8 +122,7 @@ impl Tts {
         let key = std::fs::read_to_string(&h.key_file).map_err(|e| (format!("no HeyGen key: {e}"), REST_REFUSED))?;
         let body = json!({"model": h.model, "voice_id": h.voice, "text": text,
             "output_format": {"encoding": "pcm", "sample_rate_hertz": RATE}});
-        let send = self
-            .http
+        let send = crate::util::http_client()
             .post(format!("{}/v3/models/audio/tts/stream", h.url))
             .header("X-Api-Key", key.trim())
             .json(&body)
@@ -168,8 +160,7 @@ impl Tts {
         if self.zdr {
             body["provider"] = json!({"zdr": true});
         }
-        let r = (self
-            .http
+        let r = (crate::util::http_client()
             .post(&self.url)
             .timeout(Duration::from_secs(20))
             .bearer_auth(key.trim())

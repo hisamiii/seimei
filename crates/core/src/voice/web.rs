@@ -22,13 +22,11 @@ pub struct Web {
     pub url: String,
     pub key_file: PathBuf,
     pub model: String,
-    http: reqwest::Client,
 }
 
 impl Web {
     pub fn new(url: &str, key_file: PathBuf, model: &str) -> Web {
-        let http = reqwest::Client::builder().timeout(TIMEOUT).build().expect("an http client");
-        Web { url: url.into(), key_file, model: model.into(), http }
+        Web { url: url.into(), key_file, model: model.into() }
     }
 
     /// There is a key to search with.
@@ -51,8 +49,14 @@ impl Web {
     /// One chat completion through OpenRouter.
     async fn complete(&self, body: &Value) -> Result<Value, String> {
         let key = std::fs::read_to_string(&self.key_file).map_err(|e| format!("no OpenRouter key: {e}"))?;
-        let r =
-            (self.http.post(&self.url).bearer_auth(key.trim()).json(body).send().await).map_err(|e| e.to_string())?;
+        let r = (crate::util::http_client()
+            .post(&self.url)
+            .timeout(TIMEOUT)
+            .bearer_auth(key.trim())
+            .json(body)
+            .send()
+            .await)
+            .map_err(|e| e.to_string())?;
         let status = r.status();
         let text = r.text().await.map_err(|e| e.to_string())?;
         if !status.is_success() {

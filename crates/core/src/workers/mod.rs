@@ -589,6 +589,7 @@ impl Worker {
         if self.open_on_server().await {
             return Err(format!("{} is open on the server; message it there, or close that window first", self.name()));
         }
+        self.log.set_cache(crate::events::CACHE);
         let (done, rx) = oneshot::channel();
         self.cmd(Cmd::Send { text: text.into(), shown: shown.map(String::from), files, extra, done });
         rx.await.unwrap_or_else(|_| Err("its session ended".into()))
@@ -1903,9 +1904,7 @@ impl Pool {
 
     pub fn set_archived(&self, w: &Worker, on: bool) -> std::io::Result<()> {
         self.archive.set(&format!("w:{}", w.id), on)?;
-        if on {
-            w.log.set_cache(0);
-        }
+        w.log.set_cache(if on { 0 } else { crate::events::CACHE });
         self.events.flash(self.listing());
         Ok(())
     }
@@ -1972,7 +1971,7 @@ impl Pool {
         let mut out = vec![];
         for w in self.newest_first().into_iter().filter(|w| only.is_none_or(|id| w.id == id)) {
             let rec = w.rec();
-            let log: Vec<Value> = w.log.before(None, 100_000).iter().map(|e| (**e).clone()).collect();
+            let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
             let s = spend.get(&rec.session_id);
             let mut m = metrics::worker(&rec, &log, evs, s, at);

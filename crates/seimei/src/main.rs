@@ -6,31 +6,41 @@ mod update;
 
 #[cfg(target_os = "linux")]
 #[global_allocator]
-static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// mimalloc keeps freed memory a second, commits whole arenas up front and allows THP; that left the server at 2-3x glibc's RSS.
-/// Run before main so the options take effect before the first arena mmap; ALLOW_THP=0 uses MADV_NOHUGEPAGE on mimalloc's own arenas, so children never inherit it.
-/// The option numbers are mimalloc v3's `mi_option_t`.
+/// C-ABI `const char *` wrapper so `_rjem_malloc_conf` exports a thin pointer with Sync.
 #[cfg(target_os = "linux")]
-extern "C" fn tune_alloc() {
-    const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
-    const PURGE_DELAY: std::ffi::c_int = 15;
-    const ALLOW_THP: std::ffi::c_int = 43;
-    unsafe extern "C" {
-        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
-    }
-    // SAFETY: mi_option_set only stores the value; mimalloc reads its options on use.
-    unsafe {
-        mi_option_set(ARENA_EAGER_COMMIT, 0);
-        mi_option_set(PURGE_DELAY, 0);
-        mi_option_set(ALLOW_THP, 0);
-    }
-}
+#[repr(transparent)]
+struct MallocConf(*const std::ffi::c_char);
 
+#[cfg(target_os = "linux")]
+// SAFETY: points to a static NUL-terminated string read only by jemalloc at startup.
+unsafe impl Sync for MallocConf {}
+
+/// Keep jemalloc to two arenas, fast 1s dirty decay, zero muzzy pages, no THP and no background threads.
 #[cfg(target_os = "linux")]
 #[used]
-#[unsafe(link_section = ".init_array")]
-static TUNE_ALLOC: extern "C" fn() = tune_alloc;
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static MALLOC_CONF: MallocConf =
+    MallocConf(c"narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:0,thp:never,background_thread:false".as_ptr());
+
+/// Purges unused dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL` = 4096).
+#[cfg(target_os = "linux")]
+fn purge_jemalloc() {
+    unsafe extern "C" {
+        fn _rjem_mallctl(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut libc::size_t,
+            newp: *mut std::ffi::c_void,
+            newlen: libc::size_t,
+        ) -> libc::c_int;
+    }
+    // SAFETY: arena.4096.purge takes null output/input pointers and is thread-safe in jemalloc.
+    unsafe {
+        _rjem_mallctl(c"arena.4096.purge".as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
+    }
+}
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -354,6 +364,8 @@ fn runtime(workers: usize) -> tokio::runtime::Runtime {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    seimei_core::util::on_trim(purge_jemalloc);
     let a = args();
     if a.command == "plugin" {
         // The agent's CLI starts it for a session: an MCP server on stdin and stdout.
@@ -562,6 +574,21 @@ fn main() {
         });
         tokio::spawn(push.run());
         tokio::spawn(app.uploads.clone().run());
+        // Release startup churn right away, again once boot tasks settle, and every minute while idle.
+        seimei_core::util::trim_heap();
+        let (trim_d, trim_pool) = (app.dispatcher.clone(), app.pool.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            seimei_core::util::trim_heap();
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if !trim_d.busy() && trim_pool.running() == 0 {
+                    seimei_core::util::trim_heap();
+                }
+            }
+        });
         let (d, pool, ev) = (app.dispatcher.clone(), app.pool.clone(), events.clone());
         let d2 = d.clone();
         tokio::spawn(update::restart_when_idle(
@@ -575,6 +602,7 @@ fn main() {
             },
         ));
         let stop = {
+            let app = app.clone();
             let events = events.clone();
             let dispatcher = app.dispatcher.clone();
             let pool = app.pool.clone();
@@ -589,8 +617,8 @@ fn main() {
                     let text = "seimei restarted mid-reply; that turn was cut off.";
                     events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
                 }
-                // End every open stream, so clients notice at once and the shutdown is not held up by them.
-                events.close();
+                // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
+                app.shutdown_streams();
                 // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
                 let agents = async { tokio::join!(dispatcher.close(), pool.close_all()) };
                 let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
@@ -657,5 +685,67 @@ async fn deploy_note(state: std::path::PathBuf, dispatcher: Arc<dispatcher::Disp
     let finished = d["finished"].as_f64().or_else(|| d["finished"].as_str().and_then(|s| s.parse().ok()));
     if d["state"] != "running" && seimei_core::util::now() - finished.unwrap_or(0.0) < 120.0 {
         dispatcher.note(&deploys::note(&state), Some("deploy"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod alloc_tests {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn _rjem_mallctl(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut libc::size_t,
+            newp: *mut c_void,
+            newlen: libc::size_t,
+        ) -> c_int;
+    }
+
+    fn read_opt<T: Default>(name: &CStr) -> T {
+        let mut val = T::default();
+        let mut len = std::mem::size_of::<T>();
+        let rc = unsafe {
+            _rjem_mallctl(
+                name.as_ptr(),
+                (&mut val as *mut T).cast::<c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "mallctl {name:?} failed: {rc}");
+        val
+    }
+
+    #[test]
+    fn jemalloc_conf_takes_effect() {
+        let narenas: u32 = read_opt(c"opt.narenas");
+        let dirty: isize = read_opt(c"opt.dirty_decay_ms");
+        let muzzy: isize = read_opt(c"opt.muzzy_decay_ms");
+        let bg: bool = read_opt(c"opt.background_thread");
+        let thp_ptr: *const c_char = {
+            let mut p: *const c_char = std::ptr::null();
+            let mut len = std::mem::size_of::<*const c_char>();
+            let rc = unsafe {
+                _rjem_mallctl(
+                    c"opt.thp".as_ptr(),
+                    (&mut p as *mut *const c_char).cast::<c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(rc, 0, "mallctl opt.thp failed: {rc}");
+            p
+        };
+        let thp = unsafe { CStr::from_ptr(thp_ptr) }.to_str().unwrap();
+        assert_eq!(narenas, 2);
+        assert_eq!(dirty, 1000);
+        assert_eq!(muzzy, 0);
+        assert_eq!(thp, "never");
+        assert!(!bg);
+        // Verify purge_jemalloc runs cleanly without error.
+        super::purge_jemalloc();
     }
 }

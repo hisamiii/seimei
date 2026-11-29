@@ -26,7 +26,7 @@ const RESCAN: f64 = 10.0;
 const RETAIN_RAW: f64 = 86400.0;
 const RETAIN_BUCKETS: f64 = 14.0 * 86400.0;
 const BUCKET_SECS: i64 = 3600;
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -189,6 +189,8 @@ struct FileEntry {
     older_by_model: HashMap<String, Spend>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     older_sessions: HashMap<String, Spend>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folded_ids: Vec<u64>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     titles: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -206,7 +208,8 @@ impl FileEntry {
         }
     }
 
-    fn fold_msg(&mut self, m: &Message, cutoff_buckets: f64) {
+    fn fold_msg(&mut self, id: &str, m: &Message, cutoff_buckets: f64) {
+        self.folded_ids.push(hash_id(id));
         let (usd, key) = cost(&m.model, &m.tokens);
         let model_key = key.unwrap_or(&m.model);
         if m.t >= cutoff_buckets {
@@ -218,11 +221,14 @@ impl FileEntry {
         }
     }
 
-    fn evict(&mut self, cutoff_raw: f64, cutoff_buckets: f64) {
+    fn evict(&mut self, cutoff_raw: f64, cutoff_buckets: f64) -> bool {
+        let mut changed = false;
         let old_ids: Vec<String> =
             self.messages.iter().filter(|(_, m)| m.t < cutoff_raw).map(|(k, _)| k.clone()).collect();
         for id in old_ids {
             if let Some(cm) = self.messages.remove(&id) {
+                changed = true;
+                self.folded_ids.push(hash_id(&id));
                 let (usd, key) = cost(&cm.model, &cm.tokens);
                 let model_key = key.unwrap_or(&cm.model);
                 if cm.t >= cutoff_buckets {
@@ -237,6 +243,7 @@ impl FileEntry {
         let mut kept = Vec::with_capacity(self.buckets.len());
         for b in self.buckets.drain(..) {
             if (b.hour as f64) < cutoff_buckets {
+                changed = true;
                 self.older_by_model.entry(b.model).or_default().merge(&b.spend);
                 self.older_sessions.entry(b.session).or_default().merge(&b.spend);
             } else {
@@ -244,6 +251,7 @@ impl FileEntry {
             }
         }
         self.buckets = kept;
+        changed
     }
 }
 
@@ -294,6 +302,8 @@ struct Scan {
     /// Recent messages by id; the line with the most output wins, since streamed messages are written once per content block.
     /// A subagent's calls count for its parent session.
     messages: HashMap<String, Message>,
+    /// File path currently owning each raw message id in `files[path].messages`, so superseded copies are removed.
+    msg_owner: HashMap<String, PathBuf>,
     /// Messages between RETAIN_RAW and RETAIN_BUCKETS, rolled up by (hour_ts, session, model_key).
     buckets: HashMap<(i64, Arc<str>, Arc<str>), Spend>,
     /// Messages older than RETAIN_BUCKETS, folded by price-row key (or raw model id) and by session id.
@@ -435,7 +445,7 @@ impl Cost {
                     s.folders.entry(sid.clone()).or_insert_with(|| cwd.clone());
                     entry.folders.entry(sid).or_insert(cwd);
                 }
-                s.merge_file(local, &mut entry, cutoff_raw, cutoff_buckets);
+                s.merge_file(&f, local, &mut entry, cutoff_raw, cutoff_buckets);
                 s.files.insert(f, entry);
                 if off > start_off {
                     dirty = true;
@@ -449,7 +459,9 @@ impl Cost {
         }
 
         for entry in s.files.values_mut() {
-            entry.evict(cutoff_raw, cutoff_buckets);
+            if entry.evict(cutoff_raw, cutoff_buckets) {
+                dirty = true;
+            }
         }
         s.evict_older(cutoff_raw, cutoff_buckets);
         s.scanned = now();
@@ -574,38 +586,47 @@ impl Scan {
 
     fn rebuild_from_files(&mut self) {
         self.messages.clear();
+        self.msg_owner.clear();
         self.buckets.clear();
         self.older_by_model.clear();
         self.older_sessions.clear();
+        self.seen_older.clear();
         self.titles.clear();
         self.folders.clear();
-        let files: Vec<FileEntry> = self.files.values().cloned().collect();
-        for entry in files {
-            for (sid, t) in entry.titles {
-                self.titles.insert(sid, t);
+        let files: Vec<(PathBuf, FileEntry)> = self.files.iter().map(|(p, e)| (p.clone(), e.clone())).collect();
+        for (_, entry) in &files {
+            self.seen_older.extend(entry.folded_ids.iter().copied());
+            for (sid, t) in &entry.titles {
+                self.titles.insert(sid.clone(), t.clone());
             }
-            for (sid, cwd) in entry.folders {
-                self.folders.entry(sid).or_insert(cwd);
+            for (sid, cwd) in &entry.folders {
+                self.folders.entry(sid.clone()).or_insert_with(|| cwd.clone());
             }
-            for (model, spend) in entry.older_by_model {
-                let k = self.intern(&model);
-                self.older_by_model.entry(k).or_default().merge(&spend);
+            for (model, spend) in &entry.older_by_model {
+                let k = self.intern(model);
+                self.older_by_model.entry(k).or_default().merge(spend);
             }
-            for (sid, spend) in entry.older_sessions {
-                let k = self.intern(&sid);
-                self.older_sessions.entry(k).or_default().merge(&spend);
+            for (sid, spend) in &entry.older_sessions {
+                let k = self.intern(sid);
+                self.older_sessions.entry(k).or_default().merge(spend);
             }
-            for b in entry.buckets {
+            for b in &entry.buckets {
                 let sid = self.intern(&b.session);
                 let model = self.intern(&b.model);
                 self.buckets.entry((b.hour, sid, model)).or_default().merge(&b.spend);
             }
+        }
+        for (path, entry) in files {
             for (id, cm) in entry.messages {
+                if self.seen_older.contains(&hash_id(&id)) {
+                    continue;
+                }
                 if self.messages.get(&id).is_some_and(|o| o.tokens.output >= cm.tokens.output) {
                     continue;
                 }
                 let model = self.intern(&cm.model);
                 let session = self.intern(&cm.session);
+                self.msg_owner.insert(id.clone(), path.clone());
                 self.messages.insert(id, Message { t: cm.t, model, tokens: cm.tokens, session });
             }
         }
@@ -632,6 +653,7 @@ impl Scan {
 
     fn merge_file(
         &mut self,
+        path: &Path,
         local: HashMap<String, Message>,
         entry: &mut FileEntry,
         cutoff_raw: f64,
@@ -651,6 +673,12 @@ impl Scan {
                 {
                     m.t = o.t;
                 }
+                if let Some(prev) = self.msg_owner.insert(id.clone(), path.to_path_buf())
+                    && prev != path
+                    && let Some(prev_entry) = self.files.get_mut(&prev)
+                {
+                    prev_entry.messages.remove(&id);
+                }
                 entry.messages.insert(
                     id.clone(),
                     CachedMessage {
@@ -662,7 +690,7 @@ impl Scan {
                 );
                 self.messages.insert(id, m);
             } else if !self.messages.contains_key(&id) && self.fold(&id, &m, cutoff_buckets) {
-                entry.fold_msg(&m, cutoff_buckets);
+                entry.fold_msg(&id, &m, cutoff_buckets);
             }
         }
     }
@@ -671,6 +699,7 @@ impl Scan {
         let old_ids: Vec<String> =
             self.messages.iter().filter(|(_, m)| m.t < cutoff_raw).map(|(k, _)| k.clone()).collect();
         for id in old_ids {
+            self.msg_owner.remove(&id);
             if let Some(m) = self.messages.remove(&id) {
                 self.fold(&id, &m, cutoff_buckets);
             }
@@ -899,7 +928,7 @@ mod tests {
         c2.refresh();
         {
             let s = c2.scan.lock().unwrap();
-            assert!(s.seen_older.is_empty());
+            assert_eq!(s.seen_older.len(), 2);
             assert_eq!(s.messages.len(), 1);
             assert_eq!(s.buckets.len(), 1);
         }
@@ -999,6 +1028,99 @@ mod tests {
         assert_eq!(sess["s-1"].output, 250);
         // Cache file is repaired on disk.
         assert!(load_cache(&cache_path).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn superseded_raw_message_is_not_double_counted_after_eviction_and_restart() {
+        let dir = std::env::temp_dir().join(format!("seimei-cost-dedupe-raw-{}", crate::util::uuid4()));
+        let projects = dir.join("projects");
+        let cache_path = dir.join("cost-cache.json");
+        std::fs::create_dir_all(&projects).unwrap();
+        let at = now();
+        let recent_t = at - 60.0;
+        let model = PRICES[0].0;
+
+        let a = projects.join("a.jsonl");
+        let b = projects.join("b.jsonl");
+        let mut f = File::create(&a).unwrap();
+        writeln!(f, "{}", msg_line("m-shared", "s-1", model, 1000, 10, recent_t)).unwrap();
+        drop(f);
+        let c = Cost::with_cache(&projects, cache_path.clone());
+        c.refresh();
+
+        // Resumed/forked transcript b writes a higher-output version of m-shared.
+        let mut f = File::create(&b).unwrap();
+        writeln!(f, "{}", msg_line("m-shared", "s-1", model, 1000, 80, recent_t)).unwrap();
+        drop(f);
+        c.scan.lock().unwrap().scanned = 0.0;
+        c.refresh();
+
+        // Only b's FileEntry should still own m-shared; evicting past 24h must fold it once.
+        {
+            let mut s = c.scan.lock().unwrap();
+            assert!(!s.files[&a].messages.contains_key("m-shared"));
+            assert!(s.files[&b].messages.contains_key("m-shared"));
+            let future_raw = at + 2.0 * RETAIN_RAW;
+            let future_buckets = at + RETAIN_RAW;
+            for entry in s.files.values_mut() {
+                entry.evict(future_raw, future_buckets);
+            }
+            s.evict_older(future_raw, future_buckets);
+            save_cache(&cache_path, &s.files);
+        }
+
+        let reloaded = Cost::with_cache(&projects, cache_path);
+        let sess = reloaded.sessions(0.0, f64::INFINITY);
+        assert_eq!(sess["s-1"].calls, 1);
+        assert_eq!(sess["s-1"].output, 80);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folded_message_is_not_double_counted_across_restart_or_invalidation() {
+        let dir = std::env::temp_dir().join(format!("seimei-cost-dedupe-old-{}", crate::util::uuid4()));
+        let projects = dir.join("projects");
+        let cache_path = dir.join("cost-cache.json");
+        std::fs::create_dir_all(&projects).unwrap();
+        let at = now();
+        let old_t = at - 3.0 * 86400.0;
+        let model = PRICES[0].0;
+
+        let mut f = File::create(projects.join("a.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m-old", "s-1", model, 1000, 200, old_t)).unwrap();
+        drop(f);
+        let mut f = File::create(projects.join("c.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m-c", "s-c", model, 500, 50, old_t)).unwrap();
+        drop(f);
+
+        let c1 = Cost::with_cache(&projects, cache_path.clone());
+        c1.refresh();
+        assert_eq!(c1.sessions(0.0, f64::INFINITY)["s-1"].output, 200);
+
+        // After restart, a new file repeats m-old: seen_older from disk cache prevents double counting.
+        let mut f = File::create(projects.join("b.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m-old", "s-1", model, 1000, 200, old_t)).unwrap();
+        writeln!(f, "{}", msg_line("m-b", "s-1", model, 500, 40, old_t)).unwrap();
+        drop(f);
+        let c2 = Cost::with_cache(&projects, cache_path.clone());
+        c2.refresh();
+        let sess = c2.sessions(0.0, f64::INFINITY);
+        assert_eq!(sess["s-1"].calls, 2);
+        assert_eq!(sess["s-1"].output, 240);
+
+        // Deleting c.jsonl triggers invalidation + rebuild; another copy of m-old still must not double-count.
+        std::fs::remove_file(projects.join("c.jsonl")).unwrap();
+        let mut f = File::create(projects.join("d.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m-old", "s-1", model, 1000, 200, old_t)).unwrap();
+        drop(f);
+        c2.scan.lock().unwrap().scanned = 0.0;
+        c2.refresh();
+        let sess = c2.sessions(0.0, f64::INFINITY);
+        assert_eq!(sess["s-1"].calls, 2);
+        assert_eq!(sess["s-1"].output, 240);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
