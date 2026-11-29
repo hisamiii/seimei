@@ -9,8 +9,12 @@ import java.util.Locale
 val WINDOWS = listOf("five_hour" to "5-hour", "seven_day" to "Weekly")
 private val WINDOW_NAMES = WINDOWS.toMap()
 
-/** Utilization fraction (0.0..1.0) formatted as a whole-number percentage. */
-fun pct(u: Double): String = "${Math.round(u * 100.0)}%"
+/** Utilization fraction (0.0..1.0) formatted with up to two decimals, stripping trailing zeros. */
+fun pct(u: Double): String {
+    val p = if (u.isFinite() && u > 0.0) u * 100.0 else 0.0
+    val s = "%.2f".format(Locale.US, p).trimEnd('0').trimEnd('.')
+    return "$s%"
+}
 
 /** Usage windows to display, in order: all provider-labeled buckets for Antigravity, or the standard pair plus any labeled window. */
 fun usageWindows(u: JSONObject?): List<Triple<String, String, JSONObject>> {
