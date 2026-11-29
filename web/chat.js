@@ -496,12 +496,13 @@ function secretCard(ev) {
   head.append(badge, title);
   const body = el('div', 'body task');
   body.append(el('b', null, s.label || ''), el('p', null, s.reason || ''));
-  if (s.replaces) body.append(el('p', 'warn', `It replaces the secret given before as ${s.name}.`));
-  // Typed here, the value is not saved by the browser and not spoken
+  // Typed here, the value is not spoken. A new password to the browser, and the password managers' own opt-outs:
+  // none fills the seimei login into it, and none offers to save it.
   const field = el(s.multiline ? 'textarea' : 'input', 'secret-value');
   if (s.multiline) field.rows = 4;
   else field.type = 'password';
-  field.autocomplete = 'off';
+  field.autocomplete = 'new-password';
+  for (const [k, v] of [['data-1p-ignore', ''], ['data-lpignore', 'true'], ['data-bwignore', ''], ['data-form-type', 'other']]) field.setAttribute(k, v);
   field.spellcheck = false;
   field.setAttribute('autocapitalize', 'off');
   field.setAttribute('aria-label', s.label || 'Secret');
@@ -509,7 +510,9 @@ function secretCard(ev) {
   const err = el('p', 'err');
   err.hidden = true;
   const box = el('div', 'secret-box');
-  box.append(field, el('small', null, 'It goes to a file only seimei reads, never to the chat'), err);
+  // The warning sits by the field, never below a long reason's scroll.
+  if (s.replaces) box.append(el('p', 'warn', `It replaces the secret given before as ${s.name}.`));
+  box.append(field, el('small', null, 'It goes to a file your agents use by path, never to the chat'), err);
   const foot = el('div', 'foot');
   const refuse = el('button', 'btn tonal sl morph', 'Refuse');
   const give = el('button', 'btn filled sl morph');
@@ -526,6 +529,8 @@ function secretCard(ev) {
     try {
       const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (r.status === 401) return toLogin();
+      // Saved: the page lets go of it at once, so nothing is left to save when the field goes.
+      if (r.ok) field.value = '';
       // 409: answered elsewhere, or it expired; the event stream settles the card.
       if (r.ok || r.status === 409) return;
       const said = await r.json().catch(() => ({}));
@@ -667,6 +672,8 @@ function settle(done) {
   if (!card) return;
   const outcome = done.outcome;
   card.classList.add('settled', outcome);
+  // A secret field is emptied before it goes: a password field that leaves with text in it reads as a login to save.
+  card.querySelectorAll('.secret-value').forEach((f) => { f.value = ''; });
   card.querySelectorAll('.foot, .choices, textarea.note, .secret-box').forEach((n) => n !== card.querySelector('.foot') && n.remove());
   const foot = card.querySelector('.foot');
   foot.hidden = false;

@@ -598,7 +598,7 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .wcard.approval.cancelled .foot .left, .wcard.approval.restart .foot .left { color: var(--text-3); }
 .wcard.approval .sub { font-size: 12px; color: var(--text-3); }
 .wcard.approval.secret .body p { margin: 4px 0 0; color: var(--text-2); }
-.wcard.approval.secret .body p.warn { color: var(--warn); }
+.wcard.approval .secret-box p.warn { margin: 0 0 4px; font-size: 14px; color: var(--warn); }
 .wcard.approval .secret-box { display: flex; flex-direction: column; gap: 4px; }
 .wcard.approval .secret-value { font: 14px var(--mono); color: var(--text); background: var(--surface); border: 1.5px solid var(--container-highest); border-radius: 12px; padding: 10px 12px; outline: none; resize: vertical; }
 .wcard.approval .secret-value:focus { border-color: var(--primary); }

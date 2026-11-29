@@ -202,7 +202,7 @@ async function openSecrets() {
     const del = el('button', 'btn text', 'Delete');
     del.type = 'button';
     del.addEventListener('click', async () => {
-      const body = 'seimei and its plugins can no longer use it; an agent asks for it again if it needs it';
+      const body = 'The file is removed. A plugin that read it keeps it until seimei restarts; revoke it at its service if it may have leaked';
       if (!await ask({ headline: `Delete ${s.name}?`, body, confirm: 'Delete' })) return;
       const ok = await post(`api/secrets/${encodeURIComponent(s.name)}/delete`, {}).then(() => true, () => false);
       if (!ok) snack("Couldn't delete it");
@@ -211,7 +211,7 @@ async function openSecrets() {
     row.append(text, del);
     list.append(row);
   }
-  const note = 'An agent asks for a token, password or key on a card; the value goes to a file only you and seimei can read, never to the chat';
+  const note = 'An agent asks for a token, password or key on a card; the value goes to a file your agents use by path, never to the chat';
   sheet.body.replaceChildren(el('h2', 'list', 'Secrets'), el('p', 'usage-note', note),
     r.secrets.length ? list : el('p', 'usage-note', 'None yet'));
   showSheet('secrets');
