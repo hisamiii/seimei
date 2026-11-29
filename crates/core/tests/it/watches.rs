@@ -387,3 +387,82 @@ fn shikigami_all_done_observes_released_and_add_race() {
     assert!(w.rules().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn after_restart_wakes_on_next_start_and_keeps_newer_rules() {
+    let dir = std::env::temp_dir().join(format!("seimei-watch-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let make = |told: Arc<Mutex<Vec<String>>>| {
+        let push = Push::new(
+            Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap()),
+            None,
+            Fcm::new(dir.join("fcm.json")),
+            WebPush::new(dir.join("vapid.pem"), "x"),
+        );
+        Watches::new(&dir.join("watches.json"), push, Box::new(move |line| told.lock().unwrap().push(line.into())))
+    };
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let w = make(told.clone());
+
+    // Needs a note or a title.
+    let err = w.add(NewRule { trigger: "after_restart".into(), ..Default::default() }).unwrap_err();
+    assert!(err.contains("a note for you, or a title"), "{err}");
+
+    let r1 = w
+        .add(NewRule {
+            trigger: "after_restart".into(),
+            note: "confirm deploy".into(),
+            title: "deploy: {detail}".into(),
+            level: "normal".into(),
+            hours: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let id1 = r1["id"].as_str().unwrap().to_string();
+    assert!(w.listing().contains(&format!("{id1}: after_restart, expires in")), "{}", w.listing());
+    assert_eq!(w.rows()[0]["group"], "reboot");
+    assert_eq!(w.rows()[0]["title"], "confirm deploy");
+    let started_at = r1["created"].as_f64().unwrap() + 1.0;
+
+    // A rule created after startup must not fire for this startup.
+    drop(w);
+    let w = make(told.clone());
+    let r2 = w
+        .add(NewRule {
+            trigger: "after_restart".into(),
+            note: "next restart".into(),
+            level: "normal".into(),
+            hours: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let id2 = r2["id"].as_str().unwrap().to_string();
+    // Simulate r2 having been created after started_at.
+    let mut rules: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("watches.json")).unwrap()).unwrap();
+    rules.iter_mut().find(|r| r["id"] == id2).unwrap()["created"] = json!(started_at + 2.0);
+    std::fs::write(dir.join("watches.json"), serde_json::to_string(&rules).unwrap()).unwrap();
+    let w = make(told.clone());
+
+    let n = w.fire_after_restart(started_at, "The deploy started at 21:20 finished: deployed abc1234.");
+    assert_eq!(n, 1);
+    let got = std::mem::take(&mut *told.lock().unwrap());
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        got[0].contains(&format!("watch {id1} fired: seimei restarted. The deploy started at 21:20 finished: deployed abc1234."))
+            && got[0].contains("Your note: confirm deploy")
+            && got[0].contains("Pinged the user \"deploy: seimei restarted."),
+        "{got:?}"
+    );
+    // Only r2 remains for the following restart.
+    assert_eq!(w.rules().len(), 1);
+    assert_eq!(w.rules()[0]["id"], id2);
+
+    // On a later plain restart (no deploy), r2 fires with just "seimei restarted.".
+    let n2 = w.fire_after_restart(started_at + 10.0, "");
+    assert_eq!(n2, 1);
+    let got2 = std::mem::take(&mut *told.lock().unwrap());
+    assert_eq!(got2, [format!("watch {id2} fired: seimei restarted.\nYour note: next restart")]);
+    assert!(w.rules().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

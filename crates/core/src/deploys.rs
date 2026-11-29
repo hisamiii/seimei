@@ -55,15 +55,54 @@ pub fn note(state: &Path) -> String {
     }
 }
 
-/// A deploy in its restart step is this restart: give it the moment it takes to write its result.
+/// A deploy in its restart or verify step is this restart: give it the moment it takes to write its result.
 pub async fn settled(state: &Path, timeout: Duration) {
     let end = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < end {
-        let restarting = last(state)
-            .is_some_and(|d| d["state"] == "running" && d["step"] == "restart" && now() - num(&d["updated"]) <= 120.0);
+        let restarting = last(state).is_some_and(|d| {
+            d["state"] == "running"
+                && matches!(d["step"].as_str(), Some("restart" | "verify"))
+                && now() - num(&d["updated"]) <= 120.0
+        });
         if !restarting {
             return;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn settled_waits_through_verify_step() {
+        let dir = std::env::temp_dir().join(format!("seimei-deploy-settled-{}", crate::util::uuid4()));
+        let deploy_dir = dir.join("deploy");
+        std::fs::create_dir_all(&deploy_dir).unwrap();
+        let path = deploy_dir.join("last.json");
+        let t = now();
+        let write = |state: &str, step: &str, extra: Option<(&str, Value)>| {
+            let mut v = json!({"unit": "seimei-deploy-1", "rev": "main", "started": t, "updated": now(), "state": state, "step": step});
+            if let Some((k, val)) = extra {
+                v[k] = val;
+            }
+            std::fs::write(&path, v.to_string()).unwrap();
+        };
+        write("running", "verify", None);
+        let p = path.clone();
+        let updater = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let v = json!({"unit": "seimei-deploy-1", "rev": "main", "started": t, "updated": now(),
+                "finished": now(), "state": "done", "step": "restart", "result": "deployed abc1234"});
+            std::fs::write(&p, v.to_string()).unwrap();
+        });
+        settled(&dir, Duration::from_secs(5)).await;
+        updater.await.unwrap();
+        let d = last(&dir).unwrap();
+        assert_eq!(d["state"], "done");
+        assert!(note(&dir).contains("deployed abc1234"), "{}", note(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

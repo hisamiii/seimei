@@ -575,7 +575,8 @@ fn main() {
             tokio::spawn(seimei_core::boot::after(app.pool.clone(), app.watches.clone(), mid_task, resumed));
         }
         app.adopter.startup();
-        tokio::spawn(deploy_note(state.clone(), app.dispatcher.clone()));
+        let started_at = seimei_core::util::now();
+        tokio::spawn(deploy_note(state.clone(), app.dispatcher.clone(), app.watches.clone(), started_at));
         tokio::spawn(app.dispatcher.clone().run());
         tokio::spawn(app.usage.clone().poll_loop());
         tokio::spawn(app.pool.clone().sweep());
@@ -717,14 +718,25 @@ fn wire(app: &Arc<seimei_server::App>) {
     }));
 }
 
-/// seimei hears how the deploy that restarted it went (only one that just ended).
-async fn deploy_note(state: std::path::PathBuf, dispatcher: Arc<dispatcher::Dispatcher>) {
+/// seimei hears how the deploy that restarted it went, and any armed after_restart watches wake it once it settles.
+async fn deploy_note(
+    state: std::path::PathBuf,
+    dispatcher: Arc<dispatcher::Dispatcher>,
+    watches: Arc<seimei_core::watches::Watches>,
+    started_at: f64,
+) {
     use seimei_core::deploys;
     deploys::settled(&state, std::time::Duration::from_secs(30)).await;
-    let Some(d) = deploys::last(&state) else { return };
-    let finished = d["finished"].as_f64().or_else(|| d["finished"].as_str().and_then(|s| s.parse().ok()));
-    if d["state"] != "running" && seimei_core::util::now() - finished.unwrap_or(0.0) < 120.0 {
-        dispatcher.note(&deploys::note(&state), Some("deploy"));
+    let deploy = deploys::last(&state)
+        .filter(|d| {
+            let finished = d["finished"].as_f64().or_else(|| d["finished"].as_str().and_then(|s| s.parse().ok()));
+            d["state"] != "running" && seimei_core::util::now() - finished.unwrap_or(0.0) < 120.0
+        })
+        .map(|_| deploys::note(&state))
+        .unwrap_or_default();
+    let woken = watches.fire_after_restart(started_at, &deploy);
+    if woken == 0 && !deploy.is_empty() {
+        dispatcher.note(&deploy, Some("deploy"));
     }
 }
 
