@@ -544,9 +544,10 @@ val TITLES = mapOf("chat" to "seimei", "threads" to "Side threads", "agents" to 
 fun AppScreen(vm: Seimei) {
     val drawer = rememberSideDrawer()
     val activity = LocalActivity.current
-    // Android's back gesture owns the screen's edges: on the top screens one from the left edge opens the drawer, which follows it.
-    // The right edge and the back button keep their meaning: to the chat, then out of the app.
-    PredictiveBackHandler(vm.page == null && !drawer.isOpen) { events ->
+    val ime = WindowInsets.isImeVisible
+    // Left-edge back opens the drawer; right-edge/button returns to chat then backgrounds the app.
+    // Disabled while the keyboard is open so Android's IME back handler dismisses the keyboard first.
+    PredictiveBackHandler(vm.page == null && !drawer.isOpen && !ime) { events ->
         var left = false
         try {
             events.collect { e ->
@@ -701,12 +702,14 @@ private fun Lanes(vm: Seimei, still: Boolean) {
 
 /** Predictive back for a screen: during the gesture it shrinks toward 90% and leans to the swipe edge (8dp margin, rounded corners).
  * On commit it leaves on emphasized accelerate and onBack runs; on cancel it comes back. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun predictiveBack(enabled: Boolean = true, onBack: () -> Unit): Modifier {
     val back = remember { Animatable(0f) }
     var edge by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
-    PredictiveBackHandler(enabled) { events ->
+    val ime = WindowInsets.isImeVisible
+    PredictiveBackHandler(enabled && !ime) { events ->
         try {
             events.collect { e ->
                 edge = e.swipeEdge
