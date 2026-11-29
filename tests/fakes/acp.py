@@ -26,6 +26,7 @@ DSH_OPTIONS = [{"optionId": "allow-once", "name": "Allow once", "kind": "allow_o
 out_lock = threading.Lock()
 waiting: dict = {}  # id of a request to the client -> queue for its answer
 cancelled: set = set()  # sessions whose turn the client cancelled
+steerable: dict = {}  # sid -> {"steered": Event, "tool_done": Event} for an active steerable turn
 sessions: dict = {}  # id -> {"cwd", "mcp", "mode", "history"}
 next_id = [0]
 
@@ -69,9 +70,35 @@ def save(sid: str):
     (DIR / "sessions" / f"{sid}.json").write_text(json.dumps({"cwd": s["cwd"], "history": s["history"]}))
 
 
-def turn(sid: str, text: str) -> str:
+def turn(sid: str, text: str, req_id: int) -> str:
     """Plays one prompt; its stop reason."""
     cmd, _, rest = next((ln for ln in text.splitlines() if ln.startswith("!")), "").partition(" ")
+    if cmd == "!steertool":
+        st = {"steered": threading.Event(), "tool_done": threading.Event()}
+        steerable[sid] = st
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_s1", "title": "Run make", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "make"}})
+        for _ in range(500):
+            if st["steered"].is_set():
+                send({"id": req_id, "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 120, "outputTokens": 15, "totalTokens": 135},
+                }})
+                time.sleep(0.05)
+                update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_s1", "status": "completed",
+                             "content": [{"type": "content", "content": {"type": "text", "text": "ran make"}}]})
+                st["tool_done"].set()
+                return "superseded"
+            if sid in cancelled:
+                steerable.pop(sid, None)
+                update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_s1", "status": "failed"})
+                return "cancelled"
+            time.sleep(0.02)
+        steerable.pop(sid, None)
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_s1", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "ran make"}}]})
+        say(sid, "Old reply.")
+        return "end_turn"
     if cmd == "!think":
         say(sid, "Thinking it over.", "agent_thought_chunk")
         say(sid, "Done thinking.")
@@ -220,9 +247,23 @@ def prompt(i, p: dict):
         return
     text = "".join(b.get("text", "") for b in p["prompt"] if b.get("type") == "text")
     sessions[sid]["history"].append(["user_message_chunk", text])
-    cancelled.discard(sid)
-    stop = turn(sid, text)
+    prev = steerable.pop(sid, None)
+    if prev is not None:
+        prev["steered"].set()
+        prev["tool_done"].wait(timeout=5)
+        if sid in cancelled:
+            stop = "cancelled"
+        elif text.strip() == "!wait":
+            stop = turn(sid, text, i)
+        else:
+            say(sid, f"Steered: {text.strip()}")
+            stop = "end_turn"
+    else:
+        cancelled.discard(sid)
+        stop = turn(sid, text, i)
     save(sid)
+    if stop == "superseded":
+        return
     if stop.startswith("error:"):
         send({"id": i, "error": {"code": -32603, "message": stop.removeprefix("error:")}})
     else:
@@ -241,8 +282,9 @@ def handle(msg: dict):
                 "mcpCapabilities": {"http": False, "sse": False}}
         if os.environ.get("FAKE_ACP_RESUME"):
             caps["sessionCapabilities"] = {"resume": {}}
+        name = "Antigravity ACP Server" if os.environ.get("FAKE_ACP_STEER") else "fake-acp"
         send({"id": i, "result": {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": [],
-                                  "agentInfo": {"name": "fake-acp", "version": "0.1.0"}}})
+                                  "agentInfo": {"name": name, "version": "0.1.0"}}})
     elif method in ("session/new", "session/load", "session/resume"):
         if not Path(p.get("cwd", "")).is_dir():
             send({"id": i, "error": {"code": -32602, "message": f"no folder {p.get('cwd')}"}})

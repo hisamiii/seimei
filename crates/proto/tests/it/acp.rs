@@ -310,6 +310,47 @@ async fn load_goes_on_with_a_session() {
 }
 
 #[tokio::test]
+async fn superseded_prompt_steers_without_premature_turn_end() {
+    let mut o = options("steer");
+    o.env.push(("FAKE_ACP_STEER".into(), "1".into()));
+    let mut c = Client::connect(o.clone(), Pick::new(None)).await.unwrap();
+    assert!(c.supports_steer());
+
+    c.prompt_text("!steertool").unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap();
+    assert!(matches!(first, Some(Event::Update(Update::ToolCall(ref t))) if t.id == "call_s1"), "{first:?}");
+
+    // Steering mid-turn resolves the old prompt early; only the steered prompt emits TurnEnd.
+    c.prompt_text("switch to tests").unwrap();
+    let (ups, end) = turn(&mut c).await;
+    assert_eq!(end, Ok("end_turn".into()));
+    assert!(ups.iter().any(|u| matches!(u, Update::Usage(v) if v["inputTokens"] == 120)), "{ups:?}");
+    assert!(
+        ups.iter().any(|u| matches!(u, Update::ToolCallUpdate(t) if t.id == "call_s1" && t.status == "completed")),
+        "{ups:?}"
+    );
+    assert!(ups.contains(&text("Steered: switch to tests")), "{ups:?}");
+
+    // Cancelling a steered turn ends cleanly with cancelled.
+    c.prompt_text("!steertool").unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap();
+    assert!(matches!(first, Some(Event::Update(Update::ToolCall(_)))), "{first:?}");
+    c.prompt_text("!wait").unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap() {
+            Some(Event::Update(u)) if u == text("Working.") => break,
+            Some(Event::Update(_)) => {}
+            other => panic!("unexpected before Working.: {other:?}"),
+        }
+    }
+    c.cancel().unwrap();
+    assert_eq!(turn(&mut c).await.1, Ok("cancelled".into()));
+
+    c.close().await;
+    conform(&o.cwd);
+}
+
+#[tokio::test]
 async fn missing_folder_and_missing_agent() {
     let mut o = options("missing");
     o.cwd = o.cwd.join("not-here");

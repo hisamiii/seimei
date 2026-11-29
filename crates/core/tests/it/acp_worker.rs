@@ -58,7 +58,15 @@ async fn acp_shikigami() {
         ..Agent::default()
     };
     let broken = Agent { command: "/nonexistent/acp-agent".into(), ..agent.clone() };
-    pool.agents.set(BTreeMap::from([("fake".to_string(), agent), ("broken".to_string(), broken)])).unwrap();
+    let mut steer = agent.clone();
+    steer.env.push(("FAKE_ACP_STEER".into(), "1".into()));
+    pool.agents
+        .set(BTreeMap::from([
+            ("fake".to_string(), agent),
+            ("broken".to_string(), broken),
+            ("steer".to_string(), steer),
+        ]))
+        .unwrap();
 
     // Cards: answered from this list in order (true approves), each kept.
     let answers = Arc::new(Mutex::new(Vec::<bool>::new()));
@@ -356,6 +364,26 @@ async fn acp_shikigami() {
     let w2 = w.clone();
     assert!(until(20, || w2.state() == "failed").await, "{}", w.state());
     assert_eq!(w.rec().summary, "Failed: the agent exited");
+
+    // 14. An agent that supports mid-turn steering gets the prompt at once without a premature done report.
+    let w = pool.summon(Summon { name: "steery".into(), task: "!steertool".into(), ..summon("acp:steer") }).await.unwrap();
+    let w2 = w.clone();
+    assert!(
+        until(20, || log(&w2).iter().any(|e| e["type"] == "tool" && e["tool_id"] == "call_s1")).await,
+        "{:?}",
+        log(&w)
+    );
+    w.send("focus on tests", None, vec![]).await.unwrap();
+    assert!(until(20, || w2.state() == "done").await, "{}", w.state());
+    assert_eq!(w.rec().result, "Steered: focus on tests");
+    let reports: Vec<Arc<Value>> = events
+        .after(0)
+        .into_iter()
+        .filter(|e| e["type"] == "worker" && e["worker"] == w.id.as_str() && e["event"] != "summoned")
+        .collect();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0]["event"], "done");
+    assert_eq!(reports[0]["text"], "Steered: focus on tests");
 
     let _ = std::fs::remove_dir_all(&base);
 }

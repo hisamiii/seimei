@@ -245,6 +245,8 @@ pub(crate) struct Rpc {
     pub(crate) pending: Mutex<HashMap<u64, Waiter>>,
     /// The agent's requests still open: their JSON-RPC id, task, and the answer a cancel gives.
     pub(crate) inflight: Mutex<HashMap<String, (Value, AbortHandle, Value)>>,
+    /// The latest in-flight `session/prompt` JSON-RPC id (0 when none is active).
+    active_prompt: AtomicU64,
     next: AtomicU64,
 }
 
@@ -261,7 +263,13 @@ impl Rpc {
     #[cfg(test)]
     pub(crate) fn detached() -> (Rpc, mpsc::UnboundedReceiver<String>) {
         let (out, rx) = mpsc::unbounded_channel();
-        let rpc = Rpc { out, pending: Mutex::default(), inflight: Mutex::default(), next: AtomicU64::new(0) };
+        let rpc = Rpc {
+            out,
+            pending: Mutex::default(),
+            inflight: Mutex::default(),
+            active_prompt: AtomicU64::new(0),
+            next: AtomicU64::new(0),
+        };
         (rpc, rx)
     }
 }
@@ -311,7 +319,13 @@ impl Client {
         }
         let (proc, out, stdout) = Proc::spawn(&mut cmd).map_err(Error::Spawn)?;
         let (ev_tx, events) = mpsc::unbounded_channel();
-        let rpc = Arc::new(Rpc { out, pending: Mutex::default(), inflight: Mutex::default(), next: AtomicU64::new(0) });
+        let rpc = Arc::new(Rpc {
+            out,
+            pending: Mutex::default(),
+            inflight: Mutex::default(),
+            active_prompt: AtomicU64::new(0),
+            next: AtomicU64::new(0),
+        });
         let c = Client {
             rpc,
             events,
@@ -416,14 +430,25 @@ impl Client {
                 || self.init["agentInfo"]["name"] == json!("Antigravity ACP Server"))
     }
 
+    /// Whether the ACP agent accepts a new `session/prompt` mid-turn to steer the active turn.
+    pub fn supports_steer(&self) -> bool {
+        self.codex.is_none() && self.init["agentInfo"]["name"] == json!("Antigravity ACP Server")
+    }
+
     /// Start an ACP turn on content blocks (text, and images if [`Client::takes_images`]).
     pub fn prompt(&self, blocks: Vec<Value>) -> Result<(), Error> {
         let rpc = &self.rpc;
         let n = rpc.id();
-        rpc.pending.lock().unwrap().insert(n, Waiter::Turn);
+        let prev = {
+            let mut pending = rpc.pending.lock().unwrap();
+            pending.insert(n, Waiter::Turn);
+            rpc.active_prompt.swap(n, Ordering::SeqCst)
+        };
         let params = json!({"sessionId": self.session_id, "prompt": blocks});
         rpc.send(json!({"jsonrpc": "2.0", "id": n, "method": "session/prompt", "params": params})).inspect_err(|_| {
-            rpc.pending.lock().unwrap().remove(&n);
+            let mut pending = rpc.pending.lock().unwrap();
+            pending.remove(&n);
+            let _ = rpc.active_prompt.compare_exchange(n, prev, Ordering::SeqCst, Ordering::SeqCst);
         })
     }
 
@@ -588,7 +613,13 @@ async fn read(stdout: ChildStdout, handler: Arc<dyn Handler>, rpc: Arc<Rpc>, eve
                         let _ = rpc.send(json!({"jsonrpc": "2.0", "id": id, "error": err}));
                     }
                     (None, Some(id)) => {
-                        let Some(w) = id.as_u64().and_then(|n| rpc.pending.lock().unwrap().remove(&n)) else {
+                        let Some((w, active)) = id.as_u64().and_then(|n| {
+                            let mut pending = rpc.pending.lock().unwrap();
+                            let w = pending.remove(&n)?;
+                            let active = matches!(w, Waiter::Turn)
+                                && rpc.active_prompt.compare_exchange(n, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+                            Some((w, active))
+                        }) else {
                             continue;
                         };
                         let res = match v.get("error").filter(|e| !e.is_null()) {
@@ -600,6 +631,15 @@ async fn read(stdout: ChildStdout, handler: Arc<dyn Handler>, rpc: Arc<Rpc>, eve
                                 let _ = tx.send(res);
                             }
                             Waiter::Turn => {
+                                if let Ok(r) = &res
+                                    && let Some(u) = r.get("usage").filter(|u| !u.is_null())
+                                {
+                                    let _ = events.send(Event::Update(Update::Usage(u.clone())));
+                                }
+                                // Only the latest prompt ends the turn; a superseded one stays quiet.
+                                if !active {
+                                    continue;
+                                }
                                 // Calls the turn left open (cancelled, or never given a final status) end with it.
                                 calls.clear();
                                 let end = res.map(|r| s(&r["stopReason"]));
@@ -614,9 +654,13 @@ async fn read(stdout: ChildStdout, handler: Arc<dyn Handler>, rpc: Arc<Rpc>, eve
             }
         }
     }
-    // The agent is gone: a turn still running ends, requests fail (their senders drop).
-    let turns = rpc.pending.lock().unwrap().drain().filter(|(_, w)| matches!(w, Waiter::Turn)).count();
-    for _ in 0..turns {
+    // The agent is gone: the active turn ends once, and requests fail (their senders drop).
+    let active = {
+        let mut pending = rpc.pending.lock().unwrap();
+        pending.clear();
+        rpc.active_prompt.swap(0, Ordering::SeqCst)
+    };
+    if active != 0 {
         let _ = events.send(Event::TurnEnd(Err("the agent exited".into())));
     }
     for (_, (_, task, _)) in rpc.inflight.lock().unwrap().drain() {

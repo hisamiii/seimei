@@ -98,7 +98,12 @@ impl Session {
         })
     }
 
-    /// A new turn on a message: its text, and its images as blocks where the agent takes them.
+    /// Whether a message sent mid-turn can steer the running turn directly.
+    fn can_steer(&self) -> bool {
+        self.is_agy || self.client.supports_steer()
+    }
+
+    /// A new turn (or a mid-turn steer) on a message: its text, and its images as blocks where the agent takes them.
     fn start(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         let mut text = match self.prompt.take() {
             Some(p) => format!("{p}\n\n{text}"),
@@ -116,9 +121,8 @@ impl Session {
             self.client.prompt_text(&text)
         };
         sent.map_err(|e| e.to_string())?;
-        self.reply.clear();
-        self.thought.clear();
-        self.thinking = false;
+        self.said();
+        self.flush_thought();
         self.turn = true;
         self.queue.push_back(Ev::Step);
         Ok(())
@@ -184,14 +188,15 @@ impl Session {
                 self.said();
                 self.flush_thought();
                 self.turn = false;
-                if let Some(u) = self.usage.take() {
-                    let session = self.client.session_id.clone();
-                    self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model))));
-                } else if self.is_agy {
+                if self.is_agy {
+                    self.usage = None;
                     let session = self.client.session_id.clone();
                     if let Some(u) = crate::agy::session_usage(None, &session) {
                         self.queue.push_back(Ev::Usage(session, Some(u)));
                     }
+                } else if let Some(u) = self.usage.take() {
+                    let session = self.client.session_id.clone();
+                    self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model))));
                 }
                 let failed = match end {
                     Ok(r) if r == "end_turn" => None,
@@ -232,7 +237,7 @@ impl Harness for Session {
     }
 
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
-        if self.turn {
+        if self.turn && !self.can_steer() {
             self.waiting.push((text.to_string(), images.to_vec()));
             return Ok(());
         }
@@ -271,15 +276,17 @@ impl Harness for Session {
     }
 }
 
-/// Codex's token use as the default harness counts it per model: the thread's totals, cache reads apart from the input.
+/// Token use as the default harness counts it per model: cache reads apart from input.
 fn model_usage(u: &Value, model: &str) -> Value {
-    let t = &u["total"];
+    let t = if u["total"].is_object() { &u["total"] } else { u };
     let n = |k: &str| t[k].as_i64().unwrap_or(0);
+    let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);
+    let write = t["cacheWriteInputTokens"].as_i64().or_else(|| t["cachedWriteTokens"].as_i64()).unwrap_or(0);
     json!({model: {
-        "inputTokens": n("inputTokens") - n("cachedInputTokens"),
+        "inputTokens": (n("inputTokens") - cached).max(0),
         "outputTokens": n("outputTokens"),
-        "cacheReadInputTokens": n("cachedInputTokens"),
-        "cacheCreationInputTokens": n("cacheWriteInputTokens"),
+        "cacheReadInputTokens": cached,
+        "cacheCreationInputTokens": write,
     }})
 }
 

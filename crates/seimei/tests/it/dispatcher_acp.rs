@@ -339,3 +339,68 @@ async fn rollover(state: PathBuf, work: PathBuf, fake: PathBuf) {
     task.abort();
     let _ = task.await;
 }
+
+#[test]
+fn steer_mid_turn_on_antigravity_acp() {
+    let base = std::env::temp_dir().join(format!("seimei-steer-acp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut env = crate::env::Env::lock();
+    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_steer(state, work.canonicalize().unwrap(), fake));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_steer(state: PathBuf, work: PathBuf, fake: PathBuf) {
+    let d = crate::dispatcher::app_on(&state, &work, "harness = \"acp:steer\"");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let agent = Agent {
+        command: root.join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+            ("FAKE_ACP_STEER".into(), "1".into()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    d.pool.agents.set(BTreeMap::from([("steer".to_string(), agent)])).unwrap();
+    let task = tokio::spawn(d.dispatcher.clone().run());
+
+    let from = d.events.last_id();
+    d.dispatcher.send("!steertool", &[], vec![], &[], None, None);
+    assert!(until(20, || after(&d, from).iter().any(|e| e["type"] == "tool" && e["tool_id"] == "call_s1")).await);
+    assert!(d.dispatcher.busy());
+
+    d.dispatcher.send("focus on tests", &[], vec![], &[], None, None);
+    assert!(
+        until(20, || after(&d, from).iter().any(|e| e["type"] == "assistant") && !d.dispatcher.busy()).await,
+        "{:?}",
+        after(&d, from)
+    );
+    let evs = after(&d, from);
+    let users: Vec<&Value> = evs.iter().filter(|e| e["type"] == "user").collect();
+    let replies: Vec<&Value> = evs.iter().filter(|e| e["type"] == "assistant").collect();
+    assert_eq!(replies.len(), 1, "{evs:?}");
+    assert_eq!(replies[0]["text"], "Steered: focus on tests");
+    assert_eq!(replies[0]["re"], users[1]["id"]);
+
+    // The steer prompt went while the first prompt was still open (before its RPC response).
+    let msgs = log(&fake);
+    let first_idx = msgs.iter().position(|m| m["method"] == "session/prompt").unwrap();
+    let first_id = &msgs[first_idx]["id"];
+    let first_done = msgs.iter().position(|m| &m["id"] == first_id && m["result"].is_object()).unwrap();
+    let second_idx = first_idx + 1 + msgs[first_idx + 1..].iter().position(|m| m["method"] == "session/prompt").unwrap();
+    assert!(second_idx < first_done, "steer prompt waited for the first prompt to end");
+
+    task.abort();
+    let _ = task.await;
+}
