@@ -8,13 +8,14 @@ mod update;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// mimalloc keeps freed memory a second and commits whole arenas up front; with THP on that left the server at 2-3x glibc's RSS.
-/// So give memory back at once and commit as used; turning THP off instead would need a prctl that every child inherits.
+/// mimalloc keeps freed memory a second, commits whole arenas up front and allows THP; that left the server at 2-3x glibc's RSS.
+/// Run before main so the options take effect before the first arena mmap; ALLOW_THP=0 uses MADV_NOHUGEPAGE on mimalloc's own arenas, so children never inherit it.
 /// The option numbers are mimalloc v3's `mi_option_t`.
 #[cfg(target_os = "linux")]
-fn tune_alloc() {
+extern "C" fn tune_alloc() {
     const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
     const PURGE_DELAY: std::ffi::c_int = 15;
+    const ALLOW_THP: std::ffi::c_int = 43;
     unsafe extern "C" {
         fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
     }
@@ -22,11 +23,14 @@ fn tune_alloc() {
     unsafe {
         mi_option_set(ARENA_EAGER_COMMIT, 0);
         mi_option_set(PURGE_DELAY, 0);
+        mi_option_set(ALLOW_THP, 0);
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn tune_alloc() {}
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static TUNE_ALLOC: extern "C" fn() = tune_alloc;
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -350,7 +354,6 @@ fn runtime(workers: usize) -> tokio::runtime::Runtime {
 }
 
 fn main() {
-    tune_alloc();
     let a = args();
     if a.command == "plugin" {
         // The agent's CLI starts it for a session: an MCP server on stdin and stdout.
