@@ -1785,7 +1785,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-        fun attach(uris: List<Uri>) {
+    fun attach(uris: List<Uri>) {
         viewModelScope.launch {
             for (uri in uris) {
                 if (attachments.count { it is Attachment.Photo } >= MAX_IMAGES) break
