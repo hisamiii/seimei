@@ -1343,7 +1343,11 @@ impl Session {
                 ContentBlock::ToolUse { id, name, input } => {
                     self.step(id, name, input);
                     let summary = summarize(input);
-                    self.w.add(json!({"type": "tool", "tool_id": id, "name": name, "summary": summary}));
+                    let mut ev = json!({"type": "tool", "tool_id": id, "name": name, "summary": summary});
+                    if let Some(cmd) = crate::transcripts::full_command(input, &summary) {
+                        ev["command"] = json!(cmd);
+                    }
+                    self.w.add(ev);
                     self.w.doing(json!({"name": name, "summary": summary}));
                 }
                 _ => {}

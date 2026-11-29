@@ -329,10 +329,14 @@ fn page_events(evs: &[Value]) -> Vec<Value> {
                 }
             }
             "effect" => {
-                let summary = summary(&e["detail"]["input"]);
-                out.push(
-                    json!({"id": id, "type": "tool", "name": e["title"], "tool_id": id, "summary": summary, "t": t}),
-                );
+                let inp = &e["detail"]["input"];
+                let sum = summary(inp);
+                let mut ev =
+                    json!({"id": id, "type": "tool", "name": e["title"], "tool_id": id, "summary": sum, "t": t});
+                if let Some(cmd) = crate::transcripts::full_command(inp, &sum) {
+                    ev["command"] = json!(cmd);
+                }
+                out.push(ev);
                 if done {
                     let text = as_text(&e["state"]["outputText"]);
                     let text =

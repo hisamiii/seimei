@@ -1334,7 +1334,11 @@ impl Turns {
                 if agent.is_none() {
                     self.route_held(false);
                     let summary = summarize(&input);
-                    self.events.add(json!({"type": "tool", "tool_id": id, "name": name, "summary": summary}));
+                    let mut ev = json!({"type": "tool", "tool_id": id, "name": name, "summary": summary});
+                    if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
+                        ev["command"] = json!(cmd);
+                    }
+                    self.events.add(ev);
                 }
             }
             Ev::Result { id, text, error } => {

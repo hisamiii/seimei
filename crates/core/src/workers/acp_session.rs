@@ -147,7 +147,11 @@ impl Session {
                         let call = Call { who, worker, session, agent: None, id: &t.id, tool: &tool, input: &input };
                         self.pool.audit.call(call);
                         let (name, summary) = tool_line(&t);
-                        self.w.add(json!({"type": "tool", "tool_id": t.id, "name": name, "summary": summary}));
+                        let mut ev = json!({"type": "tool", "tool_id": t.id, "name": name, "summary": summary});
+                        if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
+                            ev["command"] = json!(cmd);
+                        }
+                        self.w.add(ev);
                         self.w.doing(json!({"name": name, "summary": summary}));
                     }
                     Update::ToolCallUpdate(t) if matches!(t.status.as_str(), "completed" | "failed") => {

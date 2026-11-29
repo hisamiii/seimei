@@ -469,8 +469,13 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
                     open.push_back(tid.clone());
                     if emit {
                         let args = decode_args(&tc["args"]);
-                        out.push(json!({"id": tid, "type": "tool", "name": tc["name"], "tool_id": tid,
-                            "summary": call_summary(&args), "t": t}));
+                        let sum = call_summary(&args);
+                        let mut ev = json!({"id": tid, "type": "tool", "name": tc["name"], "tool_id": tid,
+                            "summary": sum, "t": t});
+                        if let Some(cmd) = crate::transcripts::full_command(&args, &sum) {
+                            ev["command"] = json!(cmd);
+                        }
+                        out.push(ev);
                     }
                 }
             }
@@ -1273,6 +1278,15 @@ mod tests {
         assert_eq!(evs[5]["text"].as_str().unwrap().len(), 25_000);
         assert_eq!(evs[6]["type"], "tool");
         assert_eq!(evs[6]["summary"], "foo");
+        assert!(evs[6].get("command").is_none());
+        // Multi-line CommandLine keeps a one-line summary and attaches the full command.
+        let run = page_events(
+            &[json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-11-28T12:00:06Z",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"echo one\\necho two\""}}]})],
+            None,
+        );
+        assert_eq!((run[0]["summary"].as_str(), run[0]["command"].as_str()), (Some("echo one"), Some("echo one\necho two")));
     }
 
     #[test]

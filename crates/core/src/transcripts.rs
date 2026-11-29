@@ -177,6 +177,9 @@ pub fn text_of(content: &Value) -> String {
     }
 }
 
+/// What a tool call's full command shows at most.
+pub const COMMAND_CHARS: usize = 8000;
+
 /// One line saying what a tool call does.
 pub(crate) fn summary(inp: &Value) -> String {
     let first = |s: &str| s.trim().lines().next().unwrap_or("").chars().take(200).collect::<String>();
@@ -189,6 +192,21 @@ pub(crate) fn summary(inp: &Value) -> String {
         }
     }
     chars(&inp.to_string(), 200)
+}
+
+/// Full shell command from a tool input when it differs from the one-line summary, capped at COMMAND_CHARS.
+pub fn full_command(inp: &Value, summary: &str) -> Option<String> {
+    let raw = ["command", "CommandLine", "cmd"]
+        .iter()
+        .find_map(|k| inp[k].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let trimmed = if raw.chars().count() <= COMMAND_CHARS {
+        raw.to_string()
+    } else {
+        format!("{}\n[...]", chars(raw, COMMAND_CHARS - 6))
+    };
+    (trimmed != summary).then_some(trimmed)
 }
 
 pub(crate) fn question(inp: &Value) -> Value {
@@ -382,5 +400,45 @@ mod tests {
         let b = brief(&path).unwrap();
         assert_eq!((b["model"].as_str(), b["tokens"].as_u64()), (Some("claude-opus-4-1"), Some(5000)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_command_extracts_multiline_truncated_and_caps_at_8k() {
+        // Short single-line command matches summary: omitted.
+        let short = json!({"command": "git status"});
+        assert_eq!(full_command(&short, &summary(&short)), None);
+
+        // Leading/trailing whitespace still matches the trimmed summary: omitted.
+        let padded = json!({"command": "  ls -la  "});
+        assert_eq!(full_command(&padded, &summary(&padded)), None);
+
+        // Multi-line command differs from the one-line summary: included whole.
+        let multi = json!({"command": "cd /tmp\nls -la\necho done"});
+        assert_eq!(summary(&multi), "cd /tmp");
+        assert_eq!(full_command(&multi, &summary(&multi)).as_deref(), Some("cd /tmp\nls -la\necho done"));
+
+        // Long single-line command exceeds the 200-char summary: included whole.
+        let long = "echo ".to_string() + &"a".repeat(250);
+        let long_in = json!({"command": long});
+        let long_sum = summary(&long_in);
+        assert_eq!(long_sum.chars().count(), 200);
+        assert_eq!(full_command(&long_in, &long_sum).as_deref(), Some(long.as_str()));
+
+        // PascalCase CommandLine and cmd keys work when different from summary.
+        let pascal = json!({"CommandLine": "echo a\necho b"});
+        assert_eq!(full_command(&pascal, "echo a").as_deref(), Some("echo a\necho b"));
+        let alt = json!({"cmd": "make all"});
+        assert_eq!(full_command(&alt, "Build").as_deref(), Some("make all"));
+
+        // Commands above COMMAND_CHARS are capped to exactly COMMAND_CHARS with a trailing marker.
+        let huge = "x".repeat(COMMAND_CHARS + 500);
+        let huge_in = json!({"command": huge});
+        let capped = full_command(&huge_in, &summary(&huge_in)).unwrap();
+        assert_eq!(capped.chars().count(), COMMAND_CHARS);
+        assert!(capped.ends_with("\n[...]"));
+
+        // Non-command and blank inputs return None.
+        assert_eq!(full_command(&json!({"file_path": "/tmp/a.rs"}), "/tmp/a.rs"), None);
+        assert_eq!(full_command(&json!({"command": "   \n  "}), ""), None);
     }
 }
