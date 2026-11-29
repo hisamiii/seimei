@@ -404,9 +404,11 @@ impl Client {
         self.codex.is_none() && self.init["agentCapabilities"]["promptCapabilities"]["image"] == json!(true)
     }
 
-    /// Whether the ACP agent advertises HTTP MCP transport support.
+    /// Whether the ACP agent supports HTTP MCP transport (advertised, or Antigravity ACP Server which handles it without advertising).
     pub fn supports_http_mcp(&self) -> bool {
-        self.codex.is_none() && self.init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true)
+        self.codex.is_none()
+            && (self.init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true)
+                || self.init["agentInfo"]["name"] == json!("Antigravity ACP Server"))
     }
 
     /// Start an ACP turn on content blocks (text, and images if [`Client::takes_images`]).
