@@ -1239,11 +1239,29 @@ async fn usage_view(State(app): Shared) -> Response {
     resp
 }
 
-/// Today's tokens per harness and per session, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
+/// Today and weekly sessions per harness, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
 async fn usage_today(State(app): Shared) -> Response {
     let today = tokio::task::spawn_blocking(move || {
         let own = app.pool.own_sessions();
-        app.usage.today(&app.cost, &seimei_core::agy::default_root(), &own)
+        let mut meta = app.pool.session_meta(&app.worker_events);
+        if let Some(sid) = app.dispatcher.session_id() {
+            let ds = app.dispatcher.state();
+            let busy = ds["busy"] == true;
+            meta.entry(sid).or_insert_with(|| seimei_core::usage::SessionMeta {
+                state: if busy { "working".into() } else { "idle".into() },
+                model: ds["model"].as_str().unwrap_or("").to_string(),
+                effort: ds["effort"].as_str().unwrap_or("").to_string(),
+                cwd: ds["cwd"].as_str().unwrap_or("").to_string(),
+                ..seimei_core::usage::SessionMeta::default()
+            });
+        }
+        app.usage.today_enriched(
+            &app.cost,
+            &seimei_core::agy::default_root(),
+            &seimei_core::usage_cache::default_codex_root(),
+            &own,
+            &meta,
+        )
     });
     let resp = ok(today.await.unwrap_or_else(|_| json!({})));
     seimei_core::util::trim_heap();
@@ -1253,8 +1271,13 @@ async fn usage_today(State(app): Shared) -> Response {
 async fn cost_view(State(app): Shared) -> Response {
     let me = app.clone();
     let summary = tokio::task::spawn_blocking(move || {
-        me.cost.refresh();
-        me.cost.summary(me.usage.week_resets())
+        let own = me.pool.own_sessions();
+        me.usage.cost_all(
+            &me.cost,
+            &seimei_core::agy::default_root(),
+            &seimei_core::usage_cache::default_codex_root(),
+            &own,
+        )
     });
     let resp = ok(summary.await.unwrap_or_else(|_| json!({})));
     seimei_core::util::trim_heap();

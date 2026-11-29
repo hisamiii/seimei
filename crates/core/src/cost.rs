@@ -20,6 +20,42 @@ use crate::util::now;
 pub use crate::workers::harness::{PRICES, PRICES_CHECKED};
 use crate::workers::harness::{FAST, LONG};
 
+/// Published API prices (USD per million tokens: input, 5m write, 1h write, cache read, output) for non-default harnesses.
+pub const EXTRA_PRICES_CHECKED: &str = "2026-11-29";
+pub const EXTRA_PRICES: [(&str, [f64; 5]); 31] = [
+    ("gemini-4-neon", [2.0, 2.0, 2.0, 0.2, 12.0]),
+    ("gemini-4-hydrogen", [0.5, 0.5, 0.5, 0.05, 3.0]),
+    ("gemini-4-pro", [2.0, 2.0, 2.0, 0.2, 12.0]),
+    ("gemini-4-flash", [0.3, 0.3, 0.3, 0.03, 2.5]),
+    ("gemini-3.8-flash", [0.3, 0.3, 0.3, 0.03, 2.5]),
+    ("gemini-3.5-pro", [2.0, 2.0, 2.0, 0.2, 12.0]),
+    ("gemini-3.5-flash", [0.3, 0.3, 0.3, 0.03, 2.5]),
+    ("gemini-3.1-pro", [2.0, 2.0, 2.0, 0.2, 12.0]),
+    ("gemini-3-pro", [2.0, 2.0, 2.0, 0.2, 12.0]),
+    ("gemini-3-flash", [0.3, 0.3, 0.3, 0.03, 2.5]),
+    ("gemini-2.5-pro", [1.25, 1.25, 1.25, 0.125, 10.0]),
+    ("gemini-2.5-flash-lite", [0.1, 0.1, 0.1, 0.01, 0.4]),
+    ("gemini-2.5-flash", [0.3, 0.3, 0.3, 0.03, 2.5]),
+    ("gpt-5.6-luna", [1.75, 1.75, 1.75, 0.175, 14.0]),
+    ("gpt-5.4", [2.5, 2.5, 2.5, 0.25, 15.0]),
+    ("gpt-5.3-codex-mini", [0.25, 0.25, 0.25, 0.025, 2.0]),
+    ("gpt-5.3-codex", [1.75, 1.75, 1.75, 0.175, 14.0]),
+    ("gpt-5.2-codex", [1.75, 1.75, 1.75, 0.175, 14.0]),
+    ("gpt-5.2", [1.75, 1.75, 1.75, 0.175, 14.0]),
+    ("gpt-5.1-codex-mini", [0.25, 0.25, 0.25, 0.025, 2.0]),
+    ("gpt-5.1-codex", [1.25, 1.25, 1.25, 0.125, 10.0]),
+    ("gpt-5-codex", [1.25, 1.25, 1.25, 0.125, 10.0]),
+    ("gpt-5-mini", [0.25, 0.25, 0.25, 0.025, 2.0]),
+    ("gpt-5-nano", [0.05, 0.05, 0.05, 0.005, 0.4]),
+    ("gpt-5", [1.25, 1.25, 1.25, 0.125, 10.0]),
+    ("o4-mini", [1.1, 1.1, 1.1, 0.275, 4.4]),
+    ("o3-mini", [1.1, 1.1, 1.1, 0.275, 4.4]),
+    ("o3", [2.0, 2.0, 2.0, 0.5, 8.0]),
+    ("gpt-4.1-mini", [0.4, 0.4, 0.4, 0.1, 1.6]),
+    ("gpt-4.1", [2.0, 2.0, 2.0, 0.5, 8.0]),
+    ("gpt-oss-120b", [0.15, 0.15, 0.15, 0.015, 0.6]),
+];
+
 const US_ONLY: f64 = 1.1;
 const WEB_SEARCH: f64 = 10.0 / 1000.0;
 const RESCAN: f64 = 10.0;
@@ -27,7 +63,7 @@ const RESCAN: f64 = 10.0;
 const RETAIN_RAW: f64 = 86400.0;
 const RETAIN_BUCKETS: f64 = 14.0 * 86400.0;
 const BUCKET_SECS: i64 = 3600;
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 /// Drop the in-memory scan after two idle minutes; the next query reloads it from disk.
 const IDLE_EVICT: Duration = Duration::from_secs(120);
 
@@ -77,17 +113,31 @@ impl Tokens {
     pub fn context(&self) -> u64 {
         self.input + self.cache_read + self.cache_write
     }
+
+    /// Construct token counts without harness-specific modifiers.
+    pub fn basic(input: u64, output: u64, cache_read: u64, cache_write: u64) -> Tokens {
+        Tokens { input, output, cache_read, cache_write, ..Tokens::default() }
+    }
 }
 
-/// The price row for a model id: the longest matching prefix that ends a version number (a dated fable-5 id is no fable-5-2).
+/// The price row for a model id across all supported harnesses: the longest matching prefix that ends a version number.
 pub fn price_for(model: &str) -> Option<(&'static str, [f64; 5])> {
-    let ends = |k: &str| model.strip_prefix(k).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
-    PRICES.iter().filter(|(k, _)| ends(k)).max_by_key(|(k, _)| k.len()).copied()
+    let lower = model.to_ascii_lowercase();
+    let ends = |k: &str| {
+        lower
+            .strip_prefix(k)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+    };
+    PRICES.iter().chain(EXTRA_PRICES.iter()).filter(|(k, _)| ends(k)).max_by_key(|(k, _)| k.len()).copied()
 }
 
-/// (USD, the price row used) for one API message; unknown models cost 0.
-pub fn cost(model: &str, u: &Tokens) -> (f64, Option<&'static str>) {
-    let Some((key, mut p)) = price_for(model) else { return (0.0, None) };
+/// Whether `key` is a known price-table key across any supported harness.
+pub fn is_priced(key: &str) -> bool {
+    PRICES.iter().chain(EXTRA_PRICES.iter()).any(|(k, _)| *k == key)
+}
+
+fn effective_prices(model: &str, u: &Tokens) -> Option<(&'static str, [f64; 5])> {
+    let (key, mut p) = price_for(model)?;
     let w5 = u.write_5m.unwrap_or(u.cache_write);
     if key == LONG.0 && u.input + u.cache_read + w5 + u.write_1h > LONG.1 {
         p = LONG.2;
@@ -97,12 +147,285 @@ pub fn cost(model: &str, u: &Tokens) -> (f64, Option<&'static str>) {
     {
         p = [fin, fin * p[1] / p[0], fin * p[2] / p[0], fin * p[3] / p[0], fout];
     }
+    Some((key, p))
+}
+
+/// (USD, the price row used) for one API message; unknown models cost 0.
+pub fn cost(model: &str, u: &Tokens) -> (f64, Option<&'static str>) {
+    let Some((key, p)) = effective_prices(model, u) else { return (0.0, None) };
+    let w5 = u.write_5m.unwrap_or(u.cache_write);
     let tokens = [u.input, w5, u.write_1h, u.cache_read, u.output];
     let mut usd = tokens.iter().zip(p).map(|(&n, price)| n as f64 * price).sum::<f64>() / 1e6;
     if u.us {
         usd *= US_ONLY;
     }
     (usd + u.web as f64 * WEB_SEARCH, Some(key))
+}
+
+/// API-equivalent USD saved by reading `u.cache_read` tokens from cache instead of paying uncached input rates.
+pub fn cache_saved_usd(model: &str, u: &Tokens) -> f64 {
+    if u.cache_read == 0 {
+        return 0.0;
+    }
+    let Some((_, p)) = effective_prices(model, u) else { return 0.0 };
+    let mut saved = (p[0] - p[3]).max(0.0) * u.cache_read as f64 / 1e6;
+    if u.us {
+        saved *= US_ONLY;
+    }
+    saved
+}
+
+/// One chronological turn used for cache invalidation and TTL telemetry.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct CacheTurn {
+    pub t: f64,
+    pub model: String,
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub write_1h: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub write_5m: u64,
+    pub output: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compacted: bool,
+}
+
+/// Aggregated prompt-cache metrics over a window (hour, day, or week).
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct CacheAgg {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub write_1h: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub write_5m: u64,
+    #[serde(default)]
+    pub saved_usd: f64,
+    pub continuing_turns: u64,
+    pub rebuilds: u64,
+    pub ttl: u64,
+    pub idle: u64,
+    pub mid_context: u64,
+    pub compact: u64,
+    pub eviction: u64,
+    /// Kaplan-Meier survival samples `(gap_sec, survived)` for implicit LRU caches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub survival: Vec<(u32, bool)>,
+}
+
+impl CacheAgg {
+    pub fn merge(&mut self, other: &CacheAgg) {
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.write_1h += other.write_1h;
+        self.write_5m += other.write_5m;
+        self.saved_usd += other.saved_usd;
+        self.continuing_turns += other.continuing_turns;
+        self.rebuilds += other.rebuilds;
+        self.ttl += other.ttl;
+        self.idle += other.idle;
+        self.mid_context += other.mid_context;
+        self.compact += other.compact;
+        self.eviction += other.eviction;
+        self.survival.extend_from_slice(&other.survival);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input == 0 && self.cache_read == 0 && self.cache_write == 0 && self.continuing_turns == 0
+    }
+
+    /// Serialize this aggregate as the Cache section payload for one scope.
+    pub fn to_json(&self, explicit_ttl: bool, flagged: Vec<Value>) -> Value {
+        let total_in = self.input + self.cache_read + self.cache_write;
+        let hit_rate = if total_in > 0 { self.cache_read as f64 / total_in as f64 } else { 0.0 };
+        let inv_rate =
+            if self.continuing_turns > 0 { self.rebuilds as f64 / self.continuing_turns as f64 } else { 0.0 };
+        let (ttl_kind, explicit_ttl_sec, observed_median_sec, min_miss_sec, max_hit_sec) = if explicit_ttl {
+            let sec = if self.write_1h > 0 && self.write_1h >= self.write_5m {
+                Some(3600u64)
+            } else if self.write_5m > 0 || self.cache_write > 0 {
+                Some(300u64)
+            } else {
+                None
+            };
+            ("explicit", sec, None, None, None)
+        } else {
+            let (med, min_m, max_h) = kaplan_meier(&self.survival);
+            ("lru", None, med, min_m, max_h)
+        };
+        let r2 = |x: f64| (x * 100.0).round() / 100.0;
+        let r4 = |x: f64| (x * 10000.0).round() / 10000.0;
+        json!({
+            "ttl_kind": ttl_kind,
+            "hit_rate": r4(hit_rate),
+            "saved_usd": r2(self.saved_usd),
+            "continuing_turns": self.continuing_turns,
+            "rebuilds": self.rebuilds,
+            "invalidation_rate": r4(inv_rate),
+            "explicit_ttl_sec": explicit_ttl_sec,
+            "observed_median_sec": observed_median_sec.map(f64::round),
+            "min_miss_sec": min_miss_sec.map(f64::round),
+            "max_hit_sec": max_hit_sec.map(f64::round),
+            "causes": {
+                "ttl": self.ttl,
+                "idle": self.idle,
+                "mid_context": self.mid_context,
+                "compact": self.compact,
+                "eviction": self.eviction,
+            },
+            "flagged_sessions": flagged,
+        })
+    }
+}
+
+/// Kaplan-Meier 50% survival estimate across `(gap_sec, survived)` observations.
+/// Hits are right-censored at `gap_sec`; misses are failure events.
+pub fn kaplan_meier(obs: &[(u32, bool)]) -> (Option<f64>, Option<f64>, Option<f64>) {
+    if obs.is_empty() {
+        return (None, None, None);
+    }
+    let mut sorted = obs.to_vec();
+    sorted.sort_unstable_by_key(|&(g, _)| g);
+    let max_hit = sorted.iter().rev().find(|&&(_, hit)| hit).map(|&(g, _)| g as f64);
+    let min_miss = sorted
+        .iter()
+        .find(|&&(g, hit)| !hit && g >= 60)
+        .or_else(|| sorted.iter().find(|&&(_, hit)| !hit))
+        .map(|&(g, _)| g as f64);
+    let total = sorted.len();
+    let mut surv = 1.0_f64;
+    let mut median = None;
+    let mut i = 0;
+    while i < total {
+        let t = sorted[i].0;
+        let at_risk = total - i;
+        let mut misses = 0usize;
+        while i < total && sorted[i].0 == t {
+            if !sorted[i].1 {
+                misses += 1;
+            }
+            i += 1;
+        }
+        if misses > 0 {
+            surv *= 1.0 - (misses as f64 / at_risk as f64);
+            if median.is_none() && surv <= 0.5 {
+                median = Some(t as f64);
+            }
+        }
+    }
+    (median, min_miss, max_hit)
+}
+
+fn record_turn(prev: Option<&CacheTurn>, cur: &CacheTurn, explicit_ttl: bool, out: &mut CacheAgg) {
+    let total_in = cur.input + cur.cache_read + cur.cache_write;
+    let tok = Tokens {
+        input: cur.input,
+        output: cur.output,
+        cache_read: cur.cache_read,
+        cache_write: cur.cache_write,
+        write_5m: (cur.write_5m > 0).then_some(cur.write_5m),
+        write_1h: cur.write_1h,
+        ..Tokens::default()
+    };
+    out.input += cur.input;
+    out.cache_read += cur.cache_read;
+    out.cache_write += cur.cache_write;
+    out.write_1h += cur.write_1h;
+    out.write_5m += cur.write_5m;
+    out.saved_usd += cache_saved_usd(&cur.model, &tok);
+
+    let Some(p) = prev else { return };
+    let prev_total = p.input + p.cache_read + p.cache_write;
+    if prev_total < 4_000 || total_in == 0 {
+        return;
+    }
+    out.continuing_turns += 1;
+    let gap = (cur.t - p.t).max(0.0);
+    let same_model = p.model.is_empty() || cur.model.is_empty() || p.model == cur.model;
+
+    // Compaction: explicit boundary or total prompt dropped by more than half.
+    if cur.compacted || total_in * 2 < prev_total {
+        if cur.cache_read < (prev_total as f64 * 0.75) as u64 && cur.input + cur.cache_write > 2_000 {
+            out.rebuilds += 1;
+            out.compact += 1;
+        }
+        return;
+    }
+
+    if !same_model {
+        if cur.cache_read < (prev_total as f64 * 0.9) as u64 && cur.input + cur.cache_write > 2_000 {
+            out.rebuilds += 1;
+            out.eviction += 1;
+        }
+        return;
+    }
+
+    let hit = cur.cache_read >= (prev_total as f64 * 0.9) as u64 || prev_total.saturating_sub(cur.cache_read) <= 2_049;
+    if hit {
+        if !explicit_ttl && (1.0..=86_400.0).contains(&gap) {
+            out.survival.push((gap.round() as u32, true));
+        }
+        return;
+    }
+
+    let full_miss = cur.cache_read < 1_024;
+    out.rebuilds += 1;
+    if !full_miss {
+        out.mid_context += 1;
+    } else if explicit_ttl {
+        let ttl_sec = if p.write_1h > 0 || cur.write_1h > 0 { 3600.0 } else { 300.0 };
+        if gap >= ttl_sec * 0.95 {
+            out.ttl += 1;
+        } else {
+            out.eviction += 1;
+        }
+    } else {
+        if (1.0..=86_400.0).contains(&gap) {
+            out.survival.push((gap.round() as u32, false));
+        }
+        if gap >= 300.0 {
+            out.idle += 1;
+        } else {
+            out.eviction += 1;
+        }
+    }
+}
+
+/// Fold one session's chronological turns at or after `start` into `out`, using the turn before `start` as baseline.
+pub fn fold_turns_since(turns: &[CacheTurn], start: f64, explicit_ttl: bool, out: &mut CacheAgg) {
+    let mut prev: Option<&CacheTurn> = None;
+    for cur in turns {
+        if cur.input == 0 && cur.cache_read == 0 && cur.cache_write == 0 && cur.output == 0 {
+            continue;
+        }
+        if cur.t >= start {
+            record_turn(prev, cur, explicit_ttl, out);
+        }
+        prev = Some(cur);
+    }
+}
+
+/// Roll one session's chronological turns in `[start, end)` into hourly `CacheAgg` buckets.
+pub fn build_hourly_cache(turns: &[CacheTurn], start: f64, end: f64, explicit_ttl: bool) -> Vec<(i64, CacheAgg)> {
+    let mut by_hour: HashMap<i64, CacheAgg> = HashMap::new();
+    let mut prev: Option<&CacheTurn> = None;
+    for cur in turns {
+        if cur.input == 0 && cur.cache_read == 0 && cur.cache_write == 0 && cur.output == 0 {
+            continue;
+        }
+        if cur.t >= start && cur.t < end {
+            let hour = (cur.t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
+            record_turn(prev, cur, explicit_ttl, by_hour.entry(hour).or_default());
+        }
+        prev = Some(cur);
+    }
+    let mut out: Vec<(i64, CacheAgg)> = by_hour.into_iter().filter(|(_, v)| !v.is_empty()).collect();
+    out.sort_by_key(|(h, _)| *h);
+    out
 }
 
 /// Local midnight today, as a Unix time.
@@ -142,7 +465,7 @@ pub struct Spend {
 }
 
 impl Spend {
-    fn add(&mut self, usd: f64, u: &Tokens) {
+    pub(crate) fn add(&mut self, usd: f64, u: &Tokens) {
         self.usd += usd;
         self.calls += 1;
         self.context += u.context();
@@ -152,7 +475,7 @@ impl Spend {
         self.cache_write += u.cache_write;
     }
 
-    fn merge(&mut self, other: &Spend) {
+    pub(crate) fn merge(&mut self, other: &Spend) {
         self.usd += other.usd;
         self.calls += other.calls;
         self.context += other.context;
@@ -184,10 +507,16 @@ struct FileEntry {
     ino: u64,
     len: u64,
     mtime: i64,
+    #[serde(default)]
+    first_ts: f64,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     messages: HashMap<String, CachedMessage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     buckets: Vec<BucketEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cache_buckets: Vec<(i64, CacheAgg)>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    compacts: HashMap<String, Vec<f64>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     older_by_model: HashMap<String, Spend>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -198,6 +527,57 @@ struct FileEntry {
     titles: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     folders: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    models: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    spans: HashMap<String, (f64, f64)>,
+}
+
+fn update_span(map: &mut HashMap<String, (f64, f64)>, sid: &str, t: f64) {
+    if t <= 0.0 {
+        return;
+    }
+    map.entry(sid.to_string()).and_modify(|(a, b)| {
+        *a = a.min(t);
+        *b = b.max(t);
+    }).or_insert((t, t));
+}
+
+fn message_to_turn(t: f64, model: &str, tokens: &Tokens, compacted: bool) -> CacheTurn {
+    CacheTurn {
+        t,
+        model: model.to_string(),
+        input: tokens.input,
+        cache_read: tokens.cache_read,
+        cache_write: tokens.cache_write,
+        write_1h: tokens.write_1h,
+        write_5m: tokens.write_5m.unwrap_or(if tokens.write_1h == 0 { tokens.cache_write } else { 0 }),
+        output: tokens.output,
+        compacted,
+    }
+}
+
+fn turns_with_compacts(mut items: Vec<(f64, String, Tokens)>, compacts: &[f64]) -> Vec<CacheTurn> {
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut prev_t: Option<f64> = None;
+    items
+        .into_iter()
+        .map(|(t, model, tokens)| {
+            let compacted = prev_t.is_some_and(|pt| compacts.iter().any(|&ct| ct >= pt && ct <= t));
+            prev_t = Some(t);
+            message_to_turn(t, &model, &tokens, compacted)
+        })
+        .collect()
+}
+
+fn merge_cache_buckets(target: &mut Vec<(i64, CacheAgg)>, added: Vec<(i64, CacheAgg)>) {
+    for (hour, agg) in added {
+        if let Some((_, existing)) = target.iter_mut().find(|(h, _)| *h == hour) {
+            existing.merge(&agg);
+        } else {
+            target.push((hour, agg));
+        }
+    }
 }
 
 impl FileEntry {
@@ -228,6 +608,7 @@ impl FileEntry {
         let mut changed = false;
         let old_ids: Vec<String> =
             self.messages.iter().filter(|(_, m)| m.t < cutoff_raw).map(|(k, _)| k.clone()).collect();
+        let mut evicted_by_sid: HashMap<String, Vec<(f64, String, Tokens)>> = HashMap::new();
         for id in old_ids {
             if let Some(cm) = self.messages.remove(&id) {
                 changed = true;
@@ -237,11 +618,18 @@ impl FileEntry {
                 if cm.t >= cutoff_buckets {
                     let hour = (cm.t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
                     self.add_bucket(hour, &cm.session, model_key, usd, &cm.tokens);
+                    evicted_by_sid.entry(cm.session).or_default().push((cm.t, cm.model, cm.tokens));
                 } else {
                     self.older_by_model.entry(model_key.to_string()).or_default().add(usd, &cm.tokens);
                     self.older_sessions.entry(cm.session).or_default().add(usd, &cm.tokens);
                 }
             }
+        }
+        for (sid, items) in evicted_by_sid {
+            let compacts = self.compacts.get(&sid).map_or(&[][..], Vec::as_slice);
+            let turns = turns_with_compacts(items, compacts);
+            let buckets = build_hourly_cache(&turns, cutoff_buckets, cutoff_raw, true);
+            merge_cache_buckets(&mut self.cache_buckets, buckets);
         }
         let mut kept = Vec::with_capacity(self.buckets.len());
         for b in self.buckets.drain(..) {
@@ -254,6 +642,15 @@ impl FileEntry {
             }
         }
         self.buckets = kept;
+        let before_cb = self.cache_buckets.len();
+        self.cache_buckets.retain(|(h, _)| (*h as f64) >= cutoff_buckets);
+        if self.cache_buckets.len() != before_cb {
+            changed = true;
+        }
+        for v in self.compacts.values_mut() {
+            v.retain(|&t| t >= cutoff_raw);
+        }
+        self.compacts.retain(|_, v| !v.is_empty());
         changed
     }
 }
@@ -311,6 +708,10 @@ struct Scan {
     msg_owner: HashMap<String, PathBuf>,
     /// Messages between RETAIN_RAW and RETAIN_BUCKETS, rolled up by (hour_ts, session, model_key).
     buckets: HashMap<(i64, Arc<str>, Arc<str>), Spend>,
+    /// Hourly cache telemetry for 24h..14d messages.
+    cache_buckets: HashMap<i64, CacheAgg>,
+    /// Recent compaction timestamps by session id (for `<24h` raw turn classification).
+    compacts: HashMap<String, Vec<f64>>,
     /// Messages older than RETAIN_BUCKETS, folded by price-row key (or raw model id) and by session id.
     older_by_model: HashMap<Arc<str>, Spend>,
     older_sessions: HashMap<Arc<str>, Spend>,
@@ -318,9 +719,12 @@ struct Scan {
     seen_older: HashSet<u64>,
     /// Shared strings for model names and session ids.
     interned: HashSet<Arc<str>>,
-    /// Session titles (from /rename or the peer name) and folders, for sessions no longer running.
+    /// Session titles (from /rename or the peer name), folders, latest model, and time span.
     titles: HashMap<String, String>,
     folders: HashMap<String, String>,
+    models: HashMap<String, String>,
+    spans: HashMap<String, (f64, f64)>,
+    first_ts: f64,
     scanned: f64,
 }
 
@@ -469,6 +873,7 @@ impl Cost {
                 let mut local = HashMap::new();
                 let mut local_titles = HashMap::new();
                 let mut local_folders = HashMap::new();
+                let mut local_compacts: HashMap<String, Vec<f64>> = HashMap::new();
                 if let Ok(mut file) = File::open(&f)
                     && file.seek(SeekFrom::Start(off)).is_ok()
                 {
@@ -482,7 +887,7 @@ impl Cost {
                         }
                         off += n as u64;
                         let line = buf[..n - 1].strip_suffix(b"\r").unwrap_or(&buf[..n - 1]);
-                        s.line_into(line, &stem, &mut local, &mut local_titles, &mut local_folders);
+                        s.line_into(line, &stem, &mut local, &mut local_titles, &mut local_folders, &mut local_compacts);
                     }
                 }
                 let mut entry = s.files.remove(&f).unwrap_or_default();
@@ -496,6 +901,10 @@ impl Cost {
                 for (sid, cwd) in local_folders {
                     s.folders.entry(sid.clone()).or_insert_with(|| cwd.clone());
                     entry.folders.entry(sid).or_insert(cwd);
+                }
+                for (sid, ts) in local_compacts {
+                    entry.compacts.entry(sid.clone()).or_default().extend_from_slice(&ts);
+                    s.compacts.entry(sid).or_default().extend(ts);
                 }
                 s.merge_file(&f, local, &mut entry, cutoff_raw, cutoff_buckets);
                 s.files.insert(f, entry);
@@ -559,6 +968,44 @@ impl Cost {
         st.ensure_loaded(self.cache_path.as_deref()).folders.get(session).cloned()
     }
 
+    pub fn model(&self, session: &str) -> Option<String> {
+        let mut st = self.state.lock().unwrap();
+        st.ensure_loaded(self.cache_path.as_deref()).models.get(session).cloned()
+    }
+
+    pub fn span(&self, session: &str) -> Option<(f64, f64)> {
+        let mut st = self.state.lock().unwrap();
+        st.ensure_loaded(self.cache_path.as_deref()).spans.get(session).copied()
+    }
+
+    pub fn first_ts(&self) -> Option<f64> {
+        let mut st = self.state.lock().unwrap();
+        let t = st.ensure_loaded(self.cache_path.as_deref()).first_ts;
+        (t > 0.0).then_some(t)
+    }
+
+    /// Cache telemetry for messages at or after `start`, combining hourly cache buckets with raw recent turns.
+    pub fn cache_summary(&self, start: f64) -> CacheAgg {
+        let mut st = self.state.lock().unwrap();
+        let s = st.ensure_loaded(self.cache_path.as_deref());
+        let mut agg = CacheAgg::default();
+        for (&hour, b) in &s.cache_buckets {
+            if (hour as f64) >= start {
+                agg.merge(b);
+            }
+        }
+        let mut by_sid: HashMap<&str, Vec<(f64, String, Tokens)>> = HashMap::new();
+        for m in s.messages.values() {
+            by_sid.entry(m.session.as_ref()).or_default().push((m.t, m.model.to_string(), m.tokens.clone()));
+        }
+        for (sid, items) in by_sid {
+            let compacts = s.compacts.get(sid).map_or(&[][..], Vec::as_slice);
+            let turns = turns_with_compacts(items, compacts);
+            fold_turns_since(&turns, start, true, &mut agg);
+        }
+        agg
+    }
+
     /// Today, this week and all time: USD, messages and the per-model split, for the Usage tab.
     pub fn summary(&self, resets_at: Option<f64>) -> Value {
         let at = now();
@@ -613,16 +1060,20 @@ impl Cost {
             }
         }
         let round = |x: f64| (x * 100.0).round() / 100.0;
+        let first = (s.first_ts > 0.0).then_some(s.first_ts);
         let mut doc = json!({
-            "type": "cost", "harness": crate::workers::harness::KIND, "day_start": day, "week_start": week, "prices_checked": PRICES_CHECKED,
+            "type": "cost", "harness": crate::workers::harness::KIND, "day_start": day, "week_start": week,
+            "has_weekly_quota": resets_at.is_some(),
+            "first_ts": first,
+            "prices_checked": PRICES_CHECKED,
             "scanned": s.scanned,
-            "note": "Claude Code on this server only; other machines on the account are not included.",
+            "note": format!("{} on this server only; other machines on the account are not included.", crate::workers::harness::TITLE),
         });
         for ((name, _), (usd, messages, mut models)) in periods.iter().zip(out) {
             for row in models.values_mut() {
                 row["usd"] = json!(round(row["usd"].as_f64().unwrap_or(0.0)));
             }
-            let mut unpriced: Vec<&String> = models.keys().filter(|k| !PRICES.iter().any(|p| p.0 == *k)).collect();
+            let mut unpriced: Vec<&String> = models.keys().filter(|k| !is_priced(k)).collect();
             unpriced.sort();
             doc[name] = json!({"usd": round(usd), "messages": messages, "models": models, "unpriced": unpriced});
         }
@@ -644,23 +1095,48 @@ impl Scan {
         a
     }
 
+    fn note_first_ts(&mut self, t: f64) {
+        if t > 0.0 && (self.first_ts == 0.0 || t < self.first_ts) {
+            self.first_ts = t;
+        }
+    }
+
     fn rebuild_from_files(&mut self) {
         self.messages.clear();
         self.msg_owner.clear();
         self.buckets.clear();
+        self.cache_buckets.clear();
+        self.compacts.clear();
         self.older_by_model.clear();
         self.older_sessions.clear();
         self.seen_older.clear();
         self.titles.clear();
         self.folders.clear();
+        self.models.clear();
+        self.spans.clear();
+        self.first_ts = 0.0;
         let files: Vec<(PathBuf, FileEntry)> = self.files.iter().map(|(p, e)| (p.clone(), e.clone())).collect();
         for (_, entry) in &files {
+            self.note_first_ts(entry.first_ts);
             self.seen_older.extend(entry.folded_ids.iter().copied());
             for (sid, t) in &entry.titles {
                 self.titles.insert(sid.clone(), t.clone());
             }
             for (sid, cwd) in &entry.folders {
                 self.folders.entry(sid.clone()).or_insert_with(|| cwd.clone());
+            }
+            for (sid, model) in &entry.models {
+                self.models.insert(sid.clone(), model.clone());
+            }
+            for (sid, &(a, b)) in &entry.spans {
+                update_span(&mut self.spans, sid, a);
+                update_span(&mut self.spans, sid, b);
+            }
+            for (sid, ts) in &entry.compacts {
+                self.compacts.entry(sid.clone()).or_default().extend_from_slice(ts);
+            }
+            for (hour, agg) in &entry.cache_buckets {
+                self.cache_buckets.entry(*hour).or_default().merge(agg);
             }
             for (model, spend) in &entry.older_by_model {
                 let k = self.intern(model);
@@ -683,6 +1159,11 @@ impl Scan {
                 }
                 if self.messages.get(&id).is_some_and(|o| o.tokens.output >= cm.tokens.output) {
                     continue;
+                }
+                self.note_first_ts(cm.t);
+                update_span(&mut self.spans, &cm.session, cm.t);
+                if !cm.model.is_empty() {
+                    self.models.insert(cm.session.clone(), cm.model.clone());
                 }
                 let model = self.intern(&cm.model);
                 let session = self.intern(&cm.session);
@@ -719,7 +1200,20 @@ impl Scan {
         cutoff_raw: f64,
         cutoff_buckets: f64,
     ) {
+        let mut folded_by_sid: HashMap<String, Vec<(f64, String, Tokens)>> = HashMap::new();
         for (id, mut m) in local {
+            if m.t > 0.0 {
+                self.note_first_ts(m.t);
+                if entry.first_ts == 0.0 || m.t < entry.first_ts {
+                    entry.first_ts = m.t;
+                }
+                update_span(&mut self.spans, &m.session, m.t);
+                update_span(&mut entry.spans, &m.session, m.t);
+            }
+            if !m.model.is_empty() {
+                self.models.insert(m.session.to_string(), m.model.to_string());
+                entry.models.insert(m.session.to_string(), m.model.to_string());
+            }
             if m.t >= cutoff_raw {
                 if self.seen_older.contains(&hash_id(&id)) {
                     continue;
@@ -751,17 +1245,40 @@ impl Scan {
                 self.messages.insert(id, m);
             } else if !self.messages.contains_key(&id) && self.fold(&id, &m, cutoff_buckets) {
                 entry.fold_msg(&id, &m, cutoff_buckets);
+                if m.t >= cutoff_buckets {
+                    folded_by_sid.entry(m.session.to_string()).or_default().push((m.t, m.model.to_string(), m.tokens));
+                }
             }
+        }
+        for (sid, items) in folded_by_sid {
+            let compacts = entry.compacts.get(&sid).map_or(&[][..], Vec::as_slice);
+            let turns = turns_with_compacts(items, compacts);
+            let buckets = build_hourly_cache(&turns, cutoff_buckets, cutoff_raw, true);
+            for (h, agg) in &buckets {
+                self.cache_buckets.entry(*h).or_default().merge(agg);
+            }
+            merge_cache_buckets(&mut entry.cache_buckets, buckets);
         }
     }
 
     fn evict_older(&mut self, cutoff_raw: f64, cutoff_buckets: f64) {
         let old_ids: Vec<String> =
             self.messages.iter().filter(|(_, m)| m.t < cutoff_raw).map(|(k, _)| k.clone()).collect();
+        let mut evicted_by_sid: HashMap<String, Vec<(f64, String, Tokens)>> = HashMap::new();
         for id in old_ids {
             self.msg_owner.remove(&id);
-            if let Some(m) = self.messages.remove(&id) {
-                self.fold(&id, &m, cutoff_buckets);
+            if let Some(m) = self.messages.remove(&id)
+                && self.fold(&id, &m, cutoff_buckets)
+                && m.t >= cutoff_buckets
+            {
+                evicted_by_sid.entry(m.session.to_string()).or_default().push((m.t, m.model.to_string(), m.tokens));
+            }
+        }
+        for (sid, items) in evicted_by_sid {
+            let compacts = self.compacts.get(&sid).map_or(&[][..], Vec::as_slice);
+            let turns = turns_with_compacts(items, compacts);
+            for (h, agg) in build_hourly_cache(&turns, cutoff_buckets, cutoff_raw, true) {
+                self.cache_buckets.entry(h).or_default().merge(&agg);
             }
         }
         let old_buckets: Vec<(i64, Arc<str>, Arc<str>)> =
@@ -773,6 +1290,11 @@ impl Scan {
                 self.older_sessions.entry(sid).or_default().merge(&spend);
             }
         }
+        self.cache_buckets.retain(|&h, _| (h as f64) >= cutoff_buckets);
+        for v in self.compacts.values_mut() {
+            v.retain(|&t| t >= cutoff_raw);
+        }
+        self.compacts.retain(|_, v| !v.is_empty());
     }
 
     fn parse_line(
@@ -781,13 +1303,29 @@ impl Scan {
         stem: &str,
         titles: &mut HashMap<String, String>,
         folders: &mut HashMap<String, String>,
+        compacts: &mut HashMap<String, Vec<f64>>,
     ) -> Option<(String, Message)> {
         // Most of a transcript is tool output: parse only the lines that can count.
-        if !has(line, b"\"usage\"") && !has(line, b"\"custom-title\"") && !has(line, b"\"agent-name\"") {
+        if !has(line, b"\"usage\"")
+            && !has(line, b"\"custom-title\"")
+            && !has(line, b"\"agent-name\"")
+            && !has(line, b"\"compact_boundary\"")
+        {
             return None;
         }
         let Ok(d) = serde_json::from_slice::<Value>(line) else { return None };
         let sid = d["sessionId"].as_str().unwrap_or(stem);
+        if d["type"] == "system" && d["subtype"] == "compact_boundary" {
+            let t = d["timestamp"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.timestamp_millis() as f64 / 1000.0)
+                .unwrap_or(0.0);
+            if t > 0.0 {
+                compacts.entry(sid.to_string()).or_default().push(t);
+            }
+            return None;
+        }
         if matches!(d["type"].as_str(), Some("custom-title" | "agent-name")) {
             if let Some(t) =
                 [&d["customTitle"], &d["agentName"]].iter().find_map(|v| v.as_str().filter(|t| !t.is_empty()))
@@ -827,8 +1365,9 @@ impl Scan {
         target: &mut HashMap<String, Message>,
         titles: &mut HashMap<String, String>,
         folders: &mut HashMap<String, String>,
+        compacts: &mut HashMap<String, Vec<f64>>,
     ) {
-        let Some((id, mut msg)) = self.parse_line(line, stem, titles, folders) else { return };
+        let Some((id, mut msg)) = self.parse_line(line, stem, titles, folders, compacts) else { return };
         let old = target.get(&id);
         if old.is_some_and(|o| o.tokens.output >= msg.tokens.output) {
             return;
@@ -1258,5 +1797,99 @@ mod tests {
         assert_eq!(c.title("s-old").as_deref(), Some("Evict Title"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_harness_pricing_and_cache_savings_handle_known_and_unknown_models() {
+        let tok = Tokens::basic(1_000_000, 500_000, 2_000_000, 0);
+        // Gemini 4 Neon: $2 in, $0.20 cache read, $12 out -> $2 + $0.40 + $6 = $8.40.
+        let (usd, key) = cost("gemini-4-neon-high", &tok);
+        assert_eq!(key, Some("gemini-4-neon"));
+        assert!((usd - 8.4).abs() < 1e-6, "got {usd}");
+        // Saved: ($2 - $0.20) * 2M = $3.60.
+        let saved = cache_saved_usd("gemini-4-neon-high", &tok);
+        assert!((saved - 3.6).abs() < 1e-6, "got {saved}");
+
+        // Codex GPT-5.3: $1.75 in, $0.175 cache read, $14 out -> $1.75 + $0.35 + $7 = $9.10.
+        let (usd, key) = cost("gpt-5.3-codex", &tok);
+        assert_eq!(key, Some("gpt-5.3-codex"));
+        assert!((usd - 9.1).abs() < 1e-6, "got {usd}");
+
+        // Version boundary: gpt-5 must not match an unpriced gpt-5.9 model.
+        let (usd, key) = cost("gpt-5.9-unpriced", &tok);
+        assert_eq!((usd, key), (0.0, None));
+        assert_eq!(cache_saved_usd("gpt-5.9-unpriced", &tok), 0.0);
+    }
+
+    #[test]
+    fn kaplan_meier_computes_median_survival_and_range() {
+        let obs = vec![
+            (60, true),
+            (120, true),
+            (180, true),
+            (240, true),
+            (300, true),
+            (420, false),
+            (480, true),
+            (600, true),
+            (720, false),
+            (900, true),
+            (960, false),
+            (1200, false),
+            (1800, false),
+        ];
+        // Risk set at 420 is 8 (S=7/8=0.875), at 720 is 5 (S=0.70), at 960 is 3 (S=0.467 <= 0.5).
+        let (med, min_miss, max_hit) = kaplan_meier(&obs);
+        assert_eq!(med, Some(960.0));
+        assert_eq!(min_miss, Some(420.0));
+        assert_eq!(max_hit, Some(900.0));
+
+        // All-hit right-censored sample has no median yet but reports max_hit.
+        let (med, min_miss, max_hit) = kaplan_meier(&[(60, true), (300, true), (600, true)]);
+        assert_eq!((med, min_miss, max_hit), (None, None, Some(600.0)));
+    }
+
+    #[test]
+    fn cache_classifier_separates_all_four_invalidation_causes() {
+        let turn = |t: f64, inp: u64, cr: u64, cw: u64, w1h: u64, compacted: bool| CacheTurn {
+            t,
+            model: "gemini-4-neon-high".into(),
+            input: inp,
+            cache_read: cr,
+            cache_write: cw,
+            write_1h: w1h,
+            write_5m: 0,
+            output: 200,
+            compacted,
+        };
+        // Implicit LRU stream: normal hit, mid-context partial miss, short-gap eviction, idle miss, compaction.
+        let lru_turns = vec![
+            turn(1000.0, 50_000, 0, 0, 0, false),
+            turn(1060.0, 2_000, 50_000, 0, 0, false),      // hit (60s)
+            turn(1120.0, 20_000, 32_000, 0, 0, false),     // mid-context partial miss
+            turn(1150.0, 54_000, 0, 0, 0, false),          // eviction (30s full miss)
+            turn(1800.0, 56_000, 0, 0, 0, false),          // idle (650s full miss)
+            turn(1820.0, 12_000, 0, 0, 0, true),           // compaction (excluded from survival)
+        ];
+        let mut lru = CacheAgg::default();
+        fold_turns_since(&lru_turns, 0.0, false, &mut lru);
+        assert_eq!(lru.continuing_turns, 5);
+        assert_eq!(lru.rebuilds, 4);
+        assert_eq!((lru.idle, lru.mid_context, lru.compact, lru.eviction), (1, 1, 1, 1));
+        // Compaction must not enter Kaplan-Meier survival samples; only hit(60), evict(30), idle(650).
+        assert_eq!(lru.survival, vec![(60, true), (30, false), (650, false)]);
+
+        // Explicit 1h TTL stream: miss past 1h is ttl, miss at 10m is eviction.
+        let exp_turns = vec![
+            turn(1000.0, 2_000, 0, 50_000, 50_000, false),
+            turn(1600.0, 2_000, 0, 52_000, 52_000, false), // 600s < 1h -> eviction
+            turn(5400.0, 2_000, 0, 54_000, 54_000, false), // 3800s >= 1h -> ttl
+        ];
+        let mut exp = CacheAgg::default();
+        fold_turns_since(&exp_turns, 0.0, true, &mut exp);
+        assert_eq!((exp.ttl, exp.eviction, exp.rebuilds), (1, 1, 2));
+        let j = exp.to_json(true, vec![]);
+        assert_eq!(j["ttl_kind"], "explicit");
+        assert_eq!(j["explicit_ttl_sec"], 3600);
     }
 }
