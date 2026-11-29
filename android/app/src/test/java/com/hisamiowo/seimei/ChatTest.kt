@@ -307,10 +307,11 @@ class ChatTest {
         assertEquals("e7", a[0].goto)
     }
 
-    @Test fun headerNamesAnAcpHarness() {
+    @Test fun headerNamesActiveHarness() {
         assertEquals("on codex", harnessLabel("acp:codex"))
-        // The default harness, and a server from before the field, go without saying.
-        assertNull(harnessLabel("claude"))
+        assertEquals("on agy", harnessLabel("acp:agy"))
+        assertEquals("on claude", harnessLabel("claude"))
+        assertEquals("on vibe", harnessLabel("vibe"))
         assertNull(harnessLabel(""))
     }
 
