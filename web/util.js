@@ -373,11 +373,11 @@ viewer.addEventListener('click', (e) => {
   close();
 });
 $('viewer-close').addEventListener('click', close);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !viewer.hidden) close(); });
 
 export const ICON = {
   check: 'M5 12.5l4.5 4.5L19 7.5',
   chev: 'M9 6l6 6-6 6',
+  down: 'M6 9l6 6 6-6',
   send: 'M12 19V5M5.5 11.5 12 5l6.5 6.5',
   laptop: 'M5 6.5A1.5 1.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5V15H5zM3 18h18',
   list: 'M8 7h11M8 12h11M8 17h7M4.5 7h.01M4.5 12h.01M4.5 17h.01',
