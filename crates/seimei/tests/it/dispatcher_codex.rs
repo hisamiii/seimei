@@ -89,8 +89,9 @@ async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {
     // Rate limits are Codex's own windows, apart from the default harness's.
     turn(&first, "!limits").await;
     let usage: Value = serde_json::from_str(&std::fs::read_to_string(state.join("usage.json")).unwrap()).unwrap();
-    assert_eq!(usage["windows"]["Codex 5-hour"]["utilization"], json!(0.42), "{usage}");
-    assert_eq!(usage["windows"]["Codex weekly"]["resets_at"], json!(1800500000));
+    let codex = &usage["by_harness"]["codex"]["windows"];
+    assert_eq!(codex["Codex 5-hour"]["utilization"], json!(0.42), "{usage}");
+    assert_eq!(codex["Codex weekly"]["resets_at"], json!(1800500000));
 
     // requestUserInput raises the question card; the pick is the answer.
     let from = first.events.last_id();
