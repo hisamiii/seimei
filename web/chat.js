@@ -175,6 +175,7 @@ class Activity {
     this.running = 0;
     this.failed = 0;
     this.first = null;
+    this.thoughts = 0;
     this.chip.addEventListener('click', () => {
       this.calls.hidden = !this.calls.hidden;
       this.node.classList.toggle('open', !this.calls.hidden);
@@ -187,12 +188,35 @@ class Activity {
     const row = el('button', 'call sl run');
     row.type = 'button';
     row.append(el('b', null, ev.name.startsWith('mcp__') ? ev.name.split('__').pop() : ev.name), el('span', null, ev.summary));
+    const detail = el('div', 'call-detail');
+    detail.hidden = true;
+    let cmd = null;
+    if (ev.command) {
+      cmd = el('pre', 'cmd-full', `$ ${ev.command}`);
+      detail.append(cmd);
+    }
     const out = el('pre', 'out');
     out.hidden = true;
-    row.addEventListener('click', () => { if (out.textContent) out.hidden = !out.hidden; });
-    this.calls.append(row, out);
-    this.rows.set(ev.tool_id, { row, out, name: ev.name });
+    detail.append(out);
+    row.addEventListener('click', () => {
+      if (cmd || !out.hidden) {
+        detail.hidden = !detail.hidden;
+        row.classList.toggle('open', !detail.hidden);
+      }
+    });
+    this.calls.append(row, detail);
+    this.rows.set(ev.tool_id, { row, detail, cmd, out, name: ev.name });
     this.running++;
+    this.label();
+  }
+
+  addThought(text) {
+    this.thoughts++;
+    const row = el('button', 'thought-row sl');
+    row.type = 'button';
+    row.append(svg(ICONS.Think, 16), el('span', null, text));
+    row.addEventListener('click', () => row.classList.toggle('open'));
+    this.calls.append(row);
     this.label();
   }
 
@@ -238,27 +262,38 @@ class Activity {
     if (!r || !r.row.classList.contains('run')) return;
     r.row.classList.remove('run');
     r.row.classList.toggle('err', ev.error);
-    r.out.textContent = ev.text || 'No output';
+    const text = ev.text || '';
+    if (text || !r.cmd) {
+      r.out.textContent = text || 'No output';
+      r.out.hidden = false;
+    }
     this.running--;
     if (ev.error) this.failed++;
     this.label();
   }
 
   label() {
-    // The call under way reads in the present, live box or not yet
-    const now = this.live_ ? this.liveName : [...this.rows.values()].reverse().find((r) => r.row.classList.contains('run'))?.name;
-    const counts = new Map(this.counts);
-    if (now) counts.set(now, counts.get(now) - 1);
-    const parts = [...counts].filter(([, n]) => n > 0).map(([name, n]) => phrase(name, n));
-    if (now) parts.push(`${doing(now)}…`);
-    const text = parts.join(', ') + (this.failed ? ` · ${this.failed} failed` : '');
+    const thoughtOnly = this.counts.size === 0;
+    this.node.classList.toggle('thought-only', thoughtOnly);
+    let text;
+    if (thoughtOnly) {
+      text = 'Thought';
+    } else {
+      // The call under way reads in the present, live box or not yet
+      const now = this.live_ ? this.liveName : [...this.rows.values()].reverse().find((r) => r.row.classList.contains('run'))?.name;
+      const counts = new Map(this.counts);
+      if (now) counts.set(now, counts.get(now) - 1);
+      const parts = [...counts].filter(([, n]) => n > 0).map(([name, n]) => phrase(name, n));
+      if (now) parts.push(`${doing(now)}…`);
+      text = parts.join(', ') + (this.failed ? ` · ${this.failed} failed` : '');
+    }
     // A failure shows on the collapsed chip too, not only in its row.
     this.chip.classList.toggle('err', this.failed > 0);
     const chev = svg(ICON.chev);
     chev.classList.add('chev');
     this.clock = this.live_ ? el('span', 'clock') : null;
     this.chip.replaceChildren(
-      this.running ? loader('bare small') : svg(iconFor(this.first)),
+      this.running ? loader('bare small') : svg(thoughtOnly ? ICONS.Think : iconFor(this.first)),
       el('span', null, text.charAt(0).toUpperCase() + text.slice(1)),
       ...(this.clock ? [this.clock] : []),
       chev,
@@ -890,30 +925,18 @@ export class Renderer {
       this.tools.get(ev.tool_id)?.result(ev);
       return;
     }
+    // Thinking and short updates fold inside the activity drawer chronologically between tool calls.
+    if (ev.type === 'update' || ev.type === 'reasoning') {
+      const text = (ev.text || '').trim();
+      if (!text) return;
+      if (!this.activity) {
+        this.activity = new Activity();
+        this.put(this.activity.node);
+      }
+      this.activity.addThought(text);
+      return;
+    }
     this.activity = null;
-    // The agent's short update between tool calls: it ends the tool group before it, as in the terminal.
-    if (ev.type === 'update') {
-      this.put(el('div', 'msg update', ev.text));
-      return;
-    }
-    // The model's reasoning (dsh records it): a chip like the tool activity one, folded until tapped.
-    if (ev.type === 'reasoning') {
-      const node = el('div', 'activity');
-      const chip = el('button', 'chip sl');
-      chip.type = 'button';
-      const chev = svg(ICON.chev);
-      chev.classList.add('chev');
-      chip.append(svg(ICONS.Think), el('span', null, 'Thought'), chev);
-      const body = el('div', 'calls thought', ev.text);
-      body.hidden = true;
-      chip.addEventListener('click', () => {
-        body.hidden = !body.hidden;
-        node.classList.toggle('open', !body.hidden);
-      });
-      node.append(chip, body);
-      this.put(node);
-      return;
-    }
     // A voice call flows into the chat like typed messages, with a voice mark: no card, no summary.
     if (ev.type === 'voice_end' || ev.type === 'voice_summary') return;
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
@@ -989,6 +1012,31 @@ function route(ev, chat = main, t = trail) {
 
 // ---------- live state ----------
 
+let lastComposer = '';
+export function updateComposer() {
+  const typing = input.value.trim() !== '' || attachments.length > 0;
+  const stop = !!(S.session.busy && !typing);
+  // An empty composer offers a voice call in place of a send that could not send.
+  const talk = !!(S.voice && !typing && !stop);
+  const send = !stop && !talk;
+  const key = `${typing}:${stop}:${talk}:${send}`;
+  if (key === lastComposer) return;
+  lastComposer = key;
+  stopBtn.hidden = !stop;
+  talkBtn.hidden = !talk;
+  sendBtn.hidden = !send;
+  sendBtn.disabled = !typing;
+}
+
+function syncWorking() {
+  const waiting = waitingApprovals().length > 0;
+  const liveHere = !!(live && live.parentNode === (S.lane === 't' ? traj : thread));
+  const hide = !(S.online && S.session.busy && !liveHere) || waiting;
+  if (working.hidden === hide) return;
+  working.hidden = hide;
+  if (!hide && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
+}
+
 export function render() {
   const s = !S.online ? (S.awaySince ? 'away' : 'connecting')
     : !S.session.connected ? 'starting'
@@ -1001,15 +1049,8 @@ export function render() {
   if (away && $('away').hidden) requestAnimationFrame(toBottom);
   $('away').hidden = !away;
   if (S.awaySince) $('away-since').textContent = `Since ${clock(S.awaySince / 1000)}. Reconnects on its own.`;
-  const hideWorking = !(S.online && S.session.busy && !live) || s === 'waiting';
-  if (working.hidden && !hideWorking && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
-  working.hidden = hideWorking;
-  const typing = input.value.trim() !== '' || attachments.length > 0;
-  stopBtn.hidden = !(S.session.busy && !typing);
-  // An empty composer offers a voice call in place of a send that could not send.
-  talkBtn.hidden = !(S.voice && !typing && stopBtn.hidden);
-  sendBtn.hidden = !stopBtn.hidden || !talkBtn.hidden;
-  sendBtn.disabled = !typing;
+  syncWorking();
+  updateComposer();
   hooks.chrome();
 }
 
@@ -1028,13 +1069,17 @@ let frame = 0;
 let stickLive = false;
 // Streaming text of the running turn, in the lane the turn belongs to.
 export function onDelta(text, lane) {
+  liveText += text;
   if (!live) {
     stickLive = nearBottom();
     live = el('div', 'msg assistant live');
+    live.hidden = lane !== (S.lane === 't' ? 't' : 'c');
+    live.innerHTML = md(liveText);
     (lane === 't' ? traj : thread).append(live);
-    render();
+    syncWorking();
+    if (stickLive) toBottom();
+    return;
   }
-  liveText += text;
   if (!frame) {
     frame = requestAnimationFrame(() => {
       frame = 0;
@@ -1129,6 +1174,7 @@ export function showLane(lane, goto = null) {
     if (lane === 'k') renderTasks();
     if (live && live.parentNode !== (lane === 't' ? traj : thread)) live.hidden = true;
     else if (live) live.hidden = false;
+    syncWorking();
     hello();
     if (scrolls[lane] === null) toBottom();
     else {
@@ -1190,10 +1236,44 @@ olderT.addEventListener('click', loadOlder);
 
 // ---------- composer ----------
 
+let baseInputH = 0;
+let lastInputH = 0;
+let lastInputLen = 0;
 export function autosize() {
-  input.style.height = 'auto';
-  input.style.height = `${Math.min(input.scrollHeight, 168)}px`;
-  if (!jump.hidden) positionJump();
+  const len = input.value.length;
+  if (!len) {
+    lastInputLen = 0;
+    if (input.style.height) {
+      input.style.height = '';
+      lastInputH = baseInputH || input.offsetHeight;
+      if (pinned) log.scrollTop = log.scrollHeight;
+      if (!jump.hidden) positionJump();
+    }
+    return;
+  }
+  if (!input.offsetHeight) return;
+  if (!baseInputH) baseInputH = input.offsetHeight;
+  if (!lastInputH) lastInputH = input.offsetHeight;
+  let next = lastInputH;
+  if (input.scrollHeight > lastInputH) {
+    next = Math.min(input.scrollHeight, 168);
+  } else if (len <= lastInputLen && lastInputH > baseInputH) {
+    // Lock the wrapper's height during shrink measurement so #log never clamps scrollTop.
+    const field = input.parentElement;
+    const lock = field ? field.offsetHeight : 0;
+    if (field && lock) field.style.minHeight = `${lock}px`;
+    input.style.height = 'auto';
+    next = Math.max(baseInputH, Math.min(input.scrollHeight, 168));
+    input.style.height = `${next}px`;
+    if (field) field.style.minHeight = '';
+  }
+  lastInputLen = len;
+  if (next !== lastInputH) {
+    input.style.height = `${next}px`;
+    lastInputH = next;
+    if (pinned) log.scrollTop = log.scrollHeight;
+    if (!jump.hidden) positionJump();
+  }
 }
 
 // The draft survives reloads; it lives only in this browser.
@@ -1293,7 +1373,7 @@ async function deliver(text, sending, reply = null) {
   }
 }
 
-input.addEventListener('input', () => { autosize(); render(); saveDraft(); });
+input.addEventListener('input', () => { autosize(); updateComposer(); saveDraft(); });
 input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && finePointer) {
     e.preventDefault();
@@ -1395,7 +1475,7 @@ function renderAttachments() {
     box.append(item);
   });
   box.hidden = attachments.length === 0;
-  render();
+  updateComposer();
 }
 
 $('attach').addEventListener('click', () => $('file').click());

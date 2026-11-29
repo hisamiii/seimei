@@ -770,8 +770,38 @@ function unpend(node) {
 }
 
 function autosize() {
-  P.input.style.height = 'auto';
-  P.input.style.height = `${Math.min(P.input.scrollHeight, 160)}px`;
+  const inp = P.input;
+  const len = inp.value.length;
+  if (!len) {
+    P.inputLen = 0;
+    if (inp.style.height) {
+      inp.style.height = '';
+      P.inputH = P.baseInputH || inp.offsetHeight;
+      stick();
+    }
+    return;
+  }
+  if (!inp.offsetHeight) return;
+  if (!P.baseInputH) P.baseInputH = inp.offsetHeight;
+  if (!P.inputH) P.inputH = inp.offsetHeight;
+  let next = P.inputH;
+  if (inp.scrollHeight > P.inputH) {
+    next = Math.min(inp.scrollHeight, 160);
+  } else if (len <= (P.inputLen || 0) && P.inputH > P.baseInputH) {
+    const field = inp.parentElement;
+    const lock = field ? field.offsetHeight : 0;
+    if (field && lock) field.style.minHeight = `${lock}px`;
+    inp.style.height = 'auto';
+    next = Math.max(P.baseInputH, Math.min(inp.scrollHeight, 160));
+    inp.style.height = `${next}px`;
+    if (field) field.style.minHeight = '';
+  }
+  P.inputLen = len;
+  if (next !== P.inputH) {
+    inp.style.height = `${next}px`;
+    P.inputH = next;
+    stick();
+  }
 }
 
 // ---------- the timeline ----------
@@ -785,7 +815,7 @@ function stick(force = false) {
 // Draws what is new (an event with an id already drawn is skipped) and keeps the page's last KEEP_PAGE events.
 const KEEP_PAGE = 400;
 // What a session's timeline holds: a copy of another shape is drawn anew, so bump it when the server shows more of a transcript.
-const SHAPE = 3;
+const SHAPE = 4;
 function resetTimeline() {
   P.thread.replaceChildren();
   P.empty = el('div', 'note', 'Nothing yet');
