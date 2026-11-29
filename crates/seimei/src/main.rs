@@ -4,49 +4,43 @@
 mod setup;
 mod update;
 
-#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[cfg(target_os = "linux")]
 #[global_allocator]
-static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// mimalloc keeps freed memory a second, commits whole arenas up front and allows THP.
-/// Run before main so the options take effect before the first arena mmap; ALLOW_THP=0 applies only to mimalloc's own arenas.
-/// The option numbers are mimalloc v3's `mi_option_t`.
-#[cfg(all(target_os = "linux", target_env = "musl"))]
-extern "C" fn tune_alloc() {
-    const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
-    const PURGE_DELAY: std::ffi::c_int = 15;
-    const ALLOW_THP: std::ffi::c_int = 43;
-    unsafe extern "C" {
-        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
-    }
-    // SAFETY: mi_option_set only stores the value; mimalloc reads its options on use.
-    unsafe {
-        mi_option_set(ARENA_EAGER_COMMIT, 0);
-        mi_option_set(PURGE_DELAY, 0);
-        mi_option_set(ALLOW_THP, 0);
-    }
-}
+/// C-ABI `const char *` wrapper so `_rjem_malloc_conf` exports a thin pointer with Sync.
+#[cfg(target_os = "linux")]
+#[repr(transparent)]
+struct MallocConf(*const std::ffi::c_char);
 
-/// Cap glibc to two arenas and keep large buffers on mmap so tokio threads do not fragment freed pages.
-/// Run before main so the options take effect before any thread allocates.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-extern "C" fn tune_alloc() {
-    // M_TRIM_THRESHOLD (-1), M_MMAP_THRESHOLD (-3) and M_ARENA_MAX (-8) from glibc <malloc.h>.
-    const M_TRIM_THRESHOLD: libc::c_int = -1;
-    const M_MMAP_THRESHOLD: libc::c_int = -3;
-    const M_ARENA_MAX: libc::c_int = -8;
-    // SAFETY: mallopt updates glibc's global allocator tuning before any thread spawns.
-    unsafe {
-        libc::mallopt(M_ARENA_MAX, 2);
-        libc::mallopt(M_TRIM_THRESHOLD, 128 * 1024);
-        libc::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
-    }
-}
+#[cfg(target_os = "linux")]
+// SAFETY: points to a static NUL-terminated string read only by jemalloc at startup.
+unsafe impl Sync for MallocConf {}
 
-#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+/// Keep jemalloc to two arenas, fast 1s dirty decay, zero muzzy pages, no THP and no background threads.
+#[cfg(target_os = "linux")]
 #[used]
-#[unsafe(link_section = ".init_array")]
-static TUNE_ALLOC: extern "C" fn() = tune_alloc;
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static MALLOC_CONF: MallocConf =
+    MallocConf(c"narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:0,thp:never,background_thread:false".as_ptr());
+
+/// Purges unused dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL` = 4096).
+#[cfg(target_os = "linux")]
+fn purge_jemalloc() {
+    unsafe extern "C" {
+        fn _rjem_mallctl(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut libc::size_t,
+            newp: *mut std::ffi::c_void,
+            newlen: libc::size_t,
+        ) -> libc::c_int;
+    }
+    // SAFETY: arena.4096.purge takes null output/input pointers and is thread-safe in jemalloc.
+    unsafe {
+        _rjem_mallctl(c"arena.4096.purge".as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
+    }
+}
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -370,6 +364,8 @@ fn runtime(workers: usize) -> tokio::runtime::Runtime {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    seimei_core::util::on_trim(purge_jemalloc);
     let a = args();
     if a.command == "plugin" {
         // The agent's CLI starts it for a session: an MCP server on stdin and stdout.
@@ -688,5 +684,67 @@ async fn deploy_note(state: std::path::PathBuf, dispatcher: Arc<dispatcher::Disp
     let finished = d["finished"].as_f64().or_else(|| d["finished"].as_str().and_then(|s| s.parse().ok()));
     if d["state"] != "running" && seimei_core::util::now() - finished.unwrap_or(0.0) < 120.0 {
         dispatcher.note(&deploys::note(&state), Some("deploy"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod alloc_tests {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn _rjem_mallctl(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut libc::size_t,
+            newp: *mut c_void,
+            newlen: libc::size_t,
+        ) -> c_int;
+    }
+
+    fn read_opt<T: Default>(name: &CStr) -> T {
+        let mut val = T::default();
+        let mut len = std::mem::size_of::<T>();
+        let rc = unsafe {
+            _rjem_mallctl(
+                name.as_ptr(),
+                (&mut val as *mut T).cast::<c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "mallctl {name:?} failed: {rc}");
+        val
+    }
+
+    #[test]
+    fn jemalloc_conf_takes_effect() {
+        let narenas: u32 = read_opt(c"opt.narenas");
+        let dirty: isize = read_opt(c"opt.dirty_decay_ms");
+        let muzzy: isize = read_opt(c"opt.muzzy_decay_ms");
+        let bg: bool = read_opt(c"opt.background_thread");
+        let thp_ptr: *const c_char = {
+            let mut p: *const c_char = std::ptr::null();
+            let mut len = std::mem::size_of::<*const c_char>();
+            let rc = unsafe {
+                _rjem_mallctl(
+                    c"opt.thp".as_ptr(),
+                    (&mut p as *mut *const c_char).cast::<c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(rc, 0, "mallctl opt.thp failed: {rc}");
+            p
+        };
+        let thp = unsafe { CStr::from_ptr(thp_ptr) }.to_str().unwrap();
+        assert_eq!(narenas, 2);
+        assert_eq!(dirty, 1000);
+        assert_eq!(muzzy, 0);
+        assert_eq!(thp, "never");
+        assert!(!bg);
+        // Verify purge_jemalloc runs cleanly without error.
+        super::purge_jemalloc();
     }
 }
