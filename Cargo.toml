@@ -27,5 +27,4 @@ debug = false
 [profile.release]
 opt-level = "s"
 strip = true
-lto = "fat"
-codegen-units = 1
+lto = "thin"
