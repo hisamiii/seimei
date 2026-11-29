@@ -660,17 +660,6 @@ impl Dispatcher {
         crate::usage::harness_key(Some(&self.cfg.harness), self.tools.pool.agents.get())
     }
 
-    /// Whether the dispatcher runs on Antigravity (`agy`).
-    fn is_agy(&self) -> bool {
-        let Some(name) = self.cfg.harness.strip_prefix("acp:") else { return false };
-        self.tools
-            .pool
-            .agents
-            .get()
-            .and_then(|m| m.get(name))
-            .is_some_and(|a| crate::agy::is_binary(Path::new(&a.command)))
-    }
-
     /// What its session starts from: the saved session on the same harness, or a new id.
     fn spec(&self, handler: Arc<Seimei>) -> Result<Spec, String> {
         let agent = match self.cfg.harness.strip_prefix("acp:") {
@@ -737,8 +726,8 @@ impl Dispatcher {
                     let id = session.session_id();
                     save_json(&self.state.join("session.json"), &json!({"harness": self.cfg.harness, "session": id}));
                     t.rolled(before.as_deref().is_some_and(|b| b != id));
-                    if self.is_agy() && before.as_deref() == Some(id.as_str()) {
-                        self.usage.seed_agy_cache(None, &id);
+                    if before.as_deref() == Some(id.as_str()) {
+                        self.usage.on_session_resume(&self.harness_key(), &id);
                     }
                     t.session = id;
                     // Its plugins run under this process: their session token is good only from there.
@@ -1247,11 +1236,10 @@ impl Turns {
                 self.events.add(json!({"type": "system", "text": "Older context was compacted"}));
             }
             Ev::Usage(session, usage) => {
-                self.d.usage.turn("seimei", &self.d.harness_key(), &session, usage.as_ref(), false);
-                if self.d.is_agy() {
-                    for text in self.d.usage.check_agy_cache(None, &session) {
-                        self.events.add(json!({"type": "system", "level": "warn", "text": text}));
-                    }
+                let key = self.d.harness_key();
+                self.d.usage.turn("seimei", &key, &session, usage.as_ref(), false);
+                for text in self.d.usage.check_prompt_cache(&key, &session) {
+                    self.events.add(json!({"type": "system", "level": "warn", "text": text}));
                 }
             }
             Ev::RateLimit(info) => {
