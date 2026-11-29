@@ -209,28 +209,15 @@ fun TasksTab(vm: Seimei) {
     }
 }
 
-/** Now / All tasks: a connected button group, 40 tall in a 48 target, 2dp apart, the selected one a full pill. */
+/** Now / All tasks: shared M3E connected button group. */
 @Composable
 private fun ViewSwitch(view: String, pick: (String) -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        listOf("now" to "Now", "all" to "All tasks").forEachIndexed { i, (k, label) ->
-            val on = k == view
-            val shape = when {
-                on -> CircleShape
-                i == 0 -> RoundedCornerShape(20.dp, 8.dp, 8.dp, 20.dp)
-                else -> RoundedCornerShape(8.dp, 20.dp, 20.dp, 8.dp)
-            }
-            Box(
-                Modifier.weight(1f).height(48.dp).clickable { pick(k) }.semantics { role = Role.Tab; selected = on },
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(Modifier.fillMaxWidth().height(40.dp).clip(shape).background(if (on) cs.primary else cs.primaryContainer), contentAlignment = Alignment.Center) {
-                    Text(label, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = if (on) cs.onPrimary else cs.onPrimaryContainer)
-                }
-            }
-        }
-    }
+    ConnectedButtonGroup(
+        options = listOf("now" to "Now", "all" to "All tasks"),
+        selected = view,
+        onSelect = pick,
+        modifier = Modifier.padding(vertical = 4.dp),
+    )
 }
 
 @Composable
@@ -238,7 +225,7 @@ private fun TaskGroupTitle(title: String, n: Int?, color: Color) {
     Text(buildAnnotatedString {
         append(title)
         if (n != null) withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = color.copy(alpha = .75f))) { append("  $n") }
-    }, color = color, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
+    }, color = color, style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(start = 16.dp, top = 20.dp, bottom = 8.dp).semantics { heading() })
 }
 
@@ -354,7 +341,8 @@ private fun TaskArchive(vm: Seimei, b: Board?) {
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(close, Modifier.size(48.dp)) { Icon(Icons.back, "Back to tasks", Modifier.size(22.dp)) }
                 Text("Archived", Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.Medium)
-                Text(if (q.isEmpty()) "${all.size}" else "${hits.size} of ${all.size}", fontSize = 13.sp, color = LocalExtra.current.text3,
+                Text(if (q.isEmpty()) "${all.size}" else "${hits.size} of ${all.size}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"), color = LocalExtra.current.text3,
                     modifier = Modifier.padding(end = 8.dp))
             }
         }
@@ -408,8 +396,10 @@ private fun TaskRow(vm: Seimei, t: Task, shape: Shape, kind: String, parts: List
         val tile = !inset && (kind == "ask" || kind == "review")
         if (tile) {
             val ask = kind == "ask"
-            ShapeTile(t.owner, 40.dp, if (ask) tk.warn else cs.primary) {
-                Icon(if (ask) Icons.question else Icons.review, null, Modifier.size(20.dp), tint = if (ask) tk.onWarn else cs.onPrimary)
+            val tileBg = if (ask || warm) tk.warn else cs.primary
+            val tileFg = if (ask || warm) tk.onWarn else cs.onPrimary
+            ShapeTile(t.owner, 40.dp, tileBg) {
+                Icon(if (ask) Icons.question else Icons.review, null, Modifier.size(20.dp), tint = tileFg)
             }
             Spacer(Modifier.width(16.dp))
         } else if (t.you) {
@@ -495,16 +485,15 @@ private fun Tick(vm: Seimei, t: Task, modifier: Modifier) {
     }
 }
 
-/** Step progress of a running task: the done part as the wavy indicator, a 4dp gap, the flat track, and the count in words.
- * The wave: amplitude 3, wavelength 40, 4 thick in a 10 tall box, one wavelength per 1.2 s. */
+/** Step progress of a running task: wavy active indicator for determinate or 0-of-N running work, plus tabular step count. */
 @Composable
 private fun StepBar(t: Task) {
     val cs = MaterialTheme.colorScheme
     val track = LocalTokens.current.containerHighest
     val f = if (t.steps.isEmpty()) 0f else t.stepsDone.toFloat() / t.steps.size
     val still = reducedMotion()
-    val shift = if (still || f <= 0f) null else rememberInfiniteTransition(label = "wave").animateFloat(
-        0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "shift",
+    val shift = if (still) null else rememberInfiniteTransition(label = "wave").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(if (f > 0f) 1200 else 1400, easing = LinearEasing)), label = "shift",
     )
     val path = remember { Path() }
     Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -512,26 +501,39 @@ private fun StepBar(t: Task) {
             val u = 1.dp.toPx()
             val h = 4 * u
             val mid = size.height / 2
-            val w = size.width * f
-            val gap = if (f > 0f) 4 * u else 0f
-            if (w > 0f) clipRect(0f, 0f, w, size.height) {
-                // The svg's path, M0 5 C 5 1.05 15 1.05 20 5 S 35 8.95 40 5, repeated from one wavelength before the start
-                val lam = 40 * u
-                path.rewind()
-                var x0 = -lam + (shift?.value ?: 0f) * lam
-                path.moveTo(x0, mid)
-                while (x0 < w + lam) {
-                    path.cubicTo(x0 + 5 * u, mid - 3.95f * u, x0 + 15 * u, mid - 3.95f * u, x0 + 20 * u, mid)
-                    path.cubicTo(x0 + 25 * u, mid + 3.95f * u, x0 + 35 * u, mid + 3.95f * u, x0 + 40 * u, mid)
-                    x0 += lam
+            val lam = 40 * u
+            fun drawWave(left: Float, right: Float, phase: Float) {
+                if (right <= left) return
+                clipRect(left, 0f, right, size.height) {
+                    path.rewind()
+                    var x0 = -lam + phase * lam
+                    path.moveTo(x0, mid)
+                    while (x0 < size.width + lam) {
+                        path.cubicTo(x0 + 5 * u, mid - 3.95f * u, x0 + 15 * u, mid - 3.95f * u, x0 + 20 * u, mid)
+                        path.cubicTo(x0 + 25 * u, mid + 3.95f * u, x0 + 35 * u, mid + 3.95f * u, x0 + 40 * u, mid)
+                        x0 += lam
+                    }
+                    drawPath(path, cs.primary, style = Stroke(h, cap = StrokeCap.Round))
                 }
-                drawPath(path, cs.primary, style = Stroke(h, cap = StrokeCap.Round))
             }
-            if (size.width - w - gap > 0f) drawRoundRect(track, Offset(w + gap, mid - h / 2), Size(size.width - w - gap, h), CornerRadius(h / 2))
+            if (f > 0f) {
+                val w = size.width * f
+                val gap = 4 * u
+                drawWave(0f, w, shift?.value ?: 0f)
+                if (size.width - w - gap > 0f) drawRoundRect(track, Offset(w + gap, mid - h / 2), Size(size.width - w - gap, h), CornerRadius(h / 2))
+            } else {
+                drawRoundRect(track, Offset(0f, mid - h / 2), Size(size.width, h), CornerRadius(h / 2))
+                val segW = size.width * 0.34f
+                val p = shift?.value ?: 0f
+                val start = if (still) 0f else -segW + p * (size.width + segW)
+                val end = minOf(size.width, start + segW)
+                drawWave(maxOf(0f, start), end, p)
+            }
         })
         if (t.steps.isNotEmpty()) {
             Spacer(Modifier.width(12.dp))
-            Text("${t.stepsDone} of ${t.steps.size}", fontSize = 12.sp, lineHeight = 16.sp, color = LocalExtra.current.text3)
+            Text("${t.stepsDone} of ${t.steps.size}",
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = LocalExtra.current.text3)
         }
     }
 }
@@ -605,8 +607,8 @@ private fun AllClear(vm: Seimei) {
         }
         Spacer(Modifier.width(16.dp))
         Column {
-            Text("All clear", fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Bold, color = tk.onOkContainer)
-            Text("Since ${clock(since)}", fontSize = 14.sp, lineHeight = 20.sp, color = tk.onOkContainer)
+            Text("All clear", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = tk.onOkContainer)
+            Text("Since ${clock(since)}", style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"), color = tk.onOkContainer)
         }
     }
 }

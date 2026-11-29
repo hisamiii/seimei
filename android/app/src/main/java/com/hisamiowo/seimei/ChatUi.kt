@@ -270,7 +270,7 @@ fun ChatTab(vm: Seimei, lane: String) {
             Icon(Icons.down, null, Modifier.size(20.dp), tint = cs.onSecondaryContainer)
             Text("Latest", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = cs.onSecondaryContainer)
             if (missed > 0) Box(Modifier.heightIn(min = 20.dp).clip(CircleShape).background(cs.primary).padding(horizontal = 6.dp), contentAlignment = Alignment.Center) {
-                Text("$missed", fontSize = 12.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = cs.onPrimary)
+                Text("$missed", style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold, color = cs.onPrimary)
             }
         }
     }
@@ -300,8 +300,8 @@ fun LaneTab(label: String, on: Boolean, click: () -> Unit) {
             }
             .padding(horizontal = 12.dp),
     ) {
-        Row(Modifier.height(41.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = if (on) cs.onSurface else LocalExtra.current.text3)
+        Row(Modifier.height(45.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = MaterialTheme.typography.labelLarge, color = if (on) cs.onSurface else LocalExtra.current.text3)
         }
         Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp)).background(if (on) cs.primary else Color.Transparent))
     }
@@ -320,7 +320,7 @@ fun AnchorChip(a: Anchor, vm: Seimei, onUser: Boolean = false) {
     ) {
         Icon(Icons.reply, null, Modifier.size(14.dp), tint = fg.copy(alpha = .8f))
         Spacer(Modifier.width(6.dp))
-        Text(a.text, fontSize = 12.5.sp, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(a.text, style = MaterialTheme.typography.labelMedium, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -493,10 +493,11 @@ fun UserMsg(m: Item.Msg, vm: Seimei, onPicture: (String) -> Unit) {
                         Icon(Icons.wave, "Spoken", Modifier.padding(top = 4.dp).size(14.dp).alpha(.6f), tint = MaterialTheme.colorScheme.onPrimaryContainer)
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(m.text, color = MaterialTheme.colorScheme.onPrimaryContainer, lineHeight = 23.2.sp, fontSize = 16.sp)
+                    Text(m.text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 }
             }
-            if (time) Text(clock(m.t), fontSize = 12.sp, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = .7f))
+            if (time) Text(clock(m.t), style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = .7f))
         }
     } }
     }
@@ -528,7 +529,7 @@ fun PendingMsg(p: Pending, vm: Seimei) {
                 Text(d.name, fontSize = 13.sp, color = cs.onPrimaryContainer, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.size(6.dp))
             }
-            if (p.text.isNotEmpty()) Text(p.text, color = cs.onPrimaryContainer, lineHeight = 23.2.sp, fontSize = 16.sp)
+            if (p.text.isNotEmpty()) Text(p.text, style = MaterialTheme.typography.bodyLarge, color = cs.onPrimaryContainer)
             if (p.failed) Text("Not sent. Tap to retry.", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.error,
                 modifier = Modifier.padding(top = 4.dp).clip(RoundedCornerShape(8.dp)).clickable { vm.retry(p) }.padding(vertical = 12.dp, horizontal = 4.dp))
         }
@@ -604,7 +605,8 @@ fun AssistantMsg(m: Item.Msg, vm: Seimei, chat: Boolean = false) {
         if (m.voiced) Icon(Icons.wave, "Spoken", Modifier.padding(bottom = 2.dp).size(14.dp).alpha(.5f), tint = LocalExtra.current.text3)
         // The long press is the menu's here; Copy takes the whole text
         Md(m.text, select = !chat)
-        if (time) Text(clock(m.t), fontSize = 12.sp, color = LocalExtra.current.text3, modifier = Modifier.padding(top = 4.dp))
+        if (time) Text(clock(m.t), style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+            color = LocalExtra.current.text3, modifier = Modifier.padding(top = 4.dp))
         if (m.reply > 0) TonalPill("Reply in chat") { vm.replyIn(ReplyTo(m.reply, m.text, "t")) }
         if (m.offer && chat) TonalPill("Ask on the side") { vm.openDraft(ReplyTo(id, m.text, "c")) }
     }
@@ -817,13 +819,13 @@ fun LivePill(a: Item.Activity, live: JSONObject, open: Boolean, toggle: () -> Un
             verticalAlignment = Alignment.CenterVertically) {
             Loader(32.dp, contained = false)
             Spacer(Modifier.width(8.dp))
-            Text(activityLabel(a.calls, id), fontSize = 13.5.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(activityLabel(a.calls, id), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             val since = live.optDouble("since", 0.0)
             if (since > 0) ElapsedText(since)
             Spacer(Modifier.width(6.dp))
             Icon(Icons.chev, null, Modifier.size(14.dp).then(if (open) Modifier.rotate90() else Modifier), tint = LocalExtra.current.text3)
         }
-        Text(live.str("what"), fontFamily = FontFamily.Monospace, fontSize = 11.5.sp, lineHeight = 16.sp,
+        Text(live.str("what"), style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
             modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp))
         if (out.isNotEmpty()) Text(out.joinToString("\n"), fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 16.sp,
             color = LocalExtra.current.text3, maxLines = 6, softWrap = false, overflow = TextOverflow.Clip,
@@ -1006,8 +1008,8 @@ fun QuestionCard(w: Item.Worker, open: () -> Unit, settle: () -> Unit) {
             Text(w.name, fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold, color = if (asked) cs.onSurface else t.onWarnContainer,
                 modifier = Modifier.weight(1f))
             val settled = w.settled
-            if (settled != null) Text(settled, fontSize = 12.sp, color = x.text3)
-            else IconButton(settle, Modifier.size(40.dp).offset(x = 8.dp)) {
+            if (settled != null) Text(settled, style = MaterialTheme.typography.labelMedium, color = x.text3)
+            else IconButton(settle, Modifier.size(48.dp).offset(x = 8.dp)) {
                 Icon(Icons.check, "Mark done", Modifier.size(20.dp), tint = t.onWarnContainer.copy(alpha = .7f))
             }
         }
@@ -1015,14 +1017,12 @@ fun QuestionCard(w: Item.Worker, open: () -> Unit, settle: () -> Unit) {
             if (asked) Box(Modifier.heightIn(max = 60.dp).clipToBounds()) { Md(w.text, 14, x.text3) }
             else Md(w.text, 14, t.onWarnContainer)
         }
-        if (w.settled == null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(open, Modifier.weight(1f).heightIn(min = 48.dp), colors = ButtonDefaults.buttonColors(
-                containerColor = t.warn.copy(alpha = .16f).compositeOver(t.warnContainer), contentColor = t.onWarnContainer)) {
-                Text("Open ${w.name}", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Button(open, Modifier.weight(1.4f).heightIn(min = 48.dp), colors = ButtonDefaults.buttonColors(containerColor = t.warn, contentColor = t.onWarn)) {
-                Text("Answer", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            }
+        if (w.settled == null) Button(
+            open,
+            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = t.warn, contentColor = t.onWarn),
+        ) {
+            Text("Answer", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
         }
     }
 }
@@ -1060,14 +1060,16 @@ fun settledText(a: Item.Approval): String {
 @Composable
 fun optionText(o: Opt): androidx.compose.ui.text.AnnotatedString {
     val ex = LocalExtra.current
-    val code = androidx.compose.ui.text.SpanStyle(fontFamily = FontFamily.Monospace, background = MaterialTheme.colorScheme.surfaceContainerHighest)
-    val small = androidx.compose.ui.text.SpanStyle(color = ex.text3, fontSize = 12.sp)
+    val tk = LocalTokens.current
+    val code = androidx.compose.ui.text.SpanStyle(fontFamily = FontFamily.Monospace,
+        background = if (o.broad) tk.warn.copy(alpha = .2f).compositeOver(tk.warnContainer) else MaterialTheme.colorScheme.surfaceContainerHighest)
+    val small = androidx.compose.ui.text.SpanStyle(color = if (o.broad) tk.onWarnContainer.copy(alpha = .85f) else ex.text3, fontSize = 12.sp)
     return androidx.compose.ui.text.buildAnnotatedString {
         if (o.kind == "rule" && o.rule.isNotEmpty()) {
             append(if (o.label.startsWith("Always")) "Always allow " else "Allow ")
             pushStyle(code); append(o.rule); pop()
             if (o.where.isNotEmpty()) { append(" "); pushStyle(small); append(o.where); pop() }
-            if (o.broad) { append(" "); pushStyle(small.copy(color = MaterialTheme.colorScheme.error)); append("· runs any code"); pop() }
+            if (o.broad) { append("  "); pushStyle(small.copy(color = tk.onWarnContainer, fontWeight = FontWeight.SemiBold)); append("runs any code"); pop() }
         } else if (o.where.isNotEmpty() && o.label.endsWith(o.where)) {
             append(o.label.dropLast(o.where.length).trim()); append(" ")
             pushStyle(small); append(o.where); pop()
@@ -1125,7 +1127,8 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     val (bg, fg) = when (a.outcome) {
         null -> cs.primaryContainer to cs.onPrimaryContainer
         "approved" -> OK_BG to LocalExtra.current.ok
-        else -> BAD_BG to cs.error
+        "denied", "expired" -> BAD_BG to cs.error
+        else -> cs.surfaceContainerHigh to LocalExtra.current.text3
     }
     // Which button was tapped, and whether the answer took over 200 ms: that button then shows it is on its way.
     var tapped by remember(a.aid) { mutableStateOf("") }
@@ -1184,10 +1187,18 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
                     val top = if (n == 0) 20.dp else 4.dp
                     val bottom = if (n == extra.lastIndex) 20.dp else 4.dp
                     val t = LocalTokens.current
-                    Text(optionText(o), fontSize = 14.sp, lineHeight = 22.sp, color = if (o.broad) t.onWarnContainer else cs.onSurface,
-                        modifier = held(o.id).fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(top, top, bottom, bottom))
+                    Row(
+                        held(o.id).fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(top, top, bottom, bottom))
                             .background(if (o.broad) t.warnContainer else cs.surfaceContainerHigh)
-                            .clickable { answer(true, o.id) }.padding(horizontal = 16.dp, vertical = 13.dp))
+                            .clickable { answer(true, o.id) }.padding(horizontal = 16.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (o.broad) {
+                            Icon(Icons.fail, "Warning", Modifier.size(18.dp), tint = t.onWarnContainer)
+                            Spacer(Modifier.width(10.dp))
+                        }
+                        Text(optionText(o), style = MaterialTheme.typography.bodyMedium, color = if (o.broad) t.onWarnContainer else cs.onSurface)
+                    }
                 }
             }
         }
@@ -1204,8 +1215,13 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (a.outcome != null) {
-                Text(settledText(a), fontSize = if (brief) 14.sp else 12.sp, lineHeight = if (brief) 20.sp else 16.sp, fontWeight = FontWeight.Medium,
-                    color = if (a.outcome == "approved") LocalExtra.current.ok else cs.error,
+                val outcomeColor = when (a.outcome) {
+                    "approved" -> LocalExtra.current.ok
+                    "denied", "expired" -> cs.error
+                    else -> LocalExtra.current.text3
+                }
+                Text(settledText(a), style = if (brief) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium, color = outcomeColor,
                     modifier = Modifier.weight(1f).padding(vertical = if (brief) 0.dp else 10.dp))
             } else if (noting) {
                 Spacer(Modifier.weight(1f))
@@ -1349,7 +1365,7 @@ fun Composer(vm: Seimei) {
                 Spacer(Modifier.width(8.dp))
                 Text("Replying to: ${text.replace(WHITESPACE_RE, " ").trim()}", Modifier.weight(1f), fontSize = 13.sp, color = LocalExtra.current.text2,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                IconButton(vm::cancelReply, Modifier.size(40.dp)) { Icon(Icons.close, "Cancel the reply", Modifier.size(16.dp)) }
+                IconButton(vm::cancelReply, Modifier.size(48.dp)) { Icon(Icons.close, "Cancel the reply", Modifier.size(16.dp)) }
             }
         }
         if (vm.attachments.isNotEmpty()) Row(Modifier.padding(bottom = 8.dp).sideScroll(rememberScrollState()),
