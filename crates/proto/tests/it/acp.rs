@@ -9,7 +9,7 @@ use std::time::Duration;
 use agent_client_protocol_schema::v1 as acp;
 use seimei_proto::BoxFuture;
 use seimei_proto::acp::{
-    Client, Error, Event, Handler, McpServer, Options, Outcome, PermissionRequest, PlanEntry, Update,
+    Client, Error, Event, Handler, McpServer, Options, Outcome, PermissionRequest, PlanEntry, Pool, Update,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -141,6 +141,7 @@ fn conform(dir: &Path) {
             ("in", Some("session/new")) => check::<acp::NewSessionRequest>(p, "session/new"),
             ("in", Some("session/load")) => check::<acp::LoadSessionRequest>(p, "session/load"),
             ("in", Some("session/resume")) => check::<acp::ResumeSessionRequest>(p, "session/resume"),
+            ("in", Some("session/close")) => check::<acp::CloseSessionRequest>(p, "session/close"),
             ("in", Some("session/prompt")) => check::<acp::PromptRequest>(p, "session/prompt"),
             ("in", Some("session/set_mode")) => check::<acp::SetSessionModeRequest>(p, "session/set_mode"),
             ("in", Some("session/cancel")) => {
@@ -166,6 +167,7 @@ fn conform(dir: &Path) {
                     "session/new" => check::<acp::NewSessionResponse>(r, "session/new answer"),
                     "session/load" => check::<acp::LoadSessionResponse>(r, "session/load answer"),
                     "session/resume" => check::<acp::ResumeSessionResponse>(r, "session/resume answer"),
+                    "session/close" => check::<acp::CloseSessionResponse>(r, "session/close answer"),
                     "session/prompt" => check::<acp::PromptResponse>(r, "session/prompt answer"),
                     "session/set_mode" => check::<acp::SetSessionModeResponse>(r, "session/set_mode answer"),
                     other => panic!("an answer to {other}"),
@@ -360,4 +362,164 @@ async fn missing_folder_and_missing_agent() {
     o.program = "/nonexistent/agent".into();
     let e = Client::connect(o, Pick::new(None)).await.err().unwrap();
     assert!(matches!(e, Error::Spawn(_)), "{e}");
+}
+
+#[tokio::test]
+async fn pool_multiplexes_concurrent_sessions_and_isolates_close() {
+    let mut base = options("mux");
+    base.env.push(("FAKE_ACP_MUX".into(), "1".into()));
+    base.env.push(("FAKE_ACP_STEER".into(), "1".into()));
+    let dir_a = base.cwd.join("work-a");
+    let dir_b = base.cwd.join("work-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let mut opt_a = base.clone();
+    opt_a.cwd = dir_a.clone();
+    opt_a.mcp_servers = vec![McpServer::Stdio {
+        name: "alpha".into(),
+        command: "/bin/true".into(),
+        args: vec!["a".into()],
+        env: vec![],
+    }];
+    let mut opt_b = base.clone();
+    opt_b.cwd = dir_b.clone();
+    opt_b.mcp_servers = vec![McpServer::Stdio {
+        name: "beta".into(),
+        command: "/bin/true".into(),
+        args: vec!["b".into()],
+        env: vec![],
+    }];
+
+    // Simultaneous cold start spawns only one shared process.
+    let pool = Pool::new().with_idle(None);
+    let pick_a = Pick::new(Some("allow_once"));
+    let pick_b = Pick::new(Some("reject_once"));
+    let (res_a, res_b) = tokio::join!(pool.connect(opt_a, pick_a.clone()), pool.connect(opt_b, pick_b.clone()));
+    let (mut a, mut b) = (res_a.unwrap(), res_b.unwrap());
+    assert!(a.supports_close());
+    assert_eq!(a.pid(), b.pid(), "both sessions share one OS process");
+    assert_ne!(a.session_id, b.session_id);
+
+    // Each session keeps its own cwd and MCP servers.
+    a.prompt_text("!cwd").unwrap();
+    b.prompt_text("!cwd").unwrap();
+    let ((ups_a, end_a), (ups_b, end_b)) = tokio::join!(turn(&mut a), turn(&mut b));
+    assert_eq!((ups_a, end_a), (vec![text(&dir_a.display().to_string())], Ok("end_turn".into())));
+    assert_eq!((ups_b, end_b), (vec![text(&dir_b.display().to_string())], Ok("end_turn".into())));
+
+    a.prompt_text("!mcp").unwrap();
+    b.prompt_text("!mcp").unwrap();
+    let ((ups_a, _), (ups_b, _)) = tokio::join!(turn(&mut a), turn(&mut b));
+    assert_eq!(said(ups_a)[0]["name"], "alpha");
+    assert_eq!(said(ups_b)[0]["name"], "beta");
+
+    // Interleaved permission requests route to each session's own handler without cross-talk.
+    a.prompt_text("!tool echo a").unwrap();
+    b.prompt_text("!tool echo b").unwrap();
+    let ((ups_a, end_a), (ups_b, end_b)) = tokio::join!(turn(&mut a), turn(&mut b));
+    assert_eq!(end_a, Ok("end_turn".into()));
+    assert_eq!(end_b, Ok("end_turn".into()));
+    assert!(ups_a.contains(&text("Ran it (allow-once).")), "{ups_a:?}");
+    assert!(ups_b.contains(&text("Did not run it (reject-once).")), "{ups_b:?}");
+    assert_eq!(pick_a.asked.lock().unwrap().len(), 1);
+    assert_eq!(pick_b.asked.lock().unwrap().len(), 1);
+
+    // Mid-turn steering on session A does not interfere with session B's concurrent turn.
+    a.prompt_text("!steertool").unwrap();
+    b.prompt_text("!chunks").unwrap();
+    let first_a = tokio::time::timeout(Duration::from_secs(10), a.recv()).await.unwrap();
+    assert!(matches!(first_a, Some(Event::Update(Update::ToolCall(ref t))) if t.id == "call_s1"), "{first_a:?}");
+    a.prompt_text("focus a").unwrap();
+    let ((ups_a, end_a), (ups_b, end_b)) = tokio::join!(turn(&mut a), turn(&mut b));
+    assert_eq!(end_a, Ok("end_turn".into()));
+    assert!(ups_a.contains(&text("Steered: focus a")), "{ups_a:?}");
+    assert_eq!(end_b, Ok("end_turn".into()));
+    assert_eq!(ups_b, [text("one "), text("two "), text("three")]);
+
+    // Closing session A sends session/close and leaves session B working on the same process.
+    let pid = a.pid();
+    a.close().await;
+    b.prompt_text("still alive").unwrap();
+    assert_eq!(turn(&mut b).await, (vec![text("You said: still alive")], Ok("end_turn".into())));
+    assert_eq!(b.pid(), pid);
+
+    b.close().await;
+    pool.close_all().await;
+
+    let log = std::fs::read_to_string(base.cwd.join("log.jsonl")).unwrap();
+    let lines: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let pids: std::collections::HashSet<i64> = lines.iter().filter_map(|l| l["pid"].as_i64()).collect();
+    assert_eq!(pids.len(), 1, "only one process handled both sessions");
+    let inits = lines.iter().filter(|l| l["dir"] == "in" && l["msg"]["method"] == "initialize").count();
+    assert_eq!(inits, 1);
+    let closes = lines.iter().filter(|l| l["dir"] == "in" && l["msg"]["method"] == "session/close").count();
+    assert_eq!(closes, 2);
+    conform(&base.cwd);
+    let _ = std::fs::remove_dir_all(&base.cwd);
+}
+
+#[tokio::test]
+async fn pool_crash_notifies_all_sessions_and_respawns_cleanly() {
+    let mut opts = options("mux-crash");
+    opts.env.push(("FAKE_ACP_MUX".into(), "1".into()));
+
+    let pool = Pool::new().with_idle(None);
+    let mut a = pool.connect(opts.clone(), Pick::new(None)).await.unwrap();
+    let mut b = pool.connect(opts.clone(), Pick::new(None)).await.unwrap();
+    let mut idle = pool.connect(opts.clone(), Pick::new(None)).await.unwrap();
+    let old_pid = a.pid().unwrap();
+    assert_eq!(b.pid(), Some(old_pid));
+    assert_eq!(idle.pid(), Some(old_pid));
+
+    // Session B waits mid-turn; session A crashes the shared process.
+    b.prompt_text("!wait").unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(10), b.recv()).await.unwrap();
+    assert_eq!(first, Some(Event::Update(text("Working."))));
+    a.prompt_text("!crash").unwrap();
+
+    let (_, end_a) = turn(&mut a).await;
+    let (_, end_b) = turn(&mut b).await;
+    assert_eq!(end_a, Err("the agent exited".into()));
+    assert_eq!(end_b, Err("the agent exited".into()));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), a.recv()).await.unwrap(), None);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), b.recv()).await.unwrap(), None);
+    // An idle session sees EOF without a spurious TurnEnd.
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), idle.recv()).await.unwrap(), None);
+
+    // The dead process is evicted: the next connect spawns a fresh shared process.
+    let mut fresh = pool.connect(opts.clone(), Pick::new(None)).await.unwrap();
+    assert_ne!(fresh.pid(), Some(old_pid));
+    fresh.prompt_text("after crash").unwrap();
+    assert_eq!(turn(&mut fresh).await, (vec![text("You said: after crash")], Ok("end_turn".into())));
+    fresh.close().await;
+    pool.close_all().await;
+    let _ = std::fs::remove_dir_all(&opts.cwd);
+}
+
+#[tokio::test]
+async fn pool_closes_idle_daemon_and_keeps_non_mux_standalone() {
+    // A multiplexing agent shuts down after its idle timeout once all sessions close.
+    let mut mux = options("mux-idle");
+    mux.env.push(("FAKE_ACP_MUX".into(), "1".into()));
+    let pool = Pool::new().with_idle(Some(Duration::from_millis(150)));
+    let mut c1 = pool.connect(mux.clone(), Pick::new(None)).await.unwrap();
+    let pid1 = c1.pid().unwrap();
+    c1.close().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut c2 = pool.connect(mux.clone(), Pick::new(None)).await.unwrap();
+    assert_ne!(c2.pid(), Some(pid1), "idle daemon closed and a fresh one started");
+    c2.close().await;
+    pool.close_all().await;
+    let _ = std::fs::remove_dir_all(&mux.cwd);
+
+    // An agent without sessionCapabilities.close stays one process per session.
+    let solo = options("mux-solo");
+    let pool = Pool::new();
+    let mut s1 = pool.connect(solo.clone(), Pick::new(None)).await.unwrap();
+    let mut s2 = pool.connect(solo.clone(), Pick::new(None)).await.unwrap();
+    assert_ne!(s1.pid(), s2.pid());
+    s1.close().await;
+    s2.close().await;
+    let _ = std::fs::remove_dir_all(&solo.cwd);
 }

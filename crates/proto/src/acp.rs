@@ -2,11 +2,11 @@
 //! A session opens with `session/new`, `session/load`, or `session/resume` when the agent can only resume (that one replays nothing).
 //! The agent's permission requests go to a [`Handler`]; seimei advertises no file system or terminal, so any other request is refused.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -23,6 +23,10 @@ use crate::proc::Proc;
 pub const PROTOCOL_VERSION: u64 = 1;
 /// How long a request waits for its answer (a prompt waits for as long as its turn runs).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long `session/close` waits before detaching from a shared agent.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an unused shared agent stays warm before shutting down.
+const DEFAULT_IDLE: Duration = Duration::from_secs(300);
 /// The longest line read from the agent.
 const MAX_LINE: usize = 16 << 20;
 
@@ -235,18 +239,375 @@ pub trait Handler: Send + Sync + 'static {
 
 pub(crate) enum Waiter {
     Once(oneshot::Sender<Result<Value, String>>),
-    /// A prompt (ACP session/prompt, Codex turn/start): the reader ends or names the turn by its answer.
+    /// A Codex turn (`turn/start`): its reader ends or names the turn by its answer.
     Turn,
+    /// An ACP `session/new`: registers the session slot in the reader before any later line is read.
+    NewSession { slot: Arc<SessionSlot>, tx: oneshot::Sender<Result<Value, String>> },
+    /// An ACP `session/prompt`: carries its session slot so steering and turn ends stay per session.
+    Prompt(Arc<SessionSlot>),
+}
+
+/// Per-session state shared between a [`Client`] and the process reader task.
+pub(crate) struct SessionSlot {
+    events: Mutex<Option<mpsc::UnboundedSender<Event>>>,
+    handler: Arc<dyn Handler>,
+    /// The latest in-flight `session/prompt` JSON-RPC id for this session (0 when none is active).
+    active_prompt: AtomicU64,
+    /// Open permission requests for this session: request key -> (JSON-RPC id, task, cancel answer).
+    inflight: Mutex<HashMap<String, (Value, AbortHandle, Value)>>,
+    /// Open tool calls as their updates left them: a permission request may name only the id.
+    calls: Mutex<HashMap<String, ToolCall>>,
+}
+
+impl SessionSlot {
+    fn new(events: mpsc::UnboundedSender<Event>, handler: Arc<dyn Handler>) -> SessionSlot {
+        SessionSlot {
+            events: Mutex::new(Some(events)),
+            handler,
+            active_prompt: AtomicU64::new(0),
+            inflight: Mutex::default(),
+            calls: Mutex::default(),
+        }
+    }
+
+    fn send_event(&self, ev: Event) {
+        if let Some(tx) = self.events.lock().unwrap().as_ref() {
+            let _ = tx.send(ev);
+        }
+    }
+
+    fn close_events(&self) {
+        self.events.lock().unwrap().take();
+    }
+
+    fn cancel_inflight(&self, rpc: &Rpc) {
+        let open: Vec<_> = self.inflight.lock().unwrap().drain().map(|(_, v)| v).collect();
+        for (id, task, answer) in open {
+            task.abort();
+            let _ = rpc.send(json!({"jsonrpc": "2.0", "id": id, "result": answer}));
+        }
+    }
+
+    fn abort_inflight(&self) {
+        for (_, (_, task, _)) in self.inflight.lock().unwrap().drain() {
+            task.abort();
+        }
+    }
+}
+
+/// Routes incoming ACP notifications and requests by `sessionId` to each session's slot.
+#[derive(Default)]
+struct Router {
+    sessions: Mutex<HashMap<String, Arc<SessionSlot>>>,
+}
+
+impl Router {
+    fn insert(&self, sid: String, slot: Arc<SessionSlot>) {
+        self.sessions.lock().unwrap().insert(sid, slot);
+    }
+
+    fn get(&self, sid: &str) -> Option<Arc<SessionSlot>> {
+        let sessions = self.sessions.lock().unwrap();
+        if !sid.is_empty() {
+            return sessions.get(sid).cloned();
+        }
+        if sessions.len() == 1 {
+            return sessions.values().next().cloned();
+        }
+        None
+    }
+
+    fn remove_if(&self, sid: &str, slot: &Arc<SessionSlot>) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.get(sid).is_some_and(|cur| Arc::ptr_eq(cur, slot)) {
+            sessions.remove(sid);
+        }
+    }
+
+    fn all(&self) -> Vec<Arc<SessionSlot>> {
+        self.sessions.lock().unwrap().values().cloned().collect()
+    }
+
+    fn drain(&self) -> Vec<Arc<SessionSlot>> {
+        self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect()
+    }
+}
+
+enum ExitHook {
+    Running(Option<Box<dyn FnOnce() + Send>>),
+    Exited,
+}
+
+/// Process exit state shared between a reader task and its pool entry.
+struct DaemonState {
+    alive: AtomicBool,
+    exit: Mutex<ExitHook>,
+}
+
+impl DaemonState {
+    fn new() -> DaemonState {
+        DaemonState { alive: AtomicBool::new(true), exit: Mutex::new(ExitHook::Running(None)) }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    fn set_on_exit(&self, cb: Box<dyn FnOnce() + Send>) -> bool {
+        let mut exit = self.exit.lock().unwrap();
+        match &mut *exit {
+            ExitHook::Running(slot) => {
+                *slot = Some(cb);
+                true
+            }
+            ExitHook::Exited => false,
+        }
+    }
+
+    fn mark_dead(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        let cb = {
+            let mut exit = self.exit.lock().unwrap();
+            match std::mem::replace(&mut *exit, ExitHook::Exited) {
+                ExitHook::Running(cb) => cb,
+                ExitHook::Exited => None,
+            }
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+/// Key identifying a reusable ACP agent process: command, arguments and normalized environment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DaemonKey {
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    env_remove: Vec<String>,
+}
+
+impl DaemonKey {
+    fn from_opts(opts: &Options) -> DaemonKey {
+        let mut env_map = BTreeMap::new();
+        for (k, v) in &opts.env {
+            env_map.insert(k.as_str(), v.as_str());
+        }
+        let env = env_map.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let mut env_remove = opts.env_remove.clone();
+        env_remove.sort();
+        env_remove.dedup();
+        DaemonKey { program: opts.program.clone(), args: opts.args.clone(), env, env_remove }
+    }
+}
+
+/// One shared ACP process hosting multiple concurrent sessions over a single stdio pipe.
+struct Daemon {
+    rpc: Arc<Rpc>,
+    router: Arc<Router>,
+    state: Arc<DaemonState>,
+    proc: tokio::sync::Mutex<Proc>,
+    pid: Option<u32>,
+    init: Value,
+    refs: AtomicUsize,
+    idle_gen: AtomicU64,
+    key: DaemonKey,
+    pool: Weak<PoolInner>,
+}
+
+impl Daemon {
+    fn acquire(self: &Arc<Self>) -> SessionGuard {
+        self.idle_gen.fetch_add(1, Ordering::SeqCst);
+        self.refs.fetch_add(1, Ordering::SeqCst);
+        SessionGuard { daemon: self.clone() }
+    }
+
+    fn schedule_idle(self: &Arc<Self>) {
+        let Some(inner) = self.pool.upgrade() else { return };
+        let Some(dur) = inner.idle else { return };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let epoch = self.idle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let key = self.key.clone();
+        let weak = Arc::downgrade(self);
+        rt.spawn(async move {
+            tokio::time::sleep(dur).await;
+            let Some(d) = weak.upgrade() else { return };
+            if d.idle_gen.load(Ordering::SeqCst) != epoch || d.refs.load(Ordering::SeqCst) != 0 {
+                return;
+            }
+            let slot = { inner.slots.lock().unwrap().get(&key).cloned() };
+            let Some(slot) = slot else { return };
+            let mut cur = slot.lock().await;
+            if d.idle_gen.load(Ordering::SeqCst) == epoch
+                && d.refs.load(Ordering::SeqCst) == 0
+                && cur.as_ref().is_some_and(|live| Arc::ptr_eq(live, &d))
+            {
+                *cur = None;
+                drop(cur);
+                d.shutdown().await;
+            }
+        });
+    }
+
+    async fn shutdown(&self) {
+        self.state.mark_dead();
+        self.proc.lock().await.close().await;
+    }
+}
+
+/// Keeps a shared daemon's active session count accurate across returns, errors and drops.
+struct SessionGuard {
+    daemon: Arc<Daemon>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if self.daemon.refs.fetch_sub(1, Ordering::SeqCst) == 1 && self.daemon.state.is_alive() {
+            self.daemon.schedule_idle();
+        }
+    }
+}
+
+type DaemonSlot = Arc<tokio::sync::Mutex<Option<Arc<Daemon>>>>;
+
+struct PoolInner {
+    slots: Mutex<HashMap<DaemonKey, DaemonSlot>>,
+    idle: Option<Duration>,
+    cwd: Option<PathBuf>,
+}
+
+/// Pool of shared ACP processes keyed by command, arguments and environment.
+/// Agents that advertise `sessionCapabilities.close` share one process across sessions; others run one process per session.
+pub struct Pool {
+    inner: Arc<PoolInner>,
+}
+
+impl Default for Pool {
+    fn default() -> Pool {
+        Pool::new()
+    }
+}
+
+impl Pool {
+    pub fn new() -> Pool {
+        Pool {
+            inner: Arc::new(PoolInner { slots: Mutex::default(), idle: Some(DEFAULT_IDLE), cwd: None }),
+        }
+    }
+
+    /// Directory the shared process runs in (each session still gets its own `cwd` on `session/new` and `session/load`).
+    pub fn with_cwd(mut self, cwd: PathBuf) -> Pool {
+        Arc::get_mut(&mut self.inner).expect("unique pool").cwd = Some(cwd);
+        self
+    }
+
+    /// How long an unused shared process stays warm after its last session closes; None keeps it until shutdown.
+    pub fn with_idle(mut self, idle: Option<Duration>) -> Pool {
+        Arc::get_mut(&mut self.inner).expect("unique pool").idle = idle;
+        self
+    }
+
+    /// Open a session on a shared process for this command/args/env, or a standalone process if the agent does not multiplex.
+    pub async fn connect(&self, opts: Options, handler: Arc<dyn Handler>) -> Result<Client, Error> {
+        if !opts.cwd.is_dir() {
+            return Err(Error::NoFolder(opts.cwd.clone()));
+        }
+        let key = DaemonKey::from_opts(&opts);
+        let slot = {
+            let mut slots = self.inner.slots.lock().unwrap();
+            slots.entry(key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))).clone()
+        };
+        let mut retried = false;
+        loop {
+            let mut cur = slot.lock().await;
+            if let Some(daemon) = cur.clone() {
+                if daemon.state.is_alive() {
+                    let guard = daemon.acquire();
+                    drop(cur);
+                    match open_shared(&daemon, &opts, handler.clone(), guard).await {
+                        Ok(c) => return Ok(c),
+                        Err(Error::Closed) if !retried => {
+                            retried = true;
+                            daemon.state.mark_dead();
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                *cur = None;
+            }
+            let proc_cwd = self.inner.cwd.as_deref().filter(|d| d.is_dir()).unwrap_or(&opts.cwd);
+            let (proc, rpc, router, state, init) = spawn_and_init(&opts, proc_cwd).await?;
+            if !supports_multiplex(&init, &opts) {
+                drop(cur);
+                let pid = proc.pid();
+                if let Some(pid) = pid {
+                    handler.spawned(pid);
+                }
+                return open_session(&rpc, &router, &init, &opts, handler, Owner::Solo(proc), pid).await;
+            }
+            let pid = proc.pid();
+            let daemon = Arc::new(Daemon {
+                rpc,
+                router,
+                state: state.clone(),
+                proc: tokio::sync::Mutex::new(proc),
+                pid,
+                init,
+                refs: AtomicUsize::new(0),
+                idle_gen: AtomicU64::new(0),
+                key: key.clone(),
+                pool: Arc::downgrade(&self.inner),
+            });
+            let evict_slot = slot.clone();
+            let weak_daemon = Arc::downgrade(&daemon);
+            let armed = state.set_on_exit(Box::new(move || {
+                let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+                rt.spawn(async move {
+                    let Some(d) = weak_daemon.upgrade() else { return };
+                    let mut g = evict_slot.lock().await;
+                    if g.as_ref().is_some_and(|live| Arc::ptr_eq(live, &d)) {
+                        *g = None;
+                    }
+                    drop(g);
+                    d.proc.lock().await.close().await;
+                });
+            }));
+            if !armed {
+                drop(cur);
+                daemon.shutdown().await;
+                return Err(Error::Closed);
+            }
+            let guard = daemon.acquire();
+            *cur = Some(daemon.clone());
+            drop(cur);
+            return open_shared(&daemon, &opts, handler, guard).await;
+        }
+    }
+
+    /// Cleanly close every shared agent process in the pool.
+    pub async fn close_all(&self) {
+        let slots: Vec<DaemonSlot> = self.inner.slots.lock().unwrap().values().cloned().collect();
+        let mut live = vec![];
+        for slot in slots {
+            if let Some(d) = slot.lock().await.take() {
+                live.push(d);
+            }
+        }
+        let closing: Vec<_> = live.into_iter().map(|d| tokio::spawn(async move { d.shutdown().await })).collect();
+        for c in closing {
+            let _ = c.await;
+        }
+    }
 }
 
 /// The JSON-RPC side the client and its reader share.
 pub(crate) struct Rpc {
     out: mpsc::UnboundedSender<String>,
     pub(crate) pending: Mutex<HashMap<u64, Waiter>>,
-    /// The agent's requests still open: their JSON-RPC id, task, and the answer a cancel gives.
+    /// Open requests from a Codex server: JSON-RPC id, task, and the answer a cancel gives.
     pub(crate) inflight: Mutex<HashMap<String, (Value, AbortHandle, Value)>>,
-    /// The latest in-flight `session/prompt` JSON-RPC id (0 when none is active).
-    active_prompt: AtomicU64,
     next: AtomicU64,
 }
 
@@ -263,23 +624,27 @@ impl Rpc {
     #[cfg(test)]
     pub(crate) fn detached() -> (Rpc, mpsc::UnboundedReceiver<String>) {
         let (out, rx) = mpsc::unbounded_channel();
-        let rpc = Rpc {
-            out,
-            pending: Mutex::default(),
-            inflight: Mutex::default(),
-            active_prompt: AtomicU64::new(0),
-            next: AtomicU64::new(0),
-        };
+        let rpc = Rpc { out, pending: Mutex::default(), inflight: Mutex::default(), next: AtomicU64::new(0) };
         (rpc, rx)
     }
 }
 
-/// One agent process over JSON-RPC on stdio: an ACP agent, or `codex app-server` from [`crate::codex::connect`].
-/// Dropping it kills the process.
+enum Owner {
+    /// Standalone process owned exclusively by this Client.
+    Solo(Proc),
+    /// Shared process managed by a [`Pool`]: closing this Client sends `session/close` and leaves the process running.
+    Shared { daemon: Arc<Daemon>, closed: bool, guard: Option<SessionGuard> },
+}
+
+/// One agent session over JSON-RPC on stdio: an ACP session (standalone or multiplexed) or `codex app-server`.
+/// Dropping a standalone client kills the process; dropping a shared client closes only its session.
 pub struct Client {
     pub(crate) rpc: Arc<Rpc>,
+    /// Per-session routing state for ACP; None for Codex.
+    slot: Option<Arc<SessionSlot>>,
     events: mpsc::UnboundedReceiver<Event>,
-    proc: Proc,
+    owner: Owner,
+    pid: Option<u32>,
     /// The running turn of a Codex thread; None for an ACP agent.
     pub(crate) codex: Option<Arc<Turn>>,
     pub session_id: String,
@@ -289,19 +654,243 @@ pub struct Client {
     pub session: Value,
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Owner::Shared { daemon, closed, guard } = &mut self.owner {
+            if !*closed {
+                *closed = true;
+                let was_active = detach_slot(&self.slot, daemon, &self.rpc, &self.session_id);
+                if !self.session_id.is_empty() && daemon.state.is_alive() {
+                    if was_active {
+                        let _ = self.rpc.send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": {"sessionId": self.session_id}
+                        }));
+                    }
+                    let n = self.rpc.id();
+                    let _ = self.rpc.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": n,
+                        "method": "session/close",
+                        "params": {"sessionId": self.session_id}
+                    }));
+                }
+            }
+            *guard = None;
+        }
+    }
+}
+
+/// Detach a shared session slot from its router and cancel any open permission tasks; returns whether a turn was active.
+fn detach_slot(slot: &Option<Arc<SessionSlot>>, daemon: &Daemon, rpc: &Rpc, session_id: &str) -> bool {
+    let Some(slot) = slot else { return false };
+    slot.cancel_inflight(rpc);
+    daemon.router.remove_if(session_id, slot);
+    slot.close_events();
+    slot.active_prompt.swap(0, Ordering::SeqCst) != 0
+}
+
+fn supports_http_mcp_init(init: &Value) -> bool {
+    init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true)
+        || init["agentInfo"]["name"] == json!("Antigravity ACP Server")
+}
+
+/// Whether an ACP agent supports multiple sessions on one process via `session/close`.
+fn supports_multiplex(init: &Value, opts: &Options) -> bool {
+    !opts.args.iter().any(|a| a == "--process-per-session")
+        && init["agentCapabilities"]["sessionCapabilities"]["close"].is_object()
+}
+
+fn spawn_proc(opts: &Options, proc_cwd: &Path) -> Result<(Proc, Arc<Rpc>, ChildStdout), Error> {
+    let mut cmd = Command::new(&opts.program);
+    cmd.args(&opts.args).current_dir(proc_cwd).env("PWD", proc_cwd);
+    for k in &opts.env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &opts.env {
+        cmd.env(k, v);
+    }
+    let (proc, out, stdout) = Proc::spawn(&mut cmd).map_err(Error::Spawn)?;
+    let rpc = Arc::new(Rpc { out, pending: Mutex::default(), inflight: Mutex::default(), next: AtomicU64::new(0) });
+    Ok((proc, rpc, stdout))
+}
+
+async fn spawn_and_init(
+    opts: &Options,
+    proc_cwd: &Path,
+) -> Result<(Proc, Arc<Rpc>, Arc<Router>, Arc<DaemonState>, Value), Error> {
+    let (mut proc, rpc, stdout) = spawn_proc(opts, proc_cwd)?;
+    let router = Arc::new(Router::default());
+    let state = Arc::new(DaemonState::new());
+    tokio::spawn(read(stdout, rpc.clone(), router.clone(), state.clone()));
+    let caps = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
+    let info = json!({"name": "seimei", "version": env!("CARGO_PKG_VERSION")});
+    let params = json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": caps, "clientInfo": info});
+    let init = match rpc_request(&rpc, "initialize", params).await {
+        Ok(v) => v,
+        Err(e) => {
+            proc.close().await;
+            return Err(e);
+        }
+    };
+    let v = init["protocolVersion"].as_u64().unwrap_or(0);
+    if v != PROTOCOL_VERSION {
+        proc.close().await;
+        return Err(Error::Unsupported(format!("the agent speaks ACP version {v}, not {PROTOCOL_VERSION}")));
+    }
+    Ok((proc, rpc, router, state, init))
+}
+
+async fn open_shared(
+    daemon: &Arc<Daemon>,
+    opts: &Options,
+    handler: Arc<dyn Handler>,
+    guard: SessionGuard,
+) -> Result<Client, Error> {
+    if let Some(pid) = daemon.pid {
+        handler.spawned(pid);
+    }
+    let owner = Owner::Shared { daemon: daemon.clone(), closed: false, guard: Some(guard) };
+    open_session(&daemon.rpc, &daemon.router, &daemon.init, opts, handler, owner, daemon.pid).await
+}
+
+async fn fail_owner(mut owner: Owner, err: Error) -> Error {
+    if let Owner::Solo(p) = &mut owner {
+        p.close().await;
+    }
+    err
+}
+
+async fn open_session(
+    rpc: &Arc<Rpc>,
+    router: &Arc<Router>,
+    init: &Value,
+    opts: &Options,
+    handler: Arc<dyn Handler>,
+    owner: Owner,
+    pid: Option<u32>,
+) -> Result<Client, Error> {
+    let http_ok = supports_http_mcp_init(init);
+    let servers =
+        if !opts.mcp_http_servers.is_empty() && http_ok { &opts.mcp_http_servers } else { &opts.mcp_servers };
+    let mcp: Vec<Value> = servers
+        .iter()
+        .filter(|s| http_ok || matches!(s, McpServer::Stdio { .. }))
+        .map(McpServer::to_json)
+        .collect();
+    let mut params = json!({"cwd": opts.cwd, "mcpServers": mcp});
+    let (ev_tx, events) = mpsc::unbounded_channel();
+    let slot = Arc::new(SessionSlot::new(ev_tx, handler));
+    let (session_id, session) = match &opts.load {
+        Some(id) => {
+            let caps = &init["agentCapabilities"];
+            let method = if caps["loadSession"] == json!(true) {
+                "session/load"
+            } else if caps["sessionCapabilities"]["resume"].is_object() {
+                "session/resume"
+            } else {
+                slot.close_events();
+                return Err(fail_owner(owner, Error::Unsupported("the agent cannot load or resume a session".into())).await);
+            };
+            params["sessionId"] = json!(id);
+            // Register before sending so history updates replayed during session/load reach this slot.
+            router.insert(id.clone(), slot.clone());
+            match rpc_request(rpc, method, params).await {
+                Ok(r) => (id.clone(), r),
+                Err(e) => {
+                    router.remove_if(id, &slot);
+                    slot.close_events();
+                    return Err(fail_owner(owner, e).await);
+                }
+            }
+        }
+        None => {
+            let n = rpc.id();
+            let (tx, rx) = oneshot::channel();
+            rpc.pending.lock().unwrap().insert(n, Waiter::NewSession { slot: slot.clone(), tx });
+            if rpc.send(json!({"jsonrpc": "2.0", "id": n, "method": "session/new", "params": params})).is_err() {
+                rpc.pending.lock().unwrap().remove(&n);
+                slot.close_events();
+                return Err(fail_owner(owner, Error::Closed).await);
+            }
+            let r = match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
+                Ok(Ok(Ok(v))) => v,
+                Ok(Ok(Err(e))) => {
+                    slot.close_events();
+                    return Err(fail_owner(owner, Error::Refused(e)).await);
+                }
+                Ok(Err(_)) => {
+                    slot.close_events();
+                    return Err(fail_owner(owner, Error::Closed).await);
+                }
+                Err(_) => {
+                    rpc.pending.lock().unwrap().remove(&n);
+                    slot.close_events();
+                    return Err(fail_owner(owner, Error::Timeout("session/new".into())).await);
+                }
+            };
+            let sid = s(&r["sessionId"]);
+            (sid, r)
+        }
+    };
+    let mut client = Client {
+        rpc: rpc.clone(),
+        slot: Some(slot),
+        events,
+        owner,
+        pid,
+        codex: None,
+        session_id,
+        init: init.clone(),
+        session,
+    };
+    if let Some(m) = opts.model.as_deref().filter(|m| !m.is_empty())
+        && client.session["models"].is_object()
+        && client.session["models"]["currentModelId"].as_str() != Some(m)
+        && let Err(e) = client.set_model(m).await
+    {
+        client.close().await;
+        return Err(e);
+    }
+    Ok(client)
+}
+
+async fn rpc_request(rpc: &Rpc, method: &str, params: Value) -> Result<Value, Error> {
+    rpc_request_timeout(rpc, method, params, REQUEST_TIMEOUT).await
+}
+
+async fn rpc_request_timeout(rpc: &Rpc, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
+    let n = rpc.id();
+    let (tx, rx) = oneshot::channel();
+    rpc.pending.lock().unwrap().insert(n, Waiter::Once(tx));
+    if rpc.send(json!({"jsonrpc": "2.0", "id": n, "method": method, "params": params})).is_err() {
+        rpc.pending.lock().unwrap().remove(&n);
+        return Err(Error::Closed);
+    }
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(Ok(v))) => Ok(v),
+        Ok(Ok(Err(e))) => Err(Error::Refused(e)),
+        Ok(Err(_)) => Err(Error::Closed),
+        Err(_) => {
+            rpc.pending.lock().unwrap().remove(&n);
+            Err(Error::Timeout(method.into()))
+        }
+    }
+}
+
 impl Client {
     /// Start the agent, initialize it and open the session. A loaded session's history comes first from recv.
     pub async fn connect(opts: Options, handler: Arc<dyn Handler>) -> Result<Client, Error> {
-        let (mut c, stdout, events) = Client::start(&opts)?;
-        if let Some(pid) = c.pid() {
+        if !opts.cwd.is_dir() {
+            return Err(Error::NoFolder(opts.cwd.clone()));
+        }
+        let (proc, rpc, router, _state, init) = spawn_and_init(&opts, &opts.cwd).await?;
+        let pid = proc.pid();
+        if let Some(pid) = pid {
             handler.spawned(pid);
         }
-        tokio::spawn(read(stdout, handler, c.rpc.clone(), events));
-        if let Err(e) = c.open(&opts).await {
-            c.close().await;
-            return Err(e);
-        }
-        Ok(c)
+        open_session(&rpc, &router, &init, &opts, handler, Owner::Solo(proc), pid).await
     }
 
     /// Start the agent's process in the session's folder; its reader gets its stdout and sends to the events.
@@ -309,27 +898,15 @@ impl Client {
         if !opts.cwd.is_dir() {
             return Err(Error::NoFolder(opts.cwd.clone()));
         }
-        let mut cmd = Command::new(&opts.program);
-        cmd.args(&opts.args).current_dir(&opts.cwd).env("PWD", &opts.cwd);
-        for k in &opts.env_remove {
-            cmd.env_remove(k);
-        }
-        for (k, v) in &opts.env {
-            cmd.env(k, v);
-        }
-        let (proc, out, stdout) = Proc::spawn(&mut cmd).map_err(Error::Spawn)?;
+        let (proc, rpc, stdout) = spawn_proc(opts, &opts.cwd)?;
+        let pid = proc.pid();
         let (ev_tx, events) = mpsc::unbounded_channel();
-        let rpc = Arc::new(Rpc {
-            out,
-            pending: Mutex::default(),
-            inflight: Mutex::default(),
-            active_prompt: AtomicU64::new(0),
-            next: AtomicU64::new(0),
-        });
         let c = Client {
             rpc,
+            slot: None,
             events,
-            proc,
+            owner: Owner::Solo(proc),
+            pid,
             codex: None,
             session_id: String::new(),
             init: Value::Null,
@@ -338,60 +915,9 @@ impl Client {
         Ok((c, stdout, ev_tx))
     }
 
-    async fn open(&mut self, opts: &Options) -> Result<(), Error> {
-        let caps = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
-        let info = json!({"name": "seimei", "version": env!("CARGO_PKG_VERSION")});
-        let params = json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": caps, "clientInfo": info});
-        self.init = self.request("initialize", params).await?;
-        let v = self.init["protocolVersion"].as_u64().unwrap_or(0);
-        if v != PROTOCOL_VERSION {
-            return Err(Error::Unsupported(format!("the agent speaks ACP version {v}, not {PROTOCOL_VERSION}")));
-        }
-        let http_ok = self.supports_http_mcp();
-        let servers = if !opts.mcp_http_servers.is_empty() && http_ok {
-            &opts.mcp_http_servers
-        } else {
-            &opts.mcp_servers
-        };
-        let mcp: Vec<Value> = servers
-            .iter()
-            .filter(|s| http_ok || matches!(s, McpServer::Stdio { .. }))
-            .map(McpServer::to_json)
-            .collect();
-        let mut params = json!({"cwd": opts.cwd, "mcpServers": mcp});
-        let r = match &opts.load {
-            Some(id) => {
-                let caps = &self.init["agentCapabilities"];
-                let method = if caps["loadSession"] == json!(true) {
-                    "session/load"
-                } else if caps["sessionCapabilities"]["resume"].is_object() {
-                    "session/resume"
-                } else {
-                    return Err(Error::Unsupported("the agent cannot load or resume a session".into()));
-                };
-                params["sessionId"] = json!(id);
-                self.session_id = id.clone();
-                self.request(method, params).await?
-            }
-            None => {
-                let r = self.request("session/new", params).await?;
-                self.session_id = s(&r["sessionId"]);
-                r
-            }
-        };
-        self.session = r;
-        if let Some(m) = opts.model.as_deref().filter(|m| !m.is_empty())
-            && self.session["models"].is_object()
-            && self.session["models"]["currentModelId"].as_str() != Some(m)
-        {
-            self.set_model(m).await?;
-        }
-        Ok(())
-    }
-
     /// The process id from spawn time; None when it was gone before that.
     pub fn pid(&self) -> Option<u32> {
-        self.proc.pid()
+        self.pid
     }
 
     /// The next event; None once the agent has exited and everything it wrote was read.
@@ -425,9 +951,7 @@ impl Client {
 
     /// Whether the ACP agent supports HTTP MCP transport (advertised, or Antigravity ACP Server which handles it without advertising).
     pub fn supports_http_mcp(&self) -> bool {
-        self.codex.is_none()
-            && (self.init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true)
-                || self.init["agentInfo"]["name"] == json!("Antigravity ACP Server"))
+        self.codex.is_none() && supports_http_mcp_init(&self.init)
     }
 
     /// Whether the ACP agent accepts a new `session/prompt` mid-turn to steer the active turn.
@@ -435,30 +959,40 @@ impl Client {
         self.codex.is_none() && self.init["agentInfo"]["name"] == json!("Antigravity ACP Server")
     }
 
+    /// Whether the ACP agent supports `session/close`.
+    pub fn supports_close(&self) -> bool {
+        self.codex.is_none() && self.init["agentCapabilities"]["sessionCapabilities"]["close"].is_object()
+    }
+
     /// Start an ACP turn on content blocks (text, and images if [`Client::takes_images`]).
     pub fn prompt(&self, blocks: Vec<Value>) -> Result<(), Error> {
+        let slot = self.slot.as_ref().expect("an ACP session");
         let rpc = &self.rpc;
         let n = rpc.id();
         let prev = {
             let mut pending = rpc.pending.lock().unwrap();
-            pending.insert(n, Waiter::Turn);
-            rpc.active_prompt.swap(n, Ordering::SeqCst)
+            pending.insert(n, Waiter::Prompt(slot.clone()));
+            slot.active_prompt.swap(n, Ordering::SeqCst)
         };
         let params = json!({"sessionId": self.session_id, "prompt": blocks});
         rpc.send(json!({"jsonrpc": "2.0", "id": n, "method": "session/prompt", "params": params})).inspect_err(|_| {
             let mut pending = rpc.pending.lock().unwrap();
             pending.remove(&n);
-            let _ = rpc.active_prompt.compare_exchange(n, prev, Ordering::SeqCst, Ordering::SeqCst);
+            let _ = slot.active_prompt.compare_exchange(n, prev, Ordering::SeqCst, Ordering::SeqCst);
         })
     }
 
     /// Stop the running turn: it ends with stop reason cancelled.
     /// Open permission requests are answered cancelled first, as the protocol asks.
     pub fn cancel(&self) -> Result<(), Error> {
-        let open: Vec<_> = self.rpc.inflight.lock().unwrap().drain().map(|(_, v)| v).collect();
-        for (id, task, answer) in open {
-            task.abort();
-            let _ = self.rpc.send(json!({"jsonrpc": "2.0", "id": id, "result": answer}));
+        if let Some(slot) = &self.slot {
+            slot.cancel_inflight(&self.rpc);
+        } else {
+            let open: Vec<_> = self.rpc.inflight.lock().unwrap().drain().map(|(_, v)| v).collect();
+            for (id, task, answer) in open {
+                task.abort();
+                let _ = self.rpc.send(json!({"jsonrpc": "2.0", "id": id, "result": answer}));
+            }
         }
         if let Some(turn) = &self.codex {
             return turn.cancel(&self.rpc);
@@ -478,28 +1012,45 @@ impl Client {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
-        let rpc = &self.rpc;
-        let n = rpc.id();
-        let (tx, rx) = oneshot::channel();
-        rpc.pending.lock().unwrap().insert(n, Waiter::Once(tx));
-        if rpc.send(json!({"jsonrpc": "2.0", "id": n, "method": method, "params": params})).is_err() {
-            rpc.pending.lock().unwrap().remove(&n);
-            return Err(Error::Closed);
-        }
-        match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
-            Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(e))) => Err(Error::Refused(e)),
-            Ok(Err(_)) => Err(Error::Closed),
-            Err(_) => {
-                rpc.pending.lock().unwrap().remove(&n);
-                Err(Error::Timeout(method.into()))
-            }
-        }
+        rpc_request(&self.rpc, method, params).await
     }
 
-    /// End the session: close stdin, give the agent time to finish, then SIGTERM its process group, then SIGKILL.
+    /// End the session: a standalone process closes its stdin then signals its group; a shared session sends `session/close`.
     pub async fn close(&mut self) -> Option<ExitStatus> {
-        self.proc.close().await
+        match &mut self.owner {
+            Owner::Solo(proc) => {
+                if let Some(slot) = &self.slot {
+                    slot.abort_inflight();
+                    slot.close_events();
+                }
+                proc.close().await
+            }
+            Owner::Shared { daemon, closed, guard } => {
+                if *closed {
+                    return None;
+                }
+                *closed = true;
+                let was_active = detach_slot(&self.slot, daemon, &self.rpc, &self.session_id);
+                if !self.session_id.is_empty() && daemon.state.is_alive() {
+                    if was_active {
+                        let _ = self.rpc.send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": {"sessionId": self.session_id}
+                        }));
+                    }
+                    let _ = rpc_request_timeout(
+                        &self.rpc,
+                        "session/close",
+                        json!({"sessionId": self.session_id}),
+                        CLOSE_TIMEOUT,
+                    )
+                    .await;
+                }
+                *guard = None;
+                None
+            }
+        }
     }
 }
 
@@ -571,16 +1122,19 @@ pub(crate) fn error_text(e: &Value) -> String {
     }
 }
 
-async fn read(stdout: ChildStdout, handler: Arc<dyn Handler>, rpc: Arc<Rpc>, events: mpsc::UnboundedSender<Event>) {
+async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Arc<DaemonState>) {
     let mut r = BufReader::with_capacity(1 << 16, stdout);
     let mut buf = Vec::new();
-    // The open tool calls as their updates left them: a permission request may name only the id.
-    let mut calls: HashMap<String, ToolCall> = HashMap::new();
+    let unreadable = |router: &Router, msg: String| {
+        for slot in router.all() {
+            slot.send_event(Event::Unreadable(msg.clone()));
+        }
+    };
     loop {
         match read_line(&mut r, &mut buf, MAX_LINE).await {
             Ok(Line::Eof) | Err(_) => break,
             Ok(Line::TooLong(n)) => {
-                let _ = events.send(Event::Unreadable(format!("a line of {n} bytes, over the {MAX_LINE} limit")));
+                unreadable(&router, format!("a line of {n} bytes, over the {MAX_LINE} limit"));
             }
             Ok(Line::Data) => {
                 let text = String::from_utf8_lossy(&buf);
@@ -589,24 +1143,36 @@ async fn read(stdout: ChildStdout, handler: Arc<dyn Handler>, rpc: Arc<Rpc>, eve
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(t) else {
-                    let _ = events.send(Event::Unreadable(t.chars().take(200).collect()));
+                    unreadable(&router, t.chars().take(200).collect());
                     continue;
                 };
                 match (v["method"].as_str(), v.get("id").filter(|i| !i.is_null())) {
                     (Some("session/update"), None) => {
+                        let sid = s(&v["params"]["sessionId"]);
+                        let Some(slot) = router.get(&sid) else { continue };
                         let u = update(&v["params"]["update"]);
                         if let Update::ToolCall(t) | Update::ToolCallUpdate(t) = &u {
+                            let mut calls = slot.calls.lock().unwrap();
                             let mut whole = calls.remove(&t.id).unwrap_or_default();
                             whole.merge(t);
                             if !["completed", "failed"].contains(&t.status.as_str()) {
                                 calls.insert(t.id.clone(), whole);
                             }
                         }
-                        let _ = events.send(Event::Update(u));
+                        slot.send_event(Event::Update(u));
                     }
                     (Some(_), None) => {}
                     (Some("session/request_permission"), Some(id)) => {
-                        permission(id.clone(), &v["params"], &calls, &handler, &rpc);
+                        let sid = s(&v["params"]["sessionId"]);
+                        if let Some(slot) = router.get(&sid) {
+                            permission(id.clone(), &v["params"], &slot, &rpc);
+                        } else {
+                            let _ = rpc.send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"outcome": {"outcome": "cancelled"}}
+                            }));
+                        }
                     }
                     (Some(m), Some(id)) => {
                         let err = json!({"code": -32601, "message": format!("Method not found: {m}")});
@@ -616,8 +1182,13 @@ async fn read(stdout: ChildStdout, handler: Arc<dyn Handler>, rpc: Arc<Rpc>, eve
                         let Some((w, active)) = id.as_u64().and_then(|n| {
                             let mut pending = rpc.pending.lock().unwrap();
                             let w = pending.remove(&n)?;
-                            let active = matches!(w, Waiter::Turn)
-                                && rpc.active_prompt.compare_exchange(n, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+                            let active = match &w {
+                                Waiter::Prompt(slot) => slot
+                                    .active_prompt
+                                    .compare_exchange(n, 0, Ordering::SeqCst, Ordering::SeqCst)
+                                    .is_ok(),
+                                _ => false,
+                            };
                             Some((w, active))
                         }) else {
                             continue;
@@ -630,46 +1201,54 @@ async fn read(stdout: ChildStdout, handler: Arc<dyn Handler>, rpc: Arc<Rpc>, eve
                             Waiter::Once(tx) => {
                                 let _ = tx.send(res);
                             }
-                            Waiter::Turn => {
+                            Waiter::NewSession { slot, tx } => {
+                                if let Ok(r) = &res {
+                                    let sid = s(&r["sessionId"]);
+                                    if !sid.is_empty() {
+                                        router.insert(sid, slot);
+                                    }
+                                }
+                                let _ = tx.send(res);
+                            }
+                            Waiter::Prompt(slot) => {
                                 if let Ok(r) = &res
                                     && let Some(u) = r.get("usage").filter(|u| !u.is_null())
                                 {
-                                    let _ = events.send(Event::Update(Update::Usage(u.clone())));
+                                    slot.send_event(Event::Update(Update::Usage(u.clone())));
                                 }
                                 // Only the latest prompt ends the turn; a superseded one stays quiet.
                                 if !active {
                                     continue;
                                 }
                                 // Calls the turn left open (cancelled, or never given a final status) end with it.
-                                calls.clear();
+                                slot.calls.lock().unwrap().clear();
                                 let end = res.map(|r| s(&r["stopReason"]));
-                                let _ = events.send(Event::TurnEnd(end));
+                                slot.send_event(Event::TurnEnd(end));
                             }
+                            Waiter::Turn => {}
                         }
                     }
                     (None, None) => {
-                        let _ = events.send(Event::Unreadable(t.chars().take(200).collect()));
+                        unreadable(&router, t.chars().take(200).collect());
                     }
                 }
             }
         }
     }
-    // The agent is gone: the active turn ends once, and requests fail (their senders drop).
-    let active = {
-        let mut pending = rpc.pending.lock().unwrap();
-        pending.clear();
-        rpc.active_prompt.swap(0, Ordering::SeqCst)
-    };
-    if active != 0 {
-        let _ = events.send(Event::TurnEnd(Err("the agent exited".into())));
-    }
-    for (_, (_, task, _)) in rpc.inflight.lock().unwrap().drain() {
-        task.abort();
+    // Mark the process dead before notifying sessions so an immediate reconnect spawns a fresh process.
+    state.mark_dead();
+    rpc.pending.lock().unwrap().clear();
+    for slot in router.drain() {
+        if slot.active_prompt.swap(0, Ordering::SeqCst) != 0 {
+            slot.send_event(Event::TurnEnd(Err("the agent exited".into())));
+        }
+        slot.close_events();
+        slot.abort_inflight();
     }
 }
 
 /// The agent asks to run a tool: the handler decides on a task of its own, which a cancel aborts (and answers).
-fn permission(id: Value, p: &Value, calls: &HashMap<String, ToolCall>, handler: &Arc<dyn Handler>, rpc: &Arc<Rpc>) {
+fn permission(id: Value, p: &Value, slot: &Arc<SessionSlot>, rpc: &Arc<Rpc>) {
     let options = p["options"]
         .as_array()
         .into_iter()
@@ -677,16 +1256,16 @@ fn permission(id: Value, p: &Value, calls: &HashMap<String, ToolCall>, handler: 
         .map(|o| PermissionOption { id: s(&o["optionId"]), name: s(&o["name"]), kind: s(&o["kind"]) })
         .collect();
     let asked = tool_call(&p["toolCall"]);
-    let mut tool = calls.get(&asked.id).cloned().unwrap_or_default();
+    let mut tool = slot.calls.lock().unwrap().get(&asked.id).cloned().unwrap_or_default();
     tool.merge(&asked);
     let req = PermissionRequest { tool, options };
     let key = id.to_string();
-    let (h, rpc2, id2, key2) = (handler.clone(), rpc.clone(), id.clone(), key.clone());
-    let mut slot = rpc.inflight.lock().unwrap();
+    let (slot2, rpc2, id2, key2) = (slot.clone(), rpc.clone(), id.clone(), key.clone());
+    let mut inflight = slot.inflight.lock().unwrap();
     let task = tokio::spawn(async move {
-        let outcome = h.permission(req).await;
+        let outcome = slot2.handler.permission(req).await;
         // Answered here only if a cancel has not answered it already.
-        if rpc2.inflight.lock().unwrap().remove(&key2).is_none() {
+        if slot2.inflight.lock().unwrap().remove(&key2).is_none() {
             return;
         }
         let o = match outcome {
@@ -695,7 +1274,7 @@ fn permission(id: Value, p: &Value, calls: &HashMap<String, ToolCall>, handler: 
         };
         let _ = rpc2.send(json!({"jsonrpc": "2.0", "id": id2, "result": {"outcome": o}}));
     });
-    slot.insert(key, (id, task.abort_handle(), json!({"outcome": {"outcome": "cancelled"}})));
+    inflight.insert(key, (id, task.abort_handle(), json!({"outcome": {"outcome": "cancelled"}})));
 }
 
 #[cfg(test)]
@@ -737,11 +1316,47 @@ mod tests {
 
     #[test]
     fn supports_http_mcp_checks_agent_capabilities() {
-        let check = |init: Value| {
-            init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true)
+        assert!(supports_http_mcp_init(&json!({"agentCapabilities": {"mcpCapabilities": {"http": true}}})));
+        assert!(!supports_http_mcp_init(&json!({"agentCapabilities": {"mcpCapabilities": {"http": false}}})));
+        assert!(!supports_http_mcp_init(&json!({"agentCapabilities": {}})));
+    }
+
+    #[test]
+    fn daemon_key_normalizes_env_and_ignores_session_fields() {
+        let a = Options {
+            program: "agy".into(),
+            args: vec!["acp".into()],
+            cwd: PathBuf::from("/tmp/a"),
+            env: vec![("B".into(), "2".into()), ("A".into(), "1".into()), ("B".into(), "3".into())],
+            env_remove: vec!["Z".into(), "A".into(), "Z".into()],
+            model: Some("m1".into()),
+            load: Some("s1".into()),
+            ..Options::default()
         };
-        assert!(check(json!({"agentCapabilities": {"mcpCapabilities": {"http": true}}})));
-        assert!(!check(json!({"agentCapabilities": {"mcpCapabilities": {"http": false}}})));
-        assert!(!check(json!({"agentCapabilities": {}})));
+        let b = Options {
+            program: "agy".into(),
+            args: vec!["acp".into()],
+            cwd: PathBuf::from("/tmp/b"),
+            env: vec![("A".into(), "1".into()), ("B".into(), "3".into())],
+            env_remove: vec!["A".into(), "Z".into()],
+            model: Some("m2".into()),
+            load: None,
+            ..Options::default()
+        };
+        assert_eq!(DaemonKey::from_opts(&a), DaemonKey::from_opts(&b));
+        let c = Options { args: vec!["acp".into(), "--flag".into()], ..b };
+        assert_ne!(DaemonKey::from_opts(&a), DaemonKey::from_opts(&c));
+    }
+
+    #[test]
+    fn supports_multiplex_requires_close_capability_and_no_opt_out() {
+        let with_close = json!({"agentCapabilities": {"sessionCapabilities": {"close": {}}}});
+        let without_close = json!({"agentCapabilities": {"sessionCapabilities": {"resume": {}}}});
+        let opts = Options { program: "agy".into(), args: vec!["acp".into()], ..Options::default() };
+        assert!(supports_multiplex(&with_close, &opts));
+        assert!(!supports_multiplex(&without_close, &opts));
+        let opt_out =
+            Options { args: vec!["acp".into(), "--process-per-session".into()], ..opts };
+        assert!(!supports_multiplex(&with_close, &opt_out));
     }
 }
