@@ -23,12 +23,11 @@ sealed interface Item {
     data class Fold(override val key: String, val text: String, val goto: String) : Item
     /** What started a dispatcher turn in the trajectory: "after app-tester finished". */
     data class Trig(override val key: String, val text: String) : Item
-    /** The agent's short update between tool calls (from its thinking): it ends the tool group before it. */
-    data class Update(override val key: String, val text: String) : Item
-    /** The model's reasoning (dsh records it): a chip folded until tapped. */
-    data class Thought(override val key: String, val text: String) : Item
     data class Note(override val key: String, val text: String, val level: String, val n: Int = 1, val t: Double = 0.0) : Item
-    data class Activity(override val key: String, val calls: List<Call>) : Item
+    data class Activity(override val key: String, val steps: List<ActivityStep>) : Item {
+        /** Tool calls in this activity, in order. */
+        val calls: List<Call> get() = steps.mapNotNull { (it as? ActivityStep.Tool)?.call }
+    }
     data class Worker(
         override val key: String, val event: String, val name: String, val worker: String,
         val text: String, val model: String, val cwd: String, val effort: String = "",
@@ -104,8 +103,14 @@ fun expired(t: Double, now: Double = System.currentTimeMillis() / 1000.0) = t > 
 
 fun sizeText(n: Long) = if (n >= 1 shl 20) "%.1f MB".format(n / 1048576.0) else "${maxOf(1L, Math.round(n / 1024.0))} KB"
 
+/** One step inside a collapsed activity group: a tool call or a thinking/update block. */
+sealed interface ActivityStep {
+    data class Tool(val call: Call) : ActivityStep
+    data class Thought(val text: String) : ActivityStep
+}
+
 data class Call(val id: String, val name: String, val summary: String, val running: Boolean = true,
-                val error: Boolean = false, val out: String = "")
+                val error: Boolean = false, val out: String = "", val command: String = "")
 
 /** A system line repeated within this many seconds counts up on the first one instead of showing again. */
 const val REPEAT = 900.0
@@ -271,11 +276,12 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         // The summoned card already says it; a question shows as its own card (as on the web).
         if (type == "tool" && ev.str("name") in setOf("mcp__seimei__summon", "AskUserQuestion")) return
         if (type == "tool") {
-            val call = Call(ev.str("tool_id"), ev.str("name"), ev.str("summary"))
-            if (activity < 0) activity = put(Item.Activity(key, listOf(call)))
+            val call = Call(ev.str("tool_id"), ev.str("name"), ev.str("summary"), command = ev.str("command"))
+            val step = ActivityStep.Tool(call)
+            if (activity < 0) activity = put(Item.Activity(key, listOf(step)))
             else {
                 val a = items[activity] as Item.Activity
-                items[activity] = a.copy(calls = a.calls + call)
+                items[activity] = a.copy(steps = a.steps + step)
             }
             tools[call.id] = activity
             return
@@ -283,22 +289,29 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         if (type == "tool_result") {
             val i = tools[ev.str("tool_id")] ?: return
             val a = items[i] as Item.Activity
-            items[i] = a.copy(calls = a.calls.map {
-                if (it.id == ev.str("tool_id") && it.running)
-                    it.copy(running = false, error = ev.optBoolean("error"), out = ev.str("text").ifEmpty { "No output" })
-                else it
+            val tid = ev.str("tool_id")
+            items[i] = a.copy(steps = a.steps.map { step ->
+                val c = (step as? ActivityStep.Tool)?.call
+                if (c != null && c.id == tid && c.running) {
+                    val text = ev.str("text")
+                    val out = if (text.isNotEmpty() || c.command.isNotEmpty()) text else "No output"
+                    ActivityStep.Tool(c.copy(running = false, error = ev.optBoolean("error"), out = out))
+                } else step
             })
             return
         }
+        if (type == "update" || type == "reasoning") {
+            val text = ev.str("text").trim()
+            if (text.isEmpty()) return
+            val step = ActivityStep.Thought(text)
+            if (activity < 0) activity = put(Item.Activity(key, listOf(step)))
+            else {
+                val a = items[activity] as Item.Activity
+                items[activity] = a.copy(steps = a.steps + step)
+            }
+            return
+        }
         activity = -1
-        if (type == "update") {
-            put(Item.Update(key, ev.str("text")))
-            return
-        }
-        if (type == "reasoning") {
-            put(Item.Thought(key, ev.str("text")))
-            return
-        }
         val id = ev.optLong("id")
         // A voice call flows into the chat like typed messages, with a wave: no card, no summary.
         if (type == "voice_end" || type == "voice_summary") return
@@ -471,6 +484,7 @@ fun doingPhrase(name: String): String = when {
 
 /** The calls done so far, then the one still running (live, or not yet streaming) as what it does now. */
 fun activityLabel(calls: List<Call>, live: String? = null): String {
+    if (calls.isEmpty()) return "Thought"
     val now = live ?: calls.lastOrNull { it.running }?.id
     val counts = LinkedHashMap<String, Int>()
     for (c in calls) if (c.id != now) counts[c.name] = (counts[c.name] ?: 0) + 1

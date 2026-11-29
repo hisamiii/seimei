@@ -30,25 +30,33 @@ class ChatTest {
         assertEquals(2, c.items.filterIsInstance<Item.Activity>().size)
     }
 
-    @Test fun updatesAndTextsComeBetweenToolGroups() {
+    @Test fun updatesAndReasoningFoldInsideActivity() {
         val c = Chat(utc)
         c.add(ev("update", kv = arrayOf("text" to "Checking which frames are there.")))
-        c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "a", "summary" to "ls frames")))
+        c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "a", "summary" to "ls frames", "command" to "ls frames\nwc -l")))
+        c.add(ev("tool_result", kv = arrayOf("tool_id" to "a", "text" to "", "error" to false)))
         c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "b", "summary" to "ls old")))
         c.add(ev("update", kv = arrayOf("text" to "Both are there.")))
         c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "c", "summary" to "mv a b")))
         c.add(ev("reasoning", kv = arrayOf("text" to "Rename done, say so.")))
         c.add(ev("assistant", kv = arrayOf("text" to "Renamed.")))
-        val rows = c.items.filter { it !is Item.Day }.map {
+        c.add(ev("reasoning", kv = arrayOf("text" to "Only thinking here.")))
+        val rows = c.items.filter { it !is Item.Day }
+        assertEquals(3, rows.size)
+        val first = rows[0] as Item.Activity
+        assertEquals(listOf("thought", "tool", "tool", "thought", "tool", "thought"), first.steps.map {
             when (it) {
-                is Item.Update -> "update ${it.text}"
-                is Item.Thought -> "thought ${it.text}"
-                is Item.Activity -> "tools ${it.calls.size}"
-                is Item.Msg -> "${it.role} ${it.text}"
-                else -> it.toString()
+                is ActivityStep.Thought -> "thought"
+                is ActivityStep.Tool -> "tool"
             }
-        }
-        assertEquals(listOf("update Checking which frames are there.", "tools 2", "update Both are there.", "tools 1", "thought Rename done, say so.", "assistant Renamed."), rows)
+        })
+        assertEquals("ls frames\nwc -l", first.calls[0].command)
+        assertEquals("", first.calls[0].out)
+        assertEquals("Ran 2 commands, running a command", activityLabel(first.calls))
+        assertEquals("Renamed.", (rows[1] as Item.Msg).text)
+        val thoughtOnly = rows[2] as Item.Activity
+        assertTrue(thoughtOnly.calls.isEmpty())
+        assertEquals("Thought", activityLabel(thoughtOnly.calls))
     }
 
     @Test fun threadTagsSenderAndOffer() {

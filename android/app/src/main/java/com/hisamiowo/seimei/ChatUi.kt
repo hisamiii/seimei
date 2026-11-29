@@ -379,10 +379,8 @@ fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false,
         is Item.Msg -> if (item.role == "user") UserMsg(item, vm, onPicture) else AssistantMsg(item, vm, chat)
         is Item.Fold -> FoldPill(item, vm)
         is Item.Trig -> TrigRow(item)
-        is Item.Update -> Text(item.text, fontSize = 14.sp, lineHeight = 20.sp, color = LocalExtra.current.text2)
         is Item.Note -> NotePill(item.text + if (item.n > 1) "  ×${item.n}" else "", item.level)
         is Item.Activity -> ActivityChip(item, live)
-        is Item.Thought -> ThoughtChip(item)
         is Item.Worker -> WorkerCard(item, vm)
         is Item.Approval -> ApprovalCard(item, vm)
         is Item.Sent -> Column(Modifier.fillMaxWidth()) {
@@ -737,11 +735,13 @@ fun iconFor(name: String) = when {
 @Composable
 fun ActivityChip(a: Item.Activity, live: JSONObject? = null) {
     var open by rememberSaveable(a.key) { mutableStateOf(false) }
-    val running = a.calls.any { it.running }
+    val calls = a.calls
+    val thoughtOnly = calls.isEmpty()
+    val running = calls.any { it.running }
     val id = live?.str("tool_id")
-    if (id != null && a.calls.any { it.id == id && it.running }) return LivePill(a, live, open) { open = !open }
+    if (id != null && calls.any { it.id == id && it.running }) return LivePill(a, live, open) { open = !open }
     // A failure shows on the collapsed chip too, not only in its row.
-    val failed = a.calls.count { it.error }
+    val failed = calls.count { it.error }
     val err = MaterialTheme.colorScheme.error
     Column(Modifier.animateContentSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // A 48 chip with 12 corners, the tool's icon (the shape loader while it runs), 14sp, a 20 chevron
@@ -753,39 +753,44 @@ fun ActivityChip(a: Item.Activity, live: JSONObject? = null) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (running) Loader(32.dp, contained = false)
-            else Icon(iconFor(a.calls.first().name), null, Modifier.size(16.dp), tint = if (failed > 0) err else LocalExtra.current.text2)
+            else Icon(if (thoughtOnly) Icons.think else iconFor(calls.first().name), null, Modifier.size(16.dp), tint = if (failed > 0) err else LocalExtra.current.text2)
             Spacer(Modifier.width(8.dp))
-            Text(activityLabel(a.calls) + if (failed > 0) " · $failed failed" else "", fontSize = 14.sp, lineHeight = 20.sp,
+            Text(activityLabel(calls) + if (failed > 0) " · $failed failed" else "", fontSize = 14.sp, lineHeight = 20.sp,
                 color = if (failed > 0) err else LocalExtra.current.text2, modifier = Modifier.weight(1f, fill = false),
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.width(8.dp))
             Icon(Icons.chev, null, Modifier.size(20.dp).then(if (open) Modifier.rotate90() else Modifier), tint = LocalExtra.current.text3)
         }
         if (open) Column(Modifier.padding(start = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            for (c in a.calls) CallRow(c)
+            for (s in a.steps) when (s) {
+                is ActivityStep.Tool -> CallRow(s.call)
+                is ActivityStep.Thought -> ThoughtRow(s.text, thoughtOnly)
+            }
         }
     }
 }
 
-/** The model's reasoning: the activity chip's shape with "Thought", and its text when open. */
+/** One thinking or update block interleaved inside an expanded activity group. */
 @Composable
-fun ThoughtChip(a: Item.Thought) {
-    var open by rememberSaveable(a.key) { mutableStateOf(false) }
-    Column(Modifier.animateContentSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
-                .clickable { open = !open }.padding(start = 12.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.think, null, Modifier.size(16.dp), tint = LocalExtra.current.text2)
-            Spacer(Modifier.width(8.dp))
-            Text("Thought", fontSize = 14.sp, lineHeight = 20.sp, color = LocalExtra.current.text2)
-            Spacer(Modifier.width(8.dp))
-            Icon(Icons.chev, null, Modifier.size(20.dp).then(if (open) Modifier.rotate90() else Modifier), tint = LocalExtra.current.text3)
+fun ThoughtRow(text: String, expandedByDefault: Boolean = false) {
+    var open by remember { mutableStateOf(expandedByDefault) }
+    val showFull = open || expandedByDefault
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = !expandedByDefault) { open = !open }
+            .padding(vertical = 6.dp, horizontal = 6.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(Icons.think, null, Modifier.padding(top = 2.dp).size(15.dp), tint = LocalExtra.current.text3)
+        Spacer(Modifier.width(8.dp))
+        val body: @Composable () -> Unit = {
+            Text(
+                text, fontSize = 13.sp, lineHeight = 19.sp,
+                color = if (showFull) LocalExtra.current.text2 else LocalExtra.current.text3,
+                maxLines = if (showFull) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+            )
         }
-        if (open) Text(a.text, fontSize = 13.sp, lineHeight = 19.sp, color = LocalExtra.current.text2,
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                .padding(horizontal = 14.dp, vertical = 12.dp))
+        if (showFull) SelectionContainer { body() } else body()
     }
 }
 
@@ -825,7 +830,10 @@ fun LivePill(a: Item.Activity, live: JSONObject, open: Boolean, toggle: () -> Un
             modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 8.dp).clip(RoundedCornerShape(12.dp))
                 .background(cs.surface).padding(horizontal = 10.dp, vertical = 7.dp))
         if (open) Column(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            for (c in a.calls) CallRow(c)
+            for (s in a.steps) when (s) {
+                is ActivityStep.Tool -> CallRow(s.call)
+                is ActivityStep.Thought -> ThoughtRow(s.text)
+            }
         }
     }
 }
@@ -834,19 +842,32 @@ fun Modifier.rotate90() = this.rotate(90f)
 
 @Composable
 fun CallRow(c: Call) {
-    var out by remember { mutableStateOf(false) }
+    var open by remember { mutableStateOf(false) }
+    val expandable = c.command.isNotEmpty() || (!c.running && c.out.isNotEmpty())
     Column {
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = !c.running) { out = !out }.padding(vertical = 4.dp, horizontal = 6.dp)) {
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = expandable) { open = !open }.padding(vertical = 4.dp, horizontal = 6.dp)) {
             Text(if (c.name.startsWith("mcp__")) c.name.split("__").last() else c.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
                 color = if (c.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
             Spacer(Modifier.width(8.dp))
             Text(c.summary, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = LocalExtra.current.text3, maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
         }
-        if (out && c.out.isNotEmpty()) SelectionContainer {
-            Text(c.out.take(4000), fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = LocalExtra.current.text2,
-                modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp).clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest).verticalScroll(rememberScrollState()).padding(10.dp))
+        if (open && (c.command.isNotEmpty() || c.out.isNotEmpty())) Column(
+            Modifier.fillMaxWidth().padding(bottom = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (c.command.isNotEmpty()) SelectionContainer {
+                Text("$ ${c.command}", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp).clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                        .verticalScroll(rememberScrollState()).padding(10.dp))
+            }
+            if (c.out.isNotEmpty()) SelectionContainer {
+                Text(c.out.take(4000), fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = LocalExtra.current.text2,
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp).clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest).verticalScroll(rememberScrollState()).padding(10.dp))
+            }
         }
     }
 }
