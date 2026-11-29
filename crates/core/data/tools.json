@@ -771,6 +771,35 @@
    "name": "tasks"
   },
   {
+   "description": "Ask the user for a secret (an API token, a password, a key) on a card they type it into. The value goes from their phone or browser straight into a file (mode 600), never through the chat or you: you get the file's path. Use it whenever a token, password or key is needed, in every permission mode, and never ask the user to paste one in the chat. Asking again under the same name replaces the value, and the card says so. Waits for the user, up to 10 minutes. list: true lists the secrets given so far, with labels, times and paths, never values.",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "its file name: a-z, 0-9, _ and -, like ha_token"
+     },
+     "label": {
+      "type": "string",
+      "description": "what it is, as the card names it: Home Assistant token"
+     },
+     "reason": {
+      "type": "string",
+      "description": "what it is for: for the homeassistant plugin's token_file"
+     },
+     "multiline": {
+      "type": "boolean",
+      "description": "a text box for a value of many lines, like a PEM key"
+     },
+     "list": {
+      "type": "boolean",
+      "description": "list the secrets given so far instead of asking"
+     }
+    },
+    "type": "object"
+   },
+   "name": "secret"
+  },
+  {
    "description": "Side threads: the user's small read-only chats for tangents (web search, web fetch and reading files; no commands, no edits), each with its own context, so tangents stay out of yours. The user starts them from your messages or the top bar, and sends you a summary when one matters: it arrives as their message, tagged with the thread. action: list | read | send | start | offer. list: open and archived threads, with unread answers and last activity. read: thread, its whole text. send: thread and text, shown there as from seimei; its answer comes back to you as a [seimei] line. start: text, its first message (from seimei), and an optional quote: 5-60 words copied exactly from a message in the chat, which the thread gets as context; its answer comes back to you. offer: an \"Ask on the side\" chip under one of your chat replies, which opens a thread on that reply when the user taps it; no quote: your reply of this turn, else the reply holding the quote. Offer one when a side question would take a few lookups the main chat does not need.",
    "inputSchema": {
     "properties": {

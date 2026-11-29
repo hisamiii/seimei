@@ -19,6 +19,7 @@ mod live_dispatcher;
 mod orch_tools;
 mod plugin;
 mod relay;
+mod secrets;
 mod seimei_tools;
 mod setup;
 mod share;
