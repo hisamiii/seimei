@@ -98,11 +98,12 @@ object Push {
             if (kind != "approval" || d["plain"] == "1") it
             else android.text.SpannableString(it).apply { setSpan(android.text.style.TypefaceSpan("monospace"), 0, length, 0) }
         }
+        val color = accent(ctx)
         // The lock screen shows only that something came, never the command or the text.
-        val public = Notification.Builder(ctx, kind).setSmallIcon(R.drawable.ic_notify).setColor(MAUVE)
+        val public = Notification.Builder(ctx, kind).setSmallIcon(R.drawable.ic_notify).setColor(color)
             .setContentTitle(PUBLIC[kind] ?: "seimei").build()
         val n = Notification.Builder(ctx, kind)
-            .setSmallIcon(R.drawable.ic_notify).setColor(MAUVE)
+            .setSmallIcon(R.drawable.ic_notify).setColor(color)
             .setContentTitle(title).setContentText(body)
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setContentIntent(open).setAutoCancel(true)
@@ -160,7 +161,7 @@ object Push {
         val n = nm.activeNotifications.count { it.notification.group == group && it.tag != group }
         if (n < 2) return nm.cancel(group, 0)
         val title = if (group == "approvals") "$n approvals" else "$n from seimei"
-        nm.notify(group, 0, Notification.Builder(ctx, kind).setSmallIcon(R.drawable.ic_notify).setColor(MAUVE)
+        nm.notify(group, 0, Notification.Builder(ctx, kind).setSmallIcon(R.drawable.ic_notify).setColor(accent(ctx))
             .setContentTitle(title).setGroup(group).setGroupSummary(true).setOnlyAlertOnce(true).setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE).build())
     }
@@ -175,7 +176,7 @@ object Push {
         summary(ctx, "approvals", "approval")
     }
 
-    const val MAUVE = 0xFFCBA6F7.toInt()
+    fun accent(ctx: Context): Int = notificationAccent(ctx)
     val PUBLIC = mapOf("approval" to "Approval waiting", "quiet" to "seimei", "ping" to "seimei",
         "urgent" to "seimei: urgent")
 }
@@ -231,7 +232,7 @@ class Reply : BroadcastReceiver() {
                 false
             }
             val nm = ctx.getSystemService(NotificationManager::class.java)
-            nm.notify(tag, 0, Notification.Builder(ctx, "ping").setSmallIcon(R.drawable.ic_notify).setColor(Push.MAUVE)
+            nm.notify(tag, 0, Notification.Builder(ctx, "ping").setSmallIcon(R.drawable.ic_notify).setColor(Push.accent(ctx))
                 .setContentTitle(if (sent) "Sent" else "Couldn't send").setContentText(text)
                 .setStyle(Notification.BigTextStyle().bigText(text)).setOnlyAlertOnce(true).setAutoCancel(true)
                 .setTimeoutAfter(if (sent) 8_000 else 0).setVisibility(Notification.VISIBILITY_PRIVATE).build())

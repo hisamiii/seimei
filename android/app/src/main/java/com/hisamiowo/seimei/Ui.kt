@@ -131,6 +131,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.indication
 import androidx.compose.material3.ripple
@@ -160,16 +161,22 @@ val Sans = FontFamily(listOf(400, 500, 600, 700).map { w ->
 })
 
 private val Base = Typography()
-// The web's letter spacing: none (M3's 0.1 to 0.5 sp widened every line and broke the design's wraps)
 val SeimeiType = Typography(
-    displayLarge = Base.displayLarge.copy(fontFamily = Sans, letterSpacing = 0.sp), displayMedium = Base.displayMedium.copy(fontFamily = Sans, letterSpacing = 0.sp),
-    displaySmall = Base.displaySmall.copy(fontFamily = Sans, letterSpacing = 0.sp), headlineLarge = Base.headlineLarge.copy(fontFamily = Sans, letterSpacing = 0.sp),
-    headlineMedium = Base.headlineMedium.copy(fontFamily = Sans, letterSpacing = 0.sp), headlineSmall = Base.headlineSmall.copy(fontFamily = Sans, letterSpacing = 0.sp),
-    titleLarge = Base.titleLarge.copy(fontFamily = Sans, letterSpacing = 0.sp), titleMedium = Base.titleMedium.copy(fontFamily = Sans, letterSpacing = 0.sp),
-    titleSmall = Base.titleSmall.copy(fontFamily = Sans, letterSpacing = 0.sp), bodyLarge = Base.bodyLarge.copy(fontFamily = Sans, letterSpacing = 0.sp),
-    bodyMedium = Base.bodyMedium.copy(fontFamily = Sans, letterSpacing = 0.sp), bodySmall = Base.bodySmall.copy(fontFamily = Sans, letterSpacing = 0.sp),
-    labelLarge = Base.labelLarge.copy(fontFamily = Sans, letterSpacing = 0.sp), labelMedium = Base.labelMedium.copy(fontFamily = Sans, letterSpacing = 0.sp),
-    labelSmall = Base.labelSmall.copy(fontFamily = Sans, letterSpacing = 0.sp),
+    displayLarge = Base.displayLarge.copy(fontFamily = Sans),
+    displayMedium = Base.displayMedium.copy(fontFamily = Sans),
+    displaySmall = Base.displaySmall.copy(fontFamily = Sans),
+    headlineLarge = Base.headlineLarge.copy(fontFamily = Sans),
+    headlineMedium = Base.headlineMedium.copy(fontFamily = Sans),
+    headlineSmall = Base.headlineSmall.copy(fontFamily = Sans),
+    titleLarge = Base.titleLarge.copy(fontFamily = Sans),
+    titleMedium = Base.titleMedium.copy(fontFamily = Sans),
+    titleSmall = Base.titleSmall.copy(fontFamily = Sans),
+    bodyLarge = Base.bodyLarge.copy(fontFamily = Sans),
+    bodyMedium = Base.bodyMedium.copy(fontFamily = Sans),
+    bodySmall = Base.bodySmall.copy(fontFamily = Sans),
+    labelLarge = Base.labelLarge.copy(fontFamily = Sans),
+    labelMedium = Base.labelMedium.copy(fontFamily = Sans),
+    labelSmall = Base.labelSmall.copy(fontFamily = Sans),
 )
 
 /** The current text style with tabular figures, for numbers that tick or line up (usage, timers). */
@@ -188,6 +195,43 @@ fun SeimeiTheme(theme: String, mode: String, accent: String?, content: @Composab
     val scheme = androidx.compose.runtime.remember(t, dark) { schemeOf(t, dark) }
     androidx.compose.runtime.CompositionLocalProvider(LocalTokens provides t, LocalExtra provides Extra(t.ok, t.warn, t.text2, t.text3)) {
         MaterialTheme(colorScheme = scheme, typography = SeimeiType, content = content)
+    }
+}
+
+/** Shared M3 Expressive connected button group: 48dp tall, 2dp gaps, outer pill and 8dp inner corners, spring morph to full pill when selected. */
+@Composable
+fun ConnectedButtonGroup(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val still = reducedMotion()
+    Row(modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        for ((i, opt) in options.withIndex()) {
+            val (value, label) = opt
+            val on = value == selected
+            val inner by animateDpAsState(if (on) 24.dp else 8.dp, if (still) snap() else spring(), label = "corner")
+            val start = if (i == 0) 24.dp else inner
+            val end = if (i == options.lastIndex) 24.dp else inner
+            Box(
+                Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(start, end, end, start))
+                    .background(if (on) cs.primary else cs.surfaceContainerHigh)
+                    .selectable(selected = on, role = Role.RadioButton) { onSelect(value) }
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (on) cs.onPrimary else cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
@@ -443,7 +487,7 @@ fun LockScreen(vm: Seimei, activity: Activity) {
         Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
             Icon(painterResource(R.drawable.ic_seimei_monochrome), null, Modifier.requiredSize(72.dp), tint = cs.primary)
         }
-        Text("seimei", fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Medium, letterSpacing = (-.56).sp)
+        Text("seimei", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Medium)
         Button({ vm.unlock(activity) }, enabled = !vm.authBusy, modifier = Modifier.fillMaxWidth().height(56.dp), shape = CircleShape) {
             Icon(if (guard == KeyGuard.Fingerprint) Icons.fingerprint else Icons.lock, null, Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
@@ -473,7 +517,7 @@ fun LockScreen(vm: Seimei, activity: Activity) {
                 Text("Log in", fontSize = 16.sp, fontWeight = FontWeight.Medium)
             }
         }
-        vm.authError?.let { Text(it, color = cs.error, textAlign = TextAlign.Center, fontSize = 14.sp, lineHeight = 21.7.sp) }
+        vm.authError?.let { Text(it, color = cs.error, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium) }
     }
 }
 
@@ -697,8 +741,11 @@ fun barColor(vm: Seimei): Color {
     return animateColorAsState(if (vm.lifted && vm.page == null) cs.surfaceContainer else cs.surface, tween(225), label = "bar").value
 }
 
-/** The header's note on what the dispatcher runs on: an ACP agent's or Codex's name; the default harness goes without saying. */
-fun harnessLabel(harness: String): String? = if (harness.startsWith("acp:")) "on ${harness.removePrefix("acp:")}" else null
+/** The header's note on what the dispatcher runs on, whenever the server reports a harness. */
+fun harnessLabel(harness: String): String? {
+    val name = harness.trim().removePrefix("acp:")
+    return if (name.isNotEmpty()) "on $name" else null
+}
 
 @Composable
 fun Header(vm: Seimei, openDrawer: () -> Unit) {
@@ -713,27 +760,41 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     Row(Modifier.background(barColor(vm)).statusBarsPadding().fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        val news = drawerNews(vm) || vm.release != null
+        val count = drawerNewsCount(vm)
+        val hasUpdate = vm.release != null
+        val menuDesc = when {
+            count > 0 -> "Open the menu, $count waiting"
+            hasUpdate -> "Open the menu, update available"
+            else -> "Open the menu"
+        }
         IconButton(openDrawer, Modifier.size(48.dp)) {
-            Box {
-                Icon(Icons.menu, if (news) "Open the menu, something new" else "Open the menu")
-                if (news) Box(Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-2).dp).size(8.dp).clip(CircleShape).background(cs.primary))
+            if (count > 0) {
+                BadgedBox(badge = {
+                    Badge(containerColor = cs.primary, contentColor = cs.onPrimary) {
+                        Text(if (count > 99) "99+" else "$count", style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"))
+                    }
+                }) {
+                    Icon(Icons.menu, menuDesc)
+                }
+            } else {
+                Icon(Icons.menu, menuDesc, tint = if (hasUpdate) cs.primary else LocalContentColor.current)
             }
         }
         Spacer(Modifier.width(4.dp))
         Column(Modifier.weight(1f)) {
             Row {
-                Text(TITLES[vm.tab]!!, fontSize = 20.sp, modifier = Modifier.alignByBaseline())
+                Text(TITLES[vm.tab]!!, style = MaterialTheme.typography.titleLarge, modifier = Modifier.alignByBaseline())
                 harnessLabel(vm.harness)?.takeIf { vm.tab == "chat" }?.let {
                     Spacer(Modifier.width(8.dp))
-                    Text(it, fontSize = 12.sp, color = LocalExtra.current.text3, modifier = Modifier.alignByBaseline())
+                    Text(it, style = MaterialTheme.typography.labelMedium, color = LocalExtra.current.text3, modifier = Modifier.alignByBaseline())
                 }
             }
-            if (showStatus) Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor(dot)))
-                Spacer(Modifier.width(6.dp))
-                Text(text, fontSize = 13.sp, color = LocalExtra.current.text3)
-            }
+            if (showStatus) Text(
+                text,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Medium,
+                color = dotColor(dot),
+            )
         }
         if (vm.tab == "chat" || vm.tab == "threads") IconButton({ vm.openDraft() }, Modifier.size(48.dp)) {
             Icon(Icons.compose, "New side thread", Modifier.size(22.dp))

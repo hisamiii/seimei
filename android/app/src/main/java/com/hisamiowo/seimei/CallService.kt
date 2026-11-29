@@ -97,7 +97,7 @@ class CallService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         fun action(label: String, what: String, code: Int) = Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_notify), label,
             PendingIntent.getService(this, code, Intent(this, CallService::class.java).setAction(what), PendingIntent.FLAG_IMMUTABLE)).build()
-        return Notification.Builder(this, "call").setSmallIcon(R.drawable.ic_notify).setColor(Push.MAUVE)
+        return Notification.Builder(this, "call").setSmallIcon(R.drawable.ic_notify).setColor(Push.accent(this))
             .setContentTitle("Voice call").setContentText(c?.label ?: "").setContentIntent(open).setOngoing(true)
             .setCategory(Notification.CATEGORY_CALL).setWhen(since).setShowWhen(true).setUsesChronometer(true)
             .addAction(action(if (c?.muted == true) "Unmute" else "Mute", MUTE, 1))
