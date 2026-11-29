@@ -198,6 +198,12 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     var usage by mutableStateOf<JSONObject?>(null)
         private set
     var cost by mutableStateOf<JSONObject?>(null)
+    /** Today per harness and per session, seimei's and the user's own (api/usage/today). */
+    var usageToday by mutableStateOf<JSONObject?>(null)
+        private set
+    /** The Usage tab's harness: "all" or one harness key. */
+    var usageHarness by mutableStateOf(prefs.usageHarness)
+        private set
     /** Each shikigami's run (api/metrics), newest first. */
     var metrics by mutableStateOf<List<JSONObject>?>(null)
         private set
@@ -1505,14 +1511,19 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             try {
                 val u = api.get("api/usage")
                 if (u.optString("type") == "usage") usage = u
-                if (usage?.optString("source") != "agy") {
-                    val r = api.get("api/cost")
-                    if (r.has("all")) cost = r
-                }
+                val r = api.get("api/cost")
+                if (r.has("all")) cost = r
                 metrics = api.get("api/metrics").optJSONArray("workers")?.objects()
+                val t = api.get("api/usage/today")
+                if (t.optString("type") == "usage_today") usageToday = t
             } catch (e: IOException) {
             }
         }
+    }
+
+    fun pickHarness(key: String) {
+        usageHarness = key
+        prefs.usageHarness = key
     }
 
     // ---------- actions ----------

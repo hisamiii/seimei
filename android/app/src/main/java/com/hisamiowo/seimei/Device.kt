@@ -34,6 +34,10 @@ class Prefs(ctx: Context) {
     var keyGuard: KeyGuard
         get() = KeyGuard.of(p.getString("keyGuard", null), p.getBoolean("keyAuth", true))
         set(v) = p.edit().putString("keyGuard", v.pref).remove("keyAuth").apply()
+    /** The Usage tab's harness: "all" or a harness key from api/usage's by_harness. */
+    var usageHarness: String
+        get() = p.getString("usageHarness", null) ?: "all"
+        set(v) = p.edit().putString("usageHarness", v).apply()
     /** The theme: one of THEMES. */
     var theme: String
         get() = p.getString("theme", null) ?: "catppuccin"
