@@ -278,8 +278,7 @@ impl Voice {
         let web = web::Web::new(&cfg.search_url, cfg.search_key_file.clone(), &cfg.search_model);
         let speech = asr.as_ref().map(|a| {
             let (key, zdr, api) = (a.cfg.key_file.clone(), a.cfg.zdr, a.cfg.url.as_str());
-            let http = speech::client();
-            let mut tts = speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key.clone(), zdr, http.clone());
+            let mut tts = speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key.clone(), zdr);
             if !cfg.heygen_voice.is_empty() {
                 let heygen = speech::HeyGen {
                     voice: cfg.heygen_voice.clone(),
@@ -289,7 +288,7 @@ impl Voice {
                 };
                 tts = tts.with_heygen(heygen, cfg.tts_fallback);
             }
-            (tts, think::Think::new(&cfg.think_model, api, key, zdr, http))
+            (tts, think::Think::new(&cfg.think_model, api, key, zdr))
         });
         let (state, about) = (state.into(), about.into());
         Arc::new(Voice { cfg, line, events, dispatcher, audit, read, denied, state, about, web, asr, speech })

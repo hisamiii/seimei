@@ -109,11 +109,12 @@ pub struct Context {
     pub language: Option<String>,
 }
 
+const ASR_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct Asr {
     pub cfg: Config,
     dir: PathBuf,
     dict: RwLock<Arc<Dict>>,
-    http: reqwest::Client,
     repos: Mutex<HashMap<(PathBuf, String), Vec<String>>>,
     sent: Mutex<()>,
 }
@@ -122,16 +123,10 @@ impl Asr {
     pub fn new(cfg: Config, state: &Path) -> Arc<Asr> {
         let dir = state.join("asr");
         let _ = std::fs::create_dir_all(&dir);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(300))
-            .build()
-            .expect("an http client");
         Arc::new(Asr {
             dict: RwLock::new(Arc::new(Dict::load(&dir))),
             cfg,
             dir,
-            http,
             repos: Mutex::default(),
             sent: Mutex::default(),
         })
@@ -225,9 +220,9 @@ impl Asr {
         if !provider.is_empty() {
             body["provider"] = Value::Object(provider);
         }
-        let r = self
-            .http
+        let r = crate::util::http_client()
             .post(format!("{}/audio/transcriptions", self.cfg.url))
+            .timeout(ASR_TIMEOUT)
             .bearer_auth(key.trim())
             .json(&body)
             .send()
@@ -355,7 +350,7 @@ impl Asr {
             if p.exists() {
                 continue;
             }
-            match self.http.get(url).send().await {
+            match crate::util::http_client().get(url).timeout(ASR_TIMEOUT).send().await {
                 Ok(r) if r.status().is_success() => {
                     if let Ok(b) = r.bytes().await {
                         let part = p.with_extension("part");
