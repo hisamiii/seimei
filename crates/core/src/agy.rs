@@ -995,8 +995,8 @@ fn user_text(raw: &str) -> String {
     body.trim().to_string()
 }
 
-/// Extract a meaningful system notice from a `SYSTEM_MESSAGE` step, dropping boilerplate reminders.
-fn system_text(raw: &str) -> Option<String> {
+/// Unwrap the inner `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` payload.
+fn unwrap_system(raw: &str) -> &str {
     let body = match raw.find("</SYSTEM_MESSAGE>") {
         Some(end) => {
             let head = &raw[..end];
@@ -1010,11 +1010,41 @@ fn system_text(raw: &str) -> Option<String> {
             None => raw,
         },
     };
-    let trimmed = body.trim();
-    if trimmed.is_empty() || trimmed.starts_with("Reminder: work efficiently.") {
+    body.trim()
+}
+
+/// Extract a meaningful system notice from a `SYSTEM_MESSAGE` step, dropping boilerplate reminders and internal `[Message]` traffic.
+fn system_text(raw: &str) -> Option<String> {
+    let trimmed = unwrap_system(raw);
+    if trimmed.is_empty() || trimmed.starts_with("Reminder: work efficiently.") || trimmed.starts_with("[Message]") {
         return None;
     }
     Some(chars(trimmed, 4000))
+}
+
+/// Parse an internal `[Message]` background-task completion into `(summary, text, error)` so it folds into collapsible tool groups.
+fn task_message(raw: &str) -> Option<(String, String, bool)> {
+    let body = unwrap_system(raw);
+    if !body.starts_with("[Message]") {
+        return None;
+    }
+    let sender = body.split_whitespace().find_map(|tok| tok.strip_prefix("sender="))?;
+    let task = sender.rsplit('/').next().filter(|s| s.starts_with("task-"))?;
+    let content = body.split_once("content=").map(|(_, c)| c.trim()).unwrap_or("");
+    if content.is_empty() {
+        return None;
+    }
+    let error = content.contains("Command exited with code ") && !content.contains("Command exited with code 0.");
+    let summary = match content.split("Command exited with code ").nth(1).and_then(|s| s.split('.').next()) {
+        Some(code) => format!("{task} exited {code}"),
+        None => format!("{task} finished"),
+    };
+    let text = if content.chars().count() <= RESULT {
+        content.to_string()
+    } else {
+        format!("{}\n[...]", chars(content, RESULT))
+    };
+    Some((summary, text, error))
 }
 
 /// Decode JSON-encoded string values in a transcript tool call's `args` map so summaries and questions read cleanly.
@@ -1335,7 +1365,12 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
                 out.push(json!({"id": format!("k{idx}"), "type": "system", "text": "Context compacted", "t": t}));
             }
             "SYSTEM_MESSAGE" if emit => {
-                if let Some(txt) = system_text(&as_text(&step["content"])) {
+                let raw = as_text(&step["content"]);
+                if let Some((sum, text, error)) = task_message(&raw) {
+                    let id = format!("m{idx}");
+                    out.push(json!({"id": id, "type": "tool", "name": "output", "tool_id": id, "summary": sum, "t": t}));
+                    out.push(json!({"id": format!("r:{id}"), "type": "tool_result", "tool_id": id, "error": error, "text": text, "t": t}));
+                } else if let Some(txt) = system_text(&raw) {
                     out.push(json!({"id": format!("s{idx}"), "type": "system", "text": txt, "t": t}));
                 }
             }
@@ -2113,6 +2148,12 @@ mod tests {
             json!({"step_index": 2, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
                 "created_at": "2026-11-28T12:00:02Z",
                 "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] sender=system content=[Notice] Server restarted.\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index": 20, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-11-28T12:00:02Z",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-28T12:00:02Z sender=sid/task-42 priority=HIGH content=Task id \"sid/task-42\" finished with result:\nCommand exited with code 0.\nhello\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index": 21, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-11-28T12:00:02Z",
+                "content": "<SYSTEM_MESSAGE>\nCustom system alert.\n</SYSTEM_MESSAGE>"}),
             json!({"step_index": 3, "type": "CHECKPOINT", "created_at": "2026-11-28T12:00:03Z"}),
             json!({"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE",
                 "created_at": "2026-11-28T12:00:04Z", "content": long_result}),
@@ -2123,23 +2164,25 @@ mod tests {
         let evs = page_events(&steps, None);
         assert_eq!(evs[0]["type"], "user");
         assert_eq!(evs[0]["text"], "queued note");
-        // Step 1 boilerplate reminder is filtered; step 2 keeps the unwrapped message.
-        assert_eq!(evs[1]["type"], "system");
-        assert_eq!(evs[1]["text"], "[Message] sender=system content=[Notice] Server restarted.");
-        assert_eq!(evs[2]["type"], "system");
-        assert_eq!(evs[2]["text"], "Context compacted");
+        // Step 1 reminder and step 2 internal [Message] notice are filtered; step 20 folds into tool+tool_result; step 21 surfaces as system.
+        assert_eq!((evs[1]["type"].as_str(), evs[1]["tool_id"].as_str(), evs[1]["summary"].as_str()), (Some("tool"), Some("m20"), Some("task-42 exited 0")));
+        assert_eq!((evs[2]["type"].as_str(), evs[2]["tool_id"].as_str(), evs[2]["error"].as_bool()), (Some("tool_result"), Some("m20"), Some(false)));
+        assert_eq!(evs[3]["type"], "system");
+        assert_eq!(evs[3]["text"], "Custom system alert.");
+        assert_eq!(evs[4]["type"], "system");
+        assert_eq!(evs[4]["text"], "Context compacted");
         // Unpaired GENERIC emits a synthetic tool + tool_result pair with >4k chars intact.
-        assert_eq!(evs[3]["type"], "tool");
-        assert_eq!(evs[3]["tool_id"], "g4");
-        assert_eq!(evs[4]["type"], "tool_result");
-        assert_eq!(evs[4]["tool_id"], "g4");
-        assert_eq!(evs[4]["text"].as_str().unwrap().len(), 10_000);
+        assert_eq!(evs[5]["type"], "tool");
+        assert_eq!(evs[5]["tool_id"], "g4");
+        assert_eq!(evs[6]["type"], "tool_result");
+        assert_eq!(evs[6]["tool_id"], "g4");
+        assert_eq!(evs[6]["text"].as_str().unwrap().len(), 10_000);
         // Long reply (>20k) is not truncated and tool summary reads PascalCase Query.
-        assert_eq!(evs[5]["type"], "assistant");
-        assert_eq!(evs[5]["text"].as_str().unwrap().len(), 25_000);
-        assert_eq!(evs[6]["type"], "tool");
-        assert_eq!(evs[6]["summary"], "foo");
-        assert!(evs[6].get("command").is_none());
+        assert_eq!(evs[7]["type"], "assistant");
+        assert_eq!(evs[7]["text"].as_str().unwrap().len(), 25_000);
+        assert_eq!(evs[8]["type"], "tool");
+        assert_eq!(evs[8]["summary"], "foo");
+        assert!(evs[8].get("command").is_none());
         // Multi-line CommandLine keeps a one-line summary and attaches the full command.
         let run = page_events(
             &[json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
