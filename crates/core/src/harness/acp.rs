@@ -34,8 +34,10 @@ impl Session {
     /// Load the session it had, or start a new one when there is none or the agent cannot load it.
     pub async fn connect(spec: Spec) -> Result<Session, String> {
         let a = spec.agent.clone().expect("an ACP agent");
-        let mut servers = spec.mcp_servers.clone();
-        servers.insert("seimei".into(), Value::Object(spec.own_server.clone()));
+        let mut http = spec.mcp_servers.clone();
+        http.insert("seimei".into(), Value::Object(spec.own_server.clone()));
+        let mut stdio = spec.mcp_stdio_servers.clone();
+        stdio.insert("seimei".into(), Value::Object(spec.own_stdio_server.clone()));
         let mut env = spec.env.clone();
         env.extend(a.env);
         let model = match (spec.explicit_model.as_ref(), a.model.as_ref()) {
@@ -50,7 +52,8 @@ impl Session {
             cwd: spec.cwd.clone(),
             env,
             env_remove: vec![],
-            mcp_servers: acp_servers(servers),
+            mcp_servers: acp_servers(stdio),
+            mcp_http_servers: acp_servers(http),
             load: (!spec.fresh).then(|| spec.session.clone()),
             model: model.clone(),
             // Codex takes the system prompt as the thread's developer instructions, on a resumed thread too.
