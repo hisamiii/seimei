@@ -65,16 +65,27 @@ impl Session {
         Ok(())
     }
 
-    /// A message for the agent: a new turn, or the next one when a turn runs (ACP has no message into a turn).
+    /// Whether a message sent mid-turn can steer the running ACP turn directly.
+    fn can_steer_acp(&self) -> bool {
+        self.acp_agy || self.acp.as_ref().is_some_and(acp::Client::supports_steer)
+    }
+
+    /// A message for the agent: a new turn, a mid-turn steer when supported, or queued for the next turn.
     pub(super) fn prompt_acp(&mut self, text: String) -> Result<(), String> {
-        if self.turn {
+        let steer = self.turn && self.can_steer_acp();
+        if self.turn && !steer {
             self.queued.push(text);
             return Ok(());
+        }
+        if steer {
+            self.said();
+            self.flush_thought();
+        } else {
+            self.thought.clear();
         }
         self.stopping = false;
         self.last_text.clear();
         self.message.clear();
-        self.thought.clear();
         let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text };
         self.acp.as_ref().expect("a session").prompt_text(&prompt).map_err(|e| e.to_string())?;
         self.fresh = false;
@@ -184,18 +195,21 @@ impl Session {
         });
         let r = self.w.rec();
         let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, r.name);
-        let usage = if let Some(u) = self.acp_usage.take() {
-            let t = &u["total"];
+        let usage = if self.acp_agy {
+            self.acp_usage = None;
+            crate::agy::session_usage(None, &r.session_id)
+        } else if let Some(u) = self.acp_usage.take() {
+            let t = if u["total"].is_object() { &u["total"] } else { &u };
             let n = |k: &str| t[k].as_i64().unwrap_or(0);
+            let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);
+            let write = t["cacheWriteInputTokens"].as_i64().or_else(|| t["cachedWriteTokens"].as_i64()).unwrap_or(0);
             let model = if r.model.is_empty() { "acp" } else { r.model.as_str() };
             Some(json!({model: {
-                "inputTokens": n("inputTokens") - n("cachedInputTokens"),
+                "inputTokens": (n("inputTokens") - cached).max(0),
                 "outputTokens": n("outputTokens"),
-                "cacheReadInputTokens": n("cachedInputTokens"),
-                "cacheCreationInputTokens": n("cacheWriteInputTokens"),
+                "cacheReadInputTokens": cached,
+                "cacheCreationInputTokens": write,
             }}))
-        } else if self.acp_agy {
-            crate::agy::session_usage(None, &r.session_id)
         } else {
             None
         };
