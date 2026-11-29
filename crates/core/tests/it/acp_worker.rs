@@ -90,6 +90,7 @@ async fn acp_shikigami() {
         tools: vec!["music".into(), "acptest-notes".into(), "acptest-web".into()],
         mode: None,
         harness: Some(harness.into()),
+        worktree: None,
     };
     let e = pool.summon(summon("acp:nope")).await.err().unwrap();
     assert!(e.contains("acp:fake"), "{e}");

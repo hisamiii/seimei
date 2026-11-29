@@ -10,6 +10,7 @@ use seimei_proto::Permission;
 use serde_json::{Value, json};
 
 use crate::adopt::{Adopter, Wish};
+use crate::archive::ENDED;
 use crate::cost::Cost;
 use crate::events::EventLog;
 use crate::files::{Files, MAX_BYTES};
@@ -34,6 +35,8 @@ pub(crate) static SERVER: LazyLock<Value> =
 const MAX_RUNNING: usize = 5;
 /// A peek's text, at most: it lands in the dispatcher's context and stays there until a compaction.
 const PEEK_MAX: usize = 6000;
+/// A full peek's last message, at most: a whole report, still bounded.
+pub const PEEK_FULL_MAX: usize = 32_000;
 /// What summon must be told each time (rules.md: the sizing rule lives in the schema, not in memory).
 const SUMMON_PICKS: [&str; 4] = ["cwd", "model", "effort", "context"];
 const EFFORT_GUIDE: &str = "reasoning effort, picked per task: low (or the haiku model) for lookups; medium for \
@@ -217,6 +220,17 @@ pub fn capped(head: &str, lines: &[String], full: &str) -> String {
     all.join("\n")
 }
 
+/// head, then a shikigami's last message whole up to PEEK_FULL_MAX, saying where the rest is when it is longer.
+pub fn whole(head: &str, last: Option<&str>, full: &str) -> String {
+    let Some(last) = last else { return format!("{head}\nIt has sent no message yet.") };
+    let n = last.chars().count();
+    let mut out = format!("{head}\nIts last message, in full:\n{}", chars(last, PEEK_FULL_MAX));
+    if n > PEEK_FULL_MAX {
+        out += &format!("\n[... {} more characters left out; all of it is in {full}]", n - PEEK_FULL_MAX);
+    }
+    out
+}
+
 /// "12 min ago", "3 h ago", "2 d ago".
 fn since(t: f64) -> String {
     let s = (now() - t) as i64;
@@ -276,7 +290,8 @@ fn writers(pool: &Pool, w: &Worker) -> Option<String> {
     let base = Path::new(&root).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Some(format!(
         "Heads-up: {} also {} in {short}. Two writers in one checkout can overwrite each other's changes. If both edit \
-         files there, stop this one and summon it in its own worktree (git -C {short} worktree add ../{base}-{}).",
+         files there, stop this one and summon it again with a worktree (a branch name, like {base}-{}): it then \
+         works in a checkout of its own.",
         busy.join(", "),
         if busy.len() == 1 { "works" } else { "work" },
         w.name()
@@ -473,6 +488,26 @@ impl Tools {
                     Err(e) => text(&format!("Adopting failed: {e}"), true),
                 }
             }
+            "archive" => {
+                let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
+                let state = w.state();
+                if !ENDED.contains(&state.as_str()) {
+                    return text(&format!("Not archived: {} has not ended ({state}); stop it first.", w.name()), true);
+                }
+                let mut said = format!("Archived {}.", w.name());
+                if flag(&a["remove_worktree"]) {
+                    match self.pool.remove_worktree(&w, flag(&a["force"])).await {
+                        Ok(done) => said += &format!(" {}.", upper_first(&done)),
+                        Err(e) => return text(&format!("Not archived: {e}"), true),
+                    }
+                } else if let Some(t) = w.rec().worktree.filter(|t| !t.removed) {
+                    said += &format!(" Its worktree {} stays; remove_worktree removes it.", t.path);
+                }
+                match self.pool.set_archived(&w, true) {
+                    Ok(()) => text(&said, false),
+                    Err(e) => text(&format!("Not archived: {e}"), true),
+                }
+            }
             "release" => {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else {
                     return text(&format!("No shikigami \"{}\".", arg(a, "worker")), true);
@@ -560,6 +595,7 @@ impl Tools {
             tools,
             mode: opt("mode"),
             harness: opt("harness"),
+            worktree: opt("worktree"),
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -577,6 +613,9 @@ impl Tools {
             r.context_cap,
             r.subagents
         );
+        if let Some(t) = &r.worktree {
+            said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);
+        }
         if let Some((t, _)) = self.pool.current(&w.id) {
             said += &format!(" On the board as {t}.");
         }
@@ -632,6 +671,23 @@ impl Tools {
             "workers" => self.workers(a),
             "peek" => {
                 let Some(w) = self.pool.find(&s("worker")) else { return text("No such shikigami.", true) };
+                let r = w.rec();
+                let path = r.started.then(|| transcript(&r.session_id, &r.cwd)).flatten();
+                let full = match path {
+                    Some(p) => format!("its transcript: {}", p.display()),
+                    None => format!("its log: {}", w.log.path().display()),
+                };
+                let task = chars(&r.task, 500);
+                let head = match self.pool.current(&w.id) {
+                    Some((id, title)) => {
+                        format!("{} ({}) is {}. Now on {id} {title}. First task: {task}", w.name(), w.id, w.state())
+                    }
+                    None => format!("{} ({}) is {}. Task: {task}", w.name(), w.id, w.state()),
+                };
+                if flag(&a["full"]) {
+                    let last = w.log.before(None, 500).into_iter().rev().find(|e| e["type"] == "assistant");
+                    return text(&whole(&head, last.map(|e| as_text(&e["text"])).as_deref(), &full), false);
+                }
                 let count = a["count"].as_i64().or_else(|| s("count").parse().ok()).unwrap_or(30).max(0) as usize;
                 let mut lines = vec![];
                 for ev in w.log.before(None, count) {
@@ -647,19 +703,6 @@ impl Tools {
                         _ => {}
                     }
                 }
-                let r = w.rec();
-                let path = r.started.then(|| transcript(&r.session_id, &r.cwd)).flatten();
-                let full = match path {
-                    Some(p) => format!("its transcript: {}", p.display()),
-                    None => format!("its log: {}", w.log.path().display()),
-                };
-                let task = chars(&r.task, 500);
-                let head = match self.pool.current(&w.id) {
-                    Some((id, title)) => {
-                        format!("{} ({}) is {}. Now on {id} {title}. First task: {task}", w.name(), w.id, w.state())
-                    }
-                    None => format!("{} ({}) is {}. Task: {task}", w.name(), w.id, w.state()),
-                };
                 text(&capped(&head, &lines, &full), false)
             }
             "show_image" | "send_file" => share(&self.events, &self.files, &self.uploads, name, a, json!({})),
@@ -935,6 +978,7 @@ impl Tools {
                     every: arg(a, "every"),
                     session: Value::Null,
                     by: String::new(),
+                    shikigami: vec![],
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
                 // An unknown trigger is the first thing to hear about, then a missing title.
@@ -950,11 +994,24 @@ impl Tools {
                     rule.session =
                         json!({"id": s.session_id, "name": s.name, "cwd": s.cwd, "message": arg(a, "message")});
                 }
+                if rule.trigger == "shikigami_all_done" && rule.target != "*" {
+                    for key in rule.target.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                        let Some(w) = self.pool.find(key) else {
+                            return text(&format!("Could not add: no shikigami \"{key}\"."), true);
+                        };
+                        if !rule.shikigami.iter().any(|(id, _, _)| *id == w.id) {
+                            rule.shikigami.push((w.id.clone(), w.name(), w.state()));
+                        }
+                    }
+                }
                 let r = match self.watches.add(rule) {
                     Ok(r) => r,
                     Err(e) => return text(&format!("Could not add: {e}"), true),
                 };
                 let id = r["id"].as_str().unwrap_or("");
+                if r["fired"] == true {
+                    return text(&format!("Added {id}: they have all ended already, so it fired now."), false);
+                }
                 if wakes {
                     return text(&format!("Added {}.", Watches::wake_line(&r, now())), false);
                 }
@@ -1160,6 +1217,9 @@ impl Tools {
                     since(w["updated"].as_f64().unwrap_or(0.0)),
                     s("cwd")
                 );
+                if let Some(t) = w["worktree"].as_object().filter(|t| t["removed"] != true) {
+                    line += &format!(" (worktree on {} of {})", as_text(&t["branch"]), as_text(&t["repo"]));
+                }
                 if !s("summary").is_empty() {
                     line += &format!(": {}", s("summary"));
                 }
