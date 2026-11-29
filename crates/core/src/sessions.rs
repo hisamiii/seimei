@@ -254,6 +254,9 @@ pub(crate) fn scan_proc_fds<T>(
     let mut out = vec![];
     for pid in dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok()) {
         let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
+        if raw.is_empty() {
+            continue;
+        }
         let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         if !cmd(&args) {
             continue;

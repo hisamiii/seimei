@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use seimei_proto::BoxFuture;
 use serde_json::{Map, Value, json};
@@ -30,8 +31,53 @@ const RESULT: usize = 16000;
 const USER_CHARS: usize = 16000;
 const THOUGHT_CHARS: usize = 30000;
 const ASSISTANT_CHARS: usize = 40000;
-/// Tail read from a transcript for list rows, peeks and pages.
+/// Tail read from a transcript for peeks and pages.
 const TAIL: u64 = 16 << 20;
+/// Tail read from a transcript for list rows and briefs.
+const BRIEF_TAIL: u64 = 512 << 10;
+/// Maximum entries kept in the per-path brief cache.
+const BRIEF_CACHE_CAP: usize = 64;
+/// Maximum entries kept in the parsed tail-step cache for active views.
+const STEPS_CACHE_CAP: usize = 4;
+/// Drop cached full-tail steps after two idle minutes so inactive views return heap memory.
+const STEPS_CACHE_IDLE: Duration = Duration::from_secs(120);
+
+/// Cached list-row summary derived from a transcript, invalidated by `sessions::file_stamp`.
+#[derive(Clone)]
+struct CachedBrief {
+    stamp: u64,
+    len: u64,
+    last_t: Option<f64>,
+    status: String,
+    brief: Value,
+    model: Option<String>,
+}
+
+impl CachedBrief {
+    fn empty() -> CachedBrief {
+        CachedBrief { stamp: 0, len: 0, last_t: None, status: "idle".into(), brief: brief(&[]), model: None }
+    }
+}
+
+struct CachedSteps {
+    stamp: u64,
+    used: Instant,
+    steps: Arc<Vec<Value>>,
+}
+
+static BRIEF_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedBrief>>> = LazyLock::new(Default::default);
+static STEPS_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedSteps>>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+static BRIEF_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+#[cfg(test)]
+static STEPS_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+/// Drop stale parsed transcript tails so inactive session views return heap memory.
+pub fn evict_idle() {
+    let mut cache = STEPS_CACHE.lock().unwrap();
+    cache.retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
+}
 
 /// SessionSource implementation for Antigravity CLI.
 pub struct Source;
@@ -153,10 +199,102 @@ fn parse_pbtxt_title(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-/// Steps from the tail of `transcript.jsonl`, keeping the latest line for each `step_index`.
-fn read_steps(path: &Path) -> Result<Vec<Value>, String> {
-    let raw = sessions::read_jsonl_tail(path, TAIL)?;
+/// Steps from the last `tail` bytes of a transcript JSONL, keeping the latest line for each `step_index`.
+fn read_steps_tail(path: &Path, tail: u64) -> Result<Vec<Value>, String> {
+    let raw = sessions::read_jsonl_tail(path, tail)?;
     Ok(dedup_steps(raw))
+}
+
+/// Read and cache the parsed `TAIL` steps of `path`, keyed by `sessions::file_stamp`.
+fn read_steps_cached(path: &Path) -> Result<Arc<Vec<Value>>, String> {
+    let stamp = sessions::file_stamp(path);
+    if stamp == 0 {
+        STEPS_CACHE.lock().unwrap().remove(path);
+        return Ok(Arc::new(vec![]));
+    }
+    {
+        let mut cache = STEPS_CACHE.lock().unwrap();
+        if let Some(hit) = cache.get_mut(path)
+            && hit.stamp == stamp
+        {
+            hit.used = Instant::now();
+            return Ok(hit.steps.clone());
+        }
+    }
+    #[cfg(test)]
+    {
+        *STEPS_READS.lock().unwrap().entry(path.to_path_buf()).or_default() += 1;
+    }
+    let steps = match read_steps_tail(path, TAIL) {
+        Ok(s) => Arc::new(s),
+        Err(_) if !path.exists() => {
+            STEPS_CACHE.lock().unwrap().remove(path);
+            return Ok(Arc::new(vec![]));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut cache = STEPS_CACHE.lock().unwrap();
+    if cache.len() >= STEPS_CACHE_CAP
+        && !cache.contains_key(path)
+        && let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(path.to_path_buf(), CachedSteps { stamp, used: Instant::now(), steps: steps.clone() });
+    Ok(steps)
+}
+
+/// Read and cache a transcript's list-row summary, reading at most `BRIEF_TAIL` unless a giant step fills the tail.
+fn read_brief(path: &Path) -> Result<CachedBrief, String> {
+    let stamp = sessions::file_stamp(path);
+    if stamp == 0 {
+        BRIEF_CACHE.lock().unwrap().remove(path);
+        return Ok(CachedBrief::empty());
+    }
+    let prev = {
+        let cache = BRIEF_CACHE.lock().unwrap();
+        if let Some(hit) = cache.get(path) {
+            if hit.stamp == stamp {
+                return Ok(hit.clone());
+            }
+            Some(hit.clone())
+        } else {
+            None
+        }
+    };
+    #[cfg(test)]
+    {
+        *BRIEF_READS.lock().unwrap().entry(path.to_path_buf()).or_default() += 1;
+    }
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut steps = read_steps_tail(path, BRIEF_TAIL)?;
+    let has_planner = steps.iter().any(|s| s["type"] == "PLANNER_RESPONSE");
+    // A single giant tool result can fill BRIEF_TAIL without any planner step; widen to TAIL for status and open calls.
+    if len > BRIEF_TAIL && (steps.is_empty() || !has_planner) {
+        steps = read_steps_tail(path, TAIL)?;
+    }
+    let last_t = steps.last().map(|s| secs(&s["created_at"])).filter(|t| *t > 0.0);
+    let st = status(&steps);
+    let mut b = brief(&steps);
+    let mut model = steps.iter().rev().find_map(|s| s["model"].as_str().filter(|m| !m.is_empty()).map(String::from));
+    // Preserve last seen line and model across monotonic growth when the latest tail only carries tool steps.
+    if let Some(p) = prev
+        && len >= p.len
+    {
+        if b["line"].as_str().unwrap_or("").is_empty() && !p.brief["line"].as_str().unwrap_or("").is_empty() {
+            b["line"] = p.brief["line"].clone();
+        }
+        if model.is_none() {
+            model = p.model;
+        }
+    }
+    let entry = CachedBrief { stamp, len, last_t, status: st, brief: b, model };
+    let mut cache = BRIEF_CACHE.lock().unwrap();
+    if cache.len() >= BRIEF_CACHE_CAP && !cache.contains_key(path) {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), entry.clone());
+    Ok(entry)
 }
 
 /// Collapse duplicate lines for the same `step_index`, keeping the latest copy in place.
@@ -350,23 +488,21 @@ fn brief(steps: &[Value]) -> Value {
 
 fn row(h: &Held) -> Option<Live> {
     let path = view_transcript_path(&h.root, &h.sid);
-    let (steps, fault) = match read_steps(&path) {
-        Ok(s) => (s, None),
-        Err(_) if !path.exists() => (vec![], None),
-        Err(e) => (vec![], Some(e)),
+    let (cached, fault) = match read_brief(&path) {
+        Ok(c) => (c, None),
+        Err(_) if !path.exists() => (CachedBrief::empty(), None),
+        Err(e) => (CachedBrief::empty(), Some(e)),
     };
     let made = Some(mtime(&path)).filter(|t| *t > 0.0).unwrap_or_else(now);
-    let last_t = steps.last().map(|s| secs(&s["created_at"])).filter(|t| *t > 0.0);
-    let active = last_t.map_or(made, |t| t.max(made));
-    let st = fault.as_ref().map_or_else(|| status(&steps), |e| format!("unreadable: {e}"));
+    let active = cached.last_t.map_or(made, |t| t.max(made));
+    let st = fault.as_ref().map_or(cached.status, |e| format!("unreadable: {e}"));
     let title = annotation_title(&h.root, &h.sid);
-    let mut rec = brief(&steps);
+    let mut rec = cached.brief;
     let scr = crate::terminal::screen_of(h.pid);
     rec["agy"] =
         json!({"transcript": path, "holder": h.pid, "screen": scr, "inbox": sessions::inbox_path(KIND, &h.sid)});
     rec["reach"] = json!(crate::terminal::reachable(scr));
-    let model = steps.iter().rev().find_map(|s| s["model"].as_str().filter(|m| !m.is_empty()).map(String::from));
-    if let Some(m) = model {
+    if let Some(m) = cached.model {
         rec["model"] = json!(m);
     }
     Some(Live {
@@ -374,7 +510,7 @@ fn row(h: &Held) -> Option<Live> {
         pid: key(&h.sid),
         session_id: h.sid.clone(),
         status: st,
-        since: last_t.unwrap_or(active),
+        since: cached.last_t.unwrap_or(active),
         active,
         cwd: std::fs::read_link(format!("/proc/{}/cwd", h.pid)).map(|p| p.display().to_string()).unwrap_or_default(),
         kind: KIND.into(),
@@ -383,6 +519,31 @@ fn row(h: &Held) -> Option<Live> {
         origin_pid: 0,
         view_pid: 0,
     })
+}
+
+/// Bare rows for running `agy` sessions so inbox sockets work without reading transcripts.
+fn held_rows(own: &Own) -> Vec<Live> {
+    held()
+        .into_iter()
+        .filter(|h| !own.contains_key(&h.sid))
+        .map(|h| {
+            let scr = crate::terminal::screen_of(h.pid);
+            Live {
+                name: h.sid.clone(),
+                pid: key(&h.sid),
+                session_id: h.sid.clone(),
+                status: String::new(),
+                since: 0.0,
+                active: 0.0,
+                cwd: String::new(),
+                kind: KIND.into(),
+                rec: json!({"agy": {"holder": h.pid, "screen": scr, "inbox": sessions::inbox_path(KIND, &h.sid)}}),
+                origin: String::new(),
+                origin_pid: 0,
+                view_pid: 0,
+            }
+        })
+        .collect()
 }
 
 /// The user's sessions open in Antigravity CLI, newest activity first; seimei's own are left out.
@@ -418,7 +579,7 @@ pub async fn stop(row: &Live) -> Result<(), String> {
 /// Last prompts and assistant texts, open questions and tool calls still running, in the shape of `sessions::peek`.
 pub fn peek(row: &Live, count: usize) -> Result<Value, String> {
     let path = transcript_of(row)?;
-    let steps = if path.exists() { read_steps(&path)? } else { vec![] };
+    let steps = read_steps_cached(&path)?;
     Ok(read(&steps, count))
 }
 
@@ -528,7 +689,7 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
 /// The session's page from step `from` on, else its tail: {events, next, reset}.
 pub fn timeline(row: &Live, from: Option<u64>) -> Result<Value, String> {
     let path = transcript_of(row)?;
-    let steps = if path.exists() { read_steps(&path)? } else { vec![] };
+    let steps = read_steps_cached(&path)?;
     Ok(timeline_from_steps(&steps, from))
 }
 
@@ -546,7 +707,7 @@ fn timeline_from_steps(steps: &[Value], from: Option<u64>) -> Value {
 /// The open question and running call, read now: what the session's page shows under its events.
 pub fn now_open(row: &Live) -> Result<Value, String> {
     let path = transcript_of(row)?;
-    let steps = if path.exists() { read_steps(&path)? } else { vec![] };
+    let steps = read_steps_cached(&path)?;
     Ok(brief(&steps))
 }
 
@@ -567,6 +728,10 @@ impl SessionSource for Source {
         live(own)
     }
 
+    fn inbox_rows(&self, own: &Own) -> Vec<Live> {
+        held_rows(own)
+    }
+
     fn holder_pid(&self, row: &Live) -> Option<i64> {
         row.rec["agy"]["holder"].as_i64()
     }
@@ -580,7 +745,9 @@ impl SessionSource for Source {
     }
 
     fn page(&self, row: &Live, from: Option<u64>) -> Result<(Value, Value), String> {
-        Ok((timeline(row, from)?, now_open(row)?))
+        let path = transcript_of(row)?;
+        let steps = read_steps_cached(&path)?;
+        Ok((timeline_from_steps(&steps, from), brief(&steps)))
     }
 
     fn send(&self, row: &Live, text: &str) -> BoxFuture<Result<SendOutcome, String>> {
@@ -1344,6 +1511,119 @@ mod tests {
         assert_eq!(tl2["events"][0]["type"], "assistant");
         assert_eq!(tl2["events"][0]["text"], "finished answer");
         assert_eq!(tl2["next"], json!(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brief_cache_avoids_rereading_and_invalidates_on_growth() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-bcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let reads = |p: &Path| *BRIEF_READS.lock().unwrap().get(p).unwrap_or(&0);
+
+        let lines1 = [
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-11-28T12:00:00Z", "content": "hi"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-4-neon-high",
+                "created_at": "2026-11-28T12:00:01Z", "content": "First answer."}),
+        ];
+        std::fs::write(&path, lines1.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        let b1 = read_brief(&path).unwrap();
+        assert_eq!(reads(&path), 1);
+        assert_eq!(b1.status, "idle");
+        assert_eq!(b1.brief["line"], "First answer.");
+        assert_eq!(b1.model.as_deref(), Some("gemini-4-neon-high"));
+
+        // Second call on unchanged file hits cache with zero disk reads.
+        let b2 = read_brief(&path).unwrap();
+        assert_eq!(reads(&path), 1);
+        assert_eq!(b2.status, b1.status);
+        assert_eq!(b2.brief, b1.brief);
+        assert_eq!(b2.model, b1.model);
+
+        // Appending a new open tool call invalidates the cache and preserves prior line/model.
+        let mut lines2 = lines1.to_vec();
+        lines2.push(json!({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-11-28T12:00:02Z",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"ls\""}}]}));
+        std::fs::write(&path, lines2.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        let b3 = read_brief(&path).unwrap();
+        assert_eq!(reads(&path), 2);
+        assert_eq!(b3.status, "busy");
+        assert_eq!(b3.brief["doing"]["tool"], "run_command");
+        assert_eq!(b3.brief["line"], "First answer.");
+        assert_eq!(b3.model.as_deref(), Some("gemini-4-neon-high"));
+
+        // A giant >512 KB tool output at the tail widens past BRIEF_TAIL so open calls and model stay accurate.
+        let mut lines3 = lines2;
+        lines3.push(json!({"step_index": 3, "type": "GENERIC", "status": "DONE",
+            "created_at": "2026-11-28T12:00:03Z", "content": "x".repeat(600_000)}));
+        std::fs::write(&path, lines3.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        BRIEF_CACHE.lock().unwrap().remove(&path);
+        let b4 = read_brief(&path).unwrap();
+        assert_eq!(reads(&path), 3);
+        assert_eq!(b4.status, "busy");
+        assert!(b4.brief["doing"].is_null());
+        assert_eq!(b4.model.as_deref(), Some("gemini-4-neon-high"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_reads_once_and_caches_unchanged_transcript() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-pcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript_full.jsonl");
+        let reads = |p: &Path| *STEPS_READS.lock().unwrap().get(p).unwrap_or(&0);
+        let row = Live {
+            pid: key("s-pcache"),
+            session_id: "s-pcache".into(),
+            cwd: "/tmp".into(),
+            name: "agy".into(),
+            status: "busy".into(),
+            since: 0.0,
+            active: 0.0,
+            kind: "agy".into(),
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+            rec: json!({"agy": {"transcript": path}}),
+        };
+        let initial = [
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-11-28T12:00:00Z", "content": "hi"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-11-28T12:00:01Z", "content": "working",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"cargo test\""}}]}),
+        ];
+        std::fs::write(&path, initial.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+
+        // Single page() call computes both timeline and brief from one file read.
+        let (tl1, open1) = SOURCE.page(&row, None).unwrap();
+        assert_eq!(reads(&path), 1);
+        assert_eq!(tl1["events"].as_array().unwrap().len(), 3);
+        assert_eq!(open1["doing"]["tool"], "run_command");
+
+        // Repeated page() and peek() on unchanged file hit the step cache with zero disk reads.
+        let (tl2, open2) = SOURCE.page(&row, tl1["next"].as_u64()).unwrap();
+        let _ = SOURCE.peek(&row, 3).unwrap();
+        assert_eq!(reads(&path), 1);
+        assert_eq!(tl2["events"].as_array().unwrap().len(), 0);
+        assert_eq!(open2, open1);
+
+        // Appending a result invalidates the step cache and emits the new event.
+        let mut updated = initial.to_vec();
+        updated.push(json!({"step_index": 2, "type": "GENERIC", "status": "DONE",
+            "created_at": "2026-11-28T12:00:02Z", "content": "Command exited with code 0."}));
+        std::fs::write(&path, updated.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        let (tl3, open3) = SOURCE.page(&row, tl1["next"].as_u64()).unwrap();
+        assert_eq!(reads(&path), 2);
+        assert_eq!(tl3["events"].as_array().unwrap().len(), 1);
+        assert_eq!(tl3["events"][0]["type"], "tool_result");
+        assert!(open3["doing"].is_null());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
