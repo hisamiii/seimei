@@ -10,10 +10,10 @@ export const tone = (u) => (u >= 0.9 ? 'bad' : u >= 0.8 ? 'warn' : 'ok');
 export const fmtPct = (u) => `${(Number(u || 0) * 100).toFixed(2)}%`;
 const tokens = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
 
-function windowList(usage) {
-  const win = usage?.windows;
+function windowList(h) {
+  const win = h?.windows;
   if (!win) return [];
-  if (usage.source === 'agy') {
+  if (h.source) {
     return Object.entries(win).filter(([, w]) => w && typeof w.utilization === 'number')
       .map(([key, w]) => [key, w.label || WINDOW_NAMES[key] || key, w]);
   }
@@ -30,6 +30,42 @@ function windowList(usage) {
   }
   return out;
 }
+
+// ---------- the harness picker: All, or one harness's quota, sessions and spend ----------
+
+const PICK = 'seimei.usage-harness';
+let pick = 'all';
+try { pick = localStorage.getItem(PICK) || 'all'; } catch {}
+
+// Every harness with a reading or tokens today, the dispatcher's first, with its name.
+function harnesses() {
+  const out = new Map();
+  for (const [k, h] of Object.entries(S.usage?.by_harness || {})) out.set(k, h.title || k);
+  for (const [k, h] of Object.entries(today?.harnesses || {})) if (!out.has(k)) out.set(k, h.title || k);
+  if (cost?.harness && cost.all?.messages && !out.has(cost.harness)) out.set(cost.harness, cost.harness);
+  return out;
+}
+
+function picker(list) {
+  const box = el('div', 'hsel');
+  box.setAttribute('role', 'radiogroup');
+  box.setAttribute('aria-label', 'Harness');
+  for (const [k, title] of [['all', 'All'], ...list]) {
+    const b = el('button', `sl${pick === k ? ' on' : ''}`, title);
+    b.type = 'button';
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-checked', String(pick === k));
+    b.addEventListener('click', () => {
+      pick = k;
+      try { localStorage.setItem(PICK, k); } catch {}
+      renderUsage();
+    });
+    box.append(b);
+  }
+  return box;
+}
+
+const shows = (k) => pick === 'all' || pick === k;
 
 let usageAt = 0;
 async function loadUsage() {
@@ -54,42 +90,108 @@ export function setUsage(u) {
   if (S.tab === 'usage') renderUsage();
 }
 
+function meter(label, w) {
+  const pct = Math.max(0, Number(w.utilization || 0) * 100);
+  const m = el('div', `meter ${tone(w.utilization)}`);
+  const top = el('div', 'top');
+  top.append(el('b', null, label), el('span', 'pct', fmtPct(w.utilization)));
+  const bar = el('div', 'bar-track');
+  const fill = el('i');
+  fill.style.width = `${Math.min(pct, 100).toFixed(2)}%`;
+  bar.append(fill);
+  m.append(top, bar, el('span', 'sub', w.resets_at > 0 ? resetText(w.resets_at) : ''));
+  return m;
+}
+
 export function renderUsage() {
   const usage = S.usage;
-  const isAgy = usage?.source === 'agy';
+  const list = harnesses();
+  if (pick !== 'all' && !list.has(pick)) pick = 'all';
   const body = [];
-  for (const [, label, w] of windowList(usage)) {
-    const pct = Math.max(0, Number(w.utilization || 0) * 100);
-    const meter = el('div', `meter ${tone(w.utilization)}`);
-    const top = el('div', 'top');
-    top.append(el('b', null, label), el('span', 'pct', fmtPct(w.utilization)));
-    const bar = el('div', 'bar-track');
-    const fill = el('i');
-    fill.style.width = `${Math.min(pct, 100).toFixed(2)}%`;
-    bar.append(fill);
-    meter.append(top, bar, el('span', 'sub', w.resets_at > 0 ? resetText(w.resets_at) : ''));
-    body.push(meter);
+  if (list.size > 1) body.push(picker(list));
+  // A server without by_harness has one set of windows.
+  const by = usage?.by_harness || (usage?.windows ? { [usage.harness || '']: usage } : {});
+  const shown = Object.entries(by).filter(([k]) => shows(k));
+  for (const [k, h] of shown) {
+    const windows = windowList(h);
+    if (!windows.length) continue;
+    const group = el('div', 'quota');
+    if (shown.length > 1) group.append(el('h3', 'usage-h', h.title || k));
+    for (const [, label, w] of windows) group.append(meter(label, w));
+    if (h.updated) group.append(el('p', 'usage-note', h.source ? `Updated ${clock(h.updated)} · ${h.title || k}` : `Updated ${clock(h.updated)}`));
+    body.push(group);
   }
-  if (!body.length) body.push(el('p', 'usage-note', 'No usage yet'));
-  else if (usage.updated) body.push(el('p', 'usage-note', isAgy ? `Updated ${clock(usage.updated)} · Antigravity` : `Updated ${clock(usage.updated)}`));
-  const rows = Object.entries(usage?.today?.sessions || {}).sort((a, b) => b[1].output - a[1].output);
-  if (rows.length) {
-    body.push(el('h3', 'usage-h', 'Today in seimei'));
-    const list = el('div', 'ulist');
-    for (const [name, t] of rows) {
-      const row = el('div', 'urow');
-      row.append(el('b', null, name.replace(/^shikigami /, '')), el('time', null, `${t.turns} ${t.turns === 1 ? 'turn' : 'turns'}`),
-        el('span', null, `${tokens(t.output)} out · ${tokens(t.input + t.cache_read + t.cache_write)} in`));
-      list.append(row);
-    }
-    body.push(list);
-  }
-  if (!isAgy) body.push(costSection());
+  if (!body.some((b) => b.classList.contains('quota'))) body.push(el('p', 'usage-note', 'No usage yet'));
+  body.push(todaySection());
+  // Hidden once loaded empty: a server whose sessions all run on harnesses without prices.
+  if (shows(cost?.harness ?? '') && (!cost || cost.all.messages)) body.push(costSection());
   body.push(metricsSection());
   page.replaceChildren(...body);
   loadUsage();
-  if (!isAgy) loadCost();
+  loadToday();
+  loadCost();
   loadMetrics();
+}
+
+// ---------- today: every session on this server, seimei's and the user's own ----------
+
+let today = null;
+let todayAt = 0;
+let todayAll = false;
+const WHO = { yours: 'yours', seimei: 'seimei', shikigami: 'shikigami', thread: 'side thread' };
+
+async function loadToday() {
+  if (Date.now() - todayAt < 15000) return;
+  todayAt = Date.now();
+  const r = await getJSON('api/usage/today');
+  if (r?.type !== 'usage_today') return;
+  const grew = Object.keys(r.harnesses || {}).some((k) => !today?.harnesses?.[k]);
+  today = r;
+  if (S.tab !== 'usage') return;
+  if (grew) renderUsage();
+  else page.querySelector('.today')?.replaceWith(todaySection());
+}
+
+function todaySection() {
+  const box = el('div', 'today');
+  box.append(el('h3', 'usage-h', 'Today'));
+  if (!today) {
+    box.append(el('p', 'usage-note', 'Adding up…'));
+    return box;
+  }
+  const hs = Object.entries(today.harnesses || {}).filter(([k]) => shows(k));
+  const rows = (today.sessions || []).filter((r) => shows(r.harness));
+  if (!rows.length) {
+    box.append(el('p', 'usage-note', 'No sessions today'));
+    return box;
+  }
+  for (const [, h] of hs) {
+    const n = `${h.sessions} ${h.sessions === 1 ? 'session' : 'sessions'}`;
+    const spend = h.usd != null ? ` · ${usd(h.usd)}` : '';
+    box.append(el('p', 'usage-note', `${hs.length > 1 ? `${h.title} · ` : ''}${n} · ${tokens(h.output)} out · ${tokens(h.input + h.cache_read + h.cache_write)} in${spend}`));
+  }
+  const list = el('div', 'ulist');
+  const several = hs.length > 1;
+  for (const r of rows.slice(0, todayAll ? rows.length : SHOWN)) {
+    const row = el('div', 'urow');
+    const name = el('b', null, r.name);
+    const tags = el('small', 'tags');
+    tags.append(el('i', `tag ${r.who}`, WHO[r.who] || r.who));
+    if (several) tags.append(el('i', 'tag', today.harnesses[r.harness]?.title || r.harness));
+    name.append(tags);
+    const amount = r.usd != null ? usd(r.usd) : `${r.calls} ${r.calls === 1 ? 'call' : 'calls'}`;
+    row.append(name, el('time', null, amount),
+      el('span', null, `${tokens(r.output)} out · ${tokens(r.input + r.cache_read + r.cache_write)} in`));
+    list.append(row);
+  }
+  box.append(list);
+  if (rows.length > SHOWN && !todayAll) {
+    const more = el('button', 'btn text sl', `Show all ${rows.length}`);
+    more.type = 'button';
+    more.addEventListener('click', () => { todayAll = true; box.replaceWith(todaySection()); });
+    box.append(more);
+  }
+  return box;
 }
 
 // ---------- each shikigami: what it was given, what it cost, how it went ----------
@@ -139,15 +241,17 @@ function metricsSection() {
     box.append(el('p', 'usage-note', 'Adding up…'));
     return box;
   }
-  if (!metrics.length) {
+  // A server without harness keys shows every shikigami.
+  const mine = metrics.filter((m) => !m.harness || shows(m.harness));
+  if (!mine.length) {
     box.append(el('p', 'usage-note', 'No shikigami yet'));
     return box;
   }
-  const finished = metrics.filter((m) => m.first_done);
-  const total = metrics.reduce((a, m) => a + m.usd, 0);
+  const finished = mine.filter((m) => m.first_done);
+  const total = mine.reduce((a, m) => a + m.usd, 0);
   box.append(el('p', 'usage-note', `${usd(total)} in all · ${finished.filter((m) => m.reopened).length} of ${finished.length} reopened`));
   const list = el('div', 'ulist');
-  for (const m of allShown ? metrics : metrics.slice(0, SHOWN)) {
+  for (const m of allShown ? mine : mine.slice(0, SHOWN)) {
     const row = el('button', `crow sl${mopen.has(m.id) ? ' open' : ''}`);
     row.type = 'button';
     const chev = svg(ICON.chev, 18);
@@ -167,8 +271,8 @@ function metricsSection() {
     list.append(row, facts);
   }
   box.append(list);
-  if (metrics.length > SHOWN && !allShown) {
-    const more = el('button', 'btn text sl', `Show all ${metrics.length}`);
+  if (mine.length > SHOWN && !allShown) {
+    const more = el('button', 'btn text sl', `Show all ${mine.length}`);
     more.type = 'button';
     more.addEventListener('click', () => { allShown = true; box.replaceWith(metricsSection()); });
     box.append(more);
@@ -192,12 +296,16 @@ async function loadCost() {
   const r = await getJSON('api/cost');
   if (!r?.all) return;
   cost = r;
-  if (S.tab === 'usage') page.querySelector('.cost')?.replaceWith(costSection());
+  if (S.tab !== 'usage') return;
+  const old = page.querySelector('.cost');
+  if (old) old.replaceWith(costSection());
+  else if (shows(cost.harness)) renderUsage();
 }
 
 function costSection() {
   const box = el('div', 'cost');
-  box.append(el('h3', 'usage-h', 'At API prices'));
+  const list0 = harnesses();
+  box.append(el('h3', 'usage-h', list0.size > 1 && cost?.harness ? `At API prices · ${list0.get(cost.harness) || cost.harness}` : 'At API prices'));
   if (!cost) {
     box.append(el('p', 'usage-note', 'Adding up…'));
     return box;
