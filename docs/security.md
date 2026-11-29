@@ -25,7 +25,7 @@ A side thread can only look things up: web search, web fetch, Read, Grep and Glo
 
 ### Denied paths
 
-`[approvals] deny_paths` in [config.md](config.md) lists the paths no agent may read or edit. By default it holds seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `signing/`, `firebase/` and `secrets/`.
+No agent may read or edit seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `signing/`, `firebase/` and `secrets/`. These are always denied. `[approvals] deny_paths` in [config.md](config.md) adds paths of your own to them.
 
 - seimei turns each path into Claude Code `permissions.deny` rules for Read and Edit. They go into the settings it passes to the dispatcher and to each Claude Code shikigami.
 - These rules stop the file tools, not a Bash command that opens the file.
