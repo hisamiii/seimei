@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,10 +16,19 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import kotlin.math.PI
@@ -176,13 +186,33 @@ fun RecordingBar(d: Dictation, draft: String, modifier: Modifier) {
 }
 
 @Composable
+private fun WaitingDots(color: Color) {
+    val pulse = rememberInfiniteTransition(label = "dots").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "dots",
+    )
+    Canvas(Modifier.fillMaxSize()) {
+        val p = pulse.value
+        val r = 2.dp.toPx()
+        val gap = 6.dp.toPx()
+        val startX = (size.width - 2 * gap) / 2f
+        val cy = size.height / 2f
+        for (i in 0..2) {
+            val a = .3f + .7f * abs(sin(PI.toFloat() * (p - i * .17f)))
+            drawCircle(color.copy(alpha = a), r, Offset(startX + i * gap, cy))
+        }
+    }
+}
+
+@Composable
 private fun LiveText(d: Dictation, draft: String) {
     val cs = MaterialTheme.colorScheme
     val scroll = rememberScrollState()
     // The end is where the text goes: keep it in view.
     LaunchedEffect(scroll) { snapshotFlow { scroll.maxValue }.collect { scroll.scrollTo(it) } }
-    val pulse by rememberInfiniteTransition(label = "dots").animateFloat(0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "dots")
     val texts = d.results.toList()
+    val inlineContent = remember(cs.primary) {
+        mapOf("dots" to InlineTextContent(Placeholder(24.sp, 15.sp, PlaceholderVerticalAlign.TextCenter)) { WaitingDots(cs.primary) })
+    }
     val text = buildAnnotatedString {
         append(draft)
         if (texts.isNotEmpty()) {
@@ -192,11 +222,11 @@ private fun LiveText(d: Dictation, draft: String) {
         }
         if (d.waiting) {
             append(" ")
-            for (i in 0..2) withStyle(SpanStyle(color = cs.primary.copy(alpha = .3f + .7f * abs(sin(PI.toFloat() * (pulse - i * .17f)))), letterSpacing = 1.sp)) { append("•") }
+            appendInlineContent("dots", "...")
         }
     }
     Text(text, Modifier.fillMaxWidth().heightIn(max = 154.dp).verticalScroll(scroll).padding(start = 20.dp, end = 20.dp, top = 14.dp),
-        fontSize = 15.sp, lineHeight = 22.sp, color = LocalTokens.current.text)
+        fontSize = 15.sp, lineHeight = 22.sp, color = LocalTokens.current.text, inlineContent = inlineContent)
 }
 
 @Composable
@@ -205,8 +235,18 @@ private fun RecordingRow(d: Dictation) {
     val x = LocalTokens.current
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(d::drop, Modifier.size(44.dp)) { Icon(Icons.close, "Drop the recording", Modifier.size(18.dp), tint = x.text3) }
-        Row(Modifier.weight(1f).height(32.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-            for (l in d.levels) Box(Modifier.width(3.dp).fillMaxHeight(.12f + .88f * l).clip(RoundedCornerShape(2.dp)).background(cs.primary))
+        Canvas(Modifier.weight(1f).height(32.dp)) {
+            val ls = d.levels
+            if (ls.isEmpty()) return@Canvas
+            val barW = 3.dp.toPx()
+            val gap = 3.dp.toPx()
+            val rad = CornerRadius(2.dp.toPx())
+            for (i in ls.indices) {
+                val left = i * (barW + gap)
+                if (left > size.width) break
+                val h = size.height * (.12f + .88f * ls[i])
+                drawRoundRect(cs.primary, Offset(left, (size.height - h) / 2f), Size(barW, h), rad)
+            }
         }
         Spacer(Modifier.width(8.dp))
         Text("%d:%02d".format(d.seconds / 60, d.seconds % 60), fontSize = 13.sp, color = x.text2,

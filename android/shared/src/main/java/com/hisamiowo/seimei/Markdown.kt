@@ -39,6 +39,8 @@ private val FENCE = Regex("^\\s*(```|~~~)")
 private val ITEM = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)*\\|?\\s*$")
+private val TABLE_SPLIT = Regex("(?<!\\\\)\\|")
+private val QUOTE_PREFIX = Regex("^>\\s?")
 private val HEADING = Regex("^(#{1,6})\\s+(.*)$")
 
 class Markdown(private val c: MdColors) {
@@ -81,7 +83,7 @@ class Markdown(private val c: MdColors) {
         ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i)
 
     private fun cells(row: String) =
-        row.trim().removePrefix("|").removeSuffix("|").split(Regex("(?<!\\\\)\\|")).map { inline(it.trim()) }
+        row.trim().removePrefix("|").removeSuffix("|").split(TABLE_SPLIT).map { inline(it.trim()) }
 
     private fun list(ls: List<String>, start: Int): Pair<Block, Int> {
         var i = start
@@ -100,7 +102,10 @@ class Markdown(private val c: MdColors) {
                 val next = ls.getOrNull(i + 1)
                 if (next == null || !(indent(next) > base || same(next))) break
             } else if (indent(l) > base && items.isNotEmpty()) {
-                items.last().add(l.replace(Regex("^\\s{0,${base + 4}}"), ""))
+                var drop = 0
+                val limit = minOf(l.length, base + 4)
+                while (drop < limit && l[drop].isWhitespace()) drop++
+                items.last().add(l.substring(drop))
             } else break
             i++
         }
@@ -146,7 +151,7 @@ class Markdown(private val c: MdColors) {
                 }
                 line.startsWith(">") -> {
                     val body = ArrayList<String>()
-                    while (i < ls.size && ls[i].startsWith(">")) body.add(ls[i++].replace(Regex("^>\\s?"), ""))
+                    while (i < ls.size && ls[i].startsWith(">")) body.add(ls[i++].replace(QUOTE_PREFIX, ""))
                     out.add(Block.Quote(parse(body.joinToString("\n"))))
                 }
                 isTable(ls, i) -> {

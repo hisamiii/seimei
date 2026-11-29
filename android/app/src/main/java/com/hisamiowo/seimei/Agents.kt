@@ -94,12 +94,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -135,16 +138,19 @@ fun AgentsTab(vm: Seimei) {
     }
     if (vm.archOpen) return ArchiveList(vm, now)
     var showAll by remember { mutableStateOf(false) }
-    val items = (vm.workers.filter { it.str("state") in ACTIVE }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
-        .filter { !it.archived }
-    fun by(st: String) = items.filter { it.state == st }.sortedByDescending { it.since }
-    val ask = by("ask")
-    val work = by("work")
-    val idle = by("idle")
+    val (items, ask, work, idle) = remember(vm.workers, vm.sessions, vm.seen) {
+        val active = (vm.workers.filter { it.str("state") in ACTIVE }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
+            .filter { !it.archived }
+        fun by(st: String) = active.filter { it.state == st }.sortedByDescending { it.since }
+        listOf(active, by("ask"), by("work"), by("idle"))
+    }
     // One given to the user (released) is with their sessions now.
-    val done = (vm.allWorkers ?: vm.workers).filter { it.str("state") !in ACTIVE && !it.optBoolean("archived") && it.str("state") != "released" }
-        .sortedByDescending { it.optDouble("updated") }
-    val archived = archivedAgents(vm)
+    val done = remember(vm.allWorkers, vm.workers) {
+        (vm.allWorkers ?: vm.workers).filter { it.str("state") !in ACTIVE && !it.optBoolean("archived") && it.str("state") != "released" }
+            .sortedByDescending { it.optDouble("updated") }
+            .map(::fromWorker)
+    }
+    val archived = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
     if (items.isEmpty() && done.isEmpty() && archived.isEmpty()) {
         Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
             Text("No shikigami or sessions yet", fontWeight = FontWeight.Medium, fontSize = 16.sp)
@@ -166,7 +172,7 @@ fun AgentsTab(vm: Seimei) {
         if (done.isNotEmpty()) {
             val shown = if (showAll) done else done.take(15)
             item("h-done") { GroupTitle("Finished", LocalExtraText3) }
-            itemsIndexed(shown.map(::fromWorker), key = { _, it -> "done-${it.id}" }) { i, a ->
+            itemsIndexed(shown, key = { _, it -> "done-${it.id}" }) { i, a ->
                 SwipeToArchive(a, vm) { AgentRow(a, now, shape = segment(i, shown.size)) { vm.open(a) } }
             }
             if (done.size > shown.size) item("all") {
@@ -256,9 +262,9 @@ fun ArchiveList(vm: Seimei, now: Long) {
     }
     val gesture = predictiveBack(onBack = close)
     val cs = MaterialTheme.colorScheme
-    val all = archivedAgents(vm)
+    val all = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
     val q = vm.archQuery.trim().lowercase()
-    val hits = if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } }
+    val hits = remember(all, q) { if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } } }
     LazyColumn(Modifier.fillMaxSize().then(gesture), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
         item("ahead") {
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -310,32 +316,41 @@ fun reducedMotion(): Boolean {
     return remember { android.provider.Settings.Global.getFloat(ctx.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }
 }
 
+private val SPRING_K = floatArrayOf(0f, .103f, .3f, .506f, .684f, .817f, .907f, .962f, .994f, 1.009f, 1.014f, 1.014f, 1.012f, 1.008f, 1.006f, 1.003f, 1f)
+
 /** The expressive spatial spring as an easing, the same linear() fit as the web's --spring. */
 val SpringEasing = Easing { t ->
-    val k = floatArrayOf(0f, .103f, .3f, .506f, .684f, .817f, .907f, .962f, .994f, 1.009f, 1.014f, 1.014f, 1.012f, 1.008f, 1.006f, 1.003f, 1f)
-    val x = t * (k.size - 1)
-    val i = x.toInt().coerceAtMost(k.size - 2)
-    k[i] + (k[i + 1] - k[i]) * (x - i)
+    val x = t * (SPRING_K.size - 1)
+    val i = x.toInt().coerceAtMost(SPRING_K.size - 2)
+    SPRING_K[i] + (SPRING_K[i + 1] - SPRING_K[i]) * (x - i)
 }
 
-/** A tile in its owner's identity shape, as on the web (final.css).
- * A working one morphs between that shape and the soft burst and turns slowly: the morph is its activity indicator. */
+/** A tile in its owner's identity shape, as on the web (m3x.css).
+ * A working one morphs between that shape and the soft burst and turns slowly in the draw phase. */
 @Composable
 fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, content: @Composable () -> Unit) {
-    val me = SHAPES.getValue(shapeOf(name))
+    val shapeName = remember(name) { shapeOf(name) }
     if (!working || reducedMotion()) {
-        Box(Modifier.size(size).clip(PolyShape(me)).background(bg), contentAlignment = Alignment.Center) { content() }
+        Box(Modifier.size(size).clip(shape(shapeName)).background(bg), contentAlignment = Alignment.Center) { content() }
         return
     }
-    val run = rememberInfiniteTransition("tile")
-    // The morph goes there and back on the spring (2.4 s each way), started at the name's phase, as on the web
-    val clock by run.animateFloat(0f, 4800f, infiniteRepeatable(tween(4800, easing = LinearEasing)), "morph")
-    val phase = remember(name) { phaseOf(name) }
-    val at = (clock + phase) % 4800f
-    val t = SpringEasing.transform(if (at < 2400f) at / 2400f else (4800f - at) / 2400f)
-    val turn by run.animateFloat(0f, 360f, infiniteRepeatable(tween(9000, easing = LinearEasing)), "turn")
+    val me = SHAPES.getValue(shapeName)
     val burst = SHAPES.getValue("soft-burst")
-    Box(Modifier.size(size).graphicsLayer { rotationZ = turn }.clip(PolyShape(me, burst, t)).background(bg), contentAlignment = Alignment.Center) { content() }
+    val phase = remember(name) { phaseOf(name) }
+    val run = rememberInfiniteTransition("tile")
+    // The morph goes there and back on the spring (2.4 s each way), started at the name's phase.
+    val clock = run.animateFloat(0f, 4800f, infiniteRepeatable(tween(4800, easing = LinearEasing)), "morph")
+    val turn = run.animateFloat(0f, 360f, infiniteRepeatable(tween(9000, easing = LinearEasing)), "turn")
+    val path = remember { Path() }
+    Box(
+        Modifier.size(size).drawBehind {
+            val at = (clock.value + phase) % 4800f
+            val t = SpringEasing.transform(if (at < 2400f) at / 2400f else (4800f - at) / 2400f)
+            writePolyPath(path, me, burst, t, this.size.width, this.size.height)
+            rotate(turn.value) { drawPath(path, bg) }
+        },
+        contentAlignment = Alignment.Center,
+    ) { content() }
 }
 
 @Composable

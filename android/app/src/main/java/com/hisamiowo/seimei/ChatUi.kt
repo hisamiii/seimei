@@ -102,6 +102,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -151,7 +152,8 @@ fun ChatTab(vm: Seimei, lane: String) {
             .collect { (moving, i, off) -> if (moving) follow = i == 0 && off < 160 }
     }
     val newest = rows.firstOrNull()
-    LaunchedEffect(newest?.key, vm.live.isEmpty(), vm.busy) {
+    val liveHere by remember(lane) { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == lane } }
+    LaunchedEffect(newest?.key, liveHere, vm.busy) {
         if (vm.focus != null) return@LaunchedEffect
         // A card waiting for the user's OK always comes into view.
         if (follow || (newest is Item.Approval && newest.outcome == null)) {
@@ -167,7 +169,6 @@ fun ChatTab(vm: Seimei, lane: String) {
         }
     }
     // Rows sit after the away card and the live or working row, when those show.
-    val liveHere = vm.live.isNotEmpty() && vm.liveLane == lane
     val lead = listOf(!vm.online && vm.awaySince != null, liveHere || (vm.online && vm.busy && vm.waiting == 0)).count { it } +
         if (traj) 0 else vm.pending.size
     // A tapped notification names an event; it may sit in either lane.
@@ -612,12 +613,16 @@ fun AssistantMsg(m: Item.Msg, vm: Seimei, chat: Boolean = false) {
     if (menu) MsgMenu(vm, m, id) { menu = false }
 }
 
+private val WHITESPACE_RE = Regex("\\s+")
+private val SENTENCE_SPLIT_RE = Regex("(?<=[.!?])\\s")
+private val CMD_WORD_RE = Regex("[\\s'\"=]+")
+
 /** Reply, Ask on the side, Copy: a message of seimei's, held. */
 @Composable
 fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
     val clip = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    val flat = m.text.replace(Regex("\\s+"), " ").trim()
+    val flat = m.text.replace(WHITESPACE_RE, " ").trim()
     Sheet(done, if (flat.length > 90) flat.take(90) + "…" else flat) {
         @Composable
         fun Opt(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, run: () -> Unit) = androidx.compose.foundation.layout.Row(
@@ -697,10 +702,10 @@ fun Blocks(blocks: List<Block>, size: Int, color: Color) {
                         }
                     }
                     val shade = Color.Black.copy(alpha = .45f)
-                    if (scroll.canScrollForward) Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(16.dp)
-                        .background(Brush.horizontalGradient(listOf(Color.Transparent, shade))))
-                    if (scroll.canScrollBackward) Box(Modifier.align(Alignment.CenterStart).fillMaxHeight().width(16.dp)
-                        .background(Brush.horizontalGradient(listOf(shade, Color.Transparent))))
+                    val endFade = remember(shade) { Brush.horizontalGradient(listOf(Color.Transparent, shade)) }
+                    val startFade = remember(shade) { Brush.horizontalGradient(listOf(shade, Color.Transparent)) }
+                    if (scroll.canScrollForward) Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(16.dp).background(endFade))
+                    if (scroll.canScrollBackward) Box(Modifier.align(Alignment.CenterStart).fillMaxHeight().width(16.dp).background(startFade))
                 }
             }
         }
@@ -784,16 +789,22 @@ fun ThoughtChip(a: Item.Thought) {
     }
 }
 
-/** A group whose last call still runs: what it does and for how long, the command, and its last output lines. */
+/** Elapsed time for a running tool, isolated so the 1 s tick only recomposes this text. */
 @Composable
-fun LivePill(a: Item.Activity, live: JSONObject, open: Boolean, toggle: () -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    val now by produceState(System.currentTimeMillis()) {
+private fun ElapsedText(since: Double) {
+    val now by produceState(System.currentTimeMillis(), since) {
         while (true) {
             delay(1000)
             value = System.currentTimeMillis()
         }
     }
+    Text(elapsed(since, now), fontSize = 13.sp, color = LocalExtra.current.text2, style = TNUM)
+}
+
+/** A group whose last call still runs: what it does and for how long, the command, and its last output lines. */
+@Composable
+fun LivePill(a: Item.Activity, live: JSONObject, open: Boolean, toggle: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
     val id = live.str("tool_id")
     val out = live.optJSONArray("output")?.let { o -> List(o.length()) { o.getString(it) } }.orEmpty()
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(cs.surfaceContainer).animateContentSize()) {
@@ -803,7 +814,7 @@ fun LivePill(a: Item.Activity, live: JSONObject, open: Boolean, toggle: () -> Un
             Spacer(Modifier.width(8.dp))
             Text(activityLabel(a.calls, id), fontSize = 13.5.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             val since = live.optDouble("since", 0.0)
-            if (since > 0) Text(elapsed(since, now), fontSize = 13.sp, color = LocalExtra.current.text2, style = TNUM)
+            if (since > 0) ElapsedText(since)
             Spacer(Modifier.width(6.dp))
             Icon(Icons.chev, null, Modifier.size(14.dp).then(if (open) Modifier.rotate90() else Modifier), tint = LocalExtra.current.text3)
         }
@@ -913,7 +924,7 @@ fun EvLine(name: String, rest: String, small: String, failed: Boolean = false, s
 fun modelLine(w: Item.Worker) = listOf(w.model.replaceFirstChar { it.uppercase() }, w.effort).filter { it.isNotEmpty() }.joinToString(" · ")
 
 /** The first sentence of a failure, without its period. */
-fun firstSentence(t: String) = t.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim().split(Regex("(?<=[.!?])\\s")).first().removeSuffix(".")
+fun firstSentence(t: String) = t.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim().split(SENTENCE_SPLIT_RE).first().removeSuffix(".")
 
 @Composable
 fun WorkerCard(w: Item.Worker, vm: Seimei) {
@@ -942,7 +953,8 @@ fun Clipped(key: String, shape: Shape, bg: Color, content: @Composable () -> Uni
         Box(Modifier.animateContentSize().heightIn(max = if (open) 10_000.dp else 200.dp).clipToBounds().onSizeChanged { shown = it.height }) {
             Box(Modifier.wrapContentHeight(Alignment.Top, unbounded = true).onSizeChanged { full = it.height }) { content() }
             if (!open && full > shown) {
-                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(28.dp).background(Brush.verticalGradient(listOf(Color.Transparent, bg))))
+                val fade = remember(bg) { Brush.verticalGradient(listOf(Color.Transparent, bg)) }
+                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(28.dp).background(fade))
             }
         }
         if (open || full > shown) {
@@ -1011,7 +1023,11 @@ fun settledText(a: Item.Approval): String {
     return when {
         o == "expired" && a.expires == 0.0 -> "No answer, denied"
         o == "approved" && d?.chosen == "Allow" -> "Allowed once"
-        o == "approved" && d != null && d.chosen.isNotEmpty() -> d.chosen.replace(Regex("^Always allow"), "Always allowed").replace(Regex("^Allow "), "Allowed ")
+        o == "approved" && d != null && d.chosen.isNotEmpty() -> when {
+            d.chosen.startsWith("Always allow") -> "Always allowed" + d.chosen.removePrefix("Always allow")
+            d.chosen.startsWith("Allow ") -> "Allowed " + d.chosen.removePrefix("Allow ")
+            else -> d.chosen
+        }
         o == "approved" && a.action == "plan" -> "Went ahead"
         o == "denied" && d?.by == "chat" -> "Denied: you wrote in the chat"
         o == "denied" && !d?.note.isNullOrEmpty() -> "Denied: “${d!!.note}”"
@@ -1079,7 +1095,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     val sub = when {
         perm -> a.sub.ifEmpty { if (a.action == "edit") home(a.detail.substringBefore('\n')).substringAfterLast('/') else "" }
         a.action == "edit" -> home(a.detail.substringBefore('\n'))
-        a.action == "command" -> a.detail.split(Regex("[\\s'\"=]+")).toSet().let { words ->
+        a.action == "command" -> a.detail.split(CMD_WORD_RE).toSet().let { words ->
             vm.sessions.firstOrNull { it.str("name").isNotEmpty() && it.str("name") in words }
                 ?.let { s -> "session ${s.str("name")}" + s.str("project").let { if (it.isEmpty()) "" else " · $it" } }
         }
@@ -1310,7 +1326,7 @@ fun Composer(vm: Seimei) {
             ) {
                 Icon(Icons.reply, null, Modifier.size(16.dp), tint = LocalExtra.current.text2)
                 Spacer(Modifier.width(8.dp))
-                Text("Replying to: ${text.replace(Regex("\\s+"), " ").trim()}", Modifier.weight(1f), fontSize = 13.sp, color = LocalExtra.current.text2,
+                Text("Replying to: ${text.replace(WHITESPACE_RE, " ").trim()}", Modifier.weight(1f), fontSize = 13.sp, color = LocalExtra.current.text2,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 IconButton(vm::cancelReply, Modifier.size(40.dp)) { Icon(Icons.close, "Cancel the reply", Modifier.size(16.dp)) }
             }

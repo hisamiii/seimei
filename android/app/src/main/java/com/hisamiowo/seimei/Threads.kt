@@ -65,9 +65,10 @@ fun ThreadsTab(vm: Seimei) {
         }
     }
     if (vm.threadArchOpen) return ThreadArchive(vm, now)
-    val open = vm.threads.map(::fromThread)
-    val work = open.filter { it.state == "work" }
-    val idle = open.filter { it.state != "work" }
+    val (open, work, idle) = remember(vm.threads) {
+        val list = vm.threads.map(::fromThread)
+        Triple(list, list.filter { it.state == "work" }, list.filter { it.state != "work" })
+    }
     if (open.isEmpty() && vm.threadsArchived == 0) {
         Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
             Text("No side threads yet", fontWeight = FontWeight.Medium, fontSize = 16.sp)
@@ -104,9 +105,9 @@ private fun ThreadArchive(vm: Seimei, now: Long) {
     }
     val gesture = predictiveBack(onBack = close)
     val cs = MaterialTheme.colorScheme
-    val all = (vm.allThreads ?: emptyList()).filter { it.optBoolean("archived") }.map(::fromThread)
+    val all = remember(vm.allThreads) { (vm.allThreads ?: emptyList()).filter { it.optBoolean("archived") }.map(::fromThread) }
     val q = vm.threadArchQuery.trim().lowercase()
-    val hits = if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } }
+    val hits = remember(all, q) { if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } } }
     LazyColumn(Modifier.fillMaxSize().then(gesture), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
         item("ahead") {
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {

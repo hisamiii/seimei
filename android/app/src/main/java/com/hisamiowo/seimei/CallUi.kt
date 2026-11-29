@@ -4,52 +4,36 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -88,10 +72,20 @@ fun CallBar(vm: Seimei, c: VoiceCall) {
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(c.label, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Clip)
             // Newest at the end, which stays in view when the pill is narrow.
-            Row(Modifier.weight(1f).height(30.dp).clipToBounds(), horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically) {
-                for (l in c.levels) Box(Modifier.width(3.dp).height((4 + 24 * l).dp).clip(RoundedCornerShape(2.dp))
-                    .background(if (them) cs.onPrimaryContainer.copy(alpha = .75f) else cs.primary))
+            val barColor = if (them) cs.onPrimaryContainer.copy(alpha = .75f) else cs.primary
+            Canvas(Modifier.weight(1f).height(30.dp).clipToBounds()) {
+                val ls = c.levels
+                if (ls.isEmpty()) return@Canvas
+                val barW = 3.dp.toPx()
+                val gap = 3.dp.toPx()
+                val rad = CornerRadius(2.dp.toPx())
+                val startX = size.width - (ls.size * barW + (ls.size - 1) * gap)
+                for (i in ls.indices) {
+                    val left = startX + i * (barW + gap)
+                    if (left + barW < 0f) continue
+                    val h = (4f + 24f * ls[i]).dp.toPx()
+                    drawRoundRect(barColor, Offset(left, (size.height - h) / 2f), Size(barW, h), rad)
+                }
             }
             Text("%d:%02d".format(c.seconds / 60, c.seconds % 60), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = x.text2)
         }
