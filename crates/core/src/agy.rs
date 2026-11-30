@@ -1721,6 +1721,62 @@ pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+/// Latest context size (input + cache read tokens) from an Antigravity transcript; resets to 0 after a `CHECKPOINT`.
+pub fn context_used(root: Option<&Path>, sid: &str) -> i64 {
+    if sid.is_empty() {
+        return 0;
+    }
+    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
+    let path = transcript_path(&base, sid);
+    let Ok(file) = std::fs::File::open(&path) else {
+        return 0;
+    };
+    let mut used = 0i64;
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if line.contains("\"CHECKPOINT\"")
+            && let Ok(v) = serde_json::from_str::<Value>(&line)
+            && v["type"] == "CHECKPOINT"
+        {
+            used = 0;
+            continue;
+        }
+        if !line.contains("\"PLANNER_RESPONSE\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v["type"] != "PLANNER_RESPONSE" {
+            continue;
+        }
+        let total = v["input_tokens"].as_i64().unwrap_or(0) + v["cache_read_tokens"].as_i64().unwrap_or(0);
+        if total > 0 {
+            used = total;
+        }
+    }
+    used
+}
+
+/// Number of `CHECKPOINT` (compaction) entries in an Antigravity transcript.
+pub fn checkpoint_count(root: Option<&Path>, sid: &str) -> usize {
+    if sid.is_empty() {
+        return 0;
+    }
+    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
+    let path = transcript_path(&base, sid);
+    let Ok(file) = std::fs::File::open(&path) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if line.contains("\"CHECKPOINT\"")
+            && let Ok(v) = serde_json::from_str::<Value>(&line)
+            && v["type"] == "CHECKPOINT"
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// One `PLANNER_RESPONSE` step's token and model snapshot for prompt cache tracking.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StepUsage {
@@ -2806,6 +2862,27 @@ mod tests {
         let b_fb = read_brief(&tr, Some(&db)).unwrap();
         assert_eq!(b_fb.status, "idle");
         assert_eq!(b_fb.brief["line"], "Fallback ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_used_and_checkpoint_count_track_compaction() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid = "s-ctx";
+        let path = transcript_path(&dir, sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = [
+            json!({"step_index": 0, "type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 160000}),
+            json!({"step_index": 1, "type": "CHECKPOINT"}),
+        ];
+        std::fs::write(&path, rows[..1].iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        assert_eq!(context_used(Some(&dir), sid), 165_000);
+        assert_eq!(checkpoint_count(Some(&dir), sid), 0);
+
+        std::fs::write(&path, rows.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        assert_eq!(context_used(Some(&dir), sid), 0);
+        assert_eq!(checkpoint_count(Some(&dir), sid), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
