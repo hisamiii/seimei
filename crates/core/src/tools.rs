@@ -164,10 +164,25 @@ fn summon_problem_for(a: &Value, agent_models: Option<&[String]>) -> String {
 
 /// show_image and send_file for whoever calls them: the result for the caller, or an error result.
 /// `from` goes into the event: a shikigami's or session's picture names it and stays in the chat lane, so it never moves the dispatcher's turn.
-pub fn share(events: &EventLog, files: &Files, uploads: &Uploads, tool: &str, a: &Value, from: Value) -> Value {
+pub fn share(
+    events: &EventLog,
+    files: &Files,
+    uploads: &Uploads,
+    denied: &[String],
+    tool: &str,
+    a: &Value,
+    from: Value,
+) -> Value {
     let caption = chars(&arg(a, "caption"), 300);
-    let path = crate::paths::expand(&arg(a, "path"));
-    let path = Path::new(&path);
+    let expanded = std::path::PathBuf::from(crate::paths::expand(&arg(a, "path")));
+    if crate::permissions::path_denied(&expanded, denied) {
+        return text("Refused: that path is denied.", true);
+    }
+    let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+    if crate::permissions::path_denied(&canon, denied) {
+        return text("Refused: that path is denied.", true);
+    }
+    let path = canon.as_path();
     let mut ev = match tool {
         "show_image" => {
             if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_BYTES as u64) {
@@ -708,7 +723,9 @@ impl Tools {
                 }
                 text(&capped(&head, &lines, &full), false)
             }
-            "show_image" | "send_file" => share(&self.events, &self.files, &self.uploads, name, a, json!({})),
+            "show_image" | "send_file" => {
+                share(&self.events, &self.files, &self.uploads, &self.pool.denied(), name, a, json!({}))
+            }
             "tasks" => {
                 let (t, error) = self.board.lock().unwrap().tool(a);
                 text(&t, error)
@@ -1226,5 +1243,40 @@ fn ago(s: f64) -> String {
         format!("{} min ago", s / 60)
     } else {
         format!("{} h ago", s / 3600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_refuses_denied_paths_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("seimei-share-deny-{}", crate::util::uuid4()));
+        let secrets = base.join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        let secret = secrets.join("api_key");
+        std::fs::write(&secret, "super-secret").unwrap();
+        let link = base.join("escape.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let events = EventLog::open(&base.join("events.jsonl")).unwrap();
+        let files = Files::new(&base);
+        let uploads = Uploads::new(&base);
+        let denied = vec![format!("{}/", secrets.display())];
+
+        for (tool, path) in [
+            ("send_file", &secret),
+            ("show_image", &secret),
+            ("send_file", &link),
+            ("show_image", &link),
+        ] {
+            let res = share(&events, &files, &uploads, &denied, tool, &json!({"path": path}), json!({}));
+            assert_eq!(res["isError"], true, "{tool} on {}: {res}", path.display());
+            assert!(res["content"][0]["text"].as_str().unwrap().contains("denied"), "{res}");
+        }
+        assert!(events.after(0).is_empty(), "refused share must not emit chat events");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

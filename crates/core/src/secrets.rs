@@ -236,6 +236,14 @@ impl Secrets {
     /// Deletes a secret's file and its record; false when there was none.
     pub fn delete(&self, name: &str, by: &str) -> Result<bool, String> {
         check_name(name)?;
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                return Err(format!("{} is not a plain folder", self.dir.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", self.dir.display())),
+        }
         let gone = match std::fs::remove_file(self.dir.join(name)) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -334,5 +342,32 @@ mod tests {
         assert_eq!(clean("a\nb\n\n\n", true).unwrap(), "a\nb\n");
         assert_eq!(clean(&"x".repeat(MAX_BYTES), false).unwrap().len(), MAX_BYTES);
         assert!(clean(&"x".repeat(MAX_BYTES + 1), false).is_err());
+    }
+
+    #[test]
+    fn delete_refuses_symlinked_dir_and_skips_missing_dir() {
+        let base = std::env::temp_dir().join(format!("seimei-secrets-del-{}", crate::util::uuid4()));
+        let state = base.join("state");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("tok");
+        std::fs::write(&target, "keep").unwrap();
+
+        let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let secrets = Secrets::new(&state, events, approvals);
+
+        // Missing secrets/ returns Ok(false) without creating the directory.
+        assert_eq!(secrets.delete("tok", ""), Ok(false));
+        assert!(std::fs::symlink_metadata(state.join("secrets")).is_err());
+
+        // A symlinked secrets/ directory is refused and the outside file stays intact.
+        std::os::unix::fs::symlink(&outside, state.join("secrets")).unwrap();
+        let err = secrets.delete("tok", "").unwrap_err();
+        assert!(err.contains("not a plain folder"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

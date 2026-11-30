@@ -833,7 +833,7 @@ impl Worker {
             "show_image" | "send_file" => {
                 let pool = self.pool();
                 let from = json!({"from": self.name(), "worker": self.id, "lane": "c"});
-                let r = crate::tools::share(&pool.events, &pool.files, &pool.uploads, name, a, from);
+                let r = crate::tools::share(&pool.events, &pool.files, &pool.uploads, &pool.denied(), name, a, from);
                 if r["isError"] != true {
                     let what = if name == "show_image" { "an image" } else { "a file" };
                     let caption = as_text(&a["caption"]);
@@ -2201,7 +2201,7 @@ impl Pool {
             return crate::tools::text("seimei found no session of the user's that runs this server.", true);
         };
         let from = json!({"from": s.name, "session": s.session_id, "lane": "c"});
-        let r = crate::tools::share(&self.events, &self.files, &self.uploads, tool, args, from);
+        let r = crate::tools::share(&self.events, &self.files, &self.uploads, &self.denied(), tool, args, from);
         if r["isError"] != true {
             let what = if tool == "show_image" { "an image" } else { "a file" };
             let caption = chars(&as_text(&args["caption"]), 200);
