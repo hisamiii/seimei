@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -26,8 +27,8 @@ const NAMES: [(&str, &str); 2] = [("five_hour", "5-hour"), ("seven_day", "Weekly
 const WARN_AT: [f64; 2] = [0.8, 0.95];
 const FIVE: f64 = 5.0 * 3600.0;
 const TOP: usize = 10;
-const AGY_POLL: Duration = Duration::from_secs(180);
-const AGY_MIN_GAP: f64 = 15.0;
+const AGY_POLL: Duration = Duration::from_secs(300);
+pub const AGY_MIN_GAP: f64 = 120.0;
 
 fn name(key: &str) -> &str {
     NAMES.iter().find(|n| n.0 == key).map_or(key, |n| n.1)
@@ -162,6 +163,7 @@ pub struct SessionMeta {
 struct AgyState {
     poll: OnceLock<QuotaPoll>,
     last: tokio::sync::Mutex<f64>,
+    dirty: AtomicBool,
     wake: Arc<Notify>,
     tally: Mutex<AgyUsageCache>,
 }
@@ -171,6 +173,7 @@ impl AgyState {
         AgyState {
             poll: OnceLock::new(),
             last: tokio::sync::Mutex::new(0.0),
+            dirty: AtomicBool::new(true),
             wake: Arc::new(Notify::new()),
             tally: Mutex::new(AgyUsageCache::open(state.join("agy-usage-cache.json"))),
         }
@@ -184,8 +187,13 @@ impl AgyState {
         self.poll.get().is_some()
     }
 
+    fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
     fn nudge(&self) {
         if self.enabled() {
+            self.dirty.store(true, Ordering::Release);
             self.wake.notify_one();
         }
     }
@@ -196,9 +204,19 @@ impl AgyState {
         if min_age > 0.0 && *last > 0.0 && now() - *last < min_age {
             return Ok(None);
         }
-        let res = agy::fetch_quota(cfg).await?;
-        *last = now();
-        Ok(Some(res))
+        let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
+        match agy::fetch_quota(cfg).await {
+            Ok(res) => {
+                *last = now();
+                Ok(Some(res))
+            }
+            Err(e) => {
+                if was_dirty {
+                    self.dirty.store(true, Ordering::Release);
+                }
+                Err(e)
+            }
+        }
     }
 
     fn today(&self, root: &Path, day: f64) -> Vec<(String, Spend)> {
@@ -309,7 +327,11 @@ impl Usage {
         }
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(AGY_POLL) => {}
+                _ = tokio::time::sleep(AGY_POLL) => {
+                    if !self.agy.is_dirty() {
+                        continue;
+                    }
+                }
                 _ = self.agy.wake.notified() => {}
             }
             if let Err(e) = self.refresh_agy(AGY_MIN_GAP).await {
@@ -595,8 +617,7 @@ impl Usage {
         if self.data.lock().unwrap()["agy_cache"].get(session).is_some() {
             return;
         }
-        let steps = agy::read_step_usage(root, session, None);
-        let Some(last) = steps.last() else { return };
+        let Some(last) = agy::last_step_usage(root, session) else { return };
         let Ok(val) = serde_json::to_value(last) else { return };
         let mut d = self.data.lock().unwrap();
         let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
@@ -1940,5 +1961,38 @@ mod tests {
         assert!(wrow["weekly_quota_share_pct"].as_f64().unwrap() > 0.0);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn agy_dirty_flag_gates_idle_polling_and_nudges() {
+        let dir = std::env::temp_dir().join(format!("seimei-usage-dirty-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-agy.sh");
+        let payload = json!({"command": {"data": {"groups": [{
+            "name": "Gemini Models",
+            "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2030-01-01T00:00:00Z"}]
+        }]}}});
+        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", payload)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let u = Usage::new(&dir, None);
+        u.enable_agy(QuotaPoll { command: script, env: vec![], primary_model: "gemini-4-neon-high".into() });
+        assert!(u.agy.is_dirty());
+        assert!(u.refresh_agy(0.0).await.unwrap());
+        assert!(!u.agy.is_dirty());
+
+        // Nudge marks dirty; calling refresh_agy within AGY_MIN_GAP skips the fetch and keeps dirty set.
+        u.nudge();
+        assert!(u.agy.is_dirty());
+        assert!(!u.refresh_agy(AGY_MIN_GAP).await.unwrap());
+        assert!(u.agy.is_dirty());
+
+        // Explicit refresh with 0s min_age succeeds and clears dirty again.
+        assert!(u.refresh_agy(0.0).await.unwrap());
+        assert!(!u.agy.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

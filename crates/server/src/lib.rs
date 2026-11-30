@@ -1410,7 +1410,7 @@ async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response 
 }
 
 async fn usage_view(State(app): Shared) -> Response {
-    let _ = app.usage.refresh_agy(15.0).await;
+    app.usage.nudge();
     let resp = ok(app.usage.snapshot());
     seimei_core::util::trim_heap();
     resp
