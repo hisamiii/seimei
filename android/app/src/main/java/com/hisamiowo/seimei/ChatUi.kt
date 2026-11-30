@@ -135,7 +135,9 @@ import androidx.compose.ui.text.TextStyle
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.view.Window
 import android.view.WindowManager
+import java.util.WeakHashMap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -1285,17 +1287,29 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     }
 }
 
-/** Secret cards waiting on screen: while there is one, FLAG_SECURE keeps a clear value out of screenshots and recents. */
-private var secureCards = 0
+/** Secret cards waiting on each window: while at least one is open, FLAG_SECURE keeps clear values out of screenshots and recents. */
+private val secureCards = WeakHashMap<Window, Int>()
 
 @Composable
 fun SecureWhile(on: Boolean) {
     val ctx = LocalContext.current
     DisposableEffect(on, ctx) {
         val window = if (on) ctx.activity()?.window else null
-        if (window != null && secureCards++ == 0) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (window != null) {
+            val prev = secureCards[window] ?: 0
+            secureCards[window] = prev + 1
+            if (prev == 0) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         onDispose {
-            if (window != null && --secureCards == 0) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            if (window != null) {
+                val next = (secureCards[window] ?: 1) - 1
+                if (next <= 0) {
+                    secureCards.remove(window)
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    secureCards[window] = next
+                }
+            }
         }
     }
 }

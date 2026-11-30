@@ -522,17 +522,24 @@ function secretCard(ev) {
   foot.append(el('span', 'left'), refuse, give);
   card.append(head, body, box, foot);
   const buttons = [refuse, give];
-  const busy = (on) => buttons.forEach((b) => { b.disabled = on || (b === give && !field.value.trim()); });
-  field.addEventListener('input', () => { err.hidden = true; busy(false); });
+  let inFlight = false;
+  const busy = (on) => {
+    inFlight = on;
+    field.disabled = on;
+    buttons.forEach((b) => { b.disabled = on || (b === give && !field.value.trim()); });
+  };
+  field.addEventListener('input', () => { err.hidden = true; if (!inFlight) busy(false); });
   const send = async (url, body, what) => {
+    if (inFlight) return;
     busy(true);
     try {
       const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (r.status === 401) return toLogin();
-      // Saved: the page lets go of it at once, so nothing is left to save when the field goes.
-      if (r.ok) field.value = '';
-      // 409: answered elsewhere, or it expired; the event stream settles the card.
-      if (r.ok || r.status === 409) return;
+      // Saved or already settled: the page lets go of it at once, so nothing is left to save when the field goes.
+      if (r.ok || r.status === 409) {
+        field.value = '';
+        return;
+      }
       const said = await r.json().catch(() => ({}));
       if (said.error) {
         err.textContent = said.error;
