@@ -89,7 +89,12 @@ impl Session {
             .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
             .or_else(|| client.session["model"].as_str().map(String::from))
             .unwrap_or_else(|| "codex".into());
-        let agy_checkpoints = if is_agy { crate::agy::checkpoint_count(None, &client.session_id) } else { 0 };
+        let agy_checkpoints = if is_agy {
+            let sid = client.session_id.clone();
+            tokio::task::spawn_blocking(move || crate::agy::checkpoint_count(None, &sid)).await.unwrap_or(0)
+        } else {
+            0
+        };
         Ok(Session {
             client,
             queue: VecDeque::new(),
@@ -157,7 +162,7 @@ impl Session {
         }
     }
 
-    fn read(&mut self, ev: Event) {
+    async fn read(&mut self, ev: Event) {
         match ev {
             Event::Update(Update::Text(t)) => {
                 self.flush_thought();
@@ -204,13 +209,18 @@ impl Session {
                 if self.is_agy {
                     self.usage = None;
                     let session = self.client.session_id.clone();
-                    let cp = crate::agy::checkpoint_count(None, &session);
+                    let sid = session.clone();
+                    let (cp, usage) = tokio::task::spawn_blocking(move || {
+                        (crate::agy::checkpoint_count(None, &sid), crate::agy::session_usage(None, &sid))
+                    })
+                    .await
+                    .unwrap_or((self.agy_checkpoints, None));
                     let was_compacting = std::mem::take(&mut self.compacting);
                     if cp > self.agy_checkpoints || (was_compacting && succeeded) {
                         self.agy_checkpoints = cp;
                         self.queue.push_back(Ev::Compacted);
                     }
-                    if let Some(u) = crate::agy::session_usage(None, &session) {
+                    if let Some(u) = usage {
                         self.queue.push_back(Ev::Usage(session, Some(u)));
                     }
                 } else if let Some(u) = self.usage.take() {
@@ -272,7 +282,7 @@ impl Harness for Session {
                     return Some(ev);
                 }
                 let ev = self.client.recv().await?;
-                self.read(ev);
+                self.read(ev).await;
             }
         })
     }
@@ -300,7 +310,9 @@ impl Harness for Session {
             return Box::pin(async { Ok(0) });
         }
         let sid = self.client.session_id.clone();
-        Box::pin(async move { Ok(crate::agy::context_used(None, &sid)) })
+        Box::pin(async move {
+            Ok(tokio::task::spawn_blocking(move || crate::agy::context_used(None, &sid)).await.unwrap_or(0))
+        })
     }
 
     fn close(&mut self) -> Fut<'_, ()> {
@@ -510,7 +522,7 @@ mod tests {
         };
 
         // Cancelled compact turn with no new checkpoint must not emit Ev::Compacted.
-        sess.read(Event::TurnEnd(Ok("cancelled".into())));
+        sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
         assert!(!sess.compacting);
         assert!(!sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
         assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(Some(r)) if r == "cancelled")));
@@ -519,7 +531,7 @@ mod tests {
         // Errored compact turn with no new checkpoint must not emit Ev::Compacted.
         sess.turn = true;
         sess.compacting = true;
-        sess.read(Event::TurnEnd(Err("backend error".into())));
+        sess.read(Event::TurnEnd(Err("backend error".into()))).await;
         assert!(!sess.compacting);
         assert!(!sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
         assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(Some(r)) if r == "backend error")));
@@ -528,7 +540,7 @@ mod tests {
         // Successful compact turn emits Ev::Compacted.
         sess.turn = true;
         sess.compacting = true;
-        sess.read(Event::TurnEnd(Ok("end_turn".into())));
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
         assert!(!sess.compacting);
         assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
         assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(None))));

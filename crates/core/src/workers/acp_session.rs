@@ -137,7 +137,7 @@ impl Session {
         self.w.add(json!({"type": "update", "text": text}));
     }
 
-    pub(super) fn acp_event(&mut self, ev: acp::Event) {
+    pub(super) async fn acp_event(&mut self, ev: acp::Event) {
         use acp::{Event, Update};
         match ev {
             Event::Update(Update::Text(t)) => {
@@ -191,7 +191,7 @@ impl Session {
                 self.said();
                 self.flush_thought();
                 self.turn = false;
-                self.turn_ended(end);
+                self.turn_ended(end).await;
             }
             Event::Unreadable(line) => eprintln!("seimei: {} wrote: {}", self.w.name(), chars(&line, 200)),
         }
@@ -229,7 +229,7 @@ impl Session {
     }
 
     /// A turn ended with its stop reason (or the agent failed): the next queued message goes on, else it reports.
-    pub(super) fn turn_ended(&mut self, end: Result<String, String>) {
+    pub(super) async fn turn_ended(&mut self, end: Result<String, String>) {
         self.stop_due = None;
         let fresh = self.w.edit(|r| {
             r.turns += 1;
@@ -237,9 +237,11 @@ impl Session {
         });
         let r = self.w.rec();
         let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, r.name);
-        let usage = if self.acp_agy {
+        let key = self.pool.harness_key(r.harness.as_deref());
+        let acp_agy = self.acp_agy;
+        let pre_usage = if acp_agy {
             self.acp_usage = None;
-            crate::agy::session_usage(None, &r.session_id)
+            None
         } else if let Some(u) = self.acp_usage.take() {
             let t = if u["total"].is_object() { &u["total"] } else { &u };
             let n = |k: &str| t[k].as_i64().unwrap_or(0);
@@ -255,10 +257,21 @@ impl Session {
         } else {
             None
         };
-        if usage.is_some() {
-            let key = self.pool.harness_key(r.harness.as_deref());
-            self.pool.usage.turn(&label, &key, &r.session_id, usage.as_ref(), fresh);
-        }
+        let is_aside = self.aside.is_some();
+        let cache_notices = if acp_agy || pre_usage.is_some() {
+            let (usage_store, sid) = (self.pool.usage.clone(), r.session_id.clone());
+            tokio::task::spawn_blocking(move || {
+                let u = if acp_agy { crate::agy::session_usage(None, &sid) } else { pre_usage };
+                if u.is_some() {
+                    usage_store.turn(&label, &key, &sid, u.as_ref(), fresh);
+                }
+                if acp_agy && !is_aside { usage_store.check_agy_cache(None, &sid) } else { vec![] }
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            vec![]
+        };
         if let Some(done) = self.aside.take() {
             let said = split_title(&self.last_text).1.trim().to_string();
             let res = match end {
@@ -269,8 +282,8 @@ impl Session {
             self.go_idle();
             return;
         }
-        if self.acp_agy {
-            for text in self.pool.usage.check_agy_cache(None, &r.session_id) {
+        if acp_agy {
+            for text in cache_notices {
                 self.w.add(json!({"type": "system", "level": "warn", "text": text}));
             }
             self.pool.usage.nudge();
