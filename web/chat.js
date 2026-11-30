@@ -1,6 +1,6 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
 import { md } from './md.js';
-import { $, S, hooks, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced } from './util.js';
+import { $, S, hooks, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
@@ -1250,14 +1250,7 @@ export function showLane(lane, goto = null) {
     if (!reduced()) into.animate([{ opacity: 0 }, { opacity: 0, offset: 0.25 }, { opacity: 1 }], { duration: 300 });
     hooks.lift?.();
   }
-  const node = goto && (lane === 't' ? traj : thread).querySelector(`[data-id="${goto}"]`);
-  if (node) {
-    node.scrollIntoView({ block: 'center' });
-    pinned = nearBottom();
-    node.classList.remove('flash');
-    void node.offsetWidth;
-    node.classList.add('flash');
-  }
+  if (goto && flash(lane === 't' ? traj : thread, goto)) pinned = nearBottom();
 }
 $('lt-chat').addEventListener('click', () => showLane('c'));
 $('lt-traj').addEventListener('click', () => showLane('t'));
@@ -1276,12 +1269,12 @@ export function loadHistory(r) {
   toBottom();
 }
 
-async function loadOlder() {
+async function loadOlder(limit = 200) {
   if (loadingOlder || !firstId) return;
   loadingOlder = true;
   older.disabled = olderT.disabled = true;
   try {
-    const r = await fetch(`api/history?before=${firstId}&limit=200`).then((x) => x.json()).catch(() => null);
+    const r = await fetch(`api/history?before=${firstId}&limit=${limit}`).then((x) => x.json()).catch(() => null);
     if (!r || !r.events.length) return;
     const height = log.scrollHeight;
     const anchor = older.nextSibling;
@@ -1301,8 +1294,18 @@ async function loadOlder() {
     older.disabled = olderT.disabled = false;
   }
 }
-older.addEventListener('click', loadOlder);
-olderT.addEventListener('click', loadOlder);
+older.addEventListener('click', () => loadOlder());
+olderT.addEventListener('click', () => loadOlder());
+
+// A search hit in the chat (search.js): earlier pages load until its message is in, then its lane shows it.
+export async function goToEvent(lane, id) {
+  while (firstId > id) {
+    const was = firstId;
+    await loadOlder(Math.min(firstId - id + 20, 1000));
+    if (firstId === was) break;
+  }
+  showLane(lane, id);
+}
 
 // ---------- composer ----------
 

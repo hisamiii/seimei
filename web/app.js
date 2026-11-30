@@ -1,9 +1,10 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, clock, finePointer, viewing, closeView, keep, reduced } from './util.js';
-import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom } from './chat.js';
+import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, renderThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
+import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
 import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
@@ -25,10 +26,10 @@ const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT)
 // ---------- pages ----------
 
 // The drawer's destinations; chat is home.
-const TABS = ['chat', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
-const TITLES = { chat: 'seimei', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
+const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
+const TITLES = { chat: 'seimei', search: 'Search', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
 const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
-const SHOW = { threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
+const SHOW = { search: showSearch, threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
 
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'chat';
@@ -99,6 +100,13 @@ nav.threadsArchive = () => {
   };
   if (pageOpen()) thenGo(openArch);
   else openArch();
+};
+// A search hit in the chat: back to the chat, then to the message once the chat has scrolled to where it was.
+nav.chatEvent = (lane, id) => {
+  const jump = () => requestAnimationFrame(() => goToEvent(lane, id));
+  if (history.state?.tab) return thenGo(jump);
+  go('chat');
+  jump();
 };
 // The send sheet's Show: from a thread's page back to the chat.
 hooks.home = () => (pageOpen() ? thenGo(() => go('chat')) : go('chat'));

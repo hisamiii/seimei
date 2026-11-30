@@ -10,7 +10,8 @@ rust-version = "1.86"
 [workspace.dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Floats read back exactly as written: times are compared with ones a client sent back, such as a search's `before=<t>`.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 
