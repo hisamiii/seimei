@@ -378,6 +378,19 @@ class MarkdownTest {
         assertEquals("costs \$5 and \$10, or \$5-\$10, and \$x^2\$", md.inline("costs \$5 and \$10, or \$5-\$10, and `\$x^2\$`").text)
     }
 
+    @Test fun fileLinksAndLocalImages() {
+        val s = md.inline("see [math.js](file:///srv/my%20dir/math.js#L10-L20) and [plain](file:///tmp/a.txt)")
+        assertEquals("see math.js:10-20 and plain", s.text)
+        val links = s.getLinkAnnotations(0, s.length).map { (it.item as androidx.compose.ui.text.LinkAnnotation.Url).url }
+        assertEquals(listOf("file:///srv/my%20dir/math.js#L10-L20", "file:///tmp/a.txt"), links)
+        val parsed = parseFileUri("file:///srv/my%20dir/math.js#L10-L20")
+        assertEquals(FileTarget("/srv/my dir/math.js", 10, 20), parsed)
+
+        val blocks = md.parse("before\n\n![shot](file:///tmp/shot.png)\n\nafter")
+        assertEquals(listOf("Para", "LocalImage", "Para"), blocks.map { it::class.simpleName })
+        assertEquals(Block.LocalImage("/tmp/shot.png", "shot"), blocks[1])
+    }
+
     @Test fun pluginToolsPhraseLikeBefore() {
         // #61: the built-in plugins' tools have their own servers; old events keep the old names.
         assertEquals(phrase("mcp__seimei__browser_tabs", 1), phrase("mcp__browser__browser_tabs", 1))

@@ -533,34 +533,6 @@ pub fn acp_mode(mode: &str, tool: &str, own: &[String]) -> Mode {
     }
 }
 
-/// Normalizes `.` and `..` in an absolute path without requiring it to exist on disk.
-fn lexical_clean(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Whether a path matches any entry in `[approvals] deny_paths` (file or trailing-slash folder).
-fn matches_denied(candidate: &Path, denied: &[String]) -> bool {
-    let s = candidate.to_string_lossy();
-    denied.iter().any(|d| {
-        if let Some(dir) = d.strip_suffix('/') {
-            s == dir || s.starts_with(d)
-        } else {
-            s == d.as_str()
-        }
-    })
-}
-
 /// Whether an ACP tool call's input targets any path in `[approvals] deny_paths`.
 fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
     if denied.is_empty() {
@@ -581,13 +553,7 @@ fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
         let Some(raw) = input[key].as_str().filter(|s| !s.is_empty()) else { continue };
         let expanded = PathBuf::from(crate::paths::expand(raw));
         let full = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
-        let clean = lexical_clean(&full);
-        if matches_denied(&clean, denied) {
-            return true;
-        }
-        if let Ok(canon) = std::fs::canonicalize(&clean)
-            && matches_denied(&canon, denied)
-        {
+        if crate::permissions::path_denied(&full, denied) {
             return true;
         }
     }

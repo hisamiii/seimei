@@ -7,6 +7,32 @@ const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ESC[c]);
 
 const link = (href, text) => `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+const LOCAL_IMG_EXT = /\.(png|jpe?g|webp|gif)$/i;
+
+function parseFileUri(raw) {
+  const [body, frag = ''] = raw.split('#');
+  let path = body.replace(/^file:\/\//, '');
+  try { path = decodeURIComponent(path); } catch {}
+  const lm = frag.match(/^L(\d+)(?:-L?(\d+))?$/i);
+  const start = lm ? +lm[1] : 0;
+  const end = lm ? +(lm[2] || lm[1]) : 0;
+  return { path, start, end };
+}
+
+function fileLink(label, raw) {
+  const { path, start, end } = parseFileUri(raw);
+  let shown = label;
+  if (start && !/[:#]L?\d/.test(shown)) shown += end > start ? `:${start}-${end}` : `:${start}`;
+  const range = start ? ` data-file-start="${start}" data-file-end="${end}"` : '';
+  return `<a class="file-link" href="#file" data-file-path="${esc(path)}"${range} title="${esc(path)}">${esc(shown)}</a>`;
+}
+
+function fileImage(alt, raw) {
+  const { path } = parseFileUri(raw);
+  if (!LOCAL_IMG_EXT.test(path)) return fileLink(alt || path.split('/').pop() || 'file', raw);
+  const src = `api/local?raw=1&path=${encodeURIComponent(path)}`;
+  return `<img class="pic local-pic" src="${esc(src)}" data-local-path="${esc(path)}" alt="${esc(alt)}" loading="lazy">`;
+}
 
 function inline(src) {
   const slots = [];
@@ -17,6 +43,8 @@ function inline(src) {
   s = s.replace(/(?<!\\)\$\$((?:\\\$|[^\n$])+?)(?<!\\)\$\$/g, (_, m) => put(renderMath(m, false)));
   s = s.replace(/\\\(((?:[^\\\n]|\\[^)\n])+?)\\\)/g, (_, m) => put(renderMath(m, false)));
   s = s.replace(/(?<![\\$])\$(?!\s)((?:\\\$|[^\n$])+?)(?<![\s\\])\$(?![0-9$])/g, (_, m) => put(renderMath(m, false)));
+  s = s.replace(/!\[([^\]\n]*)\]\((file:\/\/\/[^\s)]+)\)/g, (_, a, u) => put(fileImage(a, u)));
+  s = s.replace(/\[([^\]\n]+)\]\((file:\/\/\/[^\s)]+)\)/g, (_, t, u) => put(fileLink(t, u)));
   s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => put(link(u, esc(t))));
   s = s.replace(/https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"]/g, (u) => put(link(u, esc(u))));
   s = esc(s)

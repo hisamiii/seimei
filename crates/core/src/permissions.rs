@@ -86,6 +86,50 @@ pub fn deny_paths(cfg: &toml::Table) -> Vec<String> {
     out
 }
 
+/// Normalizes `.` and `..` in an absolute path without requiring it to exist on disk.
+fn lexical_clean(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+fn matches_denied(candidate: &std::path::Path, denied: &[String]) -> bool {
+    let s = candidate.to_string_lossy();
+    denied.iter().any(|d| {
+        if let Some(dir) = d.strip_suffix('/') {
+            s == dir || s.starts_with(d)
+        } else {
+            s == d.as_str()
+        }
+    })
+}
+
+/// Whether `path` (normalized lexically and via canonicalize when present) matches any `[approvals] deny_paths` entry.
+pub fn path_denied(path: &std::path::Path, denied: &[String]) -> bool {
+    if denied.is_empty() {
+        return false;
+    }
+    let clean = lexical_clean(path);
+    if matches_denied(&clean, denied) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(&clean)
+        && matches_denied(&canon, denied)
+    {
+        return true;
+    }
+    false
+}
+
 /// Whether `mode` lets through no more than `ceiling`; unknown modes are never within.
 pub fn within(mode: &str, ceiling: &str) -> bool {
     rank(mode).is_some_and(|r| r <= rank(ceiling).unwrap_or(1))
