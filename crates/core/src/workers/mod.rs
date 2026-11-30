@@ -993,7 +993,7 @@ impl Session {
                     None => self.ended().await,
                 },
                 ev = next(self.acp.as_mut().map(acp::Client::recv)) => match ev {
-                    Some(e) => self.acp_event(e),
+                    Some(e) => self.acp_event(e).await,
                     None => self.ended().await,
                 },
                 _ = sleep_until(grace.unwrap_or_else(far)), if grace.is_some() => self.settle(),

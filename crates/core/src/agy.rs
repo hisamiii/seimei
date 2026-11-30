@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -44,6 +45,10 @@ const BRIEF_CACHE_CAP: usize = 64;
 const STEPS_CACHE_CAP: usize = 4;
 /// Maximum entries kept in the live SQLite tail cache.
 const DB_TAIL_CACHE_CAP: usize = 64;
+/// Maximum entries kept in the incremental transcript cursor cache.
+const CURSOR_CACHE_CAP: usize = 64;
+/// Maximum recent `PLANNER_RESPONSE` steps retained per cursor for incremental cache checks.
+const CURSOR_STEPS_CAP: usize = 32;
 /// Maximum unflushed steps read from SQLite in one tail query.
 const DB_TAIL_LIMIT: i64 = 128;
 /// SQLite busy timeout in milliseconds for read-only WAL queries.
@@ -101,9 +106,41 @@ struct CachedDbTail {
     steps: Arc<Vec<Value>>,
 }
 
+#[derive(Clone)]
+struct TranscriptCursor {
+    dev: u64,
+    ino: u64,
+    byte_offset: u64,
+    checkpoints: usize,
+    context_used: i64,
+    totals: BTreeMap<String, [i64; 3]>,
+    last_step_index: Option<u64>,
+    recent_steps: VecDeque<StepUsage>,
+    recent_truncated: bool,
+    used: Instant,
+}
+
+impl TranscriptCursor {
+    fn new(dev: u64, ino: u64) -> TranscriptCursor {
+        TranscriptCursor {
+            dev,
+            ino,
+            byte_offset: 0,
+            checkpoints: 0,
+            context_used: 0,
+            totals: BTreeMap::new(),
+            last_step_index: None,
+            recent_steps: VecDeque::new(),
+            recent_truncated: false,
+            used: Instant::now(),
+        }
+    }
+}
+
 static BRIEF_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedBrief>>> = LazyLock::new(Default::default);
 static STEPS_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedSteps>>> = LazyLock::new(Default::default);
 static DB_TAIL_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedDbTail>>> = LazyLock::new(Default::default);
+static CURSOR_CACHE: LazyLock<Mutex<HashMap<PathBuf, TranscriptCursor>>> = LazyLock::new(Default::default);
 
 #[cfg(test)]
 static BRIEF_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
@@ -111,11 +148,24 @@ static BRIEF_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Def
 static STEPS_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
 #[cfg(test)]
 static DB_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+#[cfg(test)]
+static CURSOR_BYTES_READ: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Default::default);
 
 /// Drop stale parsed transcript and SQLite tails so inactive session views return heap memory.
 pub fn evict_idle() {
     STEPS_CACHE.lock().unwrap().retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
     DB_TAIL_CACHE.lock().unwrap().retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
+    for c in CURSOR_CACHE.lock().unwrap().values_mut() {
+        if c.used.elapsed() >= STEPS_CACHE_IDLE && c.recent_steps.len() > 1 {
+            let keep = c.recent_steps.pop_back();
+            c.recent_steps.clear();
+            c.recent_steps.shrink_to_fit();
+            if let Some(last) = keep {
+                c.recent_steps.push_back(last);
+            }
+            c.recent_truncated = true;
+        }
+    }
 }
 
 /// SessionSource implementation for Antigravity CLI.
@@ -1674,40 +1724,193 @@ pub async fn fetch_quota(cfg: &QuotaPoll) -> Result<(Map<String, Value>, String)
     parse_quota(&parsed, &cfg.primary_model).ok_or_else(|| "agy /usage returned no quota groups".into())
 }
 
-/// Cumulative token totals per model from an Antigravity transcript, in the shape `Usage::turn` takes.
-pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
+#[derive(serde::Deserialize)]
+struct CursorLine<'a> {
+    #[serde(rename = "type", default)]
+    kind: Option<&'a str>,
+    #[serde(default)]
+    step_index: Option<u64>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    input_tokens: Option<i64>,
+    #[serde(default)]
+    output_tokens: Option<i64>,
+    #[serde(default)]
+    cache_read_tokens: Option<i64>,
+}
+
+fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+impl TranscriptCursor {
+    fn ingest_line(&mut self, line: &[u8]) {
+        let is_planner = has_bytes(line, b"\"PLANNER_RESPONSE\"");
+        let is_ckpt = !is_planner && has_bytes(line, b"\"CHECKPOINT\"");
+        if !is_planner && !is_ckpt {
+            return;
+        }
+        let Ok(v) = serde_json::from_slice::<CursorLine>(line.trim_ascii()) else { return };
+        match v.kind {
+            Some("CHECKPOINT") => {
+                self.checkpoints += 1;
+                self.context_used = 0;
+            }
+            Some("PLANNER_RESPONSE") => {
+                let inp = v.input_tokens.unwrap_or(0);
+                let out = v.output_tokens.unwrap_or(0);
+                let cache = v.cache_read_tokens.unwrap_or(0);
+                if inp == 0 && out == 0 && cache == 0 {
+                    return;
+                }
+                let model_key = v.model.as_deref().filter(|m| !m.is_empty()).unwrap_or("agy");
+                let e = self.totals.entry(model_key.to_string()).or_insert([0; 3]);
+                e[0] += inp;
+                e[1] += out;
+                e[2] += cache;
+                if inp + cache > 0 {
+                    self.context_used = inp + cache;
+                }
+                if let Some(step_index) = v.step_index {
+                    self.last_step_index = Some(self.last_step_index.map_or(step_index, |prev| prev.max(step_index)));
+                    let step = StepUsage {
+                        step_index,
+                        input_tokens: inp.max(0) as u64,
+                        cache_read_tokens: cache.max(0) as u64,
+                        model: v.model.unwrap_or_default(),
+                        created_at: v.created_at.unwrap_or_default(),
+                    };
+                    if self.recent_steps.back().is_some_and(|prev| prev.step_index == step_index) {
+                        *self.recent_steps.back_mut().unwrap() = step;
+                    } else {
+                        if self.recent_steps.len() >= CURSOR_STEPS_CAP {
+                            self.recent_steps.pop_front();
+                            self.recent_truncated = true;
+                        }
+                        self.recent_steps.push_back(step);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Advance the cached incremental cursor for `path`, seeking past already-parsed bytes.
+fn cursor_update(path: &Path) -> Option<TranscriptCursor> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+    let (mut cursor, mut reset) = {
+        let mut cache = CURSOR_CACHE.lock().unwrap();
+        if let Some(hit) = cache.get_mut(path)
+            && hit.dev == dev
+            && hit.ino == ino
+        {
+            if len == hit.byte_offset {
+                hit.used = Instant::now();
+                return Some(hit.clone());
+            }
+            if len > hit.byte_offset {
+                (hit.clone(), false)
+            } else {
+                (TranscriptCursor::new(dev, ino), true)
+            }
+        } else {
+            (TranscriptCursor::new(dev, ino), true)
+        }
+    };
+
+    let mut file = std::fs::File::open(path).ok()?;
+    if let Ok(fmeta) = file.metadata()
+        && (fmeta.dev(), fmeta.ino()) != (cursor.dev, cursor.ino)
+    {
+        cursor = TranscriptCursor::new(fmeta.dev(), fmeta.ino());
+        reset = true;
+    }
+    if cursor.byte_offset > 0 && file.seek(SeekFrom::Start(cursor.byte_offset)).is_err() {
+        cursor = TranscriptCursor::new(cursor.dev, cursor.ino);
+        reset = true;
+        file.seek(SeekFrom::Start(0)).ok()?;
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut bytes_read = 0u64;
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+        if n == 0 {
+            break;
+        }
+        bytes_read += n as u64;
+        if !buf.ends_with(b"\n") {
+            // Incomplete trailing line: keep byte_offset before it so the next pass parses it once complete.
+            break;
+        }
+        cursor.byte_offset += n as u64;
+        cursor.ingest_line(&buf);
+    }
+    #[cfg(test)]
+    {
+        *CURSOR_BYTES_READ.lock().unwrap().entry(path.to_path_buf()).or_default() += bytes_read;
+    }
+    #[cfg(not(test))]
+    let _ = bytes_read;
+
+    cursor.used = Instant::now();
+    let mut cache = CURSOR_CACHE.lock().unwrap();
+    if !reset
+        && let Some(existing) = cache.get(path)
+        && existing.dev == cursor.dev
+        && existing.ino == cursor.ino
+        && existing.byte_offset > cursor.byte_offset
+    {
+        return Some(existing.clone());
+    }
+    if cache.len() >= CURSOR_CACHE_CAP
+        && !cache.contains_key(path)
+        && let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(path.to_path_buf(), cursor.clone());
+    Some(cursor)
+}
+
+fn cursor_for(root: Option<&Path>, sid: &str) -> Option<TranscriptCursor> {
     if sid.is_empty() {
         return None;
     }
     let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
-    let path = transcript_path(&base, sid);
-    let file = std::fs::File::open(&path).ok()?;
-    let mut totals: BTreeMap<String, [i64; 3]> = BTreeMap::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if !line.contains("\"PLANNER_RESPONSE\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v["type"] != "PLANNER_RESPONSE" {
-            continue;
-        }
-        let inp = v["input_tokens"].as_i64().unwrap_or(0);
-        let out = v["output_tokens"].as_i64().unwrap_or(0);
-        let cache = v["cache_read_tokens"].as_i64().unwrap_or(0);
-        if inp == 0 && out == 0 && cache == 0 {
-            continue;
-        }
-        let model = v["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("agy").to_string();
-        let e = totals.entry(model).or_insert([0; 3]);
-        e[0] += inp;
-        e[1] += out;
-        e[2] += cache;
-    }
-    if totals.is_empty() {
+    cursor_update(&transcript_path(&base, sid))
+}
+
+/// Number of `CHECKPOINT` compaction steps recorded in an Antigravity transcript.
+pub fn checkpoint_count(root: Option<&Path>, sid: &str) -> usize {
+    cursor_for(root, sid).map_or(0, |c| c.checkpoints)
+}
+
+/// Active context token count (`input_tokens + cache_read_tokens`) of the latest `PLANNER_RESPONSE` since the last `CHECKPOINT`.
+pub fn context_used(root: Option<&Path>, sid: &str) -> i64 {
+    cursor_for(root, sid).map_or(0, |c| c.context_used)
+}
+
+/// Latest `PLANNER_RESPONSE` token snapshot from an Antigravity transcript.
+pub fn last_step_usage(root: Option<&Path>, sid: &str) -> Option<StepUsage> {
+    cursor_for(root, sid).and_then(|c| c.recent_steps.back().cloned())
+}
+
+/// Cumulative token totals per model from an Antigravity transcript, in the shape `Usage::turn` takes.
+pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
+    let c = cursor_for(root, sid)?;
+    if c.totals.is_empty() {
         return None;
     }
     let mut out = Map::new();
-    for (model, [inp, output, cache]) in totals {
+    for (model, [inp, output, cache]) in c.totals {
         out.insert(
             model,
             json!({
@@ -1719,62 +1922,6 @@ pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
         );
     }
     Some(Value::Object(out))
-}
-
-/// Latest context size (input + cache read tokens) from an Antigravity transcript; resets to 0 after a `CHECKPOINT`.
-pub fn context_used(root: Option<&Path>, sid: &str) -> i64 {
-    if sid.is_empty() {
-        return 0;
-    }
-    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
-    let path = transcript_path(&base, sid);
-    let Ok(file) = std::fs::File::open(&path) else {
-        return 0;
-    };
-    let mut used = 0i64;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.contains("\"CHECKPOINT\"")
-            && let Ok(v) = serde_json::from_str::<Value>(&line)
-            && v["type"] == "CHECKPOINT"
-        {
-            used = 0;
-            continue;
-        }
-        if !line.contains("\"PLANNER_RESPONSE\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v["type"] != "PLANNER_RESPONSE" {
-            continue;
-        }
-        let total = v["input_tokens"].as_i64().unwrap_or(0) + v["cache_read_tokens"].as_i64().unwrap_or(0);
-        if total > 0 {
-            used = total;
-        }
-    }
-    used
-}
-
-/// Number of `CHECKPOINT` (compaction) entries in an Antigravity transcript.
-pub fn checkpoint_count(root: Option<&Path>, sid: &str) -> usize {
-    if sid.is_empty() {
-        return 0;
-    }
-    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
-    let path = transcript_path(&base, sid);
-    let Ok(file) = std::fs::File::open(&path) else {
-        return 0;
-    };
-    let mut count = 0usize;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.contains("\"CHECKPOINT\"")
-            && let Ok(v) = serde_json::from_str::<Value>(&line)
-            && v["type"] == "CHECKPOINT"
-        {
-            count += 1;
-        }
-    }
-    count
 }
 
 /// One `PLANNER_RESPONSE` step's token and model snapshot for prompt cache tracking.
@@ -1791,28 +1938,46 @@ pub struct StepUsage {
 
 /// Read `PLANNER_RESPONSE` token snapshots from an Antigravity transcript, optionally after `after_step`.
 pub fn read_step_usage(root: Option<&Path>, sid: &str, after_step: Option<u64>) -> Vec<StepUsage> {
-    if sid.is_empty() {
+    let Some(c) = cursor_for(root, sid) else { return vec![] };
+    if c.recent_steps.is_empty() {
         return vec![];
+    }
+    if let Some(after) = after_step {
+        if c.last_step_index.is_none_or(|last| last <= after) {
+            return vec![];
+        }
+        if !c.recent_truncated || c.recent_steps.front().is_some_and(|first| first.step_index <= after) {
+            return c.recent_steps.into_iter().filter(|s| s.step_index > after).collect();
+        }
+    } else if !c.recent_truncated {
+        return c.recent_steps.into_iter().collect();
     }
     let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
     let path = transcript_path(&base, sid);
     let Ok(file) = std::fs::File::open(&path) else { return vec![] };
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
     let mut out: Vec<StepUsage> = vec![];
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if !line.contains("\"PLANNER_RESPONSE\"") {
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+        if n == 0 || !buf.ends_with(b"\n") {
+            break;
+        }
+        if !has_bytes(&buf, b"\"PLANNER_RESPONSE\"") {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v["type"] != "PLANNER_RESPONSE" {
+        let Ok(v) = serde_json::from_slice::<CursorLine>(buf.trim_ascii()) else { continue };
+        if v.kind != Some("PLANNER_RESPONSE") {
             continue;
         }
-        let Some(step_index) = v["step_index"].as_u64() else { continue };
+        let Some(step_index) = v.step_index else { continue };
         if after_step.is_some_and(|last| step_index <= last) {
             continue;
         }
-        let input_tokens = v["input_tokens"].as_u64().unwrap_or(0);
-        let cache_read_tokens = v["cache_read_tokens"].as_u64().unwrap_or(0);
-        let output_tokens = v["output_tokens"].as_u64().unwrap_or(0);
+        let input_tokens = v.input_tokens.unwrap_or(0).max(0) as u64;
+        let cache_read_tokens = v.cache_read_tokens.unwrap_or(0).max(0) as u64;
+        let output_tokens = v.output_tokens.unwrap_or(0).max(0) as u64;
         if input_tokens == 0 && cache_read_tokens == 0 && output_tokens == 0 {
             continue;
         }
@@ -1820,8 +1985,8 @@ pub fn read_step_usage(root: Option<&Path>, sid: &str, after_step: Option<u64>) 
             step_index,
             input_tokens,
             cache_read_tokens,
-            model: as_text(&v["model"]),
-            created_at: as_text(&v["created_at"]),
+            model: v.model.unwrap_or_default(),
+            created_at: v.created_at.unwrap_or_default(),
         };
         if out.last().is_some_and(|prev| prev.step_index == step_index) {
             *out.last_mut().unwrap() = step;
@@ -2883,6 +3048,176 @@ mod tests {
         std::fs::write(&path, rows.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
         assert_eq!(context_used(Some(&dir), sid), 0);
         assert_eq!(checkpoint_count(Some(&dir), sid), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_cursor_matches_full_parse_and_seeks_appends() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-inc-{}", crate::util::uuid4()));
+        let sid = "cursor-inc";
+        let path = transcript_path(&dir, sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let l1 = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "created_at": "2026-11-30T10:00:00Z", "input_tokens": 1000, "cache_read_tokens": 500, "output_tokens": 100})
+            .to_string()
+            + "\n";
+        let l2 = json!({"step_index": 2, "type": "GENERIC", "content": "tool output"}).to_string() + "\n";
+        let l3 = json!({"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "created_at": "2026-11-30T10:00:10Z", "input_tokens": 200, "cache_read_tokens": 1500, "output_tokens": 50})
+            .to_string()
+            + "\n";
+        let l4 = json!({"step_index": 4, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium",
+            "created_at": "2026-11-30T10:00:20Z", "input_tokens": 300, "cache_read_tokens": 1700, "output_tokens": 75})
+            .to_string()
+            + "\n";
+
+        std::fs::write(&path, format!("{l1}{l2}")).unwrap();
+        let u1 = session_usage(Some(&dir), sid).unwrap();
+        assert_eq!(u1["gemini-4-neon-high"]["inputTokens"], 1000);
+        assert_eq!(context_used(Some(&dir), sid), 1500);
+        assert_eq!(read_step_usage(Some(&dir), sid, None).len(), 1);
+        let bytes_after_first = *CURSOR_BYTES_READ.lock().unwrap().get(&path).unwrap_or(&0);
+        assert_eq!(bytes_after_first, (l1.len() + l2.len()) as u64);
+
+        // Second call with no file growth reads zero additional bytes.
+        assert_eq!(session_usage(Some(&dir), sid).unwrap(), u1);
+        assert_eq!(*CURSOR_BYTES_READ.lock().unwrap().get(&path).unwrap_or(&0), bytes_after_first);
+
+        // Append l3 plus a partial (no-newline) prefix of l4: only l3 is consumed.
+        let split = l4.len() / 2;
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(l3.as_bytes()).unwrap();
+            f.write_all(&l4.as_bytes()[..split]).unwrap();
+        }
+        let u2 = session_usage(Some(&dir), sid).unwrap();
+        assert_eq!(u2["gemini-4-neon-high"]["inputTokens"], 1200);
+        assert_eq!(u2["gemini-4-neon-high"]["cacheReadInputTokens"], 2000);
+        assert_eq!(u2["gemini-4-neon-high"]["outputTokens"], 150);
+        assert!(u2.get("gemini-4-hydrogen-medium").is_none());
+        assert_eq!(context_used(Some(&dir), sid), 1700);
+        assert_eq!(read_step_usage(Some(&dir), sid, Some(1)).len(), 1);
+
+        // Finish writing l4: incremental result matches a fresh full-file parse bit-for-bit.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&l4.as_bytes()[split..]).unwrap();
+        }
+        let u_inc = session_usage(Some(&dir), sid).unwrap();
+        let steps_inc = read_step_usage(Some(&dir), sid, None);
+        let ctx_inc = context_used(Some(&dir), sid);
+        let ckpt_inc = checkpoint_count(Some(&dir), sid);
+
+        CURSOR_CACHE.lock().unwrap().remove(&path);
+        let u_full = session_usage(Some(&dir), sid).unwrap();
+        let steps_full = read_step_usage(Some(&dir), sid, None);
+        let ctx_full = context_used(Some(&dir), sid);
+        let ckpt_full = checkpoint_count(Some(&dir), sid);
+
+        assert_eq!(u_inc, u_full);
+        assert_eq!(steps_inc, steps_full);
+        assert_eq!(ctx_inc, ctx_full);
+        assert_eq!(ckpt_inc, ckpt_full);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_cursor_tracks_checkpoints_and_resets_context() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-ckpt-{}", crate::util::uuid4()));
+        let sid = "cursor-ckpt";
+        let path = transcript_path(&dir, sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let p1 = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 5000, "cache_read_tokens": 95000, "output_tokens": 200})
+            .to_string()
+            + "\n";
+        let ckpt = json!({"step_index": 2, "type": "CHECKPOINT"}).to_string() + "\n";
+        let p2 = json!({"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 12000, "cache_read_tokens": 0, "output_tokens": 100})
+            .to_string()
+            + "\n";
+
+        std::fs::write(&path, &p1).unwrap();
+        assert_eq!(checkpoint_count(Some(&dir), sid), 0);
+        assert_eq!(context_used(Some(&dir), sid), 100_000);
+
+        // Appending CHECKPOINT increments checkpoint_count and resets context_used to 0.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(ckpt.as_bytes()).unwrap();
+        assert_eq!(checkpoint_count(Some(&dir), sid), 1);
+        assert_eq!(context_used(Some(&dir), sid), 0);
+
+        // Next PLANNER_RESPONSE updates context_used while preserving checkpoint_count.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(p2.as_bytes()).unwrap();
+        assert_eq!(checkpoint_count(Some(&dir), sid), 1);
+        assert_eq!(context_used(Some(&dir), sid), 12_000);
+
+        // Fresh full-file parse yields identical values.
+        CURSOR_CACHE.lock().unwrap().remove(&path);
+        assert_eq!(checkpoint_count(Some(&dir), sid), 1);
+        assert_eq!(context_used(Some(&dir), sid), 12_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_cursor_resets_on_truncation_and_replacement() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-reset-{}", crate::util::uuid4()));
+        let sid = "cursor-reset";
+        let path = transcript_path(&dir, sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let big = (1..=5)
+            .map(|i| {
+                json!({"step_index": i, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                    "input_tokens": 1000, "cache_read_tokens": 2000, "output_tokens": 100})
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &big).unwrap();
+        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 5000);
+
+        // Truncate in place to a shorter file: cursor resets to 0 and rescans cleanly.
+        let small = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 700, "cache_read_tokens": 300, "output_tokens": 40})
+            .to_string()
+            + "\n";
+        std::fs::write(&path, &small).unwrap();
+        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 700);
+        assert_eq!(context_used(Some(&dir), sid), 1000);
+
+        // Atomic replacement via rename (new inode, longer file): cursor resets to 0 and rescans cleanly.
+        let tmp = path.with_extension("tmp");
+        let replaced = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 9000, "cache_read_tokens": 1000, "output_tokens": 500, "content": "padding to exceed prior len"})
+            .to_string()
+            + "\n";
+        std::fs::write(&tmp, &replaced).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 9000);
+        assert_eq!(context_used(Some(&dir), sid), 10_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_cursor_cache_stays_bounded() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-cap-{}", crate::util::uuid4()));
+        let line = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10})
+            .to_string()
+            + "\n";
+        for i in 0..(CURSOR_CACHE_CAP + 16) {
+            let sid = format!("cap-{i}");
+            let path = transcript_path(&dir, &sid);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &line).unwrap();
+            assert!(session_usage(Some(&dir), &sid).is_some());
+        }
+        assert!(CURSOR_CACHE.lock().unwrap().len() <= CURSOR_CACHE_CAP);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

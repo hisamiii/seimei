@@ -907,7 +907,8 @@ impl Dispatcher {
                     save_json(&self.state.join("session.json"), &json!({"harness": self.cfg.harness, "session": id}));
                     t.rolled(before.as_deref().is_some_and(|b| b != id));
                     if before.as_deref() == Some(id.as_str()) {
-                        self.usage.on_session_resume(&self.harness_key(), &id);
+                        let (usage, key, sid) = (self.usage.clone(), self.harness_key(), id.clone());
+                        let _ = tokio::task::spawn_blocking(move || usage.on_session_resume(&key, &sid)).await;
                     }
                     t.session = id;
                     // Its plugins run under this process: their session token is good only from there.
@@ -1262,7 +1263,7 @@ impl Turns {
                 },
                 ev = h.recv() => match ev {
                     None => return "the agent exited".into(),
-                    Some(ev) => match self.handle(ev) {
+                    Some(ev) => match self.handle(ev).await {
                         After::Nothing => {}
                         After::Idle => {
                             self.idle_due = Some(Instant::now() + IDLE_COMPACT);
@@ -1430,7 +1431,7 @@ impl Turns {
         }
     }
 
-    fn handle(&mut self, ev: Ev) -> After {
+    async fn handle(&mut self, ev: Ev) -> After {
         // Anything but more text (or the account's usage) ends the reply that streams.
         if !matches!(ev, Ev::Text(_) | Ev::Usage(..) | Ev::RateLimit(_)) {
             self.end_text();
@@ -1487,9 +1488,14 @@ impl Turns {
                 self.events.add(json!({"type": "system", "text": "Older context was compacted"}));
             }
             Ev::Usage(session, usage) => {
-                let key = self.d.harness_key();
-                self.d.usage.turn("seimei", &key, &session, usage.as_ref(), false);
-                for text in self.d.usage.check_prompt_cache(&key, &session) {
+                let (u, key) = (self.d.usage.clone(), self.d.harness_key());
+                let notices = tokio::task::spawn_blocking(move || {
+                    u.turn("seimei", &key, &session, usage.as_ref(), false);
+                    u.check_prompt_cache(&key, &session)
+                })
+                .await
+                .unwrap_or_default();
+                for text in notices {
                     self.events.add(json!({"type": "system", "level": "warn", "text": text}));
                 }
             }
