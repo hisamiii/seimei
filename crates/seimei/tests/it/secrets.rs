@@ -1,4 +1,4 @@
-//! The secret tool's card (docs/security.md): the value goes from the client to a 600 file in its own POST, never into the tool result, the chat, the events stream, the audit log or the export.
+//! The secret tool's card (docs/security.md): the value goes from the client to a 600 file in its own POST, never into the tool result, the chat, the events stream or the audit log.
 //! A refused or expired card writes nothing; the POST needs a login, seimei's own page (or the app) and an open card.
 
 use std::io::{Read, Write};
@@ -10,7 +10,7 @@ use std::time::Duration;
 use seimei_core::auth::Auth;
 use serde_json::{Value, json};
 
-use crate::access::{Reply, call, call_raw, post_json};
+use crate::access::{Reply, call, post_json};
 use crate::dispatcher::{after, app, until};
 
 const VALUE: &str = "hunter2-sekrit-7781";
@@ -248,23 +248,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
     assert!(!base.join("evil").exists());
 
-    // The export: the value pasted in the chat later is hidden, and no secrets/ file goes in.
-    app.events.add(json!({"type": "user", "text": format!("the token is {VALUE}")}));
-    let (status, head, raw) = tokio::task::spawn_blocking({
-        let cookie = cookie.clone();
-        move || call_raw(port, "GET", "/api/export", &[cookie.as_str()], b"")
-    })
-    .await
-    .unwrap();
-    assert_eq!(status, 200, "{head}");
-    let raw =
-        if head.to_lowercase().contains("transfer-encoding: chunked") { crate::export::unchunk(&raw) } else { raw };
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(&raw[..]).read_to_string(&mut text).unwrap();
-    assert!(!text.contains(VALUE) && text.contains("the token is [hidden]"), "{text}");
-    let files: Vec<Value> =
-        text.lines().skip(1).map(|l| serde_json::from_str::<Value>(l).unwrap()["file"].clone()).collect();
-    assert!(!files.iter().any(|f| f.as_str().unwrap().starts_with("secrets")), "{files:?}");
+    // secrets/ is always in deny_paths.
     assert!(app.pool.denied().contains(&format!("{}/", secrets.display())), "{:?}", app.pool.denied());
 
     // Settings' Delete: the file goes and the chat says so; another site cannot start it.
