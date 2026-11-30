@@ -30,8 +30,12 @@ pub struct Session {
     /// Codex's latest token use of the thread, for the turn's end, and the model it runs.
     usage: Option<Value>,
     model: String,
-    /// Antigravity CLI session: read turn token totals from its transcript on disk.
+    /// Antigravity CLI session: read turn token totals and compaction state from its transcript on disk.
     is_agy: bool,
+    /// Last seen `CHECKPOINT` count in an Antigravity transcript, to emit `Ev::Compacted` when one lands.
+    agy_checkpoints: usize,
+    /// True while a manual or idle `/compact` turn is running on an Antigravity session.
+    compacting: bool,
 }
 
 impl Session {
@@ -85,6 +89,7 @@ impl Session {
             .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
             .or_else(|| client.session["model"].as_str().map(String::from))
             .unwrap_or_else(|| "codex".into());
+        let agy_checkpoints = if is_agy { crate::agy::checkpoint_count(None, &client.session_id) } else { 0 };
         Ok(Session {
             client,
             queue: VecDeque::new(),
@@ -98,6 +103,8 @@ impl Session {
             usage: None,
             model,
             is_agy,
+            agy_checkpoints,
+            compacting: false,
         })
     }
 
@@ -195,6 +202,12 @@ impl Session {
                 if self.is_agy {
                     self.usage = None;
                     let session = self.client.session_id.clone();
+                    let cp = crate::agy::checkpoint_count(None, &session);
+                    let was_compacting = std::mem::take(&mut self.compacting);
+                    if cp > self.agy_checkpoints || was_compacting {
+                        self.agy_checkpoints = cp;
+                        self.queue.push_back(Ev::Compacted);
+                    }
                     if let Some(u) = crate::agy::session_usage(None, &session) {
                         self.queue.push_back(Ev::Usage(session, Some(u)));
                     }
@@ -270,12 +283,23 @@ impl Harness for Session {
     }
 
     fn compact(&mut self) -> Fut<'_, Result<(), String>> {
-        Box::pin(async { Err("the agent compacts by itself".into()) })
+        if !self.is_agy {
+            return Box::pin(async { Err("the agent compacts by itself".into()) });
+        }
+        self.compacting = true;
+        let res = self.start("/compact", &[]);
+        if res.is_err() {
+            self.compacting = false;
+        }
+        Box::pin(async move { res })
     }
 
-    /// Unknown: the agent compacts by itself, so seimei never compacts it while idle.
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>> {
-        Box::pin(async { Ok(0) })
+        if !self.is_agy {
+            return Box::pin(async { Ok(0) });
+        }
+        let sid = self.client.session_id.clone();
+        Box::pin(async move { Ok(crate::agy::context_used(None, &sid)) })
     }
 
     fn close(&mut self) -> Fut<'_, ()> {
@@ -420,6 +444,8 @@ mod tests {
             usage: None,
             model: "fake".into(),
             is_agy: false,
+            agy_checkpoints: 0,
+            compacting: false,
         };
         sess.send("!wait", &[]).unwrap();
         // Wait for the agent's initial chunk so the turn is actively running.
