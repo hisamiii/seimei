@@ -801,19 +801,23 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     fun loadOlder() {
         if (loadingOlder || !hasOlder) return
         loadingOlder = true
-        viewModelScope.launch {
-            try {
-                val evs = api.get("api/history?before=$firstId&limit=200").getJSONArray("events")
-                if (evs.length() > 0) {
-                    events.addAll(0, List(evs.length()) { evs.getJSONObject(it) })
-                    firstId = events[0].optLong("id")
-                    rebuild()
-                }
-                hasOlder = evs.length() > 0 && firstId > 1
-            } catch (e: IOException) {
-            } finally {
-                loadingOlder = false
+        viewModelScope.launch { older(200) }
+    }
+
+    /** Up to `limit` more of the chat, from before its first event. */
+    private suspend fun older(limit: Int) {
+        loadingOlder = true
+        try {
+            val evs = api.get("api/history?before=$firstId&limit=$limit").getJSONArray("events")
+            if (evs.length() > 0) {
+                events.addAll(0, List(evs.length()) { evs.getJSONObject(it) })
+                firstId = events[0].optLong("id")
+                rebuild()
             }
+            hasOlder = evs.length() > 0 && firstId > 1
+        } catch (e: IOException) {
+        } finally {
+            loadingOlder = false
         }
     }
 
@@ -1351,6 +1355,62 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 snack = "Removed"
             } catch (e: IOException) {
                 snack = errorOf(e)
+            }
+        }
+    }
+
+    // ---------- search (api/search) ----------
+
+    /** The Search tab's query as typed. */
+    var searchQuery by mutableStateOf("")
+    /** The hits so far, newest first, for the query `searched` ("" before the first answer), and whether older ones are left. */
+    var searchHits by mutableStateOf<List<JSONObject>>(emptyList())
+        private set
+    var searched by mutableStateOf("")
+        private set
+    var searchMore by mutableStateOf(false)
+        private set
+    private var searchRun = 0
+
+    /** Searches the history for `q` afresh, or with `more` for the matches before the last hit. */
+    fun search(q: String, more: Boolean = false) {
+        val run = ++searchRun
+        if (q.isBlank()) {
+            searched = ""
+            searchHits = emptyList()
+            searchMore = false
+            return
+        }
+        // The exact time, so the next page starts right after the last hit.
+        val before = if (more) searchHits.lastOrNull()?.let { java.math.BigDecimal(it.optDouble("t")).toPlainString() } else null
+        viewModelScope.launch {
+            try {
+                val r = api.get("api/search?q=" + java.net.URLEncoder.encode(q, "UTF-8") + (before?.let { "&before=$it" } ?: ""))
+                if (run != searchRun) return@launch
+                val hits = r.optJSONArray("hits").objects()
+                searchHits = if (before != null) searchHits + hits else hits
+                searchMore = r.optBoolean("more")
+                searched = q
+            } catch (e: IOException) {
+                if (run == searchRun) snack = errorOf(e)
+            }
+        }
+    }
+
+    /** A search hit: the chat at its message (earlier pages load until it is in), or the page of its side thread or shikigami. */
+    fun openHit(h: JSONObject) {
+        when (h.str("in")) {
+            "thread" -> openThread(h.str("log"))
+            "worker" -> openWorker(h.str("log"))
+            else -> viewModelScope.launch {
+                val id = h.optLong("id")
+                while (hasOlder && firstId > id) {
+                    val was = firstId
+                    older(minOf(firstId - id + 20, 1000L).toInt())
+                    if (firstId == was) break
+                }
+                show("chat")
+                showLane(if (h.str("lane") == "t") "t" else "c", "e$id")
             }
         }
     }

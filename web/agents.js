@@ -1,5 +1,5 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave } from './util.js';
+import { $, S, hooks, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
 import { Renderer, doing as doingPhrase, elapsed } from './chat.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { current as themeNow } from './theme.js';
@@ -1527,6 +1527,13 @@ export async function refreshPage(after = null) {
 }
 
 export const openWorker = (id) => openPage('worker', id);
+// A search hit on a side thread or shikigami (search.js): its page opens at the message, when the page holds it.
+export async function openAt(kind, id, event) {
+  await openPage(kind, id);
+  requestAnimationFrame(() => {
+    if (P?.kind === kind && P.id === id) flash(P.thread, event);
+  });
+}
 export const openThread = (id) => openPage('thread', id);
 export const pageKind = () => (P ? P.kind : null);
 
