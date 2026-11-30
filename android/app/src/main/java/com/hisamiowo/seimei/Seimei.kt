@@ -2000,6 +2000,143 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     var picturesSaving by mutableStateOf(setOf<String>())
         private set
 
+    /** Preview sheet for a tapped `file://` text link, and fullscreen lightbox for a local image path. */
+    data class LocalPreview(
+        val name: String,
+        val path: String,
+        val lines: List<String>,
+        val start: Int = 0,
+        val end: Int = 0,
+        val truncated: Boolean = false,
+        val error: String? = null,
+    )
+
+    var localPreview by mutableStateOf<LocalPreview?>(null)
+    var localImageViewer by mutableStateOf<String?>(null)
+
+    private fun localPathParam(path: String): String =
+        java.net.URLEncoder.encode(path, "UTF-8").replace("+", "%20")
+
+    fun openLocalFile(rawUri: String) {
+        val target = parseFileUri(rawUri)
+        if (target.path.isBlank()) return
+        val fallbackName = target.path.substringAfterLast('/').ifEmpty { "file" }
+        viewModelScope.launch {
+            try {
+                val r = api.get("api/local?path=${localPathParam(target.path)}")
+                when (r.optString("kind")) {
+                    "image" -> localImageViewer = r.optString("path", target.path)
+                    "text" -> {
+                        val arr = r.optJSONArray("lines")
+                        val lines = if (arr != null) List(arr.length()) { arr.optString(it) } else emptyList()
+                        localPreview = LocalPreview(
+                            name = r.optString("name", fallbackName),
+                            path = r.optString("path", target.path),
+                            lines = lines,
+                            start = target.start,
+                            end = target.end,
+                            truncated = r.optBoolean("truncated", false),
+                        )
+                    }
+                    else -> downloadLocalFile(r.optString("path", target.path), r.optString("name", fallbackName), openAfter = true)
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                val msg = when ((e as? HttpError)?.code) {
+                    403 -> "Path is denied by server policy"
+                    404 -> "File not found on host"
+                    400 -> "Not a regular file"
+                    else -> "Could not load file"
+                }
+                localPreview = LocalPreview(fallbackName, target.path, emptyList(), error = msg)
+            }
+        }
+    }
+
+    suspend fun localImage(path: String, full: Boolean = false): ImageBitmap? {
+        val key = "local:$path"
+        if (!full) images.get(key)?.let { return it }
+        val cap = if (full) 4096 else 1600
+        return try {
+            val bytes = api.bytes("api/local?raw=1&path=${localPathParam(path)}")
+            val bmp = withContext(Dispatchers.Default) {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(bytes)) { dec, info, _ ->
+                    val side = maxOf(info.size.width, info.size.height)
+                    if (side > cap) {
+                        val f = cap.toFloat() / side
+                        dec.setTargetSize((info.size.width * f).toInt(), (info.size.height * f).toInt())
+                    }
+                }.asImageBitmap()
+            }
+            if (!full) images.put(key, bmp)
+            bmp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveLocalPicture(path: String) {
+        val key = "local:$path"
+        if (key in picturesSaving || key in picturesSaved) return
+        picturesSaving = picturesSaving + key
+        val cr = getApplication<Application>().contentResolver
+        val fileName = path.substringAfterLast('/').ifEmpty { "image.png" }
+        viewModelScope.launch {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, mimeOf(fileName))
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/seimei")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            var uri: Uri? = null
+            try {
+                uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Pictures")
+                val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
+                out.use { api.download("api/local?raw=1&download=1&path=${localPathParam(path)}", it) }
+                withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null) }
+                picturesSaved = picturesSaved + key
+            } catch (e: Exception) {
+                uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
+                if (e !is kotlinx.coroutines.CancellationException) tell("Couldn't save $fileName", null)
+            } finally {
+                picturesSaving = picturesSaving - key
+            }
+        }
+    }
+
+    fun downloadLocalFile(path: String, name: String, openAfter: Boolean = false) {
+        val cr = getApplication<Application>().contentResolver
+        viewModelScope.launch {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, mimeOf(name))
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/seimei")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            var uri: Uri? = null
+            try {
+                uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Downloads")
+                val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
+                out.use { api.download("api/local?raw=1&download=1&path=${localPathParam(path)}", it) }
+                withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null) }
+                if (openAfter) {
+                    val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mimeOf(name))
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        getApplication<Application>().startActivity(view)
+                    } catch (_: ActivityNotFoundException) {
+                        tell("Saved $name to Downloads/seimei", null)
+                    }
+                } else {
+                    tell("Saved $name to Downloads/seimei", null)
+                }
+            } catch (e: Exception) {
+                uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
+                if (e !is kotlinx.coroutines.CancellationException) tell("Couldn't download $name", null)
+            }
+        }
+    }
+
     /** Saves the original into Pictures/seimei. */
     fun savePicture(name: String) {
         if (name in picturesSaving || name in picturesSaved) return

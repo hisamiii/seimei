@@ -262,3 +262,49 @@ fn an_upload_is_stored_and_served() {
     let back = call(p, "GET", &format!("/api/uploads/{}", up["id"].as_str().unwrap()), &[cookie.as_str()], b"");
     assert_eq!((back.status, back.body.len()), (200, 300_000));
 }
+
+/// `/api/local` serves host text previews, images, and downloads behind auth while blocking `[approvals] deny_paths`.
+#[test]
+fn local_file_preview_and_deny_paths() {
+    let srv = start("local");
+    let p = srv.port;
+    let txt = srv.home.join("hello.rs");
+    std::fs::write(&txt, "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+    let img = srv.home.join("pic.png");
+    std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+    let bin = srv.home.join("blob.bin");
+    std::fs::write(&bin, b"\x00\x01\x02\x03").unwrap();
+    let auth = srv.home.join("data/seimei/dev/auth.json");
+    let link = srv.home.join("sneaky.txt");
+    let _ = std::os::unix::fs::symlink(&auth, &link);
+
+    // Unauthenticated call is rejected.
+    let unauth = call(p, "GET", &format!("/api/local?path={}", txt.display()), &[], b"");
+    assert_eq!(unauth.status, 401);
+
+    let cookie = login(p);
+    let h = [cookie.as_str()];
+
+    let r = call(p, "GET", &format!("/api/local?path={}", txt.display()), &h, b"");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(j["kind"], "text");
+    assert_eq!(j["lines"].as_array().unwrap().len(), 3);
+
+    let r = call(p, "GET", &format!("/api/local?path={}", img.display()), &h, b"");
+    assert_eq!(r.status, 200);
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap()["kind"], "image");
+    let raw = call(p, "GET", &format!("/api/local?raw=1&path={}", img.display()), &h, b"");
+    assert_eq!(raw.status, 200);
+    assert!(raw.body.contains("PNG\r\n"), "{:?}", raw.body);
+
+    let r = call(p, "GET", &format!("/api/local?path={}", bin.display()), &h, b"");
+    assert_eq!(r.status, 200);
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap()["kind"], "file");
+
+    // Denied secret path, `..` traversal, and symlink to secret are all blocked with 403.
+    assert_eq!(call(p, "GET", &format!("/api/local?path={}", auth.display()), &h, b"").status, 403);
+    assert_eq!(call(p, "GET", &format!("/api/local?path={}", link.display()), &h, b"").status, 403);
+    let trav = format!("{}/data/seimei/dev/sub/../auth.json", srv.home.display());
+    assert_eq!(call(p, "GET", &format!("/api/local?path={trav}"), &h, b"").status, 403);
+}

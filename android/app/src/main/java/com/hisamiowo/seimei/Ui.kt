@@ -607,6 +607,18 @@ fun AppScreen(vm: Seimei) {
         run()
     }
     LaunchedEffect(drawer.isOpen) { if (drawer.isOpen) vm.loadWatches() }
+    val baseUriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+    val uriHandler = remember(baseUriHandler, vm) {
+        object : androidx.compose.ui.platform.UriHandler {
+            override fun openUri(uri: String) {
+                if (uri.startsWith("file://")) vm.openLocalFile(uri) else baseUriHandler.openUri(uri)
+            }
+        }
+    }
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalSeimei provides vm,
+        androidx.compose.ui.platform.LocalUriHandler provides uriHandler,
+    ) {
     SwipeDrawer(drawer, { DrawerSheet(vm, pick) }) {
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -682,7 +694,10 @@ fun AppScreen(vm: Seimei) {
     }
     }
     }
+    }
     if (vm.about) AboutSheet(vm) { vm.about = false }
+    vm.localPreview?.let { LocalFileSheet(vm, it) { vm.localPreview = null } }
+    vm.localImageViewer?.let { LocalLightbox(vm, it) { vm.localImageViewer = null } }
 }
 
 /** Chat, Trajectory and Tasks: Lateral, the incoming lane slides in from the side of its tab (emphasized decelerate). */

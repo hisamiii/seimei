@@ -8,6 +8,7 @@ import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.
 import { setUsage, renderUsage } from './usage.js';
 import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
 import { account } from './account.js';
+import './local.js';
 import './voice.js';
 import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
 import { init as initTheme, phone as phoneTheme } from './theme.js';

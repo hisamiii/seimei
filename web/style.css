@@ -235,6 +235,25 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .msg.assistant li { margin: .15em 0; }
 .msg.assistant li > ul, .msg.assistant li > ol { margin: .15em 0 0; }
 .msg.assistant a { color: var(--primary); text-underline-offset: 2px; }
+.msg.assistant a.file-link {
+  font: .9em var(--mono); background: var(--container-high); border-radius: 6px; padding: .1em .4em;
+  text-decoration: none; color: var(--primary); display: inline-block; max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.msg.assistant a.file-link:hover { text-decoration: underline; }
+.msg.assistant img.local-pic { display: block; max-width: min(100%, 340px); max-height: 280px; border-radius: 12px; margin: 6px 0; cursor: zoom-in; object-fit: contain; background: var(--surface-lowest); }
+.local-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+.local-title { min-width: 0; flex: 1; }
+.local-name { font-size: 16px; font-weight: 600; color: var(--text); }
+.local-path { font: 12px/1.4 var(--mono); color: var(--text-3); word-break: break-all; margin-top: 2px; }
+.local-actions { display: flex; gap: 8px; flex: none; }
+.local-btn { font-size: 12.5px; padding: 6px 12px; border-radius: 999px; background: var(--container-high); color: var(--text); text-decoration: none; border: 0; cursor: pointer; }
+.local-code { background: var(--surface-lowest); border-radius: 14px; padding: 10px 0; overflow-x: auto; font: 12.5px/1.55 var(--mono); color: var(--text-2); }
+.local-line { display: flex; padding: 0 12px; white-space: pre; min-width: max-content; }
+.local-line.hl { background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--text); }
+.local-ln { width: 4ch; flex: none; text-align: right; margin-right: 12px; color: var(--text-3); user-select: none; }
+.local-txt { flex: 1; }
+.local-note { font-size: 13px; color: var(--text-2); margin: 10px 0 0; }
 .msg.assistant code { font: .9em var(--mono); background: var(--container-high); border-radius: 6px; padding: .1em .35em; }
 .msg.assistant pre {
   margin: 0 0 .7em; padding: 12px 14px; overflow-x: auto;

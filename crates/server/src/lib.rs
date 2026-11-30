@@ -424,6 +424,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/tasks/{tid}/tick", post(task_tick))
         .route("/api/presence", post(presence))
         .route("/api/files/{name}", get(file))
+        .route("/api/local", get(local_file))
         .route("/api/upload", post(upload))
         .route("/api/uploads/{id}", get(uploaded))
         .route("/api/send", post(send))
@@ -1193,6 +1194,96 @@ async fn file(
         r.headers_mut().insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&v).unwrap());
     }
     r
+}
+
+const LOCAL_TEXT_CAP: usize = 512 * 1024;
+const LOCAL_RAW_CAP: u64 = 50 * 1024 * 1024;
+
+fn local_image_mime(name: &str) -> Option<&'static str> {
+    match name.rsplit('.').next()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn safe_disposition_name(name: &str) -> String {
+    let clean: String = name.chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\' && *c != '/').collect();
+    if clean.is_empty() { "file".into() } else { clean }
+}
+
+/// Authenticated read-only access to a host file from a `file://` link: JSON metadata/text preview, or raw bytes (`?raw=1`).
+async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
+    let raw_path = q.get("path").map(String::as_str).unwrap_or("").trim();
+    if raw_path.is_empty() {
+        return text(StatusCode::BAD_REQUEST, "missing path");
+    }
+    let expanded = PathBuf::from(seimei_core::paths::expand(raw_path));
+    if !expanded.is_absolute() {
+        return text(StatusCode::BAD_REQUEST, "path must be absolute");
+    }
+    let denied = app.pool.denied();
+    if seimei_core::permissions::path_denied(&expanded, &denied) {
+        return text(StatusCode::FORBIDDEN, "path is denied");
+    }
+    let Ok(meta) = tokio::fs::metadata(&expanded).await else { return not_found().await };
+    if !meta.is_file() {
+        return text(StatusCode::BAD_REQUEST, "not a regular file");
+    }
+    let canon = tokio::fs::canonicalize(&expanded).await.unwrap_or(expanded);
+    if seimei_core::permissions::path_denied(&canon, &denied) {
+        return text(StatusCode::FORBIDDEN, "path is denied");
+    }
+    let name = canon.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let size = meta.len();
+    let img_mime = local_image_mime(&name);
+    let want_raw = q.get("raw").is_some_and(|v| !v.is_empty());
+    let want_dl = q.get("download").is_some_and(|v| !v.is_empty());
+    if want_raw || want_dl {
+        if size > LOCAL_RAW_CAP {
+            return text(StatusCode::PAYLOAD_TOO_LARGE, "file is larger than 50 MB");
+        }
+        let Ok(data) = tokio::fs::read(&canon).await else { return not_found().await };
+        let ctype = if want_dl { "application/octet-stream" } else { img_mime.unwrap_or("application/octet-stream") };
+        let mut r = ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "private, no-cache")], data).into_response();
+        if want_dl || img_mime.is_none() {
+            let v = format!("attachment; filename=\"{}\"", safe_disposition_name(&name));
+            if let Ok(hv) = HeaderValue::from_str(&v) {
+                r.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+            }
+        }
+        return r;
+    }
+    let path_s = canon.display().to_string();
+    if img_mime.is_some() {
+        return ok(json!({"kind": "image", "name": name, "path": path_s, "size": size}));
+    }
+    let read_res = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, bool)> {
+        use std::io::Read;
+        let f = std::fs::File::open(&canon)?;
+        let mut buf = Vec::with_capacity((size as usize).min(LOCAL_TEXT_CAP + 1));
+        f.take((LOCAL_TEXT_CAP + 1) as u64).read_to_end(&mut buf)?;
+        let truncated = buf.len() > LOCAL_TEXT_CAP;
+        if truncated {
+            buf.truncate(LOCAL_TEXT_CAP);
+        }
+        Ok((buf, truncated))
+    })
+    .await;
+    let Ok(Ok((buf, truncated))) = read_res else { return not_found().await };
+    let probe = &buf[..buf.len().min(8192)];
+    if probe.contains(&0) {
+        return ok(json!({"kind": "file", "name": name, "path": path_s, "size": size}));
+    }
+    let body = match std::str::from_utf8(&buf) {
+        Ok(s) => s.to_string(),
+        Err(e) if truncated && e.error_len().is_none() => std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or("").to_string(),
+        Err(_) => return ok(json!({"kind": "file", "name": name, "path": path_s, "size": size})),
+    };
+    let lines: Vec<&str> = body.lines().collect();
+    ok(json!({"kind": "text", "name": name, "path": path_s, "size": size, "lines": lines, "truncated": truncated}))
 }
 
 async fn upload(State(app): Shared, Query(q): Query<HashMap<String, String>>, req: Request) -> Response {
