@@ -360,10 +360,12 @@ struct Sessions {
 }
 
 fn runtime(workers: usize) -> tokio::runtime::Runtime {
-    // Cap async and blocking threads so high-core hosts do not spend tens of MB on idle per-thread heaps.
+    // Cap async threads, keep blocking stacks lean, and retire idle blocking threads quickly so bursts do not starve or bloat RSS.
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(4)
+        .max_blocking_threads(16)
+        .thread_keep_alive(Duration::from_secs(5))
+        .thread_stack_size(512 * 1024)
         .enable_all()
         .build()
         .expect("a runtime")
