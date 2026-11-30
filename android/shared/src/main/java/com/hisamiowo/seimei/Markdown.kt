@@ -18,6 +18,7 @@ sealed interface Block {
     data class Para(val text: AnnotatedString) : Block
     data class Heading(val level: Int, val text: AnnotatedString) : Block
     data class Code(val text: String) : Block
+    data class Math(val tex: String, val node: MathNode) : Block
     data class Quote(val blocks: List<Block>) : Block
     data class Bullets(val ordered: Boolean, val start: Int, val items: List<List<Block>>) : Block
     data object Rule : Block
@@ -28,6 +29,9 @@ data class MdColors(val link: Color, val codeBg: Color)
 
 private val INLINE = Regex(
     "`([^`\\n]+)`" +
+        "|(?<!\\\\)\\$\\$((?:\\\\\\$|[^\\n$`])+?)(?<!\\\\)\\$\\$" +
+        "|\\\\\\(((?:[^\\\\\\n`]|\\\\[^)\\n])+?)\\\\\\)" +
+        "|(?<![\\\\$])\\$(?!\\s)((?:\\\\\\$|[^\\n$`])+?)(?<![\\s\\\\])\\$(?![0-9$])" +
         "|\\[([^\\]\\n]+)\\]\\((https?://[^\\s)]+)\\)" +
         "|(https?://[^\\s<>()]*[^\\s<>().,;:!?'\"])" +
         "|\\*\\*([^*\\n]+)\\*\\*" +
@@ -52,12 +56,15 @@ class Markdown(private val c: MdColors) {
             val g = m.groupValues
             when {
                 g[1].isNotEmpty() -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = c.codeBg, fontSize = CODE_EM)) { append(g[1]) }
-                g[2].isNotEmpty() -> link(g[3]) { inline(g[2]) }
-                g[4].isNotEmpty() -> link(g[4]) { append(g[4]) }
-                g[5].isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { inline(g[5]) }
-                g[6].isNotEmpty() -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { inline(g[6]) }
-                g[7].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[7]) }
-                g[8].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[8]) }
+                g[2].isNotEmpty() -> appendMath(parseMath(g[2], display = false))
+                g[3].isNotEmpty() -> appendMath(parseMath(g[3], display = false))
+                g[4].isNotEmpty() -> appendMath(parseMath(g[4], display = false))
+                g[5].isNotEmpty() -> link(g[6]) { inline(g[5]) }
+                g[7].isNotEmpty() -> link(g[7]) { append(g[7]) }
+                g[8].isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { inline(g[8]) }
+                g[9].isNotEmpty() -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { inline(g[9]) }
+                g[10].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[10]) }
+                g[11].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[11]) }
             }
         }
         append(src.substring(at))
@@ -77,10 +84,23 @@ class Markdown(private val c: MdColors) {
         }
     }
 
+    private fun isMathBlock(line: String): Boolean {
+        val t = line.trim()
+        if (t.startsWith("$$")) {
+            val rest = t.substring(2)
+            return "$$" !in rest || (rest.endsWith("$$") && rest.indexOf("$$") == rest.length - 2 && rest.length > 2)
+        }
+        if (t.startsWith("\\[")) {
+            val rest = t.substring(2)
+            return "\\]" !in rest || (rest.endsWith("\\]") && rest.indexOf("\\]") == rest.length - 2 && rest.length > 2)
+        }
+        return false
+    }
+
     private fun indent(l: String) = l.length - l.trimStart().length
     private fun isTable(ls: List<String>, i: Int) = '|' in ls[i] && i + 1 < ls.size && TABLE_SEP.matches(ls[i + 1])
-    private fun startsBlock(ls: List<String>, i: Int) = FENCE.containsMatchIn(ls[i]) || HEADING.matches(ls[i]) ||
-        ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i)
+    private fun startsBlock(ls: List<String>, i: Int) = FENCE.containsMatchIn(ls[i]) || isMathBlock(ls[i]) ||
+        HEADING.matches(ls[i]) || ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i)
 
     private fun cells(row: String) =
         row.trim().removePrefix("|").removeSuffix("|").split(TABLE_SPLIT).map { inline(it.trim()) }
@@ -140,6 +160,31 @@ class Markdown(private val c: MdColors) {
                     while (i < ls.size && !ls[i].trim().startsWith(mark)) body.add(ls[i++])
                     i++
                     out.add(Block.Code(body.joinToString("\n")))
+                }
+                isMathBlock(line) -> {
+                    val t = line.trim()
+                    val close = if (t.startsWith("$$")) "$$" else "\\]"
+                    val rest = t.substring(2).trim()
+                    val tex = if (rest.endsWith(close) && rest.length > close.length) {
+                        i++
+                        rest.dropLast(close.length).trim()
+                    } else {
+                        val body = ArrayList<String>()
+                        if (rest.isNotEmpty()) body.add(rest)
+                        i++
+                        while (i < ls.size) {
+                            val cur = ls[i].trim()
+                            if (cur.endsWith(close)) {
+                                val head = cur.dropLast(close.length).trim()
+                                if (head.isNotEmpty()) body.add(head)
+                                i++
+                                break
+                            }
+                            body.add(ls[i++])
+                        }
+                        body.joinToString("\n")
+                    }
+                    out.add(Block.Math(tex, parseMath(tex, display = true)))
                 }
                 heading != null -> {
                     out.add(Block.Heading(heading.groupValues[1].length, inline(heading.groupValues[2])))

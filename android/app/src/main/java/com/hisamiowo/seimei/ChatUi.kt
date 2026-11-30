@@ -668,6 +668,7 @@ fun Blocks(blocks: List<Block>, size: Int, color: Color) {
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest)
                     .sideScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp),
             )
+            is Block.Math -> MathBlock(b.node, size, color)
             is Block.Quote -> Row(Modifier.padding(start = 2.dp)) {
                 Box(Modifier.width(2.dp).heightIn(min = 20.dp).background(MaterialTheme.colorScheme.outline))
                 Spacer(Modifier.width(12.dp))

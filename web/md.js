@@ -1,6 +1,8 @@
 // Small Markdown renderer for seimei's replies.
 // Everything is escaped first; only the tags built here can appear, so raw HTML in a reply never runs.
 
+import { renderMath } from './math.js';
+
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ESC[c]);
 
@@ -11,6 +13,10 @@ function inline(src) {
   const put = (html) => `\u0000${slots.push(html) - 1}\u0000`;
   // NUL marks the slots, so the text itself may hold none.
   let s = src.replace(/\u0000/g, '').replace(/`([^`\n]+)`/g, (_, c) => put(`<code>${esc(c)}</code>`));
+  // Inline math runs before links and emphasis so `_` and `*` inside TeX stay intact.
+  s = s.replace(/(?<!\\)\$\$((?:\\\$|[^\n$])+?)(?<!\\)\$\$/g, (_, m) => put(renderMath(m, false)));
+  s = s.replace(/\\\(((?:[^\\\n]|\\[^)\n])+?)\\\)/g, (_, m) => put(renderMath(m, false)));
+  s = s.replace(/(?<![\\$])\$(?!\s)((?:\\\$|[^\n$])+?)(?<![\s\\])\$(?![0-9$])/g, (_, m) => put(renderMath(m, false)));
   s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => put(link(u, esc(t))));
   s = s.replace(/https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"]/g, (u) => put(link(u, esc(u))));
   s = esc(s)
@@ -25,13 +31,25 @@ function inline(src) {
 }
 
 const FENCE = /^\s*(```|~~~)/;
+const isMathBlock = (line) => {
+  const t = line.trim();
+  if (t.startsWith('$$')) {
+    const rest = t.slice(2);
+    return !rest.includes('$$') || (rest.endsWith('$$') && rest.indexOf('$$') === rest.length - 2 && rest.length > 2);
+  }
+  if (t.startsWith('\\[')) {
+    const rest = t.slice(2);
+    return !rest.includes('\\]') || (rest.endsWith('\\]') && rest.indexOf('\\]') === rest.length - 2 && rest.length > 2);
+  }
+  return false;
+};
 const ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const indent = (l) => l.match(/^\s*/)[0].length;
 const isTable = (lines, i) => lines[i].includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]);
 const startsBlock = (lines, i) =>
-  FENCE.test(lines[i]) || /^#{1,6}\s/.test(lines[i]) || lines[i].startsWith('>') ||
+  FENCE.test(lines[i]) || isMathBlock(lines[i]) || /^#{1,6}\s/.test(lines[i]) || lines[i].startsWith('>') ||
   ITEM.test(lines[i]) || RULE.test(lines[i]) || isTable(lines, i);
 
 function cells(row) {
@@ -81,6 +99,27 @@ export function md(src) {
       for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) body.push(lines[i]);
       i++;
       out.push(`<pre><code>${esc(body.join('\n'))}</code></pre>`);
+    } else if (isMathBlock(line)) {
+      const t = line.trim();
+      const close = t.startsWith('$$') ? '$$' : '\\]';
+      const rest = t.slice(2).trim();
+      if (rest.endsWith(close) && rest.length > close.length) {
+        out.push(`<div class="math">${renderMath(rest.slice(0, -close.length), true)}</div>`);
+        i++;
+      } else {
+        const body = rest ? [rest] : [];
+        for (i++; i < lines.length; i++) {
+          const cur = lines[i].trim();
+          if (cur.endsWith(close)) {
+            const head = cur.slice(0, -close.length).trim();
+            if (head) body.push(head);
+            i++;
+            break;
+          }
+          body.push(lines[i]);
+        }
+        out.push(`<div class="math">${renderMath(body.join('\n'), true)}</div>`);
+      }
     } else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
       const level = Math.min(m[1].length + 2, 6);
       out.push(`<h${level}>${inline(m[2])}</h${level}>`);
