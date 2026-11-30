@@ -24,6 +24,7 @@ pub mod plugins;
 pub mod push;
 pub mod recall;
 pub mod search;
+pub mod secrets;
 pub mod sessions;
 pub mod style;
 pub mod tasks;

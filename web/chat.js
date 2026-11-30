@@ -442,6 +442,7 @@ const PEN = 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4';
 const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled by a restart', cancelled: 'Canceled' };
 const ALLOW = 'M5 12.5l4.5 4.5L19 7.5';
 const ASKS = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
+const KEY = 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01';
 
 const SUB = { desktop: 'a desktop action' };
 
@@ -482,7 +483,83 @@ function choice(o) {
   return b;
 }
 
+// A secret card: the value goes in its own POST, never in the chat; Refuse denies the card.
+function secretCard(ev) {
+  const s = ev.secret || {};
+  const card = el('div', 'wcard approval secret');
+  card.dataset.name = s.name || '';
+  const badge = el('span', 'badge');
+  badge.append(svg(KEY, 18));
+  const title = el('div', 'title');
+  title.append(el('b', null, `${ev.who} asks for a secret`), el('span', 'sub', s.name ? `saved as ${s.name}` : ''));
+  const head = el('div', 'head');
+  head.append(badge, title);
+  const body = el('div', 'body task');
+  body.append(el('b', null, s.label || ''), el('p', null, s.reason || ''));
+  // Typed here, the value is not spoken. A new password to the browser, and the password managers' own opt-outs:
+  // none fills the seimei login into it, and none offers to save it.
+  const field = el(s.multiline ? 'textarea' : 'input', 'secret-value');
+  if (s.multiline) field.rows = 4;
+  else field.type = 'password';
+  field.autocomplete = 'new-password';
+  for (const [k, v] of [['data-1p-ignore', ''], ['data-lpignore', 'true'], ['data-bwignore', ''], ['data-form-type', 'other']]) field.setAttribute(k, v);
+  field.spellcheck = false;
+  field.setAttribute('autocapitalize', 'off');
+  field.setAttribute('aria-label', s.label || 'Secret');
+  field.placeholder = s.multiline ? 'Paste it here' : 'Type or paste it here';
+  const err = el('p', 'err');
+  err.hidden = true;
+  const box = el('div', 'secret-box');
+  // The warning sits by the field, never below a long reason's scroll.
+  if (s.replaces) box.append(el('p', 'warn', `It replaces the secret given before as ${s.name}.`));
+  box.append(field, el('small', null, 'It goes to a file your agents use by path, never to the chat'), err);
+  const foot = el('div', 'foot');
+  const refuse = el('button', 'btn tonal sl morph', 'Refuse');
+  const give = el('button', 'btn filled sl morph');
+  give.append(svg(ALLOW, 20), 'Give');
+  refuse.type = give.type = 'button';
+  give.disabled = true;
+  foot.append(el('span', 'left'), refuse, give);
+  card.append(head, body, box, foot);
+  const buttons = [refuse, give];
+  const busy = (on) => buttons.forEach((b) => { b.disabled = on || (b === give && !field.value.trim()); });
+  field.addEventListener('input', () => { err.hidden = true; busy(false); });
+  const send = async (url, body, what) => {
+    busy(true);
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (r.status === 401) return toLogin();
+      // Saved: the page lets go of it at once, so nothing is left to save when the field goes.
+      if (r.ok) field.value = '';
+      // 409: answered elsewhere, or it expired; the event stream settles the card.
+      if (r.ok || r.status === 409) return;
+      const said = await r.json().catch(() => ({}));
+      if (said.error) {
+        err.textContent = said.error;
+        err.hidden = false;
+      } else snack(`Couldn't ${what}`);
+    } catch {
+      snack(`Couldn't ${what}`);
+    }
+    busy(false);
+  };
+  give.addEventListener('click', () => field.value.trim() && send(`api/approvals/${ev.aid}/secret`, { value: field.value }, 'send it'));
+  refuse.addEventListener('click', () => send(`api/approvals/${ev.aid}`, { decision: 'deny' }, 'send your answer'));
+  // Enter gives a one-line value; a key of many lines takes its line breaks.
+  field.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !s.multiline && !e.isComposing) {
+      e.preventDefault();
+      give.click();
+    }
+  });
+  card.expires = ev.expires || 0;
+  approvals.set(ev.aid, card);
+  if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
+  return card;
+}
+
 function approvalCard(ev) {
+  if (ev.action === 'secret') return secretCard(ev);
   const perm = Array.isArray(ev.options);
   // seimei's AskUserQuestion: the options are the answers, the note writes one, Skip leaves it
   const question = ev.action === 'question';
@@ -595,7 +672,9 @@ function settle(done) {
   if (!card) return;
   const outcome = done.outcome;
   card.classList.add('settled', outcome);
-  card.querySelectorAll('.foot, .choices, textarea.note').forEach((n) => n !== card.querySelector('.foot') && n.remove());
+  // A secret field is emptied before it goes: a password field that leaves with text in it reads as a login to save.
+  card.querySelectorAll('.secret-value').forEach((f) => { f.value = ''; });
+  card.querySelectorAll('.foot, .choices, textarea.note, .secret-box').forEach((n) => n !== card.querySelector('.foot') && n.remove());
   const foot = card.querySelector('.foot');
   foot.hidden = false;
   const had = card.contains(document.activeElement);
@@ -612,6 +691,9 @@ function settle(done) {
       denied: done.by === 'chat' ? 'You answered in the chat' : 'Skipped' }[outcome] || text;
     // Answered, it is the question and its answer: no header, no warm card
     card.querySelector('.head')?.remove();
+  }
+  if (card.classList.contains('secret')) {
+    text = { approved: `Given, saved as ${card.dataset.name}`, denied: 'Refused', expired: 'No answer in time, not given' }[outcome] || text;
   }
   const left = foot.querySelector('.left');
   left.textContent = text;

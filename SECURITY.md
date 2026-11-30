@@ -16,6 +16,7 @@ These are in scope:
 - A card bypass: a tool of seimei's own that acts without the card it should raise. Each confirmed bypass becomes a test.
 - A Claude Code session of seimei's that starts without the deny rules of `deny_paths`.
 - A card that shows one thing and approves another.
+- A value given on a secret card that reaches the chat, the events, a notification, the server log or the export, or a secret file another local user can read.
 - Another local user reading seimei's state, tokens or sockets.
 - A signature check in `seimei update` that accepts a binary not signed with `contrib/minisign.pub`.
 

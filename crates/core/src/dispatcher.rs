@@ -253,6 +253,7 @@ mod tests {
             board,
             usage: usage.clone(),
             cost: Arc::new(crate::cost::Cost::new(&dir)),
+            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
             push,
             ask: false,
             offer: Default::default(),

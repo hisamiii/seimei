@@ -62,6 +62,8 @@ pub struct Tools {
     pub offer: AtomicBool,
     /// The direct voice calls that are on, for end_call.
     pub line: Arc<crate::voice::Line>,
+    /// The secrets the user gave on a card, for the secret tool.
+    pub secrets: Arc<crate::secrets::Secrets>,
 }
 
 pub fn text(t: &str, error: bool) -> Value {
@@ -435,6 +437,7 @@ impl Tools {
         match name {
             "summon" => self.summon(a).await,
             "ask" => self.ask(a).await,
+            "secret" => self.secrets.tool(a).await,
             "threads" => self.threads(a).await,
             "message" => {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };

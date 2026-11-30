@@ -60,7 +60,7 @@ Most distros leave `/dev/uinput` to root. `uaccess` needs systemd-logind or elog
 
 Screen unlock is off until you save the lock screen's password with `seimei screen-password`. `seimei screen-password --clear` removes it.
 
-The password is stored in seimei's data folder with mode 0600, and the default `deny_paths` keeps Claude Code sessions from reading it. `unlock_screen` types it without a card. So once it is saved, any session with the desktop plugin can unlock the screen while you are away. Whoever is at the machine then has your unlocked desktop, so save it only on a machine nobody else can get to.
+The password is stored in seimei's data folder with mode 0600, and seimei always denies Claude Code sessions the file, whatever `deny_paths` holds. `unlock_screen` types it without a card. So once it is saved, any session with the desktop plugin can unlock the screen while you are away. Whoever is at the machine then has your unlocked desktop, so save it only on a machine nobody else can get to.
 
 ### The browser extension
 

@@ -15,14 +15,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +55,51 @@ fun Sheet(onDismiss: () -> Unit, title: String, content: @Composable ColumnScope
             Text(title, fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Medium)
             content()
         }
+    }
+}
+
+/** Menu, then Secrets: each secret given on a card, by label and name, when and from where, with Delete. Never a value. */
+@Composable
+fun SecretsSheet(vm: Seimei, done: () -> Unit) {
+    var round by remember { mutableIntStateOf(0) }
+    val r by produceState<JSONObject?>(null, round) { value = runCatching { vm.api.get("api/secrets") }.getOrNull() }
+    var asking by remember { mutableStateOf<String?>(null) }
+    val tk = LocalTokens.current
+    Sheet(done, "Secrets") {
+        Text("An agent asks for a token, password or key on a card; the value goes to a file your agents use by path, never to the chat",
+            fontSize = 14.sp, lineHeight = 20.sp, color = tk.text3)
+        val all = r?.optJSONArray("secrets").objects()
+        if (r == null) Text("Loading…", fontSize = 14.sp, color = tk.text3)
+        else if (all.isEmpty()) Text("None yet", fontSize = 14.sp, color = tk.text3)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            for ((i, s) in all.withIndex()) {
+                Row(Modifier.fillMaxWidth().clip(segment(i, all.size)).background(tk.containerHigh).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        val name = s.str("name")
+                        Text(s.str("label").let { if (it.isEmpty()) name else "$it ($name)" }, fontSize = 15.sp, lineHeight = 20.sp,
+                            fontWeight = FontWeight.Medium, color = tk.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        val from = s.str("by").let { if (it.isEmpty()) "" else " from $it" }
+                        Text("Given ${whenText(s.optDouble("t"))}$from", fontSize = 13.sp, lineHeight = 18.sp, color = tk.text3)
+                    }
+                    TextButton({ asking = s.str("name") }) { Text("Delete") }
+                }
+            }
+        }
+    }
+    asking?.let { name ->
+        AlertDialog(
+            onDismissRequest = { asking = null },
+            title = { Text("Delete $name?") },
+            text = { Text("The file is removed. A plugin that read it keeps it until seimei restarts; revoke it at its service if it may have leaked") },
+            confirmButton = {
+                TextButton({
+                    asking = null
+                    vm.deleteSecret(name) { round++ }
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton({ asking = null }) { Text("Cancel") } },
+        )
     }
 }
 

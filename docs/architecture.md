@@ -126,7 +126,7 @@ A hit in the chat opens the chat at its message, loading earlier history until i
 
 A card holds a tool call until the user answers it on the phone or the web. Cards come from three sources.
 
-1. seimei's own tools and plugins. They cover adopting and handing over sessions, and plugin actions such as closing a window or a tab the user opened, see [security.md](security.md).
+1. seimei's own tools and plugins. They cover adopting and handing over sessions, the secret card, and plugin actions such as closing a window or a tab the user opened, see [security.md](security.md). A secret card takes its value in a POST of its own, to `/api/approvals/<id>/secret`, so the value is never in an event.
 2. Claude Code's permission prompts, `can_use_tool`, in every mode but bypass. They offer the terminal's choices: Allow, Always allow, Allow edits for this session, and Deny with a note.
 3. Plan cards, in plan mode: Go ahead or Keep planning.
 
@@ -146,7 +146,7 @@ seimei keeps its config in `~/.config/seimei/` and its state in `~/.local/share/
 | `~/.local/state/seimei/seimei.log` | the OpenRC service's log |
 | `$XDG_RUNTIME_DIR/seimei/browser.sock` | the browser connector's socket |
 
-The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness's reading never replaces another's. Its top-level `windows`, which the watch reads, are the dispatcher's harness's. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
+The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. `secrets/` holds the secrets the user gave on cards (mode 600 files in a mode 700 folder) and `secrets.json` their labels, times and devices without values. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness's reading never replaces another's. Its top-level `windows`, which the watch reads, are the dispatcher's harness's. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
 
 ## Themes
 
@@ -214,6 +214,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `permissions.rs`: Claude Code's prompts as cards, and the denied paths.
 - `audit.rs`: the audit log of every tool call.
 - `approvals.rs`: cards that wait for the user.
+- `secrets.rs`: the secret tool's card, the files it writes in `secrets/`, and the list and Delete in Settings.
 
 State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `cost.rs`, `metrics.rs`, `watches.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`.
 

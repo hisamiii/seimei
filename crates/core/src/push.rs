@@ -799,6 +799,12 @@ fn approval_note(a: &Value) -> Value {
         return json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
                       "title": format!("{who} asks you"), "body": chars(q, 300), "plain": 1});
     }
+    if a["action"] == "secret" {
+        // No aid, so no actions: a secret is typed in the open app, never in the shade, on a lock screen or the watch.
+        let label = a["secret"]["label"].as_str().unwrap_or("");
+        return json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
+                      "title": format!("{who} asks for a secret"), "body": chars(label, 120), "plain": 1});
+    }
     let target = a["target"].as_str().unwrap_or("");
     let detail = a["detail"].as_str().unwrap_or("");
     let whole = format!("{who} wants to {target}");
@@ -911,6 +917,17 @@ mod tests {
         let mut small = Data::new();
         small.insert("body".into(), json!("hi ü"));
         assert_eq!(fit(&small), "{\"body\":\"hi ü\"}".as_bytes());
+    }
+
+    #[test]
+    fn a_secret_card_is_named_but_not_answered_from_a_notification() {
+        let card = json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "secret",
+            "target": "ask you for a secret", "detail": "Home Assistant token\nfor the plugin",
+            "secret": {"name": "ha_token", "label": "Home Assistant token", "reason": "for the plugin"}});
+        let note = approval_note(&card);
+        let shown = (note["title"].as_str(), note["body"].as_str(), note["plain"].as_i64());
+        assert_eq!(shown, (Some("seimei asks for a secret"), Some("Home Assistant token"), Some(1)));
+        assert!(note.get("aid").is_none() && note.get("perm").is_none(), "{note}");
     }
 
     #[test]

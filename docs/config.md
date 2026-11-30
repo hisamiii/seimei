@@ -27,7 +27,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | `[sessions]` | `terminal` | see below | the terminal a session opens in for the user |
 | `[approvals]` | `dispatcher` | `default` | the dispatcher's permission mode |
 | | `shikigami` | `default` | the permission mode and ceiling for shikigami |
-| | `deny_paths` | seimei's secrets | paths no agent may read or edit |
+| | `deny_paths` | `[]` | paths no agent may read or edit, besides seimei's own secrets |
 | `[plugins]` | `enabled` | `[]` | the plugins to load |
 | `[workers]` | `harness` | `claude` | default shikigami harness when summon names none |
 | `[agents.<name>]` | `command`, `args`, `env` | none | an ACP agent a shikigami can run on |
@@ -94,7 +94,7 @@ Notes on the keys:
 - `context` takes 200k, 256k, 400k or 1m. For a Pro plan, `seimei setup` writes sonnet and 200k.
 - `[sessions] terminal` opens a session the user takes over, as with "Open on server". It is a command line such as `foot -D {cwd} --title {title}`, and the session's command follows it. The default is `$TERMINAL`'s, else the first one installed of kitty, foot, alacritty, ghostty, wezterm, gnome-terminal, konsole and xfce4-terminal.
 - `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes).
-- `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. The default is seimei's own secrets, which [security.md](security.md) lists. Claude Code sessions get them as Read and Edit deny rules.
+- `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. seimei's own secrets, which [security.md](security.md) lists, are always denied, and the list adds to them. Claude Code sessions get them all as Read and Edit deny rules.
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
 - An `[agents.<name>]` agent is picked with summon's `harness = "acp:<name>"`. It keeps its own login and model.
 - Without the OpenRouter key in `key_file` the mic is not shown, see [asr.md](asr.md). `vocab_max` stays at 100 because MAI got worse with 150.
