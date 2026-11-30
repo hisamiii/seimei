@@ -93,6 +93,19 @@ class ChatTest {
         assertEquals(0, c.waiting)
     }
 
+    @Test fun secretCardCarriesWhatItAsksFor() {
+        val c = Chat(utc)
+        val secret = JSONObject().put("name", "ha_token").put("label", "Home Assistant token").put("reason", "for the plugin")
+            .put("multiline", false).put("replaces", true)
+        c.add(ev("approval", kv = arrayOf("aid" to "s1", "who" to "seimei", "action" to "secret", "target" to "ask you for a secret",
+            "detail" to "Home Assistant token", "expires" to 1e10, "secret" to secret)))
+        c.add(ev("approval", kv = arrayOf("aid" to "s2", "who" to "seimei", "action" to "desktop", "target" to "x", "detail" to "d", "expires" to 1e10)))
+        val (s1, s2) = c.items.filterIsInstance<Item.Approval>()
+        assertEquals(Secret("ha_token", "Home Assistant token", "for the plugin", false, true), s1.secret)
+        assertNull(s2.secret)
+        assertEquals(2, c.waiting)
+    }
+
     @Test fun settledCardHasNoFollowUp() {
         val c = Chat(utc)
         val t = 1_800_000_000.0

@@ -35,11 +35,13 @@ sealed interface Item {
         val settled: String? = null,
     ) : Item
     /** A card: Approve/Deny from seimei's own tools and plugins, or (with options) a permission prompt of the agent's.
-     * expires is 0 for a shikigami's permission card, which waits. done is the approval_done event once settled. */
+     * expires is 0 for a shikigami's permission card, which waits. done is the approval_done event once settled.
+     * secret is set on a secret card, whose value goes in its own POST. */
     data class Approval(
         override val key: String, val aid: String, val who: String, val action: String, val target: String,
         val detail: String, val expires: Double, val outcome: String?,
         val options: List<Opt> = emptyList(), val sub: String = "", val subagent: Boolean = false, val done: Done? = null,
+        val secret: Secret? = null,
     ) : Item
     /** w and h: the picture's size from the server (0 when unknown), so its space is kept before it loads.
      * from and worker: the shikigami or session that showed it, empty for seimei's own. */
@@ -52,6 +54,9 @@ sealed interface Item {
 
 /** One choice on a permission card: kind once, rule, dir, mode or deny; a rule option carries its rule and where. */
 data class Opt(val id: String, val label: String, val kind: String, val rule: String, val where: String, val broad: Boolean)
+
+/** What a secret card asks for: the file name it is saved as, what it is and why; replaces when that name has a value. */
+data class Secret(val name: String, val label: String, val reason: String, val multiline: Boolean, val replaces: Boolean)
 
 /** How a card was settled: what was picked (a rule), the note sent with a deny, "chat" when a message settled it. */
 data class Done(val outcome: String, val chosen: String, val note: String, val by: String)
@@ -383,7 +388,9 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
                     ev.optJSONArray("options")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) }.map { o ->
                         Opt(o.str("id"), o.str("label"), o.str("kind"), o.str("rule"), o.str("where").ifEmpty { o.str("sub") }, o.optBoolean("broad")) } }
                         ?: emptyList(),
-                    ev.str("sub"), ev.optBoolean("subagent"), outcomes[aid]))
+                    ev.str("sub"), ev.optBoolean("subagent"), outcomes[aid],
+                    ev.optJSONObject("secret")?.let { s ->
+                        Secret(s.str("name"), s.str("label"), s.str("reason"), s.optBoolean("multiline"), s.optBoolean("replaces")) }))
                 card = aid to (doneAt[aid] ?: 0.0)
             }
             "rate_limit" -> put(Item.Note(key, limitText(ev), if (ev.str("status") == "rejected") "error" else "warn"))

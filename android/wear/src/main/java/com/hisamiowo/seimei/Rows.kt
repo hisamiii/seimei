@@ -193,23 +193,28 @@ fun Bubble(text: String, dim: Boolean = false, failed: Boolean = false, onClick:
     }
 }
 
-/** A card the user answers: what wants to happen, the command, Deny and Allow. A settled one says how it went. */
+/** A card the user answers: what wants to happen, the command, Deny and Allow. A settled one says how it went.
+ * A secret card is only named here: its value is typed on the phone or the web, never on the watch. */
 @Composable
 fun ApprovalCard(a: Item.Approval, vm: Model) {
     val t = LocalT.current
     var sent by remember(a.aid) { mutableStateOf<Boolean?>(null) }
     val open = a.outcome == null && sent == null
-    val title = "${a.who.ifEmpty { "seimei" }} wants to ${a.target.ifEmpty { a.action }}"
+    val secret = a.secret
+    val title = if (secret != null) "${a.who.ifEmpty { "seimei" }} asks for a secret: ${secret.label}"
+        else "${a.who.ifEmpty { "seimei" }} wants to ${a.target.ifEmpty { a.action }}"
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(t.container)
             .let { if (open) it.border(1.5.dp, t.primary, RoundedCornerShape(16.dp)) else it }.padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         T(title, Modifier.padding(horizontal = 2.dp), BODY, if (open) t.text else t.text2, FontWeight.SemiBold, 4, BODY_LH)
-        if (a.detail.isNotEmpty()) Text(a.detail.take(400), color = if (open) t.text else t.text2, fontSize = SMALL0, lineHeight = 14.sp,
+        if (a.detail.isNotEmpty() && secret == null) Text(a.detail.take(400), color = if (open) t.text else t.text2, fontSize = SMALL0, lineHeight = 14.sp,
             fontFamily = FontFamily.Monospace, maxLines = 6,
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surface).padding(horizontal = 6.dp, vertical = 3.dp))
-        if (open) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (open && secret != null) {
+            T("Give it on your phone or the web", Modifier.padding(horizontal = 2.dp), SMALL, t.text3, FontWeight.Medium, 2)
+        } else if (open) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Pill("Deny", t.tonal, t.onTonal, Modifier.weight(1f)) {
                 sent = false
                 vm.decide(a, false) { sent = null }
@@ -221,8 +226,8 @@ fun ApprovalCard(a: Item.Approval, vm: Model) {
         } else {
             val outcome = a.outcome ?: if (sent == true) "approved" else "denied"
             val word = when (outcome) {
-                "approved" -> "Allowed"
-                "denied" -> "Denied"
+                "approved" -> if (secret != null) "Given" else "Allowed"
+                "denied" -> if (secret != null) "Refused" else "Denied"
                 "expired" -> "Expired"
                 else -> "Canceled"
             }

@@ -32,11 +32,13 @@ pub struct Approvals {
     waiting: Mutex<HashMap<String, oneshot::Sender<Reply>>>,
     /// Open permission cards: id to the shikigami's id, or None for seimei's own.
     open: Mutex<HashMap<String, Option<String>>>,
+    /// How long hold waits for the user: WAIT, or less in a test.
+    pub wait: Mutex<Duration>,
 }
 
 impl Approvals {
     pub fn new(events: Arc<EventLog>) -> Approvals {
-        Approvals { events, waiting: Mutex::default(), open: Mutex::default() }
+        Approvals { events, waiting: Mutex::default(), open: Mutex::default(), wait: Mutex::new(WAIT) }
     }
 
     /// Cards left open by a restart: their tool calls died with the old sessions.
@@ -74,7 +76,8 @@ impl Approvals {
 
     /// Show an Approve/Deny card and wait for the user: approved, denied or expired.
     pub async fn hold(&self, what: Value, who: &str, worker: Option<&str>) -> &'static str {
-        self.card(what, who, worker, Some(WAIT), None).await.outcome
+        let wait = *self.wait.lock().unwrap();
+        self.card(what, who, worker, Some(wait), None).await.outcome
     }
 
     /// Show a card and wait for the user.
@@ -88,7 +91,19 @@ impl Approvals {
         wait: Option<Duration>,
         remind: Option<Duration>,
     ) -> Answer {
-        let aid = hex(&random_bytes(4));
+        self.card_as(new_id(), what, who, worker, wait, remind).await
+    }
+
+    /// `card` under an id the caller made with new_id: a secret card's value is posted for that id.
+    pub async fn card_as(
+        &self,
+        aid: String,
+        what: Value,
+        who: &str,
+        worker: Option<&str>,
+        wait: Option<Duration>,
+        remind: Option<Duration>,
+    ) -> Answer {
         let (tx, mut rx) = oneshot::channel();
         self.waiting.lock().unwrap().insert(aid.clone(), tx);
         // Permission cards (with options) of seimei itself settle on a chat message.
@@ -133,6 +148,11 @@ impl Approvals {
         drop(guard);
         answer
     }
+}
+
+/// A new card id.
+pub fn new_id() -> String {
+    hex(&random_bytes(4))
 }
 
 /// Closes a card: forgets it and records how it ended (cancelled unless an answer was set).

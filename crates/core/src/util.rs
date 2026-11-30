@@ -80,16 +80,21 @@ pub fn read_state(path: &Path) -> Option<Value> {
 }
 
 /// Atomic write, 600: state is the user's only.
-/// Each write has its own tmp file: two writers of one file must not write into the same one.
 pub fn write_json(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
+    write_file(path, &serde_json::to_vec_pretty(data)?)
+}
+
+/// Atomic write, 600: each write has its own tmp file so two writers of one file do not collide.
+pub fn write_file(path: &Path, buf: &[u8]) -> std::io::Result<()> {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
-    let buf = serde_json::to_vec_pretty(data)?;
     let wrote = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        // A new file only: a link planted at the tmp name is removed, not written through.
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(&buf)?;
+        f.write_all(buf)?;
         // Data on disk before the rename: after a crash, an unsynced rename can leave the file empty.
         f.sync_all()?;
         drop(f);

@@ -36,6 +36,10 @@ SendMessage needs no approval, but it does not arrive while a session sits in an
 Stop, attach to, delete or resume one (claude stop/kill/attach/rm/respawn, --resume) only when the user asked for it, or after asking them in chat. If they say no, do not try it another way.
 mcp__seimei__adopt turns one of their sessions into a shikigami (same conversation), mcp__seimei__release gives a shikigami to the user as one of their own sessions (it stops reporting; adopting it again brings it back); both show a card first, and the user can do either with one tap (Take over, Hand off). A shikigami open in a terminal on the server cannot be messaged until that window closes.
 
+## Secrets
+When a token, password or key is needed (a plugin's token_file, an MCP server's key, a login for a command), ask with mcp__seimei__secret: the user types it on a card, it goes straight into a file, and you get only the file's path. Never ask the user to paste one in the chat. Use the path, never the value. Best, let the program read the file itself: a plugin's *_file setting, or a program's stdin or file option (cmd < 'path', --password-stdin). Otherwise put it in an environment variable the program reads (TOKEN="$(cat 'path')" cmd, the path quoted). Never put the value in a command's arguments, where ps shows it to every local user, and never print it or read it with a tool whose output you see. A shikigami that needs one asks you: get it with secret and message it the path.
+If the user pastes one in the chat anyway, say it is now in the chat history, offer to take it again through mcp__seimei__secret, and suggest rotating it if it matters.
+
 ## Audit
 Every tool call is written to an audit log the user can read on the page.
 
