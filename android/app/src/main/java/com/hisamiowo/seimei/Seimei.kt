@@ -32,6 +32,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -798,14 +800,23 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
+    private val olderLock = Mutex()
+
     fun loadOlder() {
         if (loadingOlder || !hasOlder) return
-        loadingOlder = true
-        viewModelScope.launch { older(200) }
+        viewModelScope.launch {
+            if (!olderLock.tryLock()) return@launch
+            try {
+                olderPage(200)
+            } finally {
+                olderLock.unlock()
+            }
+        }
     }
 
-    /** Up to `limit` more of the chat, from before its first event. */
-    private suspend fun older(limit: Int) {
+    /** Up to `limit` more of the chat, from before its first event. Caller holds `olderLock`. */
+    private suspend fun olderPage(limit: Int) {
+        if (!hasOlder) return
         loadingOlder = true
         try {
             val evs = api.get("api/history?before=$firstId&limit=$limit").getJSONArray("events")
@@ -1382,7 +1393,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             return
         }
         // The exact time, so the next page starts right after the last hit.
-        val before = if (more) searchHits.lastOrNull()?.let { java.math.BigDecimal(it.optDouble("t")).toPlainString() } else null
+        val before = if (more) searchHits.lastOrNull()?.let { java.math.BigDecimal.valueOf(it.optDouble("t")).toPlainString() } else null
         viewModelScope.launch {
             try {
                 val r = api.get("api/search?q=" + java.net.URLEncoder.encode(q, "UTF-8") + (before?.let { "&before=$it" } ?: ""))
@@ -1404,10 +1415,12 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             "worker" -> openWorker(h.str("log"))
             else -> viewModelScope.launch {
                 val id = h.optLong("id")
-                while (hasOlder && firstId > id) {
-                    val was = firstId
-                    older(minOf(firstId - id + 20, 1000L).toInt())
-                    if (firstId == was) break
+                olderLock.withLock {
+                    while (hasOlder && firstId > id) {
+                        val was = firstId
+                        olderPage(minOf(firstId - id + 20, 1000L).toInt())
+                        if (firstId == was) break
+                    }
                 }
                 show("chat")
                 showLane(if (h.str("lane") == "t") "t" else "c", "e$id")
