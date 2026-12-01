@@ -1,6 +1,6 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
 import { md } from './md.js';
-import { $, S, hooks, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
+import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
@@ -491,7 +491,7 @@ function secretCard(ev) {
   const badge = el('span', 'badge');
   badge.append(svg(KEY, 18));
   const title = el('div', 'title');
-  title.append(el('b', null, `${ev.who} asks for a secret`), el('span', 'sub', s.name ? `saved as ${s.name}` : ''));
+  title.append(el('b', null, `${whoName(ev.who)} asks for a secret`), el('span', 'sub', s.name ? `saved as ${s.name}` : ''));
   const head = el('div', 'head');
   head.append(badge, title);
   const body = el('div', 'body task');
@@ -575,7 +575,8 @@ function approvalCard(ev) {
   badge.append(svg(ev.action === 'plan' ? PLAN : question ? ASKS : LOCK, 18));
   const head = el('div', 'head');
   const title = el('div', 'title');
-  const who = ev.subagent ? `${ev.who}'s subagent` : ev.who;
+  const actor = whoName(ev.who);
+  const who = ev.subagent ? `${actor}'s subagent` : actor;
   title.append(el('b', null, question ? `${who} asks you` : `${who} wants to ${ev.target}`));
   // The subtitle names what it touches, not the title again: the session a command names, the file an edit writes.
   const sub = approvalSub(ev);
@@ -647,7 +648,7 @@ function approvalCard(ev) {
     pen.addEventListener('click', () => {
       const field = el('textarea', 'note');
       field.rows = 2;
-      field.placeholder = question ? `Answer ${ev.who}` : `Note for ${ev.who}`;
+      field.placeholder = question ? `Answer ${actor}` : `Note for ${actor}`;
       const cancel = el('button', 'btn text sl', 'Cancel');
       const send = el('button', 'btn filled sl', question ? 'Answer' : ev.action === 'plan' ? 'Keep planning' : 'Deny with note');
       cancel.type = send.type = 'button';
@@ -1080,7 +1081,7 @@ export class Renderer {
       // Sent from a side thread: the thread's name above the message, one tap from it
       if (ev.type === 'user' && ev.thread) this.put(threadLine(ev));
       // In a side thread: what seimei wrote to it, over its message
-      if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from));
+      if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
       const node = this.put(message(ev));
       if (ev.type === 'assistant' && ev.id != null) this.byId.set(String(ev.id), { type: 'assistant', node });
       if (ev.type === 'user' && ev.voice) this.spoken.add(ev.id);
@@ -1129,7 +1130,7 @@ export class Renderer {
     else if (ev.type === 'image') this.put(shown(ev));
     else if (ev.type === 'file') this.put(sentFile(ev));
     else if (ev.type === 'approval') {
-      replyable(this.put(approvalCard(ev)), ev, `${ev.who} wants to ${ev.target}`);
+      replyable(this.put(approvalCard(ev)), ev, `${whoName(ev.who)} wants to ${ev.target}`);
       this.card = { aid: ev.aid, done: outcomes.get(ev.aid)?.t ?? null };
     }
     else if (ev.type === 'rate_limit') this.put(el('div', `note ${ev.status === 'rejected' ? 'error' : 'warn'}`, limitText(ev)));
@@ -1264,8 +1265,8 @@ export function addEvent(ev) {
 
 // The line the live region reads for an event: a card that arrives, a reply, a card that settles
 function spoken(ev) {
-  if (ev.type === 'assistant') return 'seimei replied';
-  if (ev.type === 'approval') return `${ev.who || 'seimei'} wants to ${ev.target || ev.action}`;
+  if (ev.type === 'assistant') return `${brand()} replied`;
+  if (ev.type === 'approval') return `${whoName(ev.who)} wants to ${ev.target || ev.action}`;
   if (ev.type === 'approval_done') return approvals.get(ev.aid)?.querySelector('.foot .left')?.textContent || '';
   if (ev.type === 'worker' && ev.event === 'asking') return `${ev.name} asks: ${oneSentence(ev.text || '')}`;
   if (ev.type === 'worker' && ev.event === 'done') return `${ev.name} finished`;

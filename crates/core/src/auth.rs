@@ -61,6 +61,7 @@ pub struct Auth {
     path: PathBuf,
     pub origin: String,
     pub rp_id: String,
+    pub brand: String,
     pub secure: bool,
     pub cookie: &'static str,
     webauthn: Option<Webauthn>,
@@ -275,16 +276,22 @@ impl Inner {
 
 impl Auth {
     pub fn new(state_dir: &std::path::Path, origin: &str) -> Auth {
+        Self::with_brand(state_dir, origin, crate::brand::DEFAULT)
+    }
+
+    pub fn with_brand(state_dir: &std::path::Path, origin: &str, brand: &str) -> Auth {
+        let brand = crate::brand::normalize(Some(brand));
         let url = Url::parse(origin).ok();
         let rp_id = url.as_ref().and_then(|u| u.host_str()).unwrap_or("localhost").to_string();
         let webauthn = url
             .as_ref()
-            .and_then(|u| WebauthnBuilder::new(&rp_id, u).ok()?.rp_name("seimei").allow_any_port(true).build().ok());
+            .and_then(|u| WebauthnBuilder::new(&rp_id, u).ok()?.rp_name(&brand).allow_any_port(true).build().ok());
         let secure = origin.starts_with("https://");
         let a = Auth {
             path: state_dir.join("auth.json"),
             origin: origin.into(),
             rp_id,
+            brand,
             secure,
             cookie: if secure { "__Host-seimei" } else { "seimei" },
             webauthn,
@@ -363,9 +370,10 @@ impl Auth {
             g.alarm(
                 "Login data was forged",
                 &format!(
-                    "Something on the server wrote {} into auth.json without logging in. seimei refused them. If it \
-                     was not you, run `seimei lockdown` and check what your agents ran.",
-                    what.join(", ")
+                    "Something on the server wrote {} into auth.json without logging in. {} refused them. If it was \
+                     not you, run `seimei lockdown` and check what your agents ran.",
+                    what.join(", "),
+                    self.brand
                 ),
             );
         }
@@ -377,7 +385,7 @@ impl Auth {
         }
         if now_ids.password != known.password {
             g.alarm(
-                "seimei's password was changed on the server",
+                &format!("{}'s password was changed on the server", self.brand),
                 "If you did not run `seimei passwd`, run `seimei lockdown`.",
             );
         }

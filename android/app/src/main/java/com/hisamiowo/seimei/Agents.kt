@@ -561,12 +561,12 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     else pg.row.str("kind") in setOf("interactive", "background")
                 // A thread's Send: once it has said something, while it is not a shikigami
                 if (thread && !draft && pg.row.str("shikigami").isEmpty() && pg.items.any { it is Item.Msg && it.role == "assistant" })
-                    FilledTonalButton({ sending = true }, Modifier.height(40.dp).semantics { contentDescription = "Send to seimei" },
+                    FilledTonalButton({ sending = true }, Modifier.height(40.dp).semantics { contentDescription = "Send to ${vm.brand}" },
                         contentPadding = PaddingValues(horizontal = 16.dp)) {
                         Text("Send", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                     }
                 if (!thread && canHand) FilledTonalButton({ vm.handoff(pg) }, Modifier.height(40.dp).padding(end = 0.dp)
-                    .semantics { contentDescription = if (pg.kind == "worker") "Take over ${a.name}" else "Hand ${a.name} off to seimei" },
+                    .semantics { contentDescription = if (pg.kind == "worker") "Take over ${a.name}" else "Hand ${a.name} off to ${vm.brand}" },
                     contentPadding = PaddingValues(horizontal = 16.dp)) {
                     Text(if (pg.kind == "worker") "Take over" else "Hand off", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                 }
@@ -956,7 +956,7 @@ fun Details(vm: Seimei, pg: Page) {
             if (pg.kind == "worker") Fact("Started", atTime(r.optDouble("created")).replace(Regex("^at "), "today at ").cap())
             else Fact("Last active", atTime(r.optDouble("active")).replace(Regex("^at "), "today at ").cap())
             // What its run took (metrics.rs), once the server has priced it.
-            if (pg.kind == "worker") pg.metrics?.let { m -> for ((k, v) in metricFacts(m)) Fact(k, v) }
+            if (pg.kind == "worker") pg.metrics?.let { m -> for ((k, v) in metricFacts(m, vm.brand)) Fact(k, v) }
         }
         val state = r.str("state")
         if (pg.kind == "worker" && state != "laptop" && state != "released" && r.optBoolean("started", true)) {
@@ -1004,7 +1004,7 @@ fun Details(vm: Seimei, pg: Page) {
             Text(if (agent.archived) "Unarchive" else "Archive")
         }
         if (pg.kind == "worker" && r.str("task").isNotEmpty()) TaskRow(r.str("task"), r.optJSONObject("now"))
-        if (pg.kind == "session") Text(if (pg.via == "seimei") "seimei passes messages on with SendMessage: this terminal can't be typed into."
+        if (pg.kind == "session") Text(if (pg.via == "seimei") "${vm.brand} passes messages on with SendMessage: this terminal can't be typed into."
             else if (pg.via == "job") "Messages go to its background job as your replies, as in the agent view."
             else pg.reach ?: "Typed into its terminal on the server",
             style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)

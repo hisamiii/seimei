@@ -1,5 +1,5 @@
 // The Search page (api/search): what was said in the chat, the side threads and the shikigami, newest first; a hit opens where it was said.
-import { $, el, svg, clock, dayKey, dayLabel, getJSON, finePointer } from './util.js';
+import { $, brand, el, svg, clock, dayKey, dayLabel, getJSON, finePointer } from './util.js';
 import { nav } from './drawer.js';
 import { THR } from './threads.js';
 import { openAt } from './agents.js';
@@ -66,7 +66,7 @@ function place(h) {
   if (h.in === 'chat') {
     const g = el('i', 'glyph g22');
     g.setAttribute('aria-hidden', 'true');
-    return { icon: g, name: 'seimei', tag: h.lane === 't' ? 'Trajectory' : '' };
+    return { icon: g, name: brand(), tag: h.lane === 't' ? 'Trajectory' : '' };
   }
   return { icon: svg(h.in === 'thread' ? THR : BOT, 20), name: h.name, tag: h.in === 'thread' ? 'Side thread' : 'Shikigami' };
 }
@@ -121,7 +121,7 @@ function draw() {
   if (!hits.length) {
     const empty = el('div', 'empty');
     if (query) empty.append(el('b', null, 'No matches'), el('span', null, 'Every word has to be in the message'));
-    else empty.append(el('b', null, 'Search your history'), el('span', null, 'What you, seimei, the side threads and the shikigami said'));
+    else empty.append(el('b', null, 'Search your history'), el('span', null, `What you, ${brand()}, the side threads and the shikigami said`));
     parts.push(empty);
   }
   list.replaceChildren(...parts);

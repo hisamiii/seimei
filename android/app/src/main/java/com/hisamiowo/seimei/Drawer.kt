@@ -162,7 +162,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
     ModalDrawerSheet(drawerContainerColor = cs.surfaceContainer, drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
             val n = vm.unread
-            Item("seimei", { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
+            Item(vm.brand, { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
                 on = tab == "chat", trail = if (n > 0) ({ Text(if (n > 99) "99+" else "$n", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
                 vm.show("chat")
             }
@@ -271,7 +271,7 @@ fun WatchesTab(vm: Seimei) {
     var menu by remember { mutableStateOf<JSONObject?>(null) }
     val scroll = rememberScrollState()
     LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
-    if (vm.watches.isEmpty()) return Empty("No watches", "Timers and what seimei waits for show here")
+    if (vm.watches.isEmpty()) return Empty("No watches", "Timers and what ${vm.brand} waits for show here")
     Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
         for ((g, title) in WATCH_GROUPS) {
             val rows = vm.watches.filter { it.str("group") == g }
@@ -290,7 +290,7 @@ fun WatchesTab(vm: Seimei) {
                 Spacer(Modifier.width(16.dp))
                 Column {
                     Text("Remove", fontSize = 16.sp)
-                    Text("seimei hears that you removed it", fontSize = 13.sp, color = LocalExtra.current.text3)
+                    Text("${vm.brand} hears that you removed it", fontSize = 13.sp, color = LocalExtra.current.text3)
                 }
             }
         }
@@ -394,7 +394,7 @@ fun SettingsTab(vm: Seimei) {
     val cs = MaterialTheme.colorScheme
     val rows = buildList<Triple<String, ImageVector, () -> Unit>> {
         val r = vm.release
-        add(Triple(if (r != null) "Update to ${r.version}" else "About seimei", Icons.info) { vm.about = true; vm.checkUpdate() })
+        add(Triple(if (r != null) "Update to ${r.version}" else "About ${vm.brand}", Icons.info) { vm.about = true; vm.checkUpdate() })
         if (Delivery.available) add(Triple("Notifications", Icons.bell) { vm.pushTest = null; notifications = true })
         add(Triple("Theme", Icons.palette) { themes = true })
         add(Triple("Activity log", Icons.shield) { audit = true })

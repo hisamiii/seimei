@@ -120,7 +120,7 @@ fun Drawer(vm: Model) {
 
     Screen(top = 34.dp) {
         item("seimei") {
-            ListRow("seimei", bg = t.primaryContainer, color = t.onPrimaryContainer, lead = { Glyph(20.dp) }) { vm.go(Screen.Home) }
+            ListRow(vm.brand, bg = t.primaryContainer, color = t.onPrimaryContainer, lead = { Glyph(20.dp) }) { vm.go(Screen.Home) }
         }
         item("r1") { Rule() }
         item("h-threads") { Head("Side threads", Screen.Threads) }
@@ -347,7 +347,7 @@ fun Usage(vm: Model) {
             }
         }
         if (today != null && today.length() > 0) {
-            item("h-today") { Label("Today in seimei", t.text2, Modifier.padding(top = 4.dp)) }
+            item("h-today") { Label("Today in ${vm.brand}", t.text2, Modifier.padding(top = 4.dp)) }
             val rows = today.keys().asSequence().map { it to today.getJSONObject(it) }.sortedByDescending { it.second.optLong("output") }.toList()
             itemsIndexed(rows, key = { _, r -> "s" + r.first }) { i, (name, s) ->
                 val turns = s.optInt("turns")

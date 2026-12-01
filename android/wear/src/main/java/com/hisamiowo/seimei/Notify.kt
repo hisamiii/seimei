@@ -86,8 +86,9 @@ object Notify {
         val open = PendingIntent.getActivity(ctx, tag.hashCode(), Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val body = d["body"].orEmpty()
+        val title = d["title"].orEmpty().ifEmpty { Prefs(ctx).brand }
         val n = Notification.Builder(ctx, kind).setSmallIcon(R.drawable.ic_notify).setColor(accent(ctx))
-            .setContentTitle(d["title"].orEmpty()).setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
+            .setContentTitle(title).setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
             .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(d["alert"] != "1")
             .setCategory(if (tag == "reply") Notification.CATEGORY_MESSAGE else Notification.CATEGORY_REMINDER)
         d["group"]?.let { n.setGroup(it) }
@@ -150,5 +151,5 @@ class Decide : BroadcastReceiver() {
     }
 
     private fun again(ctx: Context, aid: String) = Notify.show(ctx, mapOf("kind" to "approval", "tag" to "approval:$aid",
-        "title" to "Couldn't send your answer", "body" to "Tap to answer in seimei", "test" to "1"))
+        "title" to "Couldn't send your answer", "body" to "Tap to answer in ${Prefs(ctx).brand}", "test" to "1"))
 }

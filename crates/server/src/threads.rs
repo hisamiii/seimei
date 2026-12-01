@@ -58,7 +58,7 @@ pub async fn start(State(app): Shared, bytes: Bytes) -> Response {
                 _ => seimei_core::dispatcher::quoted(&ev).0,
             };
             if quoted.is_empty() {
-                return text(StatusCode::BAD_REQUEST, "not a message of seimei's");
+                return text(StatusCode::BAD_REQUEST, &format!("not a message of {}'s", app.brand));
             }
             Some(Quote { id, text: quoted })
         }
@@ -257,8 +257,8 @@ fn gallery_items(app: &super::App) -> Vec<Value> {
         }
         let from = match (ev["type"].as_str(), ev["from"].as_str()) {
             (Some("user"), _) => "you",
+            (_, Some("seimei") | None) => app.brand.as_str(),
             (_, Some(f)) => f,
-            _ => "seimei",
         };
         let base = json!({"event": ev["id"], "t": ev["t"], "from": from, "caption": ev["caption"]});
         let mut add = |extra: Value| {

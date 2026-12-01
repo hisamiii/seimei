@@ -1,5 +1,5 @@
 // The drawer's quieter pages: the armed watch rules, and every picture and file shown or sent in the chat.
-import { $, S, hooks, el, svg, ago, clock, dayKey, dayLabel, getJSON, snack, view } from './util.js';
+import { $, S, hooks, brand, el, svg, ago, clock, dayKey, dayLabel, getJSON, snack, view } from './util.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { fileChip } from './chat.js';
 import { postJSON } from './agents.js';
@@ -71,7 +71,7 @@ function watchMenu(w) {
   const b = el('button', 'mopt sl');
   b.type = 'button';
   const t = el('span', null, 'Remove');
-  t.append(el('small', null, 'seimei hears that you removed it'));
+  t.append(el('small', null, `${brand()} hears that you removed it`));
   b.append(svg('M5 7h14M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3', 22), t);
   b.addEventListener('click', async () => {
     closeSheet();
@@ -98,7 +98,7 @@ export function renderWatches() {
   }
   if (!parts.length) {
     const empty = el('div', 'empty');
-    empty.append(el('b', null, 'No watches'), el('span', null, 'Timers and what seimei waits for show here'));
+    empty.append(el('b', null, 'No watches'), el('span', null, `Timers and what ${brand()} waits for show here`));
     parts.push(empty);
   }
   page.replaceChildren(...parts);

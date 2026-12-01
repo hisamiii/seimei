@@ -131,6 +131,16 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
     var pairError by mutableStateOf<String?>(null)
     var theme by mutableStateOf(prefs.theme)
         private set
+    var brand by mutableStateOf(prefs.brand)
+        private set
+
+    private fun setBrand(raw: String?) {
+        val next = normalizeBrand(raw)
+        if (next != brand) {
+            brand = next
+            prefs.brand = next
+        }
+    }
 
     var stack by mutableStateOf(listOf<Screen>(Screen.Home))
         private set
@@ -253,6 +263,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         api.closeStream()
         Session.api = null
         prefs.device = null
+        setBrand(null)
         WatchKey.delete()
         store.clear()
         events.clear()
@@ -361,6 +372,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     private suspend fun loadHistory() {
         val r = api.get("api/history?limit=200")
+        if (r.has("name")) setBrand(r.optString("name"))
         val evs = r.getJSONArray("events")
         events = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
         lastId = r.getLong("last")
@@ -387,6 +399,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     private suspend fun catchUp() {
         val r = api.get("api/history?limit=0")
+        if (r.has("name")) setBrand(r.optString("name"))
         val last = r.getLong("last")
         if (last < lastId || last - lastId > Store.CHAT_KEEP) return loadHistory()
         r.optJSONObject("state")?.let { setState(it) }

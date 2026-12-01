@@ -127,7 +127,7 @@ fun AboutSheet(vm: Seimei, onClose: () -> Unit) {
     ModalBottomSheet(onClose, containerColor = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("seimei for Android", fontSize = 20.sp)
+            Text("${vm.brand} for Android", fontSize = 20.sp)
             Text("Version ${BuildConfig.VERSION_NAME}", fontSize = 14.sp, color = LocalExtra.current.text3)
             Spacer(Modifier.height(10.dp))
             when {
@@ -152,9 +152,9 @@ fun AboutSheet(vm: Seimei, onClose: () -> Unit) {
                             if (vm.installAllowed) {
                                 Button(vm::installUpdate, Modifier.fillMaxWidth()) { Text("Download and install") }
                             } else {
-                                Text("Allow seimei to install updates first",
+                                Text("Allow ${vm.brand} to install updates first",
                                     fontSize = 13.sp, color = LocalExtra.current.text2)
-                                Button({ Updater.allowInstalls(ctx) }, Modifier.fillMaxWidth()) { Text("Allow updates from seimei") }
+                                Button({ Updater.allowInstalls(ctx) }, Modifier.fillMaxWidth()) { Text("Allow updates from ${vm.brand}") }
                             }
                         }
                     }

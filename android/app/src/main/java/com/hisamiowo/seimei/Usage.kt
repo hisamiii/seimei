@@ -748,13 +748,13 @@ private fun sessionCacheTone(pct: Int): String = when {
     else -> "ok"
 }
 
-private fun reopenedLine(s: JSONObject): String {
+private fun reopenedLine(s: JSONObject, brand: String = DEFAULT_BRAND): String {
     if (s.str("who") != "shikigami") return ""
     val f = s.optInt("followups")
     val asks = s.optInt("asks")
     val by = s.optJSONObject("followups_by") ?: JSONObject()
     val from = listOfNotNull(
-        by.optInt("seimei").takeIf { it > 0 }?.let { "$it seimei" },
+        by.optInt("seimei").takeIf { it > 0 }?.let { "$it $brand" },
         by.optInt("user").takeIf { it > 0 }?.let { "$it you" },
     ).joinToString(", ")
     val parts = mutableListOf<String>()
@@ -979,7 +979,7 @@ private fun SessionRowContent(
             SessionTile(s)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    s.str("name").ifEmpty { s.str("id") },
+                    s.str("name").let { if (who == "seimei" && (it.isEmpty() || it == "seimei")) vm.brand else it.ifEmpty { s.str("id") } },
                     fontSize = 16.sp,
                     lineHeight = 24.sp,
                     fontWeight = FontWeight.Medium,
@@ -1100,7 +1100,7 @@ private fun SessionRowContent(
                 }
                 val wall = s.optDouble("wall_sec", 0.0)
                 val busy = s.optDouble("busy_sec", 0.0)
-                val reo = reopenedLine(s)
+                val reo = reopenedLine(s, vm.brand)
                 val src = s.str("source")
                 val cwd = s.str("cwd")
 
@@ -1692,13 +1692,13 @@ fun Heading(text: String) = Text(
 )
 
 /** The facts of one shikigami's run, for the agent details sheet. */
-fun metricFacts(m: JSONObject): List<Pair<String, String>> {
+fun metricFacts(m: JSONObject, brand: String = DEFAULT_BRAND): List<Pair<String, String>> {
     val t = m.optJSONObject("tokens") ?: JSONObject()
     val by = m.optJSONObject("followups_by") ?: JSONObject()
     val asks = m.optInt("asks")
     val follow = m.optInt("followups")
     val from = listOfNotNull(
-        by.optInt("seimei").takeIf { it > 0 }?.let { "$it from seimei" },
+        by.optInt("seimei").takeIf { it > 0 }?.let { "$it from $brand" },
         by.optInt("user").takeIf { it > 0 }?.let { "$it from you" },
     )
     val rounds = listOfNotNull(

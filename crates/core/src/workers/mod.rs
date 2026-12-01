@@ -1933,6 +1933,11 @@ impl Pool {
         ws.into_iter().map(|(_, w)| w).collect()
     }
 
+    /// User-facing brand name from the server's push config.
+    pub fn brand(&self) -> &str {
+        self.push.get().map_or(crate::brand::DEFAULT, |p| p.brand())
+    }
+
     /// seimei's state folder.
     pub fn state(&self) -> &Path {
         self.path.parent().unwrap_or(Path::new("."))
@@ -2658,7 +2663,8 @@ impl Pool {
             w.send(&text, None, vec![]).await
         } else {
             let task = w.rec().task;
-            w.send(&task, Some("(its task again: seimei restarted before it began)"), vec![]).await
+            let shown = format!("(its task again: {} restarted before it began)", self.brand());
+            w.send(&task, Some(&shown), vec![]).await
         };
         match sent {
             Ok(()) => true,

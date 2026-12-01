@@ -91,7 +91,7 @@ fun SecretsSheet(vm: Seimei, done: () -> Unit) {
         AlertDialog(
             onDismissRequest = { asking = null },
             title = { Text("Delete $name?") },
-            text = { Text("The file is removed. A plugin that read it keeps it until seimei restarts; revoke it at its service if it may have leaked") },
+            text = { Text("The file is removed. A plugin that read it keeps it until ${vm.brand} restarts; revoke it at its service if it may have leaked") },
             confirmButton = {
                 TextButton({
                     asking = null
@@ -133,7 +133,7 @@ fun ActivitySheet(vm: Seimei, done: () -> Unit) {
                         .padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                             Text(clock(c.optDouble("t")), fontSize = 12.sp, lineHeight = 20.sp, color = tk.text3, style = TNUM)
-                            Text(c.str("who"), fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.text)
+                            Text(c.str("who").let { if (it == "seimei") vm.brand else it }, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.text)
                             Text(c.str("tool").replace(Regex("^mcp__.+?__"), ""), fontSize = 14.sp, lineHeight = 20.sp, color = tk.text2)
                             if (c.optBoolean("failed")) Text("Failed", fontSize = 12.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.error)
                         }

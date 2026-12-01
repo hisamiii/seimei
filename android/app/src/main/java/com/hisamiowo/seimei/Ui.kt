@@ -361,7 +361,7 @@ fun BusyLabel(text: String, busy: Boolean, fontSize: TextUnit = TextUnit.Unspeci
 @Composable
 fun ServerScreen(vm: Seimei) {
     var typed by remember { mutableStateOf(vm.lastServer.removePrefix("https://")) }
-    FirstRun("Server address", "The seimei page shows it under Phone app") {
+    FirstRun("Server address", "The ${vm.brand} page shows it under Phone app") {
         OutlinedTextField(
             typed,
             { typed = it.trim(); vm.serverError = null },
@@ -391,7 +391,7 @@ fun PairScreen(vm: Seimei, activity: Activity) {
     var withPassword by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf(Build.MODEL ?: "phone") }
     val line = if (withPassword) "The password isn't stored"
-        else "On the seimei page: Settings, Phone app, Pair a phone"
+        else "On the ${vm.brand} page: Settings, Phone app, Pair a phone"
     FirstRun("Pair this phone", line) {
         ServerChip(vm)
         Spacer(Modifier.height(20.dp))
@@ -487,7 +487,7 @@ fun LockScreen(vm: Seimei, activity: Activity) {
         Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
             Icon(painterResource(R.drawable.ic_seimei_monochrome), null, Modifier.requiredSize(72.dp), tint = cs.primary)
         }
-        Text("seimei", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Medium)
+        Text(vm.brand, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Medium)
         Button({ vm.unlock(activity) }, enabled = !vm.authBusy, modifier = Modifier.fillMaxWidth().height(56.dp), shape = CircleShape) {
             Icon(if (guard == KeyGuard.Fingerprint) Icons.fingerprint else Icons.lock, null, Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
@@ -802,7 +802,7 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
         Spacer(Modifier.width(4.dp))
         Column(Modifier.weight(1f)) {
             Row {
-                Text(TITLES[vm.tab]!!, style = MaterialTheme.typography.titleLarge, modifier = Modifier.alignByBaseline())
+                Text(if (vm.tab == "chat") vm.brand else TITLES[vm.tab]!!, style = MaterialTheme.typography.titleLarge, modifier = Modifier.alignByBaseline())
                 harnessLabel(vm.harness)?.takeIf { vm.tab == "chat" }?.let {
                     Spacer(Modifier.width(8.dp))
                     Text(it, style = MaterialTheme.typography.labelMedium, color = LocalExtra.current.text3, modifier = Modifier.alignByBaseline())

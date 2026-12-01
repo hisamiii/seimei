@@ -427,6 +427,7 @@ pub type Alive = Box<dyn Fn() -> bool + Send + Sync>;
 pub struct Push {
     events: Arc<EventLog>,
     auth: Option<Arc<Auth>>,
+    brand: String,
     pub fcm: Fcm,
     pub webpush: WebPush,
     pub stream: Stream,
@@ -480,7 +481,29 @@ enum Only {
 
 impl Push {
     pub fn new(events: Arc<EventLog>, auth: Option<Arc<Auth>>, fcm: Fcm, webpush: WebPush) -> Arc<Push> {
-        Arc::new(Push { events, auth, fcm, webpush, stream: Stream::default(), st: Mutex::default() })
+        Self::with_brand(events, auth, fcm, webpush, crate::brand::DEFAULT)
+    }
+
+    pub fn with_brand(
+        events: Arc<EventLog>,
+        auth: Option<Arc<Auth>>,
+        fcm: Fcm,
+        webpush: WebPush,
+        brand: &str,
+    ) -> Arc<Push> {
+        Arc::new(Push {
+            events,
+            auth,
+            brand: crate::brand::normalize(Some(brand)),
+            fcm,
+            webpush,
+            stream: Stream::default(),
+            st: Mutex::default(),
+        })
+    }
+
+    pub fn brand(&self) -> &str {
+        &self.brand
     }
 
     // ---------- which phones have the app open ----------
@@ -625,7 +648,7 @@ impl Push {
     /// A test notification to one phone, shown even with the app open.
     pub fn test(self: &Arc<Self>, device: &str) {
         let phones: Vec<_> = self.phones(Only::All).into_iter().filter(|(d, _)| d == device).collect();
-        let data = json!({"kind": "ping", "tag": "test", "title": "seimei", "body": "Notifications work.", "alert": 1,
+        let data = json!({"kind": "ping", "tag": "test", "title": self.brand, "body": "Notifications work.", "alert": 1,
                           "test": 1, "tab": "chat"});
         let Value::Object(data) = data else { unreachable!() };
         tokio::spawn(self.clone().send(data, 300, phones));
@@ -710,7 +733,7 @@ impl Push {
             self.fire(json!({"kind": "approval", "tag": format!("approval:{aid}"), "cancel": 1}), 3600, Only::Closed);
         }
         for a in fresh {
-            self.fire(approval_note(&a), 600, Only::Closed);
+            self.fire(approval_note(&a, &self.brand), 600, Only::Closed);
         }
     }
 
@@ -718,7 +741,7 @@ impl Push {
     pub fn ping(self: &Arc<Self>, title: &str, body: &str, level: &str, key: Option<&str>, reply: bool) -> usize {
         let level = if LEVELS.iter().any(|(l, _)| *l == level) { level } else { "normal" };
         let title = chars(title.trim(), 120);
-        let title = if title.is_empty() { "seimei".to_string() } else { title };
+        let title = if title.is_empty() { self.brand.clone() } else { title };
         let body = chars(body.trim(), 600);
         let sound = level != "silent";
         let (tag, mut data) = if reply {
@@ -756,7 +779,7 @@ impl Push {
             let (t, b) = if bundle.len() > 1 {
                 let lines: Vec<String> =
                     bundle.iter().map(|(t, b)| if b.is_empty() { t.clone() } else { format!("{t}: {b}") }).collect();
-                (format!("{} from seimei", bundle.len()), lines.join("\n"))
+                (format!("{} from {}", bundle.len(), self.brand), lines.join("\n"))
             } else {
                 (title.clone(), body.clone())
             };
@@ -790,8 +813,8 @@ impl Push {
 
 /// A card's notification.
 /// The title stays under M3's 29 characters where it can: "{who} wants to {target}" when that fits, else "{who} wants to {verb}" with the rest of the target leading the body, where Android wraps it.
-fn approval_note(a: &Value) -> Value {
-    let who = a["who"].as_str().unwrap_or("seimei");
+fn approval_note(a: &Value, brand: &str) -> Value {
+    let who = crate::brand::who(a["who"].as_str(), brand);
     let aid = a["aid"].as_str().unwrap_or("");
     if a["action"] == "question" {
         // Answered in the app, where the options are: no Allow or Deny in the shade
@@ -924,10 +947,12 @@ mod tests {
         let card = json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "secret",
             "target": "ask you for a secret", "detail": "Home Assistant token\nfor the plugin",
             "secret": {"name": "ha_token", "label": "Home Assistant token", "reason": "for the plugin"}});
-        let note = approval_note(&card);
+        let note = approval_note(&card, crate::brand::DEFAULT);
         let shown = (note["title"].as_str(), note["body"].as_str(), note["plain"].as_i64());
         assert_eq!(shown, (Some("seimei asks for a secret"), Some("Home Assistant token"), Some(1)));
         assert!(note.get("aid").is_none() && note.get("perm").is_none(), "{note}");
+        let custom = approval_note(&card, "kuro");
+        assert_eq!(custom["title"].as_str(), Some("kuro asks for a secret"));
     }
 
     #[test]
