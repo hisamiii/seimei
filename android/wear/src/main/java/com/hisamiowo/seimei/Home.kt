@@ -209,9 +209,9 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
             Gap(6.dp)
             val call = CallService.call
             if (call != null) CallBar(call, vm)
-            else Composer(vm.draft, vm::edit, "Message seimei", "chat", vm, onSend = vm::send, autoDictate = vm.dictateNow, talk = true, autoCall = vm.callNow)
+            else Composer(vm.draft, vm::edit, "Message ${vm.brand}", "chat", vm, onSend = vm::send, autoDictate = vm.dictateNow, talk = true, autoCall = vm.callNow)
         }
-        Header(vm, lift) { T("seimei", size = TITLE, weight = FontWeight.Medium, lines = 1) }
+        Header(vm, lift) { T(vm.brand, size = TITLE, weight = FontWeight.Medium, lines = 1) }
         ScrollIndicator(list, Modifier.align(Alignment.CenterEnd))
         if (!vm.online && vm.items.isEmpty()) T("Connecting…", Modifier.align(Alignment.Center), SMALL, t.text3)
     }

@@ -10,19 +10,41 @@ import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
+import org.json.JSONObject
+
+const val DEFAULT_BRAND = "seimei"
+
+fun normalizeBrand(raw: String?): String {
+    val clean = (raw ?: "").filter { !it.isISOControl() }.trim().take(60)
+    return clean.ifEmpty { DEFAULT_BRAND }
+}
 
 /** What the watch remembers between launches. The login token is never stored. */
 class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("seimei", Context.MODE_PRIVATE)
 
+    var brand: String
+        get() = normalizeBrand(p.getString("brand", null))
+        set(v) = p.edit().putString("brand", normalizeBrand(v)).apply()
     var server: String
         get() = p.getString("server", null) ?: BuildConfig.SERVER
         set(v) = p.edit().putString("server", v).apply()
     var device: String?
         get() = p.getString("device", null)
         set(v) = p.edit().putString("device", v).apply()
+    var serverThemeJson: String?
+        get() = p.getString("serverTheme", null)
+        set(v) = p.edit().putString("serverTheme", v).apply()
+    val serverTheme: JSONObject?
+        get() = parseServerTheme(serverThemeJson)
+    val customTheme: JSONObject?
+        get() = serverTheme?.optJSONObject("custom")
     var theme: String
-        get() = p.getString("theme", null) ?: "catppuccin"
+        get() {
+            val serverPreset = serverTheme?.optString("preset")?.takeIf { it.isNotEmpty() && it != "material-you" }
+            val raw = p.getString("theme", null) ?: serverPreset ?: "catppuccin"
+            return if (raw == CUSTOM_THEME && customTheme == null) "catppuccin" else raw
+        }
         set(v) = p.edit().putString("theme", v).apply()
     var draft: String
         get() = p.getString("draft", "") ?: ""

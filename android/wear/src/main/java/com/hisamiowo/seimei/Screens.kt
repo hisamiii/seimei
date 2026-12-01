@@ -120,7 +120,7 @@ fun Drawer(vm: Model) {
 
     Screen(top = 34.dp) {
         item("seimei") {
-            ListRow("seimei", bg = t.primaryContainer, color = t.onPrimaryContainer, lead = { Glyph(20.dp) }) { vm.go(Screen.Home) }
+            ListRow(vm.brand, bg = t.primaryContainer, color = t.onPrimaryContainer, lead = { Glyph(20.dp) }) { vm.go(Screen.Home) }
         }
         item("r1") { Rule() }
         item("h-threads") { Head("Side threads", Screen.Threads) }
@@ -347,7 +347,7 @@ fun Usage(vm: Model) {
             }
         }
         if (today != null && today.length() > 0) {
-            item("h-today") { Label("Today in seimei", t.text2, Modifier.padding(top = 4.dp)) }
+            item("h-today") { Label("Today in ${vm.brand}", t.text2, Modifier.padding(top = 4.dp)) }
             val rows = today.keys().asSequence().map { it to today.getJSONObject(it) }.sortedByDescending { it.second.optLong("output") }.toList()
             itemsIndexed(rows, key = { _, r -> "s" + r.first }) { i, (name, s) ->
                 val turns = s.optInt("turns")
@@ -483,10 +483,12 @@ fun SettingsScreen(vm: Model) {
     val t = LocalT.current
     Screen {
         item("h") { Label("Theme", t.text2) }
-        items(THEMES.filter { it != "material-you" }, key = { it }) { name ->
+        items(availableThemes(vm.customTheme).filter { it != "material-you" }, key = { it }) { name ->
             val picked = vm.theme == name
+            val label = if (name == CUSTOM_THEME) vm.customTheme?.optString("name")?.ifEmpty { null } ?: "Custom"
+                else name.replace('-', ' ').cap()
             ListRow(
-                name.replace('-', ' ').cap(),
+                label,
                 bg = if (picked) t.primaryContainer else t.container,
                 color = if (picked) t.onPrimaryContainer else t.text,
                 lead = { if (picked) Ico(Icons.check, 18.dp, t.onPrimaryContainer) },

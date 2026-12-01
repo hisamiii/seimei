@@ -54,6 +54,7 @@ export function ask({ headline, body, confirm }) {
 
 // Live state; app.js routes stream events into it and the views read it.
 export const S = {
+  brand: document.querySelector('meta[name="application-name"]')?.content?.trim() || 'seimei',
   online: false,
   awaySince: null,
   session: { connected: false, busy: false },
@@ -72,6 +73,24 @@ export const S = {
 
 // Set by app.js: redraw the header and the drawer after state changes.
 export const hooks = { chrome: () => {} };
+
+export const brand = () => S.brand || 'seimei';
+export const whoName = (who) => (!who || who === 'seimei' ? brand() : who);
+
+export function applyBrand(name) {
+  const next = typeof name === 'string' && name.trim() ? name.trim() : S.brand || 'seimei';
+  if (next === S.brand) return;
+  S.brand = next;
+  document.title = next;
+  const hello = $('hello-name');
+  if (hello) hello.textContent = next;
+  const input = $('input');
+  if (input) {
+    input.placeholder = `Message ${next}`;
+    input.setAttribute('aria-label', `Message ${next}`);
+  }
+  hooks.chrome();
+}
 
 export function el(tag, cls, text) {
   const e = document.createElement(tag);

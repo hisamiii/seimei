@@ -51,7 +51,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             // Watching ambient mode makes the app own its look there: it stays on screen, dimmed and without animations.
             CompositionLocalProvider(LocalAmbientModeManager provides rememberAmbientModeManager()) {
-                WearTheme(vm.theme) {
+                WearTheme(vm.theme, vm.customTheme) {
                     val t = LocalT.current
                     Box(Modifier.fillMaxSize().background(t.surface)) {
                         if (vm.phase == Phase.Pair) PairScreen(vm) else Nav(vm)

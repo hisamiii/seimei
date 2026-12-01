@@ -99,6 +99,8 @@ const DEVICE_PUBLIC: [(&str, &str); 3] =
 
 /// The server's shared state: the parts from core plus the web page's files, built once at startup.
 pub struct App {
+    pub brand: String,
+    pub theme_config: seimei_core::theme::Config,
     pub events: Arc<EventLog>,
     pub auth: Option<Arc<Auth>>,
     pub origins: HashSet<String>,
@@ -153,6 +155,7 @@ pub struct Setup {
     pub plugins: Arc<seimei_core::plugins::Plugins>,
     pub asr: Option<Arc<seimei_core::asr::Asr>>,
     pub voice: seimei_core::voice::Config,
+    pub theme: seimei_core::theme::Config,
 }
 
 impl App {
@@ -170,15 +173,18 @@ impl App {
             plugins,
             asr,
             voice,
+            theme: theme_config,
         } = setup;
         let state = state.as_path();
+        let brand = push.brand().to_string();
         // Only these Host headers are served: a page using DNS rebinding cannot read the API from the browser.
         let mut hosts: HashSet<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
         hosts.extend(origins.iter().filter_map(|o| url::Url::parse(o).ok()?.host_str().map(String::from)));
-        let (version, mut assets) = load_web(web.as_deref());
+        let (version, mut assets) = load_web(web.as_deref(), &brand, &theme_config);
         let mut pages = HashMap::new();
         for name in ["index.html", "login.html"] {
             let page = assets.remove(name).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let page = theme_page(&brand_page(&page, &brand), &theme_config);
             pages.insert(name, page.replace("\"static/", &format!("\"static/{version}/")));
         }
         let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
@@ -267,6 +273,8 @@ impl App {
         let _ = pool.push.set(push.clone());
         let watcher = Arc::new(Watcher::new(events.clone(), pool.clone()));
         Ok(App {
+            brand,
+            theme_config,
             events,
             auth,
             origins,
@@ -358,33 +366,138 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/web.rs"));
 }
 
-/// The page files: the ones built in, or a snapshot of a folder at startup, so edits on disk never mix with a running server.
-/// Assets live under /static/<hash>/, so a restart gets fresh URLs past any cache.
-fn load_web(web: Option<&Path>) -> (String, HashMap<String, Bytes>) {
-    let mut files = vec![];
-    let Some(web) = web else {
-        let files: Vec<(String, Bytes)> =
-            embedded::WEB.iter().map(|(n, d)| (n.to_string(), Bytes::from_static(d))).collect();
-        return (web_version(&files), files.into_iter().collect());
-    };
-    let mut stack = vec![web.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Ok(data) = std::fs::read(&p) {
-                files.push((p.strip_prefix(web).unwrap().to_string_lossy().into_owned(), Bytes::from(data)));
+/// Applies the configured brand name to the web manifest and service worker fallback.
+fn brand_assets(brand: &str, files: &mut [(String, Bytes)]) {
+    for (name, data) in files.iter_mut() {
+        if name == "manifest.webmanifest"
+            && let Ok(mut v) = serde_json::from_slice::<Value>(data)
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.insert("name".into(), json!(brand));
+            obj.insert("short_name".into(), json!(brand));
+            if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
+                *data = Bytes::from(bytes);
             }
+        } else if name == "sw.js" {
+            let js = String::from_utf8_lossy(data);
+            let fallback = serde_json::to_string(brand).unwrap_or_else(|_| "\"seimei\"".into());
+            let out = js.replace("d.title || 'seimei'", &format!("d.title || {fallback}"));
+            *data = Bytes::from(out);
         }
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    (web_version(&files), files.into_iter().collect())
+}
+
+/// Applies the configured brand name to the embedded HTML shell and login page.
+fn brand_page(html: &str, brand: &str) -> String {
+    let escaped = seimei_core::brand::html_escape(brand);
+    html.replace(
+        "<meta name=\"application-name\" content=\"seimei\">",
+        &format!("<meta name=\"application-name\" content=\"{escaped}\">"),
+    )
+    .replace("<title>seimei</title>", &format!("<title>{escaped}</title>"))
+    .replace("<h1 id=\"title\">seimei</h1>", &format!("<h1 id=\"title\">{escaped}</h1>"))
+    .replace("<h1>seimei</h1>", &format!("<h1>{escaped}</h1>"))
+    .replace("<b id=\"hello-name\">seimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
+    .replace("<b>seimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
+    .replace("placeholder=\"Message seimei\"", &format!("placeholder=\"Message {escaped}\""))
+    .replace("aria-label=\"Message seimei\"", &format!("aria-label=\"Message {escaped}\""))
+}
+
+/// Applies `[theme]` defaults and custom palette to the web manifest, stylesheet, and generated `themes/custom.json`.
+fn theme_assets(theme: &seimei_core::theme::Config, files: &mut Vec<(String, Bytes)>) {
+    if theme.is_empty() {
+        return;
+    }
+    let surface = theme.default_surface();
+    let css = theme.default_css();
+    for (name, data) in files.iter_mut() {
+        if name == "manifest.webmanifest"
+            && let Some(surface) = &surface
+            && let Ok(mut v) = serde_json::from_slice::<Value>(data)
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.insert("background_color".into(), json!(surface));
+            obj.insert("theme_color".into(), json!(surface));
+            if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
+                *data = Bytes::from(bytes);
+            }
+        } else if name == "style.css"
+            && let Some(extra) = &css
+        {
+            let mut out = String::from_utf8_lossy(data).into_owned();
+            out.push_str(extra);
+            *data = Bytes::from(out);
+        }
+    }
+    if let Some(custom_json) = theme.custom_theme_json() {
+        if let Some((_, existing)) = files.iter_mut().find(|(n, _)| n == "themes/custom.json") {
+            *existing = Bytes::from(custom_json);
+        } else {
+            files.push(("themes/custom.json".into(), Bytes::from(custom_json)));
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+}
+
+/// Injects `<meta name="seimei-theme">` and updates `theme-color` in HTML shells when `[theme]` is configured.
+fn theme_page(html: &str, theme: &seimei_core::theme::Config) -> String {
+    if theme.is_empty() {
+        return html.to_string();
+    }
+    let mut out = html.to_string();
+    let surface = theme.default_surface();
+    if let Some(surface) = &surface {
+        out = out.replace(
+            "<meta name=\"theme-color\" content=\"#1e1e2e\">",
+            &format!("<meta name=\"theme-color\" content=\"{surface}\">"),
+        );
+    }
+    if let Some(meta) = theme.web_meta_json() {
+        let escaped = seimei_core::brand::html_escape(&meta);
+        let tag = format!("<meta name=\"seimei-theme\" content=\"{escaped}\">");
+        let color_tag = match &surface {
+            Some(s) => format!("<meta name=\"theme-color\" content=\"{s}\">"),
+            None => "<meta name=\"theme-color\" content=\"#1e1e2e\">".into(),
+        };
+        if out.contains(&color_tag) {
+            out = out.replace(&color_tag, &format!("{color_tag}\n{tag}"));
+        }
+    }
+    out
+}
+
+/// The page files: the ones built in, or a snapshot of a folder at startup, so edits on disk never mix with a running server.
+/// Assets live under /static/<hash>/, so a restart gets fresh URLs past any cache.
+fn load_web(web: Option<&Path>, brand: &str, theme: &seimei_core::theme::Config) -> (String, HashMap<String, Bytes>) {
+    let mut files = vec![];
+    if let Some(web) = web {
+        let mut stack = vec![web.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(data) = std::fs::read(&p) {
+                    files.push((p.strip_prefix(web).unwrap().to_string_lossy().into_owned(), Bytes::from(data)));
+                }
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        files = embedded::WEB.iter().map(|(n, d)| (n.to_string(), Bytes::from_static(d))).collect();
+    }
+    brand_assets(brand, &mut files);
+    theme_assets(theme, &mut files);
+    (web_version(&files, brand, theme), files.into_iter().collect())
 }
 
 /// The files' hash, in name order: their /static/<hash>/ URLs.
-fn web_version(files: &[(String, Bytes)]) -> String {
+fn web_version(files: &[(String, Bytes)], brand: &str, theme: &seimei_core::theme::Config) -> String {
     let mut h = openssl::sha::Sha256::new();
+    h.update(brand.as_bytes());
+    if let Some(meta) = theme.web_meta_json() {
+        h.update(meta.as_bytes());
+    }
     for (name, data) in files {
         h.update(name.as_bytes());
         h.update(data);
@@ -675,9 +788,13 @@ async fn service_worker(State(app): Shared) -> Response {
     }
 }
 
-/// Public: tells the app's first-run check that this address is seimei. Nothing about the machine.
-async fn hello() -> Response {
-    ok(json!({"seimei": 1}))
+/// Public: tells the app's first-run check that this address is seimei, its user-facing name, and optional theme config. Nothing about the machine.
+async fn hello(State(app): Shared) -> Response {
+    let mut body = json!({"seimei": 1, "name": app.brand});
+    if let Some(theme) = app.theme_config.api_json() {
+        body["theme"] = theme;
+    }
+    ok(body)
 }
 
 fn logged_in(app: &App, how: &str, headers: &HeaderMap) -> Response {
@@ -756,7 +873,12 @@ async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Respo
 }
 
 async fn me(State(app): Shared) -> Response {
-    ok(json!({"auth": app.auth.is_some(), "passkeys": app.auth.as_ref().map(|a| a.passkey_count()).unwrap_or(0)}))
+    let mut body = json!({"auth": app.auth.is_some(), "passkeys": app.auth.as_ref().map(|a| a.passkey_count()).unwrap_or(0),
+                          "name": app.brand});
+    if let Some(theme) = app.theme_config.api_json() {
+        body["theme"] = theme;
+    }
+    ok(body)
 }
 
 async fn pair(State(app): Shared, headers: HeaderMap) -> Response {
@@ -941,8 +1063,12 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let ev = app.events.clone();
     let events: Vec<Event> = tokio::task::spawn_blocking(move || ev.before(before, limit)).await.unwrap_or_default();
     let events: Vec<Cow<Value>> = events.iter().map(|e| app.sized(e)).collect();
-    ok(json!({"events": events, "last": app.events.last_id(), "state": app.state(), "workers": app.workers()["list"],
-              "threads": app.pool.thread_listing()}))
+    let mut body = json!({"events": events, "last": app.events.last_id(), "state": app.state(),
+                          "workers": app.workers()["list"], "threads": app.pool.thread_listing(), "name": app.brand});
+    if let Some(theme) = app.theme_config.api_json() {
+        body["theme"] = theme;
+    }
+    ok(body)
 }
 
 /// Hits per search page.
@@ -1269,7 +1395,8 @@ async fn file(
         .into_response();
     if q.get("download").is_some_and(|d| !d.is_empty()) && !thumb {
         let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let v = format!("attachment; filename=\"seimei-{}{ext}\"", seimei_core::util::cut(&name, 8));
+        let slug = seimei_core::brand::slug(&app.brand);
+        let v = format!("attachment; filename=\"{slug}-{}{ext}\"", seimei_core::util::cut(&name, 8));
         r.headers_mut().insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&v).unwrap());
     }
     r
@@ -2194,6 +2321,7 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
+                theme: Default::default(),
             })
             .unwrap(),
         );
@@ -2304,6 +2432,7 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
+                theme: Default::default(),
             })
             .unwrap(),
         );
@@ -2357,6 +2486,7 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
+                theme: Default::default(),
             })
             .unwrap(),
         );
@@ -2399,6 +2529,7 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
+                theme: Default::default(),
             })
             .unwrap(),
         );
@@ -2407,5 +2538,187 @@ mod tests {
         let resp = session_stop(State(app), UrlPath("999999999".into())).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn branding_defaults_to_seimei_and_applies_custom_name() {
+        let make = |brand: Option<&str>| {
+            let dir = std::env::temp_dir().join(format!("seimei-server-brand-{}", seimei_core::util::uuid4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+            events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+            let push = match brand {
+                Some(b) => Push::with_brand(
+                    events.clone(),
+                    None,
+                    seimei_core::push::Fcm::new(dir.join("fcm.json")),
+                    seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+                    b,
+                ),
+                None => Push::new(
+                    events.clone(),
+                    None,
+                    seimei_core::push::Fcm::new(dir.join("fcm.json")),
+                    seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+                ),
+            };
+            let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+            let app = Arc::new(
+                App::new(Setup {
+                    events,
+                    auth: None,
+                    origins: ["https://example.test".into()].into(),
+                    web: None,
+                    state: dir.clone(),
+                    push,
+                    dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                    shikigami: "default".into(),
+                    terminal: "sh".into(),
+                    plugins,
+                    asr: None,
+                    voice: seimei_core::voice::Config::from_toml(None),
+                    theme: Default::default(),
+                })
+                .unwrap(),
+            );
+            (app, dir)
+        };
+
+        let body_json = |resp: Response| async {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+
+        // Default branding: "seimei".
+        let (def, dir_def) = make(None);
+        assert_eq!(def.brand, "seimei");
+        assert_eq!(body_json(hello(State(def.clone())).await).await, json!({"seimei": 1, "name": "seimei"}));
+        assert_eq!(body_json(me(State(def.clone())).await).await["name"], "seimei");
+        assert_eq!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await["name"], "seimei");
+        assert_eq!(body_json(threads::gallery(State(def.clone())).await).await["items"][0]["from"], "seimei");
+        assert!(def.pages["index.html"].contains("<title>seimei</title>"));
+        assert!(def.pages["index.html"].contains("<meta name=\"application-name\" content=\"seimei\">"));
+        assert!(def.pages["login.html"].contains("<h1>seimei</h1>"));
+        let def_manifest: Value = serde_json::from_slice(&def.assets["manifest.webmanifest"]).unwrap();
+        assert_eq!((&def_manifest["name"], &def_manifest["short_name"]), (&json!("seimei"), &json!("seimei")));
+
+        // Custom branding with HTML-special characters.
+        let (custom, dir_custom) = make(Some("Kuro & <Lab>"));
+        assert_eq!(custom.brand, "Kuro & <Lab>");
+        assert_eq!(body_json(hello(State(custom.clone())).await).await, json!({"seimei": 1, "name": "Kuro & <Lab>"}));
+        assert_eq!(body_json(me(State(custom.clone())).await).await["name"], "Kuro & <Lab>");
+        assert_eq!(
+            body_json(history(State(custom.clone()), Query(HashMap::new())).await).await["name"],
+            "Kuro & <Lab>"
+        );
+        assert_eq!(body_json(threads::gallery(State(custom.clone())).await).await["items"][0]["from"], "Kuro & <Lab>");
+        assert!(custom.pages["index.html"].contains("<title>Kuro &amp; &lt;Lab&gt;</title>"));
+        assert!(
+            custom.pages["index.html"].contains("<meta name=\"application-name\" content=\"Kuro &amp; &lt;Lab&gt;\">")
+        );
+        assert!(custom.pages["index.html"].contains("<h1 id=\"title\">Kuro &amp; &lt;Lab&gt;</h1>"));
+        assert!(custom.pages["index.html"].contains("placeholder=\"Message Kuro &amp; &lt;Lab&gt;\""));
+        assert!(custom.pages["login.html"].contains("<h1>Kuro &amp; &lt;Lab&gt;</h1>"));
+        let manifest: Value = serde_json::from_slice(&custom.assets["manifest.webmanifest"]).unwrap();
+        assert_eq!((&manifest["name"], &manifest["short_name"]), (&json!("Kuro & <Lab>"), &json!("Kuro & <Lab>")));
+        let sw = String::from_utf8_lossy(&custom.assets["sw.js"]);
+        assert!(sw.contains("d.title || \"Kuro & <Lab>\""), "{sw}");
+
+        let _ = std::fs::remove_dir_all(&dir_def);
+        let _ = std::fs::remove_dir_all(&dir_custom);
+    }
+
+    #[tokio::test]
+    async fn custom_theme_config_flows_to_api_and_web_assets() {
+        let make = |theme_toml: Option<&str>| {
+            let dir = std::env::temp_dir().join(format!("seimei-server-theme-{}", seimei_core::util::uuid4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+            let push = Push::new(
+                events.clone(),
+                None,
+                seimei_core::push::Fcm::new(dir.join("fcm.json")),
+                seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            );
+            let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+            let theme = match theme_toml {
+                Some(s) => seimei_core::theme::Config::from_toml_str(s).unwrap(),
+                None => Default::default(),
+            };
+            let app = Arc::new(
+                App::new(Setup {
+                    events,
+                    auth: None,
+                    origins: ["https://example.test".into()].into(),
+                    web: None,
+                    state: dir.clone(),
+                    push,
+                    dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                    shikigami: "default".into(),
+                    terminal: "sh".into(),
+                    plugins,
+                    asr: None,
+                    voice: seimei_core::voice::Config::from_toml(None),
+                    theme,
+                })
+                .unwrap(),
+            );
+            (app, dir)
+        };
+
+        let body_json = |resp: Response| async {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+
+        // Omitted [theme]: no "theme" field in API responses, no custom.json, no seimei-theme meta tag.
+        let (def, dir_def) = make(None);
+        assert!(body_json(hello(State(def.clone())).await).await.get("theme").is_none());
+        assert!(body_json(me(State(def.clone())).await).await.get("theme").is_none());
+        assert!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await.get("theme").is_none());
+        assert!(!def.assets.contains_key("themes/custom.json"));
+        assert!(!def.pages["index.html"].contains("name=\"seimei-theme\""));
+        assert!(!def.pages["login.html"].contains("name=\"seimei-theme\""));
+
+        // Custom [theme]: API exposes full resolved palette; web gets custom.json, meta tag, theme-color, manifest, and CSS vars.
+        let (custom, dir_custom) = make(Some(
+            r##"
+name = "Midnight"
+preset = "nord"
+mode = "dark"
+accent = "#f59"
+[dark]
+surface = "#101218"
+[light]
+surface = "#fafbff"
+"##,
+        ));
+        let h = body_json(hello(State(custom.clone())).await).await;
+        assert_eq!(h["theme"]["preset"], "custom");
+        assert_eq!(h["theme"]["mode"], "dark");
+        assert_eq!(h["theme"]["custom"]["name"], "Midnight");
+        assert_eq!(h["theme"]["custom"]["dark"]["surface"], "#101218");
+        assert_eq!(h["theme"]["custom"]["dark"]["primary"], "#ff5599");
+        assert_eq!(h["theme"]["custom"]["light"]["surface"], "#fafbff");
+        assert_eq!(body_json(me(State(custom.clone())).await).await["theme"], h["theme"]);
+        assert_eq!(
+            body_json(history(State(custom.clone()), Query(HashMap::new())).await).await["theme"],
+            h["theme"]
+        );
+
+        assert!(custom.pages["index.html"].contains("<meta name=\"theme-color\" content=\"#101218\">"));
+        assert!(custom.pages["index.html"].contains("<meta name=\"seimei-theme\" content="));
+        assert!(custom.pages["login.html"].contains("<meta name=\"seimei-theme\" content="));
+        let custom_asset: Value = serde_json::from_slice(&custom.assets["themes/custom.json"]).unwrap();
+        assert_eq!(custom_asset["name"], "Midnight");
+        assert_eq!(custom_asset["dark"]["surface"], "#101218");
+        let manifest: Value = serde_json::from_slice(&custom.assets["manifest.webmanifest"]).unwrap();
+        assert_eq!(manifest["background_color"], "#101218");
+        assert_eq!(manifest["theme_color"], "#101218");
+        let css = String::from_utf8_lossy(&custom.assets["style.css"]);
+        assert!(css.contains("--surface:#101218;") && css.contains("--primary:#ff5599;"));
+
+        let _ = std::fs::remove_dir_all(&dir_def);
+        let _ = std::fs::remove_dir_all(&dir_custom);
     }
 }

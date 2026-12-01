@@ -1,5 +1,5 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
 import { Renderer, doing as doingPhrase, elapsed } from './chat.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { current as themeNow } from './theme.js';
@@ -492,7 +492,7 @@ function head() {
     : ['interactive', 'background'].includes(P.row.kind);
   P.hand.hidden = !can;
   P.hand.textContent = P.kind === 'worker' ? 'Take over' : 'Hand off';
-  P.hand.setAttribute('aria-label', P.kind === 'worker' ? `Take over ${x.name}` : `Hand ${x.name} off to seimei`);
+  P.hand.setAttribute('aria-label', P.kind === 'worker' ? `Take over ${x.name}` : `Hand ${x.name} off to ${brand()}`);
   P.banner.hidden = !P.row.archived;
   if (P.row.archived) {
     const un = el('button', 'sl', 'Unarchive');
@@ -514,7 +514,7 @@ function threadHead() {
   P.sub.replaceChildren(el('span', x.state, [r.model && humanModel(r.model), word].filter(Boolean).join(', ')));
   syncRing(draft ? null : x.context, () => !draft && P && threadDetails(P.row, threadChanged), draft);
   P.hand.textContent = 'Send';
-  P.hand.setAttribute('aria-label', 'Send to seimei');
+  P.hand.setAttribute('aria-label', `Send to ${brand()}`);
   P.hand.hidden = draft || !!r.shikigami || !P.renderer.target.querySelector('.msg.assistant');
   const news = hooks.seimeiNewsCount?.() || 0;
   P.badge.hidden = !news;
@@ -1069,7 +1069,7 @@ const fmtUsd = (n) => `$${n >= 100 ? Math.round(n).toLocaleString('en-US') : n.t
 
 function workerMetrics(m) {
   const t = m.tokens;
-  const by = [m.followups_by.seimei && `${m.followups_by.seimei} from seimei`, m.followups_by.user && `${m.followups_by.user} from you`].filter(Boolean);
+  const by = [m.followups_by.seimei && `${m.followups_by.seimei} from ${brand()}`, m.followups_by.user && `${m.followups_by.user} from you`].filter(Boolean);
   const times = m.followups === 1 ? 'Once' : `${m.followups} times`;
   const rounds = [m.followups ? `${times} (${by.join(', ')})` : 'Never', m.asks && `${m.asks} ${m.asks === 1 ? 'question' : 'questions'}`]
     .filter(Boolean).join(', ');
@@ -1150,7 +1150,7 @@ function details() {
   }
   if (actions.childElementCount) body.push(actions);
   if (P.kind === 'worker' && r.task) body.push(taskRow(r.task, r.now));
-  if (P.kind === 'session') body.push(el('p', 'usage-note', r.via === 'seimei' ? 'seimei writes messages to its agent inbox: this terminal can\'t be typed into' : r.via === 'job' ? 'Messages go to its background job as your replies, as in the agent view' : r.reach || 'Typed into its terminal on the server'));
+  if (P.kind === 'session') body.push(el('p', 'usage-note', r.via === 'seimei' ? `${brand()} writes messages to its agent inbox: this terminal can't be typed into` : r.via === 'job' ? 'Messages go to its background job as your replies, as in the agent view' : r.reach || 'Typed into its terminal on the server'));
   sheet.body.replaceChildren(...body);
   showSheet('details');
 }

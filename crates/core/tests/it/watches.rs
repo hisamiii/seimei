@@ -466,3 +466,33 @@ async fn after_restart_wakes_on_next_start_and_keeps_newer_rules() {
     assert!(w.rules().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn watches_use_configured_brand_in_rows_and_restart_notes() {
+    let dir = std::env::temp_dir().join(format!("seimei-watch-brand-{}", seimei_core::util::uuid4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let told_c = told.clone();
+    let push = Push::with_brand(
+        Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap()),
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        "kuro",
+    );
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| told_c.lock().unwrap().push(line.into())));
+
+    w.add(NewRule { trigger: "time".into(), target: "in 10m".into(), note: "check build".into(), ..Default::default() })
+        .unwrap();
+    let r = w
+        .add(NewRule { trigger: "after_restart".into(), note: "verify".into(), hours: 1.0, ..Default::default() })
+        .unwrap();
+    let rows = w.rows();
+    assert_eq!(rows.iter().find(|x| x["group"] == "time").unwrap()["sub"], "kuro");
+
+    let started_at = r["created"].as_f64().unwrap() + 1.0;
+    assert_eq!(w.fire_after_restart(started_at, ""), 1);
+    let got = std::mem::take(&mut *told.lock().unwrap());
+    assert!(got[0].contains("kuro restarted."), "{got:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

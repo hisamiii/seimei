@@ -1,5 +1,5 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
-import { $, S, hooks, clock, finePointer, viewing, closeView, keep, reduced } from './util.js';
+import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced } from './util.js';
 import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, renderThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
@@ -12,7 +12,7 @@ import { account } from './account.js';
 import './local.js';
 import './voice.js';
 import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
-import { init as initTheme, phone as phoneTheme } from './theme.js';
+import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
 import { initLoader } from './loader.js';
 
 let lastId = 0;
@@ -27,7 +27,8 @@ const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT)
 
 // The drawer's destinations; chat is home.
 const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
-const TITLES = { chat: 'seimei', search: 'Search', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
+const TITLES = { search: 'Search', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
+const titleFor = (tab) => (tab === 'chat' ? brand() : TITLES[tab]);
 const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
 const SHOW = { search: showSearch, threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
 
@@ -158,7 +159,7 @@ function chrome() {
     text = `Offline since ${clock(S.awaySince / 1000)}`;
   }
   if (chatInView()) S.unread = 0;
-  $('title').textContent = TITLES[S.tab];
+  $('title').textContent = titleFor(S.tab);
   // Show the active harness on the chat tab whenever the server reports one.
   const harness = (S.session.harness || '').replace(/^acp:/, '').trim();
   $('harness').hidden = S.tab !== 'chat' || !harness;
@@ -367,6 +368,8 @@ async function start() {
     return location.reload();
   }
   if (r) {
+    if (r.name) applyBrand(r.name);
+    applyServerTheme(r.theme || null);
     if (!kept?.length) {
       loadHistory(r);
       lastId = r.last;

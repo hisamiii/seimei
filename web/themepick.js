@@ -1,7 +1,7 @@
 // The theme picker: Menu, then Theme. Each tile is a small chat drawn in its theme's own tokens.
 import { el } from './util.js';
 import { sheet, showSheet } from './sheet.js';
-import { THEMES, file, tokens, setVars, prefs, set, isDark, phoneSeed, seedOf, onTheme } from './theme.js';
+import { availableThemes, file, tokens, setVars, prefs, set, isDark, phoneSeed, seedOf, onTheme } from './theme.js';
 
 // An element with children (strings or nodes).
 function h(tag, cls, ...kids) {
@@ -102,7 +102,7 @@ async function render() {
     b.classList.toggle('on', on);
     b.setAttribute('aria-checked', String(on));
   }
-  const grid = h('div', 'tgrid', ...(await Promise.all(THEMES.map((n) => tile(n, p)))));
+  const grid = h('div', 'tgrid', ...(await Promise.all(availableThemes().map((n) => tile(n, p)))));
   const extra = p.theme === 'catppuccin' ? await accents(p)
     : p.theme === 'material-you' && !phoneSeed() ? seedRow(p) : null;
   if (gen !== renderGen || sheet.view !== 'theme' || !ui.rest.isConnected) return;

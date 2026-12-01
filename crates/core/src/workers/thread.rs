@@ -389,7 +389,7 @@ impl Pool {
     /// The user sent the thread to seimei's chat.
     pub fn thread_sent(&self, w: &Worker) {
         w.edit(|r| r.thread.as_mut().expect("a thread").sent += 1);
-        w.add(json!({"type": "system", "text": "Sent to seimei"}));
+        w.add(json!({"type": "system", "text": format!("Sent to {}", self.brand())}));
         self.thread_seen(w, w.log.last_id());
     }
 

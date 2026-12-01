@@ -57,7 +57,7 @@ object Delivery {
         return when {
             app != null -> label(ctx, app).let { Route("Through $it", "End-to-end encrypted", true) }
             prefs.listen -> Route("No push app on this phone",
-                "seimei keeps its own connection instead. A push app saves battery.", false)
+                "${Push.brand(ctx)} keeps its own connection instead. A push app saves battery.", false)
             else -> Route("No notifications",
                 "Install a push app, or turn on the background connection", false)
         }

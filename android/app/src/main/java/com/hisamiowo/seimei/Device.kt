@@ -18,13 +18,24 @@ import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
+import org.json.JSONObject
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
+
+const val DEFAULT_BRAND = "seimei"
+
+fun normalizeBrand(raw: String?): String {
+    val clean = (raw ?: "").filter { !it.isISOControl() }.trim().take(60)
+    return clean.ifEmpty { DEFAULT_BRAND }
+}
 
 /** What the app remembers between launches. The login token is never stored. */
 class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("seimei", Context.MODE_PRIVATE)
 
+    var brand: String
+        get() = normalizeBrand(p.getString("brand", null))
+        set(v) = p.edit().putString("brand", normalizeBrand(v)).apply()
     var server: String
         get() = p.getString("server", null) ?: BuildConfig.SERVER
         set(v) = p.edit().putString("server", v).apply()
@@ -39,17 +50,28 @@ class Prefs(ctx: Context) {
     var usageHarness: String
         get() = p.getString("usageHarness", null) ?: "all"
         set(v) = p.edit().putString("usageHarness", v).apply()
-    /** The theme: one of THEMES. */
+    /** Raw JSON of the server's `[theme]` config; null when the server sets no theme. */
+    var serverThemeJson: String?
+        get() = p.getString("serverTheme", null)
+        set(v) = p.edit().putString("serverTheme", v).apply()
+    val serverTheme: JSONObject?
+        get() = parseServerTheme(serverThemeJson)
+    val customTheme: JSONObject?
+        get() = serverTheme?.optJSONObject("custom")
+    /** The theme: one of THEMES or CUSTOM_THEME; falls back to the server's default preset before Catppuccin. */
     var theme: String
-        get() = p.getString("theme", null) ?: "catppuccin"
+        get() {
+            val raw = p.getString("theme", null) ?: serverTheme?.optString("preset")?.ifEmpty { null } ?: "catppuccin"
+            return if (raw == CUSTOM_THEME && customTheme == null) "catppuccin" else raw
+        }
         set(v) = p.edit().putString("theme", v).apply()
-    /** Light or dark: "system", "light" or "dark". */
+    /** Light or dark: "system", "light" or "dark"; falls back to the server's default mode before system. */
     var themeMode: String
-        get() = p.getString("themeMode", "system") ?: "system"
+        get() = p.getString("themeMode", null) ?: serverTheme?.optString("mode")?.ifEmpty { null } ?: "system"
         set(v) = p.edit().putString("themeMode", v).apply()
-    /** Catppuccin's accent; null for its default (mauve). */
+    /** Catppuccin's accent; falls back to the server's default accent before mauve. */
     var accent: String?
-        get() = p.getString("accent", null)
+        get() = p.getString("accent", null) ?: serverTheme?.optString("accent")?.ifEmpty { null }
         set(v) = p.edit().putString("accent", v).apply()
     /** The wallpaper seed last sent to the server, so it is sent again only when the wallpaper changes. */
     var seedSent: String?
@@ -195,7 +217,7 @@ sealed interface Unlock {
 }
 
 /** Shows the fingerprint prompt; a success unlocks the signer for exactly one signature. */
-suspend fun fingerprint(activity: Activity, signer: Signature): Unlock = suspendCoroutine { cont ->
+suspend fun fingerprint(activity: Activity, signer: Signature, brand: String = DEFAULT_BRAND): Unlock = suspendCoroutine { cont ->
     var done = false
     fun finish(u: Unlock) {
         if (!done) {
@@ -205,7 +227,7 @@ suspend fun fingerprint(activity: Activity, signer: Signature): Unlock = suspend
     }
     val exec = activity.mainExecutor
     val prompt = BiometricPrompt.Builder(activity)
-        .setTitle("Open seimei")
+        .setTitle("Open $brand")
         .setAllowedAuthenticators(BIOMETRIC_STRONG)
         .setNegativeButton("Cancel", exec) { _, _ -> finish(Unlock.Cancelled) }
         .build()
@@ -227,7 +249,7 @@ suspend fun fingerprint(activity: Activity, signer: Signature): Unlock = suspend
  * Shows the screen lock prompt; a success lets the key sign for SCREEN_LOCK_SECONDS.
  * The prompt has no Cancel button: Android does not allow one beside the screen lock, whose own screen has a back gesture.
  */
-suspend fun screenLock(activity: Activity): Unlock = suspendCoroutine { cont ->
+suspend fun screenLock(activity: Activity, brand: String = DEFAULT_BRAND): Unlock = suspendCoroutine { cont ->
     var done = false
     fun finish(u: Unlock) {
         if (!done) {
@@ -236,7 +258,7 @@ suspend fun screenLock(activity: Activity): Unlock = suspendCoroutine { cont ->
         }
     }
     val prompt = BiometricPrompt.Builder(activity)
-        .setTitle("Open seimei")
+        .setTitle("Open $brand")
         .setAllowedAuthenticators(DEVICE_CREDENTIAL)
         .build()
     prompt.authenticate(CancellationSignal(), activity.mainExecutor,

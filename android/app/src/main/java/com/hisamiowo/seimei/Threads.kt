@@ -72,7 +72,7 @@ fun ThreadsTab(vm: Seimei) {
     if (open.isEmpty() && vm.threadsArchived == 0) {
         Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
             Text("No side threads yet", fontWeight = FontWeight.Medium, fontSize = 16.sp)
-            Text("Start one with the pen above, or hold a message of seimei's", Modifier.padding(top = 6.dp), fontSize = 14.sp,
+            Text("Start one with the pen above, or hold a message of ${vm.brand}'s", Modifier.padding(top = 6.dp), fontSize = 14.sp,
                 color = LocalExtra.current.text3, textAlign = TextAlign.Center)
         }
         return
@@ -171,9 +171,9 @@ fun SendSheet(vm: Seimei, pg: Page, done: () -> Unit) {
         vm.threadSummary(pg.id).onSuccess { text = it }.onFailure { error = "${it.message}. Write it yourself." }
         ready = true
     }
-    Sheet(done, "Send to seimei") {
+    Sheet(done, "Send to ${vm.brand}") {
         TextField(text, { text = it }, Modifier.fillMaxWidth().heightIn(min = 140.dp), enabled = ready,
-            placeholder = { Text(if (ready) "What seimei should know" else "Writing a summary…") },
+            placeholder = { Text(if (ready) "What ${vm.brand} should know" else "Writing a summary…") },
             textStyle = MaterialTheme.typography.bodyLarge, shape = RoundedCornerShape(16.dp), colors = fieldColors(),
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences))
         error?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
