@@ -1,5 +1,5 @@
 // The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, side threads, agents, watches, files; usage and settings at its foot.
-import { $, S, hooks, el, svg, fmtPct, short, when } from './util.js';
+import { $, S, hooks, brand, el, svg, fmtPct, short, when } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen } from './agents.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
@@ -133,7 +133,8 @@ const watchNodes = new Map();
 
 function ensureUI() {
   if (ui) return ui;
-  const seimei = item(glyph(), 'seimei', { run: () => nav.go('chat') });
+  const seimei = item(glyph(), brand(), { run: () => nav.go('chat') });
+  const seimeiLbl = seimei.querySelector('.lbl');
   const search = item(svg(SEARCH, 22), 'Search', { run: () => nav.go('search') });
   const hrs = [el('hr'), el('hr'), el('hr'), el('hr')];
   const hdThreads = head('Side threads', () => nav.go('threads'));
@@ -150,7 +151,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { seimei, search, hrs, hdThreads, darch, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { seimei, seimeiLbl, search, hrs, hdThreads, darch, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -159,6 +160,8 @@ export function renderDrawer() {
   const d = ensureUI();
   const tab = S.tab;
   const parts = [];
+  const b = brand();
+  if (d.seimeiLbl && d.seimeiLbl.textContent !== b) d.seimeiLbl.textContent = b;
   setOn(d.seimei, tab === 'chat');
   setBadge(d.seimei, S.unread || 0);
   setOn(d.search, tab === 'search');

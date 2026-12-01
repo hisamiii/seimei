@@ -1224,7 +1224,8 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     fun Label(key: String, text: String) = BusyLabel(text, slow && tapped == key)
     // While an answer is on its way the tapped control keeps its colours and the rest are held at .38
     fun held(key: String) = Modifier.alpha(if (sent && tapped != key) .38f else 1f)
-    val who = if (a.subagent) "${a.who}'s subagent" else a.who
+    val actor = a.who.let { if (it.isEmpty() || it == "seimei") vm.brand else it }
+    val who = if (a.subagent) "$actor's subagent" else actor
     // An answered question keeps only the question and the answer.
     val brief = question && a.outcome != null
     Card(highlight = a.outcome == null, corner = 28.dp, pad = 16.dp) {
@@ -1398,8 +1399,9 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
         error = ""
         vm.giveSecret(a.aid, value, ::landed)
     }
+    val actor = a.who.let { if (it.isEmpty() || it == "seimei") vm.brand else it }
     Card(highlight = a.outcome == null, corner = 28.dp, pad = 16.dp) {
-        CardHead(Icons.key, bg, fg, "${a.who} asks for a secret", "saved as ${s.name}", big = true)
+        CardHead(Icons.key, bg, fg, "$actor asks for a secret", "saved as ${s.name}", big = true)
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(s.label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = if (a.outcome == null) cs.onSurface else ex.text2)
             if (a.outcome == null) {
@@ -1599,7 +1601,7 @@ fun Composer(vm: Seimei) {
                         }, leadingIcon = { Icon(Icons.doc, null) })
                     }
                 }
-                DraftField(vm.draft, vm::edit, "Message seimei", "chat", d,
+                DraftField(vm.draft, vm::edit, "Message ${vm.brand}", "chat", d,
                     Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp), maxLines = 7, focus = focus)
                 if (vm.asrOn) MicSlot(d, "chat", enabled = true) { vm.asrHint("seimei", vm.draft) }
             }

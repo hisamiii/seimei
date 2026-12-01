@@ -88,7 +88,7 @@ class Listen : Service() {
     private fun notice(text: String): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, "listen").setSmallIcon(R.drawable.ic_notify).setColor(Push.accent(this))
-            .setContentTitle("seimei").setContentText(text).setContentIntent(open).setOngoing(true).build()
+            .setContentTitle(Push.brand(this)).setContentText(text).setContentIntent(open).setOngoing(true).build()
     }
 
     private fun connect() {

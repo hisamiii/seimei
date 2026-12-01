@@ -279,6 +279,17 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         private set
     var tab by mutableStateOf("chat")
         private set
+    var brand by mutableStateOf(prefs.brand)
+        private set
+
+    private fun setBrand(raw: String?) {
+        val next = normalizeBrand(raw)
+        if (next != brand) {
+            brand = next
+            prefs.brand = next
+            Push.syncChannels(getApplication())
+        }
+    }
 
     /** Counts the user's sends from the chat: the chat jumps to the end on each. */
     var sent by mutableStateOf(0)
@@ -288,8 +299,8 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     var said by mutableStateOf("")
 
     private fun spoken(ev: JSONObject): String? = when (ev.str("type")) {
-        "assistant" -> "seimei replied"
-        "approval" -> "${ev.str("who").ifEmpty { "seimei" }} wants to ${ev.str("target").ifEmpty { ev.str("action") }}"
+        "assistant" -> "$brand replied"
+        "approval" -> "${ev.str("who").let { if (it.isEmpty() || it == "seimei") brand else it }} wants to ${ev.str("target").ifEmpty { ev.str("action") }}"
         "approval_done" -> when (ev.str("outcome")) { "approved" -> "Allowed"; "denied" -> "Denied"; else -> "Canceled" }
         "worker" -> when (ev.str("event")) {
             "asking" -> "${ev.str("name")} asks: ${firstSentence(ev.str("text"))}"
@@ -379,15 +390,17 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
         authBusy = true
         viewModelScope.launch {
-            val notSeimei = "${a.shown} answers, but it isn't seimei"
+            val notSeimei = "${a.shown} answers, but it isn't $brand"
             try {
-                if (Api(a.url).get("api/hello").has("seimei")) {
+                val hello = Api(a.url).get("api/hello")
+                if (hello.has("seimei")) {
+                    if (hello.has("name")) setBrand(hello.optString("name"))
                     pairServer = a.url
                     authError = null
                 } else serverError = notSeimei
             } catch (e: HttpError) {
                 // 421: seimei, but its config names another address; a browser login would fail the same way.
-                serverError = if (e.code == 421) "${a.shown} is seimei, but its config.toml gives another address as origin. Use that one." else notSeimei
+                serverError = if (e.code == 421) "${a.shown} is $brand, but its config.toml gives another address as origin. Use that one." else notSeimei
             } catch (e: JSONException) {
                 serverError = notSeimei
             } catch (e: IOException) {
@@ -449,7 +462,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 }
             } catch (e: JSONException) {
                 DeviceKey.delete()
-                authError = "The server's answer made no sense. Is this seimei?"
+                authError = "The server's answer made no sense. Is this $brand?"
             } catch (e: IOException) {
                 DeviceKey.delete()
                 authError = "Couldn't reach ${server.substringAfter("://")}"
@@ -482,14 +495,14 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 val guard = prefs.keyGuard
                 val unlocked = try {
                     when (guard) {
-                        KeyGuard.Fingerprint -> fingerprint(activity, DeviceKey.signer())
+                        KeyGuard.Fingerprint -> fingerprint(activity, DeviceKey.signer(), brand)
                         KeyGuard.ScreenLock -> {
                             // Before the prompt, so a removed screen lock leads to pairing again, not to a prompt that cannot work.
                             try {
                                 DeviceKey.signer()
                             } catch (e: UserNotAuthenticatedException) {
                             }
-                            screenLock(activity)
+                            screenLock(activity, brand)
                         }
                         KeyGuard.Open -> Unlock.Ok(DeviceKey.signer())
                     }
@@ -590,6 +603,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         Delivery.forget(getApplication(), prefs)
         DeviceKey.delete()
         prefs.device = null
+        setBrand(null)
         api.token = null
         Push.live = null
         phase = Phase.Pair
@@ -763,6 +777,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     private suspend fun loadHistory() {
         val r = api.get("api/history?limit=200")
+        if (r.has("name")) setBrand(r.optString("name"))
         val evs = r.getJSONArray("events")
         events = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
         lastId = r.getLong("last")
@@ -794,6 +809,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     /** With a copy at hand, only the state and the list come fresh; a copy further behind than the chat keeps is fetched anew, as on the web page: the replay would replace it all. */
     private suspend fun catchUp() {
         val r = api.get("api/history?limit=0")
+        if (r.has("name")) setBrand(r.optString("name"))
         val last = r.getLong("last")
         if (last < lastId || last - lastId > Store.CHAT_KEEP) return loadHistory()
         r.optJSONObject("state")?.let { setState(it) }
@@ -1459,7 +1475,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         api.post("api/threads/$id/post", JSONObject().put("text", text))
         undo = { closePage(); show("chat") }
         snackAction = "Show"
-        snack = "Sent to seimei"
+        snack = "Sent to $brand"
         null
     } catch (e: IOException) {
         errorOf(e)
@@ -1627,7 +1643,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                         val r = api.post("api/sessions/${pg.id}/send", body)
                         // The session held a relayed message for the user's OK: say where to give it.
                         if (r.optBoolean("held")) snack = r.str("note").ifEmpty { "It waits for your OK in the session" }
-                        else if (r.str("via") == "seimei") snack = "seimei passes it on"
+                        else if (r.str("via") == "seimei") snack = "$brand passes it on"
                         viewModelScope.launch { delay(500); if (page === pg) pg.poke.trySend(Unit) }
                     }
                 }
@@ -1698,7 +1714,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     doc.id = api.upload(name) { cr.openInputStream(uri) ?: throw IOException("cannot read $name") }.str("id")
                 } catch (e: SecurityException) {
                     pg.files = pg.files - doc
-                    pg.note = "seimei may not read $name."
+                    pg.note = "$brand may not read $name."
                 } catch (e: IOException) {
                     pg.files = pg.files - doc
                     pg.note = "Couldn't upload $name: ${errorOf(e)}"
@@ -2065,7 +2081,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     doc.id = api.upload(name) { cr.openInputStream(uri) ?: throw IOException("cannot read $name") }.str("id")
                 } catch (e: SecurityException) {
                     attachments = attachments - doc
-                    chat.local("seimei may not read $name. Share it again from the app it is in.")
+                    chat.local("$brand may not read $name. Share it again from the app it is in.")
                     publish()
                 } catch (e: IOException) {
                     attachments = attachments - doc

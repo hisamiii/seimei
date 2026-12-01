@@ -410,3 +410,48 @@ async fn a_browser_gets_pushes_while_its_page_is_away() {
     assert!(auth.push_devices().is_empty(), "the gone subscription is dropped");
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_brand_flows_into_push_titles_bundles_and_approvals() {
+    let d = dir("custom-brand");
+    let events = Arc::new(EventLog::open(&d.join("e.jsonl")).unwrap());
+    let auth = Arc::new(Auth::with_brand(&d, "http://localhost:8417", "kuro"));
+    let (phone, other) = phones(&auth);
+    auth.set_push(&other, None);
+    auth.set_push(&phone, Some(json!({"ws": seimei_core::push::secret_hash("s3cr3t")})));
+    let p = Push::with_brand(
+        events.clone(),
+        Some(auth.clone()),
+        Fcm::new(d.join("none.json")),
+        WebPush::new(d.join("vapid.pem"), "x"),
+        "kuro",
+    );
+    tokio::spawn(p.clone().run());
+    settle().await;
+    let (_ws_id, mut ws_rx) = p.stream.connect(&phone);
+
+    // Test push uses the configured brand.
+    p.test(&phone);
+    settle().await;
+    let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!((&frame["title"], &frame["body"]), (&json!("kuro"), &json!("Notifications work.")));
+
+    // Empty ping title falls back to the configured brand; a second ping bundles under "<n> from <brand>".
+    assert_eq!(p.ping("", "first", "normal", None, false), 1);
+    settle().await;
+    let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!((&frame["title"], &frame["body"]), (&json!("kuro"), &json!("first")));
+
+    assert_eq!(p.ping("build", "green", "normal", None, false), 1);
+    settle().await;
+    let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(frame["title"], "2 from kuro");
+
+    // Approval from internal speaker "seimei" displays the configured brand.
+    events.add(json!({"type": "approval", "aid": "a9", "who": "seimei", "action": "command",
+                      "target": "run a command", "detail": "ls"}));
+    settle().await;
+    let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!((&frame["title"], &frame["body"]), (&json!("kuro wants to run a command"), &json!("ls")));
+    std::fs::remove_dir_all(&d).unwrap();
+}

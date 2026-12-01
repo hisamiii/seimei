@@ -201,8 +201,9 @@ fun ApprovalCard(a: Item.Approval, vm: Model) {
     var sent by remember(a.aid) { mutableStateOf<Boolean?>(null) }
     val open = a.outcome == null && sent == null
     val secret = a.secret
-    val title = if (secret != null) "${a.who.ifEmpty { "seimei" }} asks for a secret: ${secret.label}"
-        else "${a.who.ifEmpty { "seimei" }} wants to ${a.target.ifEmpty { a.action }}"
+    val who = a.who.let { if (it.isEmpty() || it == "seimei") vm.brand else it }
+    val title = if (secret != null) "$who asks for a secret: ${secret.label}"
+        else "$who wants to ${a.target.ifEmpty { a.action }}"
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(t.container)
             .let { if (open) it.border(1.5.dp, t.primary, RoundedCornerShape(16.dp)) else it }.padding(8.dp),

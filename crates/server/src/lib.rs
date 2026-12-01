@@ -105,6 +105,7 @@ struct Asset {
 
 /// The server's shared state: the parts from core plus the web page's files, built once at startup.
 pub struct App {
+    pub brand: String,
     pub events: Arc<EventLog>,
     pub auth: Option<Arc<Auth>>,
     pub origins: HashSet<String>,
@@ -179,20 +180,18 @@ impl App {
             voice,
         } = setup;
         let state = state.as_path();
+        let brand = push.brand().to_string();
         // Only these Host headers are served: a page using DNS rebinding cannot read the API from the browser.
         let mut hosts: HashSet<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
         hosts.extend(origins.iter().filter_map(|o| url::Url::parse(o).ok()?.host_str().map(String::from)));
-        let (version, mut assets) = load_web(web.as_deref());
+        let (version, mut assets) = load_web(web.as_deref(), &brand);
         let mut pages = HashMap::new();
         for name in ["index.html", "login.html"] {
             let page = assets
                 .remove(name)
-                .map(|a| {
-                    let raw = if a.gzip { gunzip_bytes(&a.bytes).unwrap_or(a.bytes) } else { a.bytes };
-                    String::from_utf8_lossy(&raw).into_owned()
-                })
+                .map(|a| String::from_utf8_lossy(&raw_asset(&a)).into_owned())
                 .unwrap_or_default();
-            let page = page.replace("\"static/", &format!("\"static/{version}/"));
+            let page = brand_page(&page, &brand).replace("\"static/", &format!("\"static/{version}/"));
             let raw = Bytes::from(page);
             let asset = match gzip_bytes(&raw) {
                 Some(gz) if gz.len() < raw.len() => Asset { bytes: gz, gzip: true },
@@ -287,6 +286,7 @@ impl App {
         let _ = pool.push.set(push.clone());
         let watcher = Arc::new(Watcher::new(events.clone(), pool.clone()));
         Ok(App {
+            brand,
             events,
             auth,
             origins,
@@ -379,9 +379,65 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/web.rs"));
 }
 
+fn raw_asset(asset: &Asset) -> Bytes {
+    if asset.gzip { gunzip_bytes(&asset.bytes).unwrap_or_else(|| asset.bytes.clone()) } else { asset.bytes.clone() }
+}
+
+fn pack_asset(name: &str, data: Vec<u8>) -> Asset {
+    let keep_raw = matches!(name, "index.html" | "login.html");
+    if !keep_raw && is_compressible(name) && data.len() >= 256 {
+        match gzip_bytes(&data) {
+            Some(gz) if gz.len() < data.len() => Asset { bytes: gz, gzip: true },
+            _ => Asset { bytes: Bytes::from(data), gzip: false },
+        }
+    } else {
+        Asset { bytes: Bytes::from(data), gzip: false }
+    }
+}
+
+/// Applies the configured brand name to the web manifest and service worker fallback.
+fn brand_assets(brand: &str, files: &mut [(String, Asset)]) {
+    for (name, asset) in files.iter_mut() {
+        if name == "manifest.webmanifest" {
+            let raw = raw_asset(asset);
+            if let Ok(mut v) = serde_json::from_slice::<Value>(&raw)
+                && let Some(obj) = v.as_object_mut()
+            {
+                obj.insert("name".into(), json!(brand));
+                obj.insert("short_name".into(), json!(brand));
+                if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
+                    *asset = pack_asset(name, bytes);
+                }
+            }
+        } else if name == "sw.js" {
+            let raw = raw_asset(asset);
+            let js = String::from_utf8_lossy(&raw);
+            let fallback = serde_json::to_string(brand).unwrap_or_else(|_| "\"seimei\"".into());
+            let out = js.replace("d.title || 'seimei'", &format!("d.title || {fallback}"));
+            *asset = pack_asset(name, out.into_bytes());
+        }
+    }
+}
+
+/// Applies the configured brand name to the embedded HTML shell and login page.
+fn brand_page(html: &str, brand: &str) -> String {
+    let escaped = seimei_core::brand::html_escape(brand);
+    html.replace(
+        "<meta name=\"application-name\" content=\"seimei\">",
+        &format!("<meta name=\"application-name\" content=\"{escaped}\">"),
+    )
+    .replace("<title>seimei</title>", &format!("<title>{escaped}</title>"))
+    .replace("<h1 id=\"title\">seimei</h1>", &format!("<h1 id=\"title\">{escaped}</h1>"))
+    .replace("<h1>seimei</h1>", &format!("<h1>{escaped}</h1>"))
+    .replace("<b id=\"hello-name\">seimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
+    .replace("<b>seimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
+    .replace("placeholder=\"Message seimei\"", &format!("placeholder=\"Message {escaped}\""))
+    .replace("aria-label=\"Message seimei\"", &format!("aria-label=\"Message {escaped}\""))
+}
+
 /// The page files: the ones built in, or a snapshot of a folder at startup, so edits on disk never mix with a running server.
 /// Assets live under /static/<hash>/, so a restart gets fresh URLs past any cache.
-fn load_web(web: Option<&Path>) -> (String, HashMap<String, Asset>) {
+fn load_web(web: Option<&Path>, brand: &str) -> (String, HashMap<String, Asset>) {
     let mut files: Vec<(String, Asset)> = vec![];
     if let Some(web) = web {
         let mut stack = vec![web.to_path_buf()];
@@ -392,32 +448,26 @@ fn load_web(web: Option<&Path>) -> (String, HashMap<String, Asset>) {
                     stack.push(p);
                 } else if let Ok(data) = std::fs::read(&p) {
                     let name = p.strip_prefix(web).unwrap().to_string_lossy().into_owned();
-                    let keep_raw = matches!(name.as_str(), "index.html" | "login.html");
-                    let asset = if !keep_raw && is_compressible(&name) && data.len() >= 256 {
-                        match gzip_bytes(&data) {
-                            Some(gz) if gz.len() < data.len() => Asset { bytes: gz, gzip: true },
-                            _ => Asset { bytes: Bytes::from(data), gzip: false },
-                        }
-                    } else {
-                        Asset { bytes: Bytes::from(data), gzip: false }
-                    };
+                    let asset = pack_asset(&name, data);
                     files.push((name, asset));
                 }
             }
         }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
     } else {
         files = embedded::WEB
             .iter()
             .map(|&(n, d, gz)| (n.to_string(), Asset { bytes: Bytes::from_static(d), gzip: gz }))
             .collect();
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    (web_version(&files), files.into_iter().collect())
+    brand_assets(brand, &mut files);
+    (web_version(&files, brand), files.into_iter().collect())
 }
 
 /// The files' hash, in name order: their /static/<hash>/ URLs.
-fn web_version(files: &[(String, Asset)]) -> String {
+fn web_version(files: &[(String, Asset)], brand: &str) -> String {
     let mut h = openssl::sha::Sha256::new();
+    h.update(brand.as_bytes());
     for (name, asset) in files {
         h.update(name.as_bytes());
         h.update(&asset.bytes);
@@ -845,9 +895,9 @@ async fn service_worker(State(app): Shared, headers: HeaderMap) -> Response {
     r
 }
 
-/// Public: tells the app's first-run check that this address is seimei. Nothing about the machine.
-async fn hello() -> Response {
-    ok(json!({"seimei": 1}))
+/// Public: tells the app's first-run check that this address is seimei, and its user-facing name. Nothing about the machine.
+async fn hello(State(app): Shared) -> Response {
+    ok(json!({"seimei": 1, "name": app.brand}))
 }
 
 fn logged_in(app: &App, how: &str, headers: &HeaderMap) -> Response {
@@ -926,7 +976,8 @@ async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Respo
 }
 
 async fn me(State(app): Shared) -> Response {
-    ok(json!({"auth": app.auth.is_some(), "passkeys": app.auth.as_ref().map(|a| a.passkey_count()).unwrap_or(0)}))
+    ok(json!({"auth": app.auth.is_some(), "passkeys": app.auth.as_ref().map(|a| a.passkey_count()).unwrap_or(0),
+              "name": app.brand}))
 }
 
 async fn pair(State(app): Shared, headers: HeaderMap) -> Response {
@@ -1128,6 +1179,8 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let _ = serde_json::to_writer(&mut buf, &app.workers()["list"]);
     buf.extend_from_slice(b",\"threads\":");
     let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
+    buf.extend_from_slice(b",\"name\":");
+    let _ = serde_json::to_writer(&mut buf, &app.brand);
     buf.push(b'}');
     ok_json_bytes(buf)
 }
@@ -1470,7 +1523,8 @@ async fn file(
         .into_response();
     if q.get("download").is_some_and(|d| !d.is_empty()) && !thumb {
         let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let v = format!("attachment; filename=\"seimei-{}{ext}\"", seimei_core::util::cut(&name, 8));
+        let slug = seimei_core::brand::slug(&app.brand);
+        let v = format!("attachment; filename=\"{slug}-{}{ext}\"", seimei_core::util::cut(&name, 8));
         r.headers_mut().insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&v).unwrap());
     }
     r
@@ -2713,5 +2767,95 @@ mod tests {
         hide_denied(&mut evs, &["/srv/keys/".into()]);
         assert_eq!(evs[0]["attachments"][0], json!({"name": "id.pem", "kind": "file", "denied": true}));
         assert_eq!(evs[0]["attachments"][1]["path"], "/srv/pics/a.png");
+    }
+
+    #[tokio::test]
+    async fn branding_defaults_to_seimei_and_applies_custom_name() {
+        let make = |brand: Option<&str>| {
+            let dir = std::env::temp_dir().join(format!("seimei-server-brand-{}", seimei_core::util::uuid4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+            events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+            let push = match brand {
+                Some(b) => Push::with_brand(
+                    events.clone(),
+                    None,
+                    seimei_core::push::Fcm::new(dir.join("fcm.json")),
+                    seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+                    b,
+                ),
+                None => Push::new(
+                    events.clone(),
+                    None,
+                    seimei_core::push::Fcm::new(dir.join("fcm.json")),
+                    seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+                ),
+            };
+            let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+            let app = Arc::new(
+                App::new(Setup {
+                    events,
+                    auth: None,
+                    origins: ["https://example.test".into()].into(),
+                    web: None,
+                    state: dir.clone(),
+                    push,
+                    dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                    shikigami: "default".into(),
+                    terminal: "sh".into(),
+                    plugins,
+                    asr: None,
+                    voice: seimei_core::voice::Config::from_toml(None),
+                })
+                .unwrap(),
+            );
+            (app, dir)
+        };
+
+        let body_json = |resp: Response| async {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+
+        // Default branding: "seimei".
+        let (def, dir_def) = make(None);
+        assert_eq!(def.brand, "seimei");
+        assert_eq!(body_json(hello(State(def.clone())).await).await, json!({"seimei": 1, "name": "seimei"}));
+        assert_eq!(body_json(me(State(def.clone())).await).await["name"], "seimei");
+        assert_eq!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await["name"], "seimei");
+        assert_eq!(body_json(threads::gallery(State(def.clone())).await).await["items"][0]["from"], "seimei");
+        let def_index = String::from_utf8_lossy(&raw_asset(&def.pages["index.html"])).into_owned();
+        let def_login = String::from_utf8_lossy(&raw_asset(&def.pages["login.html"])).into_owned();
+        assert!(def_index.contains("<title>seimei</title>"));
+        assert!(def_index.contains("<meta name=\"application-name\" content=\"seimei\">"));
+        assert!(def_login.contains("<h1>seimei</h1>"));
+        let def_manifest: Value = serde_json::from_slice(&raw_asset(&def.assets["manifest.webmanifest"])).unwrap();
+        assert_eq!((&def_manifest["name"], &def_manifest["short_name"]), (&json!("seimei"), &json!("seimei")));
+
+        // Custom branding with HTML-special characters.
+        let (custom, dir_custom) = make(Some("Kuro & <Lab>"));
+        assert_eq!(custom.brand, "Kuro & <Lab>");
+        assert_eq!(body_json(hello(State(custom.clone())).await).await, json!({"seimei": 1, "name": "Kuro & <Lab>"}));
+        assert_eq!(body_json(me(State(custom.clone())).await).await["name"], "Kuro & <Lab>");
+        assert_eq!(
+            body_json(history(State(custom.clone()), Query(HashMap::new())).await).await["name"],
+            "Kuro & <Lab>"
+        );
+        assert_eq!(body_json(threads::gallery(State(custom.clone())).await).await["items"][0]["from"], "Kuro & <Lab>");
+        let custom_index = String::from_utf8_lossy(&raw_asset(&custom.pages["index.html"])).into_owned();
+        let custom_login = String::from_utf8_lossy(&raw_asset(&custom.pages["login.html"])).into_owned();
+        assert!(custom_index.contains("<title>Kuro &amp; &lt;Lab&gt;</title>"));
+        assert!(custom_index.contains("<meta name=\"application-name\" content=\"Kuro &amp; &lt;Lab&gt;\">"));
+        assert!(custom_index.contains("<h1 id=\"title\">Kuro &amp; &lt;Lab&gt;</h1>"));
+        assert!(custom_index.contains("placeholder=\"Message Kuro &amp; &lt;Lab&gt;\""));
+        assert!(custom_login.contains("<h1>Kuro &amp; &lt;Lab&gt;</h1>"));
+        let manifest: Value = serde_json::from_slice(&raw_asset(&custom.assets["manifest.webmanifest"])).unwrap();
+        assert_eq!((&manifest["name"], &manifest["short_name"]), (&json!("Kuro & <Lab>"), &json!("Kuro & <Lab>")));
+        let sw_raw = raw_asset(&custom.assets["sw.js"]);
+        let sw = String::from_utf8_lossy(&sw_raw);
+        assert!(sw.contains("d.title || \"Kuro & <Lab>\""), "{sw}");
+
+        let _ = std::fs::remove_dir_all(&dir_def);
+        let _ = std::fs::remove_dir_all(&dir_custom);
     }
 }

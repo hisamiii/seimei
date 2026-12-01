@@ -91,7 +91,7 @@ fun SecretsSheet(vm: Seimei, done: () -> Unit) {
         AlertDialog(
             onDismissRequest = { asking = null },
             title = { Text("Delete $name?") },
-            text = { Text("The file is removed. A plugin that read it keeps it until seimei restarts; revoke it at its service if it may have leaked") },
+            text = { Text("The file is removed. A plugin that read it keeps it until ${vm.brand} restarts; revoke it at its service if it may have leaked") },
             confirmButton = {
                 TextButton({
                     asking = null
@@ -129,7 +129,7 @@ fun ActivitySheet(vm: Seimei, done: () -> Unit) {
             dayLabel(day.first().optDouble("t")) to day.map { c ->
                 AuditRow(
                     time = clock(c.optDouble("t")),
-                    who = c.str("who"),
+                    who = c.str("who").let { if (it == "seimei") vm.brand else it },
                     tool = c.str("tool").replace(MCP_PREFIX_RE, ""),
                     failed = c.optBoolean("failed"),
                     what = auditWhat(c),

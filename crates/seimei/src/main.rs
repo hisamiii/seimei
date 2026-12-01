@@ -330,6 +330,8 @@ struct Config {
 struct Server {
     port: u16,
     origin: Option<String>,
+    /// User-facing brand name shown in the web UI, apps and notifications.
+    name: Option<String>,
     web: bool,
     /// The watch's adb relay on 127.0.0.1 (docs/watch-adb.md); 0 turns it off.
     adb: u16,
@@ -337,7 +339,7 @@ struct Server {
 
 impl Default for Server {
     fn default() -> Self {
-        Server { port: 8417, origin: None, web: true, adb: 5590 }
+        Server { port: 8417, origin: None, name: None, web: true, adb: 5590 }
     }
 }
 
@@ -405,6 +407,7 @@ fn main() {
         .unwrap_or_default();
     seimei_core::plan::set(seimei_core::plan::from_config(cfg.models.as_ref()));
     let mut port = cfg.server.port;
+    let brand = seimei_core::brand::normalize(cfg.server.name.as_deref());
     // The address phones and browsers use (also the passkey domain): set it when seimei sits behind a tunnel.
     let origin = cfg.server.origin.clone().unwrap_or(format!("http://localhost:{port}"));
     let state = if a.dev { data_dir().join("dev") } else { data_dir() };
@@ -419,7 +422,7 @@ fn main() {
         return update::run(a.check, &state);
     }
     if a.command != "serve" {
-        return account(&Auth::new(&state, &origin), &a, &state);
+        return account(&Auth::with_brand(&state, &origin, &brand), &a, &state);
     }
     // `[server] web = false`: the plugins without the phone server.
     let web_on = cfg.server.web;
@@ -428,7 +431,8 @@ fn main() {
         port += 1;
         let origins = [format!("http://localhost:{port}"), format!("http://127.0.0.1:{port}")].into();
         // The login stays on unless --no-login (any local process could drive a login-free server).
-        let auth = (!a.no_login).then(|| Arc::new(Auth::new(&state, &format!("http://localhost:{port}"))));
+        let auth =
+            (!a.no_login).then(|| Arc::new(Auth::with_brand(&state, &format!("http://localhost:{port}"), &brand)));
         eprintln!(
             "WARNING seimei: DEV MODE ({}): http://localhost:{port}, state in {}",
             if auth.is_some() { "login on" } else { "no login" },
@@ -436,7 +440,7 @@ fn main() {
         );
         (origins, auth)
     } else {
-        let auth = Arc::new(Auth::new(&state, &origin));
+        let auth = Arc::new(Auth::with_brand(&state, &origin, &brand));
         if let Some(e) = auth.unreadable() {
             die(&unreadable(&state, &e));
         }
@@ -453,11 +457,12 @@ fn main() {
             .unwrap_or_else(|e| die(&format!("port {port}: {e}")))
     });
     let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap_or_else(|e| die(&format!("events: {e}"))));
-    let push = Push::new(
+    let push = Push::with_brand(
         events.clone(),
         auth.clone(),
         Fcm::new(data_dir().join("firebase/service-account.json")),
         WebPush::new(state.join("push-vapid.pem"), &origin),
+        &brand,
     );
     if let Some(auth) = &auth {
         let (ev, p) = (events.clone(), push.clone());
@@ -545,7 +550,7 @@ fn main() {
                 }
                 // A reply cut off mid-stream would vanish without a word.
                 if dispatcher.busy() {
-                    let text = "seimei restarted mid-reply; that turn was cut off.";
+                    let text = format!("{} restarted mid-reply; that turn was cut off.", app.brand);
                     events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
                 }
                 // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
@@ -670,14 +675,14 @@ fn main() {
                 }
             }
         });
-        let (d, pool, ev) = (app.dispatcher.clone(), app.pool.clone(), events.clone());
+        let (d, pool, ev, update_brand) = (app.dispatcher.clone(), app.pool.clone(), events.clone(), app.brand.clone());
         let d2 = d.clone();
         tokio::spawn(update::restart_when_idle(
             state.clone(),
             move || !d.busy() && pool.running() == 0,
             async move |version: &str| {
                 d2.handoff().await;
-                let text = format!("Restarting on seimei {version}.");
+                let text = format!("Restarting on {update_brand} {version}.");
                 ev.add(serde_json::json!({"type": "system", "text": text}));
                 ev.close();
             },
@@ -857,5 +862,15 @@ mod startup_tests {
         assert!(super::wait_http_ready(addr).await);
         let _ = tx.send(());
         tokio::time::timeout(std::time::Duration::from_secs(2), server).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn server_brand_config_defaults_and_overrides() {
+        let def: super::Config = toml::from_str("").unwrap();
+        assert_eq!(seimei_core::brand::normalize(def.server.name.as_deref()), "seimei");
+        let blank: super::Config = toml::from_str("[server]\nname = \"  \"\n").unwrap();
+        assert_eq!(seimei_core::brand::normalize(blank.server.name.as_deref()), "seimei");
+        let custom: super::Config = toml::from_str("[server]\nname = \"kuro\"\n").unwrap();
+        assert_eq!(seimei_core::brand::normalize(custom.server.name.as_deref()), "kuro");
     }
 }

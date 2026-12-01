@@ -550,10 +550,11 @@ impl Watches {
             }
             taken
         };
+        let brand = self.push.brand();
         let what = if deploy.is_empty() {
-            "seimei restarted.".to_string()
+            format!("{brand} restarted.")
         } else {
-            format!("seimei restarted. {deploy}")
+            format!("{brand} restarted. {deploy}")
         };
         for r in &taken {
             self.woke(r, &what, "");
@@ -591,8 +592,9 @@ impl Watches {
             let by = by.strip_prefix("shikigami ").unwrap_or(&by).to_string();
             let or = |a: &str, b: String| if a.is_empty() { b } else { a.to_string() };
             let any = |what: &str| if target == "*" { format!("any {what}") } else { target.clone() };
+            let brand = self.push.brand();
             let (group, head, sub, at) = match trigger.as_str() {
-                "time" => ("time", or(&note, or(&title, format!("at {target}"))), or(&by, "seimei".into()), &r["due"]),
+                "time" => ("time", or(&note, or(&title, format!("at {target}"))), or(&by, brand.into()), &r["due"]),
                 "command_exits" => ("exits", crate::workers::first_line(&target, 120), note.clone(), &r["started"]),
                 "after_reboot" => {
                     let session = format!("resume {}", as_text(&r["session"]["name"]));
@@ -600,7 +602,7 @@ impl Watches {
                     (
                         "reboot",
                         head,
-                        if by.is_empty() { "seimei".into() } else { format!("left by {by}") },
+                        if by.is_empty() { brand.into() } else { format!("left by {by}") },
                         &r["created"],
                     )
                 }

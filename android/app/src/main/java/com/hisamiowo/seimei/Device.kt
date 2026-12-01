@@ -21,10 +21,20 @@ import java.util.Base64
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
+const val DEFAULT_BRAND = "seimei"
+
+fun normalizeBrand(raw: String?): String {
+    val clean = (raw ?: "").filter { !it.isISOControl() }.trim().take(60)
+    return clean.ifEmpty { DEFAULT_BRAND }
+}
+
 /** What the app remembers between launches. The login token is never stored. */
 class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("seimei", Context.MODE_PRIVATE)
 
+    var brand: String
+        get() = normalizeBrand(p.getString("brand", null))
+        set(v) = p.edit().putString("brand", normalizeBrand(v)).apply()
     var server: String
         get() = p.getString("server", null) ?: BuildConfig.SERVER
         set(v) = p.edit().putString("server", v).apply()
@@ -195,7 +205,7 @@ sealed interface Unlock {
 }
 
 /** Shows the fingerprint prompt; a success unlocks the signer for exactly one signature. */
-suspend fun fingerprint(activity: Activity, signer: Signature): Unlock = suspendCoroutine { cont ->
+suspend fun fingerprint(activity: Activity, signer: Signature, brand: String = DEFAULT_BRAND): Unlock = suspendCoroutine { cont ->
     var done = false
     fun finish(u: Unlock) {
         if (!done) {
@@ -205,7 +215,7 @@ suspend fun fingerprint(activity: Activity, signer: Signature): Unlock = suspend
     }
     val exec = activity.mainExecutor
     val prompt = BiometricPrompt.Builder(activity)
-        .setTitle("Open seimei")
+        .setTitle("Open $brand")
         .setAllowedAuthenticators(BIOMETRIC_STRONG)
         .setNegativeButton("Cancel", exec) { _, _ -> finish(Unlock.Cancelled) }
         .build()
@@ -227,7 +237,7 @@ suspend fun fingerprint(activity: Activity, signer: Signature): Unlock = suspend
  * Shows the screen lock prompt; a success lets the key sign for SCREEN_LOCK_SECONDS.
  * The prompt has no Cancel button: Android does not allow one beside the screen lock, whose own screen has a back gesture.
  */
-suspend fun screenLock(activity: Activity): Unlock = suspendCoroutine { cont ->
+suspend fun screenLock(activity: Activity, brand: String = DEFAULT_BRAND): Unlock = suspendCoroutine { cont ->
     var done = false
     fun finish(u: Unlock) {
         if (!done) {
@@ -236,7 +246,7 @@ suspend fun screenLock(activity: Activity): Unlock = suspendCoroutine { cont ->
         }
     }
     val prompt = BiometricPrompt.Builder(activity)
-        .setTitle("Open seimei")
+        .setTitle("Open $brand")
         .setAllowedAuthenticators(DEVICE_CREDENTIAL)
         .build()
     prompt.authenticate(CancellationSignal(), activity.mainExecutor,

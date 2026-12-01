@@ -1,5 +1,5 @@
 // The Usage tab: harness picker, pool-grouped quota, unified sessions, API-equivalent yield, and cache telemetry.
-import { $, S, hooks, el, svg, clock, fmtPct, getJSON, home, wearShape, ICON } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, fmtPct, getJSON, home, wearShape, ICON } from './util.js';
 import { nav } from './drawer.js';
 
 const page = $('usage');
@@ -704,7 +704,7 @@ function reopenedText(s) {
   const f = Number(s.followups || 0);
   const asks = Number(s.asks || 0);
   const by = s.followups_by || {};
-  const from = [by.seimei && `${by.seimei} seimei`, by.user && `${by.user} you`].filter(Boolean).join(', ');
+  const from = [by.seimei && `${by.seimei} ${brand()}`, by.user && `${by.user} you`].filter(Boolean).join(', ');
   const parts = [];
   if (f > 0) parts.push(`${f === 1 ? 'Once' : `${f} times`}${from ? ` (${from})` : ''}`);
   else parts.push('Never');
@@ -793,7 +793,7 @@ function createSessionNode(s) {
         tileNode = t;
       }
 
-      nameEl.textContent = item.name || item.id;
+      nameEl.textContent = item.who === 'seimei' && (!item.name || item.name === 'seimei') ? brand() : (item.name || item.id);
       const modelTxt = fmtModel(item.model);
       modelEl.textContent = modelTxt;
       modelEl.hidden = !modelTxt;

@@ -1,6 +1,6 @@
 // Settings: fingerprint login, the phone app and its pairing, this browser's notifications, the theme, the activity log, the secrets, and logging out.
 import { deviceName, register, supported } from './passkey.js';
-import { $, S, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
+import { $, S, brand, whoName, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
 import { main, toBottom } from './chat.js';
 import { sheet, sheetOpen, showSheet } from './sheet.js';
 import { openThemes } from './themepick.js';
@@ -108,8 +108,8 @@ async function openNotifications() {
   const body = [el('h2', 'list', 'Notifications')];
   const block = el('div', 'pblock');
   block.append(el('p', 'usage-note', info.on
-    ? 'This browser gets a notification when a card waits or seimei needs you, while this page is closed or hidden'
-    : 'Get a notification in this browser when a card waits or seimei needs you, while this page is closed or hidden'));
+    ? `This browser gets a notification when a card waits or ${brand()} needs you, while this page is closed or hidden`
+    : `Get a notification in this browser when a card waits or ${brand()} needs you, while this page is closed or hidden`));
   const ios = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone;
   if (Notification.permission === 'denied') {
     block.append(el('p', 'usage-note', "Notifications are blocked for this site in the browser's settings"));
@@ -179,7 +179,7 @@ async function openAudit() {
     row.addEventListener('click', toggle);
     row.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
     const top = el('div', 'atop');
-    top.append(el('time', null, clock(c.t)), el('b', null, c.who), el('span', 'tool', c.tool.replace(/^mcp__.+?__/, '')));
+    top.append(el('time', null, clock(c.t)), el('b', null, whoName(c.who)), el('span', 'tool', c.tool.replace(/^mcp__.+?__/, '')));
     if (c.failed) top.append(el('span', 'tag', 'Failed'));
     row.append(top, el('code', null, auditWhat(c)));
     list.append(row);
@@ -202,7 +202,7 @@ async function openSecrets() {
     const del = el('button', 'btn text', 'Delete');
     del.type = 'button';
     del.addEventListener('click', async () => {
-      const body = 'The file is removed. A plugin that read it keeps it until seimei restarts; revoke it at its service if it may have leaked';
+      const body = `The file is removed. A plugin that read it keeps it until ${brand()} restarts; revoke it at its service if it may have leaked`;
       if (!await ask({ headline: `Delete ${s.name}?`, body, confirm: 'Delete' })) return;
       const ok = await post(`api/secrets/${encodeURIComponent(s.name)}/delete`, {}).then(() => true, () => false);
       if (!ok) snack("Couldn't delete it");
