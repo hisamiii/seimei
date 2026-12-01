@@ -68,6 +68,7 @@ pub(crate) fn app_full(
         plugins,
         asr,
         voice,
+        theme: Default::default(),
     })
     .unwrap()
 }

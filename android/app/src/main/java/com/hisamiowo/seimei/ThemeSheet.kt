@@ -61,17 +61,27 @@ fun ThemeSheet(vm: Seimei, done: () -> Unit) {
     val dark = isDark(vm.themeMode)
     Sheet(done, "Theme") {
         ConnectedButtonGroup(MODES, vm.themeMode, { vm.setTheme(mode = it) })
-        for (pair in APP_THEMES.chunked(2)) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        for (pair in appAvailableThemes(vm.customTheme).chunked(2)) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             for (name in pair) {
                 val usable = name != "material-you" || dynamicColors
-                val t = remember(name, dark, vm.accent) { themeTokens(ctx, name, dark, vm.accent) }
-                val f = if (name == "oled") null else themeFile(ctx, name)
-                val title = if (name == "oled") "OLED" else f!!.getString("name")
-                val sub = when {
-                    !usable -> "Needs Android 12"
-                    name == "material-you" -> "From your wallpaper"
-                    name == "oled" -> if (dark) "True black" else "Pure white"
-                    else -> f!!.getJSONObject(if (dark) "dark" else "light").getString("label")
+                val t = remember(name, dark, vm.accent, vm.customTheme) { themeTokens(ctx, name, dark, vm.accent, vm.customTheme) }
+                val (title, sub) = when (name) {
+                    CUSTOM_THEME -> {
+                        val c = vm.customTheme
+                        val label = c?.optJSONObject(if (dark) "dark" else "light")?.optString("label")?.ifEmpty { null }
+                            ?: if (dark) "Dark" else "Light"
+                        (c?.optString("name")?.ifEmpty { null } ?: "Custom") to label
+                    }
+                    "oled" -> "OLED" to (if (dark) "True black" else "Pure white")
+                    else -> {
+                        val f = themeFile(ctx, name)
+                        val s = when {
+                            !usable -> "Needs Android 12"
+                            name == "material-you" -> "From your wallpaper"
+                            else -> f.getJSONObject(if (dark) "dark" else "light").getString("label")
+                        }
+                        f.getString("name") to s
+                    }
                 }
                 Tile(title, sub, t, name == vm.theme, usable, Modifier.weight(1f)) { vm.setTheme(name = name) }
             }

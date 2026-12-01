@@ -10,6 +10,21 @@ const dark = matchMedia('(prefers-color-scheme: dark)');
 let serverSeed = load(SEED);
 const listeners = new Set();
 
+function readMetaTheme() {
+  try {
+    const raw = document.querySelector('meta[name="seimei-theme"]')?.content;
+    if (!raw) return null;
+    const v = JSON.parse(raw);
+    return v && typeof v === 'object' ? v : null;
+  } catch { return null; }
+}
+
+let serverCfg = readMetaTheme();
+
+export function availableThemes() {
+  return serverCfg?.custom ? ['custom', ...THEMES] : THEMES;
+}
+
 function load(k) {
   try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; }
 }
@@ -18,7 +33,20 @@ function save(k, v) {
 }
 
 export function prefs() {
-  return { theme: 'catppuccin', mode: 'system', accent: null, seed: null, ...(load(KEY) || {}) };
+  const list = availableThemes();
+  const base = {
+    theme: serverCfg?.preset || 'catppuccin',
+    mode: serverCfg?.mode || 'system',
+    accent: serverCfg?.accent || null,
+    seed: serverCfg?.seed || null,
+  };
+  const saved = load(KEY) || {};
+  const p = { ...base };
+  for (const k of ['theme', 'mode', 'accent', 'seed']) {
+    if (saved[k] !== undefined && saved[k] !== null) p[k] = saved[k];
+  }
+  if (!list.includes(p.theme)) p.theme = list.includes(base.theme) ? base.theme : 'catppuccin';
+  return p;
 }
 
 export function isDark(p = prefs()) {
@@ -99,7 +127,8 @@ export let current = null;
 
 async function apply(p = prefs()) {
   const d = isDark(p);
-  const t = await tokens(THEMES.includes(p.theme) ? p.theme : 'catppuccin', d, p);
+  const list = availableThemes();
+  const t = await tokens(list.includes(p.theme) ? p.theme : 'catppuccin', d, p);
   const root = document.documentElement;
   setVars(root, t);
   root.style.colorScheme = d ? 'dark' : 'light';
@@ -122,10 +151,27 @@ function fetchServerSeed() {
 }
 
 export function set(change) {
-  const p = { ...prefs(), ...change };
-  save(KEY, p);
+  const stored = { ...(load(KEY) || {}), ...change };
+  save(KEY, stored);
+  const p = prefs();
   if (p.theme === 'material-you') fetchServerSeed();
   return apply(p);
+}
+
+// Updates server-provided [theme] defaults/palette from API responses (e.g. api/history).
+export function applyServerTheme(cfg) {
+  const next = cfg && typeof cfg === 'object' ? {
+    preset: cfg.preset || null,
+    mode: cfg.mode || null,
+    accent: cfg.accent || null,
+    seed: cfg.seed || null,
+    custom: !!cfg.custom,
+  } : null;
+  if (cfg?.custom && typeof cfg.custom === 'object') files.custom = Promise.resolve(cfg.custom);
+  else if (!next?.custom) delete files.custom;
+  const same = JSON.stringify(serverCfg) === JSON.stringify(next);
+  serverCfg = next;
+  if (!same || (cfg?.custom && typeof cfg.custom === 'object')) apply();
 }
 
 // The phone's seed came in (api/theme or the event stream): Material You follows it.

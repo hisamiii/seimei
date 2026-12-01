@@ -121,6 +121,7 @@ async fn run(work: std::path::PathBuf, state: std::path::PathBuf) {
         plugins,
         asr: None,
         voice: seimei_core::voice::Config::from_toml(None),
+        theme: Default::default(),
     })
     .unwrap();
     let plugins = app.pool.plugins.clone();

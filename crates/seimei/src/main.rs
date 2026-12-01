@@ -323,6 +323,7 @@ struct Config {
     agents: Option<toml::Table>,
     asr: Option<toml::Value>,
     voice: Option<toml::Value>,
+    theme: Option<toml::Table>,
 }
 
 #[derive(serde::Deserialize)]
@@ -498,6 +499,7 @@ fn main() {
         plugins,
         asr: Some(seimei_core::asr::Asr::new(seimei_core::asr::Config::from_toml(cfg.asr.as_ref()), &state)),
         voice: seimei_core::voice::Config::from_toml(cfg.voice.as_ref()),
+        theme: seimei_core::theme::Config::from_toml(cfg.theme.as_ref()),
     };
     let app = Arc::new(seimei_server::App::new(setup).unwrap_or_else(|e| die(&format!("workers: {e}"))));
     let agents = seimei_core::workers::agents_from(cfg.agents.as_ref());
@@ -872,5 +874,15 @@ mod startup_tests {
         assert_eq!(seimei_core::brand::normalize(blank.server.name.as_deref()), "seimei");
         let custom: super::Config = toml::from_str("[server]\nname = \"kuro\"\n").unwrap();
         assert_eq!(seimei_core::brand::normalize(custom.server.name.as_deref()), "kuro");
+    }
+
+    #[test]
+    fn server_theme_config_defaults_and_custom_colors() {
+        let def: super::Config = toml::from_str("").unwrap();
+        assert!(seimei_core::theme::Config::from_toml(def.theme.as_ref()).is_empty());
+        let cfg: super::Config = toml::from_str("[theme]\npreset = \"nord\"\naccent = \"#39f\"\n").unwrap();
+        let resolved = seimei_core::theme::Config::from_toml(cfg.theme.as_ref());
+        assert_eq!(resolved.preset.as_deref(), Some("custom"));
+        assert_eq!(resolved.custom.as_ref().unwrap().dark.tokens["primary"], "#3399ff");
     }
 }

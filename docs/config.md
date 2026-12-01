@@ -13,6 +13,13 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `name` | `seimei` | user-facing name shown in the web UI, apps and notifications |
 | | `web` | `true` | `false` runs only the plugins, without the phone server |
 | | `adb` | 5590 | the watch's adb relay ([watch-adb.md](watch-adb.md)); 0 is off |
+| `[theme]` | `preset` | `catppuccin` | default theme: `catppuccin`, `rose-pine`, `gruvbox`, `nord` or `material-you` |
+| | `mode` | `system` | default color mode: `system`, `light` or `dark` |
+| | `accent` | `mauve` | a Catppuccin accent name, or a `#RGB`/`#RRGGBB` hex accent color |
+| | `primary` | none | alias for a `#RGB`/`#RRGGBB` hex accent color on both dark and light sides |
+| | `seed` | `#6750a4` | default Material You seed color as `#RGB` or `#RRGGBB` |
+| | `name` | `Custom` | label in the theme picker when custom colors are set |
+| `[theme.dark]`, `[theme.light]` | palette tokens | base preset | per-side `#RGB`/`#RRGGBB` color overrides, plus optional `label` and `tints` |
 | `[dispatcher]` | `model` | `[models] work` | the dispatcher's model |
 | | `effort` | the CLI's settings | its reasoning effort: low, medium, high, xhigh or max |
 | | `name` | `seimei` | its session's name in Claude Code's registry |
@@ -82,6 +89,7 @@ Notes on the keys:
 
 - `origin` is behind HTTPS, see [reach.md](reach.md). It is also the passkey domain, and the only Host served besides localhost.
 - `web = false` still runs the plugins, the GPU queue among them.
+- `[theme]` sets defaults for clients that have not picked their own theme or light/dark mode. A hex `accent`/`primary` or any override under `[theme.dark]` or `[theme.light]` builds a custom theme on top of `preset` and derives readable container and foreground tokens. Overrides accept any palette token from `web/themes/` (`surface`, `surface-low`, `container`, `primary`, `text`, `text-2`, `text-3`, `outline`, `ok`, `warn`, `error`, and their `on-*` and `*-container` pairs). Underscores work in place of hyphens, alongside shorthand aliases (`bg`, `fg`, `muted`, `border`, `accent`). Invalid colors or presets log a warning and are ignored.
 - `[dispatcher] name` is `seimei-dev` with `--dev`.
 - `compact_window` is 80% of `[models] context` when that is less than 400000.
 - An ACP agent is one `[agents.<name>]` entry, such as `command = "vibe-acp"` for Mistral Vibe or `command = "agy"` with `args = ["acp"]` for Antigravity CLI. It keeps its own login, and its permission requests become cards. The first entry that runs `agy` is also where the user's own `agy` sessions go on when adopted.

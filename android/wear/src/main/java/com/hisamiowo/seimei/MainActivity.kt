@@ -53,7 +53,7 @@ class MainActivity : ComponentActivity() {
             CompositionLocalProvider(LocalAmbientModeManager provides rememberAmbientModeManager()) {
                 val amb = ambient()
                 LaunchedEffect(amb) { vm.onAmbient(amb) }
-                WearTheme(vm.theme) {
+                WearTheme(vm.theme, vm.customTheme) {
                     val t = LocalT.current
                     Box(Modifier.fillMaxSize().background(if (amb) Color.Black else t.surface)) {
                         if (vm.phase == Phase.Pair) PairScreen(vm) else Nav(vm)

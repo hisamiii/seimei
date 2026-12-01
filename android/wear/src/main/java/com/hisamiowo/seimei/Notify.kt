@@ -108,8 +108,11 @@ object Notify {
 
     /** Active dark theme primary ARGB for watch notifications, falling back to Mocha mauve. */
     private fun accent(ctx: Context): Int = runCatching {
-        val name = Prefs(ctx).theme.takeIf { it in THEMES && it != "material-you" } ?: "catppuccin"
-        fixedTokens(ctx, name, true, null).primary.toArgb()
+        val prefs = Prefs(ctx)
+        val custom = prefs.customTheme
+        val t = if (prefs.theme == CUSTOM_THEME && custom != null) customTokens(custom, true) else null
+        val name = prefs.theme.takeIf { it in THEMES && it != "material-you" } ?: "catppuccin"
+        (t ?: fixedTokens(ctx, name, true, null)).primary.toArgb()
     }.getOrElse { MOCHA.primary.toArgb() }
 }
 

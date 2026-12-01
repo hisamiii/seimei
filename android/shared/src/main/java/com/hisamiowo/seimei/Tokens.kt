@@ -9,6 +9,13 @@ import org.json.JSONObject
 // ---------- themes: the web page's token files (web/themes, bundled as assets), as Compose colors ----------
 
 val THEMES = listOf("catppuccin", "rose-pine", "gruvbox", "nord", "material-you")
+const val CUSTOM_THEME = "custom"
+
+fun availableThemes(custom: JSONObject?): List<String> =
+    if (custom != null) listOf(CUSTOM_THEME) + THEMES else THEMES
+
+fun parseServerTheme(raw: String?): JSONObject? =
+    raw?.takeIf { it.isNotBlank() }?.let { runCatching { JSONObject(it) }.getOrNull() }
 
 /** One side (dark or light) of a theme: the same tokens the web page sets as CSS variables. */
 class Tokens(m: Map<String, Color>, val tints: List<Color>) {
@@ -54,6 +61,12 @@ fun fixedTokens(ctx: Context, name: String, dark: Boolean, accent: String?): Tok
     val acc = f.optJSONObject("accents")?.optJSONObject(side)?.optJSONObject(accent ?: f.optString("accent"))
     if (acc != null) for (k in acc.keys()) o.put(k, acc.getString(k))
     return tokensOf(o)
+}
+
+/** A server-configured custom theme's side, or null if malformed. */
+fun customTokens(custom: JSONObject, dark: Boolean): Tokens? {
+    val side = custom.optJSONObject(if (dark) "dark" else "light") ?: return null
+    return runCatching { tokensOf(side) }.getOrNull()
 }
 
 /** Catppuccin Mocha with mauve, the default before the files are read (previews, tests). */

@@ -135,8 +135,19 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
     var pairError by mutableStateOf<String?>(null)
     var theme by mutableStateOf(prefs.theme)
         private set
+    var customTheme by mutableStateOf(prefs.customTheme)
+        private set
     var brand by mutableStateOf(prefs.brand)
         private set
+
+    private fun setServerTheme(raw: JSONObject?) {
+        val encoded = raw?.toString()
+        if (encoded != prefs.serverThemeJson) {
+            prefs.serverThemeJson = encoded
+            customTheme = prefs.customTheme
+            theme = prefs.theme
+        }
+    }
 
     private fun setBrand(raw: String?) {
         val next = normalizeBrand(raw)
@@ -268,6 +279,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         Session.api = null
         prefs.device = null
         setBrand(null)
+        setServerTheme(null)
         WatchKey.delete()
         store.clear()
         events.clear()
@@ -439,6 +451,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
     private suspend fun loadHistory() {
         val r = api.get("api/history?limit=200")
         if (r.has("name")) setBrand(r.optString("name"))
+        setServerTheme(r.optJSONObject("theme"))
         val evs = r.getJSONArray("events")
         events = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
         lastId = r.getLong("last")
@@ -466,6 +479,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
     private suspend fun catchUp() {
         val r = api.get("api/history?limit=0")
         if (r.has("name")) setBrand(r.optString("name"))
+        setServerTheme(r.optJSONObject("theme"))
         val last = r.getLong("last")
         if (last < lastId || last - lastId > Store.CHAT_KEEP) return loadHistory()
         r.optJSONObject("state")?.let { setState(it) }

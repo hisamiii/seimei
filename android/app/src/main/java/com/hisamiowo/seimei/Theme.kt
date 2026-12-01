@@ -10,6 +10,7 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import org.json.JSONObject
 
 /** An M3 scheme (Android's wallpaper colors) as seimei's tokens, by the same rules as theme.js. */
 fun materialTokens(ctx: Context, cs: ColorScheme, dark: Boolean): Tokens {
@@ -34,6 +35,9 @@ fun materialTokens(ctx: Context, cs: ColorScheme, dark: Boolean): Tokens {
 
 /** Themes offered in the phone's picker: the shared ones plus pure-black OLED. */
 val APP_THEMES = THEMES + "oled"
+
+fun appAvailableThemes(custom: JSONObject?): List<String> =
+    if (custom != null) listOf(CUSTOM_THEME) + APP_THEMES else APP_THEMES
 
 /** True-black OLED surfaces in dark mode (and pure white in light) paired with [base]'s accent and status colors. */
 fun oledTokens(base: Tokens, dark: Boolean): Tokens {
@@ -71,7 +75,8 @@ fun oledTokens(base: Tokens, dark: Boolean): Tokens {
 /** Material You needs Android 12 (the wallpaper colors); older phones get Catppuccin. */
 val dynamicColors get() = Build.VERSION.SDK_INT >= 31
 
-fun themeTokens(ctx: Context, name: String, dark: Boolean, accent: String?): Tokens = when {
+fun themeTokens(ctx: Context, name: String, dark: Boolean, accent: String?, custom: JSONObject? = null): Tokens = when {
+    name == CUSTOM_THEME && custom != null -> customTokens(custom, dark) ?: fixedTokens(ctx, "catppuccin", dark, accent)
     name == "oled" -> oledTokens(fixedTokens(ctx, "catppuccin", dark, accent), dark)
     name == "material-you" && dynamicColors -> materialTokens(ctx, if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx), dark)
     else -> fixedTokens(ctx, if (name in THEMES && name != "material-you") name else "catppuccin", dark, accent)
@@ -85,7 +90,7 @@ fun notificationAccent(ctx: Context): Int = runCatching {
         "light" -> false
         else -> (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     }
-    themeTokens(ctx, prefs.theme, dark, prefs.accent).primary.toArgb()
+    themeTokens(ctx, prefs.theme, dark, prefs.accent, prefs.customTheme).primary.toArgb()
 }.getOrElse { MOCHA.primary.toArgb() }
 
 /** The wallpaper's seed for Material You, as the web page rebuilds it: Android's primary key color (accent tone 50), whose hue is the seed's.
