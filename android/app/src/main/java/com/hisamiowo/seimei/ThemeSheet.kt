@@ -61,17 +61,25 @@ fun ThemeSheet(vm: Seimei, done: () -> Unit) {
     val dark = isDark(vm.themeMode)
     Sheet(done, "Theme") {
         ConnectedButtonGroup(MODES, vm.themeMode, { vm.setTheme(mode = it) })
-        for (pair in THEMES.chunked(2)) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        for (pair in availableThemes(vm.customTheme).chunked(2)) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             for (name in pair) {
                 val usable = name != "material-you" || dynamicColors
-                val t = remember(name, dark, vm.accent) { themeTokens(ctx, name, dark, vm.accent) }
-                val f = themeFile(ctx, name)
-                val sub = when {
-                    !usable -> "Needs Android 12"
-                    name == "material-you" -> "From your wallpaper"
-                    else -> f.getJSONObject(if (dark) "dark" else "light").getString("label")
+                val t = remember(name, dark, vm.accent, vm.customTheme) { themeTokens(ctx, name, dark, vm.accent, vm.customTheme) }
+                val (title, sub) = if (name == CUSTOM_THEME) {
+                    val c = vm.customTheme
+                    val label = c?.optJSONObject(if (dark) "dark" else "light")?.optString("label")?.ifEmpty { null }
+                        ?: if (dark) "Dark" else "Light"
+                    (c?.optString("name")?.ifEmpty { null } ?: "Custom") to label
+                } else {
+                    val f = themeFile(ctx, name)
+                    val s = when {
+                        !usable -> "Needs Android 12"
+                        name == "material-you" -> "From your wallpaper"
+                        else -> f.getJSONObject(if (dark) "dark" else "light").getString("label")
+                    }
+                    f.getString("name") to s
                 }
-                Tile(f.getString("name"), sub, t, name == vm.theme, usable, Modifier.weight(1f)) { vm.setTheme(name = name) }
+                Tile(title, sub, t, name == vm.theme, usable, Modifier.weight(1f)) { vm.setTheme(name = name) }
             }
             if (pair.size == 1) Spacer(Modifier.weight(1f))
         }

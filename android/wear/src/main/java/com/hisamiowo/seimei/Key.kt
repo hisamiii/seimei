@@ -10,6 +10,7 @@ import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
+import org.json.JSONObject
 
 const val DEFAULT_BRAND = "seimei"
 
@@ -31,8 +32,19 @@ class Prefs(ctx: Context) {
     var device: String?
         get() = p.getString("device", null)
         set(v) = p.edit().putString("device", v).apply()
+    var serverThemeJson: String?
+        get() = p.getString("serverTheme", null)
+        set(v) = p.edit().putString("serverTheme", v).apply()
+    val serverTheme: JSONObject?
+        get() = parseServerTheme(serverThemeJson)
+    val customTheme: JSONObject?
+        get() = serverTheme?.optJSONObject("custom")
     var theme: String
-        get() = p.getString("theme", null) ?: "catppuccin"
+        get() {
+            val serverPreset = serverTheme?.optString("preset")?.takeIf { it.isNotEmpty() && it != "material-you" }
+            val raw = p.getString("theme", null) ?: serverPreset ?: "catppuccin"
+            return if (raw == CUSTOM_THEME && customTheme == null) "catppuccin" else raw
+        }
         set(v) = p.edit().putString("theme", v).apply()
     var draft: String
         get() = p.getString("draft", "") ?: ""

@@ -18,6 +18,7 @@ import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
+import org.json.JSONObject
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
@@ -49,17 +50,28 @@ class Prefs(ctx: Context) {
     var usageHarness: String
         get() = p.getString("usageHarness", null) ?: "all"
         set(v) = p.edit().putString("usageHarness", v).apply()
-    /** The theme: one of THEMES. */
+    /** Raw JSON of the server's `[theme]` config; null when the server sets no theme. */
+    var serverThemeJson: String?
+        get() = p.getString("serverTheme", null)
+        set(v) = p.edit().putString("serverTheme", v).apply()
+    val serverTheme: JSONObject?
+        get() = parseServerTheme(serverThemeJson)
+    val customTheme: JSONObject?
+        get() = serverTheme?.optJSONObject("custom")
+    /** The theme: one of THEMES or CUSTOM_THEME; falls back to the server's default preset before Catppuccin. */
     var theme: String
-        get() = p.getString("theme", null) ?: "catppuccin"
+        get() {
+            val raw = p.getString("theme", null) ?: serverTheme?.optString("preset")?.ifEmpty { null } ?: "catppuccin"
+            return if (raw == CUSTOM_THEME && customTheme == null) "catppuccin" else raw
+        }
         set(v) = p.edit().putString("theme", v).apply()
-    /** Light or dark: "system", "light" or "dark". */
+    /** Light or dark: "system", "light" or "dark"; falls back to the server's default mode before system. */
     var themeMode: String
-        get() = p.getString("themeMode", "system") ?: "system"
+        get() = p.getString("themeMode", null) ?: serverTheme?.optString("mode")?.ifEmpty { null } ?: "system"
         set(v) = p.edit().putString("themeMode", v).apply()
-    /** Catppuccin's accent; null for its default (mauve). */
+    /** Catppuccin's accent; falls back to the server's default accent before mauve. */
     var accent: String?
-        get() = p.getString("accent", null)
+        get() = p.getString("accent", null) ?: serverTheme?.optString("accent")?.ifEmpty { null }
         set(v) = p.edit().putString("accent", v).apply()
     /** The wallpaper seed last sent to the server, so it is sent again only when the wallpaper changes. */
     var seedSent: String?

@@ -188,10 +188,10 @@ val TNUM: TextStyle
 fun isDark(mode: String) = when (mode) { "dark" -> true; "light" -> false; else -> androidx.compose.foundation.isSystemInDarkTheme() }
 
 @Composable
-fun SeimeiTheme(theme: String, mode: String, accent: String?, content: @Composable () -> Unit) {
+fun SeimeiTheme(theme: String, mode: String, accent: String?, custom: org.json.JSONObject? = null, content: @Composable () -> Unit) {
     val ctx = LocalContext.current
     val dark = isDark(mode)
-    val t = androidx.compose.runtime.remember(theme, dark, accent) { themeTokens(ctx, theme, dark, accent) }
+    val t = androidx.compose.runtime.remember(theme, dark, accent, custom) { themeTokens(ctx, theme, dark, accent, custom) }
     val scheme = androidx.compose.runtime.remember(t, dark) { schemeOf(t, dark) }
     androidx.compose.runtime.CompositionLocalProvider(LocalTokens provides t, LocalExtra provides Extra(t.ok, t.warn, t.text2, t.text3)) {
         MaterialTheme(colorScheme = scheme, typography = SeimeiType, content = content)
@@ -250,7 +250,7 @@ class MainActivity : ComponentActivity() {
         openTab(intent)
         if (savedInstanceState == null) takeShare(intent)
         setContent {
-            SeimeiTheme(vm.theme, vm.themeMode, vm.accent) {
+            SeimeiTheme(vm.theme, vm.themeMode, vm.accent, vm.customTheme) {
                 // Status and navigation bar icons follow the theme's side, not only the system's.
                 val dark = isDark(vm.themeMode)
                 androidx.compose.runtime.LaunchedEffect(dark) {

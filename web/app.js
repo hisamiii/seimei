@@ -12,7 +12,7 @@ import { account } from './account.js';
 import './local.js';
 import './voice.js';
 import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
-import { init as initTheme, phone as phoneTheme } from './theme.js';
+import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
 import { initLoader } from './loader.js';
 
 let lastId = 0;
@@ -369,6 +369,7 @@ async function start() {
   }
   if (r) {
     if (r.name) applyBrand(r.name);
+    applyServerTheme(r.theme || null);
     if (!kept?.length) {
       loadHistory(r);
       lastId = r.last;

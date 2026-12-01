@@ -6,6 +6,24 @@ origin = "http://localhost:8417"    # where the app and the web reach seimei (a 
 # name = "seimei"                   # user-facing name in the web UI, apps and notifications
 # web = false                       # no phone server: the plugins only
 
+# Default theme and optional custom color overrides for the web UI and apps.
+# [theme]
+# name = "Custom"                   # display name in the theme picker when custom colors are set
+# preset = "catppuccin"             # catppuccin, rose-pine, gruvbox, nord or material-you
+# mode = "system"                   # system, light or dark
+# accent = "mauve"                  # Catppuccin accent name, or a #RGB/#RRGGBB hex color
+# seed = "#6750a4"                  # default Material You seed color (#RGB or #RRGGBB)
+#
+# [theme.dark]                      # optional dark-mode token overrides (#RGB or #RRGGBB)
+# surface = "#1e1e2e"
+# primary = "#cba6f7"
+# text = "#cdd6f4"
+#
+# [theme.light]                     # optional light-mode token overrides (#RGB or #RRGGBB)
+# surface = "#eff1f5"
+# primary = "#8839ef"
+# text = "#4c4f69"
+
 [dispatcher]
 # model = "opus"                    # default: [models] work
 # effort = "high"                   # low, medium, high, xhigh or max; default: the CLI's settings

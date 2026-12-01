@@ -483,10 +483,12 @@ fun SettingsScreen(vm: Model) {
     val t = LocalT.current
     Screen {
         item("h") { Label("Theme", t.text2) }
-        items(THEMES.filter { it != "material-you" }, key = { it }) { name ->
+        items(availableThemes(vm.customTheme).filter { it != "material-you" }, key = { it }) { name ->
             val picked = vm.theme == name
+            val label = if (name == CUSTOM_THEME) vm.customTheme?.optString("name")?.ifEmpty { null } ?: "Custom"
+                else name.replace('-', ' ').cap()
             ListRow(
-                name.replace('-', ' ').cap(),
+                label,
                 bg = if (picked) t.primaryContainer else t.container,
                 color = if (picked) t.onPrimaryContainer else t.text,
                 lead = { if (picked) Ico(Icons.check, 18.dp, t.onPrimaryContainer) },

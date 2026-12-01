@@ -190,6 +190,19 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         private set
     var accent by mutableStateOf(prefs.accent)
         private set
+    var customTheme by mutableStateOf(prefs.customTheme)
+        private set
+
+    private fun setServerTheme(raw: JSONObject?) {
+        val encoded = raw?.toString()
+        if (encoded != prefs.serverThemeJson) {
+            prefs.serverThemeJson = encoded
+            customTheme = prefs.customTheme
+            theme = prefs.theme
+            themeMode = prefs.themeMode
+            accent = prefs.accent
+        }
+    }
 
     var online by mutableStateOf(false)
         private set
@@ -379,6 +392,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 val hello = Api(a.url).get("api/hello")
                 if (hello.has("seimei")) {
                     if (hello.has("name")) setBrand(hello.optString("name"))
+                    setServerTheme(hello.optJSONObject("theme"))
                     pairServer = a.url
                     authError = null
                 } else serverError = notSeimei
@@ -588,6 +602,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         DeviceKey.delete()
         prefs.device = null
         setBrand(null)
+        setServerTheme(null)
         api.token = null
         Push.live = null
         phase = Phase.Pair
@@ -750,6 +765,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     private suspend fun loadHistory() {
         val r = api.get("api/history?limit=200")
         if (r.has("name")) setBrand(r.optString("name"))
+        setServerTheme(r.optJSONObject("theme"))
         val evs = r.getJSONArray("events")
         events = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
         lastId = r.getLong("last")
@@ -781,6 +797,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     private suspend fun catchUp() {
         val r = api.get("api/history?limit=0")
         if (r.has("name")) setBrand(r.optString("name"))
+        setServerTheme(r.optJSONObject("theme"))
         val last = r.getLong("last")
         if (last < lastId || last - lastId > Store.CHAT_KEEP) return loadHistory()
         r.optJSONObject("state")?.let { setState(it) }

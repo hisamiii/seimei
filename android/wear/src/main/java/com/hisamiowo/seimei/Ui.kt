@@ -88,9 +88,12 @@ val LocalT = staticCompositionLocalOf { MOCHA }
 private val WearTypography = Typography(defaultFontFamily = Sans)
 
 @Composable
-fun WearTheme(name: String, content: @Composable () -> Unit) {
+fun WearTheme(name: String, custom: org.json.JSONObject? = null, content: @Composable () -> Unit) {
     val ctx = LocalContext.current
-    val t = remember(name) { fixedTokens(ctx, if (name in THEMES && name != "material-you") name else "catppuccin", true, null) }
+    val t = remember(name, custom) {
+        if (name == CUSTOM_THEME && custom != null) customTokens(custom, true) ?: fixedTokens(ctx, "catppuccin", true, null)
+        else fixedTokens(ctx, if (name in THEMES && name != "material-you") name else "catppuccin", true, null)
+    }
     val cs = remember(t) {
         ColorScheme(
             primary = t.primary, primaryDim = t.primary, primaryContainer = t.primaryContainer, onPrimary = t.onPrimary,
