@@ -1,0 +1,5 @@
+// Signing: set DEVELOPMENT_TEAM, and a bundle id of your own, in Local.xcconfig next to this file; git ignores it.
+SEIMEI_BUNDLE_ID = com.hisamiowo.seimei
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"
