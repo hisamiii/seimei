@@ -1,9 +1,9 @@
 //! Login: a password set on the server, passkeys added after the first login, cookie sessions, and paired phones running the seimei app, which sign a challenge with a key kept in the phone's keystore.
 //! Fields of auth.json this side does not know survive a save (the `other` maps).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
 use http::HeaderMap;
@@ -65,7 +65,7 @@ pub struct Auth {
     pub cookie: &'static str,
     webauthn: Option<Webauthn>,
     scrypt: (u64, u64, u64),
-    inner: Mutex<Inner>,
+    inner: RwLock<Inner>,
     /// One password check at a time: guesses sent in parallel would all pass the lock check before any of them counted as a failure.
     password_lock: tokio::sync::Mutex<()>,
     alarm: Mutex<Option<Alarm>>,
@@ -180,13 +180,13 @@ enum Challenge {
 
 /// Insertion-ordered map with expiry, capped at MAX_PENDING.
 struct Pending<T> {
-    order: Vec<String>,
+    order: VecDeque<String>,
     items: HashMap<String, (T, f64)>,
 }
 
 impl<T> Default for Pending<T> {
     fn default() -> Self {
-        Pending { order: vec![], items: HashMap::new() }
+        Pending { order: VecDeque::new(), items: HashMap::new() }
     }
 }
 
@@ -196,10 +196,13 @@ impl<T> Pending<T> {
         self.items.retain(|_, v| v.1 > t);
         self.order.retain(|k| self.items.contains_key(k));
         while self.items.len() >= MAX_PENDING {
-            let oldest = self.order.remove(0);
-            self.items.remove(&oldest);
+            if let Some(oldest) = self.order.pop_front() {
+                self.items.remove(&oldest);
+            } else {
+                break;
+            }
         }
-        self.order.push(key.clone());
+        self.order.push_back(key.clone());
         self.items.insert(key, (value, t + life));
     }
 
@@ -241,11 +244,24 @@ fn err<T>(s: &str) -> Result<T, AuthError> {
 pub fn scrypt(password: &str, salt: &[u8], (n, r, p): (u64, u64, u64)) -> Vec<u8> {
     let mut out = vec![0; 32];
     openssl::pkcs5::scrypt(password.as_bytes(), salt, n, r, p, 256 << 20, &mut out).expect("scrypt");
+    crate::util::trim_heap();
     out
 }
 
 fn key(token: &str) -> String {
     sha256_hex(token.as_bytes())
+}
+
+/// SHA-256 hex digest formatted on the stack with no heap allocation.
+fn key_stack(token: &str) -> [u8; 64] {
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let hash = openssl::sha::sha256(token.as_bytes());
+    let mut out = [0u8; 64];
+    for (i, &b) in hash.iter().enumerate() {
+        out[i * 2] = TABLE[(b >> 4) as usize];
+        out[i * 2 + 1] = TABLE[(b & 0x0f) as usize];
+    }
+    out
 }
 
 impl Inner {
@@ -289,7 +305,7 @@ impl Auth {
             cookie: if secure { "__Host-seimei" } else { "seimei" },
             webauthn,
             scrypt: SCRYPT,
-            inner: Mutex::new(Inner::default()),
+            inner: RwLock::new(Inner::default()),
             password_lock: tokio::sync::Mutex::new(()),
             alarm: Mutex::new(None),
         };
@@ -311,7 +327,7 @@ impl Auth {
 
     /// The state, fresh from disk when the CLI (passwd, logout-all, passkeys --clear) or anyone else changed it.
     fn lock(&self) -> Guard<'_> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.write().unwrap();
         let mtime = self.mtime();
         if mtime != g.mtime || g.known.is_none() {
             let bytes = mtime.and_then(|_| std::fs::read(&self.path).ok());
@@ -449,7 +465,17 @@ impl Auth {
         if ok {
             self.lock().failures = 0;
             if stale {
-                self.set_password(password);
+                let salt = random_bytes(16);
+                let params = self.scrypt;
+                let given = password.to_string();
+                let salt_for_hash = salt.clone();
+                if let Ok(digest) = tokio::task::spawn_blocking(move || scrypt(&given, &salt_for_hash, params)).await {
+                    let hash = hex(&digest);
+                    let mut g = self.lock();
+                    g.data.password = Some(Password { n: params.0, r: params.1, p: params.2, salt: hex(&salt), hash: hash.clone() });
+                    g.known().password = Some(hash);
+                    self.save(&mut g);
+                }
             }
             return (true, 0);
         }
@@ -485,21 +511,44 @@ impl Auth {
     }
 
     /// The token of an `Authorization: Bearer` header, if any.
-    pub fn bearer(headers: &HeaderMap) -> Option<String> {
+    pub fn bearer_str(headers: &HeaderMap) -> Option<&str> {
         let h = headers.get("authorization")?.to_str().ok()?;
         let t = h.strip_prefix("Bearer ")?.trim();
-        (!t.is_empty()).then(|| t.to_string())
+        (!t.is_empty()).then_some(t)
     }
 
-    fn token(&self, headers: &HeaderMap) -> Option<String> {
-        Self::bearer(headers).or_else(|| cookie(headers, self.cookie))
+    /// The token of an `Authorization: Bearer` header, if any.
+    pub fn bearer(headers: &HeaderMap) -> Option<String> {
+        Self::bearer_str(headers).map(String::from)
     }
 
-    /// The session record of a request, if it is logged in.
-    pub fn current(&self, headers: &HeaderMap) -> Option<Session> {
-        let token = self.token(headers)?;
+    fn token_str<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        Self::bearer_str(headers).or_else(|| cookie_str(headers, self.cookie))
+    }
+
+    /// Looks up the request's live session under a shared read lock on the common unmodified-file path.
+    fn with_session<R>(&self, headers: &HeaderMap, f: impl FnOnce(&str, &Session) -> R) -> Option<R> {
+        let token = self.token_str(headers)?;
+        let key_buf = key_stack(token);
+        let k = std::str::from_utf8(&key_buf).ok()?;
+        let mtime = self.mtime();
+        {
+            let r = self.inner.read().unwrap();
+            if mtime == r.mtime && r.known.is_some() {
+                let s = r.data.sessions.get(k)?;
+                if s.exp <= now() {
+                    return None;
+                }
+                if let Some(d) = &s.device
+                    && r.device(d).is_none()
+                {
+                    return None;
+                }
+                return Some(f(k, s));
+            }
+        }
         let g = self.lock();
-        let s = g.data.sessions.get(&key(&token))?;
+        let s = g.data.sessions.get(k)?;
         if s.exp <= now() {
             return None;
         }
@@ -508,24 +557,31 @@ impl Auth {
         {
             return None;
         }
-        Some(s.clone())
+        Some(f(k, s))
+    }
+
+    /// The session record of a request, if it is logged in.
+    pub fn current(&self, headers: &HeaderMap) -> Option<Session> {
+        self.with_session(headers, |_, s| s.clone())
     }
 
     /// True when the request carries a live session token (bearer or cookie).
     pub fn session(&self, headers: &HeaderMap) -> bool {
-        self.current(headers).is_some()
+        self.with_session(headers, |_, _| ()).is_some()
     }
 
     /// The paired phone a request comes from, if any.
     pub fn device_of(&self, headers: &HeaderMap) -> Option<String> {
-        self.current(headers)?.device
+        self.with_session(headers, |_, s| s.device.clone()).flatten()
     }
 
     /// Logs out the session of this request; unknown tokens are ignored.
     pub fn end_session(&self, headers: &HeaderMap) {
-        if let Some(token) = self.token(headers) {
+        if let Some(token) = self.token_str(headers) {
+            let key_buf = key_stack(token);
+            let k = std::str::from_utf8(&key_buf).unwrap_or("");
             let mut g = self.lock();
-            if g.data.sessions.remove(&key(&token)).is_some() {
+            if g.data.sessions.remove(k).is_some() {
                 self.save(&mut g);
             }
         }
@@ -533,9 +589,10 @@ impl Auth {
 
     /// A browser session that logged in within REAUTH_SECONDS: needed to add a passkey or pair a phone.
     pub fn recent(&self, headers: &HeaderMap) -> bool {
-        self.current(headers).is_some_and(|s| {
-            s.device.is_none() && Self::bearer(headers).is_none() && s.created > now() - REAUTH_SECONDS
-        })
+        Self::bearer_str(headers).is_none()
+            && self
+                .with_session(headers, |_, s| s.device.is_none() && s.created > now() - REAUTH_SECONDS)
+                .unwrap_or(false)
     }
 
     /// Logs out every browser and phone. Passkeys and paired phones stay.
@@ -870,9 +927,12 @@ impl Auth {
 
     /// The browser a request comes from ("b:" and its session's key): a logged-in session that is not a phone's.
     pub fn browser_of(&self, headers: &HeaderMap) -> Option<String> {
-        let token = self.token(headers)?;
-        let s = self.current(headers)?;
-        s.device.is_none().then(|| format!("b:{}", key(&token)))
+        self.with_session(headers, |k, s| s.device.is_none().then(|| format!("b:{k}"))).flatten()
+    }
+
+    /// The phone id or browser id ("b:<key>") of a live session in one lookup.
+    pub fn client_of(&self, headers: &HeaderMap) -> Option<String> {
+        self.with_session(headers, |k, s| s.device.clone().unwrap_or_else(|| format!("b:{k}")))
     }
 
     /// A browser's push subscription (a Web Push endpoint and keys); None stops it. It ends with the session.
@@ -917,7 +977,7 @@ impl Auth {
 
 /// The lock on the state; alarms raised under it ring once it is let go.
 struct Guard<'a> {
-    g: Option<MutexGuard<'a, Inner>>,
+    g: Option<RwLockWriteGuard<'a, Inner>>,
     auth: &'a Auth,
 }
 
@@ -944,18 +1004,23 @@ impl Drop for Guard<'_> {
     }
 }
 
-/// The value of one cookie in the request's Cookie headers.
-pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+/// The value of one cookie in the request's Cookie headers, borrowed from `headers`.
+fn cookie_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     for h in headers.get_all("cookie") {
         for part in h.to_str().ok()?.split(';') {
             if let Some((k, v)) = part.trim().split_once('=')
                 && k == name
             {
-                return Some(v.trim_matches('"').to_string());
+                return Some(v.trim_matches('"'));
             }
         }
     }
     None
+}
+
+/// The value of one cookie in the request's Cookie headers.
+pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    cookie_str(headers, name).map(String::from)
 }
 
 /// A COSE key back to its CBOR bytes, in the shape py_webauthn stored (kty, alg, then the key's own fields).

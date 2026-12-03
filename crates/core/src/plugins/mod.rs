@@ -527,17 +527,19 @@ impl Plugins {
             g.plugins = names.clone();
         }
         drop(tokens);
+        let mut cached_token: Option<String> = None;
         for p in self.wanted(groups) {
             if p.own
                 && let Some(base) = http_base
             {
-                let token = self.token(who, worker, &names);
-                out.insert(p.name.clone(), Value::Object(self.http_entry(base, &p.name, &token)));
+                let token = cached_token.get_or_insert_with(|| self.token(who, worker, &names));
+                out.insert(p.name.clone(), Value::Object(self.http_entry(base, &p.name, token)));
                 continue;
             }
             let mut entry = p.mcp.clone();
             if p.linked {
-                let mut env = self.link_env(self.token(who, worker, &names));
+                let token = cached_token.get_or_insert_with(|| self.token(who, worker, &names)).clone();
+                let mut env = self.link_env(token);
                 // Which of its specs the process serves (the desktop's tools are named after its window manager).
                 if let Some(v) = self.made.iter().find(|(n, _)| *n == p.name).and_then(|(_, b)| b.variant()) {
                     env["SEIMEI_VARIANT"] = json!(v);
@@ -720,11 +722,12 @@ impl Plugins {
     /// Every watch tick: fire the plugin triggers some rule uses.
     pub async fn watch(&self, watches: &Watches) {
         let rules = watches.rules();
-        for (_, b) in &self.made {
-            if rules.iter().any(|r| b.triggers().iter().any(|(t, _)| r["trigger"] == *t)) {
-                b.watch(watches, &self.state).await;
-            }
-        }
+        let futs = self
+            .made
+            .iter()
+            .filter(|(_, b)| rules.iter().any(|r| b.triggers().iter().any(|(t, _)| r["trigger"] == *t)))
+            .map(|(_, b)| b.watch(watches, &self.state));
+        futures_util::future::join_all(futs).await;
     }
 
     /// A hosted plugin's tool call.

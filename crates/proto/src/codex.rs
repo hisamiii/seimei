@@ -271,7 +271,9 @@ async fn read(
                 match (v["method"].as_str(), v.get("id").filter(|i| !i.is_null())) {
                     (Some("item/agentMessage/delta"), None) => {
                         let delta = s(&p["delta"]);
-                        if it.streamed.insert(s(&p["itemId"])) && it.said {
+                        let item_id = p["itemId"].as_str().unwrap_or("");
+                        let is_new = !it.streamed.contains(item_id) && it.streamed.insert(item_id.to_string());
+                        if is_new && it.said {
                             up(Update::Text("\n\n".into()));
                         }
                         it.said = true;
@@ -370,6 +372,9 @@ async fn read(
                     }
                 }
             }
+        }
+        if buf.capacity() > 256 * 1024 {
+            buf = Vec::new();
         }
     }
     // The server is gone: a turn still running ends, requests fail (their senders drop).

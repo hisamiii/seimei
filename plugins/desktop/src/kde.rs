@@ -320,7 +320,7 @@ impl Kde {
 }
 
 /// ScreenShot2's raw pixels (QImage formats RGB32, ARGB32, RGBX8888, RGBA8888 and their premultiplied forms) as an image.
-fn raw_image(meta: &Value, data: Vec<u8>) -> Result<image::DynamicImage, String> {
+fn raw_image(meta: &Value, mut data: Vec<u8>) -> Result<image::DynamicImage, String> {
     let u = |k: &str| meta[k].as_u64().unwrap_or(0) as usize;
     let (w, h, stride, format) = (u("width"), u("height"), u("stride"), u("format"));
     if w == 0 || h == 0 || data.len() < stride * h || stride < w * 4 {
@@ -331,13 +331,25 @@ fn raw_image(meta: &Value, data: Vec<u8>) -> Result<image::DynamicImage, String>
         16..=18 => false,
         f => return Err(format!("KWin sent pixels in QImage format {f}, which seimei does not read")),
     };
-    let mut px = Vec::with_capacity(w * h * 4);
-    for row in data.chunks(stride).take(h) {
-        for p in row[..w * 4].chunks_exact(4) {
-            let (r, g, b) = if bgra { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
-            px.extend([r, g, b, 255]);
+    let px = if stride == w * 4 {
+        data.truncate(w * h * 4);
+        for p in data.chunks_exact_mut(4) {
+            if bgra {
+                p.swap(0, 2);
+            }
+            p[3] = 255;
         }
-    }
+        data
+    } else {
+        let mut px = Vec::with_capacity(w * h * 4);
+        for row in data.chunks(stride).take(h) {
+            for p in row[..w * 4].chunks_exact(4) {
+                let (r, g, b) = if bgra { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
+                px.extend([r, g, b, 255]);
+            }
+        }
+        px
+    };
     let img = image::RgbaImage::from_raw(w as u32, h as u32, px).ok_or("a broken image")?;
     Ok(image::DynamicImage::ImageRgba8(img))
 }

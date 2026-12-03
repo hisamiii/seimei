@@ -148,11 +148,14 @@ impl Asr {
         d
     }
 
-    /// Drops the cached dictionary after DICT_IDLE without dictation; next use reloads from disk.
+    /// Drops the cached dictionary and repo identifier cache after DICT_IDLE without dictation; next use reloads from disk.
     pub fn evict_idle(&self) {
         let mut g = self.dict.lock().unwrap();
         if g.as_ref().is_some_and(|(_, at)| at.elapsed() >= DICT_IDLE) {
             *g = None;
+            let mut repos = self.repos.lock().unwrap();
+            repos.clear();
+            repos.shrink_to_fit();
         }
     }
 
@@ -355,48 +358,60 @@ impl Asr {
     }
 
     /// Fetch missing dictionaries, then rebuild the auto list between 2 and 6 at night, or once it is 30 h old.
+    /// Waits while dictation has no API key so unused installs never initialize TLS or load dictionaries at boot.
     pub async fn nightly(self: Arc<Self>) {
-        let mut fetched = false;
-        for (name, url) in vocab::DICS {
-            let p = self.dir.join(name);
-            if p.exists() {
-                continue;
-            }
-            match crate::util::http_client().get(url).timeout(ASR_TIMEOUT).send().await {
-                Ok(r) if r.status().is_success() => {
-                    if let Ok(b) = r.bytes().await {
-                        let part = p.with_extension("part");
-                        if std::fs::write(&part, &b).is_ok() && std::fs::rename(&part, &p).is_ok() {
-                            fetched = true;
+        loop {
+            if self.enabled() {
+                let mut fetched = false;
+                for (name, url) in vocab::DICS {
+                    let p = self.dir.join(name);
+                    if p.exists() {
+                        continue;
+                    }
+                    match crate::util::http_client().get(url).timeout(ASR_TIMEOUT).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            if let Ok(b) = r.bytes().await {
+                                let part = p.with_extension("part");
+                                if std::fs::write(&part, &b).is_ok() && std::fs::rename(&part, &p).is_ok() {
+                                    fetched = true;
+                                }
+                            }
                         }
+                        _ => eprintln!("seimei: asr: could not fetch {url}; rare words wait for it"),
                     }
                 }
-                _ => eprintln!("seimei: asr: could not fetch {url}; rare words wait for it"),
-            }
-        }
-        if fetched {
-            *self.dict.lock().unwrap() = None;
-            crate::util::trim_heap();
-        }
-        loop {
-            let auto = self.dir.join("words-auto.txt");
-            let age = std::fs::metadata(&auto)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .map_or(f64::MAX, |d| d.as_secs_f64() / 3600.0);
-            let hour: u32 = chrono::Local::now().format("%H").to_string().parse().unwrap_or(12);
-            if (age > 30.0 || ((2..6).contains(&hour) && age > 20.0)) && self.dict().ready() {
-                let me = self.clone();
-                let _ = tokio::task::spawn_blocking(move || me.build_auto()).await;
+                if fetched {
+                    *self.dict.lock().unwrap() = None;
+                    crate::util::trim_heap();
+                }
+                let auto = self.dir.join("words-auto.txt");
+                let age = std::fs::metadata(&auto)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map_or(f64::MAX, |d| d.as_secs_f64() / 3600.0);
+                let hour: u32 = chrono::Local::now().format("%H").to_string().parse().unwrap_or(12);
+                if age > 30.0 || ((2..6).contains(&hour) && age > 20.0) {
+                    let me = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || me.build_auto()).await;
+                    crate::util::trim_heap();
+                }
             }
             tokio::time::sleep(Duration::from_secs(1800)).await;
         }
     }
 
     fn build_auto(&self) {
+        let dict = {
+            let g = self.dict.lock().unwrap();
+            g.as_ref().map(|(d, _)| d.clone())
+        };
+        let dict = dict.unwrap_or_else(|| Arc::new(Dict::load(&self.dir)));
+        if !dict.ready() {
+            return;
+        }
         let t0 = Instant::now();
-        let (words, n) = vocab::build_auto(&self.dict(), &home());
+        let (words, n) = vocab::build_auto(&dict, &home());
         let p = self.dir.join("words-auto.txt");
         let part = p.with_extension("part");
         let head = format!(

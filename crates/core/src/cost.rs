@@ -122,11 +122,12 @@ impl Tokens {
 
 /// The price row for a model id across all supported harnesses: the longest matching prefix that ends a version number.
 pub fn price_for(model: &str) -> Option<(&'static str, [f64; 5])> {
-    let lower = model.to_ascii_lowercase();
+    let mb = model.as_bytes();
     let ends = |k: &str| {
-        lower
-            .strip_prefix(k)
-            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+        let kb = k.as_bytes();
+        mb.len() >= kb.len()
+            && mb[..kb.len()].eq_ignore_ascii_case(kb)
+            && mb.get(kb.len()).is_none_or(|&b| !b.is_ascii_digit() && b != b'.')
     };
     PRICES.iter().chain(EXTRA_PRICES.iter()).filter(|(k, _)| ends(k)).max_by_key(|(k, _)| k.len()).copied()
 }
@@ -232,6 +233,11 @@ impl CacheAgg {
         self.compact += other.compact;
         self.eviction += other.eviction;
         self.survival.extend_from_slice(&other.survival);
+        const MAX_SURVIVAL: usize = 2000;
+        if self.survival.len() > MAX_SURVIVAL {
+            let drop_n = self.survival.len() - MAX_SURVIVAL;
+            self.survival.drain(..drop_n);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -709,9 +715,15 @@ struct CacheFile {
 }
 
 fn load_cache(path: &Path) -> Option<CacheFile> {
-    let bytes = std::fs::read(path).ok()?;
-    let cache: CacheFile = serde_json::from_slice(&bytes).ok()?;
+    let file = File::open(path).ok()?;
+    let cache: CacheFile = serde_json::from_reader(BufReader::new(file)).ok()?;
     (cache.version == CACHE_VERSION).then_some(cache)
+}
+
+#[derive(Serialize)]
+struct CacheFileRef<'a> {
+    version: u32,
+    files: &'a HashMap<PathBuf, FileEntry>,
 }
 
 fn save_cache(path: &Path, files: &HashMap<PathBuf, FileEntry>) -> bool {
@@ -719,12 +731,14 @@ fn save_cache(path: &Path, files: &HashMap<PathBuf, FileEntry>) -> bool {
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let cache = CacheFile { version: CACHE_VERSION, files: files.clone() };
-    let Ok(buf) = serde_json::to_vec(&cache) else { return false };
+    let cache = CacheFileRef { version: CACHE_VERSION, files };
     let wrote = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(&buf)?;
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        serde_json::to_writer(&mut w, &cache).map_err(std::io::Error::other)?;
+        w.flush()?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
@@ -1129,7 +1143,7 @@ impl Cost {
 }
 
 fn has(line: &[u8], what: &[u8]) -> bool {
-    line.windows(what.len()).any(|w| w == what)
+    memchr::memmem::find(line, what).is_some()
 }
 
 impl Scan {
@@ -1162,8 +1176,8 @@ impl Scan {
         self.models.clear();
         self.spans.clear();
         self.first_ts = 0.0;
-        let files: Vec<(PathBuf, FileEntry)> = self.files.iter().map(|(p, e)| (p.clone(), e.clone())).collect();
-        for (_, entry) in &files {
+        let files = std::mem::take(&mut self.files);
+        for entry in files.values() {
             self.note_first_ts(entry.first_ts);
             self.seen_older.extend(entry.folded_ids.iter().copied());
             for (sid, t) in &entry.titles {
@@ -1199,12 +1213,12 @@ impl Scan {
                 self.buckets.entry((b.hour, sid, model)).or_default().merge(&b.spend);
             }
         }
-        for (path, entry) in files {
-            for (id, cm) in entry.messages {
-                if self.seen_older.contains(&hash_id(&id)) {
+        for (path, entry) in &files {
+            for (id, cm) in &entry.messages {
+                if self.seen_older.contains(&hash_id(id)) {
                     continue;
                 }
-                if self.messages.get(&id).is_some_and(|o| o.tokens.output >= cm.tokens.output) {
+                if self.messages.get(id).is_some_and(|o| o.tokens.output >= cm.tokens.output) {
                     continue;
                 }
                 self.note_first_ts(cm.t);
@@ -1215,9 +1229,10 @@ impl Scan {
                 let model = self.intern(&cm.model);
                 let session = self.intern(&cm.session);
                 self.msg_owner.insert(id.clone(), path.clone());
-                self.messages.insert(id, Message { t: cm.t, model, tokens: cm.tokens, session });
+                self.messages.insert(id.clone(), Message { t: cm.t, model, tokens: cm.tokens.clone(), session });
             }
         }
+        self.files = files;
     }
 
     fn fold(&mut self, id: &str, m: &Message, cutoff_buckets: f64) -> bool {

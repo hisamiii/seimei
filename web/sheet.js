@@ -27,6 +27,7 @@ function cancelClose() {
 function finishClose() {
   cancelClose();
   sheet.wrap.hidden = true;
+  sheet.body.replaceChildren();
 }
 
 export function showSheet(view) {

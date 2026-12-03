@@ -449,8 +449,10 @@ impl Worker {
             f(r);
         });
         let pool = self.pool();
-        pool.changed();
-        if !self.is_thread() {
+        if self.is_thread() {
+            pool.changed_threads();
+        } else {
+            pool.changed_workers();
             pool.board.lock().unwrap().follow(&self.id, state);
         }
     }
@@ -1988,7 +1990,25 @@ impl Pool {
         json!({"type": "workers", "list": list, "total": self.workers.lock().unwrap().len()})
     }
 
-    /// Saves workers.json and threads.json and sends the pages the new lists; call it after any change to a record.
+    /// Saves workers.json and flashes the workers list.
+    pub fn changed_workers(&self) {
+        let saving = self.saving.lock().unwrap();
+        let recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();
+        save_json(&self.path, &recs);
+        drop(saving);
+        self.events.flash(self.listing());
+    }
+
+    /// Saves threads.json and flashes the threads list.
+    pub fn changed_threads(&self) {
+        let saving = self.saving.lock().unwrap();
+        let recs: Vec<Record> = self.threads.lock().unwrap().iter().map(|w| w.rec()).collect();
+        save_json(&self.state.join("threads.json"), &recs);
+        drop(saving);
+        self.events.flash(self.thread_listing());
+    }
+
+    /// Saves workers.json and threads.json and sends the pages the new lists; call it after any change affecting both.
     pub fn changed(&self) {
         let saving = self.saving.lock().unwrap();
         let recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();
@@ -2052,11 +2072,30 @@ impl Pool {
     }
 
     /// Auto-archiving needs no event: tell the pages when a shikigami's 12 hours or a thread's 24 run out.
+    /// Also drops in-memory log caches on ended or auto-archived workers and threads so long uptimes stay lean.
     pub async fn sweep(self: Arc<Self>) {
         loop {
-            let mut hidden: HashSet<String> =
-                self.all().iter().filter(|w| self.archive.worker(&w.rec())).map(|w| w.id.clone()).collect();
-            hidden.extend(self.threads().iter().filter(|w| self.archive.thread(&w.rec())).map(|w| w.id.clone()));
+            let mut hidden: HashSet<String> = HashSet::new();
+            for w in self.all() {
+                let rec = w.rec();
+                let archived = self.archive.worker(&rec);
+                if archived {
+                    hidden.insert(w.id.clone());
+                }
+                if archived || crate::archive::ENDED.contains(&rec.state.as_str()) {
+                    w.log.set_cache(0);
+                }
+            }
+            for w in self.threads() {
+                let rec = w.rec();
+                let archived = self.archive.thread(&rec);
+                if archived {
+                    hidden.insert(w.id.clone());
+                }
+                if archived || crate::archive::ENDED.contains(&rec.state.as_str()) {
+                    w.log.set_cache(0);
+                }
+            }
             let changed = {
                 let mut h = self.hidden.lock().unwrap();
                 let changed = *h != hidden;
@@ -2087,7 +2126,7 @@ impl Pool {
             let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
             let s = spend.get(&rec.session_id);
-            let mut m = metrics::worker(&rec, &log, evs, s, at);
+            let mut m = metrics::worker_evs(&rec, &log, evs, s, at);
             m["harness"] = json!(self.harness_key(rec.harness.as_deref()));
             out.push(m);
         }
@@ -2106,7 +2145,7 @@ impl Pool {
             }
             let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
-            let m = metrics::worker(&rec, &log, evs, None, at);
+            let m = metrics::worker_evs(&rec, &log, evs, None, at);
             out.insert(
                 rec.session_id,
                 crate::usage::SessionMeta {
@@ -2134,7 +2173,7 @@ impl Pool {
             }
             let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
-            let m = metrics::worker(&rec, &log, evs, None, at);
+            let m = metrics::worker_evs(&rec, &log, evs, None, at);
             out.insert(
                 rec.session_id,
                 crate::usage::SessionMeta {

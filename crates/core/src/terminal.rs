@@ -47,9 +47,30 @@ pub struct Window {
 }
 
 fn password() -> Option<String> {
+    password_in(&data_dir())
+}
+
+/// The remote-control password in a data folder's kitty-rc.conf, cached by mtime and size.
+pub(crate) fn password_in(data: &Path) -> Option<String> {
     static PW: LazyLock<Regex> = LazyLock::new(|| re(r#"remote_control_password\s+"([^"]+)""#));
-    let text = std::fs::read_to_string(data_dir().join("kitty-rc.conf")).ok()?;
-    PW.captures(&text).map(|c| c[1].to_string())
+    type PwCache = HashMap<std::path::PathBuf, (Option<(std::time::SystemTime, u64)>, Option<String>)>;
+    static CACHE: LazyLock<std::sync::Mutex<PwCache>> = LazyLock::new(Default::default);
+    let path = data.join("kitty-rc.conf");
+    let sig = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    if let Some((prev_sig, val)) = CACHE.lock().unwrap().get(&path)
+        && *prev_sig == sig
+    {
+        return val.clone();
+    }
+    let val = sig
+        .and_then(|_| std::fs::read_to_string(&path).ok())
+        .and_then(|text| PW.captures(&text).map(|c| c[1].to_string()));
+    let mut cache = CACHE.lock().unwrap();
+    if cache.len() >= 16 {
+        cache.clear();
+    }
+    cache.insert(path, (sig, val.clone()));
+    val
 }
 
 /// The window of the session with this pid; Err says why there is none.
@@ -117,7 +138,7 @@ pub fn showing(pid: i64) -> Vec<String> {
     type Seen = HashMap<i64, (Instant, Vec<String>)>;
     static SEEN: LazyLock<std::sync::Mutex<Seen>> = LazyLock::new(Default::default);
     if let Some((at, t)) = SEEN.lock().unwrap().get(&pid)
-        && at.elapsed() < Duration::from_secs(3)
+        && at.elapsed() < Duration::from_secs(12)
     {
         return t.clone();
     }

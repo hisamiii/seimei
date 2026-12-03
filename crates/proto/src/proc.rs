@@ -82,16 +82,27 @@ impl Drop for Proc {
 }
 
 async fn write(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<String>, stop: CancellationToken) {
+    let mut buf = Vec::with_capacity(4096);
     loop {
         let line = tokio::select! {
             _ = stop.cancelled() => break,
             line = rx.recv() => match line { Some(l) => l, None => break },
         };
-        if stdin.write_all(line.as_bytes()).await.is_err()
-            || stdin.write_all(b"\n").await.is_err()
-            || stdin.flush().await.is_err()
-        {
+        buf.clear();
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        while let Ok(more) = rx.try_recv() {
+            buf.extend_from_slice(more.as_bytes());
+            buf.push(b'\n');
+            if buf.len() >= 64 * 1024 {
+                break;
+            }
+        }
+        if stdin.write_all(&buf).await.is_err() || stdin.flush().await.is_err() {
             break;
+        }
+        if buf.capacity() > 256 * 1024 {
+            buf = Vec::with_capacity(4096);
         }
     }
     // Dropping stdin is the process's EOF.

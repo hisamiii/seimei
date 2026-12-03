@@ -211,6 +211,7 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .note.error { color: var(--error); }
 
 .msg { overflow-wrap: anywhere; }
+.msg:not(.live) { content-visibility: auto; contain-intrinsic-size: auto 72px; }
 .msg.user {
   align-self: flex-end; max-width: 80%; white-space: pre-wrap;
   background: var(--primary-container); color: var(--on-primary-container);

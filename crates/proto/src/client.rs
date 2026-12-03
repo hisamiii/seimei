@@ -341,44 +341,50 @@ async fn read(
             Ok(Line::Data) => {
                 let text = String::from_utf8_lossy(&buf);
                 let t = text.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                let v: Value = match serde_json::from_str(t) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = msgs.send(Message::Unreadable { error: e.to_string(), line: short(t) });
-                        continue;
-                    }
-                };
-                match v.get("type").and_then(Value::as_str) {
-                    Some("control_response") => {
-                        let resp = v.get("response").cloned().unwrap_or(Value::Null);
-                        let id = resp.get("request_id").and_then(Value::as_str).unwrap_or("");
-                        if let Some(tx) = pending.lock().unwrap().remove(id) {
-                            let _ = tx.send(if resp.get("subtype").and_then(Value::as_str) == Some("error") {
-                                Err(resp.get("error").and_then(Value::as_str).unwrap_or("Unknown error").to_string())
-                            } else {
-                                Ok(resp.get("response").cloned().unwrap_or_else(|| json!({})))
-                            });
+                if !t.is_empty() {
+                    match serde_json::from_str::<Value>(t) {
+                        Err(e) => {
+                            let _ = msgs.send(Message::Unreadable { error: e.to_string(), line: short(t) });
                         }
-                    }
-                    Some("control_request") => {
-                        let id = v.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();
-                        let req = v.get("request").cloned().unwrap_or(Value::Null);
-                        control(id, req, &handler, &out, &inflight);
-                    }
-                    Some("control_cancel_request") => {
-                        let id = v.get("request_id").and_then(Value::as_str).unwrap_or("");
-                        if let Some(h) = inflight.lock().unwrap().remove(id) {
-                            h.abort();
-                        }
-                    }
-                    _ => {
-                        let _ = msgs.send(Message::from_value(v));
+                        Ok(v) => match v.get("type").and_then(Value::as_str) {
+                            Some("control_response") => {
+                                let resp = v.get("response").cloned().unwrap_or(Value::Null);
+                                let id = resp.get("request_id").and_then(Value::as_str).unwrap_or("");
+                                if let Some(tx) = pending.lock().unwrap().remove(id) {
+                                    let _ = tx.send(
+                                        if resp.get("subtype").and_then(Value::as_str) == Some("error") {
+                                            Err(resp
+                                                .get("error")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("Unknown error")
+                                                .to_string())
+                                        } else {
+                                            Ok(resp.get("response").cloned().unwrap_or_else(|| json!({})))
+                                        },
+                                    );
+                                }
+                            }
+                            Some("control_request") => {
+                                let id = v.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();
+                                let req = v.get("request").cloned().unwrap_or(Value::Null);
+                                control(id, req, &handler, &out, &inflight);
+                            }
+                            Some("control_cancel_request") => {
+                                let id = v.get("request_id").and_then(Value::as_str).unwrap_or("");
+                                if let Some(h) = inflight.lock().unwrap().remove(id) {
+                                    h.abort();
+                                }
+                            }
+                            _ => {
+                                let _ = msgs.send(Message::from_value_with_raw(v, Some(t)));
+                            }
+                        },
                     }
                 }
             }
+        }
+        if buf.capacity() > 256 * 1024 {
+            buf = Vec::new();
         }
     }
     // Claude Code is gone: whoever waits on it hears so, and its requests to us end.

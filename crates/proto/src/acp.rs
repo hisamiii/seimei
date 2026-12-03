@@ -444,6 +444,12 @@ impl Daemon {
                 && cur.as_ref().is_some_and(|live| Arc::ptr_eq(live, &d))
             {
                 *cur = None;
+                {
+                    let mut slots = inner.slots.lock().unwrap();
+                    if Arc::strong_count(&slot) == 2 && slots.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                        slots.remove(&key);
+                    }
+                }
                 drop(cur);
                 d.shutdown().await;
             }
@@ -540,6 +546,12 @@ impl Pool {
             let proc_cwd = self.inner.cwd.as_deref().filter(|d| d.is_dir()).unwrap_or(&opts.cwd);
             let (proc, rpc, router, state, init) = spawn_and_init(&opts, proc_cwd).await?;
             if !supports_multiplex(&init, &opts) {
+                {
+                    let mut slots = self.inner.slots.lock().unwrap();
+                    if Arc::strong_count(&slot) == 2 && slots.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                        slots.remove(&key);
+                    }
+                }
                 drop(cur);
                 let pid = proc.pid();
                 if let Some(pid) = pid {
@@ -561,6 +573,8 @@ impl Pool {
                 pool: Arc::downgrade(&self.inner),
             });
             let evict_slot = slot.clone();
+            let evict_pool = Arc::downgrade(&self.inner);
+            let evict_key = key.clone();
             let weak_daemon = Arc::downgrade(&daemon);
             let armed = state.set_on_exit(Box::new(move || {
                 let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
@@ -569,6 +583,14 @@ impl Pool {
                     let mut g = evict_slot.lock().await;
                     if g.as_ref().is_some_and(|live| Arc::ptr_eq(live, &d)) {
                         *g = None;
+                        if let Some(pool) = evict_pool.upgrade() {
+                            let mut slots = pool.slots.lock().unwrap();
+                            if Arc::strong_count(&evict_slot) == 2
+                                && slots.get(&evict_key).is_some_and(|s| Arc::ptr_eq(s, &evict_slot))
+                            {
+                                slots.remove(&evict_key);
+                            }
+                        }
                     }
                     drop(g);
                     d.proc.lock().await.close().await;
@@ -1148,8 +1170,8 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Ar
                 };
                 match (v["method"].as_str(), v.get("id").filter(|i| !i.is_null())) {
                     (Some("session/update"), None) => {
-                        let sid = s(&v["params"]["sessionId"]);
-                        let Some(slot) = router.get(&sid) else { continue };
+                        let sid = v["params"]["sessionId"].as_str().unwrap_or("");
+                        let Some(slot) = router.get(sid) else { continue };
                         let u = update(&v["params"]["update"]);
                         if let Update::ToolCall(t) | Update::ToolCallUpdate(t) = &u {
                             let mut calls = slot.calls.lock().unwrap();
@@ -1233,6 +1255,9 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Ar
                     }
                 }
             }
+        }
+        if buf.capacity() > 256 * 1024 {
+            buf = Vec::new();
         }
     }
     // Mark the process dead before notifying sessions so an immediate reconnect spawns a fresh process.

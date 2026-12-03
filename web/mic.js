@@ -129,6 +129,8 @@ async function finish(keep) {
   if (!keep) {
     // x: what this recording put in the draft goes too, unless the draft changed since.
     s.dropped = true;
+    s.slots.clear();
+    s.failed = [];
     if (input.value === s.value) input.value = s.draft;
     return show('idle');
   }
@@ -142,13 +144,19 @@ function send(s, seq, frames) {
   const slot = { done: false, cancelled: false, shown: false, text: '', wav: null };
   s.slots.set(seq, slot);
   if (s.recording) paint(s);
+  let pcm = new Float32Array(frames.length * s.per);
+  frames.forEach((f, i) => pcm.set(f, i * s.per));
+  frames = null;
   (async () => {
-    const pcm = new Float32Array(frames.length * s.per);
-    frames.forEach((f, i) => pcm.set(f, i * s.per));
     try {
-      slot.wav = await toWav(pcm, s.rate);
-      slot.text = await ask(slot.wav, s);
+      const wav = await toWav(pcm, s.rate);
+      pcm = null;
+      if (s.dropped || slot.cancelled) return;
+      slot.wav = wav;
+      slot.text = await ask(wav, s);
+      slot.wav = null;
     } catch {
+      pcm = null;
       slot.failed = true;
     }
     slot.done = true;
@@ -161,6 +169,7 @@ function cancel(s, seq) {
   const slot = s.slots.get(seq);
   if (!slot || slot.shown) return false;
   slot.cancelled = true;
+  slot.wav = null;
   if (s.recording) paint(s);
   return true;
 }
@@ -176,6 +185,8 @@ function flush(s) {
       if (slot.failed) s.failed.push(slot.wav);
       else if (slot.text) insert(slot.text, s);
     }
+    slot.wav = null;
+    s.slots.delete(s.next);
     s.next++;
   }
   if (s.recording) return paint(s);

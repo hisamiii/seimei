@@ -43,15 +43,19 @@ impl Approvals {
 
     /// Cards left open by a restart: their tool calls died with the old sessions.
     pub fn startup(&self) {
+        let mut seen = Vec::new();
+        self.events.for_each_matching(0, None, Some(b"\"approval"), |ev| {
+            let Some(kind) = ev["type"].as_str() else { return };
+            if matches!(kind, "approval" | "approval_done") {
+                seen.push((kind == "approval_done", ev["aid"].as_str().unwrap_or("").to_string()));
+            }
+        });
         let mut done = HashSet::new();
-        for ev in self.events.after(0).iter().rev() {
-            let aid = ev["aid"].as_str().unwrap_or("").to_string();
-            match ev["type"].as_str() {
-                Some("approval_done") => _ = done.insert(aid),
-                Some("approval") if !done.contains(&aid) => {
-                    self.events.add(json!({"type": "approval_done", "aid": aid, "outcome": "restart"}));
-                }
-                _ => {}
+        for (is_done, aid) in seen.into_iter().rev() {
+            if is_done {
+                done.insert(aid);
+            } else if !done.contains(&aid) {
+                self.events.add(json!({"type": "approval_done", "aid": aid, "outcome": "restart"}));
             }
         }
     }

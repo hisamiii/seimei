@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use crate::util::local_time;
 use crate::workers::Record;
 
 const REOPEN: f64 = 24.0 * 3600.0;
+const IDLE_EVICT: Duration = Duration::from_secs(120);
 static ACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\W*(thanks?|thank you|thx|ty|ok(ay)?|great|nice|cool|perfect|good|got it|done|👍|❤️?|lgtm)\W*$")
         .unwrap()
@@ -31,7 +33,23 @@ fn t(e: &Value) -> f64 {
 
 /// One shikigami's metrics. log: its own log; events: its worker events from the main log.
 pub fn worker(rec: &Record, log: &[Value], events: &[Value], spend: Option<&Spend>, now: f64) -> Value {
-    let of = |kind: &'static str| events.iter().filter(move |e| e["event"] == kind).map(t);
+    let compact: Vec<WorkerEv> = events
+        .iter()
+        .map(|e| WorkerEv { event: e["event"].as_str().unwrap_or("").into(), t: t(e) })
+        .collect();
+    worker_evs(rec, log, &compact, spend, now)
+}
+
+/// Compact representation of a worker lifecycle event from the main log.
+#[derive(Clone)]
+pub struct WorkerEv {
+    pub event: Box<str>,
+    pub t: f64,
+}
+
+/// One shikigami's metrics from compact worker events.
+pub fn worker_evs(rec: &Record, log: &[Value], events: &[WorkerEv], spend: Option<&Spend>, now: f64) -> Value {
+    let of = |kind: &'static str| events.iter().filter(move |e| e.event.as_ref() == kind).map(|e| e.t);
     let mut dones: Vec<f64> = of("done").collect();
     dones.sort_by(f64::total_cmp);
     let replied: Vec<f64> = of("replied").collect();
@@ -52,7 +70,7 @@ pub fn worker(rec: &Record, log: &[Value], events: &[Value], spend: Option<&Spen
     }
     let active = matches!(rec.state.as_str(), "starting" | "running");
     let created = rec.created;
-    let ends: Vec<f64> = events.iter().filter(|e| PAUSE.iter().any(|p| e["event"] == *p)).map(t).collect();
+    let ends: Vec<f64> = events.iter().filter(|e| PAUSE.contains(&e.event.as_ref())).map(|e| e.t).collect();
     let end = if active {
         now
     } else if !ends.is_empty() {
@@ -174,36 +192,55 @@ pub fn text(rows: &[Value]) -> String {
     lines.join("\n")
 }
 
-/// Worker events by worker id.
-pub type ByWorker = Arc<HashMap<String, Vec<Value>>>;
+/// Compact worker events by worker id.
+pub type ByWorker = Arc<HashMap<String, Vec<WorkerEv>>>;
 
-/// The main event log's worker events by worker, taken from the log in memory as it grows.
+struct WorkerEventsCache {
+    upto: i64,
+    by_worker: ByWorker,
+    last_used: Option<Instant>,
+}
+
+/// The main event log's worker events by worker, cached compactly and evicted when idle.
 pub struct WorkerEvents {
     log: Arc<EventLog>,
-    /// The last event id taken, and what they held.
-    cache: Mutex<(i64, ByWorker)>,
+    cache: Mutex<WorkerEventsCache>,
 }
 
 impl WorkerEvents {
     pub fn new(log: Arc<EventLog>) -> WorkerEvents {
-        WorkerEvents { log, cache: Mutex::new((0, Arc::default())) }
+        WorkerEvents { log, cache: Mutex::new(WorkerEventsCache { upto: 0, by_worker: Arc::default(), last_used: None }) }
+    }
+
+    /// Drops the cached index after IDLE_EVICT without metrics or usage queries.
+    pub fn evict_idle(&self) {
+        let mut c = self.cache.lock().unwrap();
+        if c.last_used.is_some_and(|at| at.elapsed() >= IDLE_EVICT) {
+            c.upto = 0;
+            c.by_worker = Arc::default();
+            c.last_used = None;
+        }
     }
 
     pub fn get(&self) -> ByWorker {
         let mut c = self.cache.lock().unwrap();
+        c.last_used = Some(Instant::now());
         let upto = self.log.last_id();
-        if upto > c.0 {
-            let after = c.0;
-            let map = Arc::make_mut(&mut c.1);
+        if upto > c.upto {
+            let after = c.upto;
+            let map = Arc::make_mut(&mut c.by_worker);
             self.log.for_each_matching(after, Some(upto), Some(b"\"worker\""), |e| {
                 if e["type"] == "worker"
                     && let Some(w) = e["worker"].as_str().filter(|w| !w.is_empty())
                 {
-                    map.entry(w.to_string()).or_default().push(json!({"event": e["event"], "t": e["t"]}));
+                    map.entry(w.to_string()).or_default().push(WorkerEv {
+                        event: e["event"].as_str().unwrap_or("").into(),
+                        t: t(&e),
+                    });
                 }
             });
-            c.0 = upto;
+            c.upto = upto;
         }
-        c.1.clone()
+        c.by_worker.clone()
     }
 }

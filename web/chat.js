@@ -1,5 +1,5 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
-import { md } from './md.js';
+import { md, mdBlocks } from './md.js';
 import { $, S, hooks, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
@@ -16,6 +16,7 @@ const input = $('input'), sendBtn = $('send'), stopBtn = $('stop'), talkBtn = $(
 
 let live = null;
 let liveText = '';
+let liveFrozenNodes = 0;
 
 export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
 // Whether the reader sits at the bottom; content that grows later (pictures loading) keeps them there.
@@ -331,6 +332,36 @@ const model = (ev) => [ev.model && humanModel(ev.model), ev.effort && humanEffor
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
 
+// Incremental markdown update for a streaming bubble: completed top-level blocks are appended once and left untouched.
+function richLive() {
+  if (!live) return;
+  const { norm, blocks } = mdBlocks(liveText);
+  // Keep the last block (and an immediately preceding list that a next token could continue) mutable.
+  let freezeCount = Math.max(0, blocks.length - 1);
+  if (freezeCount > 0 && blocks[freezeCount - 1].isList) freezeCount--;
+
+  const tpl = document.createElement('template');
+  // Drop old mutable tail nodes; frozen nodes stay untouched in the DOM.
+  while (live.childNodes.length > liveFrozenNodes) live.lastChild.remove();
+
+  if (freezeCount > 0) {
+    let frozenHtml = '';
+    for (let i = 0; i < freezeCount; i++) frozenHtml += blocks[i].html;
+    tpl.innerHTML = frozenHtml;
+    const frag = tpl.content;
+    const added = frag.childNodes.length;
+    live.append(frag);
+    liveFrozenNodes += added;
+    liveText = norm.slice(blocks[freezeCount - 1].endChar);
+  }
+
+  let liveHtml = '';
+  for (let i = freezeCount; i < blocks.length; i++) liveHtml += blocks[i].html;
+  if (liveHtml) {
+    tpl.innerHTML = liveHtml;
+    live.append(tpl.content);
+  }
+}
 // A quiet line naming a shikigami, one tap from its page: what seimei's own sentence above didn't say.
 function evline(ev, cls, ...parts) {
   const b = el('button', `evline ${cls}sl`);
@@ -413,6 +444,10 @@ const clipWatch = new ResizeObserver((entries) => {
   // Batch layout reads before DOM writes so a burst of cards does not thrash layout.
   const updates = [];
   for (const { target: body } of entries) {
+    if (!body.isConnected) {
+      clipWatch.unobserve(body);
+      continue;
+    }
     const card = body.parentElement;
     if (!card || !body.clientHeight || card.classList.contains('open')) continue;
     updates.push([card, body, body.scrollHeight > body.clientHeight + 4]);
@@ -432,6 +467,19 @@ const clipWatch = new ResizeObserver((entries) => {
     if (more) more.hidden = !clipped;
   }
 });
+
+function capMap(map, limit, keep = null) {
+  if (map.size <= limit) return;
+  for (const k of map.keys()) {
+    if (map.size <= limit) break;
+    if (keep && keep(k)) continue;
+    map.delete(k);
+  }
+}
+
+function capSet(set, limit) {
+  while (set.size > limit) set.delete(set.values().next().value);
+}
 
 // Cards by approval id, and outcomes seen so far (an older page can load a card after its outcome).
 const approvals = new Map();
@@ -561,6 +609,7 @@ function secretCard(ev) {
   });
   card.expires = ev.expires || 0;
   approvals.set(ev.aid, card);
+  capMap(approvals, 256, (k) => openApprovals.has(k));
   if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
   return card;
 }
@@ -669,12 +718,19 @@ function approvalCard(ev) {
   // 0 for a shikigami's permission card, which waits.
   card.expires = ev.expires || 0;
   approvals.set(ev.aid, card);
+  capMap(approvals, 256, (k) => openApprovals.has(k));
   if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
+  else openApprovals.add(ev.aid);
   return card;
 }
 
+const openApprovals = new Set();
+let batching = false;
+
 function settle(done) {
   outcomes.set(done.aid, done);
+  capMap(outcomes, 512);
+  openApprovals.delete(done.aid);
   const card = approvals.get(done.aid);
   if (!card) return;
   const outcome = done.outcome;
@@ -706,10 +762,10 @@ function settle(done) {
   left.textContent = text;
   left.tabIndex = -1;
   if (had) left.focus();
-  render();
+  if (!batching) render();
 }
 
-export const waitingApprovals = () => [...approvals.entries()].filter(([aid]) => !outcomes.has(aid));
+export const waitingApprovals = () => [...openApprovals].map((aid) => [aid, approvals.get(aid)]);
 
 function pic(name, size) {
   const img = el('img', 'pic');
@@ -856,6 +912,7 @@ const VERB = { done: 'finished' };
 
 function replyable(node, ev, text) {
   quotable.set(ev.id, { text, lane: ev.lane === 't' ? 't' : 'c', type: ev.type });
+  capMap(quotable, 600);
   node.classList.add('replyable');
   node.dataset.rid = ev.id;
   const b = el('button', 'rbtn sl');
@@ -886,10 +943,11 @@ function anchor(text, id, lane) {
 const AFTER_CARD = 300;
 
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map() } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), global = false } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
+    this.global = global;
     this.day = null;
     this.activity = null;
     this.tools = new Map();
@@ -973,6 +1031,7 @@ export class Renderer {
     }
     const node = this.put(el('div', `note ${ev.level || ''}`, noteText(ev)));
     this.notes.set(ev.text, { node, t: ev.t || 0, n: 1 });
+    capMap(this.notes, 256);
   }
 
   // The call that runs now (a session's open tool call); false when it is not drawn here.
@@ -1052,6 +1111,7 @@ export class Renderer {
       }
       this.activity.add(ev);
       this.tools.set(ev.tool_id, this.activity);
+      capMap(this.tools, 512);
       return;
     }
     if (ev.type === 'tool_result') {
@@ -1067,7 +1127,10 @@ export class Renderer {
         this.put(this.activity.node);
       }
       const span = this.activity.addThought(text);
-      if (ev.id != null) this.byId.set(String(ev.id), { type: ev.type, span });
+      if (ev.id != null) {
+        this.byId.set(String(ev.id), { type: ev.type, span });
+        capMap(this.byId, 512);
+      }
       return;
     }
     this.activity = null;
@@ -1076,25 +1139,34 @@ export class Renderer {
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
     if (ev.type === 'voice') ev = { ...ev, type: ev.who === 'user' ? 'user' : 'assistant', voice: true };
     if (ev.type === 'user' || ev.type === 'assistant') {
-      if (ev.text) said.set(ev.id, ev.text);
+      if (this.global && ev.text) {
+        said.set(ev.id, ev.text);
+        capMap(said, 600);
+      }
       // Sent from a side thread: the thread's name above the message, one tap from it
       if (ev.type === 'user' && ev.thread) this.put(threadLine(ev));
       // In a side thread: what seimei wrote to it, over its message
       if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from));
       const node = this.put(message(ev));
-      if (ev.type === 'assistant' && ev.id != null) this.byId.set(String(ev.id), { type: 'assistant', node });
-      if (ev.type === 'user' && ev.voice) this.spoken.add(ev.id);
+      if (ev.type === 'assistant' && ev.id != null) {
+        this.byId.set(String(ev.id), { type: 'assistant', node });
+        capMap(this.byId, 512);
+      }
+      if (ev.type === 'user' && ev.voice) {
+        this.spoken.add(ev.id);
+        capSet(this.spoken, 512);
+      }
       if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
       if (ev.type === 'user') {
         this.lastUser = ev.id;
         this.between = false;
-      } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && (said.has(ev.re) || ev.re_text)) {
+      } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && ((this.global && said.has(ev.re)) || ev.re_text)) {
         // A reply far from what it answers says which message that was.
         // re_pin: seimei named the message (re:), so the chip shows even right after it.
-        node.prepend(anchor(said.get(ev.re) || ev.re_text, ev.re, 'c'));
+        node.prepend(anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         this.between = false;
       }
-      if (ev.type === 'assistant') replyable(node, ev, ev.text || '');
+      if (this.global && ev.type === 'assistant') replyable(node, ev, ev.text || '');
       if (this.lane === 't' && ev.type === 'assistant') {
         const b = el('button', 'reply-btn sl', 'Reply in chat');
         b.type = 'button';
@@ -1137,8 +1209,8 @@ export class Renderer {
 }
 
 const asks = new Map();
-export const main = new Renderer(thread, null, { asks });
-const trail = new Renderer(traj, null, { lane: 't', asks });
+export const main = new Renderer(thread, null, { asks, global: true });
+const trail = new Renderer(traj, null, { lane: 't', asks, global: true });
 
 // One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line.
 function route(ev, chat = main, t = trail) {
@@ -1214,6 +1286,7 @@ export function clearLive() {
   live?.remove();
   live = null;
   liveText = '';
+  liveFrozenNodes = 0;
 }
 
 let frame = 0;
@@ -1225,7 +1298,8 @@ export function onDelta(text, lane) {
     stickLive = nearBottom();
     live = el('div', 'msg assistant live');
     live.hidden = lane !== (S.lane === 't' ? 't' : 'c');
-    live.innerHTML = md(liveText);
+    liveFrozenNodes = 0;
+    richLive();
     (lane === 't' ? traj : thread).append(live);
     syncWorking();
     if (stickLive) toBottom();
@@ -1236,10 +1310,44 @@ export function onDelta(text, lane) {
       frame = 0;
       const stick = stickLive || nearBottom();
       stickLive = false;
-      if (live) live.innerHTML = md(liveText);
+      if (live) richLive();
       if (stick) toBottom();
     });
   }
+}
+
+const MAX_DOM = 600;
+const TRIM_TO = 450;
+
+function trimLiveDom() {
+  const big = thread.childElementCount > MAX_DOM ? thread : traj.childElementCount > MAX_DOM ? traj : null;
+  if (!big) return;
+  const kids = big.children;
+  let cutId = 0;
+  for (let i = Math.max(0, kids.length - TRIM_TO); i < kids.length; i++) {
+    const id = Number(kids[i].dataset.id);
+    if (id > 0) { cutId = id; break; }
+  }
+  if (!cutId) return;
+  for (const box of [thread, traj]) {
+    let cur = box.firstElementChild;
+    while (cur) {
+      const next = cur.nextElementSibling;
+      const id = Number(cur.dataset.id);
+      if (id >= cutId) break;
+      const keep = cur.classList.contains('older') || cur.classList.contains('empty')
+        || cur.classList.contains('traj-empty') || cur.classList.contains('live')
+        || cur.classList.contains('asking')
+        || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
+      if (!keep) {
+        cur.querySelectorAll('.rbody, .body').forEach((b) => clipWatch.unobserve(b));
+        cur.remove();
+      }
+      cur = next;
+    }
+  }
+  if (!firstId || cutId > firstId) firstId = cutId;
+  older.hidden = olderT.hidden = firstId <= 1;
 }
 
 // A logged event: draw it, keep the streaming reply last, and follow the bottom.
@@ -1247,14 +1355,19 @@ export function addEvent(ev) {
   // The user's own message always comes into view, even sent while scrolled up.
   const stick = nearBottom() || ev.type === 'user';
   if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
-    pending.get(ev.cid).remove();
+    const p = pending.get(ev.cid);
+    for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+    p.remove();
     pending.delete(ev.cid);
   }
   if (ev.type === 'assistant') clearLive();
   route(ev);
   if (live) live.parentNode.append(live);
   hello();
-  if (stick) toBottom();
+  if (stick) {
+    trimLiveDom();
+    toBottom();
+  }
   else if (/^(user|assistant|approval|worker|image)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
     missed++;
     jumpState();
@@ -1275,7 +1388,12 @@ function spoken(ev) {
 
 // An empty chat greets instead of showing a blank sheet; an empty trajectory says what will show.
 function hello() {
-  const empty = (t) => ![...t.children].some((c) => !c.matches('.older, .note.day, .traj-empty, [hidden]'));
+  const empty = (t) => {
+    for (let c = t.firstElementChild; c; c = c.nextElementSibling) {
+      if (!c.matches('.older, .note.day, .traj-empty, [hidden]')) return false;
+    }
+    return true;
+  };
   $('hello').hidden = S.lane !== 'c' || !empty(thread);
   $('traj-empty').hidden = !empty(traj);
 }
@@ -1287,22 +1405,36 @@ S.lane = 'c';
 const scrolls = { c: null, t: null, k: 0 };
 
 const LANES = ['c', 't', 'k'];
-// The lane being left, as a still copy over the log: the switch itself stays at once (callers append right after).
+// The lane being left, as a still copy of only the visible viewport children so long threads switch instantaneously.
 function slideOut(node, was, dir) {
+  if (reduced()) return;
   const frame = el('div', 'lane-ghost');
   frame.setAttribute('aria-hidden', 'true');
   frame.style.top = `${log.scrollTop}px`;
   frame.style.height = `${log.clientHeight}px`;
-  const copy = node.cloneNode(true);
+  const copy = node.cloneNode(false);
   copy.hidden = false;
   copy.removeAttribute('id');
-  for (const n of copy.querySelectorAll('[id]')) n.removeAttribute('id');
   copy.style.top = `${was.top}px`;
+  copy.style.height = `${was.height}px`;
+  let placed = false;
+  for (const ch of was.visible) {
+    if (!placed && ch.top > 0) {
+      const pad = el('div');
+      pad.style.height = `${ch.top}px`;
+      copy.append(pad);
+    }
+    placed = true;
+    const cloned = ch.el.cloneNode(true);
+    cloned.removeAttribute('id');
+    for (const n of cloned.querySelectorAll('[id]')) n.removeAttribute('id');
+    copy.append(cloned);
+  }
   frame.append(copy);
   log.append(frame);
   leave(frame, `translateX(${-dir * 25}%)`).finished.finally(() => frame.remove());
   // Shared axis: the old lane is gone in the first third, the new one fades in after it, so the two never mix.
-  if (!reduced()) frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
+  frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
 }
 
 export function showLane(lane, goto = null) {
@@ -1310,7 +1442,22 @@ export function showLane(lane, goto = null) {
     // Lateral: the outgoing lane slides out to one side while the incoming one slides in from the other
     const dir = LANES.indexOf(lane) > LANES.indexOf(S.lane) ? 1 : -1;
     const out = { c: thread, t: traj, k: $('tasks') }[S.lane];
-    const was = { top: out.offsetTop - log.scrollTop, height: out.offsetHeight };
+    const scroll = log.scrollTop;
+    const viewH = log.clientHeight;
+    const outOffset = out.offsetTop;
+    const visible = [];
+    if (!reduced()) {
+      const lo = scroll - outOffset - 160;
+      const hi = scroll - outOffset + viewH + 160;
+      for (let c = out.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.hidden) continue;
+        const top = c.offsetTop;
+        const bot = top + c.offsetHeight;
+        if (bot >= lo && top <= hi) visible.push({ el: c, top });
+        else if (top > hi) break;
+      }
+    }
+    const was = { top: outOffset - scroll, height: out.offsetHeight, scroll, offset: outOffset, viewH, visible };
     scrolls[S.lane] = pinned ? null : log.scrollTop;
     S.lane = lane;
     thread.hidden = lane !== 'c';
@@ -1351,7 +1498,12 @@ let firstId = null;
 let loadingOlder = false;
 
 export function loadHistory(r) {
-  r.events.forEach((ev) => route(ev));
+  batching = true;
+  try {
+    r.events.forEach((ev) => route(ev));
+  } finally {
+    batching = false;
+  }
   firstId = r.events[0]?.id ?? null;
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
   hello();
@@ -1368,9 +1520,18 @@ async function loadOlder(limit = 200) {
     const height = log.scrollHeight;
     const anchor = older.nextSibling;
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
-    const page = new Renderer(thread, anchor, { asks });
-    const pageT = new Renderer(traj, anchorT, { lane: 't', asks });
-    r.events.forEach((ev) => route(ev, page, pageT));
+    const frag = document.createDocumentFragment();
+    const fragT = document.createDocumentFragment();
+    const page = new Renderer(frag, null, { asks, global: true });
+    const pageT = new Renderer(fragT, null, { lane: 't', asks, global: true });
+    batching = true;
+    try {
+      r.events.forEach((ev) => route(ev, page, pageT));
+    } finally {
+      batching = false;
+    }
+    thread.insertBefore(frag, anchor);
+    traj.insertBefore(fragT, anchorT);
     // Drop the day chip that now repeats right after the inserted page.
     for (const a of [anchor, anchorT]) {
       if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
@@ -1440,11 +1601,21 @@ export function autosize() {
 
 // The draft survives reloads; it lives only in this browser.
 const DRAFT = 'seimei.draft';
-function saveDraft() {
-  try {
-    if (input.value) localStorage.setItem(DRAFT, input.value);
-    else localStorage.removeItem(DRAFT);
-  } catch {}
+let draftTimer = 0;
+function saveDraft(now = false) {
+  const flush = () => {
+    draftTimer = 0;
+    try {
+      if (input.value) localStorage.setItem(DRAFT, input.value);
+      else localStorage.removeItem(DRAFT);
+    } catch {}
+  };
+  if (now) {
+    if (draftTimer) clearTimeout(draftTimer);
+    flush();
+  } else if (!draftTimer) {
+    draftTimer = setTimeout(flush, 300);
+  }
 }
 try { input.value = localStorage.getItem(DRAFT) || ''; } catch {}
 
@@ -1461,7 +1632,7 @@ $('composer').addEventListener('submit', async (e) => {
   input.value = '';
   autosize();
   renderAttachments();
-  saveDraft();
+  saveDraft(true);
   const reply = replyTo;
   quoteOff();
   deliver(text, sending, reply);

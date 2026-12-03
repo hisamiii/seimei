@@ -236,9 +236,30 @@ pub fn transcript_path(session: &str, cwd: &str) -> PathBuf {
     projects_dir().join(folder).join(format!("{session}.jsonl"))
 }
 
+type TranscriptCacheKey = (PathBuf, String, String);
+type TranscriptCacheVal = (PathBuf, std::time::SystemTime, u64);
+static TRANSCRIPT_CACHE: LazyLock<std::sync::Mutex<std::collections::HashMap<TranscriptCacheKey, TranscriptCacheVal>>> =
+    LazyLock::new(Default::default);
+
+/// Drop cached transcript paths when idle.
+pub fn evict_idle() {
+    let mut cache = TRANSCRIPT_CACHE.lock().unwrap();
+    cache.clear();
+    cache.shrink_to_fit();
+}
+
 /// The session's current transcript; a session can continue into a new one.
+/// Cached by resolved path's `(mtime, len)` so unchanged transcripts skip `read_dir`, tail reads, and JSON parsing.
 pub fn transcript(session: &str, cwd: &str) -> Option<PathBuf> {
     let projects = projects_dir();
+    let key = (projects.clone(), session.to_string(), cwd.to_string());
+    if let Some((path, mtime, len)) = TRANSCRIPT_CACHE.lock().unwrap().get(&key).cloned()
+        && let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() == len
+        && meta.modified().ok() == Some(mtime)
+    {
+        return Some(path);
+    }
     let mut sid = session.to_string();
     for _ in 0..8 {
         let mut path = transcript_path(&sid, cwd);
@@ -247,13 +268,30 @@ pub fn transcript(session: &str, cwd: &str) -> Option<PathBuf> {
             path = std::fs::read_dir(&projects).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.exists())?;
         }
         let tail = read_tail(&path, 4096).ok()?;
-        let next = tail.split(|&b| b == b'\n').rev().take(3).find_map(|line| {
-            let row: Value = serde_json::from_slice(line).ok()?;
-            (row["type"] == "continued-in").then(|| row["continuedInSessionId"].as_str().map(String::from)).flatten()
-        });
+        let next = if memchr::memmem::find(&tail, b"continued-in").is_some() {
+            tail.split(|&b| b == b'\n').rev().take(3).find_map(|line| {
+                let row: Value = serde_json::from_slice(line).ok()?;
+                (row["type"] == "continued-in")
+                    .then(|| row["continuedInSessionId"].as_str().map(String::from))
+                    .flatten()
+            })
+        } else {
+            None
+        };
         match next {
             Some(n) => sid = n,
-            None => return Some(path),
+            None => {
+                if let Ok(meta) = std::fs::metadata(&path)
+                    && let Ok(mtime) = meta.modified()
+                {
+                    let mut cache = TRANSCRIPT_CACHE.lock().unwrap();
+                    if cache.len() >= 128 {
+                        cache.clear();
+                    }
+                    cache.insert(key, (path.clone(), mtime, meta.len()));
+                }
+                return Some(path);
+            }
         }
     }
     None

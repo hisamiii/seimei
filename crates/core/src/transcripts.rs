@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -49,10 +50,20 @@ pub(crate) fn rows_from(path: &Path, start: u64) -> (Vec<Value>, u64) {
     (lines.into_iter().map(|(_, r)| r).filter(kept).collect(), end)
 }
 
-/// Every parsed line from byte start on, with its offset, and where they end.
-fn lines_from(path: &Path, start: u64) -> (Vec<(u64, Value)>, u64) {
-    let Ok(data) = read_from(path, start) else { return (vec![], start) };
-    let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+/// Fast raw-byte check for rows that `kept()` or `unlogged()` can ever use.
+fn interesting_line(line: &[u8], want_api: bool) -> bool {
+    if memchr::memmem::find(line, b"\"user\"").is_some()
+        || memchr::memmem::find(line, b"\"assistant\"").is_some()
+        || memchr::memmem::find(line, b"\"queued_command\"").is_some()
+    {
+        return true;
+    }
+    want_api && memchr::memmem::find(line, b"\"api-request").is_some()
+}
+
+/// Every parsed line from `data` starting at `start`, with its byte offset, and where complete lines end.
+fn parse_lines(data: &[u8], start: u64, want_api: bool) -> (Vec<(u64, Value)>, u64) {
+    let end = memchr::memrchr(b'\n', data).map_or(0, |i| i + 1);
     let mut out = vec![];
     let mut at = start;
     for (i, line) in data[..end].split(|&b| b == b'\n').enumerate() {
@@ -62,11 +73,20 @@ fn lines_from(path: &Path, start: u64) -> (Vec<(u64, Value)>, u64) {
         if i == 0 && start > 0 && !data.starts_with(b"{") {
             continue;
         }
+        if line.is_empty() || !interesting_line(line, want_api) {
+            continue;
+        }
         if let Ok(r) = serde_json::from_slice::<Value>(line) {
             out.push((here, r));
         }
     }
     (out, start + end as u64)
+}
+
+/// Every parsed line from byte start on, with its offset, and where they end.
+fn lines_from(path: &Path, start: u64) -> (Vec<(u64, Value)>, u64) {
+    let Ok(data) = read_from(path, start) else { return (vec![], start) };
+    parse_lines(&data, start, false)
 }
 
 fn kept(r: &Value) -> bool {
@@ -86,9 +106,23 @@ const UNLOGGED: f64 = 30.0;
 /// After some compactions it writes no more user and assistant rows, and those requests are all that tells the session went on.
 /// Their messages come back as rows with stable ids ("blob-<hash>"), so a page that already holds one skips it; requests before start are looked at too.
 pub(crate) fn rows_since(path: &Path, start: u64, now: f64) -> (Vec<Value>, u64) {
-    let (lines, end) = lines_from(path, start.saturating_sub(LOOKBACK));
-    let mut rows: Vec<Value> = lines.iter().filter(|(at, r)| *at >= start && kept(r)).map(|(_, r)| r.clone()).collect();
-    rows.extend(unlogged(lines.iter().map(|(_, r)| r), now));
+    let Ok(inc) = read_from(path, start) else { return (vec![], start) };
+    let has_api_inc = memchr::memmem::find(&inc, b"\"api-request\"").is_some();
+    if !inc.is_empty() && !has_api_inc {
+        let (lines, end) = parse_lines(&inc, start, false);
+        let rows: Vec<Value> = lines.into_iter().map(|(_, r)| r).filter(kept).collect();
+        // Normal active turns write user/assistant rows directly, so skip the 1 MiB lookback read.
+        if !rows.is_empty() {
+            return (rows, end);
+        }
+    }
+    let back = start.saturating_sub(LOOKBACK);
+    let data = if back == start { inc } else { read_from(path, back).unwrap_or(inc) };
+    let want_api = memchr::memmem::find(&data, b"\"api-request\"").is_some();
+    let (lines, end) = parse_lines(&data, back, want_api);
+    let extra = if want_api { unlogged(lines.iter().map(|(_, r)| r), now) } else { vec![] };
+    let mut rows: Vec<Value> = lines.into_iter().filter(|(at, r)| *at >= start && kept(r)).map(|(_, r)| r).collect();
+    rows.extend(extra);
     (rows, end)
 }
 
@@ -214,87 +248,185 @@ pub(crate) fn question(inp: &Value) -> Value {
     json!({"questions": qs, "answerable": qs.len() == 1 && qs[0]["multiSelect"] != true})
 }
 
-/// By path: the transcript's mtime, when the brief was made, and the brief.
-type Briefs = HashMap<PathBuf, (std::time::SystemTime, f64, Value)>;
+#[derive(Clone)]
+enum PendingTool {
+    Ask(Value),
+    Call(String),
+}
+
+#[derive(Clone)]
+struct BriefState {
+    mtime: std::time::SystemTime,
+    len: u64,
+    end: u64,
+    at: f64,
+    used: Instant,
+    votes: Vec<String>,
+    last: String,
+    used_tokens: u64,
+    model: Value,
+    effort: Value,
+    pending: Vec<(String, f64, String, PendingTool)>,
+    out: Value,
+}
+
+impl BriefState {
+    fn apply(&mut self, rows: Vec<Value>) {
+        for row in rows {
+            if !row["effort"].is_null() && row["effort"] != "" {
+                self.effort = row["effort"].clone();
+            }
+            let content = &row["message"]["content"];
+            if row["type"] == "user" {
+                let results = tool_results(content);
+                for b in &results {
+                    self.pending.retain(|p| b["tool_use_id"] != p.0.as_str());
+                }
+                if prompt_text(&row, !results.is_empty()).is_some() {
+                    self.pending.clear();
+                }
+                continue;
+            }
+            let msg = &row["message"];
+            // The agent CLI's own notes (an API error, an interrupt) carry the model "<synthetic>" and no real usage.
+            let synthetic = msg["model"] == "<synthetic>";
+            if let Some(u) = msg["usage"].as_object().filter(|u| !u.is_empty() && !synthetic) {
+                self.used_tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
+                    .iter()
+                    .map(|k| u.get(*k).and_then(Value::as_u64).unwrap_or(0))
+                    .sum();
+                if let Some(m) = msg.get("model") {
+                    self.model = m.clone();
+                }
+            }
+            for b in content.as_array().into_iter().flatten() {
+                if b["type"] == "text"
+                    && let Some(t) = b["text"].as_str().filter(|t| !t.trim().is_empty())
+                {
+                    self.last = t
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .take(200)
+                        .collect();
+                } else if b["type"] == "tool_use" {
+                    let inp = input_of(b);
+                    self.votes.extend(votes(&inp));
+                    if self.votes.len() > 240 {
+                        let drop_n = self.votes.len() - 60;
+                        self.votes.drain(..drop_n);
+                    }
+                    let id = b["id"].as_str().unwrap_or("").to_string();
+                    let name = b["name"].as_str().unwrap_or("").to_string();
+                    let tool = if name == "AskUserQuestion" {
+                        PendingTool::Ask(question(&inp))
+                    } else {
+                        PendingTool::Call(summary(&inp))
+                    };
+                    self.pending.retain(|p| p.0 != id);
+                    self.pending.push((id, time_of(&row), name, tool));
+                }
+            }
+        }
+    }
+
+    fn build(&self) -> Value {
+        let mut out = json!({
+            "project": most_common(&self.votes[self.votes.len().saturating_sub(60)..]),
+            "line": self.last.trim_start_matches(['#', '*', ' ']),
+            "context": (self.used_tokens > 0).then(|| (100.0 * self.used_tokens as f64 / CONTEXT).round()),
+            "tokens": self.used_tokens, "model": self.model, "effort": self.effort, "ask": null, "doing": null,
+        });
+        for (id, t, name, tool) in &self.pending {
+            match tool {
+                PendingTool::Ask(q) => {
+                    let mut ask = q.clone();
+                    ask["tool_id"] = json!(id);
+                    ask["since"] = json!(t);
+                    out["ask"] = ask;
+                }
+                PendingTool::Call(what) if out["doing"].is_null() => {
+                    out["doing"] = json!({"tool_id": id, "since": t, "tool": name, "what": what});
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// By path: incremental transcript brief state, cached by mtime and byte length.
+type Briefs = HashMap<PathBuf, BriefState>;
 static BRIEFS: LazyLock<Mutex<Briefs>> = LazyLock::new(Default::default);
+const BRIEFS_IDLE: Duration = Duration::from_secs(120);
+
+/// Drop idle cached transcript briefs so inactive sessions return heap memory.
+pub fn evict_idle() {
+    let mut cache = BRIEFS.lock().unwrap();
+    cache.retain(|_, s| s.used.elapsed() < BRIEFS_IDLE);
+    cache.shrink_to_fit();
+}
 
 /// What the lists show for a session: project, the open call or question, last line, context; cached by mtime.
 pub fn brief(path: &Path) -> std::io::Result<Value> {
     let meta = std::fs::metadata(path)?;
     let mtime = meta.modified()?;
+    let len = meta.len();
     let changed = mtime.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    // A brief made before the last requests were old enough to count (see rows_since) is made again once.
-    if let Some((t, at, b)) = BRIEFS.lock().unwrap().get(path)
-        && *t == mtime
-        && (*at >= changed + UNLOGGED || now() < changed + UNLOGGED)
-    {
-        return Ok(b.clone());
-    }
-    let (mut votes_seen, mut last, mut used, mut model, mut effort) =
-        (vec![], String::new(), 0u64, Value::from(""), Value::Null);
-    // Open tool calls by id, in the order they were made.
-    let mut pending: Vec<(String, f64, String, Value)> = vec![];
-    for row in rows_since(path, meta.len().saturating_sub(TAIL), now()).0 {
-        if !row["effort"].is_null() && row["effort"] != "" {
-            effort = row["effort"].clone();
-        }
-        let content = &row["message"]["content"];
-        if row["type"] == "user" {
-            let results = tool_results(content);
-            for b in &results {
-                pending.retain(|p| b["tool_use_id"] != p.0.as_str());
+    let prev = {
+        let mut cache = BRIEFS.lock().unwrap();
+        if let Some(s) = cache.get_mut(path) {
+            s.used = Instant::now();
+            // A brief made before the last requests were old enough to count (see rows_since) is made again once.
+            if s.mtime == mtime && s.len == len && (s.at >= changed + UNLOGGED || now() < changed + UNLOGGED) {
+                return Ok(s.out.clone());
             }
-            if prompt_text(&row, !results.is_empty()).is_some() {
-                pending.clear();
-            }
-            continue;
+            (len > s.len && len.saturating_sub(s.end) < TAIL).then(|| s.clone())
+        } else {
+            None
         }
-        let msg = &row["message"];
-        // The agent CLI's own notes (an API error, an interrupt) carry the model "<synthetic>" and no real usage.
-        let synthetic = msg["model"] == "<synthetic>";
-        if let Some(u) = msg["usage"].as_object().filter(|u| !u.is_empty() && !synthetic) {
-            used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
-                .iter()
-                .map(|k| u.get(*k).and_then(Value::as_u64).unwrap_or(0))
-                .sum();
-            if let Some(m) = msg.get("model") {
-                model = m.clone();
-            }
-        }
-        for b in content.as_array().into_iter().flatten() {
-            if b["type"] == "text" && b["text"].as_str().is_some_and(|t| !t.trim().is_empty()) {
-                last = b["text"].as_str().unwrap_or("").trim().to_string();
-            } else if b["type"] == "tool_use" {
-                let inp = input_of(b);
-                votes_seen.extend(votes(&inp));
-                let id = b["id"].as_str().unwrap_or("").to_string();
-                pending.retain(|p| p.0 != id);
-                pending.push((id, time_of(&row), b["name"].as_str().unwrap_or("").to_string(), inp));
-            }
-        }
-    }
-    let line: String = last.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect();
-    let mut out = json!({
-        "project": most_common(&votes_seen[votes_seen.len().saturating_sub(60)..]),
-        "line": line.trim_start_matches(['#', '*', ' ']),
-        "context": (used > 0).then(|| (100.0 * used as f64 / CONTEXT).round()),
-        "tokens": used, "model": model, "effort": effort, "ask": null, "doing": null,
-    });
-    for (id, t, name, inp) in pending {
-        if name == "AskUserQuestion" {
-            let mut ask = question(&inp);
-            ask["tool_id"] = json!(id);
-            ask["since"] = json!(t);
-            out["ask"] = ask;
-        } else if out["doing"].is_null() {
-            out["doing"] = json!({"tool_id": id, "since": t, "tool": name, "what": summary(&inp)});
-        }
-    }
+    };
+    let mut state = if let Some(mut s) = prev {
+        let (rows, end) = rows_since(path, s.end, now());
+        s.apply(rows);
+        s.mtime = mtime;
+        s.len = len;
+        s.end = end;
+        s.at = now();
+        s.used = Instant::now();
+        s.out = s.build();
+        s
+    } else {
+        let mut s = BriefState {
+            mtime,
+            len,
+            end: 0,
+            at: now(),
+            used: Instant::now(),
+            votes: vec![],
+            last: String::new(),
+            used_tokens: 0,
+            model: Value::from(""),
+            effort: Value::Null,
+            pending: vec![],
+            out: Value::Null,
+        };
+        let (rows, end) = rows_since(path, len.saturating_sub(TAIL), now());
+        s.end = end;
+        s.apply(rows);
+        s.out = s.build();
+        s
+    };
+    let out = state.out.clone();
+    state.at = now();
+    state.used = Instant::now();
     let mut cache = BRIEFS.lock().unwrap();
-    if cache.len() >= 200 {
+    if cache.len() >= 64 {
         cache.clear();
     }
-    cache.insert(path.to_path_buf(), (mtime, now(), out.clone()));
+    cache.insert(path.to_path_buf(), state);
     Ok(out)
 }
 

@@ -199,20 +199,8 @@ impl Session {
 
     /// The agent's plan is its task's steps: p1..pN, the whole list each time.
     pub(super) fn plan_steps(&mut self, entries: &[acp::PlanEntry]) {
-        let mut board = self.pool.board.lock().unwrap();
-        for (i, e) in entries.iter().enumerate() {
-            board.step(&self.w.id, &format!("p{}", i + 1), Some(&e.content), Some(&e.status));
-        }
-        // Steps of a longer plan before (this session's or an earlier one's) go.
-        let stale: Vec<String> = (board.current(&self.w.id).into_iter().flat_map(|t| &t.steps))
-            .filter(|st| {
-                st.id.strip_prefix('p').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > entries.len())
-            })
-            .map(|st| st.id.clone())
-            .collect();
-        for id in stale {
-            board.step(&self.w.id, &id, None, Some("deleted"));
-        }
+        let pairs: Vec<(&str, &str)> = entries.iter().map(|e| (e.content.as_str(), e.status.as_str())).collect();
+        self.pool.board.lock().unwrap().set_plan_steps(&self.w.id, &pairs);
     }
 
     /// Drops queued ACP messages and records a system note so nothing disappears silently.

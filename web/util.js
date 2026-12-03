@@ -108,7 +108,11 @@ export function flash(root, id) {
   return node;
 }
 
-export const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const CLOCK_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const DAY_LONG_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+const DAY_SHORT_FMT = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
+
+export const clock = (t) => CLOCK_FMT.format(new Date(t * 1000));
 export const dayKey = (t) => new Date(t * 1000).toDateString();
 export const home = (p) => (p || '').replace(/^\/home\/[^/]+/, '~');
 // A shikigami's identity: an M3 Expressive shape (m3x.css), the same for a name everywhere, and a phase so working tiles don't morph in step.
@@ -139,7 +143,7 @@ export function dayLabel(t) {
   const yesterday = new Date(Date.now() - 864e5);
   if (d.toDateString() === new Date().toDateString()) return 'Today';
   if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
-  return d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
+  return DAY_LONG_FMT.format(d);
 }
 
 export const short = (t) => {
@@ -176,12 +180,12 @@ export const humanModel = (v) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : '
 export function at(t) {
   const d = new Date(t * 1000);
   if (d.toDateString() === new Date().toDateString()) return `at ${clock(t)}`;
-  return `on ${d.toLocaleDateString([], { day: 'numeric', month: 'short' })} at ${clock(t)}`;
+  return `on ${DAY_SHORT_FMT.format(d)} at ${clock(t)}`;
 }
 
 export function when(t) {
   const d = new Date(t * 1000);
-  return d.toDateString() === new Date().toDateString() ? clock(t) : d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+  return d.toDateString() === new Date().toDateString() ? clock(t) : DAY_SHORT_FMT.format(d);
 }
 
 // A session that ended (expired, logged out elsewhere, revoked on the server) sends the page back to login.
@@ -334,6 +338,7 @@ export const viewing = () => !viewer.hidden;
 export function closeView(fromHistory = false) {
   if (viewer.hidden) return;
   viewer.hidden = true;
+  vimg.removeAttribute('src');
   token++;
   if (!fromHistory && history.state?.viewer) history.back();
 }

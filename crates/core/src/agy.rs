@@ -34,17 +34,17 @@ const USER_CHARS: usize = 16000;
 const THOUGHT_CHARS: usize = 30000;
 const ASSISTANT_CHARS: usize = 40000;
 /// Tail read from a transcript for peeks and pages.
-const TAIL: u64 = 16 << 20;
+const TAIL: u64 = 4 << 20;
 /// Tail read from a transcript for list rows and briefs.
 const BRIEF_TAIL: u64 = 512 << 10;
 /// Maximum timeline events returned per session page response (matching `sessions::timeline` and client `PAGE_KEEP`).
 const PAGE_EVENTS: usize = 400;
 /// Maximum entries kept in the per-path brief cache.
-const BRIEF_CACHE_CAP: usize = 64;
+const BRIEF_CACHE_CAP: usize = 32;
 /// Maximum entries kept in the parsed tail-step cache for active views.
-const STEPS_CACHE_CAP: usize = 4;
+const STEPS_CACHE_CAP: usize = 2;
 /// Maximum entries kept in the live SQLite tail cache.
-const DB_TAIL_CACHE_CAP: usize = 64;
+const DB_TAIL_CACHE_CAP: usize = 16;
 /// Maximum entries kept in the incremental transcript cursor cache.
 const CURSOR_CACHE_CAP: usize = 64;
 /// Maximum recent `PLANNER_RESPONSE` steps retained per cursor for incremental cache checks.
@@ -63,6 +63,7 @@ struct CachedBrief {
     db_stamp: u64,
     wal_stamp: u64,
     len: u64,
+    used: Instant,
     base_tail: Vec<Value>,
     base_line: String,
     base_model: Option<String>,
@@ -80,6 +81,7 @@ impl CachedBrief {
             db_stamp: 0,
             wal_stamp: 0,
             len: 0,
+            used: Instant::now(),
             base_tail: vec![],
             base_line: String::new(),
             base_model: None,
@@ -151,10 +153,20 @@ static DB_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Defaul
 #[cfg(test)]
 static CURSOR_BYTES_READ: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Default::default);
 
-/// Drop stale parsed transcript and SQLite tails so inactive session views return heap memory.
+/// Drop stale parsed transcript, brief, and SQLite tails so inactive session views return heap memory.
 pub fn evict_idle() {
-    STEPS_CACHE.lock().unwrap().retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
-    DB_TAIL_CACHE.lock().unwrap().retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
+    let mut steps = STEPS_CACHE.lock().unwrap();
+    steps.retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
+    steps.shrink_to_fit();
+    drop(steps);
+    let mut db = DB_TAIL_CACHE.lock().unwrap();
+    db.retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
+    db.shrink_to_fit();
+    drop(db);
+    let mut briefs = BRIEF_CACHE.lock().unwrap();
+    briefs.retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
+    briefs.shrink_to_fit();
+    drop(briefs);
     for c in CURSOR_CACHE.lock().unwrap().values_mut() {
         if c.used.elapsed() >= STEPS_CACHE_IDLE && c.recent_steps.len() > 1 {
             let keep = c.recent_steps.pop_back();
@@ -798,22 +810,23 @@ fn read_db_tail_cached(db: &Path, after_idx: i64) -> Arc<Vec<Value>> {
     steps
 }
 
-/// Keep only the active-turn suffix of transcript steps for brief overlays, trimming large tool outputs.
+/// Keep only the active-turn suffix of transcript steps for brief overlays, stripping bulky text and thinking payloads.
 fn brief_tail_slice(steps: &[Value]) -> Vec<Value> {
     let start =
         steps.iter().rposition(|s| matches!(s["type"].as_str(), Some("PLANNER_RESPONSE" | "USER_INPUT"))).unwrap_or(0);
     steps[start..]
         .iter()
         .map(|s| {
-            if s["type"] == "GENERIC"
-                && let Some(c) = s["content"].as_str()
-                && c.len() > 300
-            {
-                let mut trimmed = s.clone();
-                trimmed["content"] = json!(chars(c, 300));
-                return trimmed;
+            let mut trimmed = s.clone();
+            if let Some(obj) = trimmed.as_object_mut() {
+                obj.shift_remove("thinking");
+                if let Some(c) = obj.get("content").and_then(Value::as_str)
+                    && c.len() > 300
+                {
+                    obj.insert("content".into(), json!(chars(c, 300)));
+                }
             }
-            s.clone()
+            trimmed
         })
         .collect()
 }
@@ -850,10 +863,44 @@ fn parse_pbtxt_title(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-/// Steps from the last `tail` bytes of a transcript JSONL, keeping the latest line for each `step_index`.
+/// Steps from the last `tail` bytes of a transcript JSONL, deduplicating by `step_index` as lines stream in.
 fn read_steps_tail(path: &Path, tail: u64) -> Result<Vec<Value>, String> {
-    let raw = sessions::read_jsonl_tail(path, tail)?;
-    Ok(dedup_steps(raw))
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+    let partial = len > tail;
+    if partial {
+        file.seek(SeekFrom::Start(len - tail)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    if partial {
+        let _ = reader.read_until(b'\n', &mut buf);
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut by_index: HashMap<u64, usize> = HashMap::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = buf.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_slice::<Value>(trimmed) else { continue };
+        if let Some(idx) = step["step_index"].as_u64() {
+            if let Some(&pos) = by_index.get(&idx) {
+                out[pos] = step;
+            } else {
+                by_index.insert(idx, out.len());
+                out.push(step);
+            }
+        } else {
+            out.push(step);
+        }
+    }
+    Ok(out)
 }
 
 /// Read and cache the parsed `TAIL` steps of `path`, overlaid with live unflushed SQLite rows when available.
@@ -919,8 +966,9 @@ fn read_brief(path: &Path, db: Option<&Path>) -> Result<CachedBrief, String> {
         return Ok(CachedBrief::empty());
     }
     let prev = {
-        let cache = BRIEF_CACHE.lock().unwrap();
-        if let Some(hit) = cache.get(path) {
+        let mut cache = BRIEF_CACHE.lock().unwrap();
+        if let Some(hit) = cache.get_mut(path) {
+            hit.used = Instant::now();
             if hit.tr_stamp == tr_stamp && hit.db_stamp == db_stamp && hit.wal_stamp == wal_stamp {
                 return Ok(hit.clone());
             }
@@ -984,6 +1032,7 @@ fn read_brief(path: &Path, db: Option<&Path>) -> Result<CachedBrief, String> {
         db_stamp,
         wal_stamp,
         len,
+        used: Instant::now(),
         base_tail,
         base_line,
         base_model,
@@ -999,25 +1048,6 @@ fn read_brief(path: &Path, db: Option<&Path>) -> Result<CachedBrief, String> {
     }
     cache.insert(path.to_path_buf(), entry.clone());
     Ok(entry)
-}
-
-/// Collapse duplicate lines for the same `step_index`, keeping the latest copy in place.
-fn dedup_steps(raw: Vec<Value>) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::with_capacity(raw.len());
-    let mut by_index: HashMap<u64, usize> = HashMap::new();
-    for step in raw {
-        if let Some(idx) = step["step_index"].as_u64() {
-            if let Some(&pos) = by_index.get(&idx) {
-                out[pos] = step;
-            } else {
-                by_index.insert(idx, out.len());
-                out.push(step);
-            }
-        } else {
-            out.push(step);
-        }
-    }
-    out
 }
 
 /// Whether a step has reached a terminal state (or carries no status field).
@@ -1149,15 +1179,20 @@ fn secs(v: &Value) -> f64 {
 
 /// Tool calls still awaiting a matching completed result step at the end of `steps`.
 fn open_calls(steps: &[Value]) -> Vec<OpenCall> {
+    // Only the last USER_INPUT or PLANNER_RESPONSE can leave tool calls open; everything before it is cleared.
+    let start = steps
+        .iter()
+        .rposition(|s| matches!(s["type"].as_str(), Some("USER_INPUT" | "PLANNER_RESPONSE")))
+        .unwrap_or(steps.len());
     let mut open: VecDeque<OpenCall> = VecDeque::new();
-    for step in steps {
-        let idx = step["step_index"].as_u64().unwrap_or(0);
-        let ts = as_text(&step["created_at"]);
-        let since = secs(&step["created_at"]);
+    for step in &steps[start..] {
         match step["type"].as_str().unwrap_or("") {
             "USER_INPUT" => open.clear(),
             "PLANNER_RESPONSE" => {
                 open.clear();
+                let idx = step["step_index"].as_u64().unwrap_or(0);
+                let ts = as_text(&step["created_at"]);
+                let since = secs(&step["created_at"]);
                 for (i, tc) in step["tool_calls"].as_array().into_iter().flatten().enumerate() {
                     let name = as_text(&tc["name"]);
                     let input = decode_args(&tc["args"]);

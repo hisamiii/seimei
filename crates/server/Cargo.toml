@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }
+flate2 = "1.1.10"
 futures-util = "0.3.34"
 openssl = "0.10.81"
 percent-encoding = "2.3.2"
@@ -14,7 +15,11 @@ seimei-core = { path = "../core" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-stream = "0.1.19"
+tokio-util = { workspace = true, features = ["io"] }
 url = "2.5.8"
+
+[build-dependencies]
+flate2 = "1.1.10"
 
 [dev-dependencies]
 tokio-tungstenite = "0.29.0"

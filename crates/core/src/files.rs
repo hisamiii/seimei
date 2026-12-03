@@ -88,8 +88,19 @@ impl Files {
             return *d;
         }
         let d = imagesize::size(self.path(name)?).ok().map(|s| [s.width as u32, s.height as u32]);
-        self.sizes.lock().unwrap().insert(name.into(), d);
+        let mut sizes = self.sizes.lock().unwrap();
+        if sizes.len() >= 512 {
+            sizes.clear();
+        }
+        sizes.insert(name.into(), d);
         d
+    }
+
+    /// Drops cached image dimensions when idle so long-running servers do not hold stale entries.
+    pub fn evict_idle(&self) {
+        let mut sizes = self.sizes.lock().unwrap();
+        sizes.clear();
+        sizes.shrink_to_fit();
     }
 
     /// The chat-sized picture: a cached WebP, or the original when it is small already or animated.
@@ -124,6 +135,7 @@ fn make_thumb(src: &Path, out: &Path, is_webp: bool) -> Option<()> {
         return None;
     }
     let img = image::load_from_memory(&data).ok()?;
+    drop(data);
     let img =
         if w.max(h) > THUMB as u64 { img.resize(THUMB, THUMB, image::imageops::FilterType::Lanczos3) } else { img };
     let img = if img.color().has_alpha() {
@@ -136,10 +148,14 @@ fn make_thumb(src: &Path, out: &Path, is_webp: bool) -> Option<()> {
     cfg.quality = 82.0;
     cfg.method = 4;
     let webp = enc.encode_advanced(&cfg).ok()?;
+    drop(img);
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = out.with_extension(format!("tmp.{}.{n}", std::process::id()));
-    if std::fs::write(&tmp, &*webp).is_err() || std::fs::rename(&tmp, out).is_err() {
+    let ok = std::fs::write(&tmp, &*webp).is_ok() && std::fs::rename(&tmp, out).is_ok();
+    drop(webp);
+    crate::util::trim_heap();
+    if !ok {
         let _ = std::fs::remove_file(&tmp);
         return None;
     }
