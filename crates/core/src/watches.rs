@@ -421,9 +421,11 @@ impl Watches {
 
     /// Whether a command_exits rule's command still runs: the same process, on the same boot.
     fn running(r: &Value) -> bool {
+        static THIS_BOOT: OnceLock<String> = OnceLock::new();
+        let boot = THIS_BOOT.get_or_init(|| boot_id(Path::new(BOOT_ID)));
         let pid = r["pid"].as_i64().unwrap_or(0);
         pid > 0
-            && r["boot"].as_str() == Some(&boot_id(Path::new(BOOT_ID)))
+            && r["boot"].as_str() == Some(boot.as_str())
             && stat_field(pid, 19).is_some_and(|s| r["start"].as_str() == Some(&s))
     }
 
@@ -432,8 +434,11 @@ impl Watches {
         let mut rules = self.rules.lock().unwrap();
         let n = rules.len();
         rules.retain(|r| r["id"] != *id);
-        save_json(&self.path, &*rules);
-        rules.len() < n
+        let removed = rules.len() < n;
+        if removed {
+            save_json(&self.path, &*rules);
+        }
+        removed
     }
 
     /// A WAKES rule fired: the dispatcher hears what and its note, and a rule with a title pings the user too.
@@ -523,7 +528,9 @@ impl Watches {
         let mut rules = self.rules.lock().unwrap();
         let (taken, kept): (Vec<Value>, Vec<Value>) = rules.drain(..).partition(|r| r["trigger"] == "after_reboot");
         *rules = kept;
-        save_json(&self.path, &*rules);
+        if !taken.is_empty() {
+            save_json(&self.path, &*rules);
+        }
         taken
     }
 
@@ -768,12 +775,24 @@ impl Watches {
     pub fn handle(&self, ev: &Value) {
         match ev["type"].as_str() {
             Some("workers") => {
-                for w in ev["list"].as_array().into_iter().flatten() {
-                    let (name, state, id) = (as_text(&w["name"]), as_text(&w["state"]), as_text(&w["id"]));
-                    let was = self.workers.lock().unwrap().insert(id, state.clone());
-                    if was.is_none_or(|was| was == state) {
-                        continue;
+                let mut changed = vec![];
+                {
+                    let mut map = self.workers.lock().unwrap();
+                    for w in ev["list"].as_array().into_iter().flatten() {
+                        let id = w["id"].as_str().unwrap_or("");
+                        let state = w["state"].as_str().unwrap_or("");
+                        let same = map.get(id).is_some_and(|was| was == state);
+                        if same {
+                            continue;
+                        }
+                        let was = map.insert(id.to_string(), state.to_string());
+                        if was.is_some() {
+                            changed.push(w);
+                        }
                     }
+                }
+                for w in changed {
+                    let (name, state) = (as_text(&w["name"]), as_text(&w["state"]));
                     let detail = if state == "asking" {
                         as_text(&w["question"])
                     } else if crate::util::truthy(&w["summary"]) {

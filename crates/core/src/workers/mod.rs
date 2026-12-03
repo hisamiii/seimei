@@ -449,8 +449,10 @@ impl Worker {
             f(r);
         });
         let pool = self.pool();
-        pool.changed();
-        if !self.is_thread() {
+        if self.is_thread() {
+            pool.changed_threads();
+        } else {
+            pool.changed_workers();
             pool.board.lock().unwrap().follow(&self.id, state);
         }
     }
@@ -1988,7 +1990,25 @@ impl Pool {
         json!({"type": "workers", "list": list, "total": self.workers.lock().unwrap().len()})
     }
 
-    /// Saves workers.json and threads.json and sends the pages the new lists; call it after any change to a record.
+    /// Saves workers.json and flashes the workers list.
+    pub fn changed_workers(&self) {
+        let saving = self.saving.lock().unwrap();
+        let recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();
+        save_json(&self.path, &recs);
+        drop(saving);
+        self.events.flash(self.listing());
+    }
+
+    /// Saves threads.json and flashes the threads list.
+    pub fn changed_threads(&self) {
+        let saving = self.saving.lock().unwrap();
+        let recs: Vec<Record> = self.threads.lock().unwrap().iter().map(|w| w.rec()).collect();
+        save_json(&self.state.join("threads.json"), &recs);
+        drop(saving);
+        self.events.flash(self.thread_listing());
+    }
+
+    /// Saves workers.json and threads.json and sends the pages the new lists; call it after any change affecting both.
     pub fn changed(&self) {
         let saving = self.saving.lock().unwrap();
         let recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();

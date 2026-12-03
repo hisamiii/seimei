@@ -224,6 +224,7 @@ pub struct WebPush {
     /// VAPID's sub: who to tell if the sends misbehave (the server's own address).
     contact: String,
     key: Mutex<Option<EcKey<Private>>>,
+    pub_key: std::sync::OnceLock<String>,
     jwts: Mutex<HashMap<String, (String, f64)>>,
 }
 
@@ -234,7 +235,13 @@ impl WebPush {
         } else {
             "mailto:seimei@localhost".into()
         };
-        WebPush { key_path, contact, key: Mutex::new(None), jwts: Mutex::new(HashMap::new()) }
+        WebPush {
+            key_path,
+            contact,
+            key: Mutex::new(None),
+            pub_key: std::sync::OnceLock::new(),
+            jwts: Mutex::new(HashMap::new()),
+        }
     }
 
     /// The VAPID key, made and saved (0600) on first use. A file that does not parse is kept as .bad, so the new key outlives a restart.
@@ -268,7 +275,7 @@ impl WebPush {
 
     /// The VAPID public key, as the app hands it to its push app when registering.
     pub fn public(&self) -> String {
-        b64url(&point(&self.key()))
+        self.pub_key.get_or_init(|| b64url(&point(&self.key()))).clone()
     }
 
     fn jwt(&self, audience: &str) -> String {
@@ -587,22 +594,29 @@ impl Push {
             if data.contains_key("cancel") { " cancel" } else { "" },
             phones.len()
         );
+        // Send to all devices concurrently so one unreachable endpoint does not stall others.
+        let mut futs = Vec::with_capacity(phones.len());
         for (dev, rec) in phones {
             // A browser shows every push it gets: taking one back would show an empty one.
             if !self.can_send(&rec) || (dev.starts_with("b:") && data.contains_key("cancel")) {
                 continue;
             }
-            let out = match Self::way(&rec) {
-                "fcm" => self.fcm.send(rec.as_str().unwrap_or(""), &data, ttl).await,
-                "up" => self.webpush.send(&rec, &data, ttl).await,
-                _ => self.stream.send(&dev, &data, ttl),
-            };
-            if out == "gone"
-                && let Some(auth) = &self.auth
-            {
-                auth.set_push(&dev, None);
-            }
+            let this = &self;
+            let data = &data;
+            futs.push(async move {
+                let out = match Self::way(&rec) {
+                    "fcm" => this.fcm.send(rec.as_str().unwrap_or(""), data, ttl).await,
+                    "up" => this.webpush.send(&rec, data, ttl).await,
+                    _ => this.stream.send(&dev, data, ttl),
+                };
+                if out == "gone"
+                    && let Some(auth) = &this.auth
+                {
+                    auth.set_push(&dev, None);
+                }
+            });
         }
+        futures_util::future::join_all(futs).await;
     }
 
     fn fire(self: &Arc<Self>, data: Value, ttl: u64, only: Only) -> usize {

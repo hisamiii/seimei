@@ -104,7 +104,10 @@ pub struct App {
     pub origins: HashSet<String>,
     hosts: HashSet<String>,
     assets: HashMap<String, Bytes>,
-    pages: HashMap<&'static str, String>,
+    assets_gz: HashMap<String, Bytes>,
+    pages: HashMap<&'static str, Bytes>,
+    pages_gz: HashMap<&'static str, Bytes>,
+    web_etag: HeaderValue,
     pub app_dir: PathBuf,
     pub theme: PathBuf,
     pub board: Arc<Mutex<Board>>,
@@ -177,10 +180,27 @@ impl App {
         hosts.extend(origins.iter().filter_map(|o| url::Url::parse(o).ok()?.host_str().map(String::from)));
         let (version, mut assets) = load_web(web.as_deref());
         let mut pages = HashMap::new();
+        let mut pages_gz = HashMap::new();
         for name in ["index.html", "login.html"] {
             let page = assets.remove(name).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-            pages.insert(name, page.replace("\"static/", &format!("\"static/{version}/")));
+            let page = page.replace("\"static/", &format!("\"static/{version}/"));
+            let raw = Bytes::from(page);
+            if let Some(gz) = gzip_bytes(&raw) {
+                pages_gz.insert(name, gz);
+            }
+            pages.insert(name, raw);
         }
+        let mut assets_gz = HashMap::new();
+        for (name, data) in &assets {
+            if is_compressible(name)
+                && data.len() >= 256
+                && let Some(gz) = gzip_bytes(data)
+                && gz.len() < data.len()
+            {
+                assets_gz.insert(name.clone(), gz);
+            }
+        }
+        let web_etag = HeaderValue::from_str(&format!("\"{version}\"")).expect("valid etag");
         let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
         let usage = Arc::new(Usage::new(state, Some(events.clone())));
         let cost = Arc::new(Cost::with_cache(
@@ -272,7 +292,10 @@ impl App {
             origins,
             hosts,
             assets,
+            assets_gz,
             pages,
+            pages_gz,
+            web_etag,
             app_dir: state.join("app"),
             theme: state.join("theme.json"),
             board,
@@ -392,6 +415,34 @@ fn web_version(files: &[(String, Bytes)]) -> String {
     seimei_core::util::hex(&h.finish())[..12].to_string()
 }
 
+fn is_compressible(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next().unwrap_or(""),
+        "html" | "css" | "js" | "webmanifest" | "json" | "svg" | "txt" | "LICENSE"
+    )
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.split(',').any(|p| p.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("gzip")))
+}
+
+fn gzip_bytes(data: &[u8]) -> Option<Bytes> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::default());
+    enc.write_all(data).ok()?;
+    enc.finish().ok().map(Bytes::from)
+}
+
+fn gzip_fast(data: &[u8]) -> Option<Bytes> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::fast());
+    enc.write_all(data).ok()?;
+    enc.finish().ok().map(Bytes::from)
+}
+
 fn mime(name: &str) -> &'static str {
     match name.rsplit('.').next().unwrap_or("") {
         "html" => "text/html",
@@ -509,7 +560,12 @@ fn text(status: StatusCode, body: &str) -> Response {
 }
 
 fn json_status(status: StatusCode, v: Value) -> Response {
-    (status, [(header::CONTENT_TYPE, "application/json; charset=utf-8")], v.to_string()).into_response()
+    let body = serde_json::to_vec(&v).unwrap_or_default();
+    (status, [(header::CONTENT_TYPE, "application/json; charset=utf-8")], body).into_response()
+}
+
+fn ok_json_bytes(body: Vec<u8>) -> Response {
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json; charset=utf-8")], body).into_response()
 }
 
 fn ok(v: Value) -> Response {
@@ -542,58 +598,65 @@ async fn mcp_http(
     }
 }
 
-fn host_of(headers: &HeaderMap) -> String {
+fn host_of(headers: &HeaderMap) -> &str {
     let h = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if let Some(rest) = h.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or("").to_string();
+        return rest.split(']').next().unwrap_or("");
     }
-    h.rsplit_once(':').map(|(a, _)| a).unwrap_or(h).to_string()
+    h.rsplit_once(':').map(|(a, _)| a).unwrap_or(h)
 }
 
-fn content_type(headers: &HeaderMap) -> String {
+fn content_type_is(headers: &HeaderMap, want: &str) -> bool {
     let ct = headers.get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
-    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+    ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(want)
 }
 
 async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
-    if !app.hosts.contains(&host_of(req.headers())) {
+    let host = host_of(req.headers());
+    if !app.hosts.contains(host) {
         return text(StatusCode::MISDIRECTED_REQUEST, "unknown host");
     }
-    let (method, path) = (req.method().clone(), req.uri().path().to_string());
-    let key = (method.as_str(), path.as_str());
+    let method = req.method().clone();
+    let path_str = req.uri().path();
+    let key = (method.as_str(), path_str);
     // In-process MCP over localhost HTTP: never reachable via an external Host, authenticated by its own per-session bearer token.
-    let mcp = path.starts_with("/_mcp/");
-    if mcp && !matches!(host_of(req.headers()).as_str(), "127.0.0.1" | "localhost" | "::1") {
+    let mcp = path_str.starts_with("/_mcp/");
+    if mcp && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
         return text(StatusCode::FORBIDDEN, "localhost only");
     }
     // Never trust the peer address: cloudflared connects from localhost too.
     let public = mcp
         || PUBLIC.contains(&key)
         || DEVICE_PUBLIC.contains(&key)
-        || (method == Method::GET && path.starts_with("/static/"));
+        || (method == Method::GET && path_str.starts_with("/static/"));
     if let Some(auth) = &app.auth
         && !public
         && !auth.session(req.headers())
     {
         return text(StatusCode::UNAUTHORIZED, "log in first");
     }
+    let wants_gzip = accepts_gzip(req.headers());
+    let path_owned = if method == Method::POST { Some(path_str.to_string()) } else { None };
     let mut req = req;
     if method == Method::POST {
+        let path = path_owned.as_deref().unwrap_or("");
+        let key = (method.as_str(), path);
         let declared: usize =
             req.headers().get(header::CONTENT_LENGTH).and_then(|h| h.to_str().ok()?.parse().ok()).unwrap_or(0);
         if public && !mcp && declared > PUBLIC_BODY {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
         }
         // A bearer token is never sent on its own, so the app's calls need no Origin; cookies do.
-        let app_call = mcp || DEVICE_PUBLIC.contains(&key) || (app.auth.is_some() && Auth::bearer(req.headers()).is_some());
+        let app_call =
+            mcp || DEVICE_PUBLIC.contains(&key) || (app.auth.is_some() && Auth::bearer_str(req.headers()).is_some());
         // Uploads stream raw bytes; the Origin check is what keeps other sites out.
-        let body_type = match path.as_str() {
+        let body_type = match path {
             "/api/upload" => "application/octet-stream",
             "/api/asr" => "audio/wav",
             _ => "application/json",
         };
         let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
-        if (!app_call && !app.origins.contains(origin)) || content_type(req.headers()) != body_type {
+        if (!app_call && !app.origins.contains(origin)) || !content_type_is(req.headers(), body_type) {
             return text(StatusCode::FORBIDDEN, "forbidden");
         }
         // Body caps that also hold for chunked bodies. Uploads cap their own stream.
@@ -614,9 +677,34 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
             req = Request::from_parts(parts, Body::from(bytes));
         }
     }
+    let log_path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
     if resp.status().is_client_error() || resp.status().is_server_error() {
-        eprintln!("INFO seimei.server: {method} {path} {}", resp.status().as_u16());
+        eprintln!("INFO seimei.server: {method} {log_path} {}", resp.status().as_u16());
+    }
+    // Compress large in-memory JSON responses when the client accepts gzip; SSE and already-compressed assets pass through.
+    if wants_gzip
+        && resp.headers().get(header::CONTENT_ENCODING).is_none()
+        && resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("application/json"))
+        && axum::body::HttpBody::size_hint(resp.body()).exact().is_some_and(|n| n >= 1024)
+    {
+        let (mut parts, body) = resp.into_parts();
+        if let Ok(raw) = axum::body::to_bytes(body, usize::MAX).await {
+            if let Some(gz) = gzip_fast(&raw).filter(|g| g.len() < raw.len()) {
+                parts.headers.remove(header::CONTENT_LENGTH);
+                parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                parts.headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                resp = Response::from_parts(parts, Body::from(gz));
+            } else {
+                resp = Response::from_parts(parts, Body::from(raw));
+            }
+        } else {
+            return text(StatusCode::INTERNAL_SERVER_ERROR, "response error");
+        }
     }
     let h = resp.headers_mut();
     h.insert("content-security-policy", HeaderValue::from_static(CSP));
@@ -649,15 +737,58 @@ async fn index(State(app): Shared, headers: HeaderMap) -> Response {
         Some(a) if !a.session(&headers) => "login.html",
         _ => "index.html",
     };
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], app.pages[page].clone())
+    if accepts_gzip(&headers)
+        && let Some(gz) = app.pages_gz.get(page)
+    {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            gz.clone(),
+        )
+            .into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::VARY, "Accept-Encoding"),
+        ],
+        app.pages[page].clone(),
+    )
         .into_response()
 }
 
-async fn static_file(State(app): Shared, UrlPath((_version, path)): UrlPath<(String, String)>) -> Response {
+async fn static_file(
+    State(app): Shared,
+    headers: HeaderMap,
+    UrlPath((_version, path)): UrlPath<(String, String)>,
+) -> Response {
     // Old versions get the current files, so a page loaded before a restart still works.
+    if accepts_gzip(&headers)
+        && let Some(gz) = app.assets_gz.get(&path)
+    {
+        return (
+            [
+                (header::CONTENT_TYPE, mime(&path)),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            gz.clone(),
+        )
+            .into_response();
+    }
     match app.assets.get(&path) {
         Some(data) => (
-            [(header::CONTENT_TYPE, mime(&path)), (header::CACHE_CONTROL, "public, max-age=31536000, immutable")],
+            [
+                (header::CONTENT_TYPE, mime(&path)),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                (header::VARY, "Accept-Encoding"),
+            ],
             data.clone(),
         )
             .into_response(),
@@ -666,11 +797,40 @@ async fn static_file(State(app): Shared, UrlPath((_version, path)): UrlPath<(Str
 }
 
 /// The service worker, from the site's root so it can show notifications for the whole page.
-async fn service_worker(State(app): Shared) -> Response {
+async fn service_worker(State(app): Shared, headers: HeaderMap) -> Response {
+    if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == app.web_etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")), (header::ETAG, app.web_etag.clone())],
+        )
+            .into_response();
+    }
+    if accepts_gzip(&headers)
+        && let Some(gz) = app.assets_gz.get("sw.js")
+    {
+        return (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (header::ETAG, app.web_etag.clone()),
+                (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
+                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+            ],
+            gz.clone(),
+        )
+            .into_response();
+    }
     match app.assets.get("sw.js") {
-        Some(data) => {
-            ([(header::CONTENT_TYPE, mime("sw.js")), (header::CACHE_CONTROL, "no-cache")], data.clone()).into_response()
-        }
+        Some(data) => (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (header::ETAG, app.web_etag.clone()),
+                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+            ],
+            data.clone(),
+        )
+            .into_response(),
         None => not_found().await,
     }
 }
@@ -941,8 +1101,24 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let ev = app.events.clone();
     let events: Vec<Event> = tokio::task::spawn_blocking(move || ev.before(before, limit)).await.unwrap_or_default();
     let events: Vec<Cow<Value>> = events.iter().map(|e| app.sized(e)).collect();
-    ok(json!({"events": events, "last": app.events.last_id(), "state": app.state(), "workers": app.workers()["list"],
-              "threads": app.pool.thread_listing()}))
+    let mut buf = Vec::with_capacity(events.len() * 256 + 1024);
+    buf.extend_from_slice(b"{\"events\":[");
+    for (i, e) in events.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        let _ = serde_json::to_writer(&mut buf, e.as_ref());
+    }
+    buf.extend_from_slice(b"],\"last\":");
+    let _ = serde_json::to_writer(&mut buf, &app.events.last_id());
+    buf.extend_from_slice(b",\"state\":");
+    let _ = serde_json::to_writer(&mut buf, &app.state());
+    buf.extend_from_slice(b",\"workers\":");
+    let _ = serde_json::to_writer(&mut buf, &app.workers()["list"]);
+    buf.extend_from_slice(b",\"threads\":");
+    let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
+    buf.push(b'}');
+    ok_json_bytes(buf)
 }
 
 /// Hits per search page.
@@ -957,16 +1133,18 @@ async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) ->
     };
     let query = q.get("q").cloned().unwrap_or_default();
     let (hits, more) = tokio::task::spawn_blocking(move || {
-        use seimei_core::search::{Log, search};
-        let all = usize::MAX;
-        let chat = Log { kind: "chat", id: String::new(), name: String::new(), events: app.events.before(None, all) };
-        let mut logs = vec![chat];
-        for (kind, ws) in [("thread", app.pool.threads()), ("worker", app.pool.all())] {
-            for w in ws {
-                logs.push(Log { kind, id: w.id.clone(), name: w.name(), events: w.log.before(None, all) });
-            }
+        use seimei_core::search::{LogSource, search_logs};
+        let threads = app.pool.threads();
+        let workers = app.pool.all();
+        let mut sources = Vec::with_capacity(1 + threads.len() + workers.len());
+        sources.push(LogSource { kind: "chat", id: String::new(), name: String::new(), log: &app.events });
+        for w in &threads {
+            sources.push(LogSource { kind: "thread", id: w.id.clone(), name: w.name(), log: &w.log });
         }
-        search(&logs, &query, before, HITS)
+        for w in &workers {
+            sources.push(LogSource { kind: "worker", id: w.id.clone(), name: w.name(), log: &w.log });
+        }
+        search_logs(&sources, &query, before, HITS)
     })
     .await
     .unwrap_or_default();
@@ -1015,8 +1193,16 @@ fn browser(ua: &str) -> Option<String> {
 }
 
 fn sse(ev: &Value) -> Bytes {
-    let head = ev.get("id").map(|i| format!("id: {i}\n")).unwrap_or_default();
-    Bytes::from(format!("{head}data: {ev}\n\n"))
+    let mut buf = Vec::with_capacity(256);
+    if let Some(i) = ev.get("id") {
+        buf.extend_from_slice(b"id: ");
+        let _ = serde_json::to_writer(&mut buf, i);
+        buf.push(b'\n');
+    }
+    buf.extend_from_slice(b"data: ");
+    let _ = serde_json::to_writer(&mut buf, ev);
+    buf.extend_from_slice(b"\n\n");
+    Bytes::from(buf)
 }
 
 async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -1030,7 +1216,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
     let mut sub = app.events.subscribe_client();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
     // A phone or browser with its stream open has the app on screen, so it gets no pushes meanwhile.
-    let device = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
+    let device = app.auth.as_ref().and_then(|a| a.client_of(&headers));
     let alive = tx.clone();
     let opened = app.push.opened(device.as_deref(), Box::new(move || !alive.is_closed()));
     tokio::spawn(async move {
@@ -1440,9 +1626,7 @@ async fn usage_today(State(app): Shared) -> Response {
             &meta,
         )
     });
-    let resp = ok(today.await.unwrap_or_else(|_| json!({})));
-    seimei_core::util::trim_heap();
-    resp
+    ok(today.await.unwrap_or_else(|_| json!({})))
 }
 
 async fn cost_view(State(app): Shared) -> Response {
@@ -1456,16 +1640,12 @@ async fn cost_view(State(app): Shared) -> Response {
             &own,
         )
     });
-    let resp = ok(summary.await.unwrap_or_else(|_| json!({})));
-    seimei_core::util::trim_heap();
-    resp
+    ok(summary.await.unwrap_or_else(|_| json!({})))
 }
 
 async fn metrics_view(State(app): Shared) -> Response {
     let rows = tokio::task::spawn_blocking(move || app.metrics(None)).await.unwrap_or_default();
-    let resp = ok(json!({"workers": rows}));
-    seimei_core::util::trim_heap();
-    resp
+    ok(json!({"workers": rows}))
 }
 
 /// One shikigami's run so far, for the details sheet: kept off the page's own load, since pricing takes a while.
@@ -1474,18 +1654,14 @@ async fn worker_metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> Res
         return text(StatusCode::NOT_FOUND, "404: Not Found");
     }
     let rows = tokio::task::spawn_blocking(move || app.metrics(Some(&id))).await.unwrap_or_default();
-    let resp = ok(json!({"metrics": rows.into_iter().next()}));
-    seimei_core::util::trim_heap();
-    resp
+    ok(json!({"metrics": rows.into_iter().next()}))
 }
 
 async fn audit(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
     let path = app.audit.clone();
     let calls = tokio::task::spawn_blocking(move || seimei_core::audit::tail(&path, limit)).await.unwrap_or_default();
-    let resp = ok(json!({"calls": calls}));
-    seimei_core::util::trim_heap();
-    resp
+    ok(json!({"calls": calls}))
 }
 
 async fn workers_all(State(app): Shared) -> Response {
@@ -1531,8 +1707,18 @@ async fn worker_history(
     let rec = w.rec();
     let mut row = app.pool.info(&rec);
     row["task"] = json!(rec.task);
-    let events: Vec<&Value> = events.iter().map(|e| &**e).collect();
-    ok(json!({"worker": row, "events": events, "reset": reset}))
+    let mut buf = Vec::with_capacity(events.len() * 256 + 512);
+    buf.extend_from_slice(b"{\"worker\":");
+    let _ = serde_json::to_writer(&mut buf, &row);
+    buf.extend_from_slice(b",\"events\":[");
+    for (i, e) in events.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        let _ = serde_json::to_writer(&mut buf, &**e);
+    }
+    buf.extend_from_slice(if reset { b"],\"reset\":true}" } else { b"],\"reset\":false}" });
+    ok_json_bytes(buf)
 }
 
 /// Photos and attached files per message.
@@ -1562,22 +1748,26 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
     // Every image is checked before any is stored, so a refused one leaves none behind.
     let mut datas = vec![];
     for img in &images {
-        let data = img["data"].as_str().and_then(seimei_core::util::b64_decode);
-        let Some(data) = data else { return text(StatusCode::BAD_REQUEST, "an image is not base64") };
+        let Some(raw_b64) = img["data"].as_str() else {
+            return text(StatusCode::BAD_REQUEST, "an image is not base64");
+        };
+        let Some(data) = seimei_core::util::b64_decode(raw_b64) else {
+            return text(StatusCode::BAD_REQUEST, "an image is not base64");
+        };
         if data.len() > MAX_MODEL_BYTES {
             return text(StatusCode::BAD_REQUEST, "an image is larger than 5 MB");
         }
         if let Err(e) = Files::check(&data) {
             return text(StatusCode::BAD_REQUEST, &seimei_core::util::chars(&e, 200));
         }
-        datas.push(data);
+        datas.push((data, raw_b64.to_string()));
     }
     let (mut names, mut saved) = (vec![], vec![]);
-    for data in datas {
+    for (data, raw_b64) in datas {
         match app.files.save(&data) {
             Ok((name, kind)) => {
                 names.push(name);
-                saved.push((kind.to_string(), seimei_core::util::b64(&data)));
+                saved.push((kind.to_string(), raw_b64));
             }
             Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, &seimei_core::util::chars(&e, 200)),
         }

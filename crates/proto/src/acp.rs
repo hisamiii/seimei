@@ -1148,8 +1148,8 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Ar
                 };
                 match (v["method"].as_str(), v.get("id").filter(|i| !i.is_null())) {
                     (Some("session/update"), None) => {
-                        let sid = s(&v["params"]["sessionId"]);
-                        let Some(slot) = router.get(&sid) else { continue };
+                        let sid = v["params"]["sessionId"].as_str().unwrap_or("");
+                        let Some(slot) = router.get(sid) else { continue };
                         let u = update(&v["params"]["update"]);
                         if let Update::ToolCall(t) | Update::ToolCallUpdate(t) = &u {
                             let mut calls = slot.calls.lock().unwrap();

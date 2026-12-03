@@ -254,11 +254,22 @@ impl Pool {
     /// A thread's row for the lists and its page.
     pub fn thread_row(&self, w: &Worker) -> Value {
         let r = w.rec();
-        let t = r.thread.clone().unwrap_or_default();
-        let unread = w.log.after(t.seen).iter().filter(|e| e["type"] == "assistant").count();
+        self.thread_row_with(w, &r, self.archive.thread(&r))
+    }
+
+    fn thread_row_with(&self, w: &Worker, r: &Record, archived: bool) -> Value {
+        let t = r.thread.as_ref();
+        let seen = t.map_or(0, |t| t.seen);
+        let unread = if seen >= w.log.last_id() {
+            0
+        } else {
+            w.log.after(seen).iter().filter(|e| e["type"] == "assistant").count()
+        };
         json!({"id": r.id, "name": r.name, "state": r.state, "model": r.model, "created": r.created,
-            "updated": r.updated, "last": r.summary, "doing": r.doing, "unread": unread, "sent": t.sent,
-            "shikigami": t.shikigami, "by": t.by, "quote": t.quote, "archived": self.archive.thread(&r)})
+            "updated": r.updated, "last": r.summary, "doing": r.doing, "unread": unread,
+            "sent": t.map_or(0, |t| t.sent), "shikigami": t.and_then(|t| t.shikigami.as_deref()),
+            "by": t.map_or("", |t| t.by.as_str()), "quote": t.and_then(|t| t.quote.as_ref()),
+            "archived": archived})
     }
 
     /// The open threads for the pages, with their context, and how many are archived.
@@ -266,12 +277,13 @@ impl Pool {
         let mut list = vec![];
         let mut archived = 0;
         for w in self.threads() {
-            let mut row = self.thread_row(&w);
-            if row["archived"] == true {
+            let r = w.rec();
+            if self.archive.thread(&r) {
                 archived += 1;
                 continue;
             }
-            row["context"] = brief_of(&w.rec())["context"].clone();
+            let mut row = self.thread_row_with(&w, &r, false);
+            row["context"] = brief_of(&r)["context"].clone();
             list.push(row);
         }
         json!({"type": "threads", "list": list, "archived": archived})

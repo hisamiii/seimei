@@ -251,10 +251,19 @@ pub async fn gallery(State(app): Shared) -> Response {
 
 fn gallery_items(app: &super::App) -> Vec<Value> {
     let mut items = vec![];
-    for ev in app.events.before(None, usize::MAX).iter().rev() {
+    let has_media_key = |line: &[u8]| {
+        line.windows(7).any(|w| w == b"\"image\"" || w == b"\"files\"")
+            || line.windows(6).any(|w| w == b"\"file\"")
+            || line.windows(8).any(|w| w == b"\"images\"")
+    };
+    app.events.for_each_line_rev(|line| {
         if items.len() >= GALLERY {
-            break;
+            return false;
         }
+        if !has_media_key(line) {
+            return true;
+        }
+        let Ok(ev) = serde_json::from_slice::<Value>(line) else { return true };
         let from = match (ev["type"].as_str(), ev["from"].as_str()) {
             (Some("user"), _) => "you",
             (_, Some(f)) => f,
@@ -289,6 +298,7 @@ fn gallery_items(app: &super::App) -> Vec<Value> {
             }
             _ => {}
         }
-    }
+        items.len() < GALLERY
+    });
     items
 }

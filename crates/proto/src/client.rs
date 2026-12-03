@@ -375,8 +375,11 @@ async fn read(
                         }
                     }
                     _ => {
-                        let _ = msgs.send(Message::from_value(v));
+                        let _ = msgs.send(Message::from_value_with_raw(v, Some(t)));
                     }
+                }
+                if buf.capacity() > 256 * 1024 {
+                    buf = Vec::new();
                 }
             }
         }

@@ -478,7 +478,9 @@ pub fn live(own: &Own) -> Vec<Live> {
         serde_json::from_value::<HashMap<String, String>>(saved).unwrap_or_default()
     });
     let mut out = rows(recs, own, known, &|rec| harness::forked_from(rec["pid"].as_i64().unwrap_or(0)));
-    viewers(&mut out, &harness::attach_clients(), &terminal::showing);
+    if out.iter().any(|s| s.rec["kind"] == "bg") {
+        viewers(&mut out, &harness::attach_clients(), &terminal::showing);
+    }
     let mut changed = false;
     for s in out.iter().filter(|s| !s.origin.is_empty()) {
         changed |= known.insert(as_text(&s.rec["sessionId"]), s.origin.clone()).as_ref() != Some(&s.origin);
@@ -1322,7 +1324,9 @@ impl Watcher {
                     let new = list_sig(&rows);
                     if sig.as_ref() != Some(&new) {
                         sig = Some(new);
-                        crate::boot::seen(self.pool.state(), &rows);
+                        let state_dir = self.pool.state().to_path_buf();
+                        let seen_rows = rows.clone();
+                        let _ = tokio::task::spawn_blocking(move || crate::boot::seen(&state_dir, &seen_rows)).await;
                         *self.list.lock().unwrap() = rows;
                         self.events.flash(self.snapshot());
                     }
