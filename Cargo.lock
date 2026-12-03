@@ -1947,6 +1947,7 @@ dependencies = [
  "image",
  "imagesize",
  "libc",
+ "memchr",
  "openssl",
  "regex",
  "reqwest",
@@ -2038,6 +2039,7 @@ name = "seimei-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "futures-util",
  "openssl",
  "percent-encoding",

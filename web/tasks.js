@@ -39,10 +39,10 @@ export function setTasks(b) {
   const moved = (b.archived || 0) !== board.archived;
   const next = { tasks: b.tasks || [], projects: b.projects || [], archived: b.archived || 0 };
   const key = JSON.stringify(next);
-  board = next;
-  keep.write('tasks', board);
-  if (archView && moved) loadArch();
   if (key === lastBoardKey && root().childElementCount > 0) return;
+  board = next;
+  keep.later('tasks', board);
+  if (archView && moved) loadArch();
   lastBoardKey = key;
   if (!root().hidden) {
     if (swiping) deferredRender = true;

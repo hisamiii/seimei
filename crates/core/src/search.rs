@@ -1,7 +1,6 @@
 //! History search: the messages of the chat, the side threads and the shikigami that hold every word of a query, newest first.
-//! The logs are in memory already, so this reads them all on each search: no index to keep in step.
 
-use crate::events::Event;
+use crate::events::{Event, EventLog};
 use serde_json::{Value, json};
 
 /// The kinds of event a search reads: what was said, reports, notes and captions; tool calls and their output stay out.
@@ -22,6 +21,146 @@ pub struct Log {
     pub events: Vec<Event>,
 }
 
+/// One event log searched directly from disk without loading all events into memory.
+pub struct LogSource<'a> {
+    /// "chat", "thread" or "worker".
+    pub kind: &'static str,
+    /// Empty for the chat.
+    pub id: String,
+    pub name: String,
+    pub log: &'a EventLog,
+}
+
+#[derive(serde::Deserialize)]
+struct SearchRow {
+    id: Option<Value>,
+    #[serde(default)]
+    t: f64,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    lane: Option<String>,
+    text: Option<String>,
+    caption: Option<String>,
+    who: Option<Value>,
+}
+
+struct Hit {
+    t: f64,
+    source: usize,
+    id: Value,
+    kind: String,
+    lane: String,
+    text: String,
+    who: Option<Value>,
+}
+
+/// ASCII case-insensitive substring check on raw bytes without allocating.
+fn contains_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if hay.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_up = first.to_ascii_uppercase();
+    let end = hay.len() - n + 1;
+    let mut i = 0;
+    while i < end {
+        let off = if first == first_up {
+            memchr::memchr(first, &hay[i..end])
+        } else {
+            memchr::memchr2(first, first_up, &hay[i..end])
+        };
+        let Some(rel) = off else { return false };
+        let at = i + rel;
+        if hay[at..at + n].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        i = at + 1;
+    }
+    false
+}
+
+/// True when `word` is pure printable ASCII without JSON-escaped chars (`"` or `\`).
+fn is_plain_ascii(word: &str) -> bool {
+    word.bytes().all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+}
+
+/// Matches every query word in `text`, avoiding a full `to_lowercase()` allocation when all words are ASCII.
+fn matches_all(text: &str, words: &[String], all_ascii: bool) -> bool {
+    if all_ascii {
+        let bytes = text.as_bytes();
+        words.iter().all(|w| contains_ascii_ci(bytes, w.as_bytes()))
+    } else {
+        let low = text.to_lowercase();
+        words.iter().all(|w| low.contains(w.as_str()))
+    }
+}
+
+/// Streams each log from disk, prefiltering raw bytes before JSON parsing, and returns up to `limit` hits newest first.
+pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, limit: usize) -> (Vec<Value>, bool) {
+    let words = words(query);
+    if words.is_empty() {
+        return (vec![], false);
+    }
+    let all_ascii = words.iter().all(|w| w.is_ascii());
+    // Plain ASCII words must appear case-insensitively in the raw JSON unless the line uses `\u` escapes.
+    let raw_words: Vec<&[u8]> = words.iter().filter(|w| is_plain_ascii(w)).map(String::as_bytes).collect();
+    let mut found: Vec<Hit> = vec![];
+    for (s_idx, src) in sources.iter().enumerate() {
+        src.log.for_each_line(|line| {
+            if !raw_words.is_empty() && memchr::memmem::find(line, b"\\u").is_none() {
+                for &w in &raw_words {
+                    if !contains_ascii_ci(line, w) {
+                        return;
+                    }
+                }
+            }
+            let Ok(row) = serde_json::from_slice::<SearchRow>(line) else { return };
+            if before.is_some_and(|b| row.t >= b) {
+                return;
+            }
+            let Some(kind) = row.kind.filter(|k| KINDS.contains(&k.as_str())) else { return };
+            let text = if kind == "image" || kind == "file" { row.caption } else { row.text };
+            let Some(text) = text.filter(|s| !s.is_empty()) else { return };
+            if matches_all(&text, &words, all_ascii) {
+                found.push(Hit {
+                    t: row.t,
+                    source: s_idx,
+                    id: row.id.unwrap_or(Value::Null),
+                    kind,
+                    lane: row.lane.unwrap_or_else(|| "c".into()),
+                    text,
+                    who: row.who,
+                });
+            }
+        });
+    }
+    found.sort_by(|a, b| b.t.total_cmp(&a.t));
+    // A page ends after every hit with its last hit's time, so the next page (before that time) skips none and repeats none.
+    let mut end = found.len().min(limit);
+    while end > 0 && end < found.len() && found[end].t == found[end - 1].t {
+        end += 1;
+    }
+    let more = end < found.len();
+    let hits = found
+        .into_iter()
+        .take(end)
+        .map(|h| {
+            let src = &sources[h.source];
+            let mut hit = json!({"in": src.kind, "log": src.id, "name": src.name, "id": h.id, "t": h.t,
+                "type": h.kind, "lane": h.lane, "parts": parts(&h.text, &words)});
+            if h.kind == "voice" {
+                hit["who"] = h.who.unwrap_or(Value::Null);
+            }
+            hit
+        })
+        .collect();
+    (hits, more)
+}
+
 /// Up to `limit` hits from before time `before` (from the newest when None), newest first, and whether older ones are left.
 /// A hit is `{in, log, name, id, t, type, lane, parts}`; `parts` alternate plain text and matched text, plain first.
 pub fn search(logs: &[Log], query: &str, before: Option<f64>, limit: usize) -> (Vec<Value>, bool) {
@@ -29,6 +168,7 @@ pub fn search(logs: &[Log], query: &str, before: Option<f64>, limit: usize) -> (
     if words.is_empty() {
         return (vec![], false);
     }
+    let all_ascii = words.iter().all(|w| w.is_ascii());
     let mut found: Vec<(f64, usize, usize)> = vec![];
     for (l, log) in logs.iter().enumerate() {
         for (i, e) in log.events.iter().enumerate() {
@@ -37,8 +177,7 @@ pub fn search(logs: &[Log], query: &str, before: Option<f64>, limit: usize) -> (
                 continue;
             }
             let Some(text) = said(e) else { continue };
-            let low = text.to_lowercase();
-            if words.iter().all(|w| low.contains(w.as_str())) {
+            if matches_all(text, &words, all_ascii) {
                 found.push((t, l, i));
             }
         }

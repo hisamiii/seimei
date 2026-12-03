@@ -632,8 +632,8 @@ fn main() {
         tokio::spawn(app.uploads.clone().run());
         // Release startup churn right away, again once boot tasks settle, and every minute while idle.
         seimei_core::util::trim_heap();
-        let (trim_d, trim_pool, trim_cost, trim_asr) =
-            (app.dispatcher.clone(), app.pool.clone(), app.cost.clone(), app.asr.clone());
+        let (trim_d, trim_pool, trim_cost, trim_usage, trim_asr) =
+            (app.dispatcher.clone(), app.pool.clone(), app.cost.clone(), app.usage.clone(), app.asr.clone());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
             seimei_core::util::trim_heap();
@@ -643,6 +643,7 @@ fn main() {
                 tick.tick().await;
                 if !trim_d.busy() && trim_pool.running() == 0 {
                     trim_cost.evict_idle();
+                    trim_usage.evict_idle();
                     seimei_core::agy::evict_idle();
                     if let Some(asr) = &trim_asr {
                         asr.evict_idle();

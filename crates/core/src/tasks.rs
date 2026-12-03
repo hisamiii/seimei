@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::events::EventLog;
-use crate::util::{local_time, now, read_json, save_json};
+use crate::util::{local_time, now, save_json};
 
 pub const STATES: [&str; 6] = ["open", "running", "asks", "review", "paused", "done"];
 /// The owner of items the user does themselves.
@@ -169,9 +169,10 @@ fn touched(t: &Task) -> f64 {
 impl Board {
     /// The board in tasks.json; the seed when there is none (written at once).
     pub fn open(path: &Path, events: Option<Arc<EventLog>>) -> Board {
-        let data = read_json(path).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(seed);
-        let archive = read_json(&path.with_file_name("tasks-archive.json"))
-            .and_then(|v| serde_json::from_value(v).ok())
+        let data = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(seed);
+        let archive = std::fs::read(path.with_file_name("tasks-archive.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let mut b = Board { path: path.into(), events, data, archive };
         if !path.exists() || b.sweep(now()) {
@@ -606,9 +607,7 @@ impl Board {
         Ok(t)
     }
 
-    /// The shikigami's todo list changed: a step was added (TaskCreate), moved on, renamed or dropped (TaskUpdate).
-    pub fn step(&mut self, worker: &str, sid: &str, title: Option<&str>, state: Option<&str>) {
-        let Some(i) = self.current_index(worker) else { return };
+    fn apply_step(&mut self, i: usize, sid: &str, title: Option<&str>, state: Option<&str>) {
         let steps = &mut self.data.tasks[i].steps;
         let at = steps.iter().position(|s| s.id == sid);
         let known = |s: Option<&str>| s.filter(|s| STEP_STATES.contains(s)).map(String::from);
@@ -629,6 +628,24 @@ impl Board {
                 }
             }
         }
+    }
+
+    /// The shikigami's todo list changed: a step was added (TaskCreate), moved on, renamed or dropped (TaskUpdate).
+    pub fn step(&mut self, worker: &str, sid: &str, title: Option<&str>, state: Option<&str>) {
+        let Some(i) = self.current_index(worker) else { return };
+        self.apply_step(i, sid, title, state);
+        self.changed();
+    }
+
+    /// Replaces the shikigami's numbered plan steps `p1..pN` in a single board save and flash.
+    pub fn set_plan_steps(&mut self, worker: &str, entries: &[(&str, &str)]) {
+        let Some(i) = self.current_index(worker) else { return };
+        for (idx, &(title, state)) in entries.iter().enumerate() {
+            self.apply_step(i, &format!("p{}", idx + 1), Some(title), Some(state));
+        }
+        self.data.tasks[i].steps.retain(|st| {
+            !st.id.strip_prefix('p').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > entries.len())
+        });
         self.changed();
     }
 
@@ -637,10 +654,19 @@ impl Board {
     /// `workers`:
     /// id, name and state of each.
     pub fn drift(&mut self, workers: &[(String, String, String)], at: f64) -> Option<String> {
+        let worker_map: std::collections::HashMap<&str, (&str, &str)> =
+            workers.iter().map(|(id, name, st)| (id.as_str(), (name.as_str(), st.as_str()))).collect();
+        let active_workers: std::collections::HashSet<&str> = self
+            .data
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.state.as_str(), "running" | "asks" | "open"))
+            .filter_map(|t| t.worker.as_deref())
+            .collect();
         let mut out = vec![];
         for (wid, name, state) in workers {
             // One open on the server is the user's to drive: it needs no task.
-            if LIVE.contains(&state.as_str()) && state != "laptop" && self.current(wid).is_none() {
+            if LIVE.contains(&state.as_str()) && state != "laptop" && !active_workers.contains(wid.as_str()) {
                 let does = if state == "asking" { "asks" } else { "works" };
                 out.push(format!("shikigami {name} ({wid}) {does} with no open task"));
             }
@@ -648,12 +674,12 @@ impl Board {
         let mut moved = false;
         for t in &mut self.data.tasks {
             if let Some(w) = t.worker.clone().filter(|_| t.state == "running" || t.state == "asks") {
-                let why = match workers.iter().find(|x| x.0 == w) {
+                let why = match worker_map.get(w.as_str()) {
                     None => {
                         (t.worker, t.linked, t.wstate) = (None, None, None);
                         format!("its shikigami {w} is gone")
                     }
-                    Some((_, name, state)) if !LIVE.contains(&state.as_str()) => format!("shikigami {name} is {state}"),
+                    Some(&(name, state)) if !LIVE.contains(&state) => format!("shikigami {name} is {state}"),
                     _ => String::new(),
                 };
                 if !why.is_empty() {
@@ -709,7 +735,7 @@ impl Board {
             .collect();
         if done.len() > DONE_KEEP {
             done.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let drop: Vec<usize> = done[..done.len() - DONE_KEEP].iter().map(|d| d.1).collect();
+            let drop: std::collections::HashSet<usize> = done[..done.len() - DONE_KEEP].iter().map(|d| d.1).collect();
             let mut gone = vec![];
             for (i, t) in std::mem::take(&mut self.data.tasks).into_iter().enumerate() {
                 if drop.contains(&i) { gone.push(t) } else { self.data.tasks.push(t) }
@@ -717,8 +743,8 @@ impl Board {
             self.file(gone);
         }
         // A project with no tasks left goes too.
-        let tasks = &self.data.tasks;
-        self.data.projects.retain(|p| tasks.iter().any(|t| t.project == p.name));
+        let used: std::collections::HashSet<&str> = self.data.tasks.iter().map(|t| t.project.as_str()).collect();
+        self.data.projects.retain(|p| used.contains(p.name.as_str()));
     }
 
     /// Each owner's next item: their first open task in queue order.

@@ -1218,15 +1218,20 @@ fn secs(v: &Value) -> f64 {
 
 /// Tool calls still awaiting a matching completed result step at the end of `steps`.
 fn open_calls(steps: &[Value]) -> Vec<OpenCall> {
+    // Only the last USER_INPUT or PLANNER_RESPONSE can leave tool calls open; everything before it is cleared.
+    let start = steps
+        .iter()
+        .rposition(|s| matches!(s["type"].as_str(), Some("USER_INPUT" | "PLANNER_RESPONSE")))
+        .unwrap_or(steps.len());
     let mut open: VecDeque<OpenCall> = VecDeque::new();
-    for step in steps {
-        let idx = step["step_index"].as_u64().unwrap_or(0);
-        let ts = as_text(&step["created_at"]);
-        let since = secs(&step["created_at"]);
+    for step in &steps[start..] {
         match step["type"].as_str().unwrap_or("") {
             "USER_INPUT" => open.clear(),
             "PLANNER_RESPONSE" => {
                 open.clear();
+                let idx = step["step_index"].as_u64().unwrap_or(0);
+                let ts = as_text(&step["created_at"]);
+                let since = secs(&step["created_at"]);
                 for (i, tc) in step["tool_calls"].as_array().into_iter().flatten().enumerate() {
                     let name = as_text(&tc["name"]);
                     let input = decode_args(&tc["args"]);

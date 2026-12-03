@@ -1,5 +1,5 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
-import { md } from './md.js';
+import { md, mdBlocks } from './md.js';
 import { $, S, hooks, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
@@ -16,6 +16,7 @@ const input = $('input'), sendBtn = $('send'), stopBtn = $('stop'), talkBtn = $(
 
 let live = null;
 let liveText = '';
+let liveFrozenNodes = 0;
 
 export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
 // Whether the reader sits at the bottom; content that grows later (pictures loading) keeps them there.
@@ -331,6 +332,36 @@ const model = (ev) => [ev.model && humanModel(ev.model), ev.effort && humanEffor
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
 
+// Incremental markdown update for a streaming bubble: completed top-level blocks are appended once and left untouched.
+function richLive() {
+  if (!live) return;
+  const { norm, blocks } = mdBlocks(liveText);
+  // Keep the last block (and an immediately preceding list that a next token could continue) mutable.
+  let freezeCount = Math.max(0, blocks.length - 1);
+  if (freezeCount > 0 && blocks[freezeCount - 1].isList) freezeCount--;
+
+  const tpl = document.createElement('template');
+  // Drop old mutable tail nodes; frozen nodes stay untouched in the DOM.
+  while (live.childNodes.length > liveFrozenNodes) live.lastChild.remove();
+
+  if (freezeCount > 0) {
+    let frozenHtml = '';
+    for (let i = 0; i < freezeCount; i++) frozenHtml += blocks[i].html;
+    tpl.innerHTML = frozenHtml;
+    const frag = tpl.content;
+    const added = frag.childNodes.length;
+    live.append(frag);
+    liveFrozenNodes += added;
+    liveText = norm.slice(blocks[freezeCount - 1].endChar);
+  }
+
+  let liveHtml = '';
+  for (let i = freezeCount; i < blocks.length; i++) liveHtml += blocks[i].html;
+  if (liveHtml) {
+    tpl.innerHTML = liveHtml;
+    live.append(tpl.content);
+  }
+}
 // A quiet line naming a shikigami, one tap from its page: what seimei's own sentence above didn't say.
 function evline(ev, cls, ...parts) {
   const b = el('button', `evline ${cls}sl`);
@@ -670,11 +701,16 @@ function approvalCard(ev) {
   card.expires = ev.expires || 0;
   approvals.set(ev.aid, card);
   if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
+  else openApprovals.add(ev.aid);
   return card;
 }
 
+const openApprovals = new Set();
+let batching = false;
+
 function settle(done) {
   outcomes.set(done.aid, done);
+  openApprovals.delete(done.aid);
   const card = approvals.get(done.aid);
   if (!card) return;
   const outcome = done.outcome;
@@ -706,10 +742,10 @@ function settle(done) {
   left.textContent = text;
   left.tabIndex = -1;
   if (had) left.focus();
-  render();
+  if (!batching) render();
 }
 
-export const waitingApprovals = () => [...approvals.entries()].filter(([aid]) => !outcomes.has(aid));
+export const waitingApprovals = () => [...openApprovals].map((aid) => [aid, approvals.get(aid)]);
 
 function pic(name, size) {
   const img = el('img', 'pic');
@@ -1248,6 +1284,7 @@ export function clearLive() {
   live?.remove();
   live = null;
   liveText = '';
+  liveFrozenNodes = 0;
 }
 
 let frame = 0;
@@ -1259,7 +1296,8 @@ export function onDelta(text, lane) {
     stickLive = nearBottom();
     live = el('div', 'msg assistant live');
     live.hidden = lane !== (S.lane === 't' ? 't' : 'c');
-    live.innerHTML = md(liveText);
+    liveFrozenNodes = 0;
+    richLive();
     (lane === 't' ? traj : thread).append(live);
     syncWorking();
     if (stickLive) toBottom();
@@ -1270,7 +1308,7 @@ export function onDelta(text, lane) {
       frame = 0;
       const stick = stickLive || nearBottom();
       stickLive = false;
-      if (live) live.innerHTML = md(liveText);
+      if (live) richLive();
       if (stick) toBottom();
     });
   }
@@ -1281,7 +1319,9 @@ export function addEvent(ev) {
   // The user's own message always comes into view, even sent while scrolled up.
   const stick = nearBottom() || ev.type === 'user';
   if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
-    pending.get(ev.cid).remove();
+    const p = pending.get(ev.cid);
+    for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+    p.remove();
     pending.delete(ev.cid);
   }
   if (ev.type === 'assistant') clearLive();
@@ -1309,7 +1349,12 @@ function spoken(ev) {
 
 // An empty chat greets instead of showing a blank sheet; an empty trajectory says what will show.
 function hello() {
-  const empty = (t) => ![...t.children].some((c) => !c.matches('.older, .note.day, .traj-empty, [hidden]'));
+  const empty = (t) => {
+    for (let c = t.firstElementChild; c; c = c.nextElementSibling) {
+      if (!c.matches('.older, .note.day, .traj-empty, [hidden]')) return false;
+    }
+    return true;
+  };
   $('hello').hidden = S.lane !== 'c' || !empty(thread);
   $('traj-empty').hidden = !empty(traj);
 }
@@ -1321,22 +1366,36 @@ S.lane = 'c';
 const scrolls = { c: null, t: null, k: 0 };
 
 const LANES = ['c', 't', 'k'];
-// The lane being left, as a still copy over the log: the switch itself stays at once (callers append right after).
+// The lane being left, as a still copy of only the visible viewport children so long threads switch instantaneously.
 function slideOut(node, was, dir) {
+  if (reduced()) return;
   const frame = el('div', 'lane-ghost');
   frame.setAttribute('aria-hidden', 'true');
   frame.style.top = `${log.scrollTop}px`;
   frame.style.height = `${log.clientHeight}px`;
-  const copy = node.cloneNode(true);
+  const copy = node.cloneNode(false);
   copy.hidden = false;
   copy.removeAttribute('id');
-  for (const n of copy.querySelectorAll('[id]')) n.removeAttribute('id');
   copy.style.top = `${was.top}px`;
+  copy.style.height = `${was.height}px`;
+  let placed = false;
+  for (const ch of was.visible) {
+    if (!placed && ch.top > 0) {
+      const pad = el('div');
+      pad.style.height = `${ch.top}px`;
+      copy.append(pad);
+    }
+    placed = true;
+    const cloned = ch.el.cloneNode(true);
+    cloned.removeAttribute('id');
+    for (const n of cloned.querySelectorAll('[id]')) n.removeAttribute('id');
+    copy.append(cloned);
+  }
   frame.append(copy);
   log.append(frame);
   leave(frame, `translateX(${-dir * 25}%)`).finished.finally(() => frame.remove());
   // Shared axis: the old lane is gone in the first third, the new one fades in after it, so the two never mix.
-  if (!reduced()) frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
+  frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
 }
 
 export function showLane(lane, goto = null) {
@@ -1344,7 +1403,22 @@ export function showLane(lane, goto = null) {
     // Lateral: the outgoing lane slides out to one side while the incoming one slides in from the other
     const dir = LANES.indexOf(lane) > LANES.indexOf(S.lane) ? 1 : -1;
     const out = { c: thread, t: traj, k: $('tasks') }[S.lane];
-    const was = { top: out.offsetTop - log.scrollTop, height: out.offsetHeight };
+    const scroll = log.scrollTop;
+    const viewH = log.clientHeight;
+    const outOffset = out.offsetTop;
+    const visible = [];
+    if (!reduced()) {
+      const lo = scroll - outOffset - 160;
+      const hi = scroll - outOffset + viewH + 160;
+      for (let c = out.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.hidden) continue;
+        const top = c.offsetTop;
+        const bot = top + c.offsetHeight;
+        if (bot >= lo && top <= hi) visible.push({ el: c, top });
+        else if (top > hi) break;
+      }
+    }
+    const was = { top: outOffset - scroll, height: out.offsetHeight, scroll, offset: outOffset, viewH, visible };
     scrolls[S.lane] = pinned ? null : log.scrollTop;
     S.lane = lane;
     thread.hidden = lane !== 'c';
@@ -1385,7 +1459,12 @@ let firstId = null;
 let loadingOlder = false;
 
 export function loadHistory(r) {
-  r.events.forEach((ev) => route(ev));
+  batching = true;
+  try {
+    r.events.forEach((ev) => route(ev));
+  } finally {
+    batching = false;
+  }
   firstId = r.events[0]?.id ?? null;
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
   hello();
@@ -1402,9 +1481,18 @@ async function loadOlder(limit = 200) {
     const height = log.scrollHeight;
     const anchor = older.nextSibling;
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
-    const page = new Renderer(thread, anchor, { asks });
-    const pageT = new Renderer(traj, anchorT, { lane: 't', asks });
-    r.events.forEach((ev) => route(ev, page, pageT));
+    const frag = document.createDocumentFragment();
+    const fragT = document.createDocumentFragment();
+    const page = new Renderer(frag, null, { asks });
+    const pageT = new Renderer(fragT, null, { lane: 't', asks });
+    batching = true;
+    try {
+      r.events.forEach((ev) => route(ev, page, pageT));
+    } finally {
+      batching = false;
+    }
+    thread.insertBefore(frag, anchor);
+    traj.insertBefore(fragT, anchorT);
     // Drop the day chip that now repeats right after the inserted page.
     for (const a of [anchor, anchorT]) {
       if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
@@ -1474,11 +1562,21 @@ export function autosize() {
 
 // The draft survives reloads; it lives only in this browser.
 const DRAFT = 'seimei.draft';
-function saveDraft() {
-  try {
-    if (input.value) localStorage.setItem(DRAFT, input.value);
-    else localStorage.removeItem(DRAFT);
-  } catch {}
+let draftTimer = 0;
+function saveDraft(now = false) {
+  const flush = () => {
+    draftTimer = 0;
+    try {
+      if (input.value) localStorage.setItem(DRAFT, input.value);
+      else localStorage.removeItem(DRAFT);
+    } catch {}
+  };
+  if (now) {
+    if (draftTimer) clearTimeout(draftTimer);
+    flush();
+  } else if (!draftTimer) {
+    draftTimer = setTimeout(flush, 300);
+  }
 }
 try { input.value = localStorage.getItem(DRAFT) || ''; } catch {}
 
@@ -1495,7 +1593,7 @@ $('composer').addEventListener('submit', async (e) => {
   input.value = '';
   autosize();
   renderAttachments();
-  saveDraft();
+  saveDraft(true);
   const reply = replyTo;
   quoteOff();
   deliver(text, sending, reply);

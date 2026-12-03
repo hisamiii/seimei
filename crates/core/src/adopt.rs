@@ -55,10 +55,12 @@ pub fn jobs(pid: i64) -> Vec<String> {
 
 /// Every process below pid, with its command line, in the order found.
 fn descendants(pid: i64) -> Vec<(i64, String)> {
-    let (mut out, mut todo): (Vec<(i64, String)>, Vec<i64>) = (vec![], vec![pid]);
+    let mut out: Vec<(i64, String)> = vec![];
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut todo: Vec<i64> = vec![pid];
     while let Some(p) = todo.pop() {
         for k in children(p) {
-            if !out.iter().any(|(q, _)| *q == k) {
+            if seen.insert(k) {
                 out.push((k, cmdline(k)));
                 todo.push(k);
             }

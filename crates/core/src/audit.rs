@@ -1,6 +1,9 @@
 //! The audit log of every tool call of the dispatcher and the shikigami, written from the tool-call events seimei receives, and the runs of failures that reach the dispatcher.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -14,9 +17,53 @@ const REPEATS: u32 = 3;
 /// What a shikigami's calls ran into, for the dispatcher: (worker id, line, urgent, key).
 pub type Tell = Box<dyn Fn(&str, &str, bool, Option<&str>) + Send + Sync>;
 
+/// Writer that stops accepting JSON bytes once it has collected enough UTF-8 chars for `brief`.
+struct CapWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl Write for CapWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let room = self.max_bytes.saturating_sub(self.buf.len());
+        if data.len() <= room {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        } else {
+            self.buf.extend_from_slice(&data[..room]);
+            self.truncated = true;
+            Err(std::io::Error::other("cap"))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn brief(inp: &Value) -> String {
-    let text = inp.to_string();
-    if text.chars().count() <= 1500 { text } else { format!("{}…", crate::util::chars(&text, 1500)) }
+    // At most 4 UTF-8 bytes per char plus one extra char to detect overflow past 1500 chars.
+    let mut w = CapWriter { buf: Vec::with_capacity(256), max_bytes: 1501 * 4, truncated: false };
+    let _ = serde_json::to_writer(&mut w, inp);
+    let mut end = w.buf.len();
+    while end > 0 && std::str::from_utf8(&w.buf[..end]).is_err() {
+        end -= 1;
+    }
+    w.buf.truncate(end);
+    // SAFETY: truncated at a valid UTF-8 boundary above.
+    let text = String::from_utf8(w.buf).unwrap_or_default();
+    if !w.truncated && text.chars().count() <= 1500 {
+        text
+    } else {
+        format!("{}…", crate::util::chars(&text, 1500))
+    }
+}
+
+struct LogFile {
+    file: Option<File>,
+    len: u64,
+    buf: Vec<u8>,
 }
 
 /// One tool call as the log keeps it. who: "seimei" or the shikigami's name; agent: the subagent that made it.
@@ -34,21 +81,52 @@ pub struct Audit {
     path: PathBuf,
     pub tell: OnceLock<Tell>,
     fails: Mutex<HashMap<(String, String), u32>>,
+    writer: Mutex<LogFile>,
 }
 
 impl Audit {
     pub fn new(state: &Path) -> Audit {
-        Audit { path: state.join("audit.jsonl"), tell: OnceLock::new(), fails: Mutex::default() }
+        Audit {
+            path: state.join("audit.jsonl"),
+            tell: OnceLock::new(),
+            fails: Mutex::default(),
+            writer: Mutex::new(LogFile { file: None, len: 0, buf: Vec::with_capacity(512) }),
+        }
     }
 
     /// Append one line (created 600).
     fn write(&self, mut rec: Value) {
-        if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > AUDIT_ROTATE) {
+        rec["t"] = json!((crate::util::now() * 1000.0).round() / 1000.0);
+        let mut g = self.writer.lock().unwrap();
+        if g.file.is_some() && g.len > AUDIT_ROTATE {
+            g.file = None;
+            g.len = 0;
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let _ = std::fs::rename(&self.path, self.path.with_file_name(format!("audit-{stamp}.jsonl")));
+        } else if g.file.is_none() && std::fs::metadata(&self.path).is_ok_and(|m| m.len() > AUDIT_ROTATE) {
             let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let _ = std::fs::rename(&self.path, self.path.with_file_name(format!("audit-{stamp}.jsonl")));
         }
-        rec["t"] = json!((crate::util::now() * 1000.0).round() / 1000.0);
-        let _ = crate::util::append_line(&self.path, &rec.to_string());
+        if g.file.is_none()
+            && let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.path)
+        {
+            g.len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            g.file = Some(f);
+        }
+        let LogFile { file, len, buf } = &mut *g;
+        if let Some(f) = file.as_mut() {
+            buf.clear();
+            let _ = serde_json::to_writer(&mut *buf, &rec);
+            buf.push(b'\n');
+            if f.write_all(buf).is_ok() {
+                *len += buf.len() as u64;
+            } else {
+                *file = None;
+            }
+            if buf.capacity() > 64 * 1024 {
+                buf.shrink_to(1024);
+            }
+        }
     }
 
     /// A message one agent sent another past the dispatcher.

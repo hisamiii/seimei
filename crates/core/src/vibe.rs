@@ -83,10 +83,33 @@ fn plain(v: &Value) -> Result<String, String> {
     Ok(s)
 }
 
+fn store_stamp(dir: &Path) -> u64 {
+    sessions::mix_stamps(&[
+        sessions::file_stamp(&dir.join("CURRENT")),
+        sessions::file_stamp(&dir.join("meta.json")),
+        sessions::dir_stamp(&dir.join("journal")),
+    ])
+}
+
 /// The session's public state as Vibe saved it last, with its newest `keep` history entries or more.
 pub fn state(dir: &Path, keep: usize) -> Result<Value, String> {
+    type Cache = std::collections::HashMap<(PathBuf, usize), (u64, Value)>;
+    static STATES: std::sync::LazyLock<std::sync::Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
+    let stamp = store_stamp(dir);
+    let key = (dir.to_path_buf(), keep);
+    if let Some((s, v)) = STATES.lock().unwrap().get(&key)
+        && *s == stamp
+    {
+        return Ok(v.clone());
+    }
     // Vibe drops the old generation once CURRENT names a new one: a read caught in between gets the new one the second time.
-    load(dir, keep).or_else(|_| load(dir, keep))
+    let v = load(dir, keep).or_else(|_| load(dir, keep))?;
+    let mut cache = STATES.lock().unwrap();
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(key, (stamp, v.clone()));
+    Ok(v)
 }
 
 /// The generation CURRENT names, its history from the newest chunks, then the journal's projection deltas on top.
@@ -116,6 +139,11 @@ fn load(dir: &Path, keep: usize) -> Result<Value, String> {
         }
         None => state["history"]["entries"].as_array().cloned().unwrap_or_default(),
     };
+    let mut by_id: std::collections::HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e["id"].as_str().map(|id| (id.to_string(), i)))
+        .collect();
     let segment = as_text(&manifest["recovery_journal_segment"]["path"]);
     let segment = plain(&json!(segment.strip_prefix("journal/").unwrap_or("")))?;
     let journal = std::fs::read_to_string(dir.join("journal").join(segment)).unwrap_or_default();
@@ -123,7 +151,7 @@ fn load(dir: &Path, keep: usize) -> Result<Value, String> {
         // The record Vibe writes now may be cut short.
         let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
         if rec["type"] == "projection_delta" {
-            apply(&mut state, &mut entries, &rec["payload"]["delta"]);
+            apply(&mut state, &mut entries, &mut by_id, &rec["payload"]["delta"]);
         }
     }
     let skip = entries.len().saturating_sub(keep);
@@ -133,17 +161,53 @@ fn load(dir: &Path, keep: usize) -> Result<Value, String> {
 
 /// One projection delta: entry ops change the history, set_envelope the rest of the state.
 /// An op on an entry older than the chunks read is lost, which only the entries left out would show.
-fn apply(state: &mut Value, entries: &mut Vec<Value>, delta: &Value) {
+fn apply(
+    state: &mut Value,
+    entries: &mut Vec<Value>,
+    by_id: &mut std::collections::HashMap<String, usize>,
+    delta: &Value,
+) {
     for op in delta.as_array().into_iter().flatten() {
         match op["op"].as_str().unwrap_or("") {
-            "append_entry" => entries.push(op["entry"].clone()),
+            "append_entry" => {
+                let entry = op["entry"].clone();
+                if let Some(id) = entry["id"].as_str() {
+                    by_id.insert(id.to_string(), entries.len());
+                }
+                entries.push(entry);
+            }
             "replace_entry" => {
-                if let Some(e) = entries.iter_mut().find(|e| e["id"] == op["id"]) {
+                if let Some(id) = op["id"].as_str()
+                    && let Some(&idx) = by_id.get(id)
+                    && idx < entries.len()
+                    && entries[idx]["id"] == op["id"]
+                {
+                    entries[idx] = op["entry"].clone();
+                } else if let Some(e) = entries.iter_mut().find(|e| e["id"] == op["id"]) {
                     *e = op["entry"].clone();
                 }
             }
-            "remove_entry" => entries.retain(|e| e["id"] != op["id"]),
-            "set_history_entries" => *entries = op["entries"].as_array().cloned().unwrap_or_default(),
+            "remove_entry" => {
+                let prev = entries.len();
+                entries.retain(|e| e["id"] != op["id"]);
+                if entries.len() != prev {
+                    by_id.clear();
+                    for (i, e) in entries.iter().enumerate() {
+                        if let Some(id) = e["id"].as_str() {
+                            by_id.insert(id.to_string(), i);
+                        }
+                    }
+                }
+            }
+            "set_history_entries" => {
+                *entries = op["entries"].as_array().cloned().unwrap_or_default();
+                by_id.clear();
+                for (i, e) in entries.iter().enumerate() {
+                    if let Some(id) = e["id"].as_str() {
+                        by_id.insert(id.to_string(), i);
+                    }
+                }
+            }
             "set_envelope" => *state = op["state"].clone(),
             _ => {}
         }
