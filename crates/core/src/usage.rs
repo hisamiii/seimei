@@ -761,10 +761,11 @@ impl Usage {
         };
 
         // Top-level rows for backward compatibility with older clients.
+        let builtin_day_map = cost.sessions(day, f64::INFINITY);
         let mut rows = vec![];
-        for (sid, s) in cost.sessions(day, f64::INFINITY) {
-            let (name, who) = own.get(&sid).map_or_else(|| (session_name(cost, &sid, own), "yours"), |l| owner(l));
-            rows.push(Row { harness: harness::KIND.into(), id: sid, name, who, usd: Some(s.usd), spend: s });
+        for (sid, s) in &builtin_day_map {
+            let (name, who) = own.get(sid).map_or_else(|| (session_name(cost, sid, own), "yours"), |l| owner(l));
+            rows.push(Row { harness: harness::KIND.into(), id: sid.clone(), name, who, usd: Some(s.usd), spend: s.clone() });
         }
         for s in &agy_rollup.sessions_day {
             let (name, who) = agy_session_owner(agy_root, &s.sid, own);
@@ -837,7 +838,6 @@ impl Usage {
         }
 
         // 2. Built-in harness
-        let builtin_day_map = cost.sessions(day, f64::INFINITY);
         let builtin_week_map = cost.sessions(builtin_week, f64::INFINITY);
         if !builtin_day_map.is_empty() || !builtin_week_map.is_empty() || cost.first_ts().is_some() {
             let wk_usd: f64 = builtin_week_map.values().map(|s| s.usd).sum();

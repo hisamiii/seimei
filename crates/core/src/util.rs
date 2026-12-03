@@ -198,7 +198,13 @@ pub fn b64(data: &[u8]) -> String {
 }
 
 pub fn hex(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect()
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(data.len() * 2);
+    for &b in data {
+        out.push(TABLE[(b >> 4) as usize] as char);
+        out.push(TABLE[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -239,10 +245,19 @@ pub fn local_time(t: f64, fmt: &str) -> String {
 
 /// Appends one line to a file, made 0600 when new.
 pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
-    use std::io::Write;
+    use std::io::{IoSlice, Write};
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
-    f.write_all(format!("{line}\n").as_bytes())
+    let bytes = line.as_bytes();
+    let nl = b"\n";
+    let n = f.write_vectored(&[IoSlice::new(bytes), IoSlice::new(nl)])?;
+    if n < bytes.len() {
+        f.write_all(&bytes[n..])?;
+        f.write_all(nl)?;
+    } else if n == bytes.len() {
+        f.write_all(nl)?;
+    }
+    Ok(())
 }
 
 /// A version 4 UUID.

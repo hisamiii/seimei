@@ -269,8 +269,14 @@ struct CacheFile {
     files: HashMap<PathBuf, Entry>,
 }
 
+#[derive(Serialize)]
+struct CacheFileRef<'a> {
+    version: u32,
+    files: &'a HashMap<PathBuf, Entry>,
+}
+
 fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
+    memchr::memmem::find(hay, needle).is_some()
 }
 
 fn load_cache(path: &Path) -> Option<CacheFile> {
@@ -286,7 +292,7 @@ fn save_cache(path: &Path, files: &HashMap<PathBuf, Entry>) {
     }
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.tmp.{}.{n}", std::process::id()));
-    let cache = CacheFile { version: CACHE_VERSION, files: files.clone() };
+    let cache = CacheFileRef { version: CACHE_VERSION, files };
     let Ok(buf) = serde_json::to_vec(&cache) else { return };
     let wrote = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;

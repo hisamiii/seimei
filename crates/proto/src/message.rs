@@ -155,21 +155,39 @@ pub enum Message {
 
 impl Message {
     /// A parsed stdout line that is not a control message.
+    #[cfg(test)]
     pub(crate) fn from_value(v: Value) -> Message {
-        let kind = v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        let typed = match kind.as_str() {
-            "assistant" => serde_json::from_value(v.clone()).map(Message::Assistant),
-            "user" => serde_json::from_value(v.clone()).map(Message::User),
-            "result" => serde_json::from_value(v.clone()).map(Message::Result),
-            "stream_event" => serde_json::from_value(v.clone()).map(Message::StreamEvent),
+        Self::from_value_with_raw(v, None)
+    }
+
+    pub(crate) fn from_value_with_raw(mut v: Value, raw: Option<&str>) -> Message {
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "assistant" => match serde_json::from_value(v) {
+                Ok(m) => Message::Assistant(m),
+                Err(e) => Message::Unreadable { error: format!("assistant: {e}"), line: short(raw.unwrap_or("")) },
+            },
+            "user" => match serde_json::from_value(v) {
+                Ok(m) => Message::User(m),
+                Err(e) => Message::Unreadable { error: format!("user: {e}"), line: short(raw.unwrap_or("")) },
+            },
+            "result" => match serde_json::from_value(v) {
+                Ok(m) => Message::Result(m),
+                Err(e) => Message::Unreadable { error: format!("result: {e}"), line: short(raw.unwrap_or("")) },
+            },
+            "stream_event" => match serde_json::from_value(v) {
+                Ok(m) => Message::StreamEvent(m),
+                Err(e) => Message::Unreadable { error: format!("stream_event: {e}"), line: short(raw.unwrap_or("")) },
+            },
             "system" => {
                 let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("").to_string();
-                return Message::System(SystemMessage { subtype, data: v });
+                Message::System(SystemMessage { subtype, data: v })
             }
-            "rate_limit_event" => return Message::RateLimit(v.get("rate_limit_info").cloned().unwrap_or(Value::Null)),
-            _ => return Message::Other(v),
-        };
-        typed.unwrap_or_else(|e| Message::Unreadable { error: format!("{kind}: {e}"), line: short(&v.to_string()) })
+            "rate_limit_event" => Message::RateLimit(
+                v.as_object_mut().and_then(|o| o.remove("rate_limit_info")).unwrap_or(Value::Null),
+            ),
+            _ => Message::Other(v),
+        }
     }
 }
 

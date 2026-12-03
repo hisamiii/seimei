@@ -177,10 +177,18 @@ function chrome() {
   badge.textContent = newsCount > 99 ? '99+' : String(newsCount);
   badge.classList.toggle('attn', asks > 0);
   $('drawer-btn').setAttribute('aria-label', newsCount ? `Open the menu, ${newsCount} new` : 'Open the menu');
-  if (S.tab === 'threads') renderThreads();
   renderDrawer();
 }
 hooks.chrome = chrome;
+
+let renderFrame = 0;
+function renderSoon() {
+  if (renderFrame) return;
+  renderFrame = requestAnimationFrame(() => {
+    renderFrame = 0;
+    render();
+  });
+}
 
 // The keyboard covers the bottom of a phone screen: short landscape hides the header while typing.
 if (!finePointer) {
@@ -202,9 +210,8 @@ function handle(ev) {
     // seimei's count is for the conversation; the trajectory keeps its own.
     if (!chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file)$/.test(ev.type)) {
       S.unread = (S.unread || 0) + 1;
-      chrome();
     }
-    render();
+    renderSoon();
   } else if (ev.type === 'state') {
     S.session = ev;
     if (!ev.busy) clearLive();
@@ -352,6 +359,7 @@ async function start() {
     render();
   }
   const url = kept?.length ? 'api/history?limit=0' : 'api/history?limit=200';
+  account();
   let res = await fetch(url).catch(() => null);
   // Nothing kept and no history yet (the server asleep, the phone offline): ask again until it comes.
   while (!kept?.length && !res?.ok && res?.status !== 401) {
@@ -386,7 +394,6 @@ async function start() {
   render();
   ready = true;
   connect();
-  account();
 }
 
 initTheme();

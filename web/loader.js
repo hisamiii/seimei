@@ -171,5 +171,7 @@ async function refresh(t) {
 
 export function initLoader() {
   onTheme(refresh);
-  refresh(themeNow);
+  const run = () => refresh(themeNow);
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 300 });
+  else setTimeout(run, 50);
 }

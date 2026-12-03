@@ -80,6 +80,17 @@ const startsBlock = (lines, i) =>
   FENCE.test(lines[i]) || isMathBlock(lines[i]) || /^#{1,6}\s/.test(lines[i]) || lines[i].startsWith('>') ||
   ITEM.test(lines[i]) || RULE.test(lines[i]) || isTable(lines, i);
 
+// Strip up to [max] leading whitespace characters without compiling a RegExp per line.
+function stripIndent(l, max) {
+  let k = 0;
+  while (k < max && k < l.length) {
+    const c = l.charCodeAt(k);
+    if (c === 32 || c === 9) k++;
+    else break;
+  }
+  return k ? l.slice(k) : l;
+}
+
 function cells(row) {
   return row.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => inline(c.trim()));
 }
@@ -101,7 +112,7 @@ function list(lines, i) {
       const next = lines[i + 1];
       if (next === undefined || !(indent(next) > base || sameList(next))) break;
     } else if (indent(l) > base && items.length) {
-      items[items.length - 1].push(l.replace(new RegExp(`^\\s{0,${base + 4}}`), ''));
+      items[items.length - 1].push(stripIndent(l, base + 4));
     } else {
       break;
     }
@@ -113,9 +124,18 @@ function list(lines, i) {
   return [`<${tag}${start > 1 ? ` start="${start}"` : ''}>${lis.join('')}</${tag}>`, i];
 }
 
-export function md(src) {
-  const lines = src.replace(/\r\n?/g, '\n').split('\n');
-  const out = [];
+// Top-level blocks with their character end offsets in normalized `src`, so streaming replies can freeze completed blocks.
+export function mdBlocks(src) {
+  const norm = src.replace(/\r\n?/g, '\n');
+  const lines = norm.split('\n');
+  const ends = new Int32Array(lines.length);
+  let pos = 0;
+  for (let k = 0; k < lines.length; k++) {
+    pos += lines[k].length;
+    ends[k] = pos;
+    pos += 1;
+  }
+  const blocks = [];
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -125,15 +145,21 @@ export function md(src) {
     } else if ((m = line.match(FENCE))) {
       const body = [];
       for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) body.push(lines[i]);
+      const lastLine = Math.min(i, lines.length - 1);
       i++;
-      out.push(`<pre><code>${esc(body.join('\n'))}</code></pre>`);
+      blocks.push({ html: `<pre><code>${esc(body.join('\n'))}</code></pre>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     } else if (isMathBlock(line)) {
       const t = line.trim();
       const close = t.startsWith('$$') ? '$$' : '\\]';
       const rest = t.slice(2).trim();
       if (rest.endsWith(close) && rest.length > close.length) {
-        out.push(`<div class="math">${renderMath(rest.slice(0, -close.length), true)}</div>`);
+        const lastLine = i;
         i++;
+        blocks.push({
+          html: `<div class="math">${renderMath(rest.slice(0, -close.length), true)}</div>`,
+          endChar: ends[lastLine] + (i < lines.length ? 1 : 0),
+          isList: false,
+        });
       } else {
         const body = rest ? [rest] : [];
         for (i++; i < lines.length; i++) {
@@ -146,34 +172,56 @@ export function md(src) {
           }
           body.push(lines[i]);
         }
-        out.push(`<div class="math">${renderMath(body.join('\n'), true)}</div>`);
+        const lastLine = Math.min(i - 1, lines.length - 1);
+        blocks.push({
+          html: `<div class="math">${renderMath(body.join('\n'), true)}</div>`,
+          endChar: ends[lastLine] + (i < lines.length ? 1 : 0),
+          isList: false,
+        });
       }
     } else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
       const level = Math.min(m[1].length + 2, 6);
-      out.push(`<h${level}>${inline(m[2])}</h${level}>`);
+      const lastLine = i;
       i++;
+      blocks.push({ html: `<h${level}>${inline(m[2])}</h${level}>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     } else if (RULE.test(line)) {
-      out.push('<hr>');
+      const lastLine = i;
       i++;
+      blocks.push({ html: '<hr>', endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     } else if (line.startsWith('>')) {
       const body = [];
       while (i < lines.length && lines[i].startsWith('>')) body.push(lines[i++].replace(/^>\s?/, ''));
-      out.push(`<blockquote>${md(body.join('\n'))}</blockquote>`);
+      const lastLine = i - 1;
+      blocks.push({ html: `<blockquote>${md(body.join('\n'))}</blockquote>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     } else if (isTable(lines, i)) {
       const head = cells(lines[i]);
       const rows = [];
       for (i += 2; i < lines.length && lines[i].includes('|') && lines[i].trim(); i++) rows.push(cells(lines[i]));
+      const lastLine = i - 1;
       const tr = (cs, t) => `<tr>${cs.map((c) => `<${t}>${c}</${t}>`).join('')}</tr>`;
-      out.push(`<div class="table"><table><thead>${tr(head, 'th')}</thead><tbody>${rows.map((r) => tr(r, 'td')).join('')}</tbody></table></div>`);
+      blocks.push({
+        html: `<div class="table"><table><thead>${tr(head, 'th')}</thead><tbody>${rows.map((r) => tr(r, 'td')).join('')}</tbody></table></div>`,
+        endChar: ends[lastLine] + (i < lines.length ? 1 : 0),
+        isList: false,
+      });
     } else if (ITEM.test(line)) {
       const [html, next] = list(lines, i);
-      out.push(html);
       i = next;
+      const lastLine = i - 1;
+      blocks.push({ html, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: true });
     } else {
       const para = [line];
       for (i++; i < lines.length && lines[i].trim() && !startsBlock(lines, i); i++) para.push(lines[i]);
-      out.push(`<p>${para.map(inline).join('<br>')}</p>`);
+      const lastLine = i - 1;
+      blocks.push({ html: `<p>${para.map(inline).join('<br>')}</p>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     }
   }
-  return out.join('');
+  return { norm, blocks };
+}
+
+export function md(src) {
+  const { blocks } = mdBlocks(src);
+  let out = '';
+  for (let i = 0; i < blocks.length; i++) out += blocks[i].html;
+  return out;
 }

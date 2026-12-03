@@ -804,14 +804,33 @@ impl Dispatcher {
 
     /// session.json: the harness of its last session and that session's id. An older state's session_id file is the default harness's.
     fn saved_session(&self) -> Option<(String, String)> {
-        let saved = match read_json(&self.state.join("session.json")) {
+        type Sig = Option<(std::time::SystemTime, u64)>;
+        type Cache = std::collections::HashMap<PathBuf, (Sig, Sig, Option<(String, String)>)>;
+        static CACHE: std::sync::LazyLock<std::sync::Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
+        let p_json = self.state.join("session.json");
+        let p_id = self.state.join("session_id");
+        let sig_of = |p: &Path| std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        let (s1, s2) = (sig_of(&p_json), sig_of(&p_id));
+        if let Some((ps1, ps2, val)) = CACHE.lock().unwrap().get(&self.state)
+            && *ps1 == s1
+            && *ps2 == s2
+        {
+            return val.clone();
+        }
+        let saved = match read_json(&p_json) {
             Some(v) => (as_text(&v["harness"]), as_text(&v["session"])),
             None => {
-                let id = std::fs::read_to_string(self.state.join("session_id")).unwrap_or_default();
+                let id = std::fs::read_to_string(&p_id).unwrap_or_default();
                 ("claude".into(), id.trim().to_string()) // lint: allow scoped-name
             }
         };
-        Some(saved).filter(|(_, id)| !id.is_empty())
+        let val = Some(saved).filter(|(_, id)| !id.is_empty());
+        let mut cache = CACHE.lock().unwrap();
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(self.state.clone(), (s1, s2, val.clone()));
+        val
     }
 
     /// seimei stops: its agent closes as on any session end (its transcript complete), and no session starts again.
