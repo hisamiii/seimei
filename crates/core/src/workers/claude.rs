@@ -236,16 +236,24 @@ pub fn transcript_path(session: &str, cwd: &str) -> PathBuf {
     projects_dir().join(folder).join(format!("{session}.jsonl"))
 }
 
+type TranscriptCacheKey = (PathBuf, String, String);
+type TranscriptCacheVal = (PathBuf, std::time::SystemTime, u64);
+static TRANSCRIPT_CACHE: LazyLock<std::sync::Mutex<std::collections::HashMap<TranscriptCacheKey, TranscriptCacheVal>>> =
+    LazyLock::new(Default::default);
+
+/// Drop cached transcript paths when idle.
+pub fn evict_idle() {
+    let mut cache = TRANSCRIPT_CACHE.lock().unwrap();
+    cache.clear();
+    cache.shrink_to_fit();
+}
+
 /// The session's current transcript; a session can continue into a new one.
 /// Cached by resolved path's `(mtime, len)` so unchanged transcripts skip `read_dir`, tail reads, and JSON parsing.
 pub fn transcript(session: &str, cwd: &str) -> Option<PathBuf> {
-    type CacheKey = (PathBuf, String, String);
-    type CacheVal = (PathBuf, std::time::SystemTime, u64);
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<CacheKey, CacheVal>>> =
-        std::sync::LazyLock::new(Default::default);
     let projects = projects_dir();
     let key = (projects.clone(), session.to_string(), cwd.to_string());
-    if let Some((path, mtime, len)) = CACHE.lock().unwrap().get(&key).cloned()
+    if let Some((path, mtime, len)) = TRANSCRIPT_CACHE.lock().unwrap().get(&key).cloned()
         && let Ok(meta) = std::fs::metadata(&path)
         && meta.len() == len
         && meta.modified().ok() == Some(mtime)
@@ -276,8 +284,8 @@ pub fn transcript(session: &str, cwd: &str) -> Option<PathBuf> {
                 if let Ok(meta) = std::fs::metadata(&path)
                     && let Ok(mtime) = meta.modified()
                 {
-                    let mut cache = CACHE.lock().unwrap();
-                    if cache.len() >= 256 {
+                    let mut cache = TRANSCRIPT_CACHE.lock().unwrap();
+                    if cache.len() >= 128 {
                         cache.clear();
                     }
                     cache.insert(key, (path.clone(), mtime, meta.len()));

@@ -1,6 +1,6 @@
 //! niri, through its JSON socket. The socket is looked up on every call, so seimei outlives niri restarts.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -126,7 +126,13 @@ impl Niri {
 }
 
 fn png_complete(path: &std::path::Path) -> bool {
-    std::fs::read(path).is_ok_and(|d| d.ends_with(b"IEND\xaeB`\x82"))
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    if len < 8 || f.seek(SeekFrom::End(-8)).is_err() {
+        return false;
+    }
+    let mut tail = [0u8; 8];
+    f.read_exact(&mut tail).is_ok() && &tail == b"IEND\xaeB`\x82"
 }
 
 const META: Meta = Meta {

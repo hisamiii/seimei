@@ -244,6 +244,7 @@ fn err<T>(s: &str) -> Result<T, AuthError> {
 pub fn scrypt(password: &str, salt: &[u8], (n, r, p): (u64, u64, u64)) -> Vec<u8> {
     let mut out = vec![0; 32];
     openssl::pkcs5::scrypt(password.as_bytes(), salt, n, r, p, 256 << 20, &mut out).expect("scrypt");
+    crate::util::trim_heap();
     out
 }
 

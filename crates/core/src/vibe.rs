@@ -91,24 +91,34 @@ fn store_stamp(dir: &Path) -> u64 {
     ])
 }
 
+type StateCache = std::collections::HashMap<(PathBuf, usize), (u64, std::time::Instant, Value)>;
+static STATES: std::sync::LazyLock<std::sync::Mutex<StateCache>> = std::sync::LazyLock::new(Default::default);
+const STATES_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Drop idle Vibe session snapshots so inactive views return heap memory.
+pub fn evict_idle() {
+    let mut cache = STATES.lock().unwrap();
+    cache.retain(|_, (_, used, _)| used.elapsed() < STATES_IDLE);
+    cache.shrink_to_fit();
+}
+
 /// The session's public state as Vibe saved it last, with its newest `keep` history entries or more.
 pub fn state(dir: &Path, keep: usize) -> Result<Value, String> {
-    type Cache = std::collections::HashMap<(PathBuf, usize), (u64, Value)>;
-    static STATES: std::sync::LazyLock<std::sync::Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
     let stamp = store_stamp(dir);
     let key = (dir.to_path_buf(), keep);
-    if let Some((s, v)) = STATES.lock().unwrap().get(&key)
+    if let Some((s, used, v)) = STATES.lock().unwrap().get_mut(&key)
         && *s == stamp
     {
+        *used = std::time::Instant::now();
         return Ok(v.clone());
     }
     // Vibe drops the old generation once CURRENT names a new one: a read caught in between gets the new one the second time.
     let v = load(dir, keep).or_else(|_| load(dir, keep))?;
     let mut cache = STATES.lock().unwrap();
-    if cache.len() >= 128 {
+    if cache.len() >= 16 {
         cache.clear();
     }
-    cache.insert(key, (stamp, v.clone()));
+    cache.insert(key, (stamp, std::time::Instant::now(), v.clone()));
     Ok(v)
 }
 
@@ -146,12 +156,21 @@ fn load(dir: &Path, keep: usize) -> Result<Value, String> {
         .collect();
     let segment = as_text(&manifest["recovery_journal_segment"]["path"]);
     let segment = plain(&json!(segment.strip_prefix("journal/").unwrap_or("")))?;
-    let journal = std::fs::read_to_string(dir.join("journal").join(segment)).unwrap_or_default();
-    for line in journal.lines() {
-        // The record Vibe writes now may be cut short.
-        let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
-        if rec["type"] == "projection_delta" {
-            apply(&mut state, &mut entries, &mut by_id, &rec["payload"]["delta"]);
+    if let Ok(f) = std::fs::File::open(dir.join("journal").join(segment)) {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(f);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut line) else { break };
+            if n == 0 {
+                break;
+            }
+            // The record Vibe writes now may be cut short.
+            let Ok(rec) = serde_json::from_slice::<Value>(line.trim_ascii()) else { continue };
+            if rec["type"] == "projection_delta" {
+                apply(&mut state, &mut entries, &mut by_id, &rec["payload"]["delta"]);
+            }
         }
     }
     let skip = entries.len().saturating_sub(keep);

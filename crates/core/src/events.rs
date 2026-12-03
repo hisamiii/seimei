@@ -18,9 +18,11 @@ pub type Event = Arc<Value>;
 /// Events the dispatcher's own turn produces: they go where the turn goes.
 const TURN: [&str; 6] = ["assistant", "update", "tool", "tool_result", "image", "file"];
 /// A stalled client loses its stream past this many queued events; it reconnects and replays from its last id.
-const QUEUE: usize = 2000;
+const QUEUE: usize = 256;
 /// Recent events kept parsed in memory per log; older history is read from disk on demand.
 pub const CACHE: usize = 64;
+/// Byte cap for cached events per log so oversized tool outputs do not pin megabytes in RAM.
+const CACHE_BYTES: usize = 256 * 1024;
 /// Initial tail window when reading a cold log's last id from EOF.
 const TAIL_CHUNK: u64 = 8192;
 /// Chunk size for reverse disk reads (`before` and `for_each_line_rev`).
@@ -58,8 +60,9 @@ impl Drop for ClientSub {
 }
 
 struct Inner {
-    events: VecDeque<Event>,
+    events: VecDeque<(Event, usize)>,
     cache_cap: usize,
+    cache_bytes: usize,
     last_id: i64,
     has_older: bool,
     file: Option<File>,
@@ -205,7 +208,6 @@ struct UserLine {
 }
 
 fn repair_file(path: &Path, bad: usize) -> std::io::Result<()> {
-    let bytes = std::fs::read(path)?;
     let mut aside = path.as_os_str().to_owned();
     aside.push(".bad");
     eprintln!(
@@ -213,16 +215,29 @@ fn repair_file(path: &Path, bad: usize) -> std::io::Result<()> {
         path.display(),
         Path::new(&aside).display()
     );
-    std::fs::write(&aside, &bytes)?;
+    std::fs::copy(path, &aside)?;
     let tmp = path.with_extension("jsonl.tmp");
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
-        if serde_json::from_slice::<Value>(line).is_ok() {
-            f.write_all(line)?;
-            f.write_all(b"\n")?;
+    let src = File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, src);
+    let mut out = std::io::BufWriter::with_capacity(
+        64 * 1024,
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?,
+    );
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let line = buf.trim_ascii();
+        if !line.is_empty() && serde_json::from_slice::<serde::de::IgnoredAny>(line).is_ok() {
+            out.write_all(line)?;
+            out.write_all(b"\n")?;
         }
     }
-    drop(f);
+    out.flush()?;
+    drop(out);
     std::fs::rename(&tmp, path)
 }
 
@@ -294,6 +309,7 @@ impl EventLog {
         let inner = Mutex::new(Inner {
             events: VecDeque::new(),
             cache_cap: 0,
+            cache_bytes: 0,
             last_id,
             has_older,
             file: None,
@@ -311,7 +327,8 @@ impl EventLog {
     }
 
     fn open_with_cache(path: &Path, cache_cap: usize) -> std::io::Result<EventLog> {
-        let mut events: VecDeque<Event> = VecDeque::new();
+        let mut events: VecDeque<(Event, usize)> = VecDeque::new();
+        let mut cache_bytes = 0usize;
         let mut last_id = 0;
         let mut has_older = false;
         match File::open(path) {
@@ -337,7 +354,8 @@ impl EventLog {
                                 None => &[],
                             }
                         };
-                        let mut rev = Vec::with_capacity(want.min(1024));
+                        let mut rev: Vec<(Event, usize)> = Vec::with_capacity(want.min(1024));
+                        let mut rev_bytes = 0usize;
                         let mut bad = 0usize;
                         let mut extra = false;
                         for line in trusted.rsplit(|&b| b == b'\n') {
@@ -347,12 +365,14 @@ impl EventLog {
                             }
                             match serde_json::from_slice::<Value>(trimmed) {
                                 Ok(ev) => {
-                                    if rev.len() < cache_cap {
-                                        rev.push(Arc::new(ev));
+                                    let sz = trimmed.len();
+                                    if rev.len() < cache_cap && (rev.is_empty() || rev_bytes + sz <= CACHE_BYTES) {
+                                        rev.push((Arc::new(ev), sz));
+                                        rev_bytes += sz;
                                     } else {
                                         if rev.is_empty() {
                                             // cache_cap == 0: track newest id without keeping it in cache.
-                                            rev.push(Arc::new(ev));
+                                            rev.push((Arc::new(ev), sz));
                                         }
                                         extra = true;
                                         if start > 0 {
@@ -369,14 +389,17 @@ impl EventLog {
                         window = window.saturating_mul(2).min(len);
                     };
                     drop(file);
-                    if let Some(newest) = collected.first() {
+                    if let Some((newest, _)) = collected.first() {
                         last_id = id(newest);
                     }
                     if cache_cap == 0 {
                         has_older = !collected.is_empty() || more;
                     } else {
                         has_older = more;
-                        events.extend(collected.into_iter().rev());
+                        for (ev, sz) in collected.into_iter().rev() {
+                            cache_bytes += sz;
+                            events.push_back((ev, sz));
+                        }
                     }
                     if bad > 0 || missing_nl {
                         repair_file(path, bad)?;
@@ -389,6 +412,7 @@ impl EventLog {
         let inner = Mutex::new(Inner {
             events,
             cache_cap,
+            cache_bytes,
             last_id,
             has_older,
             file: Some(file),
@@ -410,11 +434,14 @@ impl EventLog {
         let mut g = self.inner.lock().unwrap();
         g.cache_cap = cap;
         while g.events.len() > cap {
-            g.events.pop_front();
+            if let Some((_, sz)) = g.events.pop_front() {
+                g.cache_bytes = g.cache_bytes.saturating_sub(sz);
+            }
             g.has_older = true;
         }
         g.events.shrink_to_fit();
         if cap == 0 {
+            g.cache_bytes = 0;
             g.file = None;
             g.write_buf = Vec::new();
         }
@@ -454,9 +481,11 @@ impl EventLog {
                 }
             }
             let Inner { file, file_len, write_buf, .. } = &mut *g;
+            let mut ev_bytes = 0usize;
             if let Some(file) = file.as_mut() {
                 write_buf.clear();
                 let _ = serde_json::to_writer(&mut *write_buf, &*ev);
+                ev_bytes = write_buf.len();
                 write_buf.push(b'\n');
                 let prev = *file_len;
                 if let Err(e) = file.write_all(write_buf) {
@@ -474,11 +503,16 @@ impl EventLog {
             if g.cache_cap == 0 {
                 g.has_older = true;
             } else {
-                if g.events.len() == g.cache_cap {
-                    g.events.pop_front();
+                while g.events.len() >= g.cache_cap
+                    || (!g.events.is_empty() && g.cache_bytes + ev_bytes > CACHE_BYTES)
+                {
+                    if let Some((_, sz)) = g.events.pop_front() {
+                        g.cache_bytes = g.cache_bytes.saturating_sub(sz);
+                    }
                     g.has_older = true;
                 }
-                g.events.push_back(ev.clone());
+                g.cache_bytes += ev_bytes;
+                g.events.push_back((ev.clone(), ev_bytes));
             }
             ev
         };
@@ -543,17 +577,34 @@ impl EventLog {
 
     /// Tool calls a restart cut off never get a result; give them one, so they stop looking busy.
     pub fn close_open_tools(&self, why: &str) -> usize {
+        #[derive(serde::Deserialize)]
+        struct ToolLine {
+            #[serde(rename = "type")]
+            kind: Option<String>,
+            tool_id: Option<Value>,
+        }
         let mut done = std::collections::HashSet::new();
         let mut open = vec![];
-        for ev in self.before(None, 2000).iter().rev() {
-            match ev["type"].as_str() {
+        let mut seen = 0usize;
+        self.for_each_line_rev(|line| {
+            seen += 1;
+            if seen > 2000 {
+                return false;
+            }
+            if !has_bytes(line, b"\"tool") {
+                return true;
+            }
+            let Ok(tl) = serde_json::from_slice::<ToolLine>(line) else { return true };
+            let tid = tl.tool_id.unwrap_or(Value::Null);
+            match tl.kind.as_deref() {
                 Some("tool_result") => {
-                    done.insert(ev["tool_id"].to_string());
+                    done.insert(tid.to_string());
                 }
-                Some("tool") if !done.contains(&ev["tool_id"].to_string()) => open.push(ev["tool_id"].clone()),
+                Some("tool") if !done.contains(&tid.to_string()) => open.push(tid),
                 _ => {}
             }
-        }
+            true
+        });
         for tid in open.iter().rev() {
             self.add(json!({"type": "tool_result", "tool_id": tid, "error": true, "text": why}));
         }
@@ -566,9 +617,9 @@ impl EventLog {
         if want <= 0 || want > g.last_id {
             return None;
         }
-        if !g.has_older || g.events.front().is_some_and(|e| id(e) <= want) {
-            let i = g.events.partition_point(|e| id(e) < want);
-            return g.events.get(i).filter(|e| id(e) == want).cloned();
+        if !g.has_older || g.events.front().is_some_and(|(e, _)| id(e) <= want) {
+            let i = g.events.partition_point(|(e, _)| id(e) < want);
+            return g.events.get(i).filter(|(e, _)| id(e) == want).map(|(e, _)| e.clone());
         }
         drop(g);
         let mut file = File::open(&self.path).ok()?;
@@ -603,9 +654,9 @@ impl EventLog {
         if last >= g.last_id {
             return vec![];
         }
-        if !g.has_older || g.events.front().is_some_and(|e| id(e) <= last) {
-            let start = g.events.partition_point(|e| id(e) <= last);
-            return g.events.range(start..).cloned().collect();
+        if !g.has_older || g.events.front().is_some_and(|(e, _)| id(e) <= last) {
+            let start = g.events.partition_point(|(e, _)| id(e) <= last);
+            return g.events.range(start..).map(|(e, _)| e.clone()).collect();
         }
         drop(g);
         let mut out = vec![];
@@ -649,10 +700,14 @@ impl EventLog {
         if after >= g.last_id {
             return;
         }
-        if !g.has_older || g.events.front().is_some_and(|e| id(e) <= after) {
-            let start = g.events.partition_point(|e| id(e) <= after);
-            let cached: Vec<Event> =
-                g.events.range(start..).take_while(|e| upto.is_none_or(|u| id(e) <= u)).cloned().collect();
+        if !g.has_older || g.events.front().is_some_and(|(e, _)| id(e) <= after) {
+            let start = g.events.partition_point(|(e, _)| id(e) <= after);
+            let cached: Vec<Event> = g
+                .events
+                .range(start..)
+                .take_while(|(e, _)| upto.is_none_or(|u| id(e) <= u))
+                .map(|(e, _)| e.clone())
+                .collect();
             drop(g);
             for ev in cached {
                 visit((*ev).clone());
@@ -726,8 +781,8 @@ impl EventLog {
             return g
                 .events
                 .iter()
-                .filter(|e| e["type"] == "user")
-                .map(|e| json!({"type": "user", "t": e["t"], "text": e["text"]}))
+                .filter(|(e, _)| e["type"] == "user")
+                .map(|(e, _)| json!({"type": "user", "t": e["t"], "text": e["text"]}))
                 .collect();
         }
         drop(g);
@@ -763,10 +818,10 @@ impl EventLog {
         let g = self.inner.lock().unwrap();
         let end = match first {
             None => g.events.len(),
-            Some(f) => g.events.partition_point(|e| id(e) < f),
+            Some(f) => g.events.partition_point(|(e, _)| id(e) < f),
         };
         if !g.has_older || end >= limit {
-            return g.events.range(end.saturating_sub(limit)..end).cloned().collect();
+            return g.events.range(end.saturating_sub(limit)..end).map(|(e, _)| e.clone()).collect();
         }
         drop(g);
         let Ok(mut file) = File::open(&self.path) else { return vec![] };

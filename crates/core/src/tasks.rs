@@ -152,8 +152,8 @@ pub struct Board {
     path: PathBuf,
     events: Option<Arc<EventLog>>,
     data: Data,
-    /// Done tasks older than a day, oldest first, in tasks-archive.json next to the board.
-    archive: Vec<Task>,
+    /// Count of done tasks stored on disk in tasks-archive.json; the archive itself is loaded on demand.
+    archived_count: usize,
 }
 
 fn norm(tid: &str) -> String {
@@ -167,14 +167,34 @@ fn touched(t: &Task) -> f64 {
 }
 
 impl Board {
+    fn archive_path(&self) -> PathBuf {
+        self.path.with_file_name("tasks-archive.json")
+    }
+
+    fn load_archive_at(path: &Path) -> Vec<Task> {
+        let Ok(file) = std::fs::File::open(path) else { return vec![] };
+        serde_json::from_reader(std::io::BufReader::new(file)).unwrap_or_default()
+    }
+
+    fn load_archive(&self) -> Vec<Task> {
+        Board::load_archive_at(&self.archive_path())
+    }
+
+    fn count_archive_at(path: &Path) -> usize {
+        let Ok(file) = std::fs::File::open(path) else { return 0 };
+        let items: Vec<serde::de::IgnoredAny> =
+            serde_json::from_reader(std::io::BufReader::new(file)).unwrap_or_default();
+        items.len()
+    }
+
     /// The board in tasks.json; the seed when there is none (written at once).
     pub fn open(path: &Path, events: Option<Arc<EventLog>>) -> Board {
-        let data = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(seed);
-        let archive = std::fs::read(path.with_file_name("tasks-archive.json"))
+        let data = std::fs::File::open(path)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let mut b = Board { path: path.into(), events, data, archive };
+            .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
+            .unwrap_or_else(seed);
+        let archived_count = Board::count_archive_at(&path.with_file_name("tasks-archive.json"));
+        let mut b = Board { path: path.into(), events, data, archived_count };
         if !path.exists() || b.sweep(now()) {
             b.save();
         }
@@ -195,15 +215,15 @@ impl Board {
     }
 
     pub fn snapshot(&self) -> Value {
-        json!({"type": "tasks", "tasks": self.data.tasks, "projects": self.data.projects, "archived": self.archive.len()})
+        json!({"type": "tasks", "tasks": self.data.tasks, "projects": self.data.projects, "archived": self.archived_count})
     }
 
     fn save(&self) {
         save_json(&self.path, &self.data);
     }
 
-    fn save_archive(&self) {
-        save_json(&self.path.with_file_name("tasks-archive.json"), &self.archive);
+    fn save_archive(&self, archive: &[Task]) {
+        save_json(&self.archive_path(), &archive);
     }
 
     fn changed(&mut self) {
@@ -229,10 +249,12 @@ impl Board {
     /// Adds these to the archive (saved), and drops the projects left with nothing on the board.
     fn file(&mut self, mut gone: Vec<Task>) {
         gone.sort_by(|a, b| a.done_at.unwrap_or(0.0).total_cmp(&b.done_at.unwrap_or(0.0)));
-        self.archive.extend(gone);
-        let over = self.archive.len().saturating_sub(ARCHIVE_KEEP);
-        self.archive.drain(..over);
-        self.save_archive();
+        let mut archive = self.load_archive();
+        archive.extend(gone);
+        let over = archive.len().saturating_sub(ARCHIVE_KEEP);
+        archive.drain(..over);
+        self.archived_count = archive.len();
+        self.save_archive(&archive);
         let tasks = &self.data.tasks;
         self.data.projects.retain(|p| tasks.iter().any(|t| t.project == p.name));
     }
@@ -245,9 +267,15 @@ impl Board {
     }
 
     /// The archive, newest first: every task whose id, title, project or owner holds `q` (any case), at most `limit`.
-    pub fn archived(&self, q: &str, limit: usize) -> Vec<&Task> {
+    pub fn archived(&self, q: &str, limit: usize) -> Vec<Task> {
+        if self.archived_count == 0 || limit == 0 {
+            return vec![];
+        }
         let q = q.trim().to_lowercase();
-        (self.archive.iter().rev())
+        let archive = self.load_archive();
+        archive
+            .into_iter()
+            .rev()
             .filter(|t| {
                 q.is_empty() || [&t.id, &t.title, &t.project, &t.owner].iter().any(|f| f.to_lowercase().contains(&q))
             })
@@ -266,9 +294,11 @@ impl Board {
             return Ok(i);
         }
         let id = norm(tid);
-        let a = self.archive.iter().position(|t| t.id == id).ok_or_else(|| missing(tid))?;
-        let t = self.archive.remove(a);
-        self.save_archive();
+        let mut archive = self.load_archive();
+        let a = archive.iter().position(|t| t.id == id).ok_or_else(|| missing(tid))?;
+        let t = archive.remove(a);
+        self.archived_count = archive.len();
+        self.save_archive(&archive);
         self.project(&t.project.clone());
         self.data.tasks.push(t);
         Ok(self.data.tasks.len() - 1)
@@ -276,7 +306,9 @@ impl Board {
 
     /// Whether the board or its archive has this id.
     pub fn knows(&self, tid: &str) -> bool {
-        self.find(tid).is_some() || self.archive.iter().any(|t| t.id == norm(tid))
+        let id = norm(tid);
+        self.find(&id).is_some()
+            || (self.archived_count > 0 && self.load_archive().iter().any(|t| t.id == id))
     }
 
     /// A task by its id ("#55", "55" or "t3").
@@ -805,10 +837,10 @@ impl Board {
                 ));
             }
         }
-        if done_too && !self.archive.is_empty() {
+        if done_too && self.archived_count > 0 {
             out.push(format!(
                 "Archived: {} done more than a day ago (action archive, q to search).",
-                self.archive.len()
+                self.archived_count
             ));
         }
         if out.is_empty() { "The board is empty.".into() } else { out.join("\n") }

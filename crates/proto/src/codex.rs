@@ -373,6 +373,9 @@ async fn read(
                 }
             }
         }
+        if buf.capacity() > 256 * 1024 {
+            buf = Vec::new();
+        }
     }
     // The server is gone: a turn still running ends, requests fail (their senders drop).
     rpc.pending.lock().unwrap().clear();

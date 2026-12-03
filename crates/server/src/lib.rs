@@ -97,16 +97,20 @@ const PUBLIC: [(&str, &str); 7] = [
 const DEVICE_PUBLIC: [(&str, &str); 3] =
     [("POST", "/api/devices/claim"), ("POST", "/api/devices/challenge"), ("POST", "/api/devices/login")];
 
+/// One static web asset, stored pre-compressed when smaller to keep heap and .rodata lean.
+struct Asset {
+    bytes: Bytes,
+    gzip: bool,
+}
+
 /// The server's shared state: the parts from core plus the web page's files, built once at startup.
 pub struct App {
     pub events: Arc<EventLog>,
     pub auth: Option<Arc<Auth>>,
     pub origins: HashSet<String>,
     hosts: HashSet<String>,
-    assets: HashMap<String, Bytes>,
-    assets_gz: HashMap<String, Bytes>,
-    pages: HashMap<&'static str, Bytes>,
-    pages_gz: HashMap<&'static str, Bytes>,
+    assets: HashMap<String, Asset>,
+    pages: HashMap<&'static str, Asset>,
     web_etag: HeaderValue,
     pub app_dir: PathBuf,
     pub theme: PathBuf,
@@ -125,7 +129,7 @@ pub struct App {
     pub watches: Arc<Watches>,
     pub usage: Arc<Usage>,
     pub cost: Arc<Cost>,
-    worker_events: Arc<WorkerEvents>,
+    pub worker_events: Arc<WorkerEvents>,
     audit: PathBuf,
     /// Dictation (docs/asr.md); None when `[asr]` is off.
     pub asr: Option<Arc<seimei_core::asr::Asr>>,
@@ -180,25 +184,21 @@ impl App {
         hosts.extend(origins.iter().filter_map(|o| url::Url::parse(o).ok()?.host_str().map(String::from)));
         let (version, mut assets) = load_web(web.as_deref());
         let mut pages = HashMap::new();
-        let mut pages_gz = HashMap::new();
         for name in ["index.html", "login.html"] {
-            let page = assets.remove(name).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let page = assets
+                .remove(name)
+                .map(|a| {
+                    let raw = if a.gzip { gunzip_bytes(&a.bytes).unwrap_or(a.bytes) } else { a.bytes };
+                    String::from_utf8_lossy(&raw).into_owned()
+                })
+                .unwrap_or_default();
             let page = page.replace("\"static/", &format!("\"static/{version}/"));
             let raw = Bytes::from(page);
-            if let Some(gz) = gzip_bytes(&raw) {
-                pages_gz.insert(name, gz);
-            }
-            pages.insert(name, raw);
-        }
-        let mut assets_gz = HashMap::new();
-        for (name, data) in &assets {
-            if is_compressible(name)
-                && data.len() >= 256
-                && let Some(gz) = gzip_bytes(data)
-                && gz.len() < data.len()
-            {
-                assets_gz.insert(name.clone(), gz);
-            }
+            let asset = match gzip_bytes(&raw) {
+                Some(gz) if gz.len() < raw.len() => Asset { bytes: gz, gzip: true },
+                _ => Asset { bytes: raw, gzip: false },
+            };
+            pages.insert(name, asset);
         }
         let web_etag = HeaderValue::from_str(&format!("\"{version}\"")).expect("valid etag");
         let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
@@ -292,9 +292,7 @@ impl App {
             origins,
             hosts,
             assets,
-            assets_gz,
             pages,
-            pages_gz,
             web_etag,
             app_dir: state.join("app"),
             theme: state.join("theme.json"),
@@ -383,34 +381,46 @@ mod embedded {
 
 /// The page files: the ones built in, or a snapshot of a folder at startup, so edits on disk never mix with a running server.
 /// Assets live under /static/<hash>/, so a restart gets fresh URLs past any cache.
-fn load_web(web: Option<&Path>) -> (String, HashMap<String, Bytes>) {
-    let mut files = vec![];
-    let Some(web) = web else {
-        let files: Vec<(String, Bytes)> =
-            embedded::WEB.iter().map(|(n, d)| (n.to_string(), Bytes::from_static(d))).collect();
-        return (web_version(&files), files.into_iter().collect());
-    };
-    let mut stack = vec![web.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Ok(data) = std::fs::read(&p) {
-                files.push((p.strip_prefix(web).unwrap().to_string_lossy().into_owned(), Bytes::from(data)));
+fn load_web(web: Option<&Path>) -> (String, HashMap<String, Asset>) {
+    let mut files: Vec<(String, Asset)> = vec![];
+    if let Some(web) = web {
+        let mut stack = vec![web.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(data) = std::fs::read(&p) {
+                    let name = p.strip_prefix(web).unwrap().to_string_lossy().into_owned();
+                    let keep_raw = matches!(name.as_str(), "index.html" | "login.html");
+                    let asset = if !keep_raw && is_compressible(&name) && data.len() >= 256 {
+                        match gzip_bytes(&data) {
+                            Some(gz) if gz.len() < data.len() => Asset { bytes: gz, gzip: true },
+                            _ => Asset { bytes: Bytes::from(data), gzip: false },
+                        }
+                    } else {
+                        Asset { bytes: Bytes::from(data), gzip: false }
+                    };
+                    files.push((name, asset));
+                }
             }
         }
+    } else {
+        files = embedded::WEB
+            .iter()
+            .map(|&(n, d, gz)| (n.to_string(), Asset { bytes: Bytes::from_static(d), gzip: gz }))
+            .collect();
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     (web_version(&files), files.into_iter().collect())
 }
 
 /// The files' hash, in name order: their /static/<hash>/ URLs.
-fn web_version(files: &[(String, Bytes)]) -> String {
+fn web_version(files: &[(String, Asset)]) -> String {
     let mut h = openssl::sha::Sha256::new();
-    for (name, data) in files {
+    for (name, asset) in files {
         h.update(name.as_bytes());
-        h.update(data);
+        h.update(&asset.bytes);
     }
     seimei_core::util::hex(&h.finish())[..12].to_string()
 }
@@ -434,6 +444,34 @@ fn gzip_bytes(data: &[u8]) -> Option<Bytes> {
     let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::default());
     enc.write_all(data).ok()?;
     enc.finish().ok().map(Bytes::from)
+}
+
+fn gunzip_bytes(data: &[u8]) -> Option<Bytes> {
+    use std::io::Read;
+    let mut dec = flate2::read::GzDecoder::new(data);
+    let mut out = Vec::with_capacity(data.len().saturating_mul(3));
+    dec.read_to_end(&mut out).ok()?;
+    Some(Bytes::from(out))
+}
+
+fn asset_body(asset: &Asset, headers: &HeaderMap) -> (Bytes, bool) {
+    if asset.gzip {
+        if accepts_gzip(headers) {
+            (asset.bytes.clone(), true)
+        } else {
+            (gunzip_bytes(&asset.bytes).unwrap_or_else(|| asset.bytes.clone()), false)
+        }
+    } else {
+        (asset.bytes.clone(), false)
+    }
+}
+
+/// Streams a regular file from disk in 32 KiB chunks instead of loading multi-megabyte downloads into RAM.
+async fn stream_file(path: &Path) -> Option<(Body, u64)> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let size = file.metadata().await.ok()?.len();
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 32 * 1024);
+    Some((Body::from_stream(stream), size))
 }
 
 fn gzip_fast(data: &[u8]) -> Option<Bytes> {
@@ -737,29 +775,20 @@ async fn index(State(app): Shared, headers: HeaderMap) -> Response {
         Some(a) if !a.session(&headers) => "login.html",
         _ => "index.html",
     };
-    if accepts_gzip(&headers)
-        && let Some(gz) = app.pages_gz.get(page)
-    {
-        return (
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-                (header::CONTENT_ENCODING, "gzip"),
-                (header::VARY, "Accept-Encoding"),
-            ],
-            gz.clone(),
-        )
-            .into_response();
-    }
-    (
+    let (data, is_gz) = asset_body(&app.pages[page], &headers);
+    let mut r = (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
             (header::VARY, "Accept-Encoding"),
         ],
-        app.pages[page].clone(),
+        data,
     )
-        .into_response()
+        .into_response();
+    if is_gz {
+        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    r
 }
 
 async fn static_file(
@@ -768,32 +797,23 @@ async fn static_file(
     UrlPath((_version, path)): UrlPath<(String, String)>,
 ) -> Response {
     // Old versions get the current files, so a page loaded before a restart still works.
-    if accepts_gzip(&headers)
-        && let Some(gz) = app.assets_gz.get(&path)
-    {
-        return (
-            [
-                (header::CONTENT_TYPE, mime(&path)),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                (header::CONTENT_ENCODING, "gzip"),
-                (header::VARY, "Accept-Encoding"),
-            ],
-            gz.clone(),
-        )
-            .into_response();
+    let Some(asset) = app.assets.get(&path) else {
+        return not_found().await;
+    };
+    let (data, is_gz) = asset_body(asset, &headers);
+    let mut r = (
+        [
+            (header::CONTENT_TYPE, mime(&path)),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::VARY, "Accept-Encoding"),
+        ],
+        data,
+    )
+        .into_response();
+    if is_gz {
+        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
-    match app.assets.get(&path) {
-        Some(data) => (
-            [
-                (header::CONTENT_TYPE, mime(&path)),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                (header::VARY, "Accept-Encoding"),
-            ],
-            data.clone(),
-        )
-            .into_response(),
-        None => not_found().await,
-    }
+    r
 }
 
 /// The service worker, from the site's root so it can show notifications for the whole page.
@@ -805,34 +825,24 @@ async fn service_worker(State(app): Shared, headers: HeaderMap) -> Response {
         )
             .into_response();
     }
-    if accepts_gzip(&headers)
-        && let Some(gz) = app.assets_gz.get("sw.js")
-    {
-        return (
-            [
-                (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-                (header::ETAG, app.web_etag.clone()),
-                (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
-                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
-            ],
-            gz.clone(),
-        )
-            .into_response();
+    let Some(asset) = app.assets.get("sw.js") else {
+        return not_found().await;
+    };
+    let (data, is_gz) = asset_body(asset, &headers);
+    let mut r = (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (header::ETAG, app.web_etag.clone()),
+            (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+        ],
+        data,
+    )
+        .into_response();
+    if is_gz {
+        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
-    match app.assets.get("sw.js") {
-        Some(data) => (
-            [
-                (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-                (header::ETAG, app.web_etag.clone()),
-                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
-            ],
-            data.clone(),
-        )
-            .into_response(),
-        None => not_found().await,
-    }
+    r
 }
 
 /// Public: tells the app's first-run check that this address is seimei. Nothing about the machine.
@@ -1074,17 +1084,18 @@ async fn app_info(State(app): Shared) -> Response {
 }
 
 async fn apk(State(app): Shared) -> Response {
-    match tokio::fs::read(app.app_dir.join("seimei.apk")).await {
-        Ok(data) => (
+    match stream_file(&app.app_dir.join("seimei.apk")).await {
+        Some((body, size)) => (
             [
-                (header::CONTENT_TYPE, "application/vnd.android.package-archive"),
-                (header::CONTENT_DISPOSITION, "attachment; filename=\"seimei.apk\""),
-                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, HeaderValue::from_static("application/vnd.android.package-archive")),
+                (header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"seimei.apk\"")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                (header::CONTENT_LENGTH, HeaderValue::from(size)),
             ],
-            data,
+            body,
         )
             .into_response(),
-        Err(_) => not_found().await,
+        None => not_found().await,
     }
 }
 
@@ -1446,11 +1457,15 @@ async fn file(
         app.files.path(&name)
     };
     let Some(path) = path else { return not_found().await };
-    let Ok(data) = tokio::fs::read(&path).await else { return not_found().await };
+    let Some((body, size)) = stream_file(&path).await else { return not_found().await };
     let name_s = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut r = (
-        [(header::CONTENT_TYPE, mime(&name_s)), (header::CACHE_CONTROL, "private, max-age=31536000, immutable")],
-        data,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime(&name_s))),
+            (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable")),
+            (header::CONTENT_LENGTH, HeaderValue::from(size)),
+        ],
+        body,
     )
         .into_response();
     if q.get("download").is_some_and(|d| !d.is_empty()) && !thumb {
@@ -1510,9 +1525,17 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
         if size > LOCAL_RAW_CAP {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "file is larger than 50 MB");
         }
-        let Ok(data) = tokio::fs::read(&canon).await else { return not_found().await };
+        let Some((body, len)) = stream_file(&canon).await else { return not_found().await };
         let ctype = if want_dl { "application/octet-stream" } else { img_mime.unwrap_or("application/octet-stream") };
-        let mut r = ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "private, no-cache")], data).into_response();
+        let mut r = (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(ctype)),
+                (header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache")),
+                (header::CONTENT_LENGTH, HeaderValue::from(len)),
+            ],
+            body,
+        )
+            .into_response();
         if want_dl || img_mime.is_none() {
             let v = format!("attachment; filename=\"{}\"", safe_disposition_name(&name));
             if let Ok(hv) = HeaderValue::from_str(&v) {
@@ -1575,22 +1598,21 @@ async fn upload(State(app): Shared, Query(q): Query<HashMap<String, String>>, re
 
 async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
     let Some(path) = app.uploads.path(&id) else { return not_found().await };
-    let Ok(data) = tokio::fs::read(&path).await else { return not_found().await };
+    let Some((body, size)) = stream_file(&path).await else { return not_found().await };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let disp = format!(
+        "attachment; filename*=UTF-8''{}",
+        percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC)
+    );
     // Always a download, never rendered: the file is untrusted.
     (
         [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (header::CACHE_CONTROL, "private, no-store".to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!(
-                    "attachment; filename*=UTF-8''{}",
-                    percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC)
-                ),
-            ),
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+            (header::CONTENT_LENGTH, HeaderValue::from(size)),
+            (header::CONTENT_DISPOSITION, HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment"))),
         ],
-        data,
+        body,
     )
         .into_response()
 }
@@ -1726,14 +1748,15 @@ const MAX_IMAGES: usize = 6;
 const MAX_FILES: usize = 10;
 
 async fn send(State(app): Shared, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+    let mut b = attempt!(body(&bytes));
+    drop(bytes);
     let said = as_text(&b["text"]).trim().to_string();
-    let list = |k: &str| match &b[k] {
+    let take_list = |b: &mut Value, k: &str| match b[k].take() {
         Value::Null => Some(vec![]),
-        Value::Array(a) => Some(a.clone()),
+        Value::Array(a) => Some(a),
         _ => None,
     };
-    let (Some(images), Some(attached)) = (list("images"), list("files")) else {
+    let (Some(mut images), Some(attached)) = (take_list(&mut b, "images"), take_list(&mut b, "files")) else {
         return text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"));
     };
     if (said.is_empty() && images.is_empty() && attached.is_empty())
@@ -1746,12 +1769,12 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
     let infos: Option<Vec<Value>> = attached.iter().map(|f| app.uploads.info(&id(f))).collect();
     let Some(infos) = infos else { return text(StatusCode::BAD_REQUEST, "unknown file") };
     // Every image is checked before any is stored, so a refused one leaves none behind.
-    let mut datas = vec![];
-    for img in &images {
-        let Some(raw_b64) = img["data"].as_str() else {
+    let mut raw_b64s: Vec<String> = Vec::with_capacity(images.len());
+    for img in &mut images {
+        let Value::String(raw_b64) = img["data"].take() else {
             return text(StatusCode::BAD_REQUEST, "an image is not base64");
         };
-        let Some(data) = seimei_core::util::b64_decode(raw_b64) else {
+        let Some(data) = seimei_core::util::b64_decode(&raw_b64) else {
             return text(StatusCode::BAD_REQUEST, "an image is not base64");
         };
         if data.len() > MAX_MODEL_BYTES {
@@ -1760,10 +1783,14 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
         if let Err(e) = Files::check(&data) {
             return text(StatusCode::BAD_REQUEST, &seimei_core::util::chars(&e, 200));
         }
-        datas.push((data, raw_b64.to_string()));
+        raw_b64s.push(raw_b64);
     }
+    drop(images);
     let (mut names, mut saved) = (vec![], vec![]);
-    for (data, raw_b64) in datas {
+    for raw_b64 in raw_b64s {
+        let Some(data) = seimei_core::util::b64_decode(&raw_b64) else {
+            return text(StatusCode::BAD_REQUEST, "an image is not base64");
+        };
         match app.files.save(&data) {
             Ok((name, kind)) => {
                 names.push(name);

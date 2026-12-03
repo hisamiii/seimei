@@ -371,6 +371,10 @@ fn runtime(workers: usize) -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
+fn stdio_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime")
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     seimei_core::util::on_trim(purge_jemalloc);
@@ -378,12 +382,12 @@ fn main() {
     if a.command == "plugin" {
         // The agent's CLI starts it for a session: an MCP server on stdin and stdout.
         let name = a.plugin.clone().unwrap_or_else(|| die("usage: seimei plugin NAME"));
-        let rt = runtime(2);
+        let rt = stdio_runtime();
         return rt.block_on(seimei_core::plugins::serve_stdio(&name, &BUILTINS)).unwrap_or_else(|e| die(&e));
     }
     if a.command == "mcp" {
         // One of the user's own agent sessions starts it: its process tree tells seimei which session it is.
-        let rt = runtime(2);
+        let rt = stdio_runtime();
         return rt.block_on(seimei_core::plugins::serve_stdio("session", &BUILTINS)).unwrap_or_else(|e| die(&e));
     }
     if a.command == "browser-host" {
@@ -442,7 +446,8 @@ fn main() {
         ([origin.clone()].into(), Some(auth))
     };
     // Bind the port first: a second server (a respawn while one runs) must stop here, before it replaces the plugin sockets, writes the event log or resumes the running server's shikigami.
-    let rt = runtime(2);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(2));
+    let rt = runtime(workers);
     let listener = web_on.then(|| {
         rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
             .unwrap_or_else(|e| die(&format!("port {port}: {e}")))
@@ -632,8 +637,15 @@ fn main() {
         tokio::spawn(app.uploads.clone().run());
         // Release startup churn right away, again once boot tasks settle, and every minute while idle.
         seimei_core::util::trim_heap();
-        let (trim_d, trim_pool, trim_cost, trim_usage, trim_asr) =
-            (app.dispatcher.clone(), app.pool.clone(), app.cost.clone(), app.usage.clone(), app.asr.clone());
+        let (trim_d, trim_pool, trim_cost, trim_usage, trim_asr, trim_we, trim_files) = (
+            app.dispatcher.clone(),
+            app.pool.clone(),
+            app.cost.clone(),
+            app.usage.clone(),
+            app.asr.clone(),
+            app.worker_events.clone(),
+            app.files.clone(),
+        );
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
             seimei_core::util::trim_heap();
@@ -644,7 +656,13 @@ fn main() {
                 if !trim_d.busy() && trim_pool.running() == 0 {
                     trim_cost.evict_idle();
                     trim_usage.evict_idle();
+                    trim_we.evict_idle();
+                    trim_files.evict_idle();
                     seimei_core::agy::evict_idle();
+                    seimei_core::vibe::evict_idle();
+                    seimei_core::transcripts::evict_idle();
+                    seimei_core::sessions::evict_idle();
+                    seimei_core::workers::harness::evict_idle();
                     if let Some(asr) = &trim_asr {
                         asr.evict_idle();
                     }

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -248,17 +249,24 @@ pub(crate) fn question(inp: &Value) -> Value {
 }
 
 #[derive(Clone)]
+enum PendingTool {
+    Ask(Value),
+    Call(String),
+}
+
+#[derive(Clone)]
 struct BriefState {
     mtime: std::time::SystemTime,
     len: u64,
     end: u64,
     at: f64,
+    used: Instant,
     votes: Vec<String>,
     last: String,
-    used: u64,
+    used_tokens: u64,
     model: Value,
     effort: Value,
-    pending: Vec<(String, f64, String, Value)>,
+    pending: Vec<(String, f64, String, PendingTool)>,
     out: Value,
 }
 
@@ -283,7 +291,7 @@ impl BriefState {
             // The agent CLI's own notes (an API error, an interrupt) carry the model "<synthetic>" and no real usage.
             let synthetic = msg["model"] == "<synthetic>";
             if let Some(u) = msg["usage"].as_object().filter(|u| !u.is_empty() && !synthetic) {
-                self.used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
+                self.used_tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
                     .iter()
                     .map(|k| u.get(*k).and_then(Value::as_u64).unwrap_or(0))
                     .sum();
@@ -292,8 +300,17 @@ impl BriefState {
                 }
             }
             for b in content.as_array().into_iter().flatten() {
-                if b["type"] == "text" && b["text"].as_str().is_some_and(|t| !t.trim().is_empty()) {
-                    self.last = b["text"].as_str().unwrap_or("").trim().to_string();
+                if b["type"] == "text"
+                    && let Some(t) = b["text"].as_str().filter(|t| !t.trim().is_empty())
+                {
+                    self.last = t
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .take(200)
+                        .collect();
                 } else if b["type"] == "tool_use" {
                     let inp = input_of(b);
                     self.votes.extend(votes(&inp));
@@ -302,30 +319,38 @@ impl BriefState {
                         self.votes.drain(..drop_n);
                     }
                     let id = b["id"].as_str().unwrap_or("").to_string();
+                    let name = b["name"].as_str().unwrap_or("").to_string();
+                    let tool = if name == "AskUserQuestion" {
+                        PendingTool::Ask(question(&inp))
+                    } else {
+                        PendingTool::Call(summary(&inp))
+                    };
                     self.pending.retain(|p| p.0 != id);
-                    self.pending.push((id, time_of(&row), b["name"].as_str().unwrap_or("").to_string(), inp));
+                    self.pending.push((id, time_of(&row), name, tool));
                 }
             }
         }
     }
 
     fn build(&self) -> Value {
-        let line: String =
-            self.last.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect();
         let mut out = json!({
             "project": most_common(&self.votes[self.votes.len().saturating_sub(60)..]),
-            "line": line.trim_start_matches(['#', '*', ' ']),
-            "context": (self.used > 0).then(|| (100.0 * self.used as f64 / CONTEXT).round()),
-            "tokens": self.used, "model": self.model, "effort": self.effort, "ask": null, "doing": null,
+            "line": self.last.trim_start_matches(['#', '*', ' ']),
+            "context": (self.used_tokens > 0).then(|| (100.0 * self.used_tokens as f64 / CONTEXT).round()),
+            "tokens": self.used_tokens, "model": self.model, "effort": self.effort, "ask": null, "doing": null,
         });
-        for (id, t, name, inp) in &self.pending {
-            if name == "AskUserQuestion" {
-                let mut ask = question(inp);
-                ask["tool_id"] = json!(id);
-                ask["since"] = json!(t);
-                out["ask"] = ask;
-            } else if out["doing"].is_null() {
-                out["doing"] = json!({"tool_id": id, "since": t, "tool": name, "what": summary(inp)});
+        for (id, t, name, tool) in &self.pending {
+            match tool {
+                PendingTool::Ask(q) => {
+                    let mut ask = q.clone();
+                    ask["tool_id"] = json!(id);
+                    ask["since"] = json!(t);
+                    out["ask"] = ask;
+                }
+                PendingTool::Call(what) if out["doing"].is_null() => {
+                    out["doing"] = json!({"tool_id": id, "since": t, "tool": name, "what": what});
+                }
+                _ => {}
             }
         }
         out
@@ -335,6 +360,14 @@ impl BriefState {
 /// By path: incremental transcript brief state, cached by mtime and byte length.
 type Briefs = HashMap<PathBuf, BriefState>;
 static BRIEFS: LazyLock<Mutex<Briefs>> = LazyLock::new(Default::default);
+const BRIEFS_IDLE: Duration = Duration::from_secs(120);
+
+/// Drop idle cached transcript briefs so inactive sessions return heap memory.
+pub fn evict_idle() {
+    let mut cache = BRIEFS.lock().unwrap();
+    cache.retain(|_, s| s.used.elapsed() < BRIEFS_IDLE);
+    cache.shrink_to_fit();
+}
 
 /// What the lists show for a session: project, the open call or question, last line, context; cached by mtime.
 pub fn brief(path: &Path) -> std::io::Result<Value> {
@@ -343,8 +376,9 @@ pub fn brief(path: &Path) -> std::io::Result<Value> {
     let len = meta.len();
     let changed = mtime.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let prev = {
-        let cache = BRIEFS.lock().unwrap();
-        if let Some(s) = cache.get(path) {
+        let mut cache = BRIEFS.lock().unwrap();
+        if let Some(s) = cache.get_mut(path) {
+            s.used = Instant::now();
             // A brief made before the last requests were old enough to count (see rows_since) is made again once.
             if s.mtime == mtime && s.len == len && (s.at >= changed + UNLOGGED || now() < changed + UNLOGGED) {
                 return Ok(s.out.clone());
@@ -361,6 +395,7 @@ pub fn brief(path: &Path) -> std::io::Result<Value> {
         s.len = len;
         s.end = end;
         s.at = now();
+        s.used = Instant::now();
         s.out = s.build();
         s
     } else {
@@ -369,9 +404,10 @@ pub fn brief(path: &Path) -> std::io::Result<Value> {
             len,
             end: 0,
             at: now(),
+            used: Instant::now(),
             votes: vec![],
             last: String::new(),
-            used: 0,
+            used_tokens: 0,
             model: Value::from(""),
             effort: Value::Null,
             pending: vec![],
@@ -385,8 +421,9 @@ pub fn brief(path: &Path) -> std::io::Result<Value> {
     };
     let out = state.out.clone();
     state.at = now();
+    state.used = Instant::now();
     let mut cache = BRIEFS.lock().unwrap();
-    if cache.len() >= 200 {
+    if cache.len() >= 64 {
         cache.clear();
     }
     cache.insert(path.to_path_buf(), state);

@@ -19,7 +19,7 @@ pub mod x11;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -477,9 +477,10 @@ impl Desktop {
 
     /// The running waybar's height plus its vertical margins, in logical pixels, from its own config.
     fn bar_height(&self) -> Result<i64, String> {
+        static HEIGHT_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""height"\s*:\s*(\d+)"#).unwrap());
+        static MARGIN_RE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r#""margin"\s*:\s*"(\d+)(?:\s+\d+)?(?:\s+(\d+))?"#).unwrap());
         let proc = &self.b.ctx().proc;
-        let h = regex::Regex::new(r#""height"\s*:\s*(\d+)"#).unwrap();
-        let m = regex::Regex::new(r#""margin"\s*:\s*"(\d+)(?:\s+\d+)?(?:\s+(\d+))?"#).unwrap();
         for p in std::fs::read_dir(proc).map_err(|e| e.to_string())?.flatten() {
             let Ok(raw) = std::fs::read(p.path().join("cmdline")) else { continue };
             let argv: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
@@ -489,8 +490,8 @@ impl Desktop {
             }
             let conf =
                 std::fs::read_to_string(String::from_utf8_lossy(argv[at + 1]).as_ref()).map_err(|e| e.to_string())?;
-            let height: i64 = h.captures(&conf).ok_or("waybar's config has no height")?[1].parse().unwrap_or(0);
-            let margin = m.captures(&conf);
+            let height: i64 = HEIGHT_RE.captures(&conf).ok_or("waybar's config has no height")?[1].parse().unwrap_or(0);
+            let margin = MARGIN_RE.captures(&conf);
             let top: i64 = margin.as_ref().map_or(0, |m| m[1].parse().unwrap_or(0));
             let bottom = margin.as_ref().and_then(|m| m.get(2)).map_or(top, |b| b.as_str().parse().unwrap_or(0));
             return Ok(height + top + bottom);

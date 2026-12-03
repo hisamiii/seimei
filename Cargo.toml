@@ -23,9 +23,10 @@ debug = "line-tables-only"
 opt-level = 1
 debug = false
 
-# Release binaries are what `seimei update` installs: small and whole-program optimized.
+# Release binaries are what `seimei update` installs: compact and whole-program optimized for a small resident footprint.
 # Panics still unwind: tokio catches a panicking task or request handler and the server lives on, where abort would end every running shikigami.
 [profile.release]
 opt-level = "s"
 strip = true
-lto = "thin"
+lto = true
+codegen-units = 1
