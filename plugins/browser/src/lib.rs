@@ -22,6 +22,7 @@ use seimei_core::util::{as_text, b64_decode, flag, now, truthy};
 const READ_LIMIT: i64 = 20000;
 /// A read is kept this long so paging through a page does not reload it.
 const READ_KEEP: f64 = 120.0;
+const READ_CAP: usize = 4;
 
 /// Starts the agent browser (and the agent display it runs in) unless it runs, for the link at the given socket.
 pub type Starter = Box<dyn Fn(PathBuf) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send>> + Send + Sync>;
@@ -38,7 +39,7 @@ pub struct Browser {
     conn: AtomicU64,
     /// The user's tabs they let seimei act in, with the site (scheme://host) the OK holds for.
     approved: Mutex<HashMap<i64, String>>,
-    reads: tokio::sync::Mutex<HashMap<i64, (f64, Value)>>,
+    reads: tokio::sync::Mutex<HashMap<i64, (f64, Arc<Value>)>>,
     /// The browser's name from the extension ("Firefox", "Brave"), asked for once it is needed.
     name: Mutex<Option<String>>,
     /// Where tab screenshots go: the desktop's shot folder.
@@ -87,9 +88,27 @@ pub fn tabs_text(r: &Value) -> String {
 
 /// browser_read's text: a part of the page, with where it is and where to go on.
 pub fn read_text(tab: &Value, off: i64, limit: i64, r: &Value) -> String {
-    let text: Vec<char> = r["text"].as_str().unwrap_or("").chars().collect();
-    let len = text.len() as i64;
-    let part: String = text[off.min(len) as usize..(off + limit).min(len) as usize].iter().collect();
+    let raw = r["text"].as_str().unwrap_or("");
+    let off_u = off.max(0) as usize;
+    let end_u = off_u.saturating_add(limit.max(0) as usize);
+    let mut len = 0usize;
+    let mut byte_start = raw.len();
+    let mut byte_end = raw.len();
+    let mut part_chars = 0usize;
+    for (idx, _) in raw.char_indices() {
+        if len == off_u {
+            byte_start = idx;
+        }
+        if len == end_u {
+            byte_end = idx;
+        }
+        if len >= off_u && len < end_u {
+            part_chars += 1;
+        }
+        len += 1;
+    }
+    let part = if byte_start < byte_end { &raw[byte_start..byte_end] } else { "" };
+    let len = len as i64;
     let more = off + limit < len;
     let s = |k: &str| r.get(k).map_or(String::new(), as_text);
     let mut out = format!(
@@ -98,14 +117,14 @@ pub fn read_text(tab: &Value, off: i64, limit: i64, r: &Value) -> String {
         as_text(tab),
         s("title"),
         s("url"),
-        off + part.chars().count() as i64,
+        off + part_chars as i64,
         if truthy(&r["truncated"]) { " (page cut at 1M)" } else { "" },
         if more { format!("; continue with offset {}", off + limit) } else { String::new() },
     );
     if truthy(&r["selection"]) && off == 0 {
         out += &format!("[Selected: {}]\n", as_text(&r["selection"]));
     }
-    out + &part
+    out + part
 }
 
 /// The site a URL belongs to: scheme://host[:port].
@@ -459,7 +478,7 @@ impl Browser {
     }
 
     /// The page text: a fresh read for the first part, the kept one while paging on.
-    async fn read(&self, tab: i64, fresh: bool, elements: bool) -> Result<Value, String> {
+    async fn read(&self, tab: i64, fresh: bool, elements: bool) -> Result<Arc<Value>, String> {
         let mut reads = self.reads.lock().await;
         let t = now();
         reads.retain(|_, (at, _)| t - *at < READ_KEEP);
@@ -478,9 +497,19 @@ impl Browser {
                     ));
                 }
             };
-            reads.insert(tab, (t, r));
+            reads.insert(tab, (t, Arc::new(r)));
+            while reads.len() > READ_CAP {
+                let Some(oldest) = reads
+                    .iter()
+                    .min_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b))
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                reads.remove(&oldest);
+            }
         }
-        Ok(reads[&tab].1.clone())
+        Ok(Arc::clone(&reads[&tab].1))
     }
 
     async fn close(&self, a: &Value, session: &dyn Session) -> Result<Value, String> {
@@ -519,6 +548,8 @@ impl Browser {
         }
         let n = self.link.call("close", 30, json!({"tabs": ids})).await?;
         self.opened.lock().unwrap().retain(|i| !ids.contains(i));
+        self.approved.lock().unwrap().retain(|i, _| !ids.contains(i));
+        self.reads.lock().await.retain(|i, _| !ids.contains(i));
         let n = n.as_i64().unwrap_or(0);
         Ok(text(&format!("Closed {n} tab{}.", if n == 1 { "" } else { "s" }), false))
     }

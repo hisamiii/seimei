@@ -3,7 +3,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -276,38 +275,6 @@ pub(crate) fn scan_proc_fds<T>(
         inspect(pid, links, &mut out);
     }
     out
-}
-
-/// Read parsed JSON lines from the last `tail` bytes of `path`, skipping split or incomplete lines.
-pub(crate) fn read_jsonl_tail(path: &Path, tail: u64) -> Result<Vec<Value>, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let len = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
-    let partial = len > tail;
-    if partial {
-        file.seek(SeekFrom::Start(len - tail)).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
-    if partial {
-        let _ = reader.read_until(b'\n', &mut buf);
-    }
-    let mut out = vec![];
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(t) {
-            out.push(v);
-        }
-    }
-    Ok(out)
 }
 
 /// Format an external session's brief (`{line, ask, doing}`) from its last assistant text and open calls.
@@ -898,6 +865,13 @@ pub fn screen_ask(rec: &Value, pid: i64) -> Option<Value> {
 /// Read the screen fresh next time: the cached question may predate a new one.
 pub fn forget_screen(pid: i64) {
     SCREEN_ASKS.lock().unwrap().remove(&pid);
+}
+
+/// Drop cached screen prompts when idle so closed sessions do not stay in RAM.
+pub fn evict_idle() {
+    let mut asks = SCREEN_ASKS.lock().unwrap();
+    asks.clear();
+    asks.shrink_to_fit();
 }
 
 /// Whether the user's list leaves a session out: seimei's own and parked terminals.

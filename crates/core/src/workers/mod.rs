@@ -2125,11 +2125,30 @@ impl Pool {
     }
 
     /// Auto-archiving needs no event: tell the pages when a shikigami's 12 hours or a thread's 24 run out.
+    /// Also drops in-memory log caches on ended or auto-archived workers and threads so long uptimes stay lean.
     pub async fn sweep(self: Arc<Self>) {
         loop {
-            let mut hidden: HashSet<String> =
-                self.all().iter().filter(|w| self.archive.worker(&w.rec())).map(|w| w.id.clone()).collect();
-            hidden.extend(self.threads().iter().filter(|w| self.archive.thread(&w.rec())).map(|w| w.id.clone()));
+            let mut hidden: HashSet<String> = HashSet::new();
+            for w in self.all() {
+                let rec = w.rec();
+                let archived = self.archive.worker(&rec);
+                if archived {
+                    hidden.insert(w.id.clone());
+                }
+                if archived || crate::archive::ENDED.contains(&rec.state.as_str()) {
+                    w.log.set_cache(0);
+                }
+            }
+            for w in self.threads() {
+                let rec = w.rec();
+                let archived = self.archive.thread(&rec);
+                if archived {
+                    hidden.insert(w.id.clone());
+                }
+                if archived || crate::archive::ENDED.contains(&rec.state.as_str()) {
+                    w.log.set_cache(0);
+                }
+            }
             let changed = {
                 let mut h = self.hidden.lock().unwrap();
                 let changed = *h != hidden;
@@ -2160,7 +2179,7 @@ impl Pool {
             let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
             let s = spend.get(&rec.session_id);
-            let mut m = metrics::worker(&rec, &log, evs, s, at);
+            let mut m = metrics::worker_evs(&rec, &log, evs, s, at);
             m["harness"] = json!(self.harness_key(rec.harness.as_deref()));
             out.push(m);
         }
@@ -2179,7 +2198,7 @@ impl Pool {
             }
             let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
-            let m = metrics::worker(&rec, &log, evs, None, at);
+            let m = metrics::worker_evs(&rec, &log, evs, None, at);
             out.insert(
                 rec.session_id,
                 crate::usage::SessionMeta {
@@ -2207,7 +2226,7 @@ impl Pool {
             }
             let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
-            let m = metrics::worker(&rec, &log, evs, None, at);
+            let m = metrics::worker_evs(&rec, &log, evs, None, at);
             out.insert(
                 rec.session_id,
                 crate::usage::SessionMeta {

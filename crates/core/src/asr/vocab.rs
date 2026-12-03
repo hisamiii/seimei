@@ -100,33 +100,73 @@ pub fn words(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// English: the dictionaries in `dir`, loaded once.
+/// English: the dictionaries in `dir`, stored in one sorted flat byte buffer to avoid per-word heap allocations.
 /// Empty when they are missing (then no word counts as English, so callers skip the rare-word sources: see `Dict::ready`).
 pub struct Dict {
-    words: HashSet<String>,
+    data: Vec<u8>,
+    /// Start byte offset of each word in `data`, with a final sentinel equal to `data.len()`.
+    offs: Vec<u32>,
 }
 
 impl Dict {
+    fn from_words(mut list: Vec<String>) -> Dict {
+        list.retain(|w| !w.is_empty());
+        list.sort_unstable();
+        list.dedup();
+        let total: usize = list.iter().map(String::len).sum();
+        let mut data = Vec::with_capacity(total);
+        let mut offs = Vec::with_capacity(list.len() + 1);
+        for w in list {
+            offs.push(data.len() as u32);
+            data.extend_from_slice(w.as_bytes());
+        }
+        offs.push(data.len() as u32);
+        Dict { data, offs }
+    }
+
     pub fn load(dir: &Path) -> Dict {
-        let mut words = HashSet::new();
+        let mut list = Vec::new();
         for (name, _) in DICS {
             if let Ok(text) = std::fs::read(dir.join(name)) {
                 for line in String::from_utf8_lossy(&text).lines() {
-                    words.insert(line.split('/').next().unwrap_or("").trim().to_lowercase());
+                    let w = line.split('/').next().unwrap_or("").trim();
+                    if !w.is_empty() {
+                        list.push(w.to_lowercase());
+                    }
                 }
             }
         }
-        words.remove("");
-        Dict { words }
+        Dict::from_words(list)
+    }
+
+    fn contains(&self, word: &str) -> bool {
+        let count = self.offs.len().saturating_sub(1);
+        if count == 0 {
+            return false;
+        }
+        let target = word.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let a = self.offs[mid] as usize;
+            let b = self.offs[mid + 1] as usize;
+            match self.data[a..b].cmp(target) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
     }
 
     pub fn ready(&self) -> bool {
-        self.words.len() > 1000
+        self.offs.len().saturating_sub(1) > 1000
     }
 
     pub fn english(&self, word: &str) -> bool {
         let w = word.to_lowercase();
-        if self.words.contains(&w) {
+        if self.contains(&w) {
             return true;
         }
         let parts: Vec<&str> = w.split(['.', '+', '-']).collect();
@@ -138,8 +178,8 @@ impl Dict {
                 let stem = format!("{}{rep}", &w[..w.len() - suf.len()]);
                 let b = stem.as_bytes();
                 // stopped, bigger
-                if self.words.contains(&stem)
-                    || (b.len() > 3 && b[b.len() - 1] == b[b.len() - 2] && self.words.contains(&stem[..stem.len() - 1]))
+                if self.contains(&stem)
+                    || (b.len() > 3 && b[b.len() - 1] == b[b.len() - 2] && self.contains(&stem[..stem.len() - 1]))
                 {
                     return true;
                 }
@@ -393,10 +433,10 @@ mod tests {
     use super::*;
 
     fn dict() -> Dict {
-        let mut words: HashSet<String> =
+        let mut words: Vec<String> =
             "the check whether on still holds build stop run quick brown fox".split(' ').map(String::from).collect();
         words.extend((0..1100).map(|i| format!("filler{i}")));
-        Dict { words }
+        Dict::from_words(words)
     }
 
     #[test]

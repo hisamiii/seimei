@@ -693,6 +693,7 @@ function addFiles(list) {
       if (!r.ok || !body?.id) throw new Error(body?.error || 'upload failed');
       a.id = body.id;
     }).catch((e) => {
+      if (a.url) URL.revokeObjectURL(a.url);
       const idx = p.files.indexOf(a);
       if (idx >= 0) p.files.splice(idx, 1);
       if (P === p) note(`Couldn't upload ${a.name}: ${e.message}`);
@@ -806,6 +807,7 @@ async function submit(e) {
   const ids = files.filter((a) => a.id).map((a) => a.id);
   const p = P;
   if (!text && !ids.length) {
+    files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
     if (sent) unpend(sent);
     if (P === p) {
       note("Couldn't upload the attached file");
@@ -823,10 +825,17 @@ async function submit(e) {
     if (sent) unpend(sent);
     if (P === p) {
       if (!P.input.value) P.input.value = text;
-      P.files.unshift(...files.filter((a) => a.id));
+      const kept = [];
+      for (const a of files) {
+        if (a.id) kept.push(a);
+        else if (a.url) URL.revokeObjectURL(a.url);
+      }
+      P.files.unshift(...kept);
       tray();
       autosize();
       note(r.error);
+    } else {
+      files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
     }
     return;
   }
@@ -961,6 +970,21 @@ function add(events, reset = false) {
     if (fresh.length) {
       P.empty?.remove();
       P.raw = P.raw.concat(fresh).slice(-KEEP_PAGE);
+      if (P.byId.size > KEEP_PAGE + 60) {
+        const keepIds = new Set(P.raw.filter((e) => e.id != null).map((e) => String(e.id)));
+        for (const k of P.byId.keys()) if (!keepIds.has(k)) P.byId.delete(k);
+      }
+      if (P.pinned && P.thread.childElementCount > KEEP_PAGE + 60) {
+        const keep = P.raw;
+        resetTimeline();
+        for (const ev of keep) {
+          if (ev.id != null) P.byId.set(String(ev.id), ev);
+          if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
+          P.renderer.add(ev);
+        }
+        if (keep.length) P.empty?.remove();
+        P.raw = keep;
+      }
     }
   }
   for (const ev of fresh) {
@@ -1410,7 +1434,10 @@ function build(kind, id, row) {
   banner.hidden = true;
   sp.replaceChildren(bar, banner, main, foot);
 
-  if (P) clearStopping(P);
+  if (P) {
+    clearStopping(P);
+    P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+  }
   P?.grow?.disconnect();
   P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, pending: [],
@@ -1579,7 +1606,10 @@ export function closePage() {
   again = false;
   clearTimeout(seenTimer);
   closeSheet(true);
-  if (P) clearStopping(P);
+  if (P) {
+    clearStopping(P);
+    P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+  }
   P?.grow?.disconnect();
   P?.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   P = null;

@@ -44,23 +44,34 @@ fn from_server(conn: Arc<Mutex<Option<UnixStream>>>, out: Arc<Mutex<std::io::Std
     }
 }
 
+const MAX_FRAME: usize = 64 << 20;
+
 pub fn run() {
     let conn = Arc::new(Mutex::new(None::<UnixStream>));
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let (c, o) = (conn.clone(), out.clone());
     std::thread::spawn(move || from_server(c, o));
     let mut stdin = std::io::stdin().lock();
+    let mut body = Vec::new();
     loop {
         let mut head = [0u8; 4];
         if stdin.read_exact(&mut head).is_err() {
             return;
         }
-        let mut body = vec![0u8; u32::from_ne_bytes(head) as usize];
+        let len = u32::from_ne_bytes(head) as usize;
+        if len > MAX_FRAME {
+            return;
+        }
+        body.resize(len, 0);
         if stdin.read_exact(&mut body).is_err() {
             return;
         }
         // One line per message: serde_json never writes a raw newline.
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else { continue };
+        let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+        if body.capacity() > 256 * 1024 {
+            body = Vec::new();
+        }
+        let Ok(v) = parsed else { continue };
         let line = format!("{v}\n");
         // Messages while seimei is away are dropped; the extension asks again.
         if let Some(s) = conn.lock().unwrap().as_mut() {

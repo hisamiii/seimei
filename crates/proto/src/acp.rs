@@ -558,6 +558,7 @@ impl Pool {
             }
             let (proc, rpc, router, state, init) = spawn_and_init(&opts).await?;
             if !supports_multiplex(&init, &opts) {
+                self.inner.forget(&key, &slot);
                 drop(cur);
                 let pid = proc.pid();
                 if let Some(pid) = pid {
@@ -1206,6 +1207,9 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Ar
                     }
                 }
             }
+        }
+        if buf.capacity() > 256 * 1024 {
+            buf = Vec::new();
         }
     }
     // Mark the process dead before notifying sessions so an immediate reconnect spawns a fresh process.

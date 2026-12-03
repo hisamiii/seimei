@@ -95,10 +95,17 @@ async function start() {
       pending: new Float32Array(0), sources: new Set(), until: 0, muted: false, state: 'connecting',
       levels: Array(BARS).fill(0), mic: 0, heard: 0, lock: null,
       // What was scheduled to play, as [start, end, dBFS], for the echo check.
-      played: [], stats: { played: 0, chunks: 0, barges: 0, cut: 0, flushes: 0, gated: 0 }, held: [],
+      played: [], stats: { played: 0, chunks: 0, barges: 0, cut: 0, flushes: 0, gated: 0 }, held: [], resuming: false,
     };
     // A phone may suspend the context, at a call or a route change: the next tap brings it back.
-    ctx.onstatechange = () => { if (call === c && ctx.state !== 'running') document.addEventListener('pointerdown', () => ctx.resume().catch(() => {}), { once: true }); };
+    ctx.onstatechange = () => {
+      if (call !== c || ctx.state === 'running' || c.resuming) return;
+      c.resuming = true;
+      document.addEventListener('pointerdown', () => {
+        c.resuming = false;
+        if (call === c) ctx.resume().catch(() => {});
+      }, { once: true });
+    };
     call = c;
     if (player) {
       // The self-test: a stream that will not play, or whose playhead stands still, gives way to Web Audio.
@@ -188,6 +195,7 @@ function play(c, data, beep = false) {
     c.until = b;
     c.heard = level(f);
     c.played.push([a, b, frameDb(f)]);
+    prunePlayed(c);
     c.stats.played += b - a;
     c.stats.chunks++;
     return;
@@ -203,16 +211,22 @@ function play(c, data, beep = false) {
   c.until = at + buf.duration;
   c.heard = level(f);
   c.played.push([at, c.until, frameDb(f)]);
+  prunePlayed(c);
   c.stats.played += buf.duration;
   c.stats.chunks++;
   c.sources.add(node);
   node.onended = () => c.sources.delete(node);
 }
 
+function prunePlayed(c) {
+  const cutAt = clock(c) - ECHO_S;
+  while (c.played.length && c.played[0][1] < cutAt) c.played.shift();
+}
+
 // The loudest sound that played lately, in dBFS, or null when nothing did.
 function playLevel(c) {
+  prunePlayed(c);
   const now = clock(c);
-  while (c.played.length && c.played[0][1] < now - ECHO_S) c.played.shift();
   let db = null;
   for (const [a, , d] of c.played) if (a <= now) db = Math.max(db ?? -Infinity, d);
   return db;
@@ -303,7 +317,11 @@ function hangUp(why) {
   c.ctx.close();
   if (c.sink.ctx && c.sink.ctx !== c.ctx) c.sink.ctx.close();
   c.sink.stream?.close();
-  c.audio?.pause();
+  if (c.audio) {
+    c.audio.pause();
+    c.audio.srcObject = null;
+  }
+  c.played = [];
   c.lock?.release().catch(() => {});
   show(false);
   if (!debug.hidden) shown();
@@ -332,6 +350,7 @@ function shown(c = call) {
 // A beep's outcome, as the browser reports it.
 function note(text) {
   tried.push(text);
+  if (tried.length > 20) tried.shift();
   shown();
   if (call) send(call, { type: 'stats', beep: text });
 }
@@ -358,8 +377,11 @@ function route(c, path) {
   cut(c);
   if (c.sink.ctx && c.sink.ctx !== c.ctx) c.sink.ctx.close();
   c.sink.stream?.close();
-  c.audio?.pause();
-  c.audio = null;
+  if (c.audio) {
+    c.audio.pause();
+    c.audio.srcObject = null;
+    c.audio = null;
+  }
   c.out.disconnect();
   if (path === 'stream') {
     const stream = new Stream(RATE);
@@ -456,7 +478,10 @@ function beep(path) {
     } else node.connect(ctx.destination);
     node.start();
     watch(label, ctx, el && (() => (el.paused ? 'paused' : 'playing')));
-    setTimeout(() => { el?.pause(); ctx.close(); }, 1500);
+    setTimeout(() => {
+      if (el) { el.pause(); el.srcObject = null; }
+      ctx.close();
+    }, 1500);
   } catch (e) {
     note(`${label}: threw ${why(e)}`);
   }

@@ -280,8 +280,8 @@ fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 fn load_cache(path: &Path) -> Option<CacheFile> {
-    let bytes = std::fs::read(path).ok()?;
-    let cache: CacheFile = serde_json::from_slice(&bytes).ok()?;
+    let file = File::open(path).ok()?;
+    let cache: CacheFile = serde_json::from_reader(BufReader::new(file)).ok()?;
     (cache.version == CACHE_VERSION).then_some(cache)
 }
 
@@ -293,11 +293,13 @@ fn save_cache(path: &Path, files: &HashMap<PathBuf, Entry>) {
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.tmp.{}.{n}", std::process::id()));
     let cache = CacheFileRef { version: CACHE_VERSION, files };
-    let Ok(buf) = serde_json::to_vec(&cache) else { return };
     let wrote = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(&buf)?;
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        serde_json::to_writer(&mut w, &cache).map_err(std::io::Error::other)?;
+        w.flush()?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;

@@ -50,7 +50,7 @@ struct Hit {
     id: Value,
     kind: String,
     lane: String,
-    text: String,
+    parts: Vec<String>,
     who: Option<Value>,
 }
 
@@ -100,15 +100,34 @@ fn matches_all(text: &str, words: &[String], all_ascii: bool) -> bool {
 }
 
 /// Streams each log from disk, prefiltering raw bytes before JSON parsing, and returns up to `limit` hits newest first.
+/// Keeps only the newest `limit` hits (plus timestamp ties at the boundary) in memory so common queries never buffer whole logs.
 pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, limit: usize) -> (Vec<Value>, bool) {
     let words = words(query);
-    if words.is_empty() {
+    if words.is_empty() || limit == 0 {
         return (vec![], false);
     }
     let all_ascii = words.iter().all(|w| w.is_ascii());
     // Plain ASCII words must appear case-insensitively in the raw JSON unless the line uses `\u` escapes.
     let raw_words: Vec<&[u8]> = words.iter().filter(|w| is_plain_ascii(w)).map(String::as_bytes).collect();
-    let mut found: Vec<Hit> = vec![];
+    // Bounded top-K buffer sorted newest-first once trimmed; `floor_t` is the oldest timestamp that can still make the page.
+    let mut found: Vec<Hit> = Vec::with_capacity(limit.min(256) * 2);
+    let mut floor_t: Option<f64> = None;
+    let mut more = false;
+    let trim_at = limit.saturating_mul(4).max(128);
+    let compact = |found: &mut Vec<Hit>, floor_t: &mut Option<f64>, more: &mut bool| {
+        found.sort_by(|a, b| b.t.total_cmp(&a.t));
+        if found.len() > limit {
+            let mut end = limit;
+            while end > 0 && end < found.len() && found[end].t == found[end - 1].t {
+                end += 1;
+            }
+            if end < found.len() {
+                *more = true;
+                found.truncate(end);
+            }
+            *floor_t = found.last().map(|h| h.t);
+        }
+    };
     for (s_idx, src) in sources.iter().enumerate() {
         src.log.for_each_line(|line| {
             if !raw_words.is_empty() && memchr::memmem::find(line, b"\\u").is_none() {
@@ -122,19 +141,30 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
             if before.is_some_and(|b| row.t >= b) {
                 return;
             }
+            if more && floor_t.is_some_and(|ft| row.t < ft) {
+                return;
+            }
             let Some(kind) = row.kind.filter(|k| KINDS.contains(&k.as_str())) else { return };
             let text = if kind == "image" || kind == "file" { row.caption } else { row.text };
             let Some(text) = text.filter(|s| !s.is_empty()) else { return };
             if matches_all(&text, &words, all_ascii) {
+                if floor_t.is_some_and(|ft| row.t < ft) {
+                    more = true;
+                    return;
+                }
+                let snippet = parts(&text, &words);
                 found.push(Hit {
                     t: row.t,
                     source: s_idx,
                     id: row.id.unwrap_or(Value::Null),
                     kind,
                     lane: row.lane.unwrap_or_else(|| "c".into()),
-                    text,
+                    parts: snippet,
                     who: row.who,
                 });
+                if found.len() >= trim_at {
+                    compact(&mut found, &mut floor_t, &mut more);
+                }
             }
         });
     }
@@ -144,21 +174,21 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
     while end > 0 && end < found.len() && found[end].t == found[end - 1].t {
         end += 1;
     }
-    let more = end < found.len();
+    let has_more = more || end < found.len();
     let hits = found
         .into_iter()
         .take(end)
         .map(|h| {
             let src = &sources[h.source];
             let mut hit = json!({"in": src.kind, "log": src.id, "name": src.name, "id": h.id, "t": h.t,
-                "type": h.kind, "lane": h.lane, "parts": parts(&h.text, &words)});
+                "type": h.kind, "lane": h.lane, "parts": h.parts});
             if h.kind == "voice" {
                 hit["who"] = h.who.unwrap_or(Value::Null);
             }
             hit
         })
         .collect();
-    (hits, more)
+    (hits, has_more)
 }
 
 /// Up to `limit` hits from before time `before` (from the newest when None), newest first, and whether older ones are left.
