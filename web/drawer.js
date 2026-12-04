@@ -110,12 +110,19 @@ function miniTile(x) {
 }
 
 // The agents the user last heard from: what asks and works first, then the newest.
+let recentWorkers = null;
+let recentSessions = null;
+let recentCache = [];
 function recentAgents() {
+  if (recentWorkers === S.workers && recentSessions === S.sessions) return recentCache;
+  recentWorkers = S.workers;
+  recentSessions = S.sessions;
   // One given to the user (released) is with their sessions now.
   const items = [...S.workers.filter((w) => w.state !== 'released').map(fromWorker), ...S.sessions.map(fromSession)]
     .filter((x) => !x.archived);
   const rank = { ask: 0, work: 1 };
-  return items.sort((a, b) => (rank[a.state] ?? 2) - (rank[b.state] ?? 2) || b.since - a.since).slice(0, RECENT.agents);
+  recentCache = items.sort((a, b) => (rank[a.state] ?? 2) - (rank[b.state] ?? 2) || b.since - a.since).slice(0, RECENT.agents);
+  return recentCache;
 }
 
 // Persistent drawer nodes so SSE ticks patch in place without dropping focus or restarting animations.
@@ -392,21 +399,15 @@ function takes(el, right) {
   return false;
 }
 
-document.addEventListener('touchstart', (e) => {
+// Attach the non-passive touchmove listener only while a swipe candidate is active so vertical scrolls stay on the compositor.
+function endSwipe() {
   swipe = null;
-  if (isRail() || e.touches.length !== 1) return;
-  const open = drawerOpen();
-  if (!open && (pageOpen() || sheetOpen())) return;
-  const p = e.touches[0];
-  swipe = { x: p.clientX, y: p.clientY, t: e.timeStamp, el: e.target, open, ours: false };
-}, { passive: true });
-// Not passive: once the swipe is the drawer's, the page under it does not scroll.
-document.addEventListener('touchmove', (e) => {
-  if (!swipe) return;
-  if (e.touches.length !== 1) {
-    swipe = null;
-    return;
-  }
+  document.removeEventListener('touchmove', onSwipeMove);
+}
+
+function onSwipeMove(e) {
+  if (!swipe) return endSwipe();
+  if (e.touches.length !== 1) return endSwipe();
   const p = e.touches[0];
   const dx = p.clientX - swipe.x, dy = p.clientY - swipe.y;
   if (!swipe.ours) {
@@ -414,19 +415,28 @@ document.addEventListener('touchmove', (e) => {
     const right = dx > 0;
     // A held finger is a long press (picking text, a message's menu), not a swipe.
     if (Math.abs(dx) <= Math.abs(dy) || right === swipe.open || e.timeStamp - swipe.t > HOLD || (!swipe.open && takes(swipe.el, right))) {
-      swipe = null;
-      return;
+      return endSwipe();
     }
     swipe.ours = true;
   }
   if (e.cancelable) e.preventDefault();
   if (!swipe.open && dx > COMMIT) {
-    swipe = null;
+    endSwipe();
     openDrawer();
   } else if (swipe.open && dx < -COMMIT) {
-    swipe = null;
+    endSwipe();
     closeDrawer();
   }
-}, { passive: false });
-document.addEventListener('touchend', () => { swipe = null; }, { passive: true });
-document.addEventListener('touchcancel', () => { swipe = null; }, { passive: true });
+}
+
+document.addEventListener('touchstart', (e) => {
+  endSwipe();
+  if (isRail() || e.touches.length !== 1) return;
+  const open = drawerOpen();
+  if (!open && (pageOpen() || sheetOpen())) return;
+  const p = e.touches[0];
+  swipe = { x: p.clientX, y: p.clientY, t: e.timeStamp, el: e.target, open, ours: false };
+  document.addEventListener('touchmove', onSwipeMove, { passive: false });
+}, { passive: true });
+document.addEventListener('touchend', endSwipe, { passive: true });
+document.addEventListener('touchcancel', endSwipe, { passive: true });

@@ -36,8 +36,10 @@ const STREAM_CHECK_MS = 2000;
 // What the last beeps did, newest last: the panel shows them, with the browser's error when it would not play.
 const tried = [];
 const LABEL = { connecting: 'Connecting…', listening: 'Listening', speaking: 'Speaking', reconnecting: 'Reconnecting…' };
+const SILENCE_FRAME = new Int16Array(FRAME);
 let call = null;
 let starting = false;
+let tickTimer = 0;
 
 for (let i = 0; i < BARS; i++) lvl.append(document.createElement('i'));
 
@@ -93,7 +95,7 @@ async function start() {
       sink: player ? { stream: player, path: 'stream' } : { ctx, out, path: 'page' }, got: 0, peak: -Infinity, beeps: 0, fallback: '',
       ctx, stream, ws, src, proc, out, t0: performance.now(), since: Date.now() / 1000, saying: '', down: new Down(ctx.sampleRate), barge: new Barge(BARGE, learned()),
       pending: new Float32Array(0), sources: new Set(), until: 0, muted: false, state: 'connecting',
-      levels: Array(BARS).fill(0), mic: 0, heard: 0, lock: null,
+      levels: Array(BARS).fill(0), mic: 0, heard: 0, lock: null, lastSec: -1,
       // What was scheduled to play, as [start, end, dBFS], for the echo check.
       played: [], stats: { played: 0, chunks: 0, barges: 0, cut: 0, flushes: 0, gated: 0 }, held: [],
     };
@@ -127,7 +129,10 @@ async function start() {
       }
       hangUp(c.state === 'connecting' ? "Couldn't start the call" : '');
     };
-    navigator.wakeLock?.request('screen').then((l) => { c.lock = l; }).catch(() => {});
+    navigator.wakeLock?.request('screen').then((l) => {
+      if (call === c) c.lock = l;
+      else l.release().catch(() => {});
+    }).catch(() => {});
     mute.classList.remove('on');
     show(true);
     label(c);
@@ -164,7 +169,7 @@ function up(c, x) {
       // Gated: the frame waits in case it starts a barge, and silence goes up in its place.
       c.held = [...c.held, toPcm16(f)].slice(-GATE_KEEP);
       c.stats.gated += FRAME / RATE;
-      upFrame(c, new Int16Array(FRAME));
+      upFrame(c, SILENCE_FRAME);
     } else {
       c.held = [];
       upFrame(c, toPcm16(f));
@@ -271,26 +276,47 @@ function label(c) {
 }
 
 function tick() {
+  tickTimer = 0;
   const c = call;
   if (!c) return;
-  const playing = clock(c) < c.until;
-  if (!debug.hidden) shown(c);
-  if (performance.now() - (c.statsAt || c.t0) > STATS_MS) {
-    c.statsAt = performance.now();
+  const now = performance.now();
+  if (now - (c.statsAt || c.t0) > STATS_MS) {
+    c.statsAt = now;
     stats(c);
   }
-  c.levels = [...c.levels.slice(1), c.muted ? 0 : playing && !c.barge.talking() ? c.heard : c.mic];
-  c.levels.forEach((l, i) => { lvl.children[i].style.height = `${4 + 24 * l}px`; });
-  const sec = Math.floor((performance.now() - c.t0) / 1000);
-  time.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  if (document.hidden) {
+    tickTimer = setTimeout(tick, 1000);
+    return;
+  }
+  const playing = clock(c) < c.until;
+  if (!debug.hidden) shown(c);
+  c.levels.shift();
+  c.levels.push(c.muted ? 0 : playing && !c.barge.talking() ? c.heard : c.mic);
+  for (let i = 0; i < BARS; i++) {
+    lvl.children[i].style.transform = `scaleY(${(4 + 24 * c.levels[i]) / 28})`;
+  }
+  const sec = Math.floor((now - c.t0) / 1000);
+  if (sec !== c.lastSec) {
+    c.lastSec = sec;
+    time.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  }
   label(c);
-  setTimeout(tick, 80);
+  tickTimer = setTimeout(tick, 80);
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && call) {
+    clearTimeout(tickTimer);
+    tick();
+  }
+});
 
 function hangUp(why) {
   const c = call;
   if (!c) return;
   call = null;
+  clearTimeout(tickTimer);
+  tickTimer = 0;
   stats(c);
   try { localStorage.setItem(ECHO_KEY, String(c.barge.echo)); } catch {}
   send(c, { type: 'end' });

@@ -114,9 +114,17 @@ export function onTheme(f) {
   listeners.add(f);
 }
 
+let seedFetched = false;
+function fetchServerSeed() {
+  if (seedFetched) return;
+  seedFetched = true;
+  fetch('api/theme').then((r) => (r.ok ? r.json() : null)).then(phone).catch(() => {});
+}
+
 export function set(change) {
   const p = { ...prefs(), ...change };
   save(KEY, p);
+  if (p.theme === 'material-you') fetchServerSeed();
   return apply(p);
 }
 
@@ -128,9 +136,9 @@ export function phone(rec) {
   if (prefs().theme === 'material-you') apply();
 }
 
-// [seed]: also ask the server for the phone's seed (logged in only; the login page uses the kept one).
+// [seed]: ask the server for the phone's seed only when Material You is active.
 export async function init(seed = true) {
   dark.addEventListener('change', () => { if (prefs().mode === 'system') apply(); });
   await apply();
-  if (seed) fetch('api/theme').then((r) => r.ok ? r.json() : null).then(phone).catch(() => {});
+  if (seed && prefs().theme === 'material-you') fetchServerSeed();
 }

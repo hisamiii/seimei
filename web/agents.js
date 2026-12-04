@@ -1,6 +1,6 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
 import { $, S, hooks, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
-import { Renderer, doing as doingPhrase, elapsed } from './chat.js';
+import { Renderer, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { current as themeNow } from './theme.js';
 import { THR, threadDetails, sendSheet, threadSeen } from './threads.js';
@@ -148,16 +148,44 @@ export function fromThread(t) {
 }
 
 // The navigation badge: working agents, and whether anything waits on the user.
+let countWorkers = null;
+let countSessions = null;
+let countCache = { working: 0, asks: 0 };
 export function agentCounts() {
+  if (countWorkers === S.workers && countSessions === S.sessions) return countCache;
+  countWorkers = S.workers;
+  countSessions = S.sessions;
   const items = [...S.workers.map(fromWorker), ...S.sessions.map(fromSession)].filter((x) => !x.archived);
-  return { working: items.filter((x) => x.state === 'work').length, asks: items.filter((x) => x.state === 'ask').length };
+  countCache = { working: items.filter((x) => x.state === 'work').length, asks: items.filter((x) => x.state === 'ask').length };
+  return countCache;
 }
 
 function changed() {
   hooks.chrome();
   if (S.tab === 'agents') renderAgents();
 }
-setInterval(() => { if (!document.hidden && S.tab === 'agents' && !archView && !pageOpen()) renderAgents(); }, 30000);
+
+let agentsTimeTimer = 0;
+export function refreshRelativeTimes(root) {
+  for (const t of root.querySelectorAll('time[data-since]')) {
+    const since = Number(t.dataset.since);
+    if (!since) continue;
+    const text = t.dataset.fmt === 'when' ? when(since) : short(since);
+    if (t.textContent !== text) t.textContent = text;
+  }
+}
+function syncAgentsTimer() {
+  const on = !document.hidden && S.tab === 'agents' && !archView && !pageOpen();
+  if (on && !agentsTimeTimer) {
+    agentsTimeTimer = setInterval(() => {
+      if (document.hidden || S.tab !== 'agents' || archView || pageOpen()) return syncAgentsTimer();
+      refreshRelativeTimes(page);
+    }, 30000);
+  } else if (!on && agentsTimeTimer) {
+    clearInterval(agentsTimeTimer);
+    agentsTimeTimer = 0;
+  }
+}
 
 // ---------- the list ----------
 
@@ -197,6 +225,10 @@ export function row(x, q = '') {
   const top = el('span', 'top');
   top.append(el('b', null, x.name));
   const t = el('time', null, x.state === 'done' ? when(x.since) : short(x.since));
+  if (x.since) {
+    t.dataset.since = String(x.since);
+    t.dataset.fmt = x.state === 'done' ? 'when' : 'short';
+  }
   top.append(t);
   const unread = x.unread || (x.fresh ? 1 : 0);
   if (unread) top.append(el('i', 'nbadge', unread > 99 ? '99+' : String(unread)));
@@ -419,6 +451,7 @@ export function showAgents() {
     archQuery = '';
   }
   renderAgents();
+  syncAgentsTimer();
   allFetch = 0;
   refreshAll();
 }
@@ -911,6 +944,7 @@ const KEEP_PAGE = 400;
 // What a session's timeline holds: a copy of another shape is drawn anew, so bump it when the server shows more of a transcript.
 const SHAPE = 4;
 function resetTimeline() {
+  unobserveClips(P.thread);
   P.thread.replaceChildren();
   P.empty = el('div', 'note', 'Nothing yet');
   P.thread.append(P.empty);
@@ -919,6 +953,7 @@ function resetTimeline() {
   P.raw = [];
   P.last = 0;
   P.thread.append(...P.pending);
+  syncLiveTick();
 }
 
 function add(events, reset = false) {
@@ -979,9 +1014,12 @@ function add(events, reset = false) {
 // One poll at a time: only the latest one draws and schedules the next, so an older answer never moves the offset back.
 let pollTimer = 0;
 let pollRun = 0;
+let pollBackoff = 4000;
 // The poll whose read is on its way, and whether new activity arrived meanwhile: then one more read follows it.
 let reading = 0;
 let again = false;
+const POLL_BUSY_MS = 2500;
+const POLL_IDLE_MS = 15000;
 async function poll(soon = false) {
   if (!P || P.kind !== 'session') return;
   if (reading && reading === pollRun) {
@@ -989,12 +1027,15 @@ async function poll(soon = false) {
     return;
   }
   clearTimeout(pollTimer);
+  pollTimer = 0;
   const p = P;
   const run = ++pollRun;
   if (soon) await new Promise((r) => setTimeout(r, 600));
   if (P !== p || run !== pollRun) return;
   reading = run;
+  let gone = false;
   let r = await getJSON(`api/sessions/${p.id}${p.next != null ? `?from=${p.next}` : ''}`, () => {
+    gone = true;
     p.row = { ...p.row, reach: 'The session has ended', via: null };
   });
   if (P !== p || run !== pollRun) {
@@ -1011,22 +1052,58 @@ async function poll(soon = false) {
   }
   if (reading === run) reading = 0;
   if (P !== p || run !== pollRun) return;
-  if (!document.hidden) pollTimer = setTimeout(poll, 2000);
-  if (!r) return composerState();
+  if (gone) return composerState();
+  if (!r) {
+    if (!document.hidden) {
+      pollTimer = setTimeout(poll, pollBackoff);
+      pollBackoff = Math.min(pollBackoff * 2, 30000);
+    }
+    return composerState();
+  }
+  pollBackoff = 4000;
   p.next = r.next;
   p.row = { ...p.row, ...r.session, reach: r.reach, via: r.via };
   add(r.events, !!r.reset);
   p.renderer.live(r.doing && { ...r.doing, output: r.live?.output });
+  syncLiveTick();
   question(r.ask);
   head();
   if (r.session?.session_id) markSeen(r.session);
   stick();
+  const nextWait = r.session?.status === 'busy' || r.doing ? POLL_BUSY_MS : POLL_IDLE_MS;
+  if (!document.hidden) pollTimer = setTimeout(poll, nextWait);
   if (again) {
     again = false;
     poll();
   }
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshPage(); });
+
+let liveTickTimer = 0;
+function syncLiveTick() {
+  const on = !document.hidden && !!P?.renderer?.liveAct;
+  if (on && !liveTickTimer) {
+    liveTickTimer = setInterval(() => {
+      if (document.hidden || !P?.renderer?.liveAct) return syncLiveTick();
+      P.renderer.tick();
+    }, 1000);
+  } else if (!on && liveTickTimer) {
+    clearInterval(liveTickTimer);
+    liveTickTimer = 0;
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  syncLiveTick();
+  syncAgentsTimer();
+  if (document.hidden) {
+    clearTimeout(pollTimer);
+    pollTimer = 0;
+    return;
+  }
+  if (S.tab === 'agents' && !archView && !pageOpen()) refreshRelativeTimes(page);
+  // If offline, app.js es.onopen will call refreshPage() once the stream reconnects.
+  if (S.online) refreshPage();
+});
 
 // The server saw the session change: read on now rather than at the next poll.
 export function sessionEvent(ev) {
@@ -1034,11 +1111,6 @@ export function sessionEvent(ev) {
   if (reading && reading === pollRun) again = true;
   else poll();
 }
-
-setInterval(() => {
-  if (!P || document.hidden) return;
-  P.renderer.tick();
-}, 1000);
 
 export function sheetEvent(ev) {
   if ((P?.kind !== 'worker' && P?.kind !== 'thread') || P.id !== ev.worker) return;
@@ -1460,7 +1532,7 @@ export async function openPage(kind, id) {
   if (!r && kept && gone) return note('Gone from the server: this is the last copy');
   if (!r) {
     // The copy, or the page being drawn again, keeps polling; the stream's reconnect refreshes a worker's page.
-    if (kind === 'session' && P?.kind === kind && P.id === id) pollTimer = setTimeout(poll, 2000);
+    if (kind === 'session' && P?.kind === kind && P.id === id && !document.hidden) pollTimer = setTimeout(poll, POLL_BUSY_MS);
     return snack(kept ? 'Offline: this is the last copy' : "Couldn't reach the server");
   }
   // Drawn anew when there was no copy; an existing page resets in place so any draft stays intact.
@@ -1472,14 +1544,17 @@ export async function openPage(kind, id) {
   else {
     // A poll still on its way read from the old offset.
     pollRun++;
+    pollBackoff = 4000;
     P.next = r.next;
     add(r.events, !!r.reset);
     P.renderer.live(r.doing && { ...r.doing, output: r.live?.output });
+    syncLiveTick();
     question(r.ask);
     if (r.session.session_id) markSeen(r.session);
     changed();
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(poll, 2000);
+    const nextWait = r.session?.status === 'busy' || r.doing ? POLL_BUSY_MS : POLL_IDLE_MS;
+    if (!document.hidden) pollTimer = setTimeout(poll, nextWait);
   }
   if (!kept) shown(reopen);
   else {
@@ -1506,6 +1581,7 @@ function shown(reopen) {
   }
   sp.hidden = false;
   document.body.classList.add('spage-open');
+  syncAgentsTimer();
   if (!reopen && !history.state?.spage) history.pushState({ spage: true }, '');
   requestAnimationFrame(() => stick(true));
 }
@@ -1549,6 +1625,7 @@ export const pageOpen = () => P !== null;
 export function closePage() {
   openGen++;
   clearTimeout(pollTimer);
+  pollTimer = 0;
   pollRun++;
   reading = 0;
   again = false;
@@ -1556,13 +1633,15 @@ export function closePage() {
   closeSheet(true);
   if (P) clearStopping(P);
   P?.grow?.disconnect();
-  P?.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   P = null;
+  syncLiveTick();
   const done = () => {
     closing = null;
     sp.hidden = true;
+    unobserveClips(sp);
     sp.replaceChildren();
     document.body.classList.remove('spage-open');
+    syncAgentsTimer();
     if (opener?.isConnected) opener.focus({ preventScroll: true });
     opener = null;
   };

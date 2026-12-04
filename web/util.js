@@ -193,14 +193,30 @@ export const toLogin = () => location.reload();
 const KEEP = 'seimei.keep.';
 const PAGES = 20;
 const saves = {};
+const pendingSaves = {};
 export const keep = {
   read(key) {
     try { return JSON.parse(localStorage.getItem(KEEP + key)); } catch { return null; }
   },
   // Written a moment after the last change; a full storage drops the oldest pages first.
-  later(key, data) {
+  later(key, data, delay = 2500) {
     clearTimeout(saves[key]);
-    saves[key] = setTimeout(() => keep.write(key, data()), 1200);
+    pendingSaves[key] = data;
+    saves[key] = setTimeout(() => {
+      delete saves[key];
+      const fn = pendingSaves[key];
+      delete pendingSaves[key];
+      if (fn) keep.write(key, typeof fn === 'function' ? fn() : fn);
+    }, delay);
+  },
+  flush() {
+    for (const key of Object.keys(pendingSaves)) {
+      clearTimeout(saves[key]);
+      delete saves[key];
+      const fn = pendingSaves[key];
+      delete pendingSaves[key];
+      if (fn) keep.write(key, typeof fn === 'function' ? fn() : fn);
+    }
   },
   write(key, data) {
     const index = keep.read('index') || {};

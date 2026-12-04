@@ -27,27 +27,64 @@ export function frameDb(f) {
   return 20 * Math.log10(Math.max(rms, 1 / 32768));
 }
 
+// 0.25 dB histogram bins across [-100, 0] dBFS for O(1) noise-floor percentile lookup without sorting.
+const HIST_BINS = 400;
+const HIST_MIN_DB = -100;
+const HIST_SCALE = 4;
+
 export class Vad {
   constructor(c) {
     this.c = c;
     this.n = 0;
-    this.powers = [];
-    this.history = [];
+    this.powers = new Float64Array(5);
+    this.powerCount = 0;
+    this.powerPos = 0;
+    this.powerSum = 0;
+    this.histCap = Math.max(1, Math.round(10000 / c.frameMs));
+    this.ring = new Uint16Array(this.histCap);
+    this.bins = new Uint16Array(HIST_BINS);
+    this.histLen = 0;
+    this.ringPos = 0;
   }
 
   voice(f, inPhrase) {
     this.n++;
     const db = frameDb(f);
     if (this.n * this.c.frameMs <= this.c.warmupMs) return false;
-    this.powers.push(10 ** (db / 10));
-    if (this.powers.length > 5) this.powers.shift();
-    const level = 10 * Math.log10(this.powers.reduce((a, b) => a + b, 0) / this.powers.length);
+    const p = 10 ** (db / 10);
+    if (this.powerCount < 5) {
+      this.powers[this.powerCount++] = p;
+      this.powerSum += p;
+    } else {
+      this.powerSum += p - this.powers[this.powerPos];
+      this.powers[this.powerPos] = p;
+      this.powerPos = (this.powerPos + 1) % 5;
+    }
+    const level = 10 * Math.log10(Math.max(this.powerSum / this.powerCount, 1e-12));
     // Digital silence (a muted mic) says nothing about the room.
     if (db > -85) {
-      this.history.push(level);
-      if (this.history.length > 10000 / this.c.frameMs) this.history.shift();
+      const bin = Math.max(0, Math.min(HIST_BINS - 1, Math.round((level - HIST_MIN_DB) * HIST_SCALE)));
+      if (this.histLen === this.histCap) {
+        this.bins[this.ring[this.ringPos]]--;
+      } else {
+        this.histLen++;
+      }
+      this.ring[this.ringPos] = bin;
+      this.bins[bin]++;
+      this.ringPos = (this.ringPos + 1) % this.histCap;
     }
-    const noise = this.history.length < 10 ? -60 : [...this.history].sort((a, b) => a - b)[Math.floor(this.history.length / 20)];
+    let noise = -60;
+    if (this.histLen >= 10) {
+      const target = Math.floor(this.histLen / 20);
+      let acc = 0;
+      for (let b = 0; b < HIST_BINS; b++) {
+        acc += this.bins[b];
+        if (acc > target) {
+          noise = HIST_MIN_DB + b / HIST_SCALE;
+          break;
+        }
+      }
+    }
     const margin = this.c.marginDb - (inPhrase ? this.c.holdDb : 0);
     return level > Math.max(noise + margin, this.c.minDb);
   }

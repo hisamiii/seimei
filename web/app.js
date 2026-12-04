@@ -234,6 +234,10 @@ function handle(ev) {
 
 let source = null;
 let retryTimer = 0;
+let retryDelay = 2000;
+let watchdogTimer = 0;
+let hideTimer = 0;
+let tasksStale = false;
 let connGen = 0;
 // Set once the page has its history (or the kept chat): before that, a stream from id 0 would replay the whole log.
 let ready = false;
@@ -241,11 +245,57 @@ let awayTimer = 0;
 let lastSeen = 0;
 const SILENT = 40000;
 const GRACE = 8000;
+const HIDE_SSE_MS = 15000;
+const MAX_RETRY_MS = 60000;
 let quietUntil = 0;
+
+function jitter(ms) {
+  return Math.round(ms * (0.8 + Math.random() * 0.4));
+}
+
+function clearWatchdog() {
+  clearTimeout(watchdogTimer);
+  watchdogTimer = 0;
+}
+
+function resetWatchdog() {
+  clearWatchdog();
+  if (document.hidden || !source) return;
+  watchdogTimer = setTimeout(() => {
+    watchdogTimer = 0;
+    if (document.hidden || !source) return;
+    if (Date.now() - lastSeen >= SILENT) {
+      lost();
+      connect();
+    } else {
+      resetWatchdog();
+    }
+  }, SILENT);
+}
+
+function ensureTasks() {
+  if (!tasksStale) return;
+  tasksStale = false;
+  loadTasks();
+}
+hooks.ensureTasks = ensureTasks;
+
+function suspendStream() {
+  hideTimer = 0;
+  if (!document.hidden || S.onCall || !source) return;
+  connGen++;
+  clearWatchdog();
+  clearTimeout(retryTimer);
+  retryTimer = 0;
+  source.close();
+  source = null;
+  S.online = false;
+}
 
 // A phone pauses a background tab and its stream drops; that is not the server sleeping.
 // Losses while hidden or during a quiet reconnect only count once that reconnect fails.
 function lost() {
+  clearWatchdog();
   if (S.online && !document.hidden && Date.now() > quietUntil) S.awaySince = Date.now();
   S.online = false;
   render();
@@ -253,40 +303,61 @@ function lost() {
   awayTimer = setTimeout(render, 4500);
 }
 
+function scheduleReconnect(gen) {
+  if (gen !== connGen || document.hidden || navigator.onLine === false) return;
+  clearTimeout(retryTimer);
+  const wait = jitter(retryDelay);
+  retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS);
+  retryTimer = setTimeout(connect, wait);
+}
+
 function connect() {
   if (!ready) return;
+  if (document.hidden && !S.onCall) return;
+  if (navigator.onLine === false) {
+    lost();
+    return;
+  }
   clearTimeout(retryTimer);
   retryTimer = 0;
+  clearTimeout(hideTimer);
+  hideTimer = 0;
   const gen = ++connGen;
   source?.close();
   lastSeen = Date.now();
   const es = new EventSource(`api/stream?after=${lastId}`);
   source = es;
+  resetWatchdog();
   es.onopen = () => {
     if (gen !== connGen) return;
-    // The board's changes while away went by on the stream: fetch it whole.
-    loadTasks();
+    retryDelay = 2000;
+    // The board's changes while away went by on the stream: refresh now if visible, else when the Tasks lane opens.
+    tasksStale = true;
+    if (S.tab === 'chat' && S.lane === 'k') ensureTasks();
     refreshPage();
     S.online = true;
     S.awaySince = null;
     lastSeen = Date.now();
+    resetWatchdog();
     render();
   };
   es.onmessage = (e) => {
     if (gen !== connGen) return;
     lastSeen = Date.now();
+    resetWatchdog();
     handle(JSON.parse(e.data));
   };
   es.onerror = () => {
     if (gen !== connGen) return;
     lost();
+    if (document.hidden && !S.onCall) {
+      source?.close();
+      source = null;
+      return;
+    }
     // The browser retries unless the server refused outright, and EventSource cannot see why: ask whether the session is still valid.
     if (es.readyState === EventSource.CLOSED) {
-      const again = () => {
-        if (gen !== connGen) return;
-        clearTimeout(retryTimer);
-        retryTimer = setTimeout(connect, 10000);
-      };
+      const again = () => scheduleReconnect(gen);
       fetch('api/auth/me')
         .then((r) => {
           if (gen !== connGen) return;
@@ -298,19 +369,13 @@ function connect() {
   };
 }
 
-// The server pings every 15 s. A suspended server never closes the connection, so silence is the signal.
-function watchdog() {
-  if (document.hidden) return;
-  if (Date.now() - lastSeen > SILENT) {
-    lost();
-    connect();
-  }
-}
-setInterval(watchdog, 5000);
-
 // Back in front: reconnect quietly, and show the away card only if the server does not answer.
 function resume() {
-  if (S.online && Date.now() - lastSeen < SILENT) return;
+  if (S.online && source && Date.now() - lastSeen < SILENT) {
+    resetWatchdog();
+    return;
+  }
+  retryDelay = 2000;
   const since = Date.now();
   quietUntil = since + GRACE;
   S.awaySince = null;
@@ -318,7 +383,7 @@ function resume() {
   render();
   connect();
   setTimeout(() => {
-    if (!S.online && !S.awaySince) {
+    if (!S.online && !S.awaySince && !document.hidden) {
       S.awaySince = since;
       render();
     }
@@ -329,16 +394,55 @@ syncHidden();
 document.addEventListener('visibilitychange', () => {
   syncHidden();
   // A hidden page is away: this browser's notifications (if on) take over until it shows again.
-  fetch('api/presence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view: document.hidden ? 'hidden' : 'chat' }) }).catch(() => null);
-  if (document.hidden) return;
+  fetch('api/presence', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ view: document.hidden ? 'hidden' : 'chat' }),
+    keepalive: document.hidden,
+  }).catch(() => null);
+  if (document.hidden) {
+    keep.flush();
+    clearWatchdog();
+    clearTimeout(retryTimer);
+    retryTimer = 0;
+    if (!S.onCall && source && !hideTimer) hideTimer = setTimeout(suspendStream, HIDE_SSE_MS);
+    return;
+  }
+  clearTimeout(hideTimer);
+  hideTimer = 0;
   resume();
   navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications()).then((ns) => ns?.forEach((n) => n.close())).catch(() => null);
+});
+window.addEventListener('pagehide', () => keep.flush());
+window.addEventListener('online', () => {
+  if (!document.hidden && ready && !S.online) {
+    retryDelay = 2000;
+    connect();
+  }
 });
 window.addEventListener('pageshow', (e) => { if (e.persisted) resume(); });
 // A tap on a thread's notification while the page is open (sw.js).
 navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.thread) openThread(e.data.thread); });
 // Try now, on the away block: reconnect at once instead of waiting for the next retry.
-$('retry').addEventListener('click', connect);
+$('retry').addEventListener('click', () => { retryDelay = 2000; connect(); });
+
+function waitToRetry(ms) {
+  return new Promise((ok) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('online', onWake);
+      ok();
+    };
+    const onWake = () => { if (!document.hidden && navigator.onLine !== false) finish(); };
+    const t = setTimeout(finish, ms);
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('online', onWake);
+  });
+}
 
 async function start() {
   // The chat as last seen draws at once; the server then sends only what came since (the stream replays it).
@@ -353,10 +457,13 @@ async function start() {
   }
   const url = kept?.length ? 'api/history?limit=0' : 'api/history?limit=200';
   let res = await fetch(url).catch(() => null);
-  // Nothing kept and no history yet (the server asleep, the phone offline): ask again until it comes.
+  // Nothing kept and no history yet (the server asleep, the phone offline): back off until it comes.
+  let startWait = 2000;
   while (!kept?.length && !res?.ok && res?.status !== 401) {
     lost();
-    await new Promise((ok) => setTimeout(ok, 5000));
+    await waitToRetry(document.hidden || navigator.onLine === false ? MAX_RETRY_MS : jitter(startWait));
+    startWait = Math.min(startWait * 2, 30000);
+    if (document.hidden || navigator.onLine === false) continue;
     res = await fetch(url).catch(() => null);
   }
   if (res?.status === 401) return location.reload();

@@ -7,21 +7,28 @@ export const BLOCK = 320;
 
 const RATE_CODE = { 8000: 0x4, 16000: 0x5, 22050: 0x6, 24000: 0x7, 32000: 0x8, 44100: 0x9, 48000: 0xa };
 
+const CRC8_TABLE = new Uint8Array(256);
+const CRC16_TABLE = new Uint16Array(256);
+for (let n = 0; n < 256; n++) {
+  let c8 = n;
+  let c16 = n << 8;
+  for (let i = 0; i < 8; i++) {
+    c8 = c8 & 0x80 ? ((c8 << 1) ^ 0x07) & 0xff : (c8 << 1) & 0xff;
+    c16 = c16 & 0x8000 ? ((c16 << 1) ^ 0x8005) & 0xffff : (c16 << 1) & 0xffff;
+  }
+  CRC8_TABLE[n] = c8;
+  CRC16_TABLE[n] = c16;
+}
+
 function crc8(b) {
   let c = 0;
-  for (const x of b) {
-    c ^= x;
-    for (let i = 0; i < 8; i++) c = c & 0x80 ? ((c << 1) ^ 0x07) & 0xff : (c << 1) & 0xff;
-  }
+  for (let i = 0; i < b.length; i++) c = CRC8_TABLE[c ^ b[i]];
   return c;
 }
 
 function crc16(b) {
   let c = 0;
-  for (const x of b) {
-    c ^= x << 8;
-    for (let i = 0; i < 8; i++) c = c & 0x8000 ? ((c << 1) ^ 0x8005) & 0xffff : (c << 1) & 0xffff;
-  }
+  for (let i = 0; i < b.length; i++) c = ((c << 8) ^ CRC16_TABLE[(c >>> 8) ^ b[i]]) & 0xffff;
   return c;
 }
 

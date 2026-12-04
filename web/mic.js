@@ -57,8 +57,9 @@ async function start() {
     starting = false;
     return;
   }
+  let ctx = null;
   try {
-    const ctx = new AudioContext();
+    ctx = new AudioContext();
     const src = ctx.createMediaStreamSource(stream);
     const an = ctx.createAnalyser();
     an.fftSize = 1024;
@@ -68,7 +69,7 @@ async function start() {
     src.connect(proc);
     proc.connect(ctx.destination);
     const s = {
-      stream, ctx, an, proc, t0: performance.now(), heard: performance.now(), levels: Array(BARS).fill(0),
+      stream, ctx, an, anBuf: new Float32Array(an.fftSize), proc, t0: performance.now(), heard: performance.now(), levels: Array(BARS).fill(0), lastSec: -1,
       rate: ctx.sampleRate, per: Math.round(ctx.sampleRate / 50), carry: new Float32Array(0),
       recording: true, slots: new Map(), next: 0, failed: [],
       // Where the text goes: the cursor when the mic was tapped, then after each phrase.
@@ -84,6 +85,9 @@ async function start() {
     show('rec');
     paint(s);
     tick();
+  } catch {
+    stream.getTracks().forEach((t) => t.stop());
+    ctx?.close().catch(() => {});
   } finally {
     starting = false;
   }
@@ -104,14 +108,26 @@ function frames(s, x) {
 
 function tick() {
   if (!rec) return;
-  const buf = new Float32Array(rec.an.fftSize);
+  if (document.hidden) {
+    setTimeout(tick, 500);
+    return;
+  }
+  const buf = rec.anBuf;
   rec.an.getFloatTimeDomainData(buf);
-  const rms = Math.sqrt(buf.reduce((s, x) => s + x * x, 0) / buf.length);
+  let sum = 0;
+  for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+  const rms = Math.sqrt(sum / buf.length);
   // -60 dBFS is silence, -10 is loud speech
-  rec.levels = [...rec.levels.slice(1), Math.min(1, Math.max(0, (20 * Math.log10(rms + 1e-9) + 60) / 50))];
-  rec.levels.forEach((l, i) => { level.children[i].style.height = `${4 + 26 * l}px`; });
+  rec.levels.shift();
+  rec.levels.push(Math.min(1, Math.max(0, (20 * Math.log10(rms + 1e-9) + 60) / 50)));
+  for (let i = 0; i < BARS; i++) {
+    level.children[i].style.transform = `scaleY(${(4 + 26 * rec.levels[i]) / 30})`;
+  }
   const sec = Math.floor((performance.now() - rec.t0) / 1000);
-  time.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  if (sec !== rec.lastSec) {
+    rec.lastSec = sec;
+    time.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  }
   setTimeout(tick, 80);
 }
 
