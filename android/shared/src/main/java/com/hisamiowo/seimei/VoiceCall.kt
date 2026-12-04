@@ -48,6 +48,8 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
         private set
     var muted by mutableStateOf(false)
         private set
+    /** Whether the waveform levels UI is visible; false skips 12.5 Hz list allocations while unseen. */
+    @Volatile var trackLevels = true
     /** The last levels, 0 to 1, newest last: the user's voice, or the partner's while it plays. */
     var levels by mutableStateOf(List(BARS) { 0f })
         private set
@@ -334,9 +336,12 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
     private fun tick(frames: Int) {
         val p = synchronized(lock) { log.playing(now()) }
         val t = !muted && up.barge.talking()
-        val l = if (muted) 0f else if (p && !t) heard else up.mic
-        levels = levels.drop(1) + l
-        seconds = frames / 50
+        if (trackLevels) {
+            val l = if (muted) 0f else if (p && !t) heard else up.mic
+            levels = levels.drop(1) + l
+        }
+        val sec = frames / 50
+        if (sec != seconds) seconds = sec
         if (t != talking) talking = t
         if (p != playing) playing = p
     }
@@ -361,7 +366,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
                     off = 0
                     waiting = true
                 }
-                var c = if (pend.isEmpty() || waiting) queue.poll(5, TimeUnit.MILLISECONDS) else queue.poll()
+                var c = if (pend.isEmpty() || waiting) queue.poll(15, TimeUnit.MILLISECONDS) else queue.poll()
                 while (c != null) {
                     if (c.gen == g) pend.addLast(c)
                     c = queue.poll()
@@ -412,7 +417,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
                     headTotal = headBase + h
                 }
                 if (full) {
-                    Thread.sleep(5)
+                    Thread.sleep(10)
                 } else if (pend.isEmpty() && g == gen) {
                     val dry = synchronized(trackLock) { head(t) >= partnerEnd }
                     if (dry) {

@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -17,6 +18,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +34,7 @@ import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -341,34 +346,65 @@ private fun Empty(title: String, line: String) {
 
 // ---------- files (api/gallery) ----------
 
+private sealed interface FileRow {
+    data class Day(val label: String, val key: String) : FileRow
+    data class Pics(val names: List<String>, val key: String) : FileRow
+    data class Doc(val item: org.json.JSONObject, val key: String) : FileRow
+}
+
 @Composable
 fun FilesTab(vm: Seimei) {
     var zoom by remember { mutableStateOf<String?>(null) }
-    val scroll = rememberScrollState()
-    LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
+    val list = rememberLazyListState()
+    LaunchedEffect(list) { snapshotFlow { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 }.collect { vm.lifted = it } }
     val items = vm.gallery ?: return
     if (items.isEmpty()) return Empty("No files yet", "Pictures and files from the chat show here")
-    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Each day: its pictures in a grid, then its files
-        for ((_, day) in items.groupBy { dayOf(it.optDouble("t")) }) {
-            Text(dayLabel(day.first().optDouble("t")), Modifier.padding(top = 16.dp, bottom = 4.dp), fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                color = LocalExtra.current.text2)
-            val (images, files) = day.partition { it.str("type") == "image" }
-            for (row in images.chunked(3)) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (it in row) {
-                    val name = it.str("file")
-                    Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(12.dp)).clickable { zoom = name }) {
-                        Picture(vm, name, Modifier.fillMaxSize(), crop = true)
-                    }
+    val rows = remember(items) {
+        buildList {
+            for ((dayKey, day) in items.groupBy { dayOf(it.optDouble("t")) }) {
+                add(FileRow.Day(dayLabel(day.first().optDouble("t")), "day:$dayKey"))
+                val (images, files) = day.partition { it.str("type") == "image" }
+                images.chunked(3).forEachIndexed { idx, row ->
+                    add(FileRow.Pics(row.map { it.str("file") }, "pics:$dayKey:$idx"))
                 }
-                // The last row keeps its tiles at a third
-                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                for (f in files) {
+                    add(FileRow.Doc(f, "doc:${f.str("file")}:${f.optDouble("t")}"))
+                }
             }
-            for (f in files) {
-                Column {
-                    FileChip(vm, FileRef(f.str("file"), f.str("name"), f.optLong("bytes"), f.str("kind")), Modifier.fillMaxWidth(), expired = expired(f.optDouble("t")))
-                    val from = f.str("from")
-                    if (from.isNotEmpty()) Text(from, Modifier.padding(start = 12.dp, top = 2.dp), style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
+        }
+    }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        state = list,
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(rows, key = {
+            when (it) {
+                is FileRow.Day -> it.key
+                is FileRow.Pics -> it.key
+                is FileRow.Doc -> it.key
+            }
+        }) { entry ->
+            when (entry) {
+                is FileRow.Day -> Text(entry.label, Modifier.padding(top = 16.dp, bottom = 4.dp), fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    color = LocalExtra.current.text2)
+                is FileRow.Pics -> Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (name in entry.names) {
+                        Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(12.dp)).clickable { zoom = name }) {
+                            Picture(vm, name, Modifier.fillMaxSize(), crop = true)
+                        }
+                    }
+                    // The last row keeps its tiles at a third
+                    repeat(3 - entry.names.size) { Spacer(Modifier.weight(1f)) }
+                }
+                is FileRow.Doc -> {
+                    val f = entry.item
+                    Column {
+                        FileChip(vm, FileRef(f.str("file"), f.str("name"), f.optLong("bytes"), f.str("kind")), Modifier.fillMaxWidth(), expired = expired(f.optDouble("t")))
+                        val from = f.str("from")
+                        if (from.isNotEmpty()) Text(from, Modifier.padding(start = 12.dp, top = 2.dp), style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
+                    }
                 }
             }
         }
@@ -496,8 +532,8 @@ fun SwipeDrawer(state: SideDrawer, sheet: @Composable () -> Unit, content: @Comp
         var here by remember { mutableStateOf<LayoutCoordinates?>(null) }
         Box(Modifier.fillMaxSize().onGloballyPositioned { here = it }.pointerInput(state, px) { swipes(state, px) { here } }) {
             CompositionLocalProvider(LocalSideDrawer provides state) { content() }
-            val p = state.progress
-            if (p > 0f) {
+            val shown by remember(state) { derivedStateOf { state.progress > 0f } }
+            if (shown) {
                 val scrim = DrawerDefaults.scrimColor
                 Box(Modifier.fillMaxSize().graphicsLayer { alpha = state.progress }.background(scrim)
                     .pointerInput(state) { detectTapGestures { state.close() } }

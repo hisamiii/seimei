@@ -88,12 +88,15 @@ class Page(val kind: String, val id: String) {
     internal var next: Long? = null
     internal var last = 0L
     internal var poll: Job? = null
+    internal var save: Job? = null
     internal val poke = Channel<Unit>(Channel.CONFLATED)
     // Events drawn into chat since it was last drawn anew from raw.
     private var drawn = 0
 
-    fun take(evs: List<JSONObject>, reset: Boolean) {
+    fun take(evs: List<JSONObject>, reset: Boolean): Boolean {
+        if (!reset && evs.isEmpty()) return false
         val fresh = if (reset) evs else Store.fresh(raw, evs)
+        if (!reset && fresh.isEmpty()) return false
         raw = (if (reset) fresh else raw + fresh).takeLast(Store.PAGE_KEEP)
         // The rows stay bounded on a long session: past the cap they are drawn anew from the events raw keeps.
         if (reset || drawn + fresh.size > DRAWN_MAX) {
@@ -107,6 +110,7 @@ class Page(val kind: String, val id: String) {
         for (e in fresh) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
         for (e in fresh) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
         items = chat.items.toList()
+        return true
     }
 }
 
@@ -295,6 +299,37 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
      * A new route, or none: the stream over the old one would hang until its read timeout, so it goes now.
      * On a new route the stream opens again at once, without the backoff's wait.
      */
+    private var inAmbient = false
+    private var draftSave: Job? = null
+    private var deltaFlush: Job? = null
+    private val deltaBuf = StringBuilder()
+    private var capsCheckedAt = 0L
+
+    private val activeInteractive get() = foreground && !inAmbient
+
+    private fun wakePage() {
+        val pg = page ?: return
+        if (pg.kind == "session") {
+            if (pg.poll?.isActive != true) pg.poll = viewModelScope.launch { pollSession(pg) }
+            pg.poke.trySend(Unit)
+        }
+    }
+
+    private fun suspendTransport() {
+        flushDraft()
+        flushDelta()
+        saveChat(now = true)
+        page?.let {
+            it.poll?.cancel()
+            it.poll = null
+            savePage(it, now = true)
+        }
+        stream?.cancel()
+        stream = null
+        api.closeStream()
+        online = false
+    }
+
     private fun reroute(n: Network?) {
         val first = !routed
         routed = true
@@ -303,35 +338,62 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         Log.i("seimei", "route " + (n?.let { transport(cm.getNetworkCapabilities(it)) } ?: "none"))
         if (first) return
         api.dropConnections()
-        if (n != null && foreground && phase == Phase.Ready) connect()
+        if (n != null && activeInteractive && phase == Phase.Ready) connect()
     }
 
     fun onStart() {
         foreground = true
-        Notify.visible = true
+        Notify.visible = !inAmbient
         Notify.clear(getApplication())
-        if (phase == Phase.Ready) connect()
+        if (activeInteractive && phase == Phase.Ready) {
+            connect()
+            wakePage()
+        }
     }
 
     fun onStop() {
         foreground = false
         Notify.visible = false
-        saveChat(now = true)
-        stream?.cancel()
-        stream = null
-        api.closeStream()
-        online = false
+        suspendTransport()
+    }
+
+    /** Entering Ambient/AOD suspends SSE and session polling so the watch radio can sleep while FCM handles urgent pushes. */
+    fun onAmbient(ambient: Boolean) {
+        if (inAmbient == ambient) return
+        inAmbient = ambient
+        if (ambient) {
+            Notify.visible = false
+            suspendTransport()
+        } else if (foreground) {
+            Notify.visible = true
+            Notify.clear(getApplication())
+            if (phase == Phase.Ready) {
+                connect()
+                wakePage()
+            }
+        }
     }
 
     private fun connect() {
+        if (!activeInteractive) return
         stream?.cancel()
         online = false
         stream = viewModelScope.launch {
             var wait = 1000L
             var fresh = false
-            while (isActive) {
+            while (isActive && activeInteractive) {
+                if (routed && network == null) return@launch
                 val ch = Channel<JSONObject>(Channel.UNLIMITED)
-                val reader = launch { for (ev in ch) handle(ev) }
+                val reader = launch {
+                    for (first in ch) {
+                        var dirty = handle(first, deferPublish = true)
+                        while (true) {
+                            val next = ch.tryReceive().getOrNull() ?: break
+                            if (handle(next, deferPublish = true)) dirty = true
+                        }
+                        if (dirty) publish()
+                    }
+                }
                 try {
                     api = Session.login(getApplication(), fresh)
                     fresh = false
@@ -350,11 +412,13 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
                 }
                 ch.close()
                 reader.join()
-                if (!isActive) break
+                if (!isActive || !activeInteractive) break
+                if (routed && network == null) break
                 if (online) wait = 1000L
                 online = false
-                delay(wait)
-                wait = (wait * 2).coerceAtMost(10_000L)
+                val jittered = (wait * (0.8 + Math.random() * 0.4)).toLong()
+                delay(jittered)
+                wait = (wait * 2).coerceAtMost(60_000L)
             }
         }
     }
@@ -398,9 +462,12 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         if (events.isEmpty() || prefs.device == null) return
         chatSave?.cancel()
         chatSave = viewModelScope.launch {
-            if (!now) delay(1500)
-            val data = JSONObject().put("events", Store.tail(events, Store.CHAT_KEEP)).toString()
-            withContext(Dispatchers.IO + NonCancellable) { store.write(Store.CHAT, data) }
+            if (!now) delay(2500)
+            val snap = events.takeLast(Store.CHAT_KEEP)
+            withContext(Dispatchers.IO + NonCancellable) {
+                val data = JSONObject().put("events", Store.tail(snap, Store.CHAT_KEEP)).toString()
+                store.write(Store.CHAT, data)
+            }
         }
     }
 
@@ -424,46 +491,75 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         trail = trailChat.items.toList()
     }
 
-    private fun setState(ev: JSONObject) {
-        busy = ev.optBoolean("busy")
-        if (!busy) live = ""
+    private fun flushDelta() {
+        deltaFlush?.cancel()
+        deltaFlush = null
+        if (deltaBuf.isNotEmpty()) {
+            live += deltaBuf.toString()
+            deltaBuf.setLength(0)
+        }
     }
 
-    private fun handle(ev: JSONObject) {
+    private fun clearLive() {
+        deltaFlush?.cancel()
+        deltaFlush = null
+        deltaBuf.setLength(0)
+        if (live.isNotEmpty()) live = ""
+    }
+
+    private fun setState(ev: JSONObject) {
+        busy = ev.optBoolean("busy")
+        if (!busy) clearLive()
+    }
+
+    private fun handle(ev: JSONObject, deferPublish: Boolean = false): Boolean {
         if (ev === OPEN) {
             online = true
             presence()
             refreshPage()
-            checkAsr()
-            checkVoice()
-            registerPush()
-            return
+            val now = System.currentTimeMillis()
+            if (now - capsCheckedAt > 15 * 60_000L) {
+                capsCheckedAt = now
+                checkAsr()
+                checkVoice()
+                registerPush()
+            }
+            return false
         }
         val type = ev.str("type")
         if (ev.has("id")) {
             val id = ev.getLong("id")
-            if (id <= lastId) return
+            if (id <= lastId) return false
             lastId = id
-            if (type == "assistant") live = ""
+            if (type == "assistant") clearLive()
             if (type == "user" && ev.str("cid").isNotEmpty()) pending.removeAll { it.cid == ev.str("cid") }
             events.add(ev)
             if (events.size > EVENTS_MAX) {
                 // What a restart would show: the events saved for the next start.
                 events = ArrayList(events.takeLast(Store.CHAT_KEEP))
                 rebuild()
+                if (type == "approval_done") Notify.settled(getApplication(), ev.str("aid"))
+                saveChat()
+                return false
             } else {
                 route(ev)
-                publish()
+                if (!deferPublish) publish()
             }
             if (type == "approval_done") Notify.settled(getApplication(), ev.str("aid"))
             saveChat()
-            return
+            return true
         }
         when (type) {
             "state" -> setState(ev)
             "delta" -> {
-                if (live.isEmpty()) liveLane = if (ev.str("lane") == "t") "t" else "c"
-                live += ev.str("text")
+                if (live.isEmpty() && deltaBuf.isEmpty()) liveLane = if (ev.str("lane") == "t") "t" else "c"
+                deltaBuf.append(ev.str("text"))
+                if (deltaFlush == null) {
+                    deltaFlush = viewModelScope.launch {
+                        delay(66)
+                        flushDelta()
+                    }
+                }
             }
             "workers" -> {
                 workers = ev.optJSONArray("list").objects()
@@ -475,6 +571,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
             "s" -> page?.takeIf { it.kind == "session" && it.id == ev.optLong("pid").toString() }?.poke?.trySend(Unit)
             "usage" -> usage = ev
         }
+        return false
     }
 
     private fun takeThreads(l: JSONObject) {
@@ -615,23 +712,41 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-    private fun takeSession(pg: Page, r: JSONObject) {
-        pg.next = r.optLong("next")
-        pg.row = pg.row.merged(r.getJSONObject("session"))
-        pg.ask = r.optJSONObject("ask")
+    private fun takeSession(pg: Page, r: JSONObject): Boolean {
+        var changed = false
+        val next = r.optLong("next")
+        if (pg.next != next) {
+            pg.next = next
+            changed = true
+        }
+        val mergedRow = pg.row.merged(r.getJSONObject("session"))
+        if (mergedRow.toString() != pg.row.toString()) {
+            pg.row = mergedRow
+            changed = true
+        }
+        val ask = r.optJSONObject("ask")
+        if (ask?.toString() != pg.ask?.toString()) pg.ask = ask
         val id = pg.row.str("session_id")
-        if (id.isNotEmpty()) saveSeen(JSONObject(seen.toString()).put(id, pg.row.optDouble("active", 0.0)))
+        val active = pg.row.optDouble("active", 0.0)
+        if (id.isNotEmpty() && seen.optDouble(id, -1.0) != active) {
+            saveSeen(JSONObject(seen.toString()).put(id, active))
+        }
+        return changed
     }
 
     private suspend fun pollSession(pg: Page) {
-        while (true) {
-            withTimeoutOrNull(if (foreground) 2000L else 10_000L) { pg.poke.receive() }
-            if (!foreground) continue
+        while (activeInteractive) {
+            // SSE "s" pokes immediately on activity; this timer is only a low-frequency fallback.
+            val fallbackMs = if (online) 15_000L else 4_000L
+            withTimeoutOrNull(fallbackMs) { pg.poke.receive() }
+            if (!activeInteractive) break
             try {
                 val r = api.get("api/sessions/${pg.id}?from=${pg.next ?: 0}")
-                pg.take(r.getJSONArray("events").objects(), r.optBoolean("reset"))
-                takeSession(pg, r)
-                savePage(pg)
+                val evChanged = pg.take(r.getJSONArray("events").objects(), r.optBoolean("reset"))
+                val metaChanged = takeSession(pg, r)
+                if (evChanged || metaChanged) savePage(pg)
+            } catch (e: HttpError) {
+                if (e.code == 404) return
             } catch (e: IOException) {
             }
         }
@@ -656,14 +771,24 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         val pg = page?.takeIf { it.kind != "session" && it.id == ev.str("worker") } ?: return
         val e = ev.optJSONObject("ev") ?: return
         if (e.has("id") && e.getLong("id") <= pg.last) return
-        pg.take(listOf(e), reset = false)
-        savePage(pg)
+        if (pg.take(listOf(e), reset = false)) savePage(pg)
     }
 
-    private fun savePage(pg: Page) {
-        val data = JSONObject().put("events", JSONArray(pg.raw)).put("last", pg.last).put("row", pg.row)
-            .apply { pg.next?.let { put("next", it) } }.toString()
-        viewModelScope.launch(Dispatchers.IO + NonCancellable) { store.write(Store.pageKey(pg.kind, pg.id), data) }
+    private fun savePage(pg: Page, now: Boolean = false) {
+        pg.save?.cancel()
+        pg.save = viewModelScope.launch {
+            if (!now) delay(1500)
+            val snapRaw = pg.raw
+            val snapLast = pg.last
+            val snapRow = pg.row
+            val snapNext = pg.next
+            val key = Store.pageKey(pg.kind, pg.id)
+            withContext(Dispatchers.IO + NonCancellable) {
+                val data = JSONObject().put("events", JSONArray(snapRaw)).put("last", snapLast).put("row", snapRow)
+                    .apply { snapNext?.let { put("next", it) } }.toString()
+                store.write(key, data)
+            }
+        }
     }
 
     private fun closePage() {
@@ -770,7 +895,17 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     fun edit(text: String) {
         draft = text
-        prefs.draft = text
+        draftSave?.cancel()
+        draftSave = viewModelScope.launch {
+            delay(500)
+            prefs.draft = draft
+        }
+    }
+
+    private fun flushDraft() {
+        draftSave?.cancel()
+        draftSave = null
+        prefs.draft = draft
     }
 
     private fun checkAsr() {

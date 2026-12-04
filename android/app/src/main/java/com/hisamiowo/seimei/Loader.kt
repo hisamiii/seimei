@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
@@ -49,29 +51,37 @@ private fun spring(t: Float): Float {
     return SPRING[i] + (SPRING[i + 1] - SPRING[i]) * (x - i)
 }
 
+/** False while covered by a full-screen AgentPage so occluded loaders and animations pause. */
+val LocalTabVisible = compositionLocalOf { true }
+
 /** The loading indicator; with a container it sits in a primary-container circle, as the contained variant. */
 @Composable
 fun Loader(size: Dp = 48.dp, contained: Boolean = true, color: Color = MaterialTheme.colorScheme.primary, modifier: Modifier = Modifier) {
     val reduced = reducedMotion()
-    val run = rememberInfiniteTransition("loader")
-    val t = run.animateFloat(0f, 1f, infiniteRepeatable(tween(if (reduced) 6000 else 4900, easing = LinearEasing), RepeatMode.Restart), "t")
-    val path = remember { Path() }
+    val animate = !reduced && LocalTabVisible.current
     Box(
         modifier.size(size).then(if (contained) Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(size * (38f / 48f)).graphicsLayer { rotationZ = 720f * t.value }) {
-            if (reduced) {
+        if (!animate) {
+            Box(Modifier.size(size * (38f / 48f)).drawWithCache {
+                val p = Path()
                 val shape = LOADER_SHAPES[1]
-                writePolyPath(path, shape, shape, 0f, this.size.width, this.size.height)
-            } else {
+                writePolyPath(p, shape, shape, 0f, this.size.width, this.size.height)
+                onDrawBehind { drawPath(p, color) }
+            })
+        } else {
+            val run = rememberInfiniteTransition("loader")
+            val t = run.animateFloat(0f, 1f, infiniteRepeatable(tween(4900, easing = LinearEasing), RepeatMode.Restart), "t")
+            val path = remember { Path() }
+            Canvas(Modifier.size(size * (38f / 48f)).graphicsLayer { rotationZ = 720f * t.value }) {
                 val n = LOADER_SHAPES.size
                 val x = t.value * n
                 val i = x.toInt() % n
                 val f = spring(x - x.toInt())
                 writePolyPath(path, LOADER_SHAPES[i], LOADER_SHAPES[(i + 1) % n], f, this.size.width, this.size.height)
+                drawPath(path, color)
             }
-            drawPath(path, color)
         }
     }
 }

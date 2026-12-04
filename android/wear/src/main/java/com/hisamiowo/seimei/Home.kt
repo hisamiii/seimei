@@ -96,7 +96,7 @@ fun Home(vm: Model) {
     LaunchedEffect(pager) { snapshotFlow { pager.currentPage }.collect { vm.pageShown(it) } }
     LaunchedEffect(vm.homePage) { if (pager.currentPage != vm.homePage) pager.animateScrollToPage(vm.homePage) }
     Box(Modifier.fillMaxSize()) {
-        HorizontalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = 1) { p ->
+        HorizontalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = 0) { p ->
             if (p == 0) ChatPage(vm, pager.currentPage == 0) { key ->
                 goto = key
                 scope.launch { pager.animateScrollToPage(1) }
