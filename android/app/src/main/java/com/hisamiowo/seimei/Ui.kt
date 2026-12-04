@@ -625,6 +625,7 @@ fun AppScreen(vm: Seimei) {
         // Under a page the header can still take a key press: the drawer opens only on the pages themselves
         Header(vm) { if (vm.page == null) drawer.open() }
         // The page sheet: surface-low under the header, 28 corners on top
+        androidx.compose.runtime.CompositionLocalProvider(LocalTabVisible provides (vm.page == null)) {
         Box(Modifier.weight(1f).clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)) {
             // Top level between nav destinations: the old one fades out, then the new one fades in
             AnimatedContent(vm.tab, transitionSpec = {
@@ -642,6 +643,7 @@ fun AppScreen(vm: Seimei) {
                     "settings" -> SettingsTab(vm)
                 }
             }
+        }
         }
         // The bottom container: the chat's composer on surface-container, 24 corners on top (the sheet shows in its corners)
         // A voice call's bar takes the composer's place, and stays on every tab while the call runs.

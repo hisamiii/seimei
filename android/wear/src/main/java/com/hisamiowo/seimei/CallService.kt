@@ -42,6 +42,8 @@ class CallService : Service() {
         fun start(ctx: Context, api: Api, speed: Double?): Boolean {
             if (call != null) return true
             val c = VoiceCall(ctx.applicationContext, api, speed, Barge.learned(Prefs(ctx).voiceEcho), this, soft = true)
+            // Wear call UI does not render waveform level bars.
+            c.trackLevels = false
             if (!c.start()) {
                 told = "Couldn't open the microphone"
                 return false

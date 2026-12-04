@@ -46,10 +46,22 @@ class Listen : Service() {
     private var open = false
     private var failures = 0
     private var stopped = false
+    private var hasNetwork = true
     private val net = object : ConnectivityManager.NetworkCallback() {
         // Back on a network: try now instead of waiting out the backoff.
         override fun onAvailable(network: Network) {
-            main.post { if (!open && !stopped) connect() }
+            main.post {
+                hasNetwork = true
+                if (!open && !stopped) connect()
+            }
+        }
+
+        // Network gone: pause reconnect timers until connectivity returns.
+        override fun onLost(network: Network) {
+            main.post {
+                hasNetwork = false
+                main.removeCallbacksAndMessages(null)
+            }
         }
     }
 
@@ -122,9 +134,15 @@ class Listen : Service() {
                 return@post stopSelf()
             }
             failures++
+            if (!hasNetwork) {
+                notify("Waiting for network")
+                return@post
+            }
             notify("Reconnecting")
-            // 5 s, 10 s, 20 s ... up to 5 minutes.
-            main.postDelayed(::connect, minOf(300_000L, 5_000L shl minOf(failures - 1, 6)))
+            // 5 s, 10 s, 20 s ... up to 5 minutes, with jitter to avoid synchronized reconnect storms.
+            val base = minOf(300_000L, 5_000L shl minOf(failures - 1, 6))
+            val delayMs = (base * (0.8 + Math.random() * 0.4)).toLong()
+            main.postDelayed(::connect, delayMs)
         }
     }
 
@@ -137,6 +155,8 @@ class Listen : Service() {
         main.removeCallbacksAndMessages(null)
         socket?.close(1000, null)
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(net) }
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
         super.onDestroy()
     }
 }

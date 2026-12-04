@@ -51,16 +51,18 @@ class MainActivity : ComponentActivity() {
         setContent {
             // Watching ambient mode makes the app own its look there: it stays on screen, dimmed and without animations.
             CompositionLocalProvider(LocalAmbientModeManager provides rememberAmbientModeManager()) {
+                val amb = ambient()
+                LaunchedEffect(amb) { vm.onAmbient(amb) }
                 WearTheme(vm.theme) {
                     val t = LocalT.current
-                    Box(Modifier.fillMaxSize().background(t.surface)) {
+                    Box(Modifier.fillMaxSize().background(if (amb) Color.Black else t.surface)) {
                         if (vm.phase == Phase.Pair) PairScreen(vm) else Nav(vm)
                         TimeText(contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 6.dp)) { time ->
                             timeTextCurvedText(time, CurvedTextStyle(color = t.text2, fontSize = SMALL, fontWeight = FontWeight.Medium, fontFamily = Sans))
                         }
                         if (vm.phase == Phase.Ready) Rim(vm, usageArc = vm.stack.last() != Screen.Usage)
                         Snack(vm)
-                        if (ambient()) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .5f)))
+                        if (amb) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)))
                     }
                 }
             }

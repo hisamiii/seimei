@@ -25,15 +25,17 @@ class Store(dir: File) {
     /** Writes [data] whole (a crash mid-write leaves the old copy), then keeps only the newest [PAGES] pages. One write at a time: two saves of a key share its tmp file. */
     @Synchronized
     fun write(key: String, data: String) {
+        val dest = File(root, "$key.json")
+        val existed = dest.exists()
         try {
             root.mkdirs()
             val tmp = File(root, "$key.tmp")
             tmp.writeText(data)
-            tmp.renameTo(File(root, "$key.json"))
+            tmp.renameTo(dest)
         } catch (e: IOException) {
             return
         }
-        if (key != CHAT && key != TASKS) {
+        if (!existed && key != CHAT && key != TASKS) {
             val pages = root.listFiles { f -> f.name.endsWith(".json") && f.name != "$CHAT.json" && f.name != "$TASKS.json" }.orEmpty()
             pages.sortedByDescending { it.lastModified() }.drop(PAGES).forEach { it.delete() }
         }
