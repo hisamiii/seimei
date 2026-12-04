@@ -40,7 +40,8 @@ export class Stream {
       this.sb.addEventListener('updateend', () => this.pump());
       this.sb.appendBuffer(init(rate));
     }, { once: true });
-    this.timer = setInterval(() => this.keep(), 20);
+    // Top up silence at 60 ms cadence instead of 20 ms to reduce MediaSource wakeups.
+    this.timer = setInterval(() => this.keep(), 60);
   }
 
   /** Call in the tap: the browser lets the element play only then. */
@@ -76,7 +77,7 @@ export class Stream {
       if (this.waits.length > 50) this.waits.shift();
     }
     const ahead = this.at / this.rate - now;
-    if (ahead < LEAD) this.push(new Int16Array(Math.ceil(((LEAD - ahead) * this.rate) / BLOCK) * BLOCK));
+    if (ahead < LEAD) this.push(new Int16Array(Math.ceil(((LEAD + 0.08 - ahead) * this.rate) / BLOCK) * BLOCK));
   }
 
   pump() {

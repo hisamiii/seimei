@@ -2,7 +2,7 @@
 // The page itself is the agent page's (agents.js, kind 'thread').
 import { $, S, hooks, el, svg, at, home, humanEffort, humanModel, getJSON, snack } from './util.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
-import { row, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows } from './agents.js';
+import { row, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows, refreshRelativeTimes } from './agents.js';
 
 // Two speech bubbles: a side conversation.
 export const THR = 'M4.5 4.5h9A1.5 1.5 0 0 1 15 6v5.5A1.5 1.5 0 0 1 13.5 13H8.5L5 16v-3h-.5A1.5 1.5 0 0 1 3 11.5V6a1.5 1.5 0 0 1 1.5-1.5zM18 8.5h1.5A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v3l-3.5-3h-4A1.5 1.5 0 0 1 10 15.5V16';
@@ -154,8 +154,26 @@ export function renderThreads() {
   }
   page.replaceChildren(...parts);
   page.scrollTop = top;
+  syncThreadsTimer();
 }
-setInterval(() => { if (!document.hidden && S.tab === 'threads' && !archView) renderThreads(); }, 30000);
+
+let threadsTimeTimer = 0;
+function syncThreadsTimer() {
+  const on = !document.hidden && S.tab === 'threads' && !archView;
+  if (on && !threadsTimeTimer) {
+    threadsTimeTimer = setInterval(() => {
+      if (document.hidden || S.tab !== 'threads' || archView) return syncThreadsTimer();
+      refreshRelativeTimes(page);
+    }, 30000);
+  } else if (!on && threadsTimeTimer) {
+    clearInterval(threadsTimeTimer);
+    threadsTimeTimer = 0;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  syncThreadsTimer();
+  if (!document.hidden && S.tab === 'threads' && !archView) refreshRelativeTimes(page);
+});
 
 // ---------- a thread's sheets ----------
 

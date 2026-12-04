@@ -267,6 +267,14 @@ class Activity {
     this.label();
   }
 
+  finish() {
+    if (this.live_) this.unlive();
+    if (!this.running) return;
+    for (const r of this.rows.values()) r.row.classList.remove('run');
+    this.running = 0;
+    this.label();
+  }
+
   result(ev) {
     const r = this.rows.get(ev.tool_id);
     if (ev.tool_id === this.live_) this.unlive();
@@ -440,6 +448,12 @@ function workerCard(ev) {
 
 // Long card bodies get "Show more", right under the text (above a question's buttons).
 // Watched while the card lives: a card drawn on a hidden tab has no size yet, and a new text size can clip a body or free it.
+export function unobserveClips(root) {
+  if (!root) return;
+  if (root.matches?.('.rbody, .body')) clipWatch.unobserve(root);
+  for (const b of root.querySelectorAll('.rbody, .body')) clipWatch.unobserve(b);
+}
+
 const clipWatch = new ResizeObserver((entries) => {
   // Batch layout reads before DOM writes so a burst of cards does not thrash layout.
   const updates = [];
@@ -1128,12 +1142,14 @@ export class Renderer {
     // Each dispatcher turn in the trajectory opens with what started it.
     if (this.lane === 't' && ev.turn && ev.turn !== this.turn && ev.type !== 'tool_result') {
       this.turn = ev.turn;
+      this.activity?.finish();
       this.activity = null;
       this.trig(ev);
     } else if (this.lane === 't' && !ev.turn) this.turn = null;
     // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it.
     if (this.lane === 'c' && ev.from && ev.from !== this.from && ev.type !== 'tool_result' && ev.type !== 'user') {
       this.from = ev.from;
+      this.activity?.finish();
       this.activity = null;
       this.trig(ev);
     } else if (this.lane === 'c' && !ev.from) this.from = null;
@@ -1312,43 +1328,80 @@ export function render() {
   hooks.chrome();
 }
 
+const STREAM_FLUSH_MS = 50;
+let frame = 0;
+let liveTimer = 0;
+let liveDirty = false;
+let liveLastFlush = 0;
+let stickLive = false;
+
+function flushLive() {
+  frame = 0;
+  liveTimer = 0;
+  liveDirty = false;
+  liveLastFlush = performance.now();
+  const stick = stickLive || pinned;
+  stickLive = false;
+  if (live) richLive();
+  if (stick) toBottom();
+}
+
+function scheduleLive() {
+  liveDirty = true;
+  if (document.hidden || frame || liveTimer) return;
+  const wait = Math.max(0, STREAM_FLUSH_MS - (performance.now() - liveLastFlush));
+  if (wait <= 4) {
+    frame = requestAnimationFrame(flushLive);
+  } else {
+    liveTimer = setTimeout(() => {
+      liveTimer = 0;
+      if (!document.hidden && liveDirty && !frame) frame = requestAnimationFrame(flushLive);
+    }, wait);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && live && liveDirty) scheduleLive();
+});
+
 export function clearLive() {
   if (frame) {
     cancelAnimationFrame(frame);
     frame = 0;
   }
+  if (liveTimer) {
+    clearTimeout(liveTimer);
+    liveTimer = 0;
+  }
+  liveDirty = false;
   stickLive = false;
-  live?.remove();
+  if (live) {
+    unobserveClips(live);
+    live.remove();
+  }
   live = null;
   liveText = '';
   liveFrozenNodes = 0;
 }
 
-let frame = 0;
-let stickLive = false;
 // Streaming text of the running turn, in the lane the turn belongs to.
 export function onDelta(text, lane) {
   liveText += text;
   if (!live) {
-    stickLive = nearBottom();
+    stickLive = pinned;
     live = el('div', 'msg assistant live');
     live.hidden = lane !== (S.lane === 't' ? 't' : 'c');
     liveFrozenNodes = 0;
-    richLive();
     (lane === 't' ? traj : thread).append(live);
     syncWorking();
-    if (stickLive) toBottom();
+    if (document.hidden) {
+      liveDirty = true;
+    } else {
+      flushLive();
+    }
     return;
   }
-  if (!frame) {
-    frame = requestAnimationFrame(() => {
-      frame = 0;
-      const stick = stickLive || nearBottom();
-      stickLive = false;
-      if (live) richLive();
-      if (stick) toBottom();
-    });
-  }
+  scheduleLive();
 }
 
 const MAX_DOM = 600;
@@ -1520,7 +1573,10 @@ export function showLane(lane, goto = null) {
       $(id).setAttribute('aria-selected', String(l === lane));
     }
     log.setAttribute('aria-label', { c: 'Chat', t: 'Trajectory', k: 'Tasks' }[lane]);
-    if (lane === 'k') renderTasks();
+    if (lane === 'k') {
+      hooks.ensureTasks?.();
+      renderTasks();
+    }
     if (live && live.parentNode !== (lane === 't' ? traj : thread)) live.hidden = true;
     else if (live) live.hidden = false;
     syncWorking();

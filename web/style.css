@@ -192,7 +192,7 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 /* Conversation sheet */
 .log {
   position: relative; overflow-x: clip; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable;
-  background: var(--surface-low); border-radius: 28px 28px 0 0; clip-path: inset(0 round 28px 28px 0 0);
+  background: var(--surface-low); border-radius: 28px 28px 0 0;
   padding: 12px 16px 16px;
 }
 .thread { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
@@ -250,7 +250,7 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .local-actions { display: flex; gap: 8px; flex: none; }
 .local-btn { font-size: 12.5px; padding: 6px 12px; border-radius: 999px; background: var(--container-high); color: var(--text); text-decoration: none; border: 0; cursor: pointer; }
 .local-code { background: var(--surface-lowest); border-radius: 14px; padding: 10px 0; overflow-x: auto; font: 12.5px/1.55 var(--mono); color: var(--text-2); }
-.local-line { display: flex; padding: 0 12px; white-space: pre; min-width: max-content; }
+.local-line { display: flex; padding: 0 12px; white-space: pre; min-width: max-content; content-visibility: auto; contain-intrinsic-size: auto 20px; }
 .local-line.hl { background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--text); }
 .local-ln { width: 4ch; flex: none; text-align: right; margin-right: 12px; color: var(--text-3); user-select: none; }
 .local-txt { flex: 1; }
@@ -526,7 +526,7 @@ body:not([data-tab="chat"]):not([data-tab="threads"]) #new-thread { display: non
 .field .live .wait i:nth-child(2) { animation-delay: .2s; }
 .field .live .wait i:nth-child(3) { animation-delay: .4s; }
 .field .level { flex: 1; display: flex; align-items: center; gap: 3px; padding: 0 6px; min-height: 52px; }
-.field .level i { width: 3px; height: 4px; border-radius: 2px; background: var(--primary); }
+.field .level i { width: 3px; height: 30px; border-radius: 2px; background: var(--primary); transform: scaleY(.133); transform-origin: center; }
 .field .time { align-self: center; color: var(--text-2); font: 500 13px var(--sans); font-variant-numeric: tabular-nums; padding: 0 8px 0 2px; }
 .field.fresh { box-shadow: inset 0 0 0 2px var(--primary), 0 0 0 4px var(--primary-container); transition: box-shadow .3s; }
 /* Voice calls (docs/voice.md): the call bar in place of the composer, and the call's turns in the chat */
@@ -544,7 +544,7 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .callbar .pill.me { box-shadow: inset 0 0 0 2px var(--primary); }
 .callbar .who { font: 500 14px var(--sans); white-space: nowrap; }
 .callbar .lvl { flex: 1; min-width: 0; display: flex; align-items: center; gap: 3px; height: 30px; overflow: hidden; }
-.callbar .lvl i { flex: none; width: 3px; height: 4px; border-radius: 2px; background: var(--primary); }
+.callbar .lvl i { flex: none; width: 3px; height: 28px; border-radius: 2px; background: var(--primary); transform: scaleY(.143); transform-origin: center; }
 .callbar .pill.them .lvl i { background: var(--on-primary-container); opacity: .75; }
 .callbar .t { color: var(--text-2); font: 500 13px var(--sans); font-variant-numeric: tabular-nums; }
 .callbar .mute { background: var(--tonal); color: var(--on-tonal); }
@@ -716,8 +716,8 @@ body[data-lane="t"] #fp-card, body[data-lane="k"] .composer, body[data-lane="k"]
 /* Pages: the drawer's destinations; the chat's composer is the only bottom block */
 .log { padding-bottom: 40px; }
 .page {
-  overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; background: var(--surface-low);
-  border-radius: 28px 28px 0 0; clip-path: inset(0 round 28px 28px 0 0);
+  overflow-x: clip; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; background: var(--surface-low);
+  border-radius: 28px 28px 0 0;
   padding: 4px 16px 40px; display: flex; flex-direction: column;
 }
 .page > * { flex: none; width: 100%; max-width: 720px; margin-left: auto; margin-right: auto; }
