@@ -2078,6 +2078,7 @@ fn format_gap(sec: f64) -> String {
 }
 
 /// Detect a prompt cache invalidation between consecutive `PLANNER_RESPONSE` steps, ignoring compactions and block rounding.
+/// The notice reads `<prev prompt> -> <cached now>`: the whole prompt of the last step is the prefix the cache should hold, whatever of it was cached then.
 pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage) -> Option<String> {
     let prev_total = prev.input_tokens + prev.cache_read_tokens;
     let cur_total = cur.input_tokens + cur.cache_read_tokens;
@@ -2092,7 +2093,6 @@ pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage) -> Option<St
     {
         return None;
     }
-    let was = if prev.cache_read_tokens > 0 { prev.cache_read_tokens } else { prev_total };
     let mut details = vec![format!("{} uncached", crate::usage::k(cur.input_tokens as f64))];
     let t_prev = secs(&Value::String(prev.created_at.clone()));
     let t_cur = secs(&Value::String(cur.created_at.clone()));
@@ -2104,7 +2104,7 @@ pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage) -> Option<St
     }
     Some(format!(
         "cache invalidated: {} -> {} cached ({})",
-        crate::usage::k(was as f64),
+        crate::usage::k(prev_total as f64),
         crate::usage::k(cur.cache_read_tokens as f64),
         details.join(", ")
     ))
@@ -2313,31 +2313,47 @@ mod tests {
         let c = step(4, 20_000, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
         assert_eq!(cache_invalidation_notice(&p, &c), None);
 
-        // Full bust (109k -> 0, 7 min gap).
+        // Full bust (a 110k prompt -> 0 cached, 7 min gap).
         let p = step(4, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c = step(5, 110_000, 0, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c).as_deref(),
-            Some("cache invalidated: 109k -> 0 cached (110k uncached, 7 min gap)")
+            Some("cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap)")
         );
 
-        // Partial bust (76k -> 54k, 45 s gap).
+        // Partial bust (a 78k prompt -> 54k cached, 45 s gap).
         let p = step(5, 2_000, 76_000, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         let c = step(6, 25_000, 54_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c).as_deref(),
-            Some("cache invalidated: 76k -> 54k cached (25k uncached, 45 s gap)")
+            Some("cache invalidated: 78k -> 54k cached (25k uncached, 45 s gap)")
         );
 
-        // Model switch (80k -> 0, 12 s gap).
+        // Model switch (an 81k prompt -> 0 cached, 12 s gap).
         let p = step(6, 1_000, 80_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
         let c = step(7, 82_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:07:57Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c).as_deref(),
             Some(
-                "cache invalidated: 80k -> 0 cached (82k uncached, 12 s gap, model gemini-4-neon-high -> \
+                "cache invalidated: 81k -> 0 cached (82k uncached, 12 s gap, model gemini-4-neon-high -> \
                  gemini-4-hydrogen-medium)"
             )
+        );
+
+        // A second miss in a row: the last step's whole prompt, not the part of it that was cached.
+        let p = step(8, 267_000, 120_000, "gemini-4-neon-high", "2026-11-28T12:10:00Z");
+        let c = step(9, 294_000, 120_000, "gemini-4-neon-high", "2026-11-28T12:13:00Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c).as_deref(),
+            Some("cache invalidated: 387k -> 120k cached (294k uncached, 3 min gap)")
+        );
+
+        // A step with nothing cached before: its whole prompt still.
+        let p = step(9, 40_000, 0, "gemini-4-neon-high", "2026-11-28T12:13:00Z");
+        let c = step(10, 41_000, 0, "gemini-4-neon-high", "2026-11-28T12:13:30Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c).as_deref(),
+            Some("cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)")
         );
     }
 

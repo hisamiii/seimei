@@ -1805,7 +1805,7 @@ mod tests {
         std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
 
         let notices = u.check_agy_cache(Some(&root), sid);
-        assert_eq!(notices, vec!["cache invalidated: 82k -> 0 cached (85k uncached, 7 min gap)"]);
+        assert_eq!(notices, vec!["cache invalidated: 84k -> 0 cached (85k uncached, 7 min gap)"]);
         // Re-scanning without new steps never double-emits.
         assert!(u.check_agy_cache(Some(&root), sid).is_empty());
 
