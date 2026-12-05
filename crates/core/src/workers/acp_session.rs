@@ -193,6 +193,12 @@ impl Session {
                 self.turn = false;
                 self.turn_ended(end).await;
             }
+            // A steer took over: what the superseded prompt said is whole, and the steer's reply starts anew.
+            Event::Superseded(_) => {
+                self.said();
+                self.flush_thought();
+                self.message.clear();
+            }
             Event::Unreadable(line) => eprintln!("seimei: {} wrote: {}", self.w.name(), chars(&line, 200)),
         }
     }

@@ -80,6 +80,7 @@ async fn turn(c: &mut Client) -> (Vec<Update>, Result<String, String>) {
             Some(Event::Update(Update::Usage(_))) => {}
             Some(Event::Update(u)) => ups.push(u),
             Some(Event::TurnEnd(end)) => return (ups, end),
+            Some(Event::Superseded(end)) => panic!("Codex never supersedes a prompt: {end:?}"),
             Some(Event::Unreadable(l)) => panic!("unreadable: {l}"),
             None => panic!("the server exited mid-turn"),
         }

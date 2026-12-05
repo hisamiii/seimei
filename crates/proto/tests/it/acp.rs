@@ -77,8 +77,21 @@ async fn turn(c: &mut Client) -> (Vec<Update>, Result<String, String>) {
         match tokio::time::timeout(Duration::from_secs(20), c.recv()).await.expect("an event in time") {
             Some(Event::Update(u)) => ups.push(u),
             Some(Event::TurnEnd(end)) => return (ups, end),
+            Some(Event::Superseded(end)) => panic!("a prompt superseded without a steer: {end:?}"),
             Some(Event::Unreadable(l)) => panic!("unreadable: {l}"),
             None => panic!("the agent exited mid-turn"),
+        }
+    }
+}
+
+/// Events until a steer supersedes the running prompt; the updates before it and how the superseded prompt ended.
+async fn superseded(c: &mut Client) -> (Vec<Update>, Result<String, String>) {
+    let mut ups = vec![];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), c.recv()).await.expect("an event in time") {
+            Some(Event::Update(u)) => ups.push(u),
+            Some(Event::Superseded(end)) => return (ups, end),
+            other => panic!("unexpected before the boundary: {other:?}"),
         }
     }
 }
@@ -322,11 +335,13 @@ async fn superseded_prompt_steers_without_premature_turn_end() {
     let first = tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap();
     assert!(matches!(first, Some(Event::Update(Update::ToolCall(ref t))) if t.id == "call_s1"), "{first:?}");
 
-    // Steering mid-turn resolves the old prompt early; only the steered prompt emits TurnEnd.
+    // Steering mid-turn answers the old prompt early: a boundary with its usage, and only the steered prompt emits TurnEnd.
     c.prompt_text("switch to tests").unwrap();
+    let (before, end) = superseded(&mut c).await;
+    assert_eq!(end, Ok("end_turn".into()));
+    assert!(before.iter().any(|u| matches!(u, Update::Usage(v) if v["inputTokens"] == 120)), "{before:?}");
     let (ups, end) = turn(&mut c).await;
     assert_eq!(end, Ok("end_turn".into()));
-    assert!(ups.iter().any(|u| matches!(u, Update::Usage(v) if v["inputTokens"] == 120)), "{ups:?}");
     assert!(
         ups.iter().any(|u| matches!(u, Update::ToolCallUpdate(t) if t.id == "call_s1" && t.status == "completed")),
         "{ups:?}"
@@ -338,6 +353,7 @@ async fn superseded_prompt_steers_without_premature_turn_end() {
     let first = tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap();
     assert!(matches!(first, Some(Event::Update(Update::ToolCall(_)))), "{first:?}");
     c.prompt_text("!wait").unwrap();
+    assert_eq!(superseded(&mut c).await.1, Ok("end_turn".into()));
     loop {
         match tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap() {
             Some(Event::Update(u)) if u == text("Working.") => break,
@@ -431,7 +447,11 @@ async fn pool_multiplexes_concurrent_sessions_and_isolates_close() {
     let first_a = tokio::time::timeout(Duration::from_secs(10), a.recv()).await.unwrap();
     assert!(matches!(first_a, Some(Event::Update(Update::ToolCall(ref t))) if t.id == "call_s1"), "{first_a:?}");
     a.prompt_text("focus a").unwrap();
-    let ((ups_a, end_a), (ups_b, end_b)) = tokio::join!(turn(&mut a), turn(&mut b));
+    let steered_a = async {
+        assert_eq!(superseded(&mut a).await.1, Ok("end_turn".into()));
+        turn(&mut a).await
+    };
+    let ((ups_a, end_a), (ups_b, end_b)) = tokio::join!(steered_a, turn(&mut b));
     assert_eq!(end_a, Ok("end_turn".into()));
     assert!(ups_a.contains(&text("Steered: focus a")), "{ups_a:?}");
     assert_eq!(end_b, Ok("end_turn".into()));

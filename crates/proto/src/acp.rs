@@ -186,6 +186,9 @@ pub enum Event {
     Update(Update),
     /// A prompt's turn ended: its stop reason (end_turn, max_tokens, max_turn_requests, refusal, cancelled), or why it failed.
     TurnEnd(Result<String, String>),
+    /// A prompt that a newer one superseded (a mid-turn steer) was answered: its stop reason, or why it failed.
+    /// The turn goes on under the newer prompt. A superseded prompt still open when the turn ends gets no event.
+    Superseded(Result<String, String>),
     /// A line that is not JSON-RPC.
     Unreadable(String),
 }
@@ -1179,53 +1182,8 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Ar
                         let _ = rpc.send(json!({"jsonrpc": "2.0", "id": id, "error": err}));
                     }
                     (None, Some(id)) => {
-                        let Some((w, active)) = id.as_u64().and_then(|n| {
-                            let mut pending = rpc.pending.lock().unwrap();
-                            let w = pending.remove(&n)?;
-                            let active = match &w {
-                                Waiter::Prompt(slot) => slot
-                                    .active_prompt
-                                    .compare_exchange(n, 0, Ordering::SeqCst, Ordering::SeqCst)
-                                    .is_ok(),
-                                _ => false,
-                            };
-                            Some((w, active))
-                        }) else {
-                            continue;
-                        };
-                        let res = match v.get("error").filter(|e| !e.is_null()) {
-                            Some(e) => Err(error_text(e)),
-                            None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
-                        };
-                        match w {
-                            Waiter::Once(tx) => {
-                                let _ = tx.send(res);
-                            }
-                            Waiter::NewSession { slot, tx } => {
-                                if let Ok(r) = &res {
-                                    let sid = s(&r["sessionId"]);
-                                    if !sid.is_empty() {
-                                        router.insert(sid, slot);
-                                    }
-                                }
-                                let _ = tx.send(res);
-                            }
-                            Waiter::Prompt(slot) => {
-                                if let Ok(r) = &res
-                                    && let Some(u) = r.get("usage").filter(|u| !u.is_null())
-                                {
-                                    slot.send_event(Event::Update(Update::Usage(u.clone())));
-                                }
-                                // Only the latest prompt ends the turn; a superseded one stays quiet.
-                                if !active {
-                                    continue;
-                                }
-                                // Calls the turn left open (cancelled, or never given a final status) end with it.
-                                slot.calls.lock().unwrap().clear();
-                                let end = res.map(|r| s(&r["stopReason"]));
-                                slot.send_event(Event::TurnEnd(end));
-                            }
-                            Waiter::Turn => {}
+                        if let Some(n) = id.as_u64() {
+                            answered(&rpc, &router, n, &v);
                         }
                     }
                     (None, None) => {
@@ -1244,6 +1202,61 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Ar
         }
         slot.close_events();
         slot.abort_inflight();
+    }
+}
+
+/// The answer to our request `n`: its waiter gets the result, and a prompt's answer ends the turn or marks its prompt superseded.
+fn answered(rpc: &Rpc, router: &Router, n: u64, v: &Value) {
+    let (w, active) = {
+        let mut pending = rpc.pending.lock().unwrap();
+        let Some(w) = pending.remove(&n) else { return };
+        let active = match &w {
+            Waiter::Prompt(slot) => {
+                let active = slot.active_prompt.compare_exchange(n, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+                // Superseded prompts still open end with the turn: a late answer must not mark a boundary in the next one.
+                if active {
+                    pending.retain(|_, o| !matches!(o, Waiter::Prompt(s) if Arc::ptr_eq(s, slot)));
+                }
+                active
+            }
+            _ => false,
+        };
+        (w, active)
+    };
+    let res = match v.get("error").filter(|e| !e.is_null()) {
+        Some(e) => Err(error_text(e)),
+        None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+    };
+    match w {
+        Waiter::Once(tx) => {
+            let _ = tx.send(res);
+        }
+        Waiter::NewSession { slot, tx } => {
+            if let Ok(r) = &res {
+                let sid = s(&r["sessionId"]);
+                if !sid.is_empty() {
+                    router.insert(sid, slot);
+                }
+            }
+            let _ = tx.send(res);
+        }
+        Waiter::Prompt(slot) => {
+            if let Ok(r) = &res
+                && let Some(u) = r.get("usage").filter(|u| !u.is_null())
+            {
+                slot.send_event(Event::Update(Update::Usage(u.clone())));
+            }
+            let end = res.map(|r| s(&r["stopReason"]));
+            // Only the latest prompt ends the turn; a superseded one marks where the steer took over.
+            if !active {
+                slot.send_event(Event::Superseded(end));
+                return;
+            }
+            // Calls the turn left open (cancelled, or never given a final status) end with it.
+            slot.calls.lock().unwrap().clear();
+            slot.send_event(Event::TurnEnd(end));
+        }
+        Waiter::Turn => {}
     }
 }
 
@@ -1358,5 +1371,74 @@ mod tests {
         let opt_out =
             Options { args: vec!["acp".into(), "--process-per-session".into()], ..opts };
         assert!(!supports_multiplex(&with_close, &opt_out));
+    }
+
+    struct Quiet;
+    impl Handler for Quiet {}
+
+    /// A prompt as `Client::prompt` registers it: the slot's latest.
+    fn begin(rpc: &Rpc, slot: &Arc<SessionSlot>) -> u64 {
+        let n = rpc.id();
+        rpc.pending.lock().unwrap().insert(n, Waiter::Prompt(slot.clone()));
+        slot.active_prompt.store(n, Ordering::SeqCst);
+        n
+    }
+
+    fn events(rx: &mut mpsc::UnboundedReceiver<Event>) -> Vec<Event> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn superseded_prompts_mark_a_boundary_and_only_the_latest_ends_the_turn() {
+        let (rpc, _out) = Rpc::detached();
+        let router = Router::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(SessionSlot::new(tx, Arc::new(Quiet)));
+        let end = |stop: &str| json!({"result": {"stopReason": stop}});
+
+        // Two steers in a row: each superseded prompt's answer is a boundary, in order, with its usage first.
+        let first = begin(&rpc, &slot);
+        let second = begin(&rpc, &slot);
+        let third = begin(&rpc, &slot);
+        answered(&rpc, &router, first, &json!({"result": {"stopReason": "end_turn", "usage": {"inputTokens": 7}}}));
+        answered(&rpc, &router, second, &json!({"error": {"code": -32603, "message": "boom"}}));
+        assert_eq!(
+            events(&mut rx),
+            [
+                Event::Update(Update::Usage(json!({"inputTokens": 7}))),
+                Event::Superseded(Ok("end_turn".into())),
+                Event::Superseded(Err("boom".into())),
+            ]
+        );
+        answered(&rpc, &router, third, &end("end_turn"));
+        assert_eq!(events(&mut rx), [Event::TurnEnd(Ok("end_turn".into()))]);
+        assert_eq!(slot.active_prompt.load(Ordering::SeqCst), 0);
+
+        // The turn ends before a superseded prompt answers: its late answer marks nothing in the next turn.
+        let old = begin(&rpc, &slot);
+        let latest = begin(&rpc, &slot);
+        answered(&rpc, &router, latest, &end("cancelled"));
+        assert_eq!(events(&mut rx), [Event::TurnEnd(Ok("cancelled".into()))]);
+        assert!(rpc.pending.lock().unwrap().is_empty());
+        let next = begin(&rpc, &slot);
+        answered(&rpc, &router, old, &end("cancelled"));
+        assert_eq!(events(&mut rx), []);
+        answered(&rpc, &router, next, &end("end_turn"));
+        assert_eq!(events(&mut rx), [Event::TurnEnd(Ok("end_turn".into()))]);
+    }
+
+    #[test]
+    fn a_turn_end_leaves_other_sessions_prompts_open() {
+        let (rpc, _out) = Rpc::detached();
+        let router = Router::default();
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let a = Arc::new(SessionSlot::new(tx_a, Arc::new(Quiet)));
+        let b = Arc::new(SessionSlot::new(tx_b, Arc::new(Quiet)));
+        let (pa, pb) = (begin(&rpc, &a), begin(&rpc, &b));
+        answered(&rpc, &router, pa, &json!({"result": {"stopReason": "end_turn"}}));
+        assert_eq!(events(&mut rx_a), [Event::TurnEnd(Ok("end_turn".into()))]);
+        answered(&rpc, &router, pb, &json!({"result": {"stopReason": "end_turn"}}));
+        assert_eq!(events(&mut rx_b), [Event::TurnEnd(Ok("end_turn".into()))]);
     }
 }
