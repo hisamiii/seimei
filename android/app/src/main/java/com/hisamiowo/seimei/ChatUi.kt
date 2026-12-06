@@ -499,6 +499,11 @@ fun UserMsg(m: Item.Msg, vm: Seimei, onPicture: (String) -> Unit) {
                 FileChip(vm, f, Modifier.fillMaxWidth(), onUser = true, expired = expired(m.t))
                 Spacer(Modifier.size(6.dp))
             }
+            for (f in m.local) {
+                if (f.kind == "image" && f.path.isNotEmpty()) LocalInlineImage(f.path, f.name)
+                else LocalChip(vm, f, Modifier.fillMaxWidth())
+                Spacer(Modifier.size(6.dp))
+            }
             if (m.text.isNotEmpty()) SelectionContainer {
                 Row {
                     // Said in a voice call: a small wave before the words.
@@ -596,6 +601,38 @@ fun FileChip(vm: Seimei, f: FileRef, modifier: Modifier = Modifier, onUser: Bool
         if (gone) Unit
         else if (saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = sub)
         else Icon(if (saved) Icons.open else Icons.download, if (saved) "Open" else "Download", Modifier.size(18.dp), tint = sub)
+    }
+}
+
+/** A file a session's prompt attached from the host, in the user's bubble: a tap previews or downloads it through api/local. */
+@Composable
+fun LocalChip(vm: Seimei, f: LocalRef, modifier: Modifier = Modifier) {
+    val cs = MaterialTheme.colorScheme
+    val sub = cs.onPrimaryContainer.copy(alpha = .75f)
+    val open = f.path.isNotEmpty()
+    Row(
+        modifier.clip(RoundedCornerShape(16.dp))
+            .background(cs.onPrimaryContainer.copy(alpha = .1f))
+            .alpha(if (open) 1f else .6f)
+            // Encoded, so a '#', '%' or '+' in the name survives parseFileUri.
+            .clickable(enabled = open) { vm.openLocalFile("file://" + java.net.URLEncoder.encode(f.path, "UTF-8").replace("+", "%20")) }
+            .padding(start = 10.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(cs.secondaryContainer), contentAlignment = Alignment.Center) {
+            Icon(kindIcon(f.kind), null, Modifier.size(20.dp), tint = cs.onSecondaryContainer)
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(f.name.ifEmpty { "file" }, color = cs.onPrimaryContainer, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val label = KIND_LABEL[f.kind] ?: "File"
+            Text(when {
+                !open -> "Denied path"
+                f.size < 0 -> "$label · Missing"
+                else -> "${sizeText(f.size)} · $label"
+            }, color = sub, fontSize = 12.sp)
+        }
     }
 }
 

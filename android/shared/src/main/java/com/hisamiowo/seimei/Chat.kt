@@ -18,7 +18,7 @@ sealed interface Item {
     data class Msg(override val key: String, val role: String, val text: String, val images: List<String>, val t: Double,
                    val files: List<FileRef> = emptyList(), val anchor: Anchor? = null, val reply: Long = 0,
                    val thread: String = "", val threadName: String = "", val sender: String = "", val offer: Boolean = false,
-                   val voiced: Boolean = false) : Item
+                   val voiced: Boolean = false, val local: List<LocalRef> = emptyList()) : Item
     /** A run of trajectory events, as one line in the chat; goto is the key of the first one. */
     data class Fold(override val key: String, val text: String, val goto: String) : Item
     /** What started a dispatcher turn in the trajectory: "after app-tester finished". */
@@ -100,6 +100,11 @@ private val ENDED = mapOf("done" to "finished", "failed" to "failed", "stopped" 
 data class FileRef(val id: String, val name: String, val size: Long, val kind: String)
 
 fun JSONObject.fileRef(id: String = str("id")) = FileRef(id, str("name"), optLong("size"), str("kind"))
+
+/** A file a session's prompt attached from the host, opened through api/local; no path when the server denies it, size -1 when unknown. */
+data class LocalRef(val path: String, val name: String, val size: Long, val kind: String)
+
+fun JSONObject.localRef() = LocalRef(str("path"), str("name"), optLong("size", -1), str("kind"))
 
 /** The server deletes files after this long (uploads.rs KEEP_DAYS); older chips show as expired. */
 const val KEEP_SECONDS = 30 * 86400.0
@@ -343,12 +348,13 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             val voiced = ev.optBoolean("voice") || (type == "assistant" && re in spoken)
             val imgs = ev.optJSONArray("images")
             val files = ev.optJSONArray("files")
+            val local = ev.optJSONArray("attachments").objects().map { it.localRef() }
             val at = put(Item.Msg(key, type, ev.str("text"), List(imgs?.length() ?: 0) { imgs!!.getString(it) }, t,
                 List(files?.length() ?: 0) { files!!.getJSONObject(it).fileRef() }, anchor,
                 if (lane == "t" && type == "assistant") id else 0,
                 thread = ev.str("thread"), threadName = ev.str("thread_name"),
                 // "from" is a number on seimei's events (the turn's trigger), a name on a thread's
-                sender = (ev.opt("from") as? String).orEmpty(), voiced = voiced))
+                sender = (ev.opt("from") as? String).orEmpty(), voiced = voiced, local = local))
             if (id > 0) msgAt[id] = at
             return
         }

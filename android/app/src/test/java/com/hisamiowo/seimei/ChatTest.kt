@@ -150,6 +150,15 @@ class ChatTest {
         assertEquals(listOf("a.jpg", "b.png"), (c.items.last() as Item.Msg).images)
     }
 
+    @Test fun localAttachments() {
+        val c = Chat(utc)
+        val pic = JSONObject().put("path", "/home/me/a.jpg").put("name", "a.jpg").put("size", 2048).put("kind", "image")
+        val denied = JSONObject().put("name", "key.pem").put("kind", "file").put("denied", true)
+        c.add(ev("user", kv = arrayOf("text" to "", "attachments" to org.json.JSONArray().put(pic).put(denied))))
+        assertEquals(listOf(LocalRef("/home/me/a.jpg", "a.jpg", 2048, "image"), LocalRef("", "key.pem", -1, "file")),
+            (c.items.last() as Item.Msg).local)
+    }
+
     @Test fun files() {
         val c = Chat(utc)
         val f = JSONObject().put("id", "ab12").put("name", "notes.txt").put("size", 2048).put("kind", "text")
