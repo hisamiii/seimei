@@ -1841,6 +1841,7 @@ fn fresh_session_info(cached: Option<Value>, sess: &Live) -> Value {
         let mut row = sessions::outside_row(sess, project);
         if let Some(c) = cached {
             row["archived"] = c["archived"].clone();
+            row["adoptable"] = c["adoptable"].clone();
         }
         row
     } else {
@@ -2149,8 +2150,8 @@ async fn worker_release(State(app): Shared, UrlPath(id): UrlPath<String>) -> Res
 /// Hand off: adopt this session as a shikigami, through the same card as seimei's adopt.
 async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Response {
     let (sess, _) = attempt!(user_session(&app, &pid).await);
-    if let Some(app) = sess.app() {
-        return conflict(format!("A {app} session cannot become a shikigami"));
+    if let Err(e) = app.pool.adopt_harness(&sess.kind) {
+        return conflict(format!("{}: {e}", sess.name));
     }
     let app = app.clone();
     tokio::spawn(async move {

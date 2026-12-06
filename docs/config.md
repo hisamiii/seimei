@@ -83,7 +83,7 @@ Notes on the keys:
 - `web = false` still runs the plugins, the GPU queue among them.
 - `[dispatcher] name` is `seimei-dev` with `--dev`.
 - `compact_window` is 80% of `[models] context` when that is less than 400000.
-- An ACP agent is one `[agents.<name>]` entry, such as `command = "vibe-acp"` for Mistral Vibe or `command = "agy"` with `args = ["acp"]` for Antigravity CLI. It keeps its own login, and its permission requests become cards.
+- An ACP agent is one `[agents.<name>]` entry, such as `command = "vibe-acp"` for Mistral Vibe or `command = "agy"` with `args = ["acp"]` for Antigravity CLI. It keeps its own login, and its permission requests become cards. The first entry that runs `agy` is also where the user's own `agy` sessions go on when adopted.
 - Setting `model` on `[agents.<name>]` (or `[dispatcher] model`) calls ACP `session/set_model` on open. Setting `models` lets summon and tune pick among those model ids for shikigami on that agent.
 - `[workers] harness` sets the default shikigami harness when summon leaves `harness` unset.
 - `harness` takes the same values as summon's harness option. A Codex dispatcher is an `[agents.<name>]` entry with `protocol = "codex"`.

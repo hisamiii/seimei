@@ -656,6 +656,9 @@ impl Worker {
             return true;
         }
         let sid = self.rec().session_id;
+        if self.agent().is_some() {
+            return sessions::open_outside(&sid);
+        }
         sessions::live(&Own::new()).iter().any(|s| s.is(&sid))
     }
 
@@ -693,7 +696,9 @@ impl Worker {
             None
         } else {
             let name = self.name();
-            self.to_server(&name, &["--name", &name], Some(&name)).await?
+            // The default harness takes the session's name on the command line; an ACP agent keeps its own title.
+            let extra: Vec<&str> = if self.agent().is_none() { vec!["--name", &name] } else { vec![] };
+            self.to_server(&name, &extra, Some(&name)).await?
         };
         let r = self.rec();
         let path = transcript(&r.session_id, &r.cwd);
@@ -724,7 +729,7 @@ impl Worker {
         extra: &[&str],
         rename: Option<&str>,
     ) -> Result<Option<Value>, String> {
-        self.default_harness_only("open in a terminal")?;
+        self.pool().resume_argv(self)?;
         if !self.rec().started {
             return Err("it has no session yet".into());
         }
@@ -740,7 +745,7 @@ impl Worker {
             }
         }
         self.close().await;
-        if let Some(name) = rename {
+        if let Some(name) = rename.filter(|_| self.agent().is_none()) {
             let r = self.rec();
             if let Some(path) = transcript(&r.session_id, &r.cwd) {
                 retitle(&path, &r.session_id, name).map_err(|e| format!("could not rename its session: {e}"))?;
@@ -1720,6 +1725,8 @@ pub struct Adoption {
     pub name: String,
     pub session_id: String,
     pub cwd: String,
+    /// "acp:<agent>" for an external app's session, None for the default harness.
+    pub harness: Option<String>,
     pub model: String,
     pub effort: Option<String>,
     pub context: String,
@@ -1898,6 +1905,25 @@ impl Pool {
     /// A harness setting's key in usage.json (see `usage::harness_key`).
     pub fn harness_key(&self, setting: Option<&str>) -> String {
         crate::usage::harness_key(setting, self.agents.get())
+    }
+
+    /// The harness a session of the user's goes on under when adopted, with its agent: None for the default harness's own sessions.
+    /// An external app's session needs the [agents] entry that runs that app; Err says why there is none.
+    pub fn adopt_harness(&self, kind: &str) -> Result<Option<(String, Agent)>, String> {
+        let Some(src) = sessions::source_for_kind(kind) else { return Ok(None) };
+        let agents = self.agents.get().cloned().unwrap_or_default();
+        let name = src.agent(&agents)?;
+        let agent = agents.get(&name).cloned().ok_or_else(|| format!("no ACP agent {name} in config [agents]"))?;
+        Ok(Some((format!("acp:{name}"), agent)))
+    }
+
+    /// Whether a row of the session list can be handed off: the harness's interactive and background sessions, and an external app's when an agent runs it.
+    pub fn adoptable(&self, row: &Value) -> bool {
+        match self.adopt_harness(row["kind"].as_str().unwrap_or("")) {
+            Ok(Some(_)) => true,
+            Ok(None) => row["kind"] == "interactive" || harness::background(row),
+            Err(_) => false,
+        }
     }
 
     /// The configured ACP agent for a harness name ("acp:<name>"), if any.
@@ -2178,7 +2204,11 @@ impl Pool {
 
     /// The user's running sessions, as the page lists them.
     pub fn user_sessions(&self) -> Vec<Value> {
-        sessions::listing(&self.own_sessions())
+        let mut rows = sessions::listing(&self.own_sessions());
+        for r in &mut rows {
+            r["adoptable"] = json!(self.adoptable(r));
+        }
+        rows
     }
 
     /// show_image and send_file for one of the user's own sessions (`seimei mcp`): the session is the one whose process runs the caller.
@@ -2429,16 +2459,30 @@ impl Pool {
         Ok(w)
     }
 
-    /// The command that resumes a shikigami's session in a terminal, as the plugins run it (the queue's wrapper).
-    pub fn resume_argv(&self, w: &Worker) -> Vec<String> {
+    /// The command that resumes a session in a terminal, as the plugins run it (the queue's wrapper).
+    /// `on` is an ACP harness, or None for the default; Err: that agent has no terminal command for its sessions.
+    pub fn terminal_argv(&self, on: Option<&str>, name: &str, session_id: &str) -> Result<Vec<String>, String> {
+        let argv = match on {
+            None => harness::resume_argv(session_id.into()),
+            Some(h) => (self.agent(h).and_then(|a| crate::agy::resume_argv(&a, session_id))).ok_or_else(|| {
+                let agent = h.strip_prefix("acp:").unwrap_or(h);
+                format!("{name} runs on the ACP agent {agent}, which cannot open in a terminal")
+            })?,
+        };
+        Ok(self.plugins.wrap(name, argv))
+    }
+
+    /// The command that resumes a shikigami's session in a terminal.
+    pub fn resume_argv(&self, w: &Worker) -> Result<Vec<String>, String> {
         let r = w.rec();
-        self.plugins.wrap(&r.name, harness::resume_argv(r.session_id))
+        let h = w.agent().map(|a| format!("acp:{a}"));
+        self.terminal_argv(h.as_deref(), &r.name, &r.session_id)
     }
 
     /// Open its session in a terminal on the server: the window it opened in (its id, when known).
     async fn open_terminal(&self, w: &Worker, title: &str, extra: &[&str]) -> Result<Option<Value>, String> {
-        let r = w.rec();
-        self.open_session(&r.name, &r.session_id, &r.cwd, title, extra).await
+        let argv = self.resume_argv(w)?;
+        self.open_argv(argv, &w.rec().cwd, title, extra).await
     }
 
     /// Resume a session in a terminal on the server, in its folder, with `extra` after the command (a first message).
@@ -2450,7 +2494,18 @@ impl Pool {
         title: &str,
         extra: &[&str],
     ) -> Result<Option<Value>, String> {
-        let mut argv = self.plugins.wrap(name, harness::resume_argv(session_id.into()));
+        let argv = self.terminal_argv(None, name, session_id)?;
+        self.open_argv(argv, cwd, title, extra).await
+    }
+
+    /// Run a command in a terminal on the server, in cwd, with `extra` after it.
+    pub async fn open_argv(
+        &self,
+        mut argv: Vec<String>,
+        cwd: &str,
+        title: &str,
+        extra: &[&str],
+    ) -> Result<Option<Value>, String> {
         argv.extend(extra.iter().map(|a| a.to_string()));
         let words: Vec<String> = argv.iter().map(|a| sh_quote(a)).collect();
         let term = self.terminal.replace("{cwd}", &sh_quote(cwd)).replace("{title}", &sh_quote(title));
@@ -2501,6 +2556,7 @@ impl Pool {
                     created: at,
                     updated: at,
                     adopted: Some(a.origin.clone()),
+                    harness: a.harness.clone(),
                     ..Record::default()
                 };
                 (self.add_worker(rec)?, None)
@@ -2541,6 +2597,9 @@ impl Pool {
         first: &str,
     ) -> Result<(), String> {
         let r = w.rec();
+        // A loaded ACP session never had the shikigami prompt: its first message carries it, as a new session's does.
+        let first =
+            if before.is_none() && w.agent().is_some() { format!("{}\n{first}", w.prompt()) } else { first.into() };
         match before {
             None => {
                 if self.file(w, &a.origin, a.project.as_deref(), a.link.as_deref()).is_err() {
@@ -2578,7 +2637,7 @@ impl Pool {
                 self.summoned(w, "You handed it off");
             }
         }
-        w.send(first, None, vec![]).await
+        w.send(&first, None, vec![]).await
     }
 
     /// The released shikigami this session is (the harness may have moved it on to a new transcript).

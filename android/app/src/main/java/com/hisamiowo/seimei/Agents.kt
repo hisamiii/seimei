@@ -558,7 +558,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
                 }
                 // One tap each way between seimei and the user.
                 val canHand = if (pg.kind == "worker") pg.row.optBoolean("started", true) && pg.row.str("state") !in setOf("released", "starting")
-                    else pg.row.str("kind") in setOf("interactive", "background")
+                    else pg.row.opt("adoptable") as? Boolean ?: (pg.row.str("kind") in setOf("interactive", "background"))
                 // A thread's Send: once it has said something, while it is not a shikigami
                 if (thread && !draft && pg.row.str("shikigami").isEmpty() && pg.items.any { it is Item.Msg && it.role == "assistant" })
                     FilledTonalButton({ sending = true }, Modifier.height(40.dp).semantics { contentDescription = "Send to seimei" },

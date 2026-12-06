@@ -1,7 +1,7 @@
 //! Every agent session on the server, read from the harness's session registry and transcripts; the user's ones for the page, and what they run into for the dispatcher.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -26,8 +26,8 @@ use crate::util::{
     as_text, chars, children, data_dir, mtime, now, read_json, read_tail, save_json, sha256_hex, stat_field,
 };
 use crate::vibe;
-use crate::workers::Pool;
 use crate::workers::harness::{self, transcript, waiting_text};
+use crate::workers::{Agent, Pool};
 
 /// What peek and the timeline read from the end of a transcript.
 const TAIL: u64 = 4 << 20;
@@ -210,6 +210,10 @@ pub trait SessionSource: Sync {
     }
     /// Lightweight fingerprint for `Watcher::follow` (changes whenever new steps appear).
     fn fingerprint(&self, row: &Live, tick: u64) -> Option<u64>;
+    /// The configured ACP agent an adopted session of this app goes on under, by its [agents] name; Err says why none.
+    fn agent(&self, _agents: &BTreeMap<String, Agent>) -> Result<String, String> {
+        Err(format!("a {} session cannot become a shikigami", self.app()))
+    }
 }
 
 static SOURCES: [&'static dyn SessionSource; 3] = [&dsh_web::SOURCE, &vibe::SOURCE, &agy::SOURCE];
@@ -232,6 +236,12 @@ pub fn source_for_pid(pid: i64) -> Option<&'static dyn SessionSource> {
 /// The external provider owning `row`, if any.
 pub fn source_for(row: &Live) -> Option<&'static dyn SessionSource> {
     sources().iter().copied().find(|s| s.owns(row))
+}
+
+/// Whether a process of an external app holds the session `sid` open right now.
+pub fn open_outside(sid: &str) -> bool {
+    let own = Own::new();
+    sources().iter().any(|src| src.inbox_rows(&own).iter().any(|s| s.is(sid)))
 }
 
 /// Whether `pid` sits in synthetic key band `band` (`band << 32 .. (band + 1) << 32`).
@@ -1001,12 +1011,15 @@ pub fn outside_row(s: &Live, project: Value) -> Value {
     };
     let inbox = source_for(s).map_or(Value::Null, |src| src.inbox_path(s));
     let stoppable = source_for(s).is_some_and(|src| src.can_stop(s));
+    // The real process behind the key in `pid`, with its start time: what adopt signals and checks for pid reuse.
+    let holder = source_for(s).and_then(|src| src.holder_pid(s));
+    let start = holder.and_then(|p| stat_field(p, 19));
     json!({"pid": s.pid, "name": s.name, "session_id": s.session_id, "status": status, "waiting_for": waiting,
         "waiting_text": waiting_text, "since": s.since, "active": s.active, "cwd": s.cwd, "kind": s.kind,
         "question": !ask.is_null(), "ask": if ask.is_null() { Value::Null } else { first },
         "project": project, "line": line, "context": null, "doing": s.rec["doing"], "model": s.rec["model"],
-        "effort": null, "ask_detail": ask, "job": null, "moved_from": null, "screen": s.pid, "proc_start": null,
-        "reach": s.rec["reach"], "stoppable": stoppable, "inbox": inbox})
+        "effort": null, "ask_detail": ask, "job": null, "moved_from": null, "screen": s.pid, "proc_start": start,
+        "holder": holder, "reach": s.rec["reach"], "stoppable": stoppable, "inbox": inbox})
 }
 
 /// What the scan knows about one session.
@@ -1290,6 +1303,7 @@ impl Watcher {
     fn mark(&self, rows: &mut [Value]) {
         for r in rows {
             r["archived"] = json!(self.pool.archive.session(r));
+            r["adoptable"] = json!(self.pool.adoptable(r));
         }
     }
 

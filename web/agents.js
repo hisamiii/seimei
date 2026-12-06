@@ -489,7 +489,7 @@ function head() {
     question(P.row.state === 'asking' ? { text: P.row.question } : null);
   }
   const can = P.kind === 'worker' ? P.row.started !== false && !['released', 'starting'].includes(P.row.state)
-    : ['interactive', 'background'].includes(P.row.kind);
+    : P.row.adoptable ?? ['interactive', 'background'].includes(P.row.kind);
   P.hand.hidden = !can;
   P.hand.textContent = P.kind === 'worker' ? 'Take over' : 'Hand off';
   P.hand.setAttribute('aria-label', P.kind === 'worker' ? `Take over ${x.name}` : `Hand ${x.name} off to seimei`);

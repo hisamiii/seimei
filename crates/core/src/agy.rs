@@ -1613,6 +1613,21 @@ impl SessionSource for Source {
         let (db_s, wal_s) = db_of(row).as_deref().map(db_stamps).unwrap_or((0, 0));
         Some(sessions::mix_stamps(&[sessions::file_stamp(&compact), sessions::file_stamp(&full), db_s, wal_s]))
     }
+
+    fn agent(&self, agents: &BTreeMap<String, Agent>) -> Result<String, String> {
+        agent_name(agents)
+            .ok_or_else(|| "no ACP agent in config [agents] runs agy, so it cannot go on as a shikigami".into())
+    }
+}
+
+/// The first [agents] entry that runs `agy` over ACP: an adopted `agy` session goes on under it.
+fn agent_name(agents: &BTreeMap<String, Agent>) -> Option<String> {
+    agents.iter().find(|(_, a)| a.protocol == "acp" && is_binary(Path::new(&a.command))).map(|(n, _)| n.clone())
+}
+
+/// The command that resumes a conversation in a terminal, for an agent that runs `agy`: `agy --conversation <id>`.
+pub fn resume_argv(agent: &Agent, sid: &str) -> Option<Vec<String>> {
+    is_binary(Path::new(&agent.command)).then(|| vec![agent.command.clone(), "--conversation".into(), sid.into()])
 }
 
 /// Timeout for one `agy -p /usage --output-format json` quota query.
@@ -2198,6 +2213,22 @@ mod tests {
         assert!(!is_agy(&args(&["/home/u/.local/bin/agy", "acp"])));
         assert!(!is_agy(&args(&["agy", "models"])));
         assert!(!is_agy(&args(&["vim", "agy"])));
+    }
+
+    #[test]
+    fn an_adopted_session_goes_on_under_the_acp_agent_that_runs_agy() {
+        let agent = |command: &str, protocol: &str| Agent {
+            command: command.into(),
+            protocol: protocol.into(),
+            ..Agent::default()
+        };
+        let mut agents = BTreeMap::from([("codex".to_string(), agent("codex", "codex"))]);
+        assert!(SOURCE.agent(&agents).is_err_and(|e| e.contains("no ACP agent in config [agents] runs agy")));
+        agents.insert("gem".into(), agent("/home/u/.local/bin/agy", "acp"));
+        assert_eq!(SOURCE.agent(&agents), Ok("gem".into()));
+        let argv = resume_argv(&agents["gem"], "c0ffee").unwrap();
+        assert_eq!(argv, ["/home/u/.local/bin/agy", "--conversation", "c0ffee"]);
+        assert!(resume_argv(&agents["codex"], "c0ffee").is_none());
     }
 
     #[test]

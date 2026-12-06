@@ -56,7 +56,7 @@ The page and the app list them next to the other sessions, with the same rows an
 - The model's reasoning parts become `reasoning` events. The page and the app fold each one into a "Thought" chip, the tool activity chip's shape, that opens on tap.
 - A message from the page goes through `session/prompt`, as session_message's does.
 - An open question shows, but the user answers it in dsh web: dsh web takes that answer only over its own socket.
-- Hand off refuses a dsh session, since only the harness's own sessions can become shikigami.
+- Hand off refuses a dsh session, since no ACP agent of seimei's goes on with one.
 
 The API takes only a signed browser cookie. seimei signs one per call with the secret dsh web keeps in `.credentials.yaml` in its home folder. The server signs the same cookie after a login with its token, so seimei needs no token from the printed URL. The dispatcher cannot answer a dsh session's questions; the user answers them in dsh web.
 
@@ -76,6 +76,8 @@ A dsh web session gets the same socket at `$XDG_RUNTIME_DIR/seimei/dsh/<id>.sock
 - `USER_INPUT`, `PLANNER_RESPONSE` (thinking, text and tool calls) and `GENERIC` tool outputs give what session_peek and the session page show. An open `ask_question` call is a question for the user.
 - The session page polls from the newest step index. A message from the page or session_message is typed into the kitty window that shows the session, then Enter, with Shift+Enter between lines.
 - Each running session gets a messaging socket at `$XDG_RUNTIME_DIR/seimei/agy/<id>.sock`, mode 600, which types peer frames into its window past the dispatcher with an audit line. `seimei mcp` also recognizes `agy` sessions up the caller's process tree.
+- Hand off and adopt work when an `[agents]` entry runs `agy` over ACP. The session goes on as a shikigami on that agent, through `session/load` on the same id and folder. A row's `pid` is a key, so adopt signals the `holder` process the row also carries. `agy` does not lock a conversation against a second process, so its own process ends before the shikigami loads the conversation. If the shikigami then fails to start, the session opens again in a terminal on the server. Without such an agent, Hand off is hidden and adopt refuses.
+- Take over and Open on server resume such a shikigami's conversation in a terminal with `agy --conversation <id>`.
 
 A message to the dispatcher or a shikigami during its turn cuts in at once, as the terminal's "send now" does. A tool call that runs finishes first.
 

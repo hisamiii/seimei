@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A fake ACP agent (agent-client-protocol v1, JSON-RPC over stdio) for seimei's ACP client.
 It never reaches a model: each prompt plays the script its "!command" line picks (see turn()), and what no script takes is echoed back.
-Sessions live in $FAKE_ACP_DIR/sessions/<id>.json; session/load replays one. $FAKE_ACP_NO_LOAD turns loadSession off, $FAKE_ACP_RESUME turns session/resume on (no replay), and $FAKE_ACP_EARLY_MCP names a stdio MCP server whose tools it lists while it opens a session, as Codex does (!early says what it got). A file crash-next-load in $FAKE_ACP_DIR makes the next session/load exit the agent.
+Sessions live in $FAKE_ACP_DIR/sessions/<id>.json; session/load replays one. $FAKE_ACP_NO_LOAD turns loadSession off, $FAKE_ACP_RESUME turns session/resume on (no replay), and $FAKE_ACP_EARLY_MCP names a stdio MCP server whose tools it lists while it opens a session, as Codex does (!early says what it got). A file crash-next-load in $FAKE_ACP_DIR makes the next session/load exit the agent, and $FAKE_ACP_PRESENCE, a presence folder, makes each one note in loads.jsonl whether a process still held <folder>/<sid>.lock.
 Every message both ways goes to $FAKE_ACP_LOG as JSON lines {"dir": "in" or "out", "pid": ..., "msg": ...}, so a test can check them against the protocol's types."""
 import json
 import os
@@ -67,6 +67,22 @@ def say(sid: str, text: str, kind: str = "agent_message_chunk"):
             s = sessions.get(sid)
             if s is not None:
                 s["history"].append([kind, text])
+
+
+def loaded(sid: str, cwd: str):
+    """For the adopt tests: note whether another process held the session's presence lock as it loaded."""
+    folder = os.environ.get("FAKE_ACP_PRESENCE")
+    if not folder:
+        return
+    lock = str(Path(folder) / f"{sid}.lock")
+    held = False
+    for fd in Path("/proc").glob("[0-9]*/fd/*"):
+        try:
+            held = held or os.readlink(fd) == lock
+        except OSError:
+            continue
+    with (DIR / "loads.jsonl").open("a") as f:
+        f.write(json.dumps({"sid": sid, "cwd": cwd, "held": held}) + "\n")
 
 
 def save(sid: str):
@@ -316,6 +332,7 @@ def handle(msg: dict):
                 send({"id": i, "error": {"code": -32002, "message": f"no session {sid}"}})
                 return
             if method == "session/load":
+                loaded(sid, p["cwd"])
                 # A load that crashes the agent once, as a slow replay that times out would fail.
                 crash = DIR / "crash-next-load"
                 if crash.exists():

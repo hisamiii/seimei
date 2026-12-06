@@ -16,7 +16,7 @@ use crate::sessions;
 use crate::terminal;
 use crate::transcripts::brief;
 use crate::util::{as_text, chars, children, now, read_json, save_json, stat_field};
-use crate::workers::{Adoption, Pool, Worker, harness};
+use crate::workers::{Adoption, Agent, Pool, Worker, harness};
 
 const SHELLS: [&str; 5] = ["bash", "zsh", "fish", "sh", "dash"];
 /// An approved adoption waits this long for its idle.
@@ -115,6 +115,32 @@ fn idle(s: &Value) -> bool {
     s["status"] == "idle" && s["question"] != true
 }
 
+/// The process that runs a session: an external app's row has a key in `pid` and its real process in `holder`.
+fn holder(s: &Value) -> i64 {
+    s["holder"].as_i64().or_else(|| s["pid"].as_i64()).unwrap_or(0)
+}
+
+/// The app a session runs in, as the card and the report name it.
+fn app(s: &Value) -> &'static str {
+    sessions::source_for_kind(s["kind"].as_str().unwrap_or("")).map_or("Claude Code", |src| src.app())
+}
+
+/// The model a session gets on an ACP agent: the one asked for, else its own when the agent has it, else the agent's default.
+fn acp_model(h: &str, a: &Agent, wish: &str, own: &str) -> Result<String, String> {
+    let known = |m: &str| a.models.is_empty() || a.models.iter().any(|x| x == m);
+    if !wish.is_empty() {
+        return if known(wish) {
+            Ok(wish.into())
+        } else {
+            Err(format!("model for {h} is one of {}", a.models.join(", ")))
+        };
+    }
+    if !own.is_empty() && known(own) {
+        return Ok(own.into());
+    }
+    Ok(a.model.clone().or_else(|| a.models.first().cloned()).unwrap_or_else(|| h.to_string()))
+}
+
 /// What adopt was asked for beyond the session; adopt-pending.json keeps it as these keys.
 #[derive(Clone, Default)]
 pub struct Wish {
@@ -206,7 +232,7 @@ impl Adopter {
             pending.retain(|pid, p| {
                 let Ok(pid) = pid.parse::<i64>() else { return false };
                 let s = &p["s"];
-                let mut rec = json!({"pid": pid});
+                let mut rec = json!({"pid": holder(s)});
                 if !s["proc_start"].is_null() && s["proc_start"] != "" && s["proc_start"] != 0 {
                     rec["procStart"] = s["proc_start"].clone();
                 }
@@ -243,13 +269,22 @@ impl Adopter {
             s = hit.and_then(|pid| rows.iter().find(|r| r["pid"] == json!(pid)).cloned());
         }
         let Some(s) = s else { return Ok(format!("No session of the user's is named \"{key}\".")) };
-        let (name, pid) = (as_text(&s["name"]), s["pid"].as_i64().unwrap_or(0));
+        let (name, pid, proc) = (as_text(&s["name"]), s["pid"].as_i64().unwrap_or(0), holder(&s));
         let bg = harness::background(&s);
-        if s["kind"] != "interactive" && !bg {
+        let on = match self.pool.adopt_harness(&as_text(&s["kind"])) {
+            Ok(on) => on,
+            Err(e) => return Ok(format!("{name} stays as it is: {e}.")),
+        };
+        if on.is_none() && s["kind"] != "interactive" && !bg {
             return Ok(format!(
                 "{name} is a {} session; only interactive and background ones can be adopted.",
                 as_text(&s["kind"])
             ));
+        }
+        if let Some((h, a)) = &on
+            && let Err(e) = acp_model(h, a, &wish.model, &as_text(&s["model"]))
+        {
+            return Ok(format!("Not adopted: {e}."));
         }
         let pending = self.waiting.lock().unwrap().contains_key(&pid);
         if pending && when != "now" {
@@ -257,7 +292,7 @@ impl Adopter {
                 "{name} is already waiting to be adopted at its next idle; when=now adopts it now instead."
             ));
         }
-        let held = tokio::task::spawn_blocking(move || jobs(pid)).await.unwrap_or_default();
+        let held = tokio::task::spawn_blocking(move || jobs(proc)).await.unwrap_or_default();
         let moment = if when == "now" { "Now, interrupting it if it works" } else { "When it next goes idle" };
         let ends = if bg {
             format!(
@@ -265,8 +300,9 @@ impl Adopter {
                 as_text(&s["job"])
             )
         } else {
-            format!("its Claude Code (pid {pid}) ends")
+            format!("its {} (pid {proc}) ends", app(&s))
         };
+        let under = on.as_ref().map(|(h, _)| format!(" on {h}")).unwrap_or_default();
         let held_text = if held.is_empty() {
             "Background processes it started end with it. ".to_string()
         } else {
@@ -280,7 +316,7 @@ impl Adopter {
         };
         let card = json!({"action": "command",
             "target": format!("adopt your session \"{name}\" as a shikigami{}", if pending { " now" } else { "" }),
-            "detail": format!("{moment}: {ends} and the conversation goes on in the background as a shikigami. \
+            "detail": format!("{moment}: {ends} and the conversation goes on in the background as a shikigami{under}. \
                 {held_text}{window}")});
         let outcome = self.approvals.hold(card, "seimei", None).await;
         if outcome != "approved" {
@@ -340,7 +376,8 @@ impl Adopter {
                 && now() - since > SHELL_NOTE
             {
                 told = true;
-                let held = tokio::task::spawn_blocking(move || jobs(pid)).await.unwrap_or_default();
+                let proc = holder(&row);
+                let held = tokio::task::spawn_blocking(move || jobs(proc)).await.unwrap_or_default();
                 let list: Vec<String> = held.iter().take(3).map(|j| chars(j, 160)).collect();
                 let list = if list.is_empty() { "no job found".to_string() } else { list.join("; ") };
                 notify(
@@ -374,9 +411,8 @@ impl Adopter {
         if !w.rec().started {
             return Ok(format!("{name} has no session yet; nothing to hand over."));
         }
-        w.default_harness_only("be handed to you as a session")?;
+        let argv = self.pool.resume_argv(w)?;
         if card {
-            let argv = self.pool.resume_argv(w);
             let shown = argv[..argv.len() - 1].join(" ");
             let first =
                 if matches!(state.as_str(), "running" | "asking") { "It is stopped first, then i" } else { "I" };
@@ -407,26 +443,37 @@ impl Adopter {
     }
 
     /// End the session's process and go on with its conversation as a shikigami.
+    /// What the old process left running (a language server, a job that outlived it) ends too, as the card said.
     pub async fn adopt(&self, s: &Value, interrupt: bool, wish: &Wish) -> Result<String, String> {
-        let (name, pid) = (as_text(&s["name"]), s["pid"].as_i64().unwrap_or(0));
+        let (name, pid, proc) = (as_text(&s["name"]), s["pid"].as_i64().unwrap_or(0), holder(s));
+        let on = self.pool.adopt_harness(&as_text(&s["kind"]))?;
         let bg = harness::background(s);
-        let win = if bg { None } else { terminal::window(pid).ok() };
-        let shell = if bg { 0 } else { ppid(pid) };
+        let win = if bg { None } else { terminal::window(proc).ok() };
+        let shell = if bg { 0 } else { ppid(proc) };
         let shell = if SHELLS.contains(&comm(shell).as_str()) { shell } else { 0 };
-        let interrupted = interrupt && !idle(s) && self.interrupt(pid, bg, &win).await?;
-        let a = adoption(s, wish).await;
-        let kids = tokio::task::spawn_blocking(move || descendants(pid)).await.unwrap_or_default();
-        // The shikigami starts first: if it cannot, the user's session goes on untouched.
-        let (w, before) = self.pool.adopt_start(&a).await.map_err(|e| {
-            let cut = if interrupted { " (interrupted mid-turn)" } else { "" };
-            format!("{e}; nothing ended, session \"{name}\" still runs{cut}")
-        })?;
-        if let Err(e) = end(s, pid, bg).await {
-            self.pool.adopt_undo(&w, before).await;
-            return Err(e);
-        }
-        // What the old process left running (a language server, a job that outlived it) ends too, as the card said.
-        end_left(&kids).await;
+        let a = adoption(s, wish, on.as_ref()).await?;
+        let interrupted = interrupt && !idle(s) && self.interrupt(pid, proc, bg, &win).await?;
+        let kids = tokio::task::spawn_blocking(move || descendants(proc)).await.unwrap_or_default();
+        let cut = if interrupted { " (interrupted mid-turn)" } else { "" };
+        let (w, before) = if on.is_some() {
+            // An external app does not lock its conversation against a second process: its own ends first, so only one ever writes it.
+            end(s, proc, false).await?;
+            end_left(&kids).await;
+            match self.pool.adopt_start(&a).await {
+                Ok(started) => started,
+                Err(e) => return Err(format!("{e}; {}{cut}", self.reopen(&a, &name).await)),
+            }
+        } else {
+            // The shikigami starts first: if it cannot, the user's session goes on untouched.
+            let started = (self.pool.adopt_start(&a).await)
+                .map_err(|e| format!("{e}; nothing ended, session \"{name}\" still runs{cut}"))?;
+            if let Err(e) = end(s, proc, bg).await {
+                self.pool.adopt_undo(&started.0, started.1).await;
+                return Err(e);
+            }
+            end_left(&kids).await;
+            started
+        };
         let died = ended_jobs(&kids);
         let window = close_window(&win, shell, bg, wish.close_window).await;
         let first = first_message(&name, bg, interrupted, &died);
@@ -440,10 +487,13 @@ impl Adopter {
             ));
         }
         let mut said = format!("adopted session \"{name}\" as shikigami {} ({})", w.name(), w.id);
+        if let Some(h) = &a.harness {
+            said += &format!(" on {h}");
+        }
         if interrupted {
             said += ", interrupted mid-turn";
         }
-        said += &format!("; its Claude Code (pid {pid}) ended");
+        said += &format!("; its {} (pid {proc}) ended", app(s));
         if died.is_empty() {
             said += "; nothing else ended with it";
         } else {
@@ -457,15 +507,28 @@ impl Adopter {
         Ok(said)
     }
 
+    /// The user's session ended but its shikigami did not start: it opens again in a terminal on the server. What became of it, for the error.
+    async fn reopen(&self, a: &Adoption, name: &str) -> String {
+        let argv = match self.pool.terminal_argv(a.harness.as_deref(), name, &a.session_id) {
+            Ok(argv) => argv,
+            Err(e) => return format!("session \"{name}\" ended and could not be opened again ({e})"),
+        };
+        let shown = argv.join(" ");
+        match self.pool.open_argv(argv, &a.cwd, name, &[]).await {
+            Ok(_) => format!("session \"{name}\" ended and opened again in a terminal on the server ({shown})"),
+            Err(e) => format!("session \"{name}\" ended and could not be opened again ({e}): run {shown} in {}", a.cwd),
+        }
+    }
+
     /// Stop the turn in flight: a background session needs nothing, since its stop ends the turn too.
-    /// Otherwise Esc, like the user at the keyboard (SIGINT without the window), then a wait for it to settle.
-    async fn interrupt(&self, pid: i64, bg: bool, win: &Option<terminal::Window>) -> Result<bool, String> {
+    /// Otherwise Esc, like the user at the keyboard (SIGINT to its process without the window), then a wait for its row to settle.
+    async fn interrupt(&self, pid: i64, proc: i64, bg: bool, win: &Option<terminal::Window>) -> Result<bool, String> {
         if bg {
             return Ok(true);
         }
         match win {
-            Some(w) if terminal::reachable(pid).is_none() => terminal::key(w, "escape").await?,
-            _ => kill(pid, libc::SIGINT),
+            Some(w) if terminal::reachable(proc).is_none() => terminal::key(w, "escape").await?,
+            _ => kill(proc, libc::SIGINT),
         }
         for _ in 0..SETTLE * 2 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -478,7 +541,8 @@ impl Adopter {
 }
 
 /// The shikigami a session becomes: the wish's model, effort and context, else the session's own, else the plan's.
-async fn adoption(s: &Value, wish: &Wish) -> Adoption {
+/// On an ACP agent (`on`): a model that agent has, and no effort, which only the default harness takes.
+async fn adoption(s: &Value, wish: &Wish, on: Option<&(String, Agent)>) -> Result<Adoption, String> {
     let name = as_text(&s["name"]);
     let path = harness::transcript(&as_text(&s["session_id"]), &as_text(&s["cwd"]));
     let tokens = match path {
@@ -487,27 +551,31 @@ async fn adoption(s: &Value, wish: &Wish) -> Adoption {
     }
     .and_then(|b| b["tokens"].as_i64())
     .unwrap_or(0);
-    let model = match (wish.model.as_str(), s["model"].as_str().filter(|m| !m.is_empty())) {
-        ("", Some(m)) => format!("claude-{m}"),
-        ("", None) => crate::plan::get().work.clone(),
-        (m, _) => m.into(),
+    let own = s["model"].as_str().filter(|m| !m.is_empty());
+    let model = match (on, wish.model.as_str(), own) {
+        (Some((h, a)), m, own) => acp_model(h, a, m, own.unwrap_or(""))?,
+        (None, "", Some(m)) => format!("claude-{m}"),
+        (None, "", None) => crate::plan::get().work.clone(),
+        (None, m, _) => m.into(),
     };
     let effort = Some(wish.effort.clone())
         .filter(|e| !e.is_empty())
-        .or_else(|| s["effort"].as_str().filter(|e| !e.is_empty()).map(String::from));
+        .or_else(|| s["effort"].as_str().filter(|e| !e.is_empty()).map(String::from))
+        .filter(|_| on.is_none());
     let context =
         if wish.context.is_empty() { crate::plan::get().context_for(tokens).to_string() } else { wish.context.clone() };
-    Adoption {
+    Ok(Adoption {
         name: if wish.name.is_empty() { name.clone() } else { wish.name.clone() },
         session_id: as_text(&s["session_id"]),
         cwd: as_text(&s["cwd"]),
+        harness: on.map(|(h, _)| h.clone()),
         model,
         effort,
         context,
         origin: name,
         project: Some(wish.project.clone()).filter(|p| !p.is_empty()),
         link: Some(wish.task_id.clone()).filter(|t| !t.is_empty()),
-    }
+    })
 }
 
 /// The jobs that ended with the old session.
@@ -613,5 +681,23 @@ mod tests {
         assert!(idle(&json!({"status": "idle"})));
         assert!(!idle(&json!({"status": "idle", "question": true})));
         assert!(!idle(&json!({"status": "busy"})));
+    }
+
+    #[test]
+    fn an_outside_session_runs_in_its_holder() {
+        assert_eq!(holder(&json!({"pid": 12884901889_i64, "holder": 4242})), 4242);
+        assert_eq!(holder(&json!({"pid": 41, "holder": null})), 41);
+    }
+
+    #[test]
+    fn an_acp_model_is_the_wish_then_the_sessions_then_the_agents() {
+        let a = Agent { model: Some("b".into()), models: vec!["a".into(), "b".into()], ..Agent::default() };
+        assert_eq!(acp_model("acp:x", &a, "a", "b"), Ok("a".into()));
+        assert_eq!(acp_model("acp:x", &a, "z", ""), Err("model for acp:x is one of a, b".into()));
+        assert_eq!(acp_model("acp:x", &a, "", "a"), Ok("a".into()));
+        assert_eq!(acp_model("acp:x", &a, "", "gone"), Ok("b".into()), "one the agent lacks falls back");
+        let any = Agent::default();
+        assert_eq!(acp_model("acp:x", &any, "", "own"), Ok("own".into()));
+        assert_eq!(acp_model("acp:x", &any, "", ""), Ok("acp:x".into()));
     }
 }
