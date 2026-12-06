@@ -909,7 +909,7 @@ function stick(force = false) {
 // Draws what is new (an event with an id already drawn is skipped) and keeps the page's last KEEP_PAGE events.
 const KEEP_PAGE = 400;
 // What a session's timeline holds: a copy of another shape is drawn anew, so bump it when the server shows more of a transcript.
-const SHAPE = 4;
+const SHAPE = 5;
 function resetTimeline() {
   P.thread.replaceChildren();
   P.empty = el('div', 'note', 'Nothing yet');

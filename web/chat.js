@@ -747,14 +747,42 @@ export function fileChip(f, t, from = null) {
     a.href = `api/uploads/${f.id}`;
     a.download = f.name;
   }
-  const ic = el('span', 'ic');
-  ic.append(svg(fileIcon(f.kind), 20));
-  const txt = el('span', 'txt');
   const what = from ? `${from}, ${size(f.size)}` : `${size(f.size)} ${KIND_LABEL[f.kind] || 'File'}`;
-  txt.append(el('b', null, f.name), el('small', null, expired ? `${what} (Expired)` : what));
-  a.append(ic, txt);
-  if (!expired) a.append(svg('M12 4v11M7 10.5l5 5 5-5M5 20h14', 18));
+  chipBody(a, f.kind, f.name, expired ? `${what} (Expired)` : what, !expired);
   return a;
+}
+
+function chipBody(a, kind, name, what, arrow) {
+  const ic = el('span', 'ic');
+  ic.append(svg(fileIcon(kind), 20));
+  const txt = el('span', 'txt');
+  txt.append(el('b', null, name), el('small', null, what));
+  a.append(ic, txt);
+  if (arrow) a.append(svg('M12 4v11M7 10.5l5 5 5-5M5 20h14', 18));
+}
+
+// A file a session's prompt attached from the host: local.js previews or downloads it, as a file:// link.
+function localChip(f) {
+  const a = el(f.path ? 'a' : 'div', `fchip${f.path ? ' sl file-link' : ' expired'}`);
+  if (f.path) {
+    a.href = '#file';
+    a.dataset.filePath = f.path;
+    a.title = f.path;
+  }
+  const label = KIND_LABEL[f.kind] || 'File';
+  const what = f.denied ? 'Denied path' : f.size != null ? `${size(f.size)} ${label}` : `${label} (Missing)`;
+  chipBody(a, f.kind, f.name || 'file', what, !!f.path);
+  return a;
+}
+
+// A picture a session's prompt attached from the host; a tap opens it in local.js's viewer.
+function localPic(f) {
+  const img = el('img', 'local-pic');
+  img.src = `api/local?raw=1&path=${encodeURIComponent(f.path)}`;
+  img.dataset.localPath = f.path;
+  img.loading = 'lazy';
+  img.alt = f.name || '';
+  return img;
 }
 
 // Whose picture or file it is when not seimei's: a shikigami's line opens its page, a session's only names it.
@@ -776,14 +804,20 @@ function message(ev) {
   if (ev.type === 'assistant') node.innerHTML = md(ev.text);
   else {
     if (ev.quote) node.append(anchor(ev.quote, ev.quote_id, ev.quote_lane || 't'));
-    if (ev.images?.length) {
-      const pics = el('div', `pics n${Math.min(ev.images.length, 3)}${ev.text ? '' : ' only'}`);
-      ev.images.forEach((n, i) => pics.append(pic(n, ev.sizes?.[i])));
+    const local = ev.attachments || [];
+    const shots = local.filter((f) => f.kind === 'image' && f.path);
+    const docs = local.filter((f) => !shots.includes(f));
+    if (ev.images?.length || shots.length) {
+      const n = (ev.images?.length || 0) + shots.length;
+      const pics = el('div', `pics n${Math.min(n, 3)}${ev.text ? '' : ' only'}`);
+      (ev.images || []).forEach((name, i) => pics.append(pic(name, ev.sizes?.[i])));
+      shots.forEach((f) => pics.append(localPic(f)));
       node.append(pics);
     }
-    if (ev.files?.length) {
+    if (ev.files?.length || docs.length) {
       const box = el('div', 'files');
-      ev.files.forEach((f) => box.append(fileChip(f, ev.t)));
+      (ev.files || []).forEach((f) => box.append(fileChip(f, ev.t)));
+      docs.forEach((f) => box.append(localChip(f)));
       node.append(box);
     }
     if (ev.text) node.append(document.createTextNode(ev.text));
@@ -1689,6 +1723,8 @@ function onTap(e) {
   if (side) return openThread(side.dataset.thread);
   const offer = e.target.closest('[data-ask]');
   if (offer) return askOnSide(+offer.dataset.ask);
+  // A picture from the host: local.js opens it, with its own full-size and save links.
+  if (e.target.matches('img.local-pic')) return;
   if (e.target.matches('img.pic')) {
     const n = e.target.dataset.name;
     return view(e.target.src, n ? { full: `api/files/${n}`, save: `api/files/${n}?download=1` } : {});
