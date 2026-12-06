@@ -1806,7 +1806,7 @@ pub struct Pool {
     terminal: String,
     /// The enabled plugins: their env, the groups summon grants, and how a session opens in a terminal.
     pub plugins: Arc<Plugins>,
-    /// Shared ACP process pool, reused across the dispatcher and every shikigami on a multiplexing agent.
+    /// Shared ACP process pool for the dispatcher, the shikigami and the side threads: one process per folder on a multiplexing agent.
     pub acp: Arc<acp::Pool>,
     /// The ACP agents a shikigami can run on (config [agents]), set once at startup.
     pub agents: OnceLock<BTreeMap<String, Agent>>,
@@ -1859,7 +1859,7 @@ impl Pool {
                 push: OnceLock::new(),
                 terminal: parts.terminal,
                 plugins: parts.plugins,
-                acp: Arc::new(acp::Pool::new().with_cwd(home())),
+                acp: Arc::new(acp::Pool::new()),
                 agents: OnceLock::new(),
                 default_harness: OnceLock::new(),
                 thread_harness: OnceLock::new(),

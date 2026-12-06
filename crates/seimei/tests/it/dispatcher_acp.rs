@@ -442,32 +442,32 @@ async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf
     tokio::spawn(app.pool.plugins.clone().listen(app.approvals.clone()));
     let task = tokio::spawn(app.dispatcher.clone().run());
 
-    // Start the dispatcher session first, then summon a shikigami on the same ACP agent.
+    // Start the dispatcher session first, then summon a shikigami in its folder and one in another folder.
     let evs = turn(&app, "dispatcher ready").await;
     assert!(evs.iter().any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap().contains("dispatcher ready")));
 
-    let w = app
-        .pool
-        .summon(seimei_core::workers::Summon {
-            name: "muxw".into(),
-            task: "!cwd".into(),
-            cwd: wwork.display().to_string(),
-            model: String::new(),
-            effort: None,
-            context: "256k".into(),
-            subagents: String::new(),
-            project: None,
-            link: None,
-            tools: vec![],
-            mode: None,
-            harness: Some("acp:mux".into()),
-            worktree: None,
-        })
-        .await
-        .unwrap();
-    let w2 = w.clone();
-    assert!(until(20, || w2.state() == "done").await, "{}", w.state());
-    assert_eq!(w.rec().result, wwork.display().to_string());
+    let summon = |name: &str, cwd: &Path| seimei_core::workers::Summon {
+        name: name.into(),
+        task: "!pwd".into(),
+        cwd: cwd.display().to_string(),
+        model: String::new(),
+        effort: None,
+        context: "256k".into(),
+        subagents: String::new(),
+        project: None,
+        link: None,
+        tools: vec![],
+        mode: None,
+        harness: Some("acp:mux".into()),
+        worktree: None,
+    };
+    let (w, other) = tokio::join!(app.pool.summon(summon("muxw", &work)), app.pool.summon(summon("muxo", &wwork)));
+    let (w, other) = (w.unwrap(), other.unwrap());
+    let (w2, other2) = (w.clone(), other.clone());
+    assert!(until(20, || w2.state() == "done" && other2.state() == "done").await, "{} {}", w.state(), other.state());
+    // Each process runs in its sessions' folder, so the agent sees no other folder as a workspace.
+    assert_eq!(w.rec().result, work.display().to_string());
+    assert_eq!(other.rec().result, wwork.display().to_string());
 
     // Closing the shikigami sends session/close for the shikigami only; the dispatcher keeps working on the same process.
     let worker_sid = w.rec().session_id;
@@ -479,10 +479,21 @@ async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf
 
     let raw = std::fs::read_to_string(fake.join("log.jsonl")).unwrap();
     let lines: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let pids: std::collections::HashSet<i64> = lines.iter().filter_map(|l| l["pid"].as_i64()).collect();
-    assert_eq!(pids.len(), 1, "dispatcher and shikigami share one ACP process");
+    let pids_in = |cwd: &Path| -> std::collections::HashSet<i64> {
+        let opened = lines.iter().filter(|l| l["dir"] == "in" && l["msg"]["method"] == "session/new");
+        opened
+            .filter(|l| l["msg"]["params"]["cwd"] == cwd.display().to_string())
+            .filter_map(|l| l["pid"].as_i64())
+            .collect()
+    };
+    let (here, there) = (pids_in(&work), pids_in(&wwork));
+    let opened = lines.iter().filter(|l| l["dir"] == "in" && l["msg"]["method"] == "session/new").count();
+    assert_eq!(opened, 3, "the dispatcher and both shikigami opened a session");
+    assert_eq!(here.len(), 1, "dispatcher and the shikigami in its folder share one ACP process");
+    assert_eq!(there.len(), 1);
+    assert!(here.is_disjoint(&there), "a shikigami in another folder runs on its own process");
     let inits = lines.iter().filter(|l| l["dir"] == "in" && l["msg"]["method"] == "initialize").count();
-    assert_eq!(inits, 1);
+    assert_eq!(inits, 2);
     assert!(
         lines.iter().any(|l| {
             l["dir"] == "in"

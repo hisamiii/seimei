@@ -189,7 +189,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 `crates/proto` talks to the agents:
 
 - `client.rs` runs one Claude Code process over stream-json. `options.rs` is its command line and `message.rs` is what it writes.
-- `acp.rs` drives ACP agents, multiplexing sessions onto one shared process when an agent advertises `session/close`. `codex.rs` drives `codex app-server` through that client.
+- `acp.rs` drives ACP agents. When an agent advertises `session/close`, the sessions in one folder share one process, started in that folder. That holds for the dispatcher, the shikigami and the side threads alike. A session in another folder gets a process of its own. An agent may write every folder its process serves into each session's system prompt, which would void the prompt cache of the others. A process with no session left exits after 5 minutes. `codex.rs` drives `codex app-server` through that client.
 - `proc.rs` owns the child process for all three.
 
 `crates/core/src` holds the sessions:

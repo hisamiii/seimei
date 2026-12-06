@@ -3,7 +3,7 @@
 //! The agent's permission requests go to a [`Handler`]; seimei advertises no file system or terminal, so any other request is refused.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -382,9 +382,11 @@ impl DaemonState {
     }
 }
 
-/// Key identifying a reusable ACP agent process: command, arguments and normalized environment.
+/// Key identifying a reusable ACP agent process: folder, command, arguments and normalized environment.
+/// The folder is part of the key: an agent may put every folder its process serves into each session's system prompt.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DaemonKey {
+    cwd: PathBuf,
     program: PathBuf,
     args: Vec<String>,
     env: Vec<(String, String)>,
@@ -401,7 +403,7 @@ impl DaemonKey {
         let mut env_remove = opts.env_remove.clone();
         env_remove.sort();
         env_remove.dedup();
-        DaemonKey { program: opts.program.clone(), args: opts.args.clone(), env, env_remove }
+        DaemonKey { cwd: opts.cwd.clone(), program: opts.program.clone(), args: opts.args.clone(), env, env_remove }
     }
 }
 
@@ -447,6 +449,7 @@ impl Daemon {
                 && cur.as_ref().is_some_and(|live| Arc::ptr_eq(live, &d))
             {
                 *cur = None;
+                inner.forget(&key, &slot);
                 drop(cur);
                 d.shutdown().await;
             }
@@ -477,11 +480,31 @@ type DaemonSlot = Arc<tokio::sync::Mutex<Option<Arc<Daemon>>>>;
 struct PoolInner {
     slots: Mutex<HashMap<DaemonKey, DaemonSlot>>,
     idle: Option<Duration>,
-    cwd: Option<PathBuf>,
 }
 
-/// Pool of shared ACP processes keyed by command, arguments and environment.
-/// Agents that advertise `sessionCapabilities.close` share one process across sessions; others run one process per session.
+impl PoolInner {
+    fn slot(&self, key: &DaemonKey) -> DaemonSlot {
+        let mut slots = self.slots.lock().unwrap();
+        slots.entry(key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))).clone()
+    }
+
+    fn holds(&self, key: &DaemonKey, slot: &DaemonSlot) -> bool {
+        self.slots.lock().unwrap().get(key).is_some_and(|s| Arc::ptr_eq(s, slot))
+    }
+
+    /// Drop an emptied slot, so a folder no session uses any more leaves nothing behind.
+    /// Call it with the slot's lock held: `connect` checks `holds` under that lock.
+    fn forget(&self, key: &DaemonKey, slot: &DaemonSlot) {
+        let mut slots = self.slots.lock().unwrap();
+        if slots.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+            slots.remove(key);
+        }
+    }
+}
+
+/// Pool of shared ACP processes keyed by folder, command, arguments and environment.
+/// Agents that advertise `sessionCapabilities.close` share one process across the sessions in one folder; others run one process per session.
+/// Each process runs in its sessions' folder, so the agent sees that folder as its only workspace.
 pub struct Pool {
     inner: Arc<PoolInner>,
 }
@@ -494,15 +517,7 @@ impl Default for Pool {
 
 impl Pool {
     pub fn new() -> Pool {
-        Pool {
-            inner: Arc::new(PoolInner { slots: Mutex::default(), idle: Some(DEFAULT_IDLE), cwd: None }),
-        }
-    }
-
-    /// Directory the shared process runs in (each session still gets its own `cwd` on `session/new` and `session/load`).
-    pub fn with_cwd(mut self, cwd: PathBuf) -> Pool {
-        Arc::get_mut(&mut self.inner).expect("unique pool").cwd = Some(cwd);
-        self
+        Pool { inner: Arc::new(PoolInner { slots: Mutex::default(), idle: Some(DEFAULT_IDLE) }) }
     }
 
     /// How long an unused shared process stays warm after its last session closes; None keeps it until shutdown.
@@ -511,19 +526,20 @@ impl Pool {
         self
     }
 
-    /// Open a session on a shared process for this command/args/env, or a standalone process if the agent does not multiplex.
+    /// Open a session on a shared process for this folder/command/args/env, or a standalone process if the agent does not multiplex.
     pub async fn connect(&self, opts: Options, handler: Arc<dyn Handler>) -> Result<Client, Error> {
         if !opts.cwd.is_dir() {
             return Err(Error::NoFolder(opts.cwd.clone()));
         }
         let key = DaemonKey::from_opts(&opts);
-        let slot = {
-            let mut slots = self.inner.slots.lock().unwrap();
-            slots.entry(key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))).clone()
-        };
         let mut retried = false;
         loop {
+            let slot = self.inner.slot(&key);
             let mut cur = slot.lock().await;
+            // The slot was forgotten while this waited for its lock: take the one the map holds now.
+            if !self.inner.holds(&key, &slot) {
+                continue;
+            }
             if let Some(daemon) = cur.clone() {
                 if daemon.state.is_alive() {
                     let guard = daemon.acquire();
@@ -540,8 +556,7 @@ impl Pool {
                 }
                 *cur = None;
             }
-            let proc_cwd = self.inner.cwd.as_deref().filter(|d| d.is_dir()).unwrap_or(&opts.cwd);
-            let (proc, rpc, router, state, init) = spawn_and_init(&opts, proc_cwd).await?;
+            let (proc, rpc, router, state, init) = spawn_and_init(&opts).await?;
             if !supports_multiplex(&init, &opts) {
                 drop(cur);
                 let pid = proc.pid();
@@ -563,7 +578,7 @@ impl Pool {
                 key: key.clone(),
                 pool: Arc::downgrade(&self.inner),
             });
-            let evict_slot = slot.clone();
+            let (evict_slot, evict_key, weak_inner) = (slot.clone(), key.clone(), Arc::downgrade(&self.inner));
             let weak_daemon = Arc::downgrade(&daemon);
             let armed = state.set_on_exit(Box::new(move || {
                 let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
@@ -572,6 +587,9 @@ impl Pool {
                     let mut g = evict_slot.lock().await;
                     if g.as_ref().is_some_and(|live| Arc::ptr_eq(live, &d)) {
                         *g = None;
+                        if let Some(inner) = weak_inner.upgrade() {
+                            inner.forget(&evict_key, &evict_slot);
+                        }
                     }
                     drop(g);
                     d.proc.lock().await.close().await;
@@ -591,7 +609,7 @@ impl Pool {
 
     /// Cleanly close every shared agent process in the pool.
     pub async fn close_all(&self) {
-        let slots: Vec<DaemonSlot> = self.inner.slots.lock().unwrap().values().cloned().collect();
+        let slots: Vec<DaemonSlot> = self.inner.slots.lock().unwrap().drain().map(|(_, s)| s).collect();
         let mut live = vec![];
         for slot in slots {
             if let Some(d) = slot.lock().await.take() {
@@ -705,9 +723,9 @@ fn supports_multiplex(init: &Value, opts: &Options) -> bool {
         && init["agentCapabilities"]["sessionCapabilities"]["close"].is_object()
 }
 
-fn spawn_proc(opts: &Options, proc_cwd: &Path) -> Result<(Proc, Arc<Rpc>, ChildStdout), Error> {
+fn spawn_proc(opts: &Options) -> Result<(Proc, Arc<Rpc>, ChildStdout), Error> {
     let mut cmd = Command::new(&opts.program);
-    cmd.args(&opts.args).current_dir(proc_cwd).env("PWD", proc_cwd);
+    cmd.args(&opts.args).current_dir(&opts.cwd).env("PWD", &opts.cwd);
     for k in &opts.env_remove {
         cmd.env_remove(k);
     }
@@ -719,11 +737,8 @@ fn spawn_proc(opts: &Options, proc_cwd: &Path) -> Result<(Proc, Arc<Rpc>, ChildS
     Ok((proc, rpc, stdout))
 }
 
-async fn spawn_and_init(
-    opts: &Options,
-    proc_cwd: &Path,
-) -> Result<(Proc, Arc<Rpc>, Arc<Router>, Arc<DaemonState>, Value), Error> {
-    let (mut proc, rpc, stdout) = spawn_proc(opts, proc_cwd)?;
+async fn spawn_and_init(opts: &Options) -> Result<(Proc, Arc<Rpc>, Arc<Router>, Arc<DaemonState>, Value), Error> {
+    let (mut proc, rpc, stdout) = spawn_proc(opts)?;
     let router = Arc::new(Router::default());
     let state = Arc::new(DaemonState::new());
     tokio::spawn(read(stdout, rpc.clone(), router.clone(), state.clone()));
@@ -888,7 +903,7 @@ impl Client {
         if !opts.cwd.is_dir() {
             return Err(Error::NoFolder(opts.cwd.clone()));
         }
-        let (proc, rpc, router, _state, init) = spawn_and_init(&opts, &opts.cwd).await?;
+        let (proc, rpc, router, _state, init) = spawn_and_init(&opts).await?;
         let pid = proc.pid();
         if let Some(pid) = pid {
             handler.spawned(pid);
@@ -901,7 +916,7 @@ impl Client {
         if !opts.cwd.is_dir() {
             return Err(Error::NoFolder(opts.cwd.clone()));
         }
-        let (proc, rpc, stdout) = spawn_proc(opts, &opts.cwd)?;
+        let (proc, rpc, stdout) = spawn_proc(opts)?;
         let pid = proc.pid();
         let (ev_tx, events) = mpsc::unbounded_channel();
         let c = Client {
@@ -1294,6 +1309,24 @@ fn permission(id: Value, p: &Value, slot: &Arc<SessionSlot>, rpc: &Arc<Rpc>) {
 mod tests {
     use super::*;
 
+    /// A folder's slot leaves the pool once its idle process exits.
+    #[tokio::test]
+    async fn pool_forgets_idle_folders() {
+        let dir = std::env::temp_dir().join(format!("seimei-acp-unit-{}-forget", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fakes/acp.py");
+        let env = vec![("FAKE_ACP_DIR".into(), dir.display().to_string()), ("FAKE_ACP_MUX".into(), "1".into())];
+        let opts = Options { program, cwd: dir.clone(), env, ..Options::default() };
+        let pool = Pool::new().with_idle(Some(Duration::from_millis(100)));
+        let mut c = pool.connect(opts, Arc::new(Quiet)).await.unwrap();
+        assert_eq!(pool.inner.slots.lock().unwrap().len(), 1);
+        c.close().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(pool.inner.slots.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mcp_server_http_and_stdio_json_formats() {
         let http = McpServer::Http {
@@ -1349,7 +1382,7 @@ mod tests {
         let b = Options {
             program: "agy".into(),
             args: vec!["acp".into()],
-            cwd: PathBuf::from("/tmp/b"),
+            cwd: PathBuf::from("/tmp/a"),
             env: vec![("A".into(), "1".into()), ("B".into(), "3".into())],
             env_remove: vec!["A".into(), "Z".into()],
             model: Some("m2".into()),
@@ -1357,6 +1390,8 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(DaemonKey::from_opts(&a), DaemonKey::from_opts(&b));
+        let elsewhere = Options { cwd: PathBuf::from("/tmp/b"), ..b.clone() };
+        assert_ne!(DaemonKey::from_opts(&a), DaemonKey::from_opts(&elsewhere));
         let c = Options { args: vec!["acp".into(), "--flag".into()], ..b };
         assert_ne!(DaemonKey::from_opts(&a), DaemonKey::from_opts(&c));
     }

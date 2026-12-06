@@ -393,13 +393,11 @@ async fn acp_shikigami() {
 async fn acp_multiplexed_shikigami() {
     let base = std::env::temp_dir().join(format!("seimei-acpmux-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    let (state, work_a, work_b, fake) =
-        (base.join("state"), base.join("work-a"), base.join("work-b"), base.join("fake"));
-    for d in [&state, &work_a, &work_b, &fake] {
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let work_a = work_a.canonicalize().unwrap();
-    let work_b = work_b.canonicalize().unwrap();
+    let work = work.canonicalize().unwrap();
     let config = base.join("config");
     std::fs::create_dir_all(config.join("seimei")).unwrap();
     let mut env = crate::env::Env::lock();
@@ -460,16 +458,13 @@ async fn acp_multiplexed_shikigami() {
         worktree: None,
     };
 
-    // 1. Two concurrent shikigami share one OS process and keep distinct cwds.
-    let (wa, wb) = tokio::join!(
-        pool.summon(make("mux-a", "!cwd", &work_a)),
-        pool.summon(make("mux-b", "!cwd", &work_b)),
-    );
+    // 1. Two concurrent shikigami in one folder share one OS process.
+    let (wa, wb) = tokio::join!(pool.summon(make("mux-a", "!cwd", &work)), pool.summon(make("mux-b", "!cwd", &work)));
     let (wa, wb) = (wa.unwrap(), wb.unwrap());
     let (wa2, wb2) = (wa.clone(), wb.clone());
     assert!(until(20, || wa2.state() == "done" && wb2.state() == "done").await);
-    assert_eq!(wa.rec().result, work_a.display().to_string());
-    assert_eq!(wb.rec().result, work_b.display().to_string());
+    assert_eq!(wa.rec().result, work.display().to_string());
+    assert_eq!(wb.rec().result, work.display().to_string());
 
     let log_lines = || -> Vec<Value> {
         std::fs::read_to_string(fake.join("log.jsonl"))
@@ -524,7 +519,7 @@ async fn acp_multiplexed_shikigami() {
     assert_eq!(wa.rec().summary, "Failed: the agent exited");
     assert_eq!(wb.rec().summary, "Failed: the agent exited");
 
-    let wc = pool.summon(make("mux-c", "fresh process", &work_a)).await.unwrap();
+    let wc = pool.summon(make("mux-c", "fresh process", &work)).await.unwrap();
     let wc2 = wc.clone();
     assert!(until(20, || wc2.state() == "done").await);
     assert!(wc.rec().result.contains("fresh process"));
