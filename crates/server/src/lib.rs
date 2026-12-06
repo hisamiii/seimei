@@ -1784,6 +1784,24 @@ fn unattach(app: &App, events: &mut Value) {
     }
 }
 
+/// The files in an external session's prompts: the user's uploads as chips, and the host paths it attached, denied ones hidden.
+fn session_files(app: &App, events: &mut Value) {
+    unattach(app, events);
+    hide_denied(events, &app.pool.denied());
+}
+
+/// Files a session's prompts attach from the host: a denied path keeps only its name, so the page shows a chip that opens nothing.
+fn hide_denied(events: &mut Value, denied: &[String]) {
+    for ev in events.as_array_mut().into_iter().flatten() {
+        for a in ev["attachments"].as_array_mut().into_iter().flatten() {
+            let Some(path) = a["path"].as_str() else { continue };
+            if seimei_core::permissions::path_denied(Path::new(path), denied) {
+                *a = json!({"name": a["name"], "kind": "file", "denied": true});
+            }
+        }
+    }
+}
+
 /// The paths a session gets for the user's files; the chat shows chips instead.
 fn attachment_lines(app: &App, files: &Value) -> Result<String, Response> {
     let infos = attached(app, files)?;
@@ -1854,7 +1872,7 @@ async fn session(
         q.get("from").filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())).and_then(|f| f.parse().ok());
     let info = fresh_session_info(app.watcher.row(sess.pid), &sess);
     if let Some(src) = sessions::source_for(&sess) {
-        return outside_session(src, sess, info, start).await;
+        return outside_session(app.clone(), src, sess, info, start).await;
     }
     let (rec, spid) = (sess.rec.clone(), sess.screen_pid());
     let read = tokio::task::spawn_blocking(move || {
@@ -1889,9 +1907,20 @@ async fn session(
 }
 
 /// An external session's page: its events from cursor `start` on, its open question and running call.
-async fn outside_session(src: &'static dyn SessionSource, sess: Live, info: Value, start: Option<u64>) -> Response {
+async fn outside_session(
+    app: Arc<App>,
+    src: &'static dyn SessionSource,
+    sess: Live,
+    info: Value,
+    start: Option<u64>,
+) -> Response {
     let (via, reach) = src.page_transport(&sess);
-    let read = tokio::task::spawn_blocking(move || src.page(&sess, start)).await;
+    let read = tokio::task::spawn_blocking(move || {
+        let (mut tl, open) = src.page(&sess, start)?;
+        session_files(&app, &mut tl["events"]);
+        Ok::<_, String>((tl, open))
+    })
+    .await;
     let (tl, open) = match read {
         Ok(Ok(got)) => got,
         Ok(Err(e)) => return conflict(e),
@@ -2407,5 +2436,63 @@ mod tests {
         let resp = session_stop(State(app), UrlPath("999999999".into())).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn external_session_prompts_show_uploads_as_chips() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-sfiles-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+            })
+            .unwrap(),
+        );
+        let src = dir.join("notes.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        let up = app.uploads.add(&src, None).unwrap();
+        let path = up["path"].as_str().unwrap();
+        let mut evs = json!([
+            {"id": "u1", "type": "user", "text": format!("see this{ATTACHED}{path}")},
+            {"id": "u2", "type": "user", "text": format!("{ATTACHED}{path}"), "attachments": [{"path": src, "name": "notes.txt", "kind": "text"}]},
+            {"id": "a1", "type": "assistant", "text": format!("quoted{ATTACHED}{path}")},
+        ]);
+        session_files(&app, &mut evs);
+        let chip = json!([{"id": up["id"], "name": "notes.txt", "size": 5, "kind": "text"}]);
+        assert_eq!((&evs[0]["text"], &evs[0]["files"]), (&json!("see this"), &chip));
+        assert_eq!((&evs[1]["text"], &evs[1]["files"]), (&json!(""), &chip));
+        assert_eq!(evs[1]["attachments"][0]["path"], json!(src), "a host path outside the deny list stays");
+        assert!(evs[2]["files"].is_null(), "only the user's prompts lose the paths");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn denied_host_attachments_keep_only_their_name() {
+        let mut evs = json!([{"type": "user", "attachments": [
+            {"path": "/srv/keys/id.pem", "name": "id.pem", "kind": "file", "size": 3, "mime": "application/x-pem-file"},
+            {"path": "/srv/pics/a.png", "name": "a.png", "kind": "image", "size": 9},
+        ]}]);
+        hide_denied(&mut evs, &["/srv/keys/".into()]);
+        assert_eq!(evs[0]["attachments"][0], json!({"name": "id.pem", "kind": "file", "denied": true}));
+        assert_eq!(evs[0]["attachments"][1]["path"], "/srv/pics/a.png");
     }
 }
