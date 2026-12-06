@@ -595,6 +595,7 @@ fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Opti
     let mut content = String::new();
     let mut thinking = String::new();
     let mut tool_calls: Vec<Value> = vec![];
+    let mut media: Vec<Value> = vec![];
 
     for (f, v) in PbIter::new(payload) {
         let WireVal::Bytes(b) = v else { continue };
@@ -622,6 +623,17 @@ fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Opti
                             if !content.is_empty() {
                                 break;
                             }
+                        }
+                    }
+                }
+                // Field 9 is one attached file: its mime type (1) and path (5); its bytes (2) stay out.
+                for (uf, uv) in PbIter::new(b) {
+                    if uf == 9
+                        && let WireVal::Bytes(mb) = uv
+                    {
+                        let uri = pb_first_str(mb, &[5]);
+                        if !uri.is_empty() {
+                            media.push(json!({"mime_type": pb_first_str(mb, &[1]), "uri": uri}));
                         }
                     }
                 }
@@ -703,6 +715,9 @@ fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Opti
     }
     if !tool_calls.is_empty() {
         obj.insert("tool_calls".into(), Value::Array(tool_calls));
+    }
+    if !media.is_empty() {
+        obj.insert("media".into(), Value::Array(media));
     }
     Some(Value::Object(obj))
 }
@@ -1045,6 +1060,60 @@ fn user_text(raw: &str) -> String {
     body.trim().to_string()
 }
 
+/// A media URI as a local path: a plain path as is, a `file://` URI with its %XX escapes decoded.
+fn media_path(uri: &str) -> String {
+    let Some(rest) = uri.strip_prefix("file://") else { return uri.to_string() };
+    let b = rest.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let hex = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(c) if b[i] == b'%' => {
+                out.push(c);
+                i += 3;
+            }
+            _ => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The files a `USER_INPUT` step attaches: path, name, mime, size when the file is there, and a kind.
+/// Kind "image" is kept for the formats a page draws inline; other files get the icon kind of their name.
+fn media_attachments(step: &Value) -> Vec<Value> {
+    let mut out = vec![];
+    for m in step["media"].as_array().into_iter().flatten() {
+        let path = media_path(&as_text(&m["uri"]));
+        if !path.starts_with('/') {
+            continue;
+        }
+        let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mime = as_text(&m["mime_type"]);
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        let drawn = match mime.as_str() {
+            "" => matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"),
+            m => matches!(m, "image/png" | "image/jpeg" | "image/webp" | "image/gif"),
+        };
+        let kind = match crate::uploads::kind(&name) {
+            _ if drawn => "image",
+            "image" => "file",
+            "file" if mime.starts_with("audio/") => "audio",
+            "file" if mime.starts_with("video/") => "video",
+            "file" if mime == "application/pdf" => "pdf",
+            k => k,
+        };
+        let mut a = json!({"path": path, "name": name, "kind": kind, "mime": mime});
+        if let Ok(meta) = std::fs::metadata(&path) {
+            a["size"] = json!(meta.len());
+        }
+        out.push(a);
+    }
+    out
+}
+
 /// Unwrap the inner `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` payload.
 fn unwrap_system(raw: &str) -> &str {
     let body = match raw.find("</SYSTEM_MESSAGE>") {
@@ -1357,8 +1426,14 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
             "USER_INPUT" => {
                 open.clear();
                 let txt = user_text(&as_text(&step["content"]));
-                if emit && !txt.is_empty() && !txt.starts_with("Reminder: work efficiently.") {
-                    out.push(json!({"id": format!("u{idx}"), "type": "user", "text": chars(&txt, USER_CHARS), "t": t}));
+                let files = if emit { media_attachments(step) } else { vec![] };
+                if emit && (!txt.is_empty() || !files.is_empty()) && !txt.starts_with("Reminder: work efficiently.") {
+                    let mut ev =
+                        json!({"id": format!("u{idx}"), "type": "user", "text": chars(&txt, USER_CHARS), "t": t});
+                    if !files.is_empty() {
+                        ev["attachments"] = json!(files);
+                    }
+                    out.push(ev);
                 }
             }
             "PLANNER_RESPONSE" => {
@@ -3043,6 +3118,100 @@ mod tests {
         let b_fb = read_brief(&tr, Some(&db)).unwrap();
         assert_eq!(b_fb.status, "idle");
         assert_eq!(b_fb.brief["line"], "Fallback ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_events_show_prompt_media_as_attachments() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pic = dir.join("uploaded_media_1.jpg");
+        let doc = dir.join("my notes.pdf");
+        std::fs::write(&pic, b"jpeg").unwrap();
+        std::fs::write(&doc, b"pdf!!").unwrap();
+        let doc_uri = format!("file://{}", doc.display()).replace(' ', "%20");
+        let steps = [
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-06T18:57:58Z",
+                "content": "<USER_REQUEST>\nlook\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe user has uploaded 1 image(s)\n</ADDITIONAL_METADATA>",
+                "media": [{"mime_type": "image/jpeg", "uri": pic}]}),
+            // An image-only prompt has no words but still shows.
+            json!({"step_index": 1, "type": "USER_INPUT", "status": "DONE",
+                "content": "<USER_REQUEST>\n</USER_REQUEST>",
+                "media": [{"mime_type": "application/pdf", "uri": doc_uri}, {"mime_type": "image/png", "uri": "/gone/x.png"},
+                    {"mime_type": "image/png", "uri": "relative.png"}]}),
+            json!({"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\n</USER_REQUEST>"}),
+        ];
+        let evs = page_events(&steps, None);
+        assert_eq!(evs.len(), 2, "a prompt with neither words nor media stays hidden");
+        assert_eq!((evs[0]["id"].as_str(), evs[0]["text"].as_str()), (Some("u0"), Some("look")));
+        assert_eq!(
+            evs[0]["attachments"],
+            json!([{"path": pic, "name": "uploaded_media_1.jpg", "kind": "image", "mime": "image/jpeg", "size": 4}])
+        );
+        assert_eq!((evs[1]["id"].as_str(), evs[1]["text"].as_str()), (Some("u1"), Some("")));
+        assert_eq!(
+            evs[1]["attachments"],
+            json!([
+                {"path": doc, "name": "my notes.pdf", "kind": "pdf", "mime": "application/pdf", "size": 5},
+                {"path": "/gone/x.png", "name": "x.png", "kind": "image", "mime": "image/png"},
+            ])
+        );
+        assert!(page_events(&steps, Some(1))[0]["id"] == "u1", "the cursor skips earlier prompts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_sqlite_prompt_keeps_media_paths_without_bytes() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-dbmedia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid = "db-media-1";
+        let tr = full_transcript_path(&dir, sid);
+        let db = db_path(&dir, sid);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let Some(writer) = TestDb::open(&db) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        // Field 19.9 as agy writes it: mime (1), the raw bytes (2), a source (4) and the path (5).
+        let mut media = vec![];
+        pb_field_bytes(&mut media, 1, b"image/jpeg");
+        pb_field_bytes(&mut media, 2, &[0xff, 0xd8, 0xff, 0xdb]);
+        pb_field_bytes(&mut media, 4, b"clipboard");
+        pb_field_bytes(&mut media, 5, b"/brain/s/.user_uploaded/uploaded_media_2.jpg");
+        let mut ui = vec![];
+        pb_field_bytes(&mut ui, 9, &media);
+        let mut s_ui = vec![];
+        pb_field_bytes(&mut s_ui, 5, &pb_meta(1_795_986_100));
+        pb_field_bytes(&mut s_ui, 19, &ui);
+        let step = decode_db_step(0, 14, 3, &s_ui).unwrap();
+        assert_eq!(
+            step["media"],
+            json!([{"mime_type": "image/jpeg", "uri": "/brain/s/.user_uploaded/uploaded_media_2.jpg"}])
+        );
+        writer.upsert(0, 14, 3, &s_ui);
+
+        let row = Live {
+            pid: key(sid),
+            session_id: sid.into(),
+            cwd: "/tmp".into(),
+            name: "agy".into(),
+            status: "busy".into(),
+            since: 0.0,
+            active: 0.0,
+            kind: "agy".into(),
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+            rec: json!({"agy": {"transcript": tr}}),
+        };
+        let (tl, _) = SOURCE.page(&row, None).unwrap();
+        let evs = tl["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!((evs[0]["type"].as_str(), evs[0]["text"].as_str()), (Some("user"), Some("")));
+        assert_eq!(evs[0]["attachments"][0]["name"], "uploaded_media_2.jpg");
+        assert_eq!(evs[0]["attachments"][0]["kind"], "image");
+        drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
