@@ -637,7 +637,7 @@ impl Usage {
         if session.is_empty() {
             return vec![];
         }
-        let mut prev: Option<agy::StepUsage> = {
+        let prev: Option<agy::StepUsage> = {
             let d = self.data.lock().unwrap();
             d["agy_cache"].get(session).and_then(|v| serde_json::from_value(v.clone()).ok())
         };
@@ -647,15 +647,15 @@ impl Usage {
             return vec![];
         }
         let mut notices = vec![];
-        for cur in steps {
-            if let Some(p) = &prev
-                && let Some(msg) = agy::cache_invalidation_notice(p, &cur)
+        for (i, cur) in steps.iter().enumerate() {
+            let p = if i == 0 { prev.as_ref() } else { Some(&steps[i - 1]) };
+            if let Some(p) = p
+                && let Some(msg) = agy::cache_invalidation_notice(p, cur, steps.get(i + 1))
             {
                 notices.push(msg);
             }
-            prev = Some(cur);
         }
-        if let Some(last) = prev
+        if let Some(last) = steps.last()
             && let Ok(val) = serde_json::to_value(last)
         {
             let mut d = self.data.lock().unwrap();
@@ -1820,6 +1820,19 @@ mod tests {
             vec![
                 "cache invalidated: 85k -> 0 cached (86k uncached, 50 s gap, model gemini-4-neon-high -> \
                  gemini-4-hydrogen-medium)"
+            ]
+        );
+
+        // Multi-step turn with a 1-step transient upstream miss followed by an immediate rebound.
+        lines.push(step(6, 2_000, 86_000, "gemini-4-hydrogen-medium", "2026-11-28T12:13:10Z"));
+        lines.push(step(7, 90_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:13:20Z"));
+        lines.push(step(8, 2_000, 88_000, "gemini-4-hydrogen-medium", "2026-11-28T12:13:30Z"));
+        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+        let transient = u2.check_agy_cache(Some(&root), sid);
+        assert_eq!(
+            transient,
+            vec![
+                "cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (transient upstream miss, cache intact)"
             ]
         );
         let _ = std::fs::remove_dir_all(&base);

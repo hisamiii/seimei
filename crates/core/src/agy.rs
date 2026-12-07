@@ -2169,7 +2169,8 @@ fn format_gap(sec: f64) -> String {
 
 /// Detect a prompt cache invalidation between consecutive `PLANNER_RESPONSE` steps, ignoring compactions and block rounding.
 /// The notice reads `<prev prompt> -> <cached now>`: the whole prompt of the last step is the prefix the cache should hold, whatever of it was cached then.
-pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage) -> Option<String> {
+/// When `next` immediately rebounds to `prev`'s cached prefix on the same model, mark it as a transient upstream miss.
+pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option<&StepUsage>) -> Option<String> {
     let prev_total = prev.input_tokens + prev.cache_read_tokens;
     let cur_total = cur.input_tokens + cur.cache_read_tokens;
     // Compactions drop total context by >50%; do not report them as cache invalidations.
@@ -2189,11 +2190,17 @@ pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage) -> Option<St
     if t_prev > 0.0 && t_cur >= t_prev {
         details.push(format!("{} gap", format_gap(t_cur - t_prev)));
     }
-    if !prev.model.is_empty() && !cur.model.is_empty() && prev.model != cur.model {
+    let model_changed = !prev.model.is_empty() && !cur.model.is_empty() && prev.model != cur.model;
+    if model_changed {
         details.push(format!("model {} -> {}", prev.model, cur.model));
     }
+    let transient = next.is_some_and(|n| {
+        let same_model = !model_changed && (cur.model.is_empty() || n.model.is_empty() || cur.model == n.model);
+        same_model && n.cache_read_tokens >= prev_total.saturating_sub(2049)
+    });
+    let suffix = if transient { " (transient upstream miss, cache intact)" } else { "" };
     Some(format!(
-        "cache invalidated: {} -> {} cached ({})",
+        "cache invalidated: {} -> {} cached ({}){suffix}",
         crate::usage::k(prev_total as f64),
         crate::usage::k(cur.cache_read_tokens as f64),
         details.join(", ")
@@ -2407,23 +2414,23 @@ mod tests {
         // Normal growth: no notice.
         let p = step(1, 10_000, 90_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c = step(2, 1_000, 100_000, "gemini-4-neon-high", "2026-11-28T12:00:10Z");
-        assert_eq!(cache_invalidation_notice(&p, &c), None);
+        assert_eq!(cache_invalidation_notice(&p, &c, None), None);
 
         // 2049-token block rounding: no notice.
         let p = step(2, 2_000, 98_000, "gemini-4-neon-high", "2026-11-28T12:00:10Z");
         let c = step(3, 4_500, 95_951, "gemini-4-neon-high", "2026-11-28T12:00:20Z");
-        assert_eq!(cache_invalidation_notice(&p, &c), None);
+        assert_eq!(cache_invalidation_notice(&p, &c, None), None);
 
         // Compaction (>50% drop in total context): no notice.
         let p = step(3, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:20Z");
         let c = step(4, 20_000, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
-        assert_eq!(cache_invalidation_notice(&p, &c), None);
+        assert_eq!(cache_invalidation_notice(&p, &c, None), None);
 
         // Full bust (a 110k prompt -> 0 cached, 7 min gap).
         let p = step(4, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c = step(5, 110_000, 0, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c).as_deref(),
+            cache_invalidation_notice(&p, &c, None).as_deref(),
             Some("cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap)")
         );
 
@@ -2431,15 +2438,16 @@ mod tests {
         let p = step(5, 2_000, 76_000, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         let c = step(6, 25_000, 54_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c).as_deref(),
+            cache_invalidation_notice(&p, &c, None).as_deref(),
             Some("cache invalidated: 78k -> 54k cached (25k uncached, 45 s gap)")
         );
 
-        // Model switch (an 81k prompt -> 0 cached, 12 s gap).
+        // Model switch (an 81k prompt -> 0 cached, 12 s gap), not marked transient even if next step caches.
         let p = step(6, 1_000, 80_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
         let c = step(7, 82_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:07:57Z");
+        let n = step(8, 2_000, 82_000, "gemini-4-hydrogen-medium", "2026-11-28T12:08:05Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c).as_deref(),
+            cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
             Some(
                 "cache invalidated: 81k -> 0 cached (82k uncached, 12 s gap, model gemini-4-neon-high -> \
                  gemini-4-hydrogen-medium)"
@@ -2450,7 +2458,7 @@ mod tests {
         let p = step(8, 267_000, 120_000, "gemini-4-neon-high", "2026-11-28T12:10:00Z");
         let c = step(9, 294_000, 120_000, "gemini-4-neon-high", "2026-11-28T12:13:00Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c).as_deref(),
+            cache_invalidation_notice(&p, &c, None).as_deref(),
             Some("cache invalidated: 387k -> 120k cached (294k uncached, 3 min gap)")
         );
 
@@ -2458,8 +2466,27 @@ mod tests {
         let p = step(9, 40_000, 0, "gemini-4-neon-high", "2026-11-28T12:13:00Z");
         let c = step(10, 41_000, 0, "gemini-4-neon-high", "2026-11-28T12:13:30Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c).as_deref(),
+            cache_invalidation_notice(&p, &c, None).as_deref(),
             Some("cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)")
+        );
+
+        // Transient 1-step upstream miss: next step immediately rebounds to the cached prefix.
+        let p = step(10, 2_000, 108_000, "gemini-4-neon-high", "2026-11-28T12:14:00Z");
+        let c = step(11, 111_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:10Z");
+        let n = step(12, 2_000, 108_500, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
+            Some(
+                "cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap) \
+                 (transient upstream miss, cache intact)"
+            )
+        );
+
+        // Next step stays uncached: genuine invalidation, not transient.
+        let n_miss = step(12, 113_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c, Some(&n_miss)).as_deref(),
+            Some("cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap)")
         );
     }
 
