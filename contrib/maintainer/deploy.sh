@@ -22,7 +22,7 @@ systemd=
 if [ -z "$inner" ]; then
     unit="seimei-deploy-$(date +%s)"
     set -- --setenv=PATH="$PATH"
-    for v in SEIMEI_APP SEIMEI_STATE SEIMEI_SERVICE SEIMEI_DEPLOY_TEST; do
+    for v in SEIMEI_APP SEIMEI_STATE SEIMEI_SERVICE SEIMEI_DEPLOY_TEST SEIMEI_ALLOW_ROLLBACK; do
         eval "val=\${$v:-}"
         [ -n "$val" ] && set -- "$@" --setenv="$v=$val"
     done
@@ -103,7 +103,21 @@ status running checkout
 
 app=${SEIMEI_APP:-$HOME/.local/share/seimei-app}
 service=${SEIMEI_SERVICE:-seimei}
-[ -d "$app" ] || git -C "$(git -C "$here" rev-parse --show-toplevel)" worktree add --detach "$app" "$rev"
+if [ -d "$app" ]; then
+    # Refuse to drop commits currently running in production unless SEIMEI_ALLOW_ROLLBACK is set.
+    if old=$(git -C "$app" rev-parse --short --verify HEAD 2>/dev/null) \
+        && [ -z "${SEIMEI_ALLOW_ROLLBACK:-}" ] \
+        && git -C "$app" rev-parse --verify -q "${rev}^{commit}" >/dev/null 2>&1 \
+        && ! git -C "$app" merge-base --is-ancestor "$old" "$rev"; then
+        msg="refusing to roll back $old to $rev; set SEIMEI_ALLOW_ROLLBACK=1 to override"
+        echo "deploy: $msg" >&2
+        trap - EXIT
+        status failed checkout "$msg"
+        exit 1
+    fi
+else
+    git -C "$(git -C "$here" rev-parse --show-toplevel)" worktree add --detach "$app" "$rev"
+fi
 git -C "$app" checkout -q --detach "$rev"
 
 if [ -z "${SEIMEI_DEPLOY_TEST:-}" ]; then
