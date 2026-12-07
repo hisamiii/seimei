@@ -451,6 +451,22 @@ impl Plugins {
             .is_some_and(|r| r.holds(pid))
     }
 
+    /// Clear the session's process root and abort any in-flight HTTP MCP calls, keeping its token for resume.
+    pub fn disconnect(&self, who: &str, worker: Option<&str>) {
+        let mut active = vec![];
+        for (t, g) in self.tokens.lock().unwrap().iter_mut() {
+            let matches = match worker {
+                Some(id) => g.worker.as_deref() == Some(id),
+                None => g.who == who && g.worker.is_none(),
+            };
+            if matches {
+                g.root = None;
+                active.push(t.clone());
+            }
+        }
+        self.abort_inflight(&active);
+    }
+
     /// Drop a session's token and abort any in-flight HTTP MCP calls made with it.
     pub fn forget(&self, who: &str, worker: Option<&str>) {
         let mut revoked = vec![];
@@ -464,13 +480,17 @@ impl Plugins {
             }
             !matches
         });
-        if revoked.is_empty() {
+        self.abort_inflight(&revoked);
+    }
+
+    fn abort_inflight(&self, tokens: &[String]) {
+        if tokens.is_empty() {
             return;
         }
         let mut inflight = self.http_inflight.lock().unwrap();
         let mut handles = vec![];
         inflight.retain(|(tok, _, _), (_, h)| {
-            if revoked.iter().any(|r| r == tok) {
+            if tokens.iter().any(|r| r == tok) {
                 handles.push(h.clone());
                 false
             } else {

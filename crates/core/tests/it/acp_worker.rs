@@ -344,6 +344,18 @@ async fn acp_shikigami() {
     assert_eq!(said(&w, from), ["You said: once more"]);
     let loads = std::fs::read_to_string(fake.join("log.jsonl")).unwrap().matches("\"session/load\"").count();
     assert_eq!(loads, 2, "closed after its turn, loaded for the next message");
+    let mcp_sets: Vec<Value> = std::fs::read_to_string(fake.join("log.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|l| l["dir"] == "in" && matches!(l["msg"]["method"].as_str(), Some("session/new" | "session/load")))
+        .map(|l| l["msg"]["params"]["mcpServers"].clone())
+        .collect();
+    assert_eq!(mcp_sets.len(), 3);
+    assert!(
+        mcp_sets.iter().all(|s| s == &mcp_sets[0]),
+        "MCP credentials stay stable across idle disconnect and resume"
+    );
 
     // A shorter plan in a later session drops the steps the longer one left.
     let (_, ok) = turn(&w, "!short", "done").await;

@@ -1033,7 +1033,8 @@ impl Session {
         if let Some(mut c) = self.acp.take() {
             c.close().await;
         }
-        self.pool.plugins.forget(&self.w.name(), Some(&self.w.id));
+        // Keep the session's token across idle disconnects so resumes send the same MCP credentials.
+        self.pool.plugins.disconnect(&self.w.name(), Some(&self.w.id));
         self.turn = false;
         self.stopping = false;
         self.stop_due = None;
@@ -2052,6 +2053,9 @@ impl Pool {
     pub fn set_archived(&self, w: &Worker, on: bool) -> std::io::Result<()> {
         self.archive.set(&format!("w:{}", w.id), on)?;
         w.log.set_cache(if on { 0 } else { crate::events::CACHE });
+        if on {
+            self.plugins.forget(&w.name(), Some(&w.id));
+        }
         self.events.flash(self.listing());
         Ok(())
     }
@@ -2603,11 +2607,9 @@ impl Pool {
     /// Take a start back: no worker (or the released one as it was), and the user's session goes on.
     pub async fn adopt_undo(&self, w: &Arc<Worker>, before: Option<Record>) {
         w.let_go().await;
+        self.plugins.forget(&w.name(), Some(&w.id));
         match before {
-            None => {
-                self.workers.lock().unwrap().retain(|x| x.id != w.id);
-                self.plugins.forget(&w.name(), Some(&w.id));
-            }
+            None => self.workers.lock().unwrap().retain(|x| x.id != w.id),
             Some(r) => *w.rec.lock().unwrap() = r,
         }
         self.changed();
@@ -2977,6 +2979,83 @@ mod tests {
         assert!(w.rec().quiet);
         let (reloaded, _) = make_pool();
         assert!(reloaded.get("w1").unwrap().rec().quiet);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn worker_token_survives_close_and_forgets_on_archive_or_release() {
+        let dir = std::env::temp_dir().join(format!("seimei-worker-token-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = json!([{
+            "id": "w1",
+            "name": "stable",
+            "state": "done",
+            "task": "hello",
+            "cwd": dir.display().to_string(),
+            "session_id": "s1",
+            "started": true,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+        let parts = Parts {
+            events,
+            board,
+            usage,
+            approvals: approvals.clone(),
+            audit,
+            terminal: "/bin/true".into(),
+            plugins: plugins.clone(),
+        };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let w = pool.get("w1").unwrap();
+
+        let token_of = || {
+            plugins.own_server(&w.name(), Some(&w.id))["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap()
+                .to_string()
+        };
+        let tok1 = token_of();
+        let pid = std::process::id();
+        plugins.root(&w.name(), Some(&w.id), Some(pid));
+        assert!(plugins.root_holds(&w.name(), Some(&w.id), pid));
+
+        // Idle disconnect clears the process root but keeps the token stable for resume.
+        let mut sess = Session::new(w.clone());
+        sess.close().await;
+        assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid));
+        assert_eq!(token_of(), tok1);
+        let ping = plugins
+            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":1,"method":"ping"}), &approvals)
+            .await;
+        assert!(ping.is_ok(), "{ping:?}");
+
+        // Archiving revokes the token.
+        pool.set_archived(&w, true).unwrap();
+        let err = plugins
+            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":2,"method":"ping"}), &approvals)
+            .await;
+        assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
+
+        // Releasing revokes a freshly issued token too.
+        let tok2 = token_of();
+        assert_ne!(tok2, tok1);
+        w.release().await.unwrap();
+        let err = plugins
+            .handle_http_mcp("shikigami", &tok2, json!({"jsonrpc":"2.0","id":3,"method":"ping"}), &approvals)
+            .await;
+        assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
