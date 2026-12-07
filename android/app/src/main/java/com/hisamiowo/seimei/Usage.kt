@@ -736,15 +736,25 @@ private fun QuotaCardBody(label: String, w: JSONObject, spanSec: Double, compact
 
 // ---------- 2. Agents & sessions ----------
 
-private fun sessionCachePct(s: JSONObject): Int {
-    if (!s.isNull("cache_hit_pct")) return s.optDouble("cache_hit_pct", 100.0).roundToInt()
-    val totalIn = s.optLong("input") + s.optLong("cache_read") + s.optLong("cache_write")
-    return if (totalIn > 0L) ((s.optLong("cache_read").toDouble() / totalIn) * 100.0).roundToInt() else 100
+private fun fmtRatePct(p: Double): String {
+    if (!p.isFinite() || p <= 0.0) return "0%"
+    val tenths = (p.coerceAtMost(100.0) * 10.0).roundToInt()
+    return when {
+        tenths <= 0 -> "0%"
+        tenths >= 1000 -> "100%"
+        else -> "%.1f%%".format(Locale.US, tenths / 10.0)
+    }
 }
 
-private fun sessionCacheTone(pct: Int): String = when {
-    pct < 55 -> "bad"
-    pct < 75 -> "warn"
+private fun sessionCachePct(s: JSONObject): Double {
+    if (!s.isNull("cache_hit_pct")) return s.optDouble("cache_hit_pct", 100.0)
+    val totalIn = s.optLong("input") + s.optLong("cache_read") + s.optLong("cache_write")
+    return if (totalIn > 0L) (s.optLong("cache_read").toDouble() / totalIn) * 100.0 else 100.0
+}
+
+private fun sessionCacheTone(pct: Double): String = when {
+    pct < 55.0 -> "bad"
+    pct < 75.0 -> "warn"
     else -> "ok"
 }
 
@@ -1007,7 +1017,7 @@ private fun SessionRowContent(
                     }
                     if (!isOpen && cTone != "ok") {
                         Text(
-                            "$cpct% cache",
+                            "${fmtRatePct(cpct)} cache",
                             fontSize = 12.sp,
                             lineHeight = 16.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1065,7 +1075,7 @@ private fun SessionRowContent(
                 ) {
                     Text("Cache hit", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = cLblFg)
                     Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("$cpct%", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = cFg, style = TNUM)
+                        Text(fmtRatePct(cpct), fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = cFg, style = TNUM)
                         if (cTone != "ok") {
                             Text("low caching", fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, color = cFg.copy(alpha = 0.88f))
                         }
@@ -1470,17 +1480,17 @@ private fun CacheSection(
     val cacheRoot = hCost?.optJSONObject("cache") ?: return
     val c = cacheRoot.optJSONObject(cacheScope) ?: JSONObject()
 
-    val hitPct = (c.optDouble("hit_rate", 0.0) * 100.0).roundToInt()
+    val hitPct = c.optDouble("hit_rate", 0.0) * 100.0
     val continuing = c.optLong("continuing_turns")
-    val heroTone = if (continuing > 0L || hitPct > 0) when {
-        hitPct < 60 -> "bad"
-        hitPct < 80 -> "warn"
+    val heroTone = if (continuing > 0L || hitPct > 0.0) when {
+        hitPct < 60.0 -> "bad"
+        hitPct < 80.0 -> "warn"
         else -> "ok"
     } else "ok"
-    val invPct = (c.optDouble("invalidation_rate", 0.0) * 100.0).roundToInt()
+    val invPct = c.optDouble("invalidation_rate", 0.0) * 100.0
     val invTone = when {
-        invPct >= 20 -> "bad"
-        invPct >= 10 -> "warn"
+        invPct >= 20.0 -> "bad"
+        invPct >= 10.0 -> "warn"
         else -> "ok"
     }
     val rebuilds = c.optLong("rebuilds")
@@ -1519,7 +1529,7 @@ private fun CacheSection(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("Hit rate", fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
-                            Text("$hitPct%", fontSize = 36.sp, lineHeight = 44.sp, fontWeight = FontWeight.SemiBold, color = hitColor, style = TNUM)
+                            Text(fmtRatePct(hitPct), fontSize = 36.sp, lineHeight = 44.sp, fontWeight = FontWeight.SemiBold, color = hitColor, style = TNUM)
                         }
                         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("Saved", fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
@@ -1566,7 +1576,7 @@ private fun CacheSection(
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("Invalidations", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = tk.text2)
                             Text(
-                                "$invPct% of turns",
+                                "${fmtRatePct(invPct)} of turns",
                                 fontSize = 12.sp,
                                 lineHeight = 16.sp,
                                 fontWeight = if (invTone != "ok") FontWeight.Medium else FontWeight.Normal,
@@ -1609,7 +1619,7 @@ private fun CacheSection(
             if (flagged.isNotEmpty()) {
                 SegmentedItem(2, count, expandedIndex) {
                     val isOpen = expandedIndex == 2
-                    val worstPct = (flagged[0].optDouble("hit_rate", 0.0) * 100.0).roundToInt()
+                    val worstPct = flagged[0].optDouble("hit_rate", 0.0) * 100.0
                     val worstColor = if (sessionCacheTone(worstPct) == "bad") errorTextColor() else warnTextColor()
                     Column {
                         Row(
@@ -1631,7 +1641,7 @@ private fun CacheSection(
                             )
                             if (!isOpen) {
                                 Text(
-                                    "${flagged[0].str("name")} $worstPct%",
+                                    "${flagged[0].str("name")} ${fmtRatePct(worstPct)}",
                                     fontSize = 12.sp,
                                     lineHeight = 16.sp,
                                     color = tk.text3,
@@ -1648,7 +1658,7 @@ private fun CacheSection(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 for (f in flagged) {
-                                    val fpct = (f.optDouble("hit_rate", 0.0) * 100.0).roundToInt()
+                                    val fpct = f.optDouble("hit_rate", 0.0) * 100.0
                                     val fColor = if (sessionCacheTone(fpct) == "bad") errorTextColor() else warnTextColor()
                                     Row(
                                         Modifier
@@ -1667,7 +1677,7 @@ private fun CacheSection(
                                             if (fm.isNotEmpty()) Text(fm, fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
                                         }
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text("$fpct%", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = fColor, style = TNUM)
+                                            Text(fmtRatePct(fpct), fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = fColor, style = TNUM)
                                             Icon(Icons.chev, null, Modifier.size(18.dp), tint = tk.text3)
                                         }
                                     }

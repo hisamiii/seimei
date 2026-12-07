@@ -712,10 +712,19 @@ function reopenedText(s) {
   return parts.join(', ');
 }
 
+function fmtRatePct(p) {
+  const v = Number(p);
+  if (!Number.isFinite(v) || v <= 0) return '0%';
+  const tenths = Math.round(Math.min(v, 100) * 10);
+  if (tenths <= 0) return '0%';
+  if (tenths >= 1000) return '100%';
+  return `${(tenths / 10).toFixed(1)}%`;
+}
+
 function sessionCachePct(s) {
-  if (typeof s.cache_hit_pct === 'number') return Math.round(s.cache_hit_pct);
+  if (typeof s.cache_hit_pct === 'number') return s.cache_hit_pct;
   const totalIn = Number(s.input || 0) + Number(s.cache_read || 0) + Number(s.cache_write || 0);
-  return totalIn > 0 ? Math.round((Number(s.cache_read || 0) / totalIn) * 100) : 100;
+  return totalIn > 0 ? (Number(s.cache_read || 0) / totalIn) * 100 : 100;
 }
 
 function createSessionNode(s) {
@@ -802,7 +811,7 @@ function createSessionNode(s) {
       }
 
       if (cTone !== 'ok') {
-        cacheEl.textContent = `${cpct}% cache`;
+        cacheEl.textContent = `${fmtRatePct(cpct)} cache`;
         cacheEl.className = `uscache ${cTone}`;
         cacheEl.hidden = false;
       } else {
@@ -820,7 +829,7 @@ function createSessionNode(s) {
       detail.hidden = !isOpen;
       if (isOpen) {
         cacheRow.className = `ucache-row${cTone !== 'ok' ? ` ${cTone}` : ''}`;
-        cacheVal.replaceChildren(document.createTextNode(`${cpct}%`));
+        cacheVal.replaceChildren(document.createTextNode(fmtRatePct(cpct)));
         if (cTone !== 'ok') cacheVal.append(el('small', null, 'low caching'));
 
         cIn.b.textContent = tok(tIn);
@@ -1293,12 +1302,12 @@ function patchCache(hkey) {
     flagged_sessions: [],
   };
 
-  const hitPct = Math.round(Number(c.hit_rate || 0) * 100);
+  const hitPct = Number(c.hit_rate || 0) * 100;
   const heroTone = c.continuing_turns > 0 || hitPct > 0 ? cacheCardTone(hitPct) : 'ok';
-  const invPct = Math.round(Number(c.invalidation_rate || 0) * 100);
+  const invPct = Number(c.invalidation_rate || 0) * 100;
   const invTone = invPct >= 20 ? 'bad' : invPct >= 10 ? 'warn' : 'ok';
 
-  dom.cacheCard.hitStrong.textContent = `${hitPct}%`;
+  dom.cacheCard.hitStrong.textContent = fmtRatePct(hitPct);
   dom.cacheCard.hitStrong.className = heroTone !== 'ok' ? heroTone : '';
   const saved = Number(c.saved_usd || 0);
   dom.cacheCard.saveStrong.textContent = saved > 0 && saved < 1
@@ -1312,7 +1321,7 @@ function patchCache(hkey) {
   // Invalidations row
   dom.invWrap.el.classList.toggle('open', ui.cacheInvOpen);
   dom.invWrap.btn.setAttribute('aria-expanded', String(ui.cacheInvOpen));
-  dom.invWrap.invSub.textContent = `${invPct}% of turns`;
+  dom.invWrap.invSub.textContent = `${fmtRatePct(invPct)} of turns`;
   dom.invWrap.invSub.className = invTone !== 'ok' ? invTone : '';
 
   const causes = c.causes || {};
@@ -1347,15 +1356,15 @@ function patchCache(hkey) {
 
   // Low-cache sessions row (shown only when > 0 flagged sessions in active Cache scope)
   const flagged = (c.flagged_sessions || []).map((f) => {
-    const pct = Math.round(Number(f.hit_rate || 0) * 100);
-    return { ...f, pct, tone: sessionCacheTone(pct) };
+    const pct = Number(f.hit_rate || 0) * 100;
+    return { ...f, pct, pctTxt: fmtRatePct(pct), tone: sessionCacheTone(pct) };
   });
   if (flagged.length) {
     dom.flagWrap.el.classList.toggle('open', ui.cacheFlagOpen);
     dom.flagWrap.btn.setAttribute('aria-expanded', String(ui.cacheFlagOpen));
     dom.flagWrap.flagTitle.textContent = `${flagged.length} low-cache ${flagged.length === 1 ? 'session' : 'sessions'}`;
     dom.flagWrap.flagTitle.className = flagged[0].tone;
-    dom.flagWrap.flagSum.textContent = `${flagged[0].name} ${flagged[0].pct}%`;
+    dom.flagWrap.flagSum.textContent = `${flagged[0].name} ${flagged[0].pctTxt}`;
     dom.flagWrap.flagBody.hidden = !ui.cacheFlagOpen;
     if (ui.cacheFlagOpen) {
       dom.flagWrap.flagBody.replaceChildren(...flagged.map((f) => {
@@ -1364,7 +1373,7 @@ function patchCache(hkey) {
         const fl = el('span', 'ufl');
         fl.append(el('b', null, f.name), el('small', null, fmtModel(f.model)));
         const fr = el('span', 'ufr');
-        fr.append(el('strong', f.tone, `${f.pct}%`), jumpChevron());
+        fr.append(el('strong', f.tone, f.pctTxt), jumpChevron());
         b.append(fl, fr);
         b.addEventListener('click', () => {
           const inSame = sessionsFor(hkey, ui.cacheScope).some((s) => s.id === f.id);
