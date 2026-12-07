@@ -80,6 +80,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.Button
 import androidx.compose.material3.TextButton
@@ -429,6 +430,9 @@ fun AgentRow(a: Agent, now: Long, query: String = "", shape: Shape = RoundedCorn
                     if (a.sent > 0) Text("Sent", Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(cs.secondaryContainer)
                         .padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall,
                         color = cs.onSecondaryContainer)
+                    if (a.quiet) Text("Quiet", Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(cs.surfaceContainerHigh)
+                        .padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall,
+                        color = LocalExtra.current.text2)
                 }
                 Spacer(Modifier.width(8.dp))
                 // New since you looked: the time in primary, no dot
@@ -551,7 +555,8 @@ fun AgentPage(vm: Seimei, pg: Page) {
                             else -> stateText(pg.row)
                         }
                         val ago = short(a.since)
-                        Text(if (a.state == "done" || ago == "now") word else "$word · $ago",
+                        val base = if (a.state == "done" || ago == "now") word else "$word · $ago"
+                        Text(if (a.quiet) "$base · quiet" else base,
                             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                             color = when (a.state) { "ask" -> PEACH; "work" -> cs.primary; else -> LocalExtra.current.text3 }, maxLines = 1)
                     }
@@ -939,16 +944,37 @@ fun Details(vm: Seimei, pg: Page) {
             val effort = r.str("effort").ifEmpty { r.str("effort_now") }
             val effortText = if (r.str("effort_next").isNotEmpty()) "${effort.ifEmpty { "default" }} → ${r.str("effort_next")} at its next turn"
                 else if (effort.isEmpty()) "" else effort + if (pg.kind == "worker" && r.str("effort").isEmpty()) " · default" else ""
-            // Model, effort and permissions of a live shikigami open the Change sheet.
+            // Model, effort and permissions of a live shikigami open the Change sheet; Wakeups toggles directly.
             if (pg.kind == "worker" && r.str("state") !in listOf("released", "laptop")) {
+                var muting by remember { mutableStateOf(false) }
+                val quiet = r.optBoolean("quiet")
+                val toggleQuiet = {
+                    if (!muting) {
+                        muting = true
+                        scope.launch {
+                            vm.workerTune(pg, JSONObject().put("quiet", !quiet))?.let { vm.snack = it }
+                            muting = false
+                        }
+                    }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    TuneFact("Model", r.str("model"), segment(0, 3)) { changing = true }
-                    TuneFact("Effort", effortText, segment(1, 3)) { changing = true }
-                    TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), segment(2, 3)) { changing = true }
+                    TuneFact("Model", r.str("model"), segment(0, 4)) { changing = true }
+                    TuneFact("Effort", effortText, segment(1, 4)) { changing = true }
+                    TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), segment(2, 4)) { changing = true }
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(3, 4)).background(cs.surfaceContainerHigh)
+                            .clickable(enabled = !muting, onClick = toggleQuiet).padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Wakeups", style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3, modifier = Modifier.width(104.dp))
+                        Text(if (quiet) "Muted" else "On", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        Switch(checked = !quiet, onCheckedChange = { toggleQuiet() }, enabled = !muting)
+                    }
                 }
             } else {
                 Fact("Model", r.str("model"))
                 Fact("Effort", effortText)
+                if (pg.kind == "worker") Fact("Wakeups", if (r.optBoolean("quiet")) "Muted" else "On")
             }
             Fact("Compacts at", r.str("context_cap"))
             Fact("Subagents", r.str("subagents"))

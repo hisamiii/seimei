@@ -236,6 +236,7 @@ enum Cmd {
     Tune {
         effort: Option<String>,
         model: Option<String>,
+        quiet: Option<bool>,
         by: String,
         done: oneshot::Sender<Result<Vec<String>, String>>,
     },
@@ -293,6 +294,8 @@ pub struct Record {
     pub card: Option<String>,
     /// Its permission mode, when summon or the user set one.
     pub mode: Option<String>,
+    /// When true, its events do not wake the dispatcher (still recorded as notes).
+    pub quiet: bool,
     /// "acp:<agent>"; None for the default harness.
     pub harness: Option<String>,
     /// The plugin groups summon granted.
@@ -754,40 +757,48 @@ impl Worker {
         self.pool().open_terminal(self, title, extra).await
     }
 
-    /// Change its effort and model without restarting the task.
+    /// Change its effort, model and/or wakeup muting without restarting the task.
     /// The model switches at its next request; the effort through the harness's effort command at the next turn boundary (sent mid-turn it would reach the model as text).
     /// Its log and its record keep what changed.
     pub async fn tune(
         self: &Arc<Self>,
         effort: Option<&str>,
         model: Option<&str>,
+        quiet: Option<bool>,
         by: &str,
     ) -> Result<Vec<String>, String> {
         if self.state() == "released" {
             return Err(format!("{} is the user's own session now", self.name()));
         }
-        if let Some(agent_name) = self.agent() {
-            let models =
-                self.pool().agents.get().and_then(|m| m.get(&agent_name)).map(|a| a.models.clone()).unwrap_or_default();
-            if models.is_empty() || effort.is_some() {
-                self.default_harness_only("change its effort or model")?;
-            }
-            if let Some(m) = model
-                && !models.iter().any(|x| x == m)
-            {
-                return Err(format!("model is one of {}", models.join(", ")));
-            }
-        } else {
-            if effort.is_some_and(|e| !EFFORTS.contains(&e)) {
-                return Err(format!("effort is one of {}", EFFORTS.join(", ")));
-            }
-            if model.is_some_and(|m| !MODELS.contains(&m)) {
-                return Err(format!("model is one of {}", MODELS.join(", ")));
+        if effort.is_some() || model.is_some() {
+            if let Some(agent_name) = self.agent() {
+                let models = self
+                    .pool()
+                    .agents
+                    .get()
+                    .and_then(|m| m.get(&agent_name))
+                    .map(|a| a.models.clone())
+                    .unwrap_or_default();
+                if models.is_empty() || effort.is_some() {
+                    self.default_harness_only("change its effort or model")?;
+                }
+                if let Some(m) = model
+                    && !models.iter().any(|x| x == m)
+                {
+                    return Err(format!("model is one of {}", models.join(", ")));
+                }
+            } else {
+                if effort.is_some_and(|e| !EFFORTS.contains(&e)) {
+                    return Err(format!("effort is one of {}", EFFORTS.join(", ")));
+                }
+                if model.is_some_and(|m| !MODELS.contains(&m)) {
+                    return Err(format!("model is one of {}", MODELS.join(", ")));
+                }
             }
         }
         let (done, rx) = oneshot::channel();
         let (effort, model) = (effort.map(String::from), model.map(String::from));
-        self.cmd(Cmd::Tune { effort, model, by: by.into(), done });
+        self.cmd(Cmd::Tune { effort, model, quiet, by: by.into(), done });
         rx.await.unwrap_or_else(|_| Err("its session ended".into()))
     }
 
@@ -1087,8 +1098,8 @@ impl Session {
                 self.stop().await;
                 let _ = done.send(());
             }
-            Cmd::Tune { effort, model, by, done } => {
-                let _ = done.send(self.tune(effort, model, &by).await);
+            Cmd::Tune { effort, model, quiet, by, done } => {
+                let _ = done.send(self.tune(effort, model, quiet, &by).await);
             }
             Cmd::SetMode { mode, done } => {
                 let _ = done.send(self.set_mode(&mode).await);
@@ -1250,7 +1261,13 @@ impl Session {
         self.stop_due = Some(Instant::now() + STOP_TIMEOUT);
     }
 
-    async fn tune(&mut self, effort: Option<String>, model: Option<String>, by: &str) -> Result<Vec<String>, String> {
+    async fn tune(
+        &mut self,
+        effort: Option<String>,
+        model: Option<String>,
+        quiet: Option<bool>,
+        by: &str,
+    ) -> Result<Vec<String>, String> {
         let r = self.w.rec();
         let mut changed = vec![];
         if let Some(m) = model.filter(|m| r.model != *m) {
@@ -1268,6 +1285,10 @@ impl Session {
             // Not running: the next start picks it up from the record.
             let running = self.client.is_some();
             self.w.edit(|r| if running { r.effort_next = Some(e) } else { r.effort = Some(e) });
+        }
+        if let Some(q) = quiet.filter(|q| r.quiet != *q) {
+            changed.push(if q { "wakeups muted".into() } else { "wakeups unmuted".into() });
+            self.w.edit(|r| r.quiet = q);
         }
         if !changed.is_empty() {
             let what = changed.join(", ");
@@ -1657,6 +1678,8 @@ pub struct Summon {
     pub harness: Option<String>,
     /// A branch: it works in a git worktree of its own on it, made from cwd's checkout.
     pub worktree: Option<String>,
+    /// When true, its events do not wake the dispatcher.
+    pub quiet: bool,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -1983,7 +2006,7 @@ impl Pool {
         let mut out = json!({"id": r.id, "name": r.name, "state": r.state, "cwd": r.cwd, "model": r.model,
             "effort": r.effort, "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
-            "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "started": r.started,
+            "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "started": r.started,
             "archived": self.archive.worker(r), "worktree": r.worktree});
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
@@ -2242,12 +2265,13 @@ impl Pool {
     }
 
     /// An event line about one shikigami for the dispatcher. Lines with the same key replace each other; an empty line takes one back.
+    /// A quiet shikigami's events still become notes, never urgent wakeups.
     pub fn tell(&self, worker: &str, line: &str, urgent: bool, key: Option<&str>) {
-        let line = match self.get(worker) {
-            Some(w) => format!("shikigami {} ({}) {line}", w.name(), w.id),
-            None => line.into(),
+        let (line, quiet) = match self.get(worker) {
+            Some(w) => (format!("shikigami {} ({}) {line}", w.name(), w.id), w.rec().quiet),
+            None => (line.into(), false),
         };
-        self.notify(&line, urgent, key);
+        self.notify(&line, urgent && !quiet, key);
     }
 
     /// An event line for the dispatcher: lines close together go as one message, repeats collapse.
@@ -2410,6 +2434,7 @@ impl Pool {
             created: at,
             updated: at,
             mode: s.mode.clone(),
+            quiet: s.quiet,
             harness: harness.map(String::from),
             tools,
             worktree: tree.clone(),
@@ -2865,6 +2890,93 @@ mod tests {
         let pool = Pool::new(&dir, "default", "test", parts).unwrap();
         let resumed = pool.startup();
         assert_eq!(resumed, vec!["booter".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quiet_worker_persists_and_suppresses_wakeups() {
+        let dir = std::env::temp_dir().join(format!("seimei-quiet-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([
+            {
+                "id": "w1",
+                "name": "hushed",
+                "state": "running",
+                "task": "work quietly",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s1",
+                "started": true,
+                "quiet": true,
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "w2",
+                "name": "legacy",
+                "state": "done",
+                "task": "old record without quiet field",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s2",
+                "started": true,
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let make_pool = || {
+            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+            let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+            let usage = Arc::new(Usage::new(&dir, None));
+            let approvals = Arc::new(Approvals::new(events.clone()));
+            let audit = Arc::new(Audit::new(&dir));
+            let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+            let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+            (Pool::new(&dir, "default", "test", parts).unwrap(), events)
+        };
+        let (pool, events) = make_pool();
+        let w = pool.get("w1").unwrap();
+        let legacy = pool.get("w2").unwrap();
+        assert!(w.rec().quiet);
+        assert!(!legacy.rec().quiet);
+        assert_eq!(pool.info(&w.rec())["quiet"], true);
+        assert_eq!(pool.info(&legacy.rec())["quiet"], false);
+
+        // Quiet worker events record UI cards and passive notes, never urgent wakeups.
+        for (ev, msg) in [("done", "finished work"), ("failed", "hit error"), ("asking", "which option?")] {
+            pool.batch.lock().unwrap().clear();
+            pool.report(&w, ev, msg);
+            let outs = flushed(&pool.batch.lock().unwrap());
+            assert!(!outs.is_empty(), "expected passive note for {ev}");
+            assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "unexpected wake for {ev}: {outs:?}");
+        }
+        let logged: Vec<String> = events
+            .after(0)
+            .into_iter()
+            .filter(|e| e["type"] == "worker" && e["worker"] == "w1")
+            .map(|e| e["event"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(logged, vec!["done", "failed", "asking"]);
+
+        // Toggling quiet off on a running worker restores wakeups even when effort and model are omitted.
+        let changed = w.tune(None, None, Some(false), "seimei").await.unwrap();
+        assert_eq!(changed, vec!["wakeups unmuted".to_string()]);
+        assert!(!w.rec().quiet);
+        assert_eq!(pool.info(&w.rec())["quiet"], false);
+        pool.batch.lock().unwrap().clear();
+        pool.report(&w, "done", "now loud");
+        let outs = flushed(&pool.batch.lock().unwrap());
+        assert!(outs.iter().any(|o| matches!(o, Out::Wake(_))), "expected wake after unmute: {outs:?}");
+
+        // Toggling quiet on a finished worker works and survives a pool reload.
+        w.set("done", |_| {});
+        let changed = w.tune(None, None, Some(true), "the user").await.unwrap();
+        assert_eq!(changed, vec!["wakeups muted".to_string()]);
+        assert!(w.rec().quiet);
+        let (reloaded, _) = make_pool();
+        assert!(reloaded.get("w1").unwrap().rec().quiet);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

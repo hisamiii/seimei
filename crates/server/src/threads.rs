@@ -160,7 +160,7 @@ pub async fn seen(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
 pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
     let w = attempt!(thread_of(&app, &id));
     let b = attempt!(body(&bytes));
-    match w.tune(None, Some(&as_text(&b["model"])), "the user").await {
+    match w.tune(None, Some(&as_text(&b["model"])), None, "the user").await {
         Ok(_) => ok(app.pool.thread_row(&w)),
         Err(e) => text(StatusCode::BAD_REQUEST, &e),
     }
@@ -217,6 +217,7 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
         mode: None,
         harness: w.rec().harness.clone(),
         worktree: None,
+        quiet: false,
     };
     match app.pool.thread_to_shikigami(&w, s).await {
         Ok(sw) => ok(json!({"worker": sw.id, "name": sw.name(), "thread": app.pool.thread_row(&w)})),

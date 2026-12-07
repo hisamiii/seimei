@@ -89,6 +89,7 @@ async fn acp_own_tools() {
             mode: None,
             harness: Some("acp:fake".into()),
             worktree: None,
+            quiet: false,
         })
         .await
         .unwrap();

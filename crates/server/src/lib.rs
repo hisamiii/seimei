@@ -1736,16 +1736,17 @@ async fn worker_stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Respon
     }
 }
 
-/// The user changes a shikigami's effort, model or permission mode (the page's Change sheet).
+/// The user changes a shikigami's effort, model, permission mode or wakeup muting (the page's Details and Change sheets).
 async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
     let w = attempt!(worker_of(&app, &id));
     let b = attempt!(body(&bytes));
     let pick = |k: &str| Some(as_text(&b[k])).filter(|v| !v.is_empty());
+    let quiet = b.get("quiet").and_then(Value::as_bool);
     let tuned = async {
         if let Some(mode) = pick("mode").filter(|m| *m != w.mode()) {
             w.set_mode(&mode).await?;
         }
-        w.tune(pick("effort").as_deref(), pick("model").as_deref(), "the user").await
+        w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, "the user").await
     };
     match tuned.await {
         Ok(_) => ok(app.pool.info(&w.rec())),

@@ -117,6 +117,7 @@ async fn dsh_shikigami_live() {
             mode: None,
             harness: Some("acp:dsh".into()),
             worktree: None,
+            quiet: false,
         })
         .await
         .unwrap();

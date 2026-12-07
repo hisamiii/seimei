@@ -90,6 +90,8 @@ data class Agent(
     val end: String = "",
     /** Hidden from the list; find: what the Archived search looks in. */
     val archived: Boolean = false,
+    /** When true, its events do not wake the dispatcher. */
+    val quiet: Boolean = false,
     val find: List<String> = emptyList(),
     /** A side thread's tile wears the thread icon; sent: how often it went to seimei. */
     val icon: ImageVector? = null,
@@ -108,7 +110,7 @@ fun fromWorker(w: JSONObject): Agent {
             "work" -> workerLine(w)
             else -> w.str("summary").ifEmpty { stateText(w) }
         },
-        bad = st == "failed", end = st, archived = w.optBoolean("archived"),
+        bad = st == "failed", end = st, archived = w.optBoolean("archived"), quiet = w.optBoolean("quiet"),
         find = listOf(w.str("name"), w.str("task"), w.str("summary"),
             w.optJSONObject("now")?.let { "${it.str("id")} ${it.str("title")}" } ?: ""),
     )

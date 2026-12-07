@@ -100,6 +100,10 @@
      "worktree": {
       "type": "string",
       "description": "a branch name, like feat/foo: it works in a git worktree of its own on that branch (made from the HEAD of cwd's checkout when new), so it never shares a checkout. For code changes while another writer works in the same repo."
+     },
+     "quiet": {
+      "type": "boolean",
+      "description": "when true, its reports and questions do not wake you (its cards and board state still update)"
      }
     },
     "required": [
@@ -241,7 +245,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Change a shikigami's effort and/or model without restarting its task: the model from its next request, the effort from its next turn (a running turn finishes first). A new effort keeps the prompt cache; a new model rebuilds it once. Its permission mode is the user's to change, not yours.",
+   "description": "Change a shikigami's effort, model and/or wakeup muting without restarting its task: the model from its next request, the effort from its next turn (a running turn finishes first). A new effort keeps the prompt cache; a new model rebuilds it once. Its permission mode is the user's to change, not yours.",
    "inputSchema": {
     "properties": {
      "worker": {
@@ -266,6 +270,10 @@
        "haiku",
        "fable"
       ]
+     },
+     "quiet": {
+      "type": "boolean",
+      "description": "when true, its events do not wake you; false restores normal wakeups"
      }
     },
     "required": [

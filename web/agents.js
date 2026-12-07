@@ -121,7 +121,7 @@ export function fromWorker(w) {
   return {
     kind: 'worker', id: w.id, name: w.name, project: w.project, context: w.context, state, since: w.updated,
     line: state === 'ask' ? (w.question || '') : state === 'work' ? workerLine(w) : (w.summary || stateText(w)),
-    bad: w.state === 'failed', end: w.state, archived: !!w.archived, find: [w.name, w.task, w.summary, w.now && `${w.now.id} ${w.now.title}`],
+    bad: w.state === 'failed', end: w.state, archived: !!w.archived, quiet: !!w.quiet, find: [w.name, w.task, w.summary, w.now && `${w.now.id} ${w.now.title}`],
   };
 }
 
@@ -196,6 +196,7 @@ export function row(x, q = '') {
   b.type = 'button';
   const top = el('span', 'top');
   top.append(el('b', null, x.name));
+  if (x.quiet) top.append(el('span', 'tag', 'Quiet'));
   const t = el('time', null, x.state === 'done' ? when(x.since) : short(x.since));
   top.append(t);
   const unread = x.unread || (x.fresh ? 1 : 0);
@@ -484,6 +485,7 @@ function head() {
   const word = { ask: 'Needs you', work: 'Working', idle: 'Idle', done: P.row.state ? stateText(P.row) : 'Done' }[x.state];
   const age = short(x.since).replace('now', '');
   sub.append(el('span', x.state, x.state === 'done' ? word : age ? `${word} ${age}` : word));
+  if (x.quiet) sub.append(', ', el('span', null, 'quiet'));
   syncRing(x.context, details);
   if (P.kind === 'worker') {
     question(P.row.state === 'asking' ? { text: P.row.question } : null);
@@ -1111,6 +1113,26 @@ function details() {
     tuneRow('Model', humanModel(r.model));
     tuneRow('Effort', effortText);
     tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Default');
+    const quietBtn = el('button', 'tune-row sl');
+    quietBtn.type = 'button';
+    quietBtn.setAttribute('role', 'switch');
+    quietBtn.setAttribute('aria-checked', String(!!r.quiet));
+    quietBtn.append(el('span', 'tk', 'Wakeups'), el('span', 'tv', r.quiet ? 'Muted' : 'On'));
+    quietBtn.addEventListener('click', async () => {
+      const p = P;
+      if (!p) return;
+      quietBtn.disabled = true;
+      const res = await postJSON(`api/workers/${encodeURIComponent(r.id)}/tune`, { quiet: !r.quiet });
+      quietBtn.disabled = false;
+      if (P !== p) return;
+      if (!res.ok) return snack(res.error || "Couldn't change it");
+      for (const w of [...S.workers, ...(all || [])]) { if (w.id === r.id) w.quiet = !!res.quiet; }
+      P.row = { ...P.row, ...res };
+      head();
+      changed();
+      details();
+    });
+    tunes.append(quietBtn);
     body.push(tunes);
   }
   // Read-only facts as a quiet key/value list; actions sit below as buttons.
@@ -1122,7 +1144,10 @@ function details() {
   if (!tunable) {
     fact('Model', r.model && humanModel(r.model));
     fact('Effort', effort && effortText);
-    if (P.kind === 'worker') fact('Permissions', MODE_LABEL[r.mode] || r.mode);
+    if (P.kind === 'worker') {
+      fact('Permissions', MODE_LABEL[r.mode] || r.mode);
+      fact('Wakeups', r.quiet ? 'Muted' : 'On');
+    }
   }
   fact('Compacts at', r.context_cap);
   fact('Subagents', r.subagents);
