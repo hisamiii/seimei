@@ -13,13 +13,13 @@ phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
             │ dispatcher.rs: one session on Claude Code, ACP or Codex         │
             │ workers/:      the shikigami (Claude Code, ACP or Codex)        │
             │ audit.rs:      every tool call, from the harness's events       │
-            │ permissions.rs: Claude Code's permission prompts become cards   │
-            │ sessions.rs / adopt.rs: the user's own Claude Code sessions     │
-            │ plugins/: desktop, browser, music, queue, watch (MCP servers)  │
+            │ permissions.rs: harness permission prompts become cards         │
+            │ sessions.rs / adopt.rs: the user's own terminal agent sessions  │
+            │ plugins/: desktop, browser, music, queue, watch (MCP servers)   │
             └─────────────────────────────────────────────────────────────────┘
-                           │ stream-json over stdio (crates/proto)
+                           │ stream-json, ACP or Codex over stdio (crates/proto)
                            ▼
-                 the user's installed `claude` (its own login)
+                 the user's installed agent harnesses (their own logins)
 ```
 
 The workspace has five parts:
@@ -30,17 +30,17 @@ The workspace has five parts:
 - `crates/server`: the HTTP routes. The web page in `web/` is built into the binary.
 - `crates/seimei`: the binary, with serve, setup, update and the account commands.
 
-`crates/core/data/tools.json` holds seimei's own MCP tools as Claude Code sees them. Their descriptions are prompt text.
+`crates/core/data/tools.json` holds seimei's own MCP tools as agents see them. Their descriptions are prompt text.
 
 ## Sessions
 
-seimei runs three kinds of session: the dispatcher, the shikigami and the user's own Claude Code sessions. The user chats with the dispatcher, and the dispatcher delegates heavy work to shikigami.
+seimei tracks three kinds of session: the dispatcher, the shikigami and the user's own terminal agent sessions. The user chats with the dispatcher, and the dispatcher delegates heavy work to shikigami.
 
 - **The dispatcher**, named "seimei", is one session that never ends. It resumes the same session id after every restart and compacts its own context. Its tools are an in-process MCP server, `mcp__seimei__*`: summon, message, tune, notes, tasks, notify, cards, sessions and files.
 - **Shikigami** are worker sessions inside seimei, each with a name, a folder, a model and an effort. Each runs on its own Claude Code process, or on an ACP or Codex agent. Their tools, `mcp__shikigami__*`, let them ask the user, move along the board, and show the user an image or a file. The chat marks those as the shikigami's.
   - A summon with `worktree` (a branch name) gives the shikigami a git worktree of its own, so two writers never share a checkout. seimei makes it in `worktrees/<id>-<name>` in the state folder, from the HEAD of the checkout that holds its folder. A branch that exists is checked out as it is, never reset. The shikigami works in the same subfolder there, and its record keeps the worktree's path, checkout and branch.
   - The dispatcher's archive tool archives a shikigami that ended, as the user's Archive action does. With `remove_worktree` it also runs `git worktree remove` on its worktree, and the branch stays. A worktree with changes not committed stays unless `force`.
-- **Side threads** are small chats for tangents, apart from the dispatcher's context. Each runs on its own Claude Code process with look-up tools only, named by its first reply. The user starts one from the top bar or from a message of seimei's, and sends seimei its summary as their own message. The dispatcher lists, reads, starts and messages them, and offers one under a reply. A thread archives itself after a day without activity and keeps its text. It can become a shikigami with its text as context, and is read-only from then on.
+- **Side threads** are small chats for tangents, apart from the dispatcher's context. Each runs on Claude Code or an ACP agent with look-up tools only, named by its first reply. The user starts one from the top bar or from a message of seimei's, and sends seimei its summary as their own message. The dispatcher lists, reads, starts and messages them, and offers one under a reply. A thread archives itself after a day without activity and keeps its text. It can become a shikigami with its text as context, and is read-only from then on.
 - **The user's own sessions** come from Claude Code's registry in `~/.claude/sessions/*.json` and from the transcripts. The page lists them. A session's page shows its transcript, with the prompts queued mid-turn or relayed by seimei. The server looks at each transcript four times a second. After some compactions Claude Code logs turns only in its API request files, so the page reads those as well. When one grows, it tells the clients on the stream, and an open page reads on at once. A background task's end shows as a note. When Claude Code moves a terminal's session to a background job, the job's process is that session's one row. Its messages go there too. The link comes from the parked terminal's record or the job's command line. seimei keeps that link in `moved-sessions.json` once seen, since the terminal may close and a respawned job no longer says. The warm spare kept for the next job is no one's work and is left out. seimei's own sessions are left out by its records. Another seimei's are left out by their names, but only where the SDK drives them. A session in a terminal or a background job is the user's whatever its name. So one handed over lists like any other. Adopting one makes it a shikigami, and stopping, resuming or deleting one takes a card.
 
 **The user's dsh web sessions** list next to them, as kind "dsh". A session counts as running while a `dsh web` process holds its `session.lock`. seimei finds them in that process's open files, and the server's port by its listening socket. seimei reads and messages them through that server's own HTTP API, `POST /api/<namespace>/<method>`, and never touches dsh's session files. The dispatcher's sessions, session_peek, alias and session_message tools reach them.
@@ -129,7 +129,7 @@ A hit in the chat opens the chat at its message, loading earlier history until i
 A card holds a tool call until the user answers it on the phone or the web. Cards come from three sources.
 
 1. seimei's own tools and plugins. They cover adopting and handing over sessions, the secret card, and plugin actions such as closing a window or tab, see [security.md](security.md). A secret card takes its value in a POST of its own, to `/api/approvals/<id>/secret`, so the value is never in an event.
-2. Claude Code's permission prompts, `can_use_tool`, in every mode but bypass. They offer the terminal's choices: Allow, Always allow, Allow edits for this session, and Deny with a note.
+2. Harness permission prompts (`can_use_tool` on Claude Code, permission requests on ACP and Codex), in every mode but bypass. On Claude Code they offer Allow, Always allow, Allow edits for this session, and Deny with a note.
 3. Plan cards, in plan mode: Go ahead or Keep planning.
 
 Always allow writes where Claude Code writes it, the project's `.claude/settings.local.json`. A shikigami's card waits for the user, with one reminder after 30 minutes. The dispatcher's card counts as denied after 30 minutes, or when the user writes in the chat instead.
@@ -213,7 +213,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 
 `crates/core/src` also holds the checks:
 
-- `permissions.rs`: Claude Code's prompts as cards, and the denied paths.
+- `permissions.rs`: harness permission prompts as cards, and the denied paths.
 - `audit.rs`: the audit log of every tool call.
 - `approvals.rs`: cards that wait for the user.
 - `secrets.rs`: the secret tool's card, the files it writes in `secrets/`, and the list and Delete in Settings.
@@ -234,11 +234,11 @@ The binary, the server and the clients:
 - `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, and `adb.rs` the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
 - `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer, `theme-boot.js`, `theme.js` and `themepick.js` for themes. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
-- `android/`: `android/app` holds the Compose phone app, and `android/wear` holds the Wear OS watch app. `android/shared` holds the shared API, chat model, theme tokens, `Dictate.kt`, `Voice.kt`, and native WebRTC AEC3 echo canceller.
+- `android/`: `android/app` holds the Compose phone app, and `android/wear` holds the Wear OS watch app. `android/shared` holds the shared API, chat model, theme tokens, `Dictation.kt`, `Voice.kt`, and native WebRTC AEC3 echo canceller.
 
 ## Tests
 
-`cargo test --workspace` runs the offline suite with unit tests, the case files in `tests/cases/` and integration tests against fakes. No test needs a network or a Claude Code login.
+`cargo test --workspace` runs the offline suite with unit tests, the case files in `tests/cases/` and integration tests against fakes. No test needs a network or an agent login.
 
 The fakes are in `tests/fakes/`, with a fake `claude`, an ACP agent and Codex. Fake window managers are in `plugins/desktop/tests/fakes/`.
 

@@ -28,17 +28,17 @@ A forgotten password is reset with `seimei passwd` on the server, which also end
 
 ## The chat says "Turn failed"
 
-The message after "Turn failed" is Claude Code's own error, as it gave it. Two errors have a known fix, and the logs have the rest.
+The message after "Turn failed" is the active harness's own error, as it gave it. Common startup and login errors have a known fix, and the logs have the rest.
 
-- "Not logged in": Claude Code on the server has no login. Run `claude` there as the user seimei runs as, type `/login`, then send the message again.
-- "could not start claude": Claude Code is not on the service's PATH. Put it on the PATH the service sees, or set `SEIMEI_CLAUDE` to its full path in the service's environment.
+- "Not logged in": the harness on the server has no login. Log in as the user seimei runs as (for Claude Code, run `claude` and type `/login`), then send the message again.
+- "could not start ...": the harness binary is not on the service's PATH. Put it on the service's PATH, use an absolute `command` in `[agents.<name>]`, or set `SEIMEI_CLAUDE` for Claude Code.
 
 ## The phone gets no notifications
 
 Pushes go to a phone only while seimei's app or page is not open on it. With the app on screen, nothing is pushed.
 
-- In the app, Menu, then Notifications shows how pushes reach this phone and what to change. The ways are FCM, a UnifiedPush distributor, or seimei's own background connection.
-- In a browser, Menu, then Notifications turns them on for that browser. It needs https, and on an iPhone the page added to the Home Screen.
+- In the app, Settings, then Notifications shows how pushes reach this phone and what to change. The ways are FCM, a UnifiedPush distributor, or seimei's own background connection.
+- In a browser, Settings, then Notifications turns them on for that browser. It needs https, and on an iPhone the page added to the Home Screen.
 - After a reinstall or a new pairing code, pair the app again with `seimei pair`. `seimei devices` lists the paired phones.
 
 ## A leaked password or a lost phone

@@ -100,7 +100,9 @@ Docs live in `docs/`, indexed in `docs/README.md`. `SECURITY.md` and `CONTRIBUTI
 - `install.md`: requirements and install. `reach.md`: HTTPS for the phone.
 - `config.md`: every config key and command. `plugins.md`: the plugin interface and each plugin.
 - `security.md`: who can reach what, the denied paths and the cards.
-- `asr.md`: dictation. `troubleshooting.md`: symptoms and fixes.
+- `dispatcher-harness.md`: running the dispatcher on Claude Code, ACP or Codex.
+- `asr.md`: dictation. `voice.md` and `voice-direct.md`: Phonic and direct voice modes.
+- `watch-adb.md`: adb relay to the watch app. `troubleshooting.md`: symptoms and fixes.
 
 ### Local scratchpads
 

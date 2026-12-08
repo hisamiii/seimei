@@ -2,7 +2,7 @@
 
 In direct voice mode the user talks with the dispatcher itself, and its reply streams back as speech sentence by sentence. The first sound the user hears is that reply: no filler plays before it.
 
-It replaces the Phonic partner of [voice.md](voice.md). `[voice] engine = "direct"` turns it on; Phonic stays the default until direct mode works on every client.
+It replaces the Phonic partner of [voice.md](voice.md). Phonic is the default; set `[voice] engine = "direct"` to use direct mode.
 
 ## The pipeline
 

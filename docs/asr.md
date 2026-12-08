@@ -30,7 +30,7 @@ seimei ranks the words for each request and caps the list at `vocab_max`, 100 by
 3. Live names: shikigami, sessions, projects and repos.
 4. Rare words from open board items.
 5. The focused window or the draft. For a window that is its title, and the identifiers of the repo a terminal is in.
-6. The auto list: rare words from your own recent turns and shell history, rebuilt at night.
+6. The auto list: rare words from your recent agent turns, shell history (fish, bash and zsh) and local repository names, rebuilt at night.
 
 A word is rare when it is not English, has 3 to 30 characters, and is not a hash or a file extension. English means hunspell en_US and the 20k most common words, downloaded once into `asr/`. Words merge case-insensitively, and the denylist goes last and always wins.
 

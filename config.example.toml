@@ -73,7 +73,7 @@ enabled = []
 # agent_idle_minutes = 30   # niri, kde, gnome: the agent display stops after this long without an agent using it
 
 # [plugins.browser]
-# extension_id = "seimei@localhost"   # the extension's id; deploy.sh keeps the installed one when left out
+# extension_id = "seimei@hisamiowo.xyz"   # default signed release id; override only for a self-packed or custom-signed extension
 
 # [plugins.queue]
 # lib = "~/.local/lib/claude-queue"   # where claude-queue's library lives

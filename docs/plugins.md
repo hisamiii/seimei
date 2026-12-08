@@ -66,7 +66,7 @@ The password is stored in seimei's data folder with mode 0600, and seimei always
 
 The browser extension talks to seimei through a native-messaging host, `seimei browser-host`. `seimei setup` installs the host when the browser plugin is on.
 
-Setup writes a script `~/.local/share/seimei/browser-host` that runs the binary. It puts the host's manifest in `~/.mozilla/native-messaging-hosts`, for Firefox and most forks, and in `~/.librewolf/native-messaging-hosts` when LibreWolf is there. Then install `seimei.xpi` from the release page once, in about:addons with Install Add-on From File.
+Setup writes a script `~/.local/share/seimei/browser-host` that runs the binary. It puts the host's manifest in `~/.mozilla/native-messaging-hosts` for Firefox and most forks. It also populates `~/.config/mozilla/native-messaging-hosts` and `~/.librewolf/native-messaging-hosts` when those profile folders exist. Then install `seimei.xpi` from the release page once, in about:addons with Install Add-on From File.
 
 Chromium browsers are Chrome, Chromium, Brave, Vivaldi and Edge. For each one with a profile, setup writes the manifest into its `NativeMessagingHosts` folder. Setup also writes the extension to `~/.local/share/seimei/chromium-extension/`. That is Manifest V3, `extension/chromium.json` with the same scripts.
 
@@ -167,7 +167,7 @@ prompt = """## My tool
 What it is for and its rules."""
 ```
 
-External servers get no cards of their own. Their calls go through Claude Code's permission prompts like any other tool, so "Always allow" works for them.
+External servers get no cards of their own. Their calls go through the harness's permission prompts like any other tool, so "Always allow" works where supported.
 
 ## Writing a plugin
 
@@ -182,7 +182,7 @@ The template is a working notes list in Python's standard library, with a tool t
 - `prompt`: optional, a file in the folder with the plugin's prompt section.
 - `worker_note`: optional, a line in every shikigami's prompt.
 
-Claude Code starts the command as an MCP server on stdio for each session that has the plugin. Its environment carries `SEIMEI_SOCKET`, `SEIMEI_TOKEN` and `SEIMEI_STATE`. A plugin raises a card by writing one JSON line with the token to that socket, and the card names the session it serves. Its calls also go through Claude Code's permission prompts, like an external server's.
+The harness starts the command as an MCP server on stdio for each session that has the plugin. Its environment carries `SEIMEI_SOCKET`, `SEIMEI_TOKEN` and `SEIMEI_STATE`. A plugin raises a card by writing one JSON line with the token to that socket, and the card names the session it serves. Its calls also go through the harness's permission prompts, like an external server's.
 
 ## Writing a built-in plugin
 
