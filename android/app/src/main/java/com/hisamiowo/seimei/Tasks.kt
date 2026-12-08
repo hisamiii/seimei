@@ -42,7 +42,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -83,6 +85,9 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 
 // The Tasks lane, as on the web page (tasks.js). Now: what needs the user, what runs and how far, and each shikigami's next.
 // All tasks: one row per project; done items fold into "N done", and work done over a day ago goes to the Archived row.
@@ -491,13 +496,14 @@ private fun StepBar(t: Task) {
     val cs = MaterialTheme.colorScheme
     val track = LocalTokens.current.containerHighest
     val f = if (t.steps.isEmpty()) 0f else t.stepsDone.toFloat() / t.steps.size
-    val still = reducedMotion()
+    val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
+    val still = reducedMotion() || !started
     val shift = if (still) null else rememberInfiniteTransition(label = "wave").animateFloat(
         0f, 1f, infiniteRepeatable(tween(if (f > 0f) 1200 else 1400, easing = LinearEasing)), label = "shift",
     )
     val path = remember { Path() }
     Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f).height(10.dp).drawBehind {
+        Box(Modifier.weight(1f).height(10.dp).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer().drawBehind {
             val u = 1.dp.toPx()
             val h = 4 * u
             val mid = size.height / 2

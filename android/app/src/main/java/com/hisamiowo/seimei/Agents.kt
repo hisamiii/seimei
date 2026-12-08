@@ -11,7 +11,9 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.style.TextAlign
@@ -117,6 +119,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -134,11 +140,14 @@ fun agentCounts(vm: Seimei): Pair<Int, Int> {
 
 @Composable
 fun AgentsTab(vm: Seimei) {
-    // Relative times move on by themselves.
-    val now by produceState(System.currentTimeMillis()) {
-        while (true) {
-            delay(30_000)
-            value = System.currentTimeMillis()
+    // Relative times move on while the screen is visible.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val now by produceState(System.currentTimeMillis(), lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = System.currentTimeMillis()
+                delay(30_000)
+            }
         }
     }
     if (vm.archOpen) return ArchiveList(vm, now)
@@ -344,7 +353,8 @@ val SpringEasing = Easing { t ->
 @Composable
 fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, content: @Composable () -> Unit) {
     val shapeName = remember(name) { shapeOf(name) }
-    if (!working || reducedMotion()) {
+    val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
+    if (!working || !started || reducedMotion()) {
         Box(Modifier.size(size).clip(shape(shapeName)).background(bg), contentAlignment = Alignment.Center) { content() }
         return
     }
@@ -357,7 +367,7 @@ fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, conte
     val turn = run.animateFloat(0f, 360f, infiniteRepeatable(tween(9000, easing = LinearEasing)), "turn")
     val path = remember { Path() }
     Box(
-        Modifier.size(size).drawBehind {
+        Modifier.size(size).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer().drawBehind {
             val at = (clock.value + phase) % 4800f
             val t = SpringEasing.transform(if (at < 2400f) at / 2400f else (4800f - at) / 2400f)
             writePolyPath(path, me, burst, t, this.size.width, this.size.height)

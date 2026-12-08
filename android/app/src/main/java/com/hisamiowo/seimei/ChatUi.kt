@@ -128,6 +128,9 @@ import androidx.compose.ui.window.DialogProperties
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import androidx.compose.foundation.text.BasicTextField
@@ -848,13 +851,22 @@ fun ThoughtRow(text: String, expandedByDefault: Boolean = false) {
     }
 }
 
-/** Elapsed time for a running tool, isolated so the 1 s tick only recomposes this text. */
+/** Elapsed time for a running tool, isolated so the tick only recomposes this text. */
 @Composable
 private fun ElapsedText(since: Double) {
-    val now by produceState(System.currentTimeMillis(), since) {
-        while (true) {
-            delay(1000)
-            value = System.currentTimeMillis()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val now by produceState(System.currentTimeMillis(), since, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val t = System.currentTimeMillis()
+                value = t
+                val s = maxOf(0L, (t / 1000.0 - since).toLong())
+                delay(when {
+                    s < 60L -> 1000L
+                    s < 3600L -> 15_000L
+                    else -> 60_000L
+                })
+            }
         }
     }
     Text(elapsed(since, now), fontSize = 13.sp, color = LocalExtra.current.text2, style = TNUM)

@@ -2,6 +2,7 @@ package com.hisamiowo.seimei
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -51,7 +52,8 @@ class StoreTest {
 
         // Unchanged re-emission keeps the same Chat instance and makes no duplicate rows.
         val chat = pg.chat
-        pg.take(listOf(thought("thinking more"), ev("a1", "hello world")), reset = false)
+        assertFalse("unchanged re-emission reports no change", pg.take(listOf(thought("thinking more"), ev("a1", "hello world")), reset = false))
+        assertFalse("empty poll reports no change", pg.take(emptyList(), reset = false))
         assertTrue("unchanged re-emission keeps the same chat", chat === pg.chat)
         assertEquals(4, pg.items.size)
     }

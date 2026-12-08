@@ -5,7 +5,9 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.animation.core.Animatable
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -503,7 +505,8 @@ fun LockScreen(vm: Seimei, activity: Activity) {
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(onGo = { login() }),
-                modifier = Modifier.fillMaxWidth().height(56.dp).semantics { contentDescription = "Password" },
+                modifier = Modifier.fillMaxWidth().height(56.dp).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer()
+                    .semantics { contentDescription = "Password" },
                 decorationBox = { field ->
                     Box(Modifier.clip(RoundedCornerShape(18.dp)).background(cs.surfaceContainerHigh).padding(horizontal = 20.dp),
                         contentAlignment = Alignment.CenterStart) {

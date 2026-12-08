@@ -26,7 +26,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.buildAnnotatedString
@@ -74,6 +77,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -143,7 +149,8 @@ fun DraftField(
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = x.text),
         cursorBrush = SolidColor(cs.primary),
         visualTransformation = Tint(tint, cs.primary.copy(alpha = .22f)),
-        modifier = modifier.then(if (focus != null) Modifier.focusRequester(focus) else Modifier).semantics { contentDescription = hint },
+        modifier = modifier.preferredFrameRate(FrameRateCategory.Normal).graphicsLayer()
+            .then(if (focus != null) Modifier.focusRequester(focus) else Modifier).semantics { contentDescription = hint },
         decorationBox = { field ->
             Box {
                 if (text.isEmpty()) Text(hint, style = MaterialTheme.typography.bodyLarge, color = x.text3, maxLines = 1)
@@ -190,11 +197,14 @@ fun RecordingBar(d: Dictation, draft: String, modifier: Modifier) {
 
 @Composable
 private fun WaitingDots(color: Color) {
-    val pulse = rememberInfiniteTransition(label = "dots").animateFloat(
-        0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "dots",
-    )
-    Canvas(Modifier.fillMaxSize()) {
-        val p = pulse.value
+    val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
+    val pulse = if (started) {
+        rememberInfiniteTransition(label = "dots").animateFloat(
+            0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "dots",
+        )
+    } else null
+    Canvas(Modifier.fillMaxSize().preferredFrameRate(FrameRateCategory.Normal).graphicsLayer()) {
+        val p = pulse?.value ?: 0f
         val r = 2.dp.toPx()
         val gap = 6.dp.toPx()
         val startX = (size.width - 2 * gap) / 2f

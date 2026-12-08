@@ -10,6 +10,8 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
+import java.io.File
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
@@ -100,13 +102,14 @@ class Page(val kind: String, id: String) {
     internal var gapAt = 0L
     internal var poll: Job? = null
     internal var save: Job? = null
+    internal var dirty = false
     /** The stream says a session's transcript grew: its poll reads at once. */
     internal val poke = Channel<Unit>(Channel.CONFLATED)
     /** Messages sent to a session, shown dimmed until its transcript has them. */
     val sent = mutableStateListOf<Pending>()
 
     /** Adds what is new in [evs], updates streaming events with an existing id in place, or starts over on [reset]. */
-    fun take(evs: List<JSONObject>, reset: Boolean) {
+    fun take(evs: List<JSONObject>, reset: Boolean): Boolean {
         if (reset) {
             chat = Chat()
             last = 0L
@@ -116,8 +119,9 @@ class Page(val kind: String, id: String) {
             for (e in evs) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
             for (e in evs) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
             items = chat.items.toList()
-            return
+            return true
         }
+        if (evs.isEmpty()) return false
         val byId = HashMap<String, Int>(raw.size)
         raw.forEachIndexed { i, e -> e.opt("id")?.toString()?.let { byId[it] = i } }
         val merged = raw.toMutableList()
@@ -138,6 +142,7 @@ class Page(val kind: String, id: String) {
                 fresh.add(e)
             }
         }
+        if (fresh.isEmpty() && !replaced) return false
         val outOfOrder = kind != "session" && fresh.any { it.opt("id") is Number && it.getLong("id") < last }
         if (outOfOrder) {
             val all = merged.sortedBy { if (it.opt("id") is Number) it.getLong("id") else Long.MAX_VALUE }
@@ -156,6 +161,7 @@ class Page(val kind: String, id: String) {
         for (e in fresh) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
         for (e in fresh) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
         items = chat.items.toList()
+        return true
     }
 }
 
@@ -167,6 +173,11 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     private var restored = false
     private val storedBoard = viewModelScope.async(Dispatchers.IO) { if (prefs.device != null) store.read(Store.TASKS) else null }
     private var chatSave: Job? = null
+    private var chatDirty = false
+    private val deltaBuf = StringBuilder()
+    private var deltaLane = "c"
+    private var deltaFlush: Job? = null
+    private var lastDeltaFlush = 0L
     /** Counts page opens, so a slow answer for a page no longer wanted is dropped. */
     private var opening = 0
     override var api = Api(prefs.server)
@@ -585,6 +596,8 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     private fun forgetConversations() {
         restored = true
         chatSave?.cancel()
+        chatDirty = false
+        clearLive()
         page?.let { it.poll?.cancel(); it.save?.cancel() }
         page = null
         opening++
@@ -606,6 +619,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     private fun lock(byHand: Boolean = false) {
         loggedOut = byHand
+        clearLive()
         stream?.cancel()
         page?.let { it.poll?.cancel(); it.poll = null }
         api.closeStream()
@@ -663,8 +677,13 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         Push.visible = false
         backgroundSince = System.currentTimeMillis()
         Push.lockAt = backgroundSince + LOCK_AFTER
+        flushDelta()
         saveChat(now = true)
-        page?.let { savePage(it, now = true) }
+        page?.let {
+            savePage(it, now = true)
+            it.poll?.cancel()
+            it.poll = null
+        }
         stream?.cancel()
         stream = null
         api.closeStream()
@@ -745,6 +764,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         val echoed = events.map { it.str("cid") }.toSet()
         pending.removeAll { it.cid in echoed }
         shown()
+        chatDirty = true
         saveChat()
     }
 
@@ -780,23 +800,60 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     /** Keeps the chat's last events on the phone, a moment after they change (or [now], when leaving the app). */
     private fun saveChat(now: Boolean = false) {
-        if (events.isEmpty() || prefs.device == null) return
+        if (!chatDirty || events.isEmpty() || prefs.device == null) return
         chatSave?.cancel()
+        if (now) {
+            chatDirty = false
+            val snap = events.takeLast(Store.CHAT_KEEP)
+            chatSave = viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+                val data = JSONObject().put("events", Store.tail(snap, Store.CHAT_KEEP)).toString()
+                store.write(Store.CHAT, data)
+            }
+            return
+        }
         chatSave = viewModelScope.launch {
-            if (!now) delay(1500)
-            val data = JSONObject().put("events", Store.tail(events, Store.CHAT_KEEP)).toString()
-            withContext(Dispatchers.IO + NonCancellable) { store.write(Store.CHAT, data) }
+            delay(1500)
+            if (!chatDirty || events.isEmpty() || prefs.device == null) return@launch
+            chatDirty = false
+            val snap = events.takeLast(Store.CHAT_KEEP)
+            withContext(Dispatchers.IO + NonCancellable) {
+                val data = JSONObject().put("events", Store.tail(snap, Store.CHAT_KEEP)).toString()
+                store.write(Store.CHAT, data)
+            }
         }
     }
 
     private fun savePage(pg: Page, now: Boolean = false) {
-        if (pg.id.isEmpty()) return
+        if (!pg.dirty || pg.id.isEmpty()) return
         pg.save?.cancel()
+        if (now) {
+            pg.dirty = false
+            val raw = ArrayList(pg.raw)
+            val last = pg.last
+            val row = pg.row
+            val next = pg.next
+            val key = Store.pageKey(pg.kind, pg.id)
+            pg.save = viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+                val data = JSONObject().put("events", JSONArray(raw)).put("last", last).put("row", row)
+                    .put("shape", Store.SESSION_SHAPE).apply { next?.let { put("next", it) } }.toString()
+                store.write(key, data)
+            }
+            return
+        }
         pg.save = viewModelScope.launch {
-            if (!now) delay(1000)
-            val data = JSONObject().put("events", JSONArray(pg.raw)).put("last", pg.last).put("row", pg.row)
-                .put("shape", Store.SESSION_SHAPE).apply { pg.next?.let { put("next", it) } }.toString()
-            withContext(Dispatchers.IO + NonCancellable) { store.write(Store.pageKey(pg.kind, pg.id), data) }
+            delay(1000)
+            if (!pg.dirty || pg.id.isEmpty()) return@launch
+            pg.dirty = false
+            val raw = ArrayList(pg.raw)
+            val last = pg.last
+            val row = pg.row
+            val next = pg.next
+            val key = Store.pageKey(pg.kind, pg.id)
+            withContext(Dispatchers.IO + NonCancellable) {
+                val data = JSONObject().put("events", JSONArray(raw)).put("last", last).put("row", row)
+                    .put("shape", Store.SESSION_SHAPE).apply { next?.let { put("next", it) } }.toString()
+                store.write(key, data)
+            }
         }
     }
 
@@ -872,11 +929,45 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         replyTo = null
     }
 
+    private fun clearLive() {
+        deltaFlush?.cancel()
+        deltaFlush = null
+        deltaBuf.setLength(0)
+        live = ""
+    }
+
+    private fun flushDelta() {
+        deltaFlush?.cancel()
+        deltaFlush = null
+        if (deltaBuf.isEmpty()) return
+        if (live.isEmpty()) liveLane = deltaLane
+        live += deltaBuf.toString()
+        deltaBuf.setLength(0)
+        lastDeltaFlush = System.currentTimeMillis()
+    }
+
+    // Batch streaming text deltas so fast token bursts do not re-parse Markdown on every chunk.
+    private fun pushDelta(ev: JSONObject) {
+        val text = ev.str("text")
+        if (text.isEmpty()) return
+        if (live.isEmpty() && deltaBuf.isEmpty()) deltaLane = if (ev.str("lane") == "t") "t" else "c"
+        deltaBuf.append(text)
+        val elapsed = System.currentTimeMillis() - lastDeltaFlush
+        if (elapsed >= 40L) {
+            flushDelta()
+        } else if (deltaFlush?.isActive != true) {
+            deltaFlush = viewModelScope.launch {
+                delay(40L - elapsed)
+                flushDelta()
+            }
+        }
+    }
+
     private fun setState(ev: JSONObject) {
         connected = ev.optBoolean("connected")
         busy = ev.optBoolean("busy")
         harness = ev.optString("harness")
-        if (!busy) live = ""
+        if (!busy) clearLive()
     }
 
     private fun handle(ev: JSONObject) {
@@ -895,11 +986,12 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             val id = ev.getLong("id")
             if (id <= lastId) return
             lastId = id
-            if (type == "assistant") live = ""
+            if (type == "assistant") clearLive()
             // The partner's finished turn takes the place of its live line.
             if (type == "voice" && ev.str("who") == "partner") CallService.call?.clearSaying()
             if (type == "user" && ev.str("cid").isNotEmpty()) pending.removeAll { it.cid == ev.str("cid") }
             events.add(ev)
+            chatDirty = true
             route(ev)
             publish()
             // A card answered here withdraws its notification at once, without waiting for the server's cancel
@@ -912,10 +1004,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
         when (type) {
             "state" -> setState(ev)
-            "delta" -> {
-                if (live.isEmpty()) liveLane = if (ev.str("lane") == "t") "t" else "c"
-                live += ev.str("text")
-            }
+            "delta" -> pushDelta(ev)
             "workers" -> takeWorkers(ev.optJSONArray("list").objects())
             "sessions" -> takeSessions(ev.optJSONArray("list").objects())
             "w" -> workerEvent(ev)
@@ -932,8 +1021,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         val moved = b.optInt("archived") != board?.optInt("archived")
         board = b
         if (taskArchOpen && moved) loadTaskArch()
-        val data = b.toString()
-        viewModelScope.launch(Dispatchers.IO + NonCancellable) { store.write(Store.TASKS, data) }
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) { store.write(Store.TASKS, b.toString()) }
     }
 
     /** The whole board, on each connect: changes made while away went by on the stream. */
@@ -1122,7 +1210,9 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 val pg = shown ?: Page(kind, id)
                 activePg = pg
                 val freshListed = listedNow()
-                pg.take(r.getJSONArray("events").objects(), reset = shown == null || r.optBoolean("reset"))
+                val prevNext = pg.next
+                val prevRow = pg.row.toString()
+                val changed = pg.take(r.getJSONArray("events").objects(), reset = shown == null || r.optBoolean("reset"))
                 if (kind == "worker") pg.row = pg.row.merged(freshListed).merged(r.getJSONObject("worker"))
                 else if (kind == "thread") pg.row = pg.row.merged(freshListed).merged(r.getJSONObject("thread"))
                 else {
@@ -1133,7 +1223,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     page = pg
                     presence()
                 }
-                savePage(pg)
+                if (shown == null || changed || pg.next != prevNext || pg.row.toString() != prevRow) {
+                    pg.dirty = true
+                    savePage(pg)
+                }
                 if (kind == "thread") seenSoon(pg)
             } catch (e: HttpError) {
                 if (shown == null) snack = "Couldn't reach the server"
@@ -1142,7 +1235,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 snack = if (shown == null) "Couldn't reach the server" else "Offline: this is the last copy"
             } finally {
                 // Start session polling only after the initial fetch settles, so the two cannot race.
-                if (kind == "session" && token == opening && activePg != null && page === activePg && activePg.poll?.isActive != true) {
+                if (foreground && kind == "session" && token == opening && activePg != null && page === activePg && activePg.poll?.isActive != true) {
                     activePg.poll = viewModelScope.launch { pollSession(activePg) }
                 }
             }
@@ -1189,9 +1282,14 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     r = api.get("api/sessions/${pg.id}").put("reset", true)
                 }
                 if (page !== pg) return
-                pg.take(r.getJSONArray("events").objects(), r.optBoolean("reset"))
+                val prevNext = pg.next
+                val prevRow = pg.row.toString()
+                val changed = pg.take(r.getJSONArray("events").objects(), r.optBoolean("reset"))
                 takeSession(pg, r)
-                savePage(pg)
+                if (changed || pg.next != prevNext || pg.row.toString() != prevRow) {
+                    pg.dirty = true
+                    savePage(pg)
+                }
             } catch (e: HttpError) {
                 if (e.code == 404) pg.reach = "The session has ended"
             } catch (e: IOException) {
@@ -1210,12 +1308,16 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             try {
                 val r = api.get("api/${pg.kind}s/${pg.id}?after=${after ?: pg.last}")
                 if (page !== pg) return@launch
-                pg.take(r.getJSONArray("events").objects(), reset = r.optBoolean("reset"))
+                val prevRow = pg.row.toString()
+                val changed = pg.take(r.getJSONArray("events").objects(), reset = r.optBoolean("reset"))
                 val base = if (pg.kind == "worker")
                     workers.firstOrNull { it.str("id") == pg.id }?.let { pg.row.merged(it) } ?: pg.row
                 else pg.row
                 pg.row = base.merged(r.getJSONObject(pg.kind))
-                savePage(pg)
+                if (changed || pg.row.toString() != prevRow) {
+                    pg.dirty = true
+                    savePage(pg)
+                }
                 if (pg.kind == "thread") seenSoon(pg)
             } catch (e: IOException) {
             }
@@ -1234,8 +1336,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         // The page loaded the log a moment ago; skip what it already holds.
         if (id != null && id <= prev) return
         val gapped = id != null && prev > 0 && id > prev + 1 && pg.gapAt != id
-        pg.take(listOf(e), reset = false)
-        savePage(pg)
+        if (pg.take(listOf(e), reset = false)) {
+            pg.dirty = true
+            savePage(pg)
+        }
         if (pg.kind == "thread") seenSoon(pg)
         if (gapped) {
             pg.gapAt = id
@@ -1306,7 +1410,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         fun put(list: List<JSONObject>) = list.map { if (it.str("id") == id) it.merged(row) else it }
         threads = put(threads)
         allThreads = allThreads?.let(::put)
-        page?.takeIf { it.kind == "thread" && it.id == id }?.let { it.row = it.row.merged(row) }
+        page?.takeIf { it.kind == "thread" && it.id == id }?.let {
+            it.row = it.row.merged(row)
+            it.dirty = true
+        }
     }
 
     /** The send sheet's draft: the thread's summary of itself. */
@@ -1618,7 +1725,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             }
             else -> sessions = flag(sessions, "pid")
         }
-        page?.takeIf { it.kind == a.kind && it.id == a.id }?.let { it.row = it.row.merged(JSONObject().put("archived", on)) }
+        page?.takeIf { it.kind == a.kind && it.id == a.id }?.let {
+            it.row = it.row.merged(JSONObject().put("archived", on))
+            it.dirty = true
+        }
     }
 
     /** A shikigami's question that went stale: its card settles as done, and nothing reaches the shikigami. */
@@ -1649,6 +1759,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     /** The Change sheet: a new effort, model or permission mode for a shikigami; null when it took. */
     suspend fun workerTune(pg: Page, body: JSONObject): String? = try {
         pg.row = pg.row.merged(api.post("api/workers/${pg.id}/tune", body))
+        pg.dirty = true
         loadMetrics(pg)
         null
     } catch (e: HttpError) {
@@ -1984,10 +2095,68 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     var savedIds by mutableStateOf(saved.keys().asSequence().toSet())
         private set
 
+    /** Downloads [apiPath] into Downloads/seimei via MediaStore, falling back to app Downloads + FileProvider on ROMs where MediaStore.Downloads fails. */
+    private suspend fun saveDownload(name: String, apiPath: String): Uri {
+        val app = getApplication<Application>()
+        val cr = app.contentResolver
+        val safeName = name.replace('/', '_').ifBlank { "download" }
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+            put(MediaStore.Downloads.MIME_TYPE, mimeOf(safeName))
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/seimei")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val msUri = try {
+            withContext(Dispatchers.IO) { cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) }
+        } catch (_: Exception) {
+            null
+        }
+        if (msUri != null) {
+            val out = try {
+                withContext(Dispatchers.IO) { cr.openOutputStream(msUri) }
+            } catch (_: Exception) {
+                null
+            }
+            if (out != null) {
+                try {
+                    out.use { api.download(apiPath, it) }
+                    withContext(Dispatchers.IO) {
+                        cr.update(msUri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                    }
+                    return msUri
+                } catch (e: Exception) {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        try { cr.delete(msUri, null, null) } catch (_: Exception) {}
+                    }
+                    throw e
+                }
+            } else {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    try { cr.delete(msUri, null, null) } catch (_: Exception) {}
+                }
+            }
+        }
+        val dir = withContext(Dispatchers.IO) {
+            (app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(app.filesDir, "downloads")).apply { mkdirs() }
+        }
+        var dest = File(dir, safeName)
+        if (dest.exists()) {
+            val base = safeName.substringBeforeLast('.', safeName)
+            val ext = safeName.substringAfterLast('.', "").let { if (it.isEmpty() || base == safeName) "" else ".$it" }
+            dest = File(dir, "${base}_${System.currentTimeMillis()}$ext")
+        }
+        try {
+            withContext(Dispatchers.IO) { dest.outputStream() }.use { api.download(apiPath, it) }
+            return FileProvider.getUriForFile(app, "${app.packageName}.files", dest)
+        } catch (e: Exception) {
+            withContext(Dispatchers.IO + NonCancellable) { dest.delete() }
+            throw e
+        }
+    }
+
     /** First tap saves the file into Downloads/seimei; once there, a tap opens it in another app. Never opens on its own. */
     fun fileTap(f: FileRef) {
         if (f.id in saving) return
-        val cr = getApplication<Application>().contentResolver
         val have = saved.optString(f.id).takeIf { it.isNotEmpty() }?.let(Uri::parse)
         if (have != null && exists(have)) {
             openFile(have, f)
@@ -1996,25 +2165,15 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         forget(f.id)
         saving = saving + f.id
         viewModelScope.launch {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, f.name)
-                put(MediaStore.Downloads.MIME_TYPE, mimeOf(f.name))
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/seimei")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            var uri: Uri? = null
             try {
-                uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Downloads")
-                val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
-                out.use { api.download("api/uploads/${f.id}", it) }
-                withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null) }
+                val uri = saveDownload(f.name, "api/uploads/${f.id}")
                 saved.put(f.id, uri.toString())
                 prefs.saved = saved.toString()
                 savedIds = savedIds + f.id
             } catch (e: Exception) {
-                uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
                 if (e !is kotlinx.coroutines.CancellationException) {
-                    chat.local(if ((e as? HttpError)?.code == 404) "${f.name} has expired on the server" else "Couldn't download ${f.name}")
+                    val reason = (e.message ?: e.javaClass.simpleName).take(120)
+                    chat.local(if ((e as? HttpError)?.code == 404) "${f.name} has expired on the server" else "Couldn't download ${f.name} ($reason)")
                     publish()
                 }
             } finally {
@@ -2031,7 +2190,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     }
 
     private fun exists(uri: Uri) = try {
-        getApplication<Application>().contentResolver.query(uri, arrayOf(MediaStore.Downloads._ID), null, null, null)?.use { it.count > 0 } == true
+        getApplication<Application>().contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { it.count > 0 } == true
     } catch (e: Exception) {
         false
     }
@@ -2205,34 +2364,25 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     }
 
     fun downloadLocalFile(path: String, name: String, openAfter: Boolean = false) {
-        val cr = getApplication<Application>().contentResolver
         viewModelScope.launch {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, mimeOf(name))
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/seimei")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            var uri: Uri? = null
             try {
-                uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Downloads")
-                val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
-                out.use { api.download("api/local?raw=1&download=1&path=${localPathParam(path)}", it) }
-                withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null) }
+                val uri = saveDownload(name, "api/local?raw=1&download=1&path=${localPathParam(path)}")
                 if (openAfter) {
                     val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mimeOf(name))
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                     try {
                         getApplication<Application>().startActivity(view)
                     } catch (_: ActivityNotFoundException) {
-                        tell("Saved $name to Downloads/seimei", null)
+                        tell("Saved $name to Downloads", null)
                     }
                 } else {
-                    tell("Saved $name to Downloads/seimei", null)
+                    tell("Saved $name to Downloads", null)
                 }
             } catch (e: Exception) {
-                uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
-                if (e !is kotlinx.coroutines.CancellationException) tell("Couldn't download $name", null)
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    val reason = (e.message ?: e.javaClass.simpleName).take(120)
+                    tell("Couldn't download $name ($reason)", null)
+                }
             }
         }
     }
