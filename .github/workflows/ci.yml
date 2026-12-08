@@ -1,4 +1,4 @@
-# The offline checks a contributor runs (CONTRIBUTING.md): Rust tests and clippy, the app's unit tests and build, and a syntax check of the web page.
+# The offline checks a contributor runs (CONTRIBUTING.md): Rust tests and clippy, the Android and Wear OS tests and builds, and a syntax check of the web page.
 # The live tests (tests/live.sh) need an agent login and stay local.
 name: ci
 
@@ -40,8 +40,8 @@ jobs:
         with:
           path: android/shared/build/webrtc
           key: webrtc-${{ runner.os }}-${{ hashFiles('android/shared/src/main/cpp/webrtc.sh', 'android/shared/build.gradle.kts') }}
-      # The foss flavor: the fcm one needs a Firebase config that stays outside the repo.
-      - run: ./gradlew --no-daemon testFossDebugUnitTest assembleFossDebug
+      # The foss flavor and Wear OS debug target: fcm needs a Firebase config that stays outside the repo.
+      - run: ./gradlew --no-daemon testFossDebugUnitTest assembleFossDebug :wear:testDebugUnitTest :wear:assembleDebug
 
   web:
     runs-on: ubuntu-24.04
