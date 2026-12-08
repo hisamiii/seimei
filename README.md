@@ -17,6 +17,7 @@ One permanent session, the dispatcher, takes messages from your phone or browser
 - **Usage and prompt-cache telemetry:** tracks token spend, rate-limit windows, and prompt-cache hit and invalidation rates per harness.
 - **Dictation and voice calls:** context-biased dictation through OpenRouter (`[asr]`), plus hands-free voice calls through Phonic or direct dispatcher voice mode (`[voice]`).
 - **Optional plugins:** off by default; built-in crates cover the Linux desktop (`desktop`), Firefox and Chromium tabs (`browser`), media players (`music`), GPU and NPU turn-taking (`queue`), and Wear OS control over adb (`watch`), plus custom MCP plugins (`plugins/template`).
+- **Small footprint:** single Rust server binary with embedded plain JS/CSS (no frontend build step) and native Kotlin Android and Wear OS apps. About 34k lines of core Rust (`crates/`, plus 8k in built-in `plugins/`), 13.5k lines of web JS/CSS/HTML, and 20k lines of Kotlin across phone and watch, running at around 71 MiB RSS.
 
 ## Requirements
 
