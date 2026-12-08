@@ -409,9 +409,8 @@ pub fn visible(text: &str, question: &str, n: i64, label: &str) -> bool {
     block.contains(&q) && option.is_match(&block)
 }
 
-/// Type the text, then press the keys that submit it.
-/// Typed, not pasted: the agent hands a long paste to the model as pasted content, which reads as maybe not the user's own words.
-/// Line breaks go in as shift+Enter.
+/// Type the text (sending line breaks as shift+Enter) and press the submit keys.
+/// Typed rather than pasted so the agent treats it as the user's own input.
 async fn type_text(w: &Window, text: &str, submit: &[&str]) -> Result<(), String> {
     let lines: Vec<&str> = text.split('\n').collect();
     for (i, line) in lines.iter().enumerate() {

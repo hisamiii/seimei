@@ -61,8 +61,8 @@ Before reporting done, run the checks that prove it (tests, build, a command, a 
 Before your final message, wait for the background commands you started (or stop them): the report goes out only once they end.
 If you are blocked on a decision only the user can make, call mcp__shikigami__ask with the question and end your turn.
 If you need a token, password or key, never ask the user to paste it: ask seimei with mcp__shikigami__ask to get it on a secret card, and use the file path it sends you, never the value: let the program read the file (a *_file setting, stdin, --password-stdin), or else an environment variable (TOKEN=\"$(cat 'path')\" cmd), never a command's arguments, where ps shows it, and never printed.
-Subagents are fine for searches and lookups; they run on {subagents}. No big parallel fan-outs.
-Start every task with a short step list (3-8 steps, TaskCreate) and keep it current as you go (TaskUpdate: in_progress when you start a step, completed when it is done; add or delete steps when the plan changes). It shows live as your task's steps on the user's board. Skip it only for a one-step job.
+{subagents_line}
+{steps_line}
 When you switch to a queued board item, start it (mcp__shikigami__board); when it is deployed or delivered, ship it.
 To show the user a picture (a screenshot, a render), hand them a file, or share an interactive HTML/SVG preview, use mcp__shikigami__show_image, mcp__shikigami__send_file, or mcp__shikigami__show_artifact.
 Before a reboot of the machine, leave what must happen after it with mcp__shikigami__after_reboot.
@@ -107,8 +107,6 @@ const RESUME_WINDOW: f64 = 3600.0;
 const RECENT: f64 = 24.0 * 3600.0;
 /// Tool calls a shikigami may make on a task without a step list before it is reminded, once.
 const NUDGE_AFTER: u64 = 15;
-const NUDGE: &str = "seimei: you have made about 15 tool calls on this task without a step list. Write one now (3-8 \
-                     steps, TaskCreate) and keep it current with TaskUpdate: it shows live on the user's board.";
 static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Task #(\w+)").unwrap());
 /// An agent a shikigami can run on (config [agents.<name>]: command, args, env, protocol, model, models). It uses its own login:
 /// seimei never handles its keys.
@@ -506,8 +504,31 @@ impl Worker {
             return thread::prompt(&pool.about);
         }
         let subagents = if r.subagents.is_empty() { &crate::plan::get().quick } else { &r.subagents };
-        let mut text =
-            PROMPT.replace("{name}", &r.name).replace("{subagents}", subagents).replace("{about}", &pool.about);
+        let (subagents_line, steps_line) = if self.agent().is_some() {
+            (
+                "Subagents are fine for searches and lookups. No big parallel fan-outs.".to_string(),
+                "Start every task with a short step list (3-8 steps) and keep it current as you go (in_progress when \
+                 you start a step, completed when it is done; add or delete steps when the plan changes). It shows \
+                 live as your task's steps on the user's board. Skip it only for a one-step job."
+                    .to_string(),
+            )
+        } else {
+            (
+                format!("Subagents are fine for searches and lookups; they run on {subagents}. No big parallel fan-outs."),
+                format!(
+                    "Start every task with a short step list (3-8 steps, {}) and keep it current as you go ({}: \
+                     in_progress when you start a step, completed when it is done; add or delete steps when the plan \
+                     changes). It shows live as your task's steps on the user's board. Skip it only for a one-step job.",
+                    harness::TODO_TOOLS[0],
+                    harness::TODO_TOOLS[1]
+                ),
+            )
+        };
+        let mut text = PROMPT
+            .replace("{name}", &r.name)
+            .replace("{subagents_line}", &subagents_line)
+            .replace("{steps_line}", &steps_line)
+            .replace("{about}", &pool.about);
         if let Some(t) = r.worktree.as_ref().filter(|t| !t.removed) {
             text += &format!(
                 "You work in a git worktree of your own, {}, on branch {} of {}: commit your work there, on that branch.\n",
@@ -842,7 +863,19 @@ impl Worker {
         if calls != NUDGE_AFTER {
             return json!({});
         }
-        harness::after_tool_context(NUDGE)
+        let nudge = if self.agent().is_some() {
+            "seimei: you have made about 15 tool calls on this task without a step list. Write one now (3-8 steps) \
+             and keep it current: it shows live on the user's board."
+                .to_string()
+        } else {
+            format!(
+                "seimei: you have made about 15 tool calls on this task without a step list. Write one now (3-8 \
+                 steps, {}) and keep it current with {}: it shows live on the user's board.",
+                harness::TODO_TOOLS[0],
+                harness::TODO_TOOLS[1]
+            )
+        };
+        harness::after_tool_context(&nudge)
     }
 
     /// Its own tools: ask, board, show_image, send_file, show_artifact, after_reboot.
@@ -1505,7 +1538,11 @@ impl Session {
         self.pool.usage.turn(&label, harness::KIND, &msg.session_id, msg.model_usage.as_ref(), fresh);
         if let Some(done) = self.aside.take() {
             let said = split_title(msg.result.as_deref().unwrap_or("")).1.trim().to_string();
-            let _ = done.send(if msg.is_error { Err(crate::util::turn_error(&said)) } else { Ok(said) });
+            let _ = done.send(if msg.is_error {
+                Err(crate::util::turn_error(&said, Some(harness::KIND)))
+            } else {
+                Ok(said)
+            });
             self.go_idle();
             return;
         }
@@ -1546,7 +1583,7 @@ impl Session {
             self.turn = false;
             return;
         } else if msg.is_error {
-            let said = crate::util::turn_error(if text.is_empty() { &msg.subtype } else { &text });
+            let said = crate::util::turn_error(if text.is_empty() { &msg.subtype } else { &text }, Some(harness::KIND));
             self.w.set("failed", |r| r.summary = first_line(&said, 160));
             self.pool.report(&self.w, "failed", &said);
         } else if trivial && state == "running" {
@@ -1780,11 +1817,7 @@ fn spawn_detached(command: &str) -> Result<Value, String> {
     let argv = shlex::split(command).filter(|a| !a.is_empty()).ok_or("the terminal command does not parse")?;
     let mut c = std::process::Command::new(&argv[0]);
     c.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("CLAUDE") {
-            c.env_remove(k);
-        }
-    }
+    harness::strip_env(&mut c);
     // SAFETY: setsid only moves the child into a session of its own; it runs between fork and exec.
     unsafe {
         c.pre_exec(|| {
@@ -1964,6 +1997,38 @@ impl Pool {
             Ok(None) => row["kind"] == "interactive" || harness::background(row),
             Err(_) => false,
         }
+    }
+
+    /// Configured harnesses with their selectable models and effort support, for client model pickers.
+    pub fn harnesses(&self) -> Value {
+        let plan = crate::plan::get();
+        let mut list = serde_json::Map::new();
+        list.insert(
+            harness::KIND.into(),
+            json!({
+                "models": MODELS,
+                "default_model": plan.work,
+                "effort": true,
+                "efforts": EFFORTS,
+            }),
+        );
+        for (name, a) in self.agents.get().into_iter().flatten() {
+            let default_model = a.model.clone().or_else(|| a.models.first().cloned()).unwrap_or_default();
+            list.insert(
+                format!("acp:{name}"),
+                json!({
+                    "models": a.models,
+                    "default_model": default_model,
+                    "effort": false,
+                    "efforts": [],
+                }),
+            );
+        }
+        json!({
+            "default": self.default_harness().unwrap_or(harness::KIND),
+            "thread": self.thread_harness().unwrap_or(harness::KIND),
+            "list": Value::Object(list),
+        })
     }
 
     /// The configured ACP agent for a harness name ("acp:<name>"), if any.
@@ -2429,7 +2494,7 @@ impl Pool {
             .as_deref()
             .filter(|h| !h.is_empty())
             .or_else(|| self.default_harness())
-            .filter(|h| *h != "claude");
+            .filter(|h| *h != harness::KIND);
         let agent = if let Some(h) = harness {
             match self.agent(h) {
                 Some(a) => Some(a),
@@ -2437,7 +2502,7 @@ impl Pool {
                     let agents = self.agents.get().map(|a| a.keys().map(|k| format!("acp:{k}")).collect::<Vec<_>>());
                     let agents = agents.unwrap_or_default();
                     let known = if agents.is_empty() { "none in config".into() } else { agents.join(", ") };
-                    return Err(format!("harness is claude or an ACP agent from config [agents] ({known})"));
+                    return Err(format!("harness is {} or an ACP agent from config [agents] ({known})", harness::KIND));
                 }
             }
         } else {

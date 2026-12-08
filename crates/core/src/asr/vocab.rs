@@ -1,5 +1,5 @@
 //! Words for the recognizer: which ones are rare enough to send, ranked per source, merged and capped.
-//! A port of dictate's vocab.py: the same word shape, English test, `worth()` filter, repo identifiers and nightly auto list.
+//! Word extraction, English dictionary checks, `worth()` filtering, repo identifiers and the nightly auto list.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -90,7 +90,7 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("a valid pattern"))
 }
 
-/// Words: letters first, then letters and digits, maybe joined by `.`, `+` or `-` (llama.cpp, Mod+H, zqx2048), not inside a longer token (vocab.py's `(?<![\w.+-])`, which Rust's regex has no look-behind for).
+/// Words: letters first, then letters and digits, maybe joined by `.`, `+` or `-` (llama.cpp, Mod+H, zqx2048), not preceded by a word or joiner character.
 pub fn words(text: &str) -> Vec<&str> {
     static W: OnceLock<Regex> = OnceLock::new();
     let w = re(&W, r"[A-Za-z][A-Za-z0-9]*(?:[.+\-][A-Za-z0-9]+)*");
@@ -203,7 +203,7 @@ impl Dict {
     }
 }
 
-/// Pasted text, system tags, code blocks and URLs out, escaped newlines apart (vocab.py's `clean`).
+/// Pasted text, system tags, code blocks and URLs removed, with escaped newlines split apart.
 pub fn clean(text: &str) -> String {
     static CODE: OnceLock<Regex> = OnceLock::new();
     static URL: OnceLock<Regex> = OnceLock::new();
@@ -387,32 +387,66 @@ pub fn repo_names(root: &Path) -> Vec<String> {
     out
 }
 
+fn push_shell_cmd(cmd: &str, out: &mut Vec<String>) {
+    // Flags, paths and assignments are mostly noise; keep the words.
+    let kept: Vec<&str> = cmd
+        .split_whitespace()
+        .filter(|a| !a.starts_with('-') && !a.contains('/') && !a.contains('='))
+        .collect();
+    if !kept.is_empty() {
+        out.push(kept.join(" "));
+    }
+}
+
 fn fish_commands(history: &Path, out: &mut Vec<String>) {
     let Ok(text) = std::fs::read(history) else { return };
     for line in String::from_utf8_lossy(&text).lines() {
         if let Some(cmd) = line.strip_prefix("- cmd: ") {
-            // Flags, paths and assignments are mostly noise; keep the words.
-            let kept: Vec<&str> = cmd
-                .split_whitespace()
-                .filter(|a| !a.starts_with('-') && !a.contains('/') && !a.contains('='))
-                .collect();
-            out.push(kept.join(" "));
+            push_shell_cmd(cmd, out);
         }
     }
 }
 
-/// The auto list: the git repos under ~/Development, then the rare words in your own agent turns and fish history, ranked by how many messages and commands use them (at least 3), top AUTO_MAX.
+fn bash_commands(history: &Path, out: &mut Vec<String>) {
+    let Ok(text) = std::fs::read(history) else { return };
+    for line in String::from_utf8_lossy(&text).lines() {
+        let cmd = line.trim();
+        if !cmd.is_empty() && !cmd.starts_with('#') {
+            push_shell_cmd(cmd, out);
+        }
+    }
+}
+
+fn zsh_commands(history: &Path, out: &mut Vec<String>) {
+    let Ok(text) = std::fs::read(history) else { return };
+    for line in String::from_utf8_lossy(&text).lines() {
+        let cmd = match line.strip_prefix(": ") {
+            Some(rest) => rest.split_once(';').map_or(line, |(_, c)| c),
+            None => line,
+        };
+        let cmd = cmd.trim();
+        if !cmd.is_empty() && !cmd.starts_with('#') {
+            push_shell_cmd(cmd, out);
+        }
+    }
+}
+
+/// The auto list: git repos under configured roots, then rare words from agent turns and shell history (fish, bash, zsh), ranked by message/command count (at least 3), top AUTO_MAX.
 /// Returns (words, messages).
-pub fn build_auto(dict: &Dict, home: &Path) -> (Vec<String>, usize) {
+pub fn build_auto(dict: &Dict, home: &Path, roots: &[PathBuf]) -> (Vec<String>, usize) {
     let mut texts = vec![];
     crate::workers::harness::typed_turns(&mut texts);
     fish_commands(&home.join(".local/share/fish/fish_history"), &mut texts);
+    bash_commands(&home.join(".bash_history"), &mut texts);
+    zsh_commands(&home.join(".zsh_history"), &mut texts);
     let (df, forms) = tally(&texts, |_| 1.0);
     let mut out = vec![];
     let mut have = HashSet::new();
-    for name in repo_names(&home.join("Development")) {
-        if dict.worth(&name) && have.insert(name.to_lowercase()) {
-            out.push(name);
+    for root in roots {
+        for name in repo_names(root) {
+            if dict.worth(&name) && have.insert(name.to_lowercase()) {
+                out.push(name);
+            }
         }
     }
     let mut ranked: Vec<(&String, &f64)> = df.iter().filter(|(k, c)| **c >= 3.0 && dict.worth(k)).collect();
@@ -453,7 +487,7 @@ mod tests {
         assert!(d.worth("rebus") && d.worth("shikigami") && !d.worth("grep") && !d.worth("deadbeef12"));
         let chat = vec!["ask kiro about rebus".to_string(), "the shikigami on rebus still holds zqx2048".to_string()];
         let r = rare(&d, &chat);
-        // zqx2048 is half digits: dictate's worth() leaves it to the pins too.
+        // zqx2048 is more than half digits, so worth() drops it and leaves it to manual pins.
         assert_eq!(&r[..2], ["rebus", "shikigami"]);
         assert!(
             r.contains(&"kiro".to_string()) && !r.contains(&"holds".to_string()) && !r.contains(&"zqx2048".to_string())
@@ -479,5 +513,23 @@ mod tests {
             3,
         );
         assert_eq!(m, vec![("Rebus".into(), "pin"), ("a b".into(), "pin"), ("kiro".into(), "chat")]);
+    }
+
+    #[test]
+    fn shell_histories_and_configured_roots() {
+        let dir = std::env::temp_dir().join(format!("seimei-vocab-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".local/share/fish")).unwrap();
+        std::fs::create_dir_all(dir.join("projects/zephyr/.git")).unwrap();
+        std::fs::write(dir.join(".local/share/fish/fish_history"), "- cmd: cargo test fishword\n").unwrap();
+        std::fs::write(dir.join(".bash_history"), "#1700000000\ncargo test bashword\n").unwrap();
+        std::fs::write(dir.join(".zsh_history"), ": 1700000000:0;cargo test zshword\n").unwrap();
+        let mut texts = vec![];
+        fish_commands(&dir.join(".local/share/fish/fish_history"), &mut texts);
+        bash_commands(&dir.join(".bash_history"), &mut texts);
+        zsh_commands(&dir.join(".zsh_history"), &mut texts);
+        assert_eq!(texts, ["cargo test fishword", "cargo test bashword", "cargo test zshword"]);
+        assert_eq!(repo_names(&dir.join("projects")), ["zephyr"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

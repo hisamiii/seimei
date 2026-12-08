@@ -17,7 +17,7 @@ pub fn load_fixes(path: &Path) -> Vec<(Regex, String)> {
             if bad.is_empty() {
                 return None;
             }
-            // vocab.py's (?<!\w)...(?!\w), without look-around: the edges are checked in apply_fixes.
+            // Whole-word edges are checked in apply_fixes since Rust's regex has no look-around.
             let re = Regex::new(&format!("(?i){}", regex::escape(bad))).ok()?;
             Some((re, good.trim().to_string(), bad.len()))
         })

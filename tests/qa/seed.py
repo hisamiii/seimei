@@ -109,8 +109,8 @@ def seed():
     ev = []
     def add(e, off):
         ev.append({**e, "id": len(ev) + 1, "t": now - off})
-    add({"type": "user", "text": "hey, what's on the laptop right now?"}, 7200)
-    add({"type": "assistant", "text": "Three things are running: the **ASR bench**, a wallpaper render and your `kitty` session in ~/src/yah."}, 7190)
+    add({"type": "user", "text": "hey, what's on the workstation right now?"}, 7200)
+    add({"type": "assistant", "text": "Three things are running: the **ASR bench**, a wallpaper render and your `kitty` session in ~/src/demo."}, 7190)
     add({"type": "worker", "worker": recs[0]["id"], "name": "app-tester", "event": "summoned", "text": recs[0]["task"], "cwd": recs[0]["cwd"],
          "model": "opus", "effort": "high", "context_cap": "400k", "subagents": "haiku"}, 7000)
     add({"type": "tool", "tool_id": "x1", "name": "mcp__seimei__screenshot", "summary": "whole screen"}, 6990)
@@ -147,8 +147,8 @@ def seed():
         name = f"{i:032x}{Path(src).suffix}"
         (files / name).write_bytes((QA / "img" / src).read_bytes())
         pics.append(name)
-    add({"type": "user", "text": "also repasting the z13 tonight, the apu hits 95 under load"}, 40)
-    add({"type": "assistant", "text": "good timing. the z13 ships with a kryosheet on the apu, so if it's intact you can reuse it."}, 38)
+    add({"type": "user", "text": "also repasting the workstation tonight, the apu hits 95 under load"}, 40)
+    add({"type": "assistant", "text": "good timing. that heatsink ships with a kryosheet on the apu, so if it's intact you can reuse it."}, 38)
     kryo = ev[-1]
     add({"type": "image", "file": pics[0], "w": 1200, "h": 800, "caption": "the apu after the repaste", "from": "app-tester", "worker": recs[0]["id"]}, 36)
     add({"type": "file", "file": "qa-report", "name": "qa-report.md", "size": 4100, "kind": "text", "from": "app-tester", "worker": recs[0]["id"]}, 35)
@@ -187,7 +187,7 @@ def seed():
     answer = ("thermal grizzly doesn't publish a number. what reviews and repair folks agree on:\n\n"
               "- it wants **firm, even** pressure. it's a graphene sheet, not a paste, so it can't fill gaps\n"
               "- low pressure mounts are the weak case: thin office laptops, some macbooks\n\n"
-              "the z13's apu cooler is spring loaded with four screws, the kind of mount it's made for.")
+              "a spring-loaded four-screw cooler is the kind of mount it's made for.")
     thread("t1kryo", "kryosheet pressure", [
         {"type": "user", "text": "how much pressure does a kryosheet need?", "quote": kryo["text"], "quote_id": kryo["id"]},
         {"type": "tool", "tool_id": "w1", "name": "WebSearch", "summary": "kryosheet mounting pressure"},

@@ -149,12 +149,28 @@ fn setup_defaults_and_no_agent_cli() {
     assert!(text(&o).contains("Pick one") && text(&o).contains("nope is not"), "{}", text(&o));
     assert!(!h.exists("cfg/seimei/config.toml"));
 
+    // Without the default harness CLI, setup warns, skips the plan prompt, and still completes.
     let h = Home::new("noclaude");
     std::fs::remove_file(h.base.join("bin/claude")).unwrap();
-    let o = h.run(&["setup"], "");
-    assert_eq!(o.status.code(), Some(1));
-    assert!(text(&o).contains("Claude Code was not found"));
-    assert!(!h.exists("cfg/seimei/config.toml"));
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("Warning: Claude Code was not found"), "{out}");
+    assert!(!out.contains("Plan [max]"), "{out}");
+    assert!(h.exists("cfg/seimei/config.toml"));
+
+    // With an ACP/Codex binary on PATH, setup notes it instead of warning that none was found.
+    let h = Home::new("acp_only");
+    std::fs::remove_file(h.base.join("bin/claude")).unwrap();
+    let agy = h.base.join("bin/agy");
+    std::fs::write(&agy, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&agy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("Claude Code was not found; found agy."), "{out}");
+    assert!(!out.contains("Plan [max]"), "{out}");
+    assert!(h.exists("cfg/seimei/config.toml"));
 }
 
 #[test]

@@ -4,7 +4,7 @@ use super::*;
 
 impl Session {
     /// Start its ACP agent: a new session (its id goes on the record), or the one it had, loaded.
-    /// The agent gets the granted plugins as stdio MCP servers and seimei's env for the shikigami, and runs its own login.
+    /// The agent gets the granted plugins as MCP servers (Streamable HTTP when supported, else stdio) and runs its own login.
     pub(super) async fn connect_acp(&mut self, agent: &str) -> Result<(), String> {
         if self.acp.is_some() {
             return Ok(());
@@ -255,11 +255,18 @@ impl Session {
         } else {
             vec![]
         };
+        let agent_cmd = self
+            .w
+            .agent()
+            .and_then(|n| self.pool.agents.get()?.get(&n).map(|a| a.command.clone()))
+            .or_else(|| self.w.agent());
         if let Some(done) = self.aside.take() {
             let said = split_title(&self.last_text).1.trim().to_string();
             let res = match end {
                 Ok(r) if r == "end_turn" => Ok(said),
-                Ok(r) | Err(r) => Err(crate::util::turn_error(if said.is_empty() { &r } else { &said })),
+                Ok(r) | Err(r) => {
+                    Err(crate::util::turn_error(if said.is_empty() { &r } else { &said }, agent_cmd.as_deref()))
+                }
             };
             let _ = done.send(res);
             self.go_idle();
@@ -285,9 +292,9 @@ impl Session {
             let error = match &end {
                 Ok(reason) if reason == "end_turn" => None,
                 Ok(reason) | Err(reason) => Some(
-                    acp_stop_reason(reason)
-                        .map(String::from)
-                        .unwrap_or_else(|| crate::util::turn_error(if text.is_empty() { reason } else { &text })),
+                    acp_stop_reason(reason).map(String::from).unwrap_or_else(|| {
+                        crate::util::turn_error(if text.is_empty() { reason } else { &text }, agent_cmd.as_deref())
+                    }),
                 ),
             };
             self.thread_finish(text, error, stopped);

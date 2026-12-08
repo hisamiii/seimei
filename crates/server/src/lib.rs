@@ -1000,9 +1000,9 @@ async fn service_worker(State(app): Shared, headers: HeaderMap) -> Response {
     )
 }
 
-/// Public: tells the app's first-run check that this address is seimei, its user-facing name, and optional theme config. Nothing about the machine.
+/// Public: tells the app's first-run check that this address is seimei, its user-facing name, harnesses, and optional theme config. Nothing about the machine.
 async fn hello(State(app): Shared) -> Response {
-    let mut body = json!({"seimei": 1, "name": app.brand});
+    let mut body = json!({"seimei": 1, "name": app.brand, "harnesses": app.pool.harnesses()});
     if let Some(theme) = app.web.read().unwrap().theme_config.api_json() {
         body["theme"] = theme;
     }
@@ -1330,6 +1330,8 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
     buf.extend_from_slice(b",\"name\":");
     let _ = serde_json::to_writer(&mut buf, &app.brand);
+    buf.extend_from_slice(b",\"harnesses\":");
+    let _ = serde_json::to_writer(&mut buf, &app.pool.harnesses());
     if let Some(theme) = app.web.read().unwrap().theme_config.api_json() {
         buf.extend_from_slice(b",\"theme\":");
         let _ = serde_json::to_writer(&mut buf, &theme);

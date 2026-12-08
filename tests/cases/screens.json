@@ -1,5 +1,5 @@
 {
- "about": "Claude Code screens and what seimei reads from them before it types into a session (crates/core/src/kitty.rs).",
+ "about": "Claude Code screens and what seimei reads from them before it types into a session (crates/core/src/terminal.rs).",
  "screens": [
   {"name": "fake idle", "screen": "\n────────────────────────────────────────\n> \n────────────────────────────────────────\n  ? for shortcuts", "dialog": false, "survey": false, "draft": "", "question": null, "permission": null},
   {"name": "idle", "screen": "● Done. The build passes.\n\n────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────\n  ? for shortcuts", "dialog": false, "survey": false, "draft": "", "question": null, "permission": null},

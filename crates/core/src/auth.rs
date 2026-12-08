@@ -359,9 +359,8 @@ impl Auth {
         Guard { g: Some(g), auth: self }
     }
 
-    /// auth.json changed on disk, by someone other than this server: new sessions, phones and passkeys only come from the routes, so they are dropped with an urgent alarm.
-    /// New pairing codes and a new password are only reported, since `seimei pair` and `seimei passwd` make them; startup trusts the file.
-    /// A tripwire against an agent minting its own login (every shikigami runs as this user), not a boundary: see docs/security.md.
+    /// Drops externally forged sessions, devices and passkeys from auth.json with an urgent alarm; reports external password or pairing-code edits.
+    /// A tripwire against an agent minting its own login, not a security boundary (see docs/security.md).
     fn tripwire(&self, g: &mut Inner) {
         let now_ids = g.ids();
         let known = g.known.clone().expect("loaded");

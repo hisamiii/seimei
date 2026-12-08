@@ -1,5 +1,5 @@
 {
- "about": "seimei's own MCP server as Claude Code sees it (no plugins): the initialize result and tools/list. shikigami: a shikigami's own server. session: `seimei mcp`, the server the user's own sessions may add. Each built-in plugin's server is in its plugins/<name>/tools.json (served as `seimei plugin <name>`). The descriptions are prompt text. The server serves this file as is.",
+ "about": "seimei's own MCP server as the dispatcher's harness sees it (no plugins): the initialize result and tools/list. shikigami: a shikigami's own server. session: `seimei mcp`, the server the user's own sessions may add. Each built-in plugin's server is in its plugins/<name>/tools.json (served as `seimei plugin <name>`). The descriptions are prompt text. The server serves this file as is.",
  "initialize": {
   "capabilities": {
    "tools": {
@@ -17,7 +17,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Start a shikigami: a worker Claude Code session that works on a task on its own and reports back. Every call picks name, task, cwd, model, effort and context for this task: there are no defaults. Returns at once; the report arrives later. It goes on the task board as a new task (or as the task_id you name), whose state then follows it.",
+   "description": "Start a shikigami: a worker agent session that works on a task on its own and reports back. Every call picks name, task, cwd, model, effort and context for this task: there are no defaults. Returns at once; the report arrives later. It goes on the task board as a new task (or as the task_id you name), whose state then follows it.",
    "inputSchema": {
     "properties": {
      "name": {
@@ -378,7 +378,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Read a running session: its last user messages and assistant texts, an open question with its options (SendMessage does not reach a session sitting in an AskUserQuestion), and tool calls still running. Session by name, pid, session id or alias.",
+   "description": "Read a running session: its last user messages and assistant texts, an open question with its options (on Claude Code, SendMessage does not reach a session sitting in an AskUserQuestion), and tool calls still running. Session by name, pid, session id or alias.",
    "inputSchema": {
     "properties": {
      "session": {
@@ -400,7 +400,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Send a message into one of the user's dsh sessions (kind dsh in sessions) as their own prompt: a new turn when it is idle, into its running turn at its next step when busy. A Vibe (kind vibe) or Antigravity (kind agy) session gets it typed into its kitty window. No card. Claude Code sessions take SendMessage at their address instead.",
+   "description": "Send a message into one of the user's external sessions as their own prompt: for dsh (kind dsh in sessions), a new turn when idle or into its running turn at its next step when busy; for Vibe (kind vibe) or Antigravity (kind agy), typed into its terminal window. No card. Claude Code sessions take SendMessage at their inbox address when running on Claude Code.",
    "inputSchema": {
     "properties": {
      "session": {
@@ -449,7 +449,7 @@
    "name": "usage"
   },
   {
-   "description": "Adopt one of the user's interactive or background sessions as a shikigami: its Claude Code ends (a background one through claude stop) and the same conversation goes on as a shikigami, reporting like any other. An Antigravity CLI (agy) session goes on the same way on the [agents] entry that runs agy, with a model from that agent's list; without one it is refused. when: idle (default, at its next idle) or now (interrupts it first). Optional name (default: the session's), model, effort and context (default: the session's model and effort, the smallest context with room above what it holds). close_window closes its terminal afterwards. It goes on the task board like a summoned one: a new task (project from its folder unless given) or the task_id you name. The user approves first; you hear what ended with it.",
+   "description": "Adopt one of the user's interactive or background sessions as a shikigami: its agent process ends (a background Claude Code job through claude stop) and the same conversation goes on as a shikigami, reporting like any other. An Antigravity CLI (agy) session goes on the same way on the [agents] entry that runs agy, with a model from that agent's list; without one it is refused. when: idle (default, at its next idle) or now (interrupts it first). Optional name (default: the session's), model, effort and context (default: the session's model and effort, the smallest context with room above what it holds). close_window closes its terminal afterwards. It goes on the task board like a summoned one: a new task (project from its folder unless given) or the task_id you name. The user approves first; you hear what ended with it.",
    "inputSchema": {
     "properties": {
      "session": {

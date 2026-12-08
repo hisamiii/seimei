@@ -28,7 +28,7 @@ use crate::watches::{DEFAULT_HOURS, NewRule, TRIGGERS, WAKES, Watches, mins};
 use crate::workers::harness::transcript;
 use crate::workers::{ACTIVE, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, Worker};
 
-/// data/tools.json: the dispatcher's server, and under "shikigami" the shikigami's own (ask, board, show_image, send_file).
+/// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot), and "session" (`seimei mcp`).
 pub(crate) static SERVER: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("../data/tools.json")).expect("tools.json"));
 
@@ -38,12 +38,20 @@ const MAX_RUNNING: usize = 5;
 const PEEK_MAX: usize = 6000;
 /// A full peek's last message, at most: a whole report, still bounded.
 pub const PEEK_FULL_MAX: usize = 32_000;
-/// What summon must be told each time (rules.md: the sizing rule lives in the schema, not in memory).
+/// Required summon fields: sizing choices live in the tool schema.
 const SUMMON_PICKS: [&str; 4] = ["cwd", "model", "effort", "context"];
-const EFFORT_GUIDE: &str = "reasoning effort, picked per task: low (or the haiku model) for lookups; medium for \
-                            mockups, CSS and config; high for research, kernels and risky or delicate work; xhigh or \
-                            max only for escalations or tasks seimei judges very important, never for long iterative \
-                            work";
+
+fn effort_guide(quick: Option<&str>) -> String {
+    let lookups = match quick {
+        Some(q) if !q.is_empty() => format!("low (or the {q} model) for lookups"),
+        _ => "low for lookups".into(),
+    };
+    format!(
+        "reasoning effort, picked per task: {lookups}; medium for mockups, CSS and config; high for research, kernels \
+         and risky or delicate work; xhigh or max only for escalations or tasks seimei judges very important, never \
+         for long iterative work"
+    )
+}
 
 pub struct Tools {
     pub events: Arc<EventLog>,
@@ -128,9 +136,10 @@ fn summon_problem_for(a: &Value, agent_models: Option<&[String]>) -> String {
             Some(ms) => ms.join(", "),
             None => plan.model_guide(),
         };
+        let effort = effort_guide(agent_models.is_none().then_some(plan.quick.as_str()));
         return format!(
             "summon needs {}: pick {each} for this task, there are no defaults. cwd: the project folder (~ only for \
-             home tasks). model: {models}. effort: {EFFORT_GUIDE}. context: {}.",
+             home tasks). model: {models}. effort: {effort}. context: {}.",
             missing.join(", "),
             plan.context_guide()
         );
@@ -423,6 +432,7 @@ fn summon_spec_with(
     } else {
         props["model"]["description"] = json!(plan.model_guide());
     }
+    props["effort"]["description"] = json!(effort_guide((!drop_effort_context).then_some(plan.quick.as_str())));
     props["context"]["enum"] = json!(plan.contexts());
     props["context"]["description"] = json!(plan.context_guide());
     props["subagent_model"]["default"] = json!(plan.quick);
@@ -432,19 +442,22 @@ fn summon_spec_with(
                                 prompt sections come along); default none. Grant only what the task needs."});
     }
     if !agents.is_empty() {
+        let def_kind = crate::workers::harness::KIND;
+        let def_name = crate::workers::harness::NAME;
         let harness: Vec<String> =
-            std::iter::once("claude".into()).chain(agents.keys().map(|a| format!("acp:{a}"))).collect();
+            std::iter::once(def_kind.into()).chain(agents.keys().map(|a| format!("acp:{a}"))).collect();
         let desc = match default_harness {
             Some(def) => format!(
                 "what it runs on: {def} (the default) or another configured harness ({}). An agent with models in \
                  config uses the model you pick; one without picks its own.",
                 harness.join(", ")
             ),
-            None => "what it runs on: claude (Claude Code, the default) or an ACP agent from config. An agent with \
-                     models in config uses the model you pick; otherwise it keeps its own model, and effort and \
-                     context are ignored. It cannot be handed to the user or opened in a terminal. Only when the user \
-                     asks for that agent."
-                .into(),
+            None => format!(
+                "what it runs on: {def_kind} ({def_name}, the default) or another configured harness. An agent with \
+                 models in config uses the model you pick; otherwise it keeps its own model, and effort and context \
+                 are ignored. Terminal resume and hand-off work only on harnesses that support them ({def_name} and \
+                 Antigravity CLI). Only when the user asks for that agent."
+            ),
         };
         props["harness"] = json!({"type": "string", "enum": harness, "description": desc});
     }
@@ -799,7 +812,6 @@ impl Tools {
                 let (t, error) = self.board.lock().unwrap().tool(a);
                 text(&t, error)
             }
-            "usage" => text(&self.usage.report(Some(&self.cost), &self.pool.own_sessions()), false),
             "notify" => {
                 let level = Some(s("level")).filter(|l| !l.is_empty()).unwrap_or("normal".into());
                 let key = Some(s("key")).filter(|k| !k.is_empty());
@@ -1132,7 +1144,7 @@ impl Tools {
             }
             let lines: Vec<String> = (all.iter())
                 .map(|al| match aliases.resolve(al, &rows) {
-                    Some(s) => format!("{al} = \"{}\" [{}], {}", s.name, s.pid_text(), s.send_hint()),
+                    Some(s) => format!("{al} = \"{}\" [{}], {}", s.name, s.pid_text(), s.send_hint(!self.ask)),
                     None => format!("{al} = (not running)"),
                 })
                 .collect();
@@ -1155,7 +1167,7 @@ impl Tools {
             return text("An alias is up to 32 letters, digits, dots, dashes or underscores.", true);
         }
         aliases.set(&name, &s);
-        text(&format!("{name} = \"{}\" [{}], {}.", s.name, s.pid_text(), s.send_hint()), false)
+        text(&format!("{name} = \"{}\" [{}], {}.", s.name, s.pid_text(), s.send_hint(!self.ask)), false)
     }
 
     /// A message to one of the user's external sessions, as their own prompt.
@@ -1169,7 +1181,7 @@ impl Tools {
             return text("No single running session matches.", true);
         };
         let Some(src) = sessions::source_for(&s) else {
-            return text(&format!("{} is not in an external app: {}.", s.name, s.send_hint()), true);
+            return text(&format!("{} is not in an external app: {}.", s.name, s.send_hint(!self.ask)), true);
         };
         // Tools run on a blocking thread, which may wait on the runtime.
         match tokio::runtime::Handle::current().block_on(src.send(&s, &said)) {
@@ -1218,7 +1230,7 @@ impl Tools {
             sessions::ago(s.since),
             sessions::ago(s.active),
             s.cwd,
-            s.send_hint()
+            s.send_hint(!self.ask)
         )];
         for q in p["questions"].as_array().into_iter().flatten() {
             lines.push(format!(

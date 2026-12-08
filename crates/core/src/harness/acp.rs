@@ -56,6 +56,12 @@ impl Session {
             _ => None,
         };
         let is_agy = crate::agy::is_binary(Path::new(&a.command));
+        let agent_name = Path::new(&a.command)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&a.protocol)
+            .to_string();
         let mut opts = acp::Options {
             program: a.command.into(),
             args: a.args,
@@ -87,10 +93,11 @@ impl Session {
         // A loaded session replays its history, which the event log has already.
         client.drain();
         let prompt = (opts.load.is_none() && opts.instructions.is_none()).then_some(spec.prompt);
+        let fallback_model = if a.protocol == "codex" { "codex".to_string() } else { agent_name };
         let model = model
             .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
             .or_else(|| client.session["model"].as_str().map(String::from))
-            .unwrap_or_else(|| "codex".into());
+            .unwrap_or(fallback_model);
         let agy_checkpoints = if is_agy {
             let sid = client.session_id.clone();
             tokio::task::spawn_blocking(move || crate::agy::checkpoint_count(None, &sid)).await.unwrap_or(0)

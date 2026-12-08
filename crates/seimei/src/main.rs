@@ -1,5 +1,5 @@
-//! seimei [serve] [--dev] [--no-login] | setup | update [--check] | version | passwd [--keep-sessions]
-//! | passkeys [--clear] | logout-all | lockdown | pair | devices [--revoke ID] | screen-password [--clear] | plugin NAME
+//! seimei [serve] [--dev] [--no-login] [--model NAME] | setup | update [--check] | version | passwd [--keep-sessions]
+//! | passkeys [--clear] | logout-all | lockdown | pair | devices [--revoke ID] | screen-password [--clear] | plugin NAME | mcp | browser-host
 
 mod setup;
 mod update;
@@ -89,12 +89,13 @@ usage: seimei [COMMAND] [OPTIONS]
   version                       print the version
   passwd [--keep-sessions]      set the password; ends every session unless --keep-sessions
   passkeys [--clear]            list or remove passkeys
-  pair                          a pairing code for the phone app
-  devices [--revoke ID]         list or unpair phones
+  pair                          a pairing code for a phone or watch app
+  devices [--revoke ID]         list or unpair paired devices
   logout-all                    end every session
-  lockdown                      end every session, remove every passkey, unpair every phone
+  lockdown                      end every session, remove every passkey, unpair every device
   screen-password [--clear]     the screen lock password the desktop plugin types
   mcp                           an MCP server for your own agent sessions: show_image and send_file to seimei's chat
+  browser-host                  native-messaging host for the browser plugin extension
 
 Config: ~/.config/seimei/config.toml. Docs: docs/config.md in the source.
 ";
@@ -550,7 +551,7 @@ fn main() {
             }
         });
         tokio::spawn(app.watcher.clone().run());
-        tokio::spawn(seimei_core::vibe::inboxes(app.pool.clone()));
+        tokio::spawn(seimei_core::sessions::inboxes(app.pool.clone()));
         tokio::spawn(app.watcher.clone().follow());
         if web_on && app.auth.is_some() && cfg.server.adb != 0 {
             // --dev moves it too, as it moves the port.

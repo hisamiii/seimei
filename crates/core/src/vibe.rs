@@ -1,5 +1,5 @@
 //! The user's sessions in Vibe: found by the session leases its processes hold, read from its session store on disk.
-//! seimei never writes there: a message goes into the session's terminal window instead.
+//! seimei never writes to the store: messages go into the session's terminal window (directly or via its UDS inbox socket).
 
 use std::path::{Path, PathBuf};
 
@@ -7,7 +7,7 @@ use seimei_proto::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
-pub use crate::sessions::{inbox_path as inbox, inboxes};
+pub use crate::sessions::inbox_path as inbox;
 use crate::transcripts::summary;
 use crate::util::{as_text, chars, stamp, text_parts};
 

@@ -884,7 +884,7 @@ pub trait Session: Send + Sync {
     fn card(&self, what: Value) -> Fut<'_, Result<String, String>>;
 }
 
-/// An integer argument, as Python's int() reads it.
+/// Parse an integer from a JSON number or trimmed integer string.
 pub fn int(v: &Value) -> Result<i64, String> {
     match v {
         Value::Number(n) => n.as_i64().or(n.as_f64().map(|f| f as i64)).ok_or(format!("not an integer: {n}")),
@@ -893,12 +893,12 @@ pub fn int(v: &Value) -> Result<i64, String> {
     }
 }
 
-/// Whitespace as Python's isspace() sees it: Unicode's, plus the four ASCII separators \x1c to \x1f.
+/// Unicode whitespace plus the four ASCII file/group/record/unit separators (\x1c to \x1f).
 pub fn space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-/// s without whitespace at either end, as Python's strip() leaves it.
+/// Trim Unicode whitespace and ASCII separators from both ends of `s`.
 pub fn strip(s: &str) -> &str {
     s.trim_matches(space)
 }

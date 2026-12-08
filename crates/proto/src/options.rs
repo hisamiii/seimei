@@ -1,4 +1,4 @@
-//! What a session is started with, and the command line it maps to (the same flags the Python SDK passes).
+//! What a session is started with, and the Claude Code CLI flags it maps to.
 
 use std::path::PathBuf;
 
@@ -11,7 +11,7 @@ pub enum SystemPrompt {
         append: Option<String>,
     },
     Custom(String),
-    /// No system prompt at all (what the Python SDK sends when none is given).
+    /// No system prompt at all (passes `--system-prompt ''`).
     Empty,
 }
 
@@ -67,7 +67,7 @@ pub struct Options {
     /// The skills the session sees; None: all of them.
     pub skills: Option<Vec<String>>,
     /// A stdout line longer than this is dropped (and reported) instead of read.
-    /// One 2 MB image once killed the Python reader at its 1 MB default.
+    /// Defaults to 64 MiB so large base64 images are not truncated.
     pub max_line: usize,
 }
 
@@ -225,7 +225,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn argv_matches_the_python_sdk() {
+    fn argv_builds_expected_cli_flags() {
         let o = Options {
             model: Some("opus".into()),
             permission_mode: Some("default".into()),

@@ -50,10 +50,16 @@ pub fn on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
-/// A failed turn's reason for the chat. The harness's missing-login error says to run /login, which a phone cannot.
-pub fn turn_error(why: &str) -> String {
+/// A failed turn's reason for the chat. A missing-login error tells the user which CLI to log into on the server.
+pub fn turn_error(why: &str, command: Option<&str>) -> String {
     if why.contains("/login") || why.contains("Not logged in") {
-        format!("{why}. Log in on the server: run `claude` there and type /login.")
+        match command.filter(|c| !c.is_empty()) {
+            Some(c) if c == crate::workers::harness::KIND => {
+                format!("{why}. Log in on the server: run `{c}` there and type /login.")
+            }
+            Some(c) => format!("{why}. Log in on the server using `{c}`."),
+            None => format!("{why}. Log in on the server."),
+        }
     } else {
         why.to_string()
     }
@@ -334,7 +340,7 @@ pub fn flag(v: &serde_json::Value) -> bool {
     }
 }
 
-/// Python's truth: false, null, 0, "", [] and {} are false.
+/// JSON truthiness: false, null, 0, "", [] and {} are false.
 pub fn truthy(v: &serde_json::Value) -> bool {
     use serde_json::Value;
     match v {
@@ -393,8 +399,11 @@ mod tests {
 
     #[test]
     fn login_error_says_where() {
-        assert!(turn_error("Not logged in · Please run /login").ends_with("run `claude` there and type /login."));
-        assert_eq!(turn_error("error_max_turns"), "error_max_turns");
+        let def = crate::workers::harness::KIND;
+        assert!(turn_error("Not logged in · Please run /login", Some(def)).ends_with(&format!("run `{def}` there and type /login.")));
+        assert!(turn_error("Not logged in", Some("codex")).ends_with("using `codex`."));
+        assert!(turn_error("Not logged in", None).ends_with("Log in on the server."));
+        assert_eq!(turn_error("error_max_turns", Some(def)), "error_max_turns");
     }
 
     #[test]

@@ -614,16 +614,26 @@ impl Dispatcher {
         let grants = if agents.is_empty() {
             grants
         } else {
-            let list = agents.iter().map(|n| format!("acp:{n}")).collect::<Vec<_>>().join(", ");
+            let all: Vec<String> = std::iter::once(crate::workers::harness::KIND.to_string())
+                .chain(agents.iter().map(|n| format!("acp:{n}")))
+                .collect();
             match self.tools.pool.default_harness() {
-                Some(def) => format!(
-                    "{grants}- shikigami run on {def} by default (other harnesses: {list}); pick a model from \
-                     summon's model choices for each task.\n"
-                ),
-                None => format!(
-                    "{grants}- summon's harness option runs a shikigami on an ACP agent ({list}) instead of Claude \
-                     Code, on that agent's own login and model; only when the user asks for it.\n"
-                ),
+                Some(def) => {
+                    let others: Vec<&str> = all.iter().map(String::as_str).filter(|h| *h != def).collect();
+                    format!(
+                        "{grants}- shikigami run on {def} by default (other harnesses: {}); pick a model from \
+                         summon's model choices for each task.\n",
+                        others.join(", ")
+                    )
+                }
+                None => {
+                    let list = agents.iter().map(|n| format!("acp:{n}")).collect::<Vec<_>>().join(", ");
+                    format!(
+                        "{grants}- summon's harness option runs a shikigami on another configured harness ({list}) \
+                         instead of {}, on that agent's own login and model; only when the user asks for it.\n",
+                        crate::workers::harness::NAME
+                    )
+                }
             }
         };
         PROMPT
@@ -1617,7 +1627,17 @@ impl Turns {
             if cancelled {
                 self.events.add(json!({"type": "system", "text": "Stopped", "lane": lane}));
             } else {
-                let text = format!("Turn failed: {}", crate::util::turn_error(&why));
+                let cmd = if self.d.cfg.on_acp() {
+                    self.d
+                        .cfg
+                        .harness
+                        .strip_prefix("acp:")
+                        .and_then(|n| self.d.tools.pool.agents.get()?.get(n).map(|a| a.command.as_str()))
+                        .or_else(|| self.d.cfg.harness.strip_prefix("acp:"))
+                } else {
+                    Some(crate::workers::harness::KIND)
+                };
+                let text = format!("Turn failed: {}", crate::util::turn_error(&why, cmd));
                 self.events.add(json!({"type": "system", "level": "error", "text": text, "lane": lane}));
             }
         }

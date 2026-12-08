@@ -116,12 +116,18 @@ impl Live {
         source_for_kind(&self.kind).map(|s| s.app())
     }
 
-    /// How the dispatcher messages it: SendMessage at its address, seimei's own tool, or not at all.
-    pub fn send_hint(&self) -> String {
+    /// How the dispatcher messages it: session_message for external apps, SendMessage when supported, else its inbox address.
+    pub fn send_hint(&self, has_send_message: bool) -> String {
         if let Some(src) = source_for(self) {
-            format!("message it with session_message, or SendMessage to uds:{}", as_text(&src.inbox_path(self)))
-        } else {
+            if has_send_message {
+                format!("message it with session_message, or SendMessage to uds:{}", as_text(&src.inbox_path(self)))
+            } else {
+                format!("message it with session_message (inbox uds:{})", as_text(&src.inbox_path(self)))
+            }
+        } else if has_send_message {
             format!("SendMessage to {}", self.address())
+        } else {
+            format!("inbox {}", self.address())
         }
     }
 

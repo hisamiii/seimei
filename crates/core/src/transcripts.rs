@@ -96,10 +96,8 @@ const LOOKBACK: u64 = 1 << 20;
 /// The harness writes a request's rows within seconds after it, sometimes after the next request too.
 const UNLOGGED: f64 = 30.0;
 
-/// rows_from, plus the turns the harness logged only in its API requests.
-/// The harness also keeps each main-thread request in the transcript: an `api-request` row naming the messages it added (`tail`, the hashes of `api-request-blob` rows).
-/// After some compactions it writes no more user and assistant rows, and those requests are all that tells the session went on.
-/// Their messages come back as rows with stable ids ("blob-<hash>"), so a page that already holds one skips it; requests before start are looked at too.
+/// rows_from plus turns recorded only in `api-request` / `api-request-blob` rows (e.g. after compactions).
+/// Returns blob messages with stable `"blob-<hash>"` ids so pages deduplicate them, checking requests before `start`.
 pub(crate) fn rows_since(path: &Path, start: u64, now: f64) -> (Vec<Value>, u64) {
     let Ok(inc) = read_from(path, start) else { return (vec![], start) };
     let has_api_inc = memchr::memmem::find(&inc, b"\"api-request\"").is_some();

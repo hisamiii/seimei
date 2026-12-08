@@ -109,8 +109,8 @@ mod tests {
     use super::span;
 
     #[test]
-    fn spans_like_python() {
-        // Python rounds half to even: 90 s is 2 min, 150 s is 2 min too.
+    fn spans_round_half_to_even() {
+        // Halfway durations round to the nearest even unit: 90 s is 2 min, 150 s is 2 min too.
         let want = [
             (60.0, "1 min"),
             (89.0, "1 min"),

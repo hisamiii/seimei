@@ -135,7 +135,7 @@ pub fn run(check: bool, state: &Path) {
     println!("A running server restarts on it once no turn runs.");
 }
 
-/// The server's side: once `seimei update` left its marker and no turn runs (seimei's or a shikigami's), it exits with 75 so systemd (Restart=on-failure) starts the new binary.
+/// The server's side: once `seimei update` left its marker and no turn runs (seimei's or a shikigami's), it exits with 75 so the service supervisor (systemd or OpenRC) starts the new binary.
 pub async fn restart_when_idle(state: PathBuf, idle: impl Fn() -> bool, before: impl AsyncFn(&str)) {
     let marker = state.join(MARKER);
     loop {

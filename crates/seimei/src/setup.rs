@@ -173,7 +173,7 @@ pub fn unit_text(exe: &Path) -> String {
     format!(
         "[Unit]\nDescription=seimei, the phone-driven dispatcher\nAfter=network-online.target\n\
          Wants=network-online.target\n\n[Service]\nExecStart={} serve\n\
-         # seimei closes its own Claude sessions; anything left gets SIGKILL after it exits.\nKillMode=mixed\n\
+         # seimei closes its own agent sessions; anything left gets SIGKILL after it exits.\nKillMode=mixed\n\
          Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
         exe.display()
     )
@@ -210,7 +210,7 @@ usr1() {
 }
 
 # The highest cgroup this user owns. seimei gets a leaf of its own under it: started from a shikigami's command, it
-# would sit in that command's claude-queue slice, and stopping that command would stop seimei.
+# would sit in another command's cgroup slice, and stopping that command would stop seimei.
 user_cgroup() {
 	local d top=
 	d=$(sed -n 's/^0:://p' /proc/$$/cgroup)
@@ -234,7 +234,7 @@ start_pre() {
 	return 0
 }
 
-# Whatever outlived the server (Claude sessions, after a SIGKILL or a freeze) goes with it.
+# Whatever outlived the server (agent sessions, after a SIGKILL or a freeze) goes with it.
 stop_post() {
 	local root i
 	root=$(user_cgroup) || return 0
@@ -447,13 +447,13 @@ fn terminal_bridge(state: &Path) {
     }
     if !on_path("kitty") {
         println!(
-            "\nNo kitty here: messages from the page to your own Claude sessions go through seimei (SendMessage), and \
+            "\nNo kitty here: messages from the page to your own agent sessions go through seimei when supported, and \
              their questions are answered on the server."
         );
         return;
     }
     if !yes(
-        "\nkitty found. Let the page type into your Claude sessions that run in kitty, and answer their questions",
+        "\nkitty found. Let the page type into your agent sessions that run in kitty, and answer their questions",
         true,
     ) {
         return;
@@ -479,21 +479,37 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
     println!("seimei setup: what is already set up stays as it is.\n");
 
     // The agent's CLI: seimei drives the user's own, on its own login.
-    match harness::version() {
+    let have_default = match harness::version() {
         None => {
-            println!(
-                "Claude Code was not found: install it (https://claude.com/claude-code), log in with `claude`, then run \
-                 `seimei setup` again."
-            );
-            std::process::exit(1);
+            let others: Vec<&str> = ["agy", "codex", "vibe", "dsh"].into_iter().filter(|b| on_path(b)).collect();
+            if others.is_empty() {
+                println!(
+                    "Warning: Claude Code was not found, and no ACP/Codex CLI (agy, codex, vibe, dsh) is on PATH. \
+                     Install Claude Code (https://claude.com/claude-code) or configure an agent under [agents] in \
+                     config.toml before starting seimei."
+                );
+            } else {
+                println!(
+                    "Claude Code was not found; found {}. Configure it under [agents] and [dispatcher] harness in \
+                     config.toml (docs/config.md).",
+                    others.join(", ")
+                );
+            }
+            false
         }
-        Some(v) if older(&v, harness::TESTED) => println!(
-            "Claude Code {v} found; seimei is tested on {}.{} and later, so update it if something fails.",
-            harness::TESTED.0,
-            harness::TESTED.1
-        ),
-        Some(v) => println!("Claude Code {v} found. seimei uses its login: log in with `claude` if you have not."),
-    }
+        Some(v) if older(&v, harness::TESTED) => {
+            println!(
+                "Claude Code {v} found; seimei is tested on {}.{} and later, so update it if something fails.",
+                harness::TESTED.0,
+                harness::TESTED.1
+            );
+            true
+        }
+        Some(v) => {
+            println!("Claude Code {v} found. seimei uses its login: log in with `claude` if you have not.");
+            true
+        }
+    };
 
     let cfg_path = config_file();
     let origin = if cfg_path.exists() {
@@ -538,15 +554,19 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
             );
         }
         let about = ask("How should the prompts call this machine (e.g. \"desktop, a Linux workstation\")", "computer");
-        println!(
-            "\nYour Claude plan sets the defaults: max (opus, up to 1m of context) or pro (sonnet and 200k, so the \
-             5-hour window lasts). Other plans and API keys: pick the closer one and edit [models] later."
-        );
-        let plan = loop {
-            match ask("Plan", "max").to_lowercase().as_str() {
-                p @ ("max" | "pro") => break p.to_string(),
-                _ => println!("max or pro."),
+        let plan = if have_default {
+            println!(
+                "\nYour Claude plan sets the defaults: max (opus, up to 1m of context) or pro (sonnet and 200k, so the \
+                 5-hour window lasts). Other plans and API keys: pick the closer one and edit [models] later."
+            );
+            loop {
+                match ask("Plan", "max").to_lowercase().as_str() {
+                    p @ ("max" | "pro") => break p.to_string(),
+                    _ => println!("max or pro."),
+                }
             }
+        } else {
+            "max".into()
         };
         println!(
             "\nA session you take over from a shikigami opens in a terminal here ({{cwd}} and {{title}} filled in)."

@@ -14,9 +14,12 @@ use serde_json::{Value, json};
 use crate::paths::home;
 use crate::util::{chars, read_tail, uuid4};
 
-/// The harness's key in usage.json and the name the Usage tab shows for it.
+/// The harness's key in usage.json, short title, full app name, background daemon and stop command.
 pub const KIND: &str = "claude";
 pub const TITLE: &str = "Claude";
+pub const NAME: &str = "Claude Code";
+pub const STOP_CMD: &str = "claude stop";
+pub const DAEMON_NAME: &str = "Claude Code's daemon";
 /// The Claude Code version seimei's protocol client was built against; older ones may lack parts of it.
 pub const TESTED: (u32, u32) = (2, 1);
 /// Built-in tools no session of seimei's has a use for: scheduling, notebooks, worktree switching, remote triggers, design sync, and pushes (seimei pings through notify).
@@ -57,6 +60,20 @@ pub const CLEAN_ENV: [&str; 9] = [
     "CLAUDE_CODE_SESSION_ATTENDED",
     "LD_PRELOAD",
 ];
+
+/// Full model name from a short alias (e.g. "opus" -> "claude-opus").
+pub fn model_name(short: &str) -> String {
+    format!("claude-{short}")
+}
+
+/// Removes Claude Code session environment variables before spawning a detached terminal.
+pub fn strip_env(c: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("CLAUDE") {
+            c.env_remove(k);
+        }
+    }
+}
 
 /// USD per million tokens: input, 5-minute cache write, 1-hour cache write, cache read, output.
 /// From https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-11-09). Longest prefix wins.

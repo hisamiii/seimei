@@ -596,7 +596,7 @@ mod tests {
 
     #[test]
     fn the_cookie_is_signed_as_dsh_web_signs_it() {
-        // The value a Python client signed the same way, which dsh web accepted.
+        // Known-good HMAC vector accepted by dsh web's cookie verifier.
         let c = cookie(&[7u8; 32], "127.0.0.1:3080", 1_000_000);
         let (name, value) = c.split_once('=').unwrap();
         assert_eq!(name, "dsh-auth-VPhEEcLKeqRDBoBalzN2Nm7CnfxKhLE00pKIDWxt1sw");

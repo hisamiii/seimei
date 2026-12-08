@@ -14,7 +14,7 @@ const TRANSCRIPT_MAX: usize = 20_000;
 
 const PROMPT: &str = "\
 You are a side thread of seimei, the user's assistant on their {about}: a short chat of its own for a tangent, kept out of seimei's main conversation. Today is {today}.
-You can only look things up: search and fetch the web, and read files on this machine (Read, Grep, Glob). You cannot run commands, edit files or act. When the user wants something done, say they can send the thread to seimei or make it a shikigami.
+You can only look things up: search and fetch the web, and read files on this machine. You cannot run commands, edit files or act. When the user wants something done, say they can send the thread to seimei or make it a shikigami.
 Replies are read on a phone: lead with the answer, keep them short, no wide tables.
 Start your first reply with a line `title: <a 2-5 word title for this thread>`, in the user's style. seimei names the thread with it and removes the line.
 A message that starts with [seimei] comes from seimei, not the user. Answer it the same way: seimei reads your reply.
@@ -154,7 +154,9 @@ impl Session {
         let said = split_title(msg.result.as_deref().unwrap_or("")).1.trim().to_string();
         let text = if said.is_empty() { self.last_text.trim().to_string() } else { said };
         let stopped = std::mem::take(&mut self.stopping);
-        let error = msg.is_error.then(|| crate::util::turn_error(if text.is_empty() { &msg.subtype } else { &text }));
+        let error = msg
+            .is_error
+            .then(|| crate::util::turn_error(if text.is_empty() { &msg.subtype } else { &text }, Some(harness::KIND)));
         self.thread_finish(text, error, stopped);
     }
 

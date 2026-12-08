@@ -84,9 +84,8 @@ impl Approvals {
         self.card(what, who, worker, Some(wait), None).await.outcome
     }
 
-    /// Show a card and wait for the user.
-    /// Without a wait it waits until answered (or its session ends), with one reminder push after `remind`.
-    /// Dropping the future (the session cancelled the request) ends it as cancelled.
+    /// Show a card and wait for the user, with an optional timeout and reminder push (`remind`).
+    /// Dropping the future cancels the card.
     pub async fn card(
         &self,
         what: Value,

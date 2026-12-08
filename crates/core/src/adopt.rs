@@ -124,7 +124,7 @@ fn holder(s: &Value) -> i64 {
 
 /// The app a session runs in, as the card and the report name it.
 fn app(s: &Value) -> &'static str {
-    sessions::source_for_kind(s["kind"].as_str().unwrap_or("")).map_or("Claude Code", |src| src.app())
+    sessions::source_for_kind(s["kind"].as_str().unwrap_or("")).map_or(harness::NAME, |src| src.app())
 }
 
 /// The model a session gets on an ACP agent: the one asked for, else its own when the agent has it, else the agent's default.
@@ -298,8 +298,9 @@ impl Adopter {
         let moment = if when == "now" { "Now, interrupting it if it works" } else { "When it next goes idle" };
         let ends = if bg {
             format!(
-                "its background job ({}) is stopped with claude stop, which keeps the conversation,",
-                as_text(&s["job"])
+                "its background job ({}) is stopped with {}, which keeps the conversation,",
+                as_text(&s["job"]),
+                harness::STOP_CMD
             )
         } else {
             format!("its {} (pid {proc}) ends", app(&s))
@@ -556,7 +557,7 @@ async fn adoption(s: &Value, wish: &Wish, on: Option<&(String, Agent)>) -> Resul
     let own = s["model"].as_str().filter(|m| !m.is_empty());
     let model = match (on, wish.model.as_str(), own) {
         (Some((h, a)), m, own) => acp_model(h, a, m, own.unwrap_or(""))?,
-        (None, "", Some(m)) => format!("claude-{m}"),
+        (None, "", Some(m)) => harness::model_name(m),
         (None, "", None) => crate::plan::get().work.clone(),
         (None, m, _) => m.into(),
     };
@@ -620,7 +621,11 @@ async fn close_window(win: &Option<terminal::Window>, shell: i64, bg: bool, clos
 
 /// The shikigami's first message: where it came from and what ended on the way.
 fn first_message(name: &str, bg: bool, interrupted: bool, died: &[String]) -> String {
-    let place = if bg { "in the background under Claude Code's daemon" } else { "in a terminal on the server" };
+    let place = if bg {
+        format!("in the background under {}", harness::DAEMON_NAME)
+    } else {
+        "in a terminal on the server".into()
+    };
     let mut first = format!(
         "seimei adopted you: you were the user's own session \"{name}\" {place}, and now you go on in the \
          background as a shikigami. "
@@ -642,10 +647,10 @@ async fn end(s: &Value, pid: i64, bg: bool) -> Result<(), String> {
         let j = job.clone();
         let err = tokio::task::spawn_blocking(move || harness::stop_job(&j)).await.map_err(|e| e.to_string())?;
         if !err.is_empty() {
-            return Err(format!("claude stop {job} failed: {err}"));
+            return Err(format!("{} {job} failed: {err}", harness::STOP_CMD));
         }
         if !ends(pid, 60).await {
-            return Err(format!("claude stop {job} returned but pid {pid} still runs; nothing adopted"));
+            return Err(format!("{} {job} returned but pid {pid} still runs; nothing adopted", harness::STOP_CMD));
         }
     } else {
         kill(pid, libc::SIGTERM);

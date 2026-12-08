@@ -1,5 +1,5 @@
 //! The user's sessions in Antigravity CLI (`agy`): found by the presence locks its processes hold, read from its transcript on disk.
-//! seimei never writes there: a message goes into the session's terminal window instead.
+//! seimei never writes to the transcript: messages go into the session's terminal window (directly or via its UDS inbox socket).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -2127,8 +2127,7 @@ fn format_gap(sec: f64) -> String {
 }
 
 /// Detect a prompt cache invalidation between consecutive `PLANNER_RESPONSE` steps, ignoring compactions and block rounding.
-/// The notice reads `<prev prompt> -> <cached now>`: the whole prompt of the last step is the prefix the cache should hold, whatever of it was cached then.
-/// Labels idle expiries (`>= 300s`), non-compaction prefix shrinks, and short-gap 1-step upstream misses that rebuild on the next step.
+/// Reports `<prev prompt> -> <cached now>` and labels idle expiries (`>= 300s`), prefix shrinks, and 1-step upstream misses.
 pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option<&StepUsage>) -> Option<String> {
     let prev_total = prev.input_tokens + prev.cache_read_tokens;
     let cur_total = cur.input_tokens + cur.cache_read_tokens;

@@ -308,6 +308,8 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
         .and_then(|v| v.as_integer())
         .unwrap_or(400_000);
 
+    let asr_tbl = cfg.asr.as_ref().and_then(|v| v.as_table());
+    let asr_raw_roots = str_vec(asr_tbl, "roots");
     let asr_json = json!({
         "url": asr.url,
         "model": asr.model,
@@ -316,6 +318,7 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
         "vocab_max": asr.vocab_max,
         "zdr": asr.zdr,
         "deny": asr.deny,
+        "roots": asr_raw_roots,
         "sources": {
             "chat": asr.sources.chat,
             "names": asr.sources.names,
@@ -749,10 +752,12 @@ fn validate_asr(t: &toml::Table, errors: &mut Vec<String>) {
     {
         errors.push("[asr] zdr must be a boolean".into());
     }
-    if let Some(v) = t.get("deny")
-        && !is_string_array(v)
-    {
-        errors.push("[asr] deny must be a list of strings".into());
+    for key in ["deny", "roots"] {
+        if let Some(v) = t.get(key)
+            && !is_string_array(v)
+        {
+            errors.push(format!("[asr] {key} must be a list of strings"));
+        }
     }
     if let Some(v) = t.get("sources") {
         match v.as_table() {

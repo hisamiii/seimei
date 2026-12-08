@@ -48,13 +48,13 @@ const SPEC_TOOLS: [(&str, &str); 6] = [
 ];
 
 const NIRI_PROMPT: &str = r#"## Desktop
-Drive the laptop with your desktop tools (start with desktop), not `niri msg`, grim or ydotool in Bash: niri can restart, and your shell keeps the old socket.
+Drive the workstation with your desktop tools (start with desktop), not `niri msg`, grim or ydotool in Bash: niri can restart, and your shell keeps the old socket.
 - Work in the agent display (display: "agent" on the desktop tools, browser: "agent" on the browser tools): it has its own screen, keyboard and pointer, so the user's focus and mouse stay theirs. Touch the user's display only when the task is about something there; then focus stealing is fine, and apps you open go to the "seimei" workspace (open_app does that).
 - Closing a window you did not open and quitting niri wait for the user's OK on their phone; ask in chat first when the reason is not obvious.
 - screenshot returns the image's path: Read it when you need to look (show=true puts it in the chat and returns the image).
 - Never type into a window you have not just looked at. Prefer keyboard shortcuts and typing over clicks.
-- The user has a stop key on the laptop. When they press it, your turn ends and desktop input is blocked for a minute: do not resume driving until they say so.
-- After niri restarts or the laptop reboots, {previous} lists what was open before: apps on their workspaces, kitty windows in their folders, Claude session ids. Reopen what the user asks for with open_app."#;
+- The user has a stop key on the workstation. When they press it, your turn ends and desktop input is blocked for a minute: do not resume driving until they say so.
+- After niri restarts or the workstation reboots, {previous} lists what was open before: apps on their workspaces, kitty windows in their folders, Claude session ids. Reopen what the user asks for with open_app."#;
 
 struct T {
     root: PathBuf,
@@ -296,7 +296,7 @@ async fn end_to_end(t: &mut T, g: &Value) {
     let approvals = Arc::new(Approvals::new(events.clone()));
     let cfg: toml::Table = "enabled = [\"desktop\"]\n[desktop]\nbackend = \"niri\"".parse().unwrap();
     let plugins = Arc::new(
-        Plugins::load_at(&cfg, &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS).about("laptop (Arch, niri)"),
+        Plugins::load_at(&cfg, &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS).about("workstation (Linux, niri)"),
     );
     let desk = plugins.get::<DesktopPlugin>("desktop").unwrap().0.clone();
     assert_eq!(desk.b.ctx().run, t.run, "the plugin's desktop is not the test's");

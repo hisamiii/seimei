@@ -36,6 +36,8 @@ pub struct Config {
     pub zdr: bool,
     /// Words and `*` globs never sent.
     pub deny: Vec<String>,
+    /// Folders scanned for git repository names when building the auto word list.
+    pub roots: Vec<PathBuf>,
     pub sources: Sources,
 }
 
@@ -68,6 +70,11 @@ impl Config {
                 .and_then(|t| t.get("deny"))
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            roots: t
+                .and_then(|t| t.get("roots"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|p| expand(p).into())).collect())
                 .unwrap_or_default(),
             sources: Sources {
                 chat: on("chat"),
@@ -411,7 +418,7 @@ impl Asr {
             return;
         }
         let t0 = Instant::now();
-        let (words, n) = vocab::build_auto(&dict, &home());
+        let (words, n) = vocab::build_auto(&dict, &home(), &self.cfg.roots);
         let p = self.dir.join("words-auto.txt");
         let part = p.with_extension("part");
         let head = format!(
@@ -451,14 +458,14 @@ mod tests {
         let ctx = Context {
             chat: vec!["ask acmecorp about kiro".into(), "the shikigami on rebus holds zqx2048".into()],
             agent: vec!["dev".into(), "seimei".into()],
-            names: vec!["phonewm_mockups".into()],
+            names: vec!["demo_mockups".into()],
             board: vec!["seimei usage: rate-limits log".into()],
             ..Default::default()
         };
         let (list, desc) = asr.list(&ctx);
         let words: Vec<&str> = list.iter().map(|(w, _)| w.as_str()).collect();
         assert_eq!(&words[..3], ["seimei", "Mod+H", "dev"]);
-        assert!(words.contains(&"shikigami") && words.contains(&"kiro") && words.contains(&"phonewm_mockups"));
+        assert!(words.contains(&"shikigami") && words.contains(&"kiro") && words.contains(&"demo_mockups"));
         assert!(!words.iter().any(|w| w.starts_with("acme")));
         assert_eq!(list.iter().find(|(w, _)| w == "rebus").unwrap().1, "chat");
         assert_eq!(list.iter().find(|(w, _)| w == "loom").unwrap().1, "auto");
