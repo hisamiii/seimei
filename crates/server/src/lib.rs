@@ -2830,6 +2830,7 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
+                theme: Default::default(),
             })
             .unwrap(),
         );

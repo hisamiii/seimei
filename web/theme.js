@@ -123,6 +123,12 @@ export function setVars(node, t) {
   for (const [k, v] of Object.entries(t)) if (typeof v === 'string' && k !== 'label') node.style.setProperty(`--${k}`, v);
 }
 
+function serverSig() {
+  const meta = document.querySelector('meta[name="seimei-theme"]')?.content || '';
+  const css = document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || '';
+  return `${meta}|${css}`;
+}
+
 export let current = null;
 
 async function apply(p = prefs()) {
@@ -134,7 +140,11 @@ async function apply(p = prefs()) {
   root.style.colorScheme = d ? 'dark' : 'light';
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.surface);
   current = t;
-  save(VARS, { dark: d, vars: Object.fromEntries(Object.entries(t).filter(([k, v]) => typeof v === 'string' && k !== 'label')) });
+  save(VARS, {
+    dark: d,
+    sig: serverSig(),
+    vars: Object.fromEntries(Object.entries(t).filter(([k, v]) => typeof v === 'string' && k !== 'label')),
+  });
   for (const f of listeners) f(t);
   return t;
 }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-pub const PRESETS: [&str; 5] = ["catppuccin", "rose-pine", "gruvbox", "nord", "material-you"];
+pub const PRESETS: [&str; 6] = ["catppuccin", "rose-pine", "gruvbox", "nord", "material-you", "oled"];
 pub const MODES: [&str; 3] = ["system", "light", "dark"];
 pub const CATPPUCCIN_ACCENTS: [&str; 14] = [
     "rosewater",
@@ -191,7 +191,7 @@ fn load_builtin_side(preset: &str, dark: bool, named_accent: Option<&str>) -> Si
             tokens.insert(k.into(), v.to_string());
         }
     }
-    if preset == "catppuccin"
+    if matches!(preset, "catppuccin" | "oled")
         && let Some(acc) = named_accent
         && let Some(acc_obj) = file["accents"][side_key][acc].as_object()
     {
@@ -201,12 +201,61 @@ fn load_builtin_side(preset: &str, dark: bool, named_accent: Option<&str>) -> Si
             }
         }
     }
+    if preset == "oled" {
+        let surface = if dark { "#000000" } else { "#ffffff" };
+        let set = |m: &mut BTreeMap<String, String>, k: &str, v: &str| {
+            m.insert(k.into(), v.into());
+        };
+        if dark {
+            set(&mut tokens, "surface", surface);
+            set(&mut tokens, "surface-low", surface);
+            set(&mut tokens, "surface-lowest", "#0d0d12");
+            set(&mut tokens, "container", "#14141a");
+            set(&mut tokens, "container-high", "#1d1d25");
+            set(&mut tokens, "container-highest", "#272732");
+            let pc = mix(&tokens["primary-container"], surface, 0.75);
+            let tint = mix(&tokens["primary"], surface, 0.08);
+            let wc = mix(&tokens["warn"], surface, 0.18);
+            let oc = mix(&tokens["ok"], surface, 0.18);
+            let ec = mix(&tokens["error"], surface, 0.20);
+            tokens.insert("primary-container".into(), pc);
+            tokens.insert("tint".into(), tint);
+            set(&mut tokens, "tonal", "#20202b");
+            set(&mut tokens, "on-tonal", "#e4e6f5");
+            set(&mut tokens, "text", "#f0f2fa");
+            set(&mut tokens, "text-2", "#c2c6d8");
+            set(&mut tokens, "text-3", "#8e93a8");
+            set(&mut tokens, "outline", "#525568");
+            tokens.insert("warn-container".into(), wc);
+            tokens.insert("ok-container".into(), oc);
+            tokens.insert("error-container".into(), ec);
+        } else {
+            set(&mut tokens, "surface", surface);
+            set(&mut tokens, "surface-low", "#f6f6fa");
+            set(&mut tokens, "surface-lowest", "#eeeef4");
+            set(&mut tokens, "container", "#f2f2f7");
+            set(&mut tokens, "container-high", "#e8e8f0");
+            set(&mut tokens, "container-highest", "#dcdce6");
+            let tint = mix(&tokens["primary"], surface, 0.07);
+            tokens.insert("tint".into(), tint);
+            set(&mut tokens, "tonal", "#e2e4f0");
+            set(&mut tokens, "on-tonal", "#3a3d52");
+            set(&mut tokens, "text", "#1c1d24");
+            set(&mut tokens, "text-2", "#45475a");
+            set(&mut tokens, "text-3", "#66697d");
+            set(&mut tokens, "outline", "#8a8d9e");
+        }
+    }
     let tints = side
         .get("tints")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    let label = side.get("label").and_then(Value::as_str).unwrap_or(if dark { "Dark" } else { "Light" }).to_string();
+    let label = if preset == "oled" {
+        if dark { "True black" } else { "Pure white" }.to_string()
+    } else {
+        side.get("label").and_then(Value::as_str).unwrap_or(if dark { "Dark" } else { "Light" }).to_string()
+    };
     Side { label, tokens, tints }
 }
 
@@ -690,5 +739,16 @@ mod tests {
         .unwrap();
         let cfg = Config::from_toml(Some(&t));
         assert!(cfg.is_empty());
+    }
+
+    #[test]
+    fn oled_preset_resolves_true_black_and_pure_white() {
+        let cfg = Config::from_toml_str("preset = \"oled\"\nmode = \"dark\"\n").unwrap();
+        assert_eq!(cfg.preset.as_deref(), Some("oled"));
+        assert_eq!(cfg.default_surface().as_deref(), Some("#000000"));
+        let css = cfg.default_css().unwrap();
+        assert!(css.contains("--surface:#000000;"));
+        let light = Config::from_toml_str("preset = \"oled\"\nmode = \"light\"\n").unwrap();
+        assert_eq!(light.default_surface().as_deref(), Some("#ffffff"));
     }
 }
