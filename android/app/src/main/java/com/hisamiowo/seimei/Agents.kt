@@ -829,6 +829,69 @@ val MODE_LABEL = mapOf("plan" to "Plan first", "default" to "Ask first", "accept
 val MODE_NOTE = mapOf("acceptEdits" to "Commands still ask", "auto" to "Agent decides", "dontAsk" to "Never asks",
     "bypassPermissions" to "Deny rules still apply")
 
+data class HarnessCaps(val models: List<String>, val effort: Boolean, val efforts: List<String> = if (effort) EFFORTS else emptyList())
+
+private fun org.json.JSONArray?.strList(): List<String> =
+    if (this == null) emptyList() else (0 until length()).mapNotNull { optString(it).takeIf(String::isNotEmpty) }
+
+fun parseHarnesses(hello: JSONObject?): Pair<Map<String, HarnessCaps>, String> {
+    if (hello == null) return emptyMap<String, HarnessCaps>() to ""
+    val def = hello.str("default_harness").ifEmpty { hello.str("harness") }
+    val raw = hello.optJSONObject("harnesses")
+    if (raw != null) {
+        val out = linkedMapOf<String, HarnessCaps>()
+        for (k in raw.keys()) {
+            val v = raw.optJSONObject(k) ?: continue
+            val models = v.optJSONArray("models").strList()
+            val effortsArr = v.optJSONArray("efforts")
+            val efforts = effortsArr?.strList()
+            val effort = when {
+                efforts != null -> efforts.isNotEmpty()
+                v.has("effort") -> v.optBoolean("effort", true)
+                v.has("supports_effort") -> v.optBoolean("supports_effort", true)
+                else -> true
+            }
+            out[k] = HarnessCaps(models, effort, efforts ?: if (effort) EFFORTS else emptyList())
+        }
+        return out to def
+    }
+    val top = hello.optJSONArray("models").strList()
+    return (if (top.isNotEmpty()) mapOf("default" to HarnessCaps(top, true, EFFORTS)) else emptyMap()) to def
+}
+
+private fun lookupHarness(map: Map<String, HarnessCaps>, raw: String): HarnessCaps? {
+    val clean = raw.trim()
+    if (clean.isEmpty()) return null
+    val short = clean.removePrefix("acp:")
+    return map[clean] ?: map[short] ?: map["acp:$short"]
+}
+
+private fun harnessEntry(row: JSONObject, map: Map<String, HarnessCaps>, fallback: String): HarnessCaps? {
+    if (map.isEmpty()) return null
+    val model = row.str("model")
+    val explicit = row.str("harness").ifEmpty { if (model.startsWith("acp:")) model else "" }
+    lookupHarness(map, explicit)?.let { return it }
+    if (model.isNotEmpty()) map.values.firstOrNull { model in it.models }?.let { return it }
+    return lookupHarness(map, fallback) ?: map["default"] ?: map.values.firstOrNull()
+}
+
+fun harnessModels(row: JSONObject, map: Map<String, HarnessCaps>, fallback: String = ""): List<String> {
+    val inline = row.optJSONArray("models").strList()
+    if (inline.isNotEmpty()) return inline
+    val base = (harnessEntry(row, map, fallback)?.models?.takeIf { it.isNotEmpty() } ?: MODELS).toMutableList()
+    val model = row.str("model")
+    if (model.isNotEmpty() && !model.startsWith("acp:") && model !in base) base.add(0, model)
+    return base
+}
+
+fun harnessEfforts(row: JSONObject, map: Map<String, HarnessCaps>, fallback: String = ""): List<String> {
+    if (row.has("effort_supported") && !row.optBoolean("effort_supported", true)) return emptyList()
+    if (row.has("supports_effort") && !row.optBoolean("supports_effort", true)) return emptyList()
+    row.optJSONArray("efforts")?.let { return it.strList() }
+    val entry = harnessEntry(row, map, fallback) ?: return EFFORTS
+    return if (entry.effort) entry.efforts.ifEmpty { EFFORTS } else emptyList()
+}
+
 private fun pillLabel(v: String): String = when (v) {
     "medium" -> "Med"
     "xhigh" -> "XHigh"
@@ -846,16 +909,22 @@ fun ChangeSheet(vm: Seimei, pg: Page, done: () -> Unit) {
     val r = pg.row
     val cs = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
+    val models = vm.modelsFor(r)
+    val efforts = vm.effortsFor(r)
     val effortNow = r.str("effort_next").ifEmpty { r.str("effort") }.ifEmpty { r.str("effort_now") }
     var effort by remember { mutableStateOf(effortNow.ifEmpty { "high" }) }
     var model by remember { mutableStateOf(r.str("model")) }
     var mode by remember { mutableStateOf(r.str("mode")) }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    Text("Effort", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
-    Pills(EFFORTS, effort) { effort = it }
-    Text("Model", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
-    Pills(MODELS, model) { model = it }
+    if (efforts.isNotEmpty()) {
+        Text("Effort", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
+        Pills(efforts, effort) { effort = it }
+    }
+    if (models.isNotEmpty()) {
+        Text("Model", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
+        Pills(models, model) { model = it }
+    }
     Text("From its next turn. A new model rebuilds the cache once.",
         style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
     Text("Permissions", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
@@ -888,7 +957,7 @@ fun ChangeSheet(vm: Seimei, pg: Page, done: () -> Unit) {
         Spacer(Modifier.width(8.dp))
         Button({
             val body = JSONObject()
-            if (effort != effortNow) body.put("effort", effort)
+            if (efforts.isNotEmpty() && effort != effortNow) body.put("effort", effort)
             if (model != r.str("model")) body.put("model", model)
             if (mode != r.str("mode")) body.put("mode", mode)
             if (body.length() == 0) return@Button done()
@@ -937,6 +1006,7 @@ fun Details(vm: Seimei, pg: Page) {
             val effortText = if (r.str("effort_next").isNotEmpty()) "${effort.ifEmpty { "default" }} → ${r.str("effort_next")} at its next turn"
                 else if (effort.isEmpty()) "" else effort + if (pg.kind == "worker" && r.str("effort").isEmpty()) " · default" else ""
             // Model, effort and permissions of a live shikigami open the Change sheet; Wakeups toggles directly.
+            val hasEffort = vm.effortsFor(r).isNotEmpty()
             if (pg.kind == "worker" && r.str("state") !in listOf("released", "laptop")) {
                 var muting by remember { mutableStateOf(false) }
                 val quiet = r.optBoolean("quiet")
@@ -949,12 +1019,14 @@ fun Details(vm: Seimei, pg: Page) {
                         }
                     }
                 }
+                val rows = if (hasEffort) 4 else 3
+                var idx = 0
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    TuneFact("Model", r.str("model"), segment(0, 4)) { changing = true }
-                    TuneFact("Effort", effortText, segment(1, 4)) { changing = true }
-                    TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), segment(2, 4)) { changing = true }
+                    TuneFact("Model", r.str("model"), segment(idx++, rows)) { changing = true }
+                    if (hasEffort) TuneFact("Effort", effortText, segment(idx++, rows)) { changing = true }
+                    TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), segment(idx++, rows)) { changing = true }
                     Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(3, 4)).background(cs.surfaceContainerHigh)
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(idx, rows)).background(cs.surfaceContainerHigh)
                             .clickable(enabled = !muting, onClick = toggleQuiet).padding(horizontal = 14.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

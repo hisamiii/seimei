@@ -116,7 +116,7 @@ private data class ConfigDraft(
 private val BUILTIN_PLUGINS = listOf("desktop", "browser", "music", "queue", "watch")
 private val THEME_PRESETS = listOf("catppuccin", "rose-pine", "gruvbox", "nord", "material-you", "oled")
 private val THEME_MODES = listOf("system", "light", "dark")
-private val CONFIG_EFFORTS = listOf("", "low", "medium", "high", "xhigh", "max")
+private val CONFIG_EFFORTS = listOf("") + EFFORTS
 private val PERM_MODES = listOf("default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions")
 private val MODEL_TIERS = listOf("opus", "sonnet", "haiku", "fable")
 private val CONTEXT_SIZES = listOf("200k", "256k", "400k", "1m")

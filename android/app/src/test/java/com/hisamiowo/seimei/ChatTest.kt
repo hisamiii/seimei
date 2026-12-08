@@ -76,6 +76,7 @@ class ChatTest {
     @Test fun summonToolIsSkipped() {
         val c = Chat(utc)
         c.add(ev("tool", kv = arrayOf("name" to "mcp__seimei__summon", "tool_id" to "s", "summary" to "x")))
+        c.add(ev("tool", kv = arrayOf("name" to "mcp__seimei__ask", "tool_id" to "q", "summary" to "x")))
         assertTrue(c.items.none { it is Item.Activity })
     }
 
@@ -439,7 +440,27 @@ class MarkdownTest {
         // #61: the built-in plugins' tools have their own servers; old events keep the old names.
         assertEquals(phrase("mcp__seimei__browser_tabs", 1), phrase("mcp__browser__browser_tabs", 1))
         assertEquals("used screenshot", phrase("mcp__desktop__screenshot", 1))
+        assertEquals("used watch add", phrase("mcp__watch__watch_add", 1))
         assertEquals("used x tool", phrase("mcp__mytool__x_tool", 1))
         assertEquals("checked the shikigami", phrase("mcp__seimei__workers", 1))
+        assertEquals("archived a shikigami", phrase("mcp__seimei__archive", 1))
+        assertEquals("archived 2 shikigami", phrase("mcp__seimei__archive", 2))
+        assertEquals("asked you a question", phrase("mcp__seimei__ask", 1))
+    }
+
+    @Test fun harnessModelsAndEffortsFallbackAndOverride() {
+        val (emptyMap, _) = parseHarnesses(null)
+        assertEquals(MODELS, harnessModels(JSONObject(), emptyMap))
+        assertEquals(EFFORTS, harnessEfforts(JSONObject(), emptyMap))
+
+        val hello = JSONObject(
+            """{"default_harness":"acp:agy","harnesses":{"default":{"models":["opus","sonnet","haiku"],"effort":true},"acp:agy":{"models":["gemini-pro","gemini-flash"],"effort":false}}}"""
+        )
+        val (map, def) = parseHarnesses(hello)
+        assertEquals("acp:agy", def)
+        assertEquals(listOf("gemini-pro", "gemini-flash"), harnessModels(JSONObject().put("harness", "acp:agy"), map, def))
+        assertEquals(emptyList<String>(), harnessEfforts(JSONObject().put("harness", "acp:agy"), map, def))
+        assertEquals(listOf("opus", "sonnet", "haiku"), harnessModels(JSONObject().put("model", "opus"), map, def))
+        assertEquals(EFFORTS, harnessEfforts(JSONObject().put("model", "opus"), map, def))
     }
 }

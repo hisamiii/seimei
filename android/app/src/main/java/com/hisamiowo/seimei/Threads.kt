@@ -229,13 +229,14 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
 
 @Composable
 private fun ModelSheet(vm: Seimei, pg: Page, back: () -> Unit) {
-    var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { "opus" }) }
+    val models = vm.modelsFor(pg.row)
+    var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { models.firstOrNull() ?: "opus" }) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     Sheet(back, "Change ${pg.row.str("name")}") {
         Label("Model")
-        Pills(MODELS, model) { model = it }
+        Pills(models, model) { model = it }
         Text("From its next message. A new model rebuilds the cache once.", fontSize = 13.sp, lineHeight = 18.sp, color = LocalExtra.current.text3)
         error?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
         SheetButtons("Apply", !busy, back) {
@@ -254,9 +255,11 @@ private fun ModelSheet(vm: Seimei, pg: Page, back: () -> Unit) {
 @Composable
 private fun ShikigamiSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit) {
     LaunchedEffect(Unit) { if (vm.lastCwd.isEmpty()) vm.loadThreads() }
+    val models = vm.modelsFor(pg.row)
+    val efforts = vm.effortsFor(pg.row)
     var name by remember { mutableStateOf(pg.row.str("name")) }
     var folder by remember { mutableStateOf<String?>(null) }
-    var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { "opus" }) }
+    var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { models.firstOrNull() ?: "opus" }) }
     var effort by remember { mutableStateOf("high") }
     var task by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -274,15 +277,20 @@ private fun ShikigamiSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> U
         }
         field("Name", name, { name = it })
         field("Folder", cwd, { folder = it }, mono = true)
-        Label("Model")
-        Pills(MODELS, model) { model = it }
-        Label("Effort")
-        Pills(EFFORTS, effort) { effort = it }
+        if (models.isNotEmpty()) {
+            Label("Model")
+            Pills(models, model) { model = it }
+        }
+        if (efforts.isNotEmpty()) {
+            Label("Effort")
+            Pills(efforts, effort) { effort = it }
+        }
         field("Task", task, { task = it }, hint = "What it should do", lines = 3)
         error?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
         SheetButtons("Summon", !busy && task.isNotBlank(), back) {
             busy = true
-            val body = JSONObject().put("name", name.trim()).put("cwd", cwd.trim()).put("model", model).put("effort", effort).put("task", task.trim())
+            val body = JSONObject().put("name", name.trim()).put("cwd", cwd.trim()).put("model", model).put("task", task.trim())
+            if (efforts.isNotEmpty()) body.put("effort", effort)
             scope.launch {
                 error = vm.threadShikigami(pg.id, body)
                 busy = false

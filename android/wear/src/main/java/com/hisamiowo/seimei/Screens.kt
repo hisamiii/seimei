@@ -335,7 +335,7 @@ fun Usage(vm: Model) {
     val today = u?.optJSONObject("today")?.optJSONObject("sessions")
     Screen(top = 34.dp) {
         val windows = usageWindows(u)
-        val isAgy = u?.optString("source") == "agy"
+        val active = u?.str("harness")?.ifEmpty { null } ?: u?.str("source").orEmpty()
         for ((rowIdx, pair) in windows.chunked(2).withIndex()) {
             item("rings-$rowIdx") {
                 Row(Modifier.padding(top = if (rowIdx == 0) 5.dp else 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -354,12 +354,21 @@ fun Usage(vm: Model) {
                     segment(i, rows.size)) { T("$turns ${if (turns == 1) "turn" else "turns"}", size = SMALL0, color = t.text3, lines = 1, tnum = true) }
             }
         }
-        val cost = if (isAgy) null else vm.cost
+        val cost = vm.cost?.let { c ->
+            if (active.isEmpty()) c
+            else c.optJSONObject("by_harness")?.let { bh ->
+                bh.optJSONObject(active) ?: bh.optJSONObject("acp:$active") ?: bh.optJSONObject(active.removePrefix("acp:"))
+            } ?: c.takeIf {
+                val ch = it.str("harness")
+                ch.isNotEmpty() && (ch == active || ch.removePrefix("acp:") == active.removePrefix("acp:"))
+            }
+        }
         if (cost != null) {
             item("h-cost") { Label("At API prices", t.text2, Modifier.padding(top = 6.dp)) }
-            val since = cost.optDouble("week_start").let { java.time.Instant.ofEpochMilli((it * 1000).toLong()).atZone(java.time.ZoneId.systemDefault())
-                .format(DAY_FMT) + " " + clock(it) }
-            val rows = listOf(Triple("day", "Today", ""), Triple("week", "This week", "Since $since"), Triple("all", "All time", ""))
+            val wkStart = cost.optDouble("week_start", 0.0)
+            val since = if (wkStart > 0.0) "Since " + java.time.Instant.ofEpochMilli((wkStart * 1000).toLong())
+                .atZone(java.time.ZoneId.systemDefault()).format(DAY_FMT) + " " + clock(wkStart) else ""
+            val rows = listOf(Triple("day", "Today", ""), Triple("week", "This week", since), Triple("all", "All time", ""))
                 .filter { cost.optJSONObject(it.first) != null }
             itemsIndexed(rows, key = { _, r -> "c" + r.first }) { i, (key, label, sub) ->
                 val p = cost.getJSONObject(key)

@@ -38,4 +38,10 @@ class NumbersTest {
         assertTrue(resetText((nowMs + 112 * 60_000L) / 1000.0, nowMs).endsWith(", in 1h 52m"))
         assertTrue(resetText((nowMs + 3 * 86_400_000L) / 1000.0, nowMs).endsWith(", in 3d"))
     }
+
+    @Test fun modelNameStripsVendorPrefix() {
+        assertEquals("Opus 4.5", modelName("vendor-opus-4-5"))
+        assertEquals("Sonnet 4", modelName("acme-sonnet-4"))
+        assertEquals("Gemini-2.5-pro", modelName("gemini-2.5-pro"))
+    }
 }

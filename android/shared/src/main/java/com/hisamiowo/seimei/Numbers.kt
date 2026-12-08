@@ -54,12 +54,13 @@ fun tokens(n: Long): String = when {
 /** Cents only below $100: past that they are noise. */
 fun usd(n: Double): String = if (n >= 100) "$" + "%,d".format(Locale.US, Math.round(n)) else "$" + "%.2f".format(Locale.US, n)
 
+private val MODEL_VENDOR_PREFIX = Regex("^[a-z]+-(?=opus|sonnet|haiku|fable|mythos)", RegexOption.IGNORE_CASE)
 private val MODEL_VER_2 = Regex("-(\\d+)-(\\d+)$")
 private val MODEL_VER_1 = Regex("-(\\d+)$")
 
 /** A model id as its product name: the vendor prefix goes, "opus-5-5" reads as "Opus 5.5". */
-fun modelName(k: String): String = k.removePrefix("claude-").replace(MODEL_VER_2, " $1.$2").replace(MODEL_VER_1, " $1")
-    .replaceFirstChar { it.uppercase() }
+fun modelName(k: String): String = k.trim().replace(MODEL_VENDOR_PREFIX, "").replace(MODEL_VER_2, " $1.$2")
+    .replace(MODEL_VER_1, " $1").replaceFirstChar { it.uppercase() }
 
 /** Compact duration from minutes: 40m, 2h, 1h 52m, 3d. */
 private fun compactMinutes(mins: Long): String = when {

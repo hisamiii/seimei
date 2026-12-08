@@ -289,7 +289,7 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             trig("from$key", ev.str("why"))
         } else if (lane == "c" && fromId == 0L) from = 0
         // The summoned card already says it; a question shows as its own card (as on the web).
-        if (type == "tool" && ev.str("name") in setOf("mcp__seimei__summon", "AskUserQuestion")) return
+        if (type == "tool" && ev.str("name") in setOf("mcp__seimei__summon", "AskUserQuestion", "mcp__seimei__ask")) return
         if (type == "tool") {
             val call = Call(ev.str("tool_id"), ev.str("name"), ev.str("summary"), command = ev.str("command"))
             val step = ActivityStep.Tool(call)
@@ -457,8 +457,8 @@ fun clock(t: Double): String =
 
 fun plural(n: Int, one: String, many: String) = if (n == 1) one else "$n $many"
 
-/** The built-in plugins' tools (mcp__browser__browser_tabs) read like seimei's own, as they were named before them. */
-private val PLUGIN_TOOL = Regex("^mcp__(desktop|browser|music|queue)__")
+/** Map built-in plugin tool prefixes onto mcp__seimei__ for shared phrasing. */
+private val PLUGIN_TOOL = Regex("^mcp__(desktop|browser|music|queue|watch)__")
 
 /** "ran 3 commands", "read a file": what a group of tool calls did. */
 fun phrase(tool: String, n: Int): String = phraseOf(PLUGIN_TOOL.replace(tool, "mcp__seimei__"), n)
@@ -473,11 +473,12 @@ private fun phraseOf(name: String, n: Int): String = when {
     name in setOf("Agent", "Task") -> "started ${plural(n, "a subagent", "subagents")}"
     name in setOf("TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet") -> "updated its steps"
     name == "ToolSearch" -> "loaded tools"
-    name == "AskUserQuestion" -> if (n == 1) "asked you a question" else "asked you $n questions"
+    name == "AskUserQuestion" || name == "mcp__seimei__ask" -> if (n == 1) "asked you a question" else "asked you $n questions"
     name == "mcp__seimei__workers" -> "checked the shikigami"
     name == "mcp__seimei__peek" -> if (n == 1) "looked in on a shikigami" else "looked in on shikigami $n times"
     name == "mcp__seimei__message" -> if (n == 1) "messaged a shikigami" else "sent $n shikigami messages"
     name == "mcp__seimei__stop" -> "stopped a shikigami"
+    name == "mcp__seimei__archive" -> if (n == 1) "archived a shikigami" else "archived $n shikigami"
     name == "mcp__seimei__show_image" -> if (n == 1) "showed you an image" else "showed you $n images"
     name == "mcp__seimei__send_file" -> if (n == 1) "sent you a file" else "sent you $n files"
     name == "mcp__seimei__show_artifact" -> if (n == 1) "showed you an artifact" else "showed you $n artifacts"

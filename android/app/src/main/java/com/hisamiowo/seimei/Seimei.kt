@@ -219,12 +219,19 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-    /** Refreshes server-provided theme defaults after a live config save. */
+    private fun applyHello(hello: JSONObject?) {
+        val (map, def) = parseHarnesses(hello)
+        if (map.isNotEmpty()) harnesses = map
+        if (def.isNotEmpty()) defaultHarness = def
+    }
+
+    /** Refreshes server-provided theme defaults and harness capabilities after a live config save. */
     fun refreshServerMeta() {
         viewModelScope.launch {
             runCatching { api.get("api/auth/me") }.getOrNull()?.let { r ->
                 setServerTheme(r.optJSONObject("theme"))
             }
+            runCatching { api.get("api/hello") }.getOrNull()?.let(::applyHello)
         }
     }
 
@@ -239,6 +246,13 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     /** What the dispatcher runs on: the default harness, or "acp:<name>" for an ACP agent or Codex. */
     var harness by mutableStateOf("")
         private set
+    var harnesses by mutableStateOf<Map<String, HarnessCaps>>(emptyMap())
+        private set
+    var defaultHarness by mutableStateOf("")
+        private set
+
+    fun modelsFor(row: JSONObject): List<String> = harnessModels(row, harnesses, defaultHarness.ifEmpty { harness })
+    fun effortsFor(row: JSONObject): List<String> = harnessEfforts(row, harnesses, defaultHarness.ifEmpty { harness })
     var items by mutableStateOf<List<Item>>(emptyList())
         private set
     /** The trajectory: what happened on its own (see Chat.fold); the chat shows a line for each run of it. */
@@ -412,6 +426,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 if (hello.has("seimei")) {
                     if (hello.has("name")) applyBrand(hello.optString("name"))
                     setServerTheme(hello.optJSONObject("theme"))
+                    applyHello(hello)
                     pairServer = a.url
                     authError = null
                 } else serverError = notSeimei
@@ -765,6 +780,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 val reader = launch { for (ev in ch) handle(ev) }
                 try {
                     restore()
+                    launch { runCatching { api.get("api/hello") }.getOrNull()?.let(::applyHello) }
                     if (events.isEmpty()) loadHistory() else catchUp()
                     api.stream(lastId, onOpen = { ch.trySend(OPEN) }) { ch.trySend(it) }
                 } catch (e: HttpError) {

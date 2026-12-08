@@ -75,7 +75,7 @@ class Vad(private val c: Phrases.Cut) {
 }
 
 /**
- * Cuts dictation into phrases at pauses (docs/asr.md), as web/phrases.js and the laptop's dictate tool do, so each phrase is transcribed while the next is spoken.
+ * Cuts dictation into phrases at pauses (docs/asr.md), as web/phrases.js does, so each phrase is transcribed while the next is spoken.
  * push() takes 20 ms frames; send(seq, frames) gets each phrase, and cancel(seq) drops an early send when speech goes on.
  * cancel returns false when that phrase's text is in the draft already: what follows is then a phrase of its own.
  */

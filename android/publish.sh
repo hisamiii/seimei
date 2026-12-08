@@ -27,7 +27,7 @@ if [ ! -f "$sign/signing.properties" ]; then
 fi
 code=$(( $(cat "$sign/version" 2>/dev/null || echo 0) + 1 ))
 [ "$bump" = same ] && code=$((code - 1))
-# The last published name; the old two-part names (0.4) read as 0.4.0.
+# The last published version (two-part X.Y defaults patch to 0).
 last=$(sed -n 's/.*"version": "\([0-9.]*\)".*/\1/p' "$state/app/app.json" 2>/dev/null || true)
 major=$(echo "${last:-0}" | cut -d. -f1)
 minor=$(echo "${last:-0}.0" | cut -d. -f2)
