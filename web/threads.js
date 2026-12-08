@@ -117,7 +117,8 @@ export function threadDetails(r, changed) {
   const titles = el('div', 'dhead');
   titles.append(el('h2', null, r.name), el('div', 'sub', 'Side thread'));
   const parts = [titles];
-  if (!r.shikigami) {
+  const tunableModel = !r.shikigami && harnessModels(r, 'thread').length > 0;
+  if (tunableModel) {
     const tunes = el('div', 'tunes m3x-seg');
     const b = el('button', 'tune-row sl');
     b.type = 'button';
@@ -128,7 +129,7 @@ export function threadDetails(r, changed) {
   }
   const facts = el('dl', 'kv');
   const fact = (k, v) => v && facts.append(el('dt', null, k), el('dd', null, v));
-  if (r.shikigami) fact('Model', humanModel(r.model));
+  if (!tunableModel) fact('Model', humanModel(r.model));
   fact('Context', r.context != null && `${r.context}% used`);
   fact('Started', cap(at(r.created).replace(/^at /, 'today at ')));
   parts.push(facts);
@@ -151,7 +152,7 @@ export function threadDetails(r, changed) {
 }
 
 function modelSheet(r, changed) {
-  const models = harnessModels(r);
+  const models = harnessModels(r, 'thread');
   let model = r.model || models[0] || 'opus';
   sheetForm({
     view: 'change',

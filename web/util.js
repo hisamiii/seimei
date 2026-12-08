@@ -71,6 +71,7 @@ export const S = {
   onCall: false,
   harnesses: {},
   defaultHarness: '',
+  threadHarness: '',
 };
 
 // Set by app.js: redraw the header and the drawer after state changes.
@@ -229,9 +230,15 @@ function parseHarnesses(raw) {
 
 export function setHello(data) {
   if (!data || typeof data !== 'object') return;
-  if (data.harnesses && typeof data.harnesses === 'object') S.harnesses = parseHarnesses(data.harnesses);
+  const h = data.harnesses;
+  if (h && typeof h === 'object') {
+    const list = h.list && typeof h.list === 'object' ? h.list : h;
+    S.harnesses = parseHarnesses(list);
+    if (typeof h.default === 'string') S.defaultHarness = h.default;
+    if (typeof h.thread === 'string') S.threadHarness = h.thread;
+  }
   if (typeof data.default_harness === 'string') S.defaultHarness = data.default_harness;
-  else if (typeof data.harness === 'string') S.defaultHarness = data.harness;
+  else if (!S.defaultHarness && typeof data.harness === 'string') S.defaultHarness = data.harness;
   if (Array.isArray(data.models) && !Object.keys(S.harnesses).length) {
     const models = data.models.filter((m) => typeof m === 'string' && m);
     if (models.length) S.harnesses = { default: { models, effort: true, efforts: EFFORTS } };
@@ -247,7 +254,7 @@ function lookupHarness(map, raw) {
   return null;
 }
 
-function harnessEntry(r) {
+function harnessEntry(r, kind) {
   const map = S.harnesses || {};
   const keys = Object.keys(map);
   if (!keys.length) return null;
@@ -259,22 +266,28 @@ function harnessEntry(r) {
       if (v.models?.includes(r.model)) return v;
     }
   }
-  const fallback = (S.defaultHarness || S.session?.harness || '').trim();
+  const fallback = ((kind === 'thread' ? S.threadHarness : '') || S.defaultHarness || S.session?.harness || '').trim();
   return lookupHarness(map, fallback) || map.default || map[keys[0]] || null;
 }
 
-export function harnessModels(r) {
+export function harnessModels(r, kind) {
   if (Array.isArray(r?.models) && r.models.length) return r.models;
-  const entry = harnessEntry(r);
-  const base = entry?.models?.length ? [...entry.models] : [...DEFAULT_MODELS];
+  const entry = harnessEntry(r, kind);
+  if (entry && Array.isArray(entry.models)) {
+    if (!entry.models.length) return [];
+    const base = [...entry.models];
+    if (r?.model && !r.model.startsWith('acp:') && !base.includes(r.model)) base.unshift(r.model);
+    return base;
+  }
+  const base = [...DEFAULT_MODELS];
   if (r?.model && !r.model.startsWith('acp:') && !base.includes(r.model)) base.unshift(r.model);
   return base;
 }
 
-export function harnessEfforts(r) {
+export function harnessEfforts(r, kind) {
   if (r?.effort_supported === false || r?.supports_effort === false) return [];
   if (Array.isArray(r?.efforts)) return r.efforts;
-  const entry = harnessEntry(r);
+  const entry = harnessEntry(r, kind);
   if (entry) return entry.effort ? (entry.efforts.length ? entry.efforts : EFFORTS) : [];
   return EFFORTS;
 }

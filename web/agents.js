@@ -1142,6 +1142,7 @@ function details() {
   }
   // Tunable controls as full-width 48px clickable segmented action rows.
   const tunable = P.kind === 'worker' && !['released', 'laptop'].includes(r.state);
+  const models = harnessModels(r);
   const efforts = harnessEfforts(r);
   const effort = r.effort || r.effort_now;
   const effortText = r.effort_next ? `${humanEffort(effort)} -> ${humanEffort(r.effort_next)} next turn`
@@ -1155,7 +1156,7 @@ function details() {
       b.addEventListener('click', () => changeSheet(r));
       tunes.append(b);
     };
-    tuneRow('Model', humanModel(r.model));
+    if (models.length) tuneRow('Model', humanModel(r.model));
     if (efforts.length) tuneRow('Effort', effortText);
     tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Default');
     const quietBtn = el('button', 'tune-row sl');
@@ -1186,8 +1187,8 @@ function details() {
   fact('Folder', home(r.cwd), 'mono');
   const wt = r.worktree;
   fact('Worktree', wt && `${wt.branch} of ${home(wt.repo)}${wt.removed ? ' (removed)' : ''}`, 'mono');
+  if (!tunable || !models.length) fact('Model', r.model && humanModel(r.model));
   if (!tunable) {
-    fact('Model', r.model && humanModel(r.model));
     fact('Effort', effort && effortText);
     if (P.kind === 'worker') {
       fact('Permissions', MODE_LABEL[r.mode] || r.mode);
@@ -1260,7 +1261,7 @@ function changeSheet(w) {
       if (!p) return;
       const body = {};
       if (efforts.length && pick.effort !== (w.effort_next || w.effort || w.effort_now)) body.effort = pick.effort;
-      if (pick.model !== w.model) body.model = pick.model;
+      if (models.length && pick.model !== w.model) body.model = pick.model;
       if (pick.mode !== w.mode) body.mode = pick.mode;
       if (!Object.keys(body).length) return details();
       const r = await postJSON(`api/workers/${encodeURIComponent(w.id)}/tune`, body);

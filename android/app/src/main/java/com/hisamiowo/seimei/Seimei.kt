@@ -220,9 +220,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     }
 
     private fun applyHello(hello: JSONObject?) {
-        val (map, def) = parseHarnesses(hello)
-        if (map.isNotEmpty()) harnesses = map
-        if (def.isNotEmpty()) defaultHarness = def
+        val parsed = parseHarnesses(hello)
+        if (parsed.map.isNotEmpty()) harnesses = parsed.map
+        if (parsed.default.isNotEmpty()) defaultHarness = parsed.default
+        if (parsed.thread.isNotEmpty()) threadHarness = parsed.thread
     }
 
     /** Refreshes server-provided theme defaults and harness capabilities after a live config save. */
@@ -250,9 +251,13 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         private set
     var defaultHarness by mutableStateOf("")
         private set
+    var threadHarness by mutableStateOf("")
+        private set
 
-    fun modelsFor(row: JSONObject): List<String> = harnessModels(row, harnesses, defaultHarness.ifEmpty { harness })
-    fun effortsFor(row: JSONObject): List<String> = harnessEfforts(row, harnesses, defaultHarness.ifEmpty { harness })
+    fun modelsFor(row: JSONObject, thread: Boolean = false): List<String> =
+        harnessModels(row, harnesses, (if (thread) threadHarness else "").ifEmpty { defaultHarness }.ifEmpty { harness })
+    fun effortsFor(row: JSONObject, thread: Boolean = false): List<String> =
+        harnessEfforts(row, harnesses, (if (thread) threadHarness else "").ifEmpty { defaultHarness }.ifEmpty { harness })
     var items by mutableStateOf<List<Item>>(emptyList())
         private set
     /** The trajectory: what happened on its own (see Chat.fold); the chat shows a line for each run of it. */
@@ -810,6 +815,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     private suspend fun loadHistory() {
         val r = api.get("api/history?limit=200")
         if (r.has("name")) applyBrand(r.optString("name"))
+        if (r.has("harnesses")) applyHello(r)
         setServerTheme(r.optJSONObject("theme"))
         val evs = r.getJSONArray("events")
         events = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
@@ -843,6 +849,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     private suspend fun catchUp() {
         val r = api.get("api/history?limit=0")
         if (r.has("name")) applyBrand(r.optString("name"))
+        if (r.has("harnesses")) applyHello(r)
         setServerTheme(r.optJSONObject("theme"))
         val last = r.getLong("last")
         if (last < lastId || last - lastId > Store.CHAT_KEEP) return loadHistory()

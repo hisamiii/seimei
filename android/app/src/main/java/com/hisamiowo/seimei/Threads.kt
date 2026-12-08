@@ -204,7 +204,8 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
         else -> Sheet(close, r.str("name")) {
             Text("Side thread", fontSize = 13.sp, color = LocalExtra.current.text3)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (r.str("shikigami").isNotEmpty()) Fact("Model", r.str("model"))
+                val tunableModel = r.str("shikigami").isEmpty() && vm.modelsFor(r, thread = true).isNotEmpty()
+                if (!tunableModel) Fact("Model", r.str("model"))
                 else TuneFact("Model", r.str("model")) { view = "model" }
                 Fact("Context", r.context()?.let { "$it% used" } ?: "")
                 Fact("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
@@ -229,7 +230,7 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
 
 @Composable
 private fun ModelSheet(vm: Seimei, pg: Page, back: () -> Unit) {
-    val models = vm.modelsFor(pg.row)
+    val models = vm.modelsFor(pg.row, thread = true)
     var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { models.firstOrNull() ?: "opus" }) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }

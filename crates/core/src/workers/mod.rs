@@ -2091,7 +2091,8 @@ impl Pool {
     pub fn info(&self, r: &Record) -> Value {
         let mode = r.mode.as_deref().filter(|m| !m.is_empty()).unwrap_or(&self.mode);
         let mut out = json!({"id": r.id, "name": r.name, "state": r.state, "cwd": r.cwd, "model": r.model,
-            "effort": r.effort, "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
+            "harness": r.harness.as_deref().unwrap_or(harness::KIND), "effort": r.effort,
+            "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
             "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "started": r.started,
             "archived": self.archive.worker(r), "worktree": r.worktree});

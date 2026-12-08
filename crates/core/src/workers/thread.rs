@@ -267,7 +267,8 @@ impl Pool {
         } else {
             w.log.after(seen).iter().filter(|e| e["type"] == "assistant").count()
         };
-        json!({"id": r.id, "name": r.name, "state": r.state, "model": r.model, "created": r.created,
+        json!({"id": r.id, "name": r.name, "state": r.state, "model": r.model,
+            "harness": r.harness.as_deref().unwrap_or(harness::KIND), "created": r.created,
             "updated": r.updated, "last": r.summary, "doing": r.doing, "unread": unread,
             "sent": t.map_or(0, |t| t.sent), "shikigami": t.and_then(|t| t.shikigami.as_deref()),
             "by": t.map_or("", |t| t.by.as_str()), "quote": t.and_then(|t| t.quote.as_ref()),

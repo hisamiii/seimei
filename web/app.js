@@ -489,6 +489,7 @@ async function start() {
   }
   if (r) {
     if (r.name) applyBrand(r.name);
+    if (r.harnesses) setHello(r);
     applyServerTheme(r.theme || null);
     if (!kept?.length) {
       loadHistory(r);

@@ -829,20 +829,32 @@ val MODE_LABEL = mapOf("plan" to "Plan first", "default" to "Ask first", "accept
 val MODE_NOTE = mapOf("acceptEdits" to "Commands still ask", "auto" to "Agent decides", "dontAsk" to "Never asks",
     "bypassPermissions" to "Deny rules still apply")
 
-data class HarnessCaps(val models: List<String>, val effort: Boolean, val efforts: List<String> = if (effort) EFFORTS else emptyList())
+data class HarnessCaps(
+    val models: List<String>?,
+    val effort: Boolean,
+    val efforts: List<String> = if (effort) EFFORTS else emptyList(),
+)
+
+data class ParsedHarnesses(
+    val map: Map<String, HarnessCaps>,
+    val default: String,
+    val thread: String = default,
+)
 
 private fun org.json.JSONArray?.strList(): List<String> =
     if (this == null) emptyList() else (0 until length()).mapNotNull { optString(it).takeIf(String::isNotEmpty) }
 
-fun parseHarnesses(hello: JSONObject?): Pair<Map<String, HarnessCaps>, String> {
-    if (hello == null) return emptyMap<String, HarnessCaps>() to ""
-    val def = hello.str("default_harness").ifEmpty { hello.str("harness") }
+fun parseHarnesses(hello: JSONObject?): ParsedHarnesses {
+    if (hello == null) return ParsedHarnesses(emptyMap(), "", "")
     val raw = hello.optJSONObject("harnesses")
     if (raw != null) {
+        val list = raw.optJSONObject("list") ?: raw
+        val def = raw.str("default").ifEmpty { hello.str("default_harness") }.ifEmpty { hello.str("harness") }
+        val thread = raw.str("thread").ifEmpty { def }
         val out = linkedMapOf<String, HarnessCaps>()
-        for (k in raw.keys()) {
-            val v = raw.optJSONObject(k) ?: continue
-            val models = v.optJSONArray("models").strList()
+        for (k in list.keys()) {
+            val v = list.optJSONObject(k) ?: continue
+            val models = v.optJSONArray("models")?.strList()
             val effortsArr = v.optJSONArray("efforts")
             val efforts = effortsArr?.strList()
             val effort = when {
@@ -853,10 +865,15 @@ fun parseHarnesses(hello: JSONObject?): Pair<Map<String, HarnessCaps>, String> {
             }
             out[k] = HarnessCaps(models, effort, efforts ?: if (effort) EFFORTS else emptyList())
         }
-        return out to def
+        return ParsedHarnesses(out, def, thread)
     }
+    val def = hello.str("default_harness").ifEmpty { hello.str("harness") }
     val top = hello.optJSONArray("models").strList()
-    return (if (top.isNotEmpty()) mapOf("default" to HarnessCaps(top, true, EFFORTS)) else emptyMap()) to def
+    return ParsedHarnesses(
+        if (top.isNotEmpty()) mapOf("default" to HarnessCaps(top, true, EFFORTS)) else emptyMap(),
+        def,
+        def,
+    )
 }
 
 private fun lookupHarness(map: Map<String, HarnessCaps>, raw: String): HarnessCaps? {
@@ -871,14 +888,20 @@ private fun harnessEntry(row: JSONObject, map: Map<String, HarnessCaps>, fallbac
     val model = row.str("model")
     val explicit = row.str("harness").ifEmpty { if (model.startsWith("acp:")) model else "" }
     lookupHarness(map, explicit)?.let { return it }
-    if (model.isNotEmpty()) map.values.firstOrNull { model in it.models }?.let { return it }
+    if (model.isNotEmpty()) map.values.firstOrNull { it.models != null && model in it.models }?.let { return it }
     return lookupHarness(map, fallback) ?: map["default"] ?: map.values.firstOrNull()
 }
 
 fun harnessModels(row: JSONObject, map: Map<String, HarnessCaps>, fallback: String = ""): List<String> {
     val inline = row.optJSONArray("models").strList()
     if (inline.isNotEmpty()) return inline
-    val base = (harnessEntry(row, map, fallback)?.models?.takeIf { it.isNotEmpty() } ?: MODELS).toMutableList()
+    val entry = harnessEntry(row, map, fallback)
+    val base = if (entry?.models != null) {
+        if (entry.models.isEmpty()) return emptyList()
+        entry.models.toMutableList()
+    } else {
+        MODELS.toMutableList()
+    }
     val model = row.str("model")
     if (model.isNotEmpty() && !model.startsWith("acp:") && model !in base) base.add(0, model)
     return base
@@ -958,7 +981,7 @@ fun ChangeSheet(vm: Seimei, pg: Page, done: () -> Unit) {
         Button({
             val body = JSONObject()
             if (efforts.isNotEmpty() && effort != effortNow) body.put("effort", effort)
-            if (model != r.str("model")) body.put("model", model)
+            if (models.isNotEmpty() && model != r.str("model")) body.put("model", model)
             if (mode != r.str("mode")) body.put("mode", mode)
             if (body.length() == 0) return@Button done()
             sending = true
@@ -1006,6 +1029,7 @@ fun Details(vm: Seimei, pg: Page) {
             val effortText = if (r.str("effort_next").isNotEmpty()) "${effort.ifEmpty { "default" }} → ${r.str("effort_next")} at its next turn"
                 else if (effort.isEmpty()) "" else effort + if (pg.kind == "worker" && r.str("effort").isEmpty()) " · default" else ""
             // Model, effort and permissions of a live shikigami open the Change sheet; Wakeups toggles directly.
+            val hasModel = vm.modelsFor(r).isNotEmpty()
             val hasEffort = vm.effortsFor(r).isNotEmpty()
             if (pg.kind == "worker" && r.str("state") !in listOf("released", "laptop")) {
                 var muting by remember { mutableStateOf(false) }
@@ -1019,10 +1043,11 @@ fun Details(vm: Seimei, pg: Page) {
                         }
                     }
                 }
-                val rows = if (hasEffort) 4 else 3
+                val rows = 2 + (if (hasModel) 1 else 0) + (if (hasEffort) 1 else 0)
                 var idx = 0
+                if (!hasModel) Fact("Model", r.str("model"))
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    TuneFact("Model", r.str("model"), segment(idx++, rows)) { changing = true }
+                    if (hasModel) TuneFact("Model", r.str("model"), segment(idx++, rows)) { changing = true }
                     if (hasEffort) TuneFact("Effort", effortText, segment(idx++, rows)) { changing = true }
                     TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), segment(idx++, rows)) { changing = true }
                     Row(

@@ -449,18 +449,22 @@ class MarkdownTest {
     }
 
     @Test fun harnessModelsAndEffortsFallbackAndOverride() {
-        val (emptyMap, _) = parseHarnesses(null)
-        assertEquals(MODELS, harnessModels(JSONObject(), emptyMap))
-        assertEquals(EFFORTS, harnessEfforts(JSONObject(), emptyMap))
+        val empty = parseHarnesses(null)
+        assertEquals(MODELS, harnessModels(JSONObject(), empty.map))
+        assertEquals(EFFORTS, harnessEfforts(JSONObject(), empty.map))
 
         val hello = JSONObject(
-            """{"default_harness":"acp:agy","harnesses":{"default":{"models":["opus","sonnet","haiku"],"effort":true},"acp:agy":{"models":["gemini-pro","gemini-flash"],"effort":false}}}"""
+            """{"seimei":1,"name":"seimei","harnesses":{"default":"acp:agy","thread":"acp:plain","list":{"builtin":{"models":["opus","sonnet","haiku"],"default_model":"opus","effort":true,"efforts":["low","medium","high","xhigh","max"]},"acp:agy":{"models":["gemini-pro","gemini-flash"],"default_model":"gemini-pro","effort":false,"efforts":[]},"acp:plain":{"models":[],"default_model":"","effort":false,"efforts":[]}}}}"""
         )
-        val (map, def) = parseHarnesses(hello)
-        assertEquals("acp:agy", def)
-        assertEquals(listOf("gemini-pro", "gemini-flash"), harnessModels(JSONObject().put("harness", "acp:agy"), map, def))
-        assertEquals(emptyList<String>(), harnessEfforts(JSONObject().put("harness", "acp:agy"), map, def))
-        assertEquals(listOf("opus", "sonnet", "haiku"), harnessModels(JSONObject().put("model", "opus"), map, def))
-        assertEquals(EFFORTS, harnessEfforts(JSONObject().put("model", "opus"), map, def))
+        val parsed = parseHarnesses(hello)
+        assertEquals("acp:agy", parsed.default)
+        assertEquals("acp:plain", parsed.thread)
+        assertEquals(listOf("gemini-pro", "gemini-flash"), harnessModels(JSONObject().put("harness", "acp:agy"), parsed.map, parsed.default))
+        assertEquals(emptyList<String>(), harnessEfforts(JSONObject().put("harness", "acp:agy"), parsed.map, parsed.default))
+        assertEquals(listOf("opus", "sonnet", "haiku"), harnessModels(JSONObject().put("model", "opus"), parsed.map, parsed.default))
+        assertEquals(EFFORTS, harnessEfforts(JSONObject().put("model", "opus"), parsed.map, parsed.default))
+        assertEquals(emptyList<String>(), harnessModels(JSONObject().put("harness", "acp:plain"), parsed.map, parsed.default))
+        assertEquals(emptyList<String>(), harnessEfforts(JSONObject().put("harness", "acp:plain"), parsed.map, parsed.default))
+        assertEquals(emptyList<String>(), harnessModels(JSONObject(), parsed.map, parsed.thread))
     }
 }
