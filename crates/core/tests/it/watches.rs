@@ -158,7 +158,7 @@ fn a_command_outlives_a_restart_and_remove_stops_it() {
     // Remove ends the shell and the sleep it started, and the rule goes without a word.
     let mut sleeper = vec![];
     for _ in 0..100 {
-        sleeper = seimei_core::util::children(pid);
+        sleeper = seimei_core::procfs::children(pid);
         if !sleeper.is_empty() {
             break;
         }
@@ -166,10 +166,7 @@ fn a_command_outlives_a_restart_and_remove_stops_it() {
     }
     assert!(!sleeper.is_empty());
     assert!(w.remove(r["id"].as_str().unwrap()));
-    let gone = |p: i64| {
-        let state = seimei_core::util::stat_field(p, 0);
-        state.is_none() || state.as_deref() == Some("Z")
-    };
+    let gone = |p: i64| !seimei_core::procfs::alive(p);
     for _ in 0..100 {
         if gone(pid) && sleeper.iter().all(|p| gone(*p)) {
             break;

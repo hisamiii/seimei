@@ -3,7 +3,7 @@
 //! Started on demand, stopped after a stretch without use, adopted again after a seimei restart.
 //! It isolates input and screen, not permissions: its apps run as the user.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,9 +17,9 @@ use super::kde::Kde;
 use super::niri::Niri;
 use super::vinput::Op;
 use super::{Desktop, Session, int, label, native, reply, uinput};
+use seimei_core::procfs;
 use seimei_core::tools::text;
-use seimei_core::util::as_text;
-use seimei_core::util::{chars, sh_quote, truthy};
+use seimei_core::util::{as_text, chars, sh_quote, truthy};
 
 /// seimei's own config for the inner niri. repeat-rate 0: a virtual keyboard's keys must not repeat.
 const CONFIG: &str = r#"// seimei's agent display: written by seimei on every start.
@@ -89,21 +89,6 @@ pub struct Agent {
     starting: tokio::sync::Mutex<()>,
 }
 
-/// pid's command line, its arguments joined by spaces.
-fn cmdline(ctx: &Ctx, pid: &str) -> String {
-    let raw = std::fs::read(ctx.proc.join(pid).join("cmdline")).unwrap_or_default();
-    String::from_utf8_lossy(&raw).replace('\0', " ")
-}
-
-/// NUL-separated arguments from `/proc/<pid>/cmdline`.
-fn cmdline_args(ctx: &Ctx, pid: &str) -> Vec<String> {
-    let raw = std::fs::read(ctx.proc.join(pid).join("cmdline")).unwrap_or_default();
-    if raw.is_empty() {
-        return vec![];
-    }
-    raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
-}
-
 /// Whether argv passes `profile` as a `--profile` or `-profile` argument.
 fn uses_profile(args: &[String], profile: &str) -> bool {
     if profile.is_empty() {
@@ -125,134 +110,23 @@ fn uses_profile(args: &[String], profile: &str) -> bool {
     false
 }
 
-/// Parent pid, process state letter and start-time tick from `/proc/<pid>/stat`.
-fn proc_stat(ctx: &Ctx, pid: i64) -> Option<(i64, char, u64)> {
-    let stat = std::fs::read_to_string(ctx.proc.join(pid.to_string()).join("stat")).ok()?;
-    let rest = stat.rsplit_once(')')?.1;
-    let mut fields = rest.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let ppid = fields.next()?.parse::<i64>().ok()?;
-    let start = fields.nth(17)?.parse::<u64>().ok()?;
-    Some((ppid, state, start))
-}
-
-/// Whether `pid` is still the same living (non-zombie) process recorded with `start`.
-fn still_alive(ctx: &Ctx, pid: i64, start: u64) -> bool {
-    proc_stat(ctx, pid).is_some_and(|(_, st, s)| s == start && st != 'Z' && st != 'X')
-}
-
 /// Processes started with the agent browser's `--profile <profile>` argument.
 fn profile_pids(ctx: &Ctx, profile: &Path) -> Vec<i64> {
     let target = profile.display().to_string();
     let self_pid = i64::from(std::process::id());
-    let mut out = vec![];
-    for e in std::fs::read_dir(&ctx.proc).into_iter().flatten().flatten() {
-        let Some(name) = e.file_name().to_str().map(String::from) else { continue };
-        let Ok(pid) = name.parse::<i64>() else { continue };
-        if pid <= 1 || pid == self_pid {
-            continue;
-        }
-        if uses_profile(&cmdline_args(ctx, &name), &target) {
-            out.push(pid);
-        }
-    }
-    out
-}
-
-/// Expand `roots` with all of their living descendants in `ctx.proc`, returning `(pid, start_time)` pairs.
-fn with_descendants(ctx: &Ctx, roots: &[i64]) -> Vec<(i64, u64)> {
-    let self_pid = i64::from(std::process::id());
-    let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
-    let mut starts: HashMap<i64, u64> = HashMap::new();
-    for e in std::fs::read_dir(&ctx.proc).into_iter().flatten().flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else { continue };
-        if pid <= 1 || pid == self_pid {
-            continue;
-        }
-        if let Some((ppid, st, start)) = proc_stat(ctx, pid)
-            && st != 'Z'
-            && st != 'X'
-        {
-            starts.insert(pid, start);
-            children.entry(ppid).or_default().push(pid);
-        }
-    }
-    let mut seen = HashSet::new();
-    let mut stack: Vec<i64> = roots.iter().copied().filter(|&p| p > 1 && p != self_pid).collect();
-    let mut out = vec![];
-    while let Some(pid) = stack.pop() {
-        if !seen.insert(pid) {
-            continue;
-        }
-        if let Some(&start) = starts.get(&pid) {
-            out.push((pid, start));
-            if let Some(kids) = children.get(&pid) {
-                stack.extend(kids.iter().copied());
-            }
-        }
-    }
-    out
-}
-
-/// Send SIGTERM to surviving tracked processes, wait up to `term_grace`, then SIGKILL any stubborn survivors.
-fn terminate_pids(
-    ctx: &Ctx,
-    initial: &[(i64, u64)],
-    rescan: impl Fn() -> Vec<(i64, u64)>,
-    term_grace: Duration,
-    kill_wait: Duration,
-) {
-    let mut tracked: HashMap<i64, u64> = initial.iter().copied().collect();
-    tracked.extend(rescan());
-    let living = |map: &HashMap<i64, u64>| -> Vec<(i64, u64)> {
-        map.iter().filter(|&(&p, &s)| still_alive(ctx, p, s)).map(|(&p, &s)| (p, s)).collect()
-    };
-    let alive = living(&tracked);
-    if alive.is_empty() {
-        return;
-    }
-    for (pid, _) in &alive {
-        // SAFETY: kill only sends a signal to a verified process belonging to the agent display.
-        unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
-    }
-    let deadline = Instant::now() + term_grace;
-    while Instant::now() < deadline {
-        tracked.extend(rescan());
-        if living(&tracked).is_empty() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    tracked.extend(rescan());
-    let stubborn = living(&tracked);
-    if stubborn.is_empty() {
-        return;
-    }
-    for (pid, _) in &stubborn {
-        // SAFETY: kill only sends a signal to an agent-display process that did not exit on SIGTERM.
-        unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
-    }
-    let kill_deadline = Instant::now() + kill_wait;
-    while Instant::now() < kill_deadline {
-        if living(&tracked).is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    procfs::pids_in(&ctx.proc)
+        .into_iter()
+        .filter(|&pid| pid > 1 && pid != self_pid && uses_profile(&procfs::cmdline_in(&ctx.proc, pid), &target))
+        .collect()
 }
 
 /// The agent display's processes: its compositor and every app started in it, found by the variable they inherited.
 fn members(ctx: &Ctx, up: &Up) -> Vec<i64> {
-    let mark = &up.mark;
+    let mark = up.mark.as_bytes();
     let self_pid = i64::from(std::process::id());
     let mut out = vec![up.pid];
-    for e in std::fs::read_dir(&ctx.proc).into_iter().flatten().flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else { continue };
-        if pid <= 1 || pid == up.pid || pid == self_pid {
-            continue;
-        }
-        let env = std::fs::read(e.path().join("environ")).unwrap_or_default();
-        if env.split(|b| *b == 0).any(|v| v == mark.as_bytes()) {
+    for pid in procfs::pids_in(&ctx.proc) {
+        if pid > 1 && pid != up.pid && pid != self_pid && procfs::env_has_in(&ctx.proc, pid, mark) {
             out.push(pid);
         }
     }
@@ -261,7 +135,7 @@ fn members(ctx: &Ctx, up: &Up) -> Vec<i64> {
 
 /// The memory the agent display and its apps use (proportional set size), in MB.
 pub fn memory(ctx: &Ctx, up: &Up) -> i64 {
-    let kb: i64 = with_descendants(ctx, &members(ctx, up))
+    let kb: i64 = procfs::descendants_in(&ctx.proc, &members(ctx, up))
         .iter()
         .filter_map(|(p, _)| std::fs::read_to_string(ctx.proc.join(format!("{p}/smaps_rollup"))).ok())
         .filter_map(|s| s.lines().find(|l| l.starts_with("Pss:"))?.split_whitespace().nth(1)?.parse::<i64>().ok())
@@ -305,13 +179,14 @@ impl Agent {
         for sock in newest(&self.ctx.run, "niri.", ".sock") {
             let name = sock.file_name()?.to_str()?.to_string();
             let mut parts = name.trim_end_matches(".sock").rsplitn(2, '.');
-            let (Some(pid), Some(_)) = (parts.next(), parts.next()) else { continue };
-            if !cmdline(&self.ctx, pid).contains(&conf) || !listening(&sock) {
+            let (Some(pid_str), Some(_)) = (parts.next(), parts.next()) else { continue };
+            let Ok(pid) = pid_str.parse::<i64>() else { continue };
+            if !procfs::cmdline_text_in(&self.ctx.proc, pid).contains(&conf) || !listening(&sock) {
                 continue;
             }
             return Some(Up {
                 b: Arc::new(Niri::pinned(self.ctx.clone(), sock.clone())),
-                pid: pid.parse().ok()?,
+                pid,
                 mark: format!("NIRI_SOCKET={}", sock.display()),
                 nested: true,
             });
@@ -322,8 +197,9 @@ impl Agent {
     /// The headless KWin or GNOME Shell: its pid and private bus as start_headless wrote them.
     fn find_headless(&self) -> Option<Up> {
         let text = std::fs::read_to_string(self.dir.join("headless")).ok()?;
-        let (pid, bus) = text.trim().split_once(' ')?;
-        let line = cmdline(&self.ctx, pid);
+        let (pid_str, bus) = text.trim().split_once(' ')?;
+        let pid: i64 = pid_str.parse().ok()?;
+        let line = procfs::cmdline_text_in(&self.ctx.proc, pid);
         let desk = if line.contains("kwin_wayland") {
             "KDE"
         } else if line.contains("gnome-shell") {
@@ -350,7 +226,7 @@ impl Agent {
         } else {
             Arc::new(Gnome::pinned(self.ctx.clone(), env))
         };
-        Some(Up { b, pid: pid.parse().ok()?, mark: format!("WAYLAND_DISPLAY={HEADLESS}"), nested: false })
+        Some(Up { b, pid, mark: format!("WAYLAND_DISPLAY={HEADLESS}"), nested: false })
     }
 
     /// The agent display when it runs (also one a previous seimei started).
@@ -389,7 +265,7 @@ impl Agent {
         if let Some(u) = up {
             roots.extend(members(&self.ctx, u));
         }
-        with_descendants(&self.ctx, &roots)
+        procfs::descendants_in(&self.ctx.proc, &roots)
     }
 
     /// Any running agent browser processes and their descendants.
@@ -398,7 +274,7 @@ impl Agent {
         if roots.is_empty() {
             return vec![];
         }
-        with_descendants(&self.ctx, &roots)
+        procfs::descendants_in(&self.ctx.proc, &roots)
     }
 
     /// Whether it ran unused for longer than the idle limit.
@@ -531,8 +407,8 @@ impl Agent {
             if orphans.is_empty() {
                 return "The agent display is not running.".into();
             }
-            terminate_pids(
-                &self.ctx,
+            procfs::terminate_tree_in(
+                &self.ctx.proc,
                 &orphans,
                 || self.orphan_browser_pids(),
                 Duration::from_secs(2),
@@ -544,21 +420,20 @@ impl Agent {
         if up.nested {
             let _ = up.b.action(&["quit".into(), "--skip-confirmation".into()]);
         } else {
-            // SAFETY: kill only sends a signal, to the headless compositor; its bus ends with it.
-            unsafe { libc::kill(up.pid as i32, libc::SIGTERM) };
+            procfs::kill_pid(up.pid, libc::SIGTERM);
             let _ = std::fs::remove_file(self.dir.join("headless"));
         }
         // Apps usually exit once their compositor closes; wait briefly before escalating to SIGTERM -> SIGKILL.
         for _ in 0..30 {
             tracked.extend(self.collect_pids(Some(&up)));
-            if !tracked.iter().any(|(&p, &s)| still_alive(&self.ctx, p, s)) {
+            if !tracked.iter().any(|(&p, &s)| procfs::alive_with_start_in(&self.ctx.proc, p, s)) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         let initial: Vec<(i64, u64)> = tracked.into_iter().collect();
-        terminate_pids(
-            &self.ctx,
+        procfs::terminate_tree_in(
+            &self.ctx.proc,
             &initial,
             || self.collect_pids(Some(&up)),
             Duration::from_secs(2),
@@ -590,7 +465,7 @@ impl Agent {
         members(&self.ctx, up)
             .into_iter()
             .skip(1)
-            .find(|p| uses_profile(&cmdline_args(&self.ctx, &p.to_string()), &target))
+            .find(|&p| uses_profile(&procfs::cmdline_in(&self.ctx.proc, p), &target))
     }
 
     /// Start the agent browser in the agent display unless it runs: a logged-out Firefox profile of its own with the seimei extension, whose host connects to sock.
@@ -601,8 +476,8 @@ impl Agent {
         // Reap any orphaned browser left from an earlier display so it does not hold the profile lock.
         let orphans = self.orphan_browser_pids();
         if !orphans.is_empty() {
-            terminate_pids(
-                &self.ctx,
+            procfs::terminate_tree_in(
+                &self.ctx.proc,
                 &orphans,
                 || self.orphan_browser_pids(),
                 Duration::from_secs(2),
@@ -945,12 +820,12 @@ mod tests {
     fn proc_stat_reads_current_process() {
         let ctx = Ctx { run: PathBuf::from("/tmp"), proc: PathBuf::from("/proc"), home: PathBuf::from("/tmp") };
         let pid = i64::from(std::process::id());
-        let (ppid, state, start) = proc_stat(&ctx, pid).expect("current proc stat");
-        assert!(ppid > 0);
-        assert!(state != 'Z' && state != 'X');
-        assert!(start > 0);
-        assert!(still_alive(&ctx, pid, start));
-        assert!(!still_alive(&ctx, pid, start.wrapping_add(1)));
+        let st = procfs::stat_in(&ctx.proc, pid).expect("current proc stat");
+        assert!(st.ppid > 0);
+        assert!(st.state != 'Z' && st.state != 'X');
+        assert!(st.start > 0);
+        assert!(procfs::alive_with_start_in(&ctx.proc, pid, st.start));
+        assert!(!procfs::alive_with_start_in(&ctx.proc, pid, st.start.wrapping_add(1)));
     }
 
     #[test]
@@ -985,9 +860,9 @@ mod tests {
         let mut line = String::new();
         BufReader::new(fake.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
         let child_pid: i64 = line.trim().parse().expect("child pid");
-        let child_start = proc_stat(&ctx, child_pid).expect("child running").2;
+        let child_start = procfs::stat_in(&ctx.proc, child_pid).expect("child running").start;
         let fake_pid = i64::from(fake.0.id());
-        let fake_start = proc_stat(&ctx, fake_pid).expect("fake running").2;
+        let fake_start = procfs::stat_in(&ctx.proc, fake_pid).expect("fake running").start;
 
         // Spawn a decoy process with a different profile (representing the user's own browser).
         let mut decoy = Guard(
@@ -999,14 +874,14 @@ mod tests {
                 .unwrap(),
         );
         let decoy_pid = i64::from(decoy.0.id());
-        let decoy_start = proc_stat(&ctx, decoy_pid).expect("decoy running").2;
+        let decoy_start = procfs::stat_in(&ctx.proc, decoy_pid).expect("decoy running").start;
 
         // Stopping must reap both the SIGTERM-ignoring browser and its child, leaving the decoy intact.
         let msg = agent.stop();
         assert_eq!(msg, "Stopped orphaned agent browser processes.");
-        assert!(!still_alive(&ctx, fake_pid, fake_start), "agent browser survived stop");
-        assert!(!still_alive(&ctx, child_pid, child_start), "agent browser child survived stop");
-        assert!(still_alive(&ctx, decoy_pid, decoy_start), "decoy browser was killed");
+        assert!(!procfs::alive_with_start_in(&ctx.proc, fake_pid, fake_start), "agent browser survived stop");
+        assert!(!procfs::alive_with_start_in(&ctx.proc, child_pid, child_start), "agent browser child survived stop");
+        assert!(procfs::alive_with_start_in(&ctx.proc, decoy_pid, decoy_start), "decoy browser was killed");
 
         // Second stop sees nothing left to reap.
         assert_eq!(agent.stop(), "The agent display is not running.");

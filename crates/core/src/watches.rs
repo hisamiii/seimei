@@ -19,7 +19,8 @@ use crate::boot::{BOOT_ID, boot_id};
 use crate::events::EventLog;
 use crate::plugins::Plugins;
 use crate::push::Push;
-use crate::util::{as_text, chars, hex, local_time, now, random_bytes, read_json, save_json, stat_field};
+use crate::procfs;
+use crate::util::{as_text, chars, hex, local_time, now, random_bytes, read_json, save_json};
 
 pub const TRIGGERS: [(&str, &str); 11] = [
     ("shikigami_done", "a shikigami (target: its name, or * for any) finishes its task"),
@@ -411,7 +412,7 @@ impl Watches {
         });
         Ok(serde_json::Map::from_iter([
             ("pid".into(), json!(pid)),
-            ("start".into(), json!(stat_field(pid.into(), 19))),
+            ("start".into(), json!(procfs::stat(pid.into()).map(|s| s.start.to_string()))),
             ("boot".into(), json!(boot_id(Path::new(BOOT_ID)))),
             ("out".into(), json!(out)),
             ("exit".into(), json!(exit)),
@@ -426,7 +427,7 @@ impl Watches {
         let pid = r["pid"].as_i64().unwrap_or(0);
         pid > 0
             && r["boot"].as_str() == Some(boot.as_str())
-            && stat_field(pid, 19).is_some_and(|s| r["start"].as_str() == Some(&s))
+            && procfs::stat(pid).is_some_and(|s| r["start"].as_str() == Some(s.start.to_string().as_str()))
     }
 
     /// Takes a rule out if it is still there; false when another check took it first.

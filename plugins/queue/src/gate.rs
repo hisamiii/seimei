@@ -45,12 +45,11 @@ pub fn proc_cgroup(pid: i32) -> String {
 }
 
 fn comm(pid: i32) -> String {
-    std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string()
+    seimei_core::procfs::comm(pid.into())
 }
 
 fn cmdline(pid: i32) -> String {
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    String::from_utf8_lossy(&raw).replace('\0', " ").trim().chars().take(200).collect()
+    seimei_core::procfs::cmdline_text(pid.into()).chars().take(200).collect()
 }
 
 /// The agent's queue name from its cgroup: .../queue.slice/queue-<name>.slice/run-<pid>.scope.

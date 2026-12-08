@@ -267,9 +267,7 @@ struct CacheFileRef<'a> {
     files: &'a HashMap<PathBuf, Entry>,
 }
 
-fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    memchr::memmem::find(hay, needle).is_some()
-}
+use crate::util::has_bytes;
 
 fn load_cache(path: &Path) -> Option<CacheFile> {
     let file = File::open(path).ok()?;

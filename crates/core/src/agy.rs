@@ -1860,9 +1860,7 @@ struct CursorLine<'a> {
     cache_read_tokens: Option<i64>,
 }
 
-fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
+use crate::util::has_bytes;
 
 impl TranscriptCursor {
     fn ingest_line(&mut self, line: &[u8]) {

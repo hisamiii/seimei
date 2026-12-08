@@ -190,38 +190,19 @@ struct Grant {
 #[derive(Clone)]
 struct Root {
     pid: u32,
-    start: Option<String>,
+    start: Option<u64>,
 }
 
 impl Root {
     fn of(pid: u32) -> Root {
-        Root { pid, start: start_time(pid) }
+        Root { pid, start: crate::procfs::stat(pid.into()).map(|s| s.start) }
     }
 
     /// Whether pid is this process, still running, or runs under it.
     fn holds(&self, pid: u32) -> bool {
-        self.start.is_some() && start_time(self.pid) == self.start && descends(pid, self.pid)
+        self.start.is_some_and(|s| crate::procfs::alive_with_start(self.pid.into(), s))
+            && crate::procfs::descends_from(pid.into(), self.pid.into())
     }
-}
-
-/// A process's start time, field 22 of /proc/<pid>/stat.
-fn start_time(pid: u32) -> Option<String> {
-    crate::util::stat_field(pid.into(), 19)
-}
-
-/// Whether pid is root or runs under it.
-fn descends(pid: u32, root: u32) -> bool {
-    let mut p = pid;
-    for _ in 0..64 {
-        if p == root {
-            return true;
-        }
-        match crate::util::stat_field(p.into(), 1).and_then(|v| v.parse().ok()) {
-            Some(parent) if parent > 1 => p = parent,
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// A built-in's tools inside seimei, for the session a token names: its cards go to the user.
@@ -1149,7 +1130,7 @@ mod tests {
         let me = std::process::id();
         assert!(Root::of(me).holds(me));
         // The same pid, started at another time: a process that got the pid again.
-        let reused = Root { pid: me, start: Some("1".into()) };
+        let reused = Root { pid: me, start: Some(1) };
         assert!(!reused.holds(me));
         assert!(!Root::of(u32::MAX).holds(me));
     }

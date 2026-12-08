@@ -17,13 +17,12 @@ use crate::aliases::Aliases;
 use crate::dsh_web;
 use crate::events::EventLog;
 use crate::paths::home;
+use crate::procfs::{self, children};
 use crate::terminal;
 use crate::transcripts::{
     self, brief, input_of, project_of, prompt_text, rows_from, rows_since, summary, text_of, time_of, tool_results,
 };
-use crate::util::{
-    as_text, chars, children, data_dir, mtime, now, read_json, read_tail, save_json, sha256_hex, stat_field,
-};
+use crate::util::{as_text, chars, data_dir, mtime, now, read_json, read_tail, save_json, sha256_hex};
 use crate::vibe;
 use crate::workers::harness::{self, transcript, waiting_text};
 use crate::workers::{Agent, Pool};
@@ -265,15 +264,10 @@ pub(crate) fn scan_proc_fds<T>(
     cmd: impl Fn(&[String]) -> bool,
     mut inspect: impl FnMut(i64, Vec<PathBuf>, &mut Vec<T>),
 ) -> Vec<T> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
     let mut out = vec![];
-    for pid in dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok()) {
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
-        if raw.is_empty() {
-            continue;
-        }
-        let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-        if !cmd(&args) {
+    for pid in procfs::pids() {
+        let args = procfs::cmdline(pid);
+        if args.is_empty() || !cmd(&args) {
             continue;
         }
         let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
@@ -418,7 +412,7 @@ async fn serve_inbox(listener: tokio::net::UnixListener, slot: Arc<Mutex<Live>>,
 
 /// The pid runs and is the same process (pids get reused).
 pub fn alive(rec: &Value) -> bool {
-    let Some(start) = rec["pid"].as_i64().and_then(|pid| stat_field(pid, 19)) else { return false };
+    let Some(start) = rec["pid"].as_i64().and_then(procfs::stat).map(|s| s.start.to_string()) else { return false };
     // A procStart that is there but null matches no process.
     rec.get("procStart").is_none_or(|v| !v.is_null() && as_text(v) == start)
 }
@@ -995,7 +989,7 @@ pub fn outside_row(s: &Live, project: Value) -> Value {
     let stoppable = source_for(s).is_some_and(|src| src.can_stop(s));
     // The real process behind the key in `pid`, with its start time: what adopt signals and checks for pid reuse.
     let holder = source_for(s).and_then(|src| src.holder_pid(s));
-    let start = holder.and_then(|p| stat_field(p, 19));
+    let start = holder.and_then(procfs::stat).map(|s| s.start.to_string());
     json!({"pid": s.pid, "name": s.name, "session_id": s.session_id, "status": status, "waiting_for": waiting,
         "waiting_text": waiting_text, "since": s.since, "active": s.active, "cwd": s.cwd, "kind": s.kind,
         "question": !ask.is_null(), "ask": if ask.is_null() { Value::Null } else { first },

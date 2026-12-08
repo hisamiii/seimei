@@ -357,14 +357,12 @@ pub fn listening(path: &Path) -> bool {
 /// Its start environment names a display or a wlroots backend; the user's own compositor has neither.
 pub fn nested(ctx: &Ctx, sock: &Path) -> bool {
     let name = sock.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let Some(pid) = name.strip_suffix(".sock").and_then(|n| n.rsplit('.').next()).filter(|p| p.parse::<u32>().is_ok())
+    let Some(pid) = name.strip_suffix(".sock").and_then(|n| n.rsplit('.').next()).and_then(|p| p.parse::<i64>().ok())
     else {
         return false;
     };
-    let environ = std::fs::read(ctx.proc.join(pid).join("environ")).unwrap_or_default();
-    environ.split(|b| *b == 0).any(|v| {
-        [&b"WAYLAND_DISPLAY="[..], b"DISPLAY=", b"WLR_BACKENDS="].iter().any(|k| v.starts_with(k) && v.len() > k.len())
-    })
+    let Some(env) = seimei_core::procfs::environ_in(&ctx.proc, pid) else { return false };
+    ["WAYLAND_DISPLAY", "DISPLAY", "WLR_BACKENDS"].iter().any(|k| env.get(*k).is_some_and(|v| !v.is_empty()))
 }
 
 /// The user's compositor socket among prefix*suffix in the runtime dir: the newest listening one that is not nested (seimei's own displays or a test instance), else the newest listening one.
@@ -464,17 +462,9 @@ fn desktop_env(ctx: &Ctx, desk: &str) -> Option<Env> {
     if let Some(e) = pick(&|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
         return Some(e);
     }
-    for p in std::fs::read_dir(&ctx.proc).ok()?.flatten() {
-        if !p.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(p.path().join("environ")) else { continue };
-        let vars: std::collections::HashMap<&[u8], &[u8]> = raw
-            .split(|b| *b == 0)
-            .filter_map(|kv| kv.iter().position(|b| *b == b'=').map(|i| (&kv[..i], &kv[i + 1..])))
-            .collect();
-        let get =
-            |k: &str| vars.get(k.as_bytes()).filter(|v| !v.is_empty()).map(|v| String::from_utf8_lossy(v).into_owned());
+    for pid in seimei_core::procfs::pids_in(&ctx.proc) {
+        let Some(vars) = seimei_core::procfs::environ_in(&ctx.proc, pid) else { continue };
+        let get = |k: &str| vars.get(k).filter(|v| !v.is_empty()).cloned();
         if let Some(e) = pick(&get) {
             return Some(e);
         }

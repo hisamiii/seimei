@@ -169,23 +169,21 @@ pub fn relayed(text: &str) -> Option<String> {
 /// The session a background job's process continues: Claude Code starts a session it moves to the background as
 /// `--fork-session --resume <that session's transcript>`. A job it respawns resumes its own session instead, and says nothing.
 pub fn forked_from(pid: i64) -> Option<String> {
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-    fork_origin(&args)
+    let args = crate::procfs::cmdline(pid);
+    (!args.is_empty()).then(|| fork_origin(&args)).flatten()
 }
 
 /// Terminals running `claude attach <job>`: each shows a background job, and the user can switch it to another.
 /// They keep no record in the session registry.
 pub fn attach_clients() -> Vec<i64> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-    let pids = dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok());
-    pids.filter(|pid| {
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
-        let mut args = raw.split(|b| *b == 0);
-        let exe = args.next().unwrap_or_default();
-        (exe.ends_with(b"/claude") || exe == b"claude") && args.next() == Some(b"attach")
-    })
-    .collect()
+    crate::procfs::pids()
+        .into_iter()
+        .filter(|&pid| {
+            let args = crate::procfs::cmdline(pid);
+            let exe = args.first().map(String::as_str).unwrap_or("");
+            (exe.ends_with("/claude") || exe == "claude") && args.get(1).map(String::as_str) == Some("attach")
+        })
+        .collect()
 }
 
 /// The resumed session of a forking command line: an id or a transcript's path.

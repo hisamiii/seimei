@@ -116,9 +116,7 @@ pub fn names(state: &Path) -> HashMap<String, String> {
     }
     out.insert("seimei".into(), "seimei (you)".into());
     for s in sessions::live(&Own::new()) {
-        let env = std::fs::read(format!("/proc/{}/environ", s.pid)).unwrap_or_default();
-        let q = env.split(|b| *b == 0).find_map(|e| e.strip_prefix(b"CLAUDE_QUEUE="));
-        if let Some(q) = q.map(|q| String::from_utf8_lossy(q).into_owned()) {
+        if let Some(q) = seimei_core::procfs::env_var(s.pid, "CLAUDE_QUEUE") {
             out.entry(q).or_insert(format!("session \"{}\"", s.name));
         }
     }

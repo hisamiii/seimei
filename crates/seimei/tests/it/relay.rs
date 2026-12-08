@@ -45,7 +45,7 @@ fn the_server_writes_to_a_sessions_inbox() {
     // The user's session: a live process with a registry record and its inbox.
     let mut proc = Command::new("sleep").arg("60").env_clear().stdin(Stdio::null()).spawn().unwrap();
     let pid = proc.id();
-    let start = seimei_core::util::stat_field(pid.into(), 19).unwrap();
+    let start = seimei_core::procfs::stat(pid.into()).unwrap().start.to_string();
     let socks = srv.home.join("run/cc-socks");
     std::fs::create_dir_all(&socks).unwrap();
     let sock = socks.join(format!("{pid}.sock"));

@@ -1167,9 +1167,7 @@ impl Cost {
     }
 }
 
-fn has(line: &[u8], what: &[u8]) -> bool {
-    memchr::memmem::find(line, what).is_some()
-}
+use crate::util::has_bytes as has;
 
 impl Scan {
     fn intern(&mut self, s: &str) -> Arc<str> {

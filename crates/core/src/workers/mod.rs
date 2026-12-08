@@ -2357,9 +2357,9 @@ impl Pool {
             found = rows
                 .iter()
                 .find(|s| s.pid == p || sessions::source_for(s).and_then(|src| src.holder_pid(s)) == Some(p));
-            match crate::util::stat_field(p, 1).and_then(|v| v.parse().ok()) {
+            match crate::procfs::stat(p) {
                 _ if found.is_some() => break,
-                Some(parent) if parent > 1 => p = parent,
+                Some(s) if s.ppid > 1 => p = s.ppid,
                 _ => break,
             }
         }
