@@ -42,14 +42,14 @@ The dictation path stays: MAI-Transcribe-2 through `/api/asr`'s code, with the s
 - **Far voices** open no turn. The call learns the user's level from the turns it sends. A turn's level is the 80th percentile of its voice frames, and the user's is the quietest of their last 5 turns. So a watch at rest, 10 to 15 dB quieter than the phone, still counts once it spoke.
 - **The gate.** Voice must reach the user's level less `near_db`, 15 dB, and never less than `floor_db`, -60 dBFS. A clause quieter than that is dropped unheard, and the log says so.
 - **Fillers alone** make no turn: "Mm. Um." goes nowhere.
-- **A clause without a pause** goes to MAI as a window at 1.2 s, then every 2 s. A window's text feeds pre-think only, so its lookups start before the user stops.
+- **A clause without a pause** goes to MAI at 1.2 s, then every 2 s. A window feeds pre-think only, so lookups start early.
 - **While seimei speaks**, the server keeps only the last 500 ms of the microphone, since it may be seimei's echo. A `barge` from the client turns that pre-roll into the start of a turn.
 
 A minute of speech makes 15 to 30 clause requests, plus the windows. MAI costs $0.11 per hour of audio, so about $0.17 per hour of speech with pre-roll and windows.
 
 ## Pre-think
 
-On each new clause or window, a fast model reads the words so far, at most once every 2 s. It returns the lookups to run as JSON.
+On each new clause or window, a fast model reads the words so far (at most every 2 s). It returns the lookups to run as JSON.
 
 ```json
 {"lookups": [{"tool": "board", "query": "voice"}]}
@@ -121,7 +121,7 @@ A voice designed or cloned in the user's HeyGen account speaks on HeyGen's own A
   - the `Retry-After` time after a 429;
   - 30 s after a timeout, a 5xx or a dropped link. No first audio in 2 s counts as a timeout.
 - **The log.** Each fallback logs `voice: heygen:` with HeyGen's answer, and each turn's `direct turn:` line says who spoke the first sound.
-- **The models.** `heygen-voice-1-turbo` needs credit in the account's wallet. `heygen-voice-1-turbo-free` costs nothing until 2026-11-30, with 30 requests a minute and capacity shared by all its users.
+- **The models.** `heygen-voice-1-turbo` uses credit from the account's wallet. `heygen-voice-1-turbo-free` has rate limits and shared capacity.
 
 ## Languages
 
@@ -129,7 +129,7 @@ A call takes English and the `additional_languages` of `[voice]`, such as Russia
 
 - **Speech recognition.** MAI takes one language hint, and transcribes the other language under it too. The call's hint is `[asr] language` at first, then the language of the user's last turn. Detection without a hint did worse on short Russian: "okay, do it" came back half in Latin letters. The word list does not hurt Russian.
 - **The message.** A turn mostly in Cyrillic is Russian, or the Cyrillic language of `additional_languages`. The `[voice call]` message then says which language the user spoke, so the dispatcher answers in it.
-- **The voice.** HeyGen detects the language of each piece, and voice a speaks Russian. The splitter cuts Cyrillic sentences as it cuts English.
+- **The voice.** HeyGen detects the language of each piece, and the voice speaks Russian too. The splitter cuts Cyrillic sentences as it cuts English.
 
 ## Speed
 
@@ -192,7 +192,7 @@ The key and `zdr` come from `[asr]`, so direct mode needs dictation set up.
 
 Most risks are about speed and about services outside seimei.
 
-- **Speech recognition sets the stops.** MAI may end a fragment with a full stop, and the turn then ends at 400 ms. Speech after it goes on from that message, so the answer is still one.
+- **Speech recognition sets the stops.** MAI may end a fragment with a full stop, ending the turn at 400 ms. Later speech continues that message, keeping one answer.
 - **The dispatcher may be busy.** A voice message during another turn folds into it, and the answer waits for that turn's next step.
 - **The dispatcher's speed is the floor.** Its 2 to 4 s to the first word set the answer's time.
 - **OpenRouter's routing.** Pre-think needs Mistral and speech needs HeyGen on OpenRouter, or HeyGen's own API. If either goes, voice goes with it.

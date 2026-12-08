@@ -71,7 +71,7 @@ Only terms go out, never chat text. Terms can still name people and clients, so 
 
 Tap the mic to record, the square to stop, and x to drop the recording. The text lands at the cursor and is marked for 2 s.
 
-The clients send the speech phrase by phrase, as the laptop's dictate tool does. A pause ends a phrase, and that phrase goes to `/api/asr` while you go on talking. At the square only the last phrase is left to wait for.
+The clients send the speech phrase by phrase, as a local dictate tool does. A pause ends a phrase, and that phrase goes to `/api/asr` while you go on talking. At the square only the last phrase is left to wait for.
 
 - A phrase ends at a 400 ms pause or after 15 seconds. It goes out 250 ms into the pause, and is dropped if you go on talking.
 - Voice is the level over 100 ms, 8 dB above the room's noise floor (the 5th percentile of the last 10 s). A phrase keeps 500 ms from before it starts, and one with under 300 ms of voice is dropped.

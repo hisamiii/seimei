@@ -1,6 +1,6 @@
 # Architecture
 
-seimei is one Rust binary that runs a permanent Claude Code session, the dispatcher, with worker sessions, the shikigami, next to it. The web page and the Android app reach it over HTTPS in front of its port on 127.0.0.1, see [reach.md](reach.md).
+seimei is one Rust binary that runs a permanent agent session, the dispatcher, with worker sessions, the shikigami, next to it. The web page, the Android phone app and the Wear OS app reach it over HTTPS in front of 127.0.0.1, see [reach.md](reach.md).
 
 ```
 phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
@@ -41,7 +41,7 @@ seimei runs three kinds of session: the dispatcher, the shikigami and the user's
   - A summon with `worktree` (a branch name) gives the shikigami a git worktree of its own, so two writers never share a checkout. seimei makes it in `worktrees/<id>-<name>` in the state folder, from the HEAD of the checkout that holds its folder. A branch that exists is checked out as it is, never reset. The shikigami works in the same subfolder there, and its record keeps the worktree's path, checkout and branch.
   - The dispatcher's archive tool archives a shikigami that ended, as the user's Archive action does. With `remove_worktree` it also runs `git worktree remove` on its worktree, and the branch stays. A worktree with changes not committed stays unless `force`.
 - **Side threads** are small chats for tangents, apart from the dispatcher's context. Each runs on its own Claude Code process with look-up tools only, named by its first reply. The user starts one from the top bar or from a message of seimei's, and sends seimei its summary as their own message. The dispatcher lists, reads, starts and messages them, and offers one under a reply. A thread archives itself after a day without activity and keeps its text. It can become a shikigami with its text as context, and is read-only from then on.
-- **The user's own sessions** come from Claude Code's registry in `~/.claude/sessions/*.json` and from the transcripts. The page lists them. A session's page shows its transcript, with the prompts queued mid-turn or relayed by seimei. The server looks at each transcript four times a second. After some compactions Claude Code logs a session's turns only in the API requests it keeps there, so the page reads those as well. When one grows, it tells the clients on the stream, and an open page reads on at once. A background task's end shows as a note. When Claude Code moves a terminal's session to a background job, the job's process is that session's one row. Its messages go there too. The link comes from the parked terminal's record or the job's command line, and seimei keeps it in `moved-sessions.json` once seen, since the terminal may close and a respawned job no longer says. The warm spare kept for the next job is no one's work and is left out. seimei's own sessions are left out by its records. Another seimei's are left out by their names, but only where the SDK drives them. A session in a terminal or a background job is the user's whatever its name. So one handed over lists like any other. Adopting one makes it a shikigami, and stopping, resuming or deleting one takes a card.
+- **The user's own sessions** come from Claude Code's registry in `~/.claude/sessions/*.json` and from the transcripts. The page lists them. A session's page shows its transcript, with the prompts queued mid-turn or relayed by seimei. The server looks at each transcript four times a second. After some compactions Claude Code logs turns only in its API request files, so the page reads those as well. When one grows, it tells the clients on the stream, and an open page reads on at once. A background task's end shows as a note. When Claude Code moves a terminal's session to a background job, the job's process is that session's one row. Its messages go there too. The link comes from the parked terminal's record or the job's command line. seimei keeps that link in `moved-sessions.json` once seen, since the terminal may close and a respawned job no longer says. The warm spare kept for the next job is no one's work and is left out. seimei's own sessions are left out by its records. Another seimei's are left out by their names, but only where the SDK drives them. A session in a terminal or a background job is the user's whatever its name. So one handed over lists like any other. Adopting one makes it a shikigami, and stopping, resuming or deleting one takes a card.
 
 **The user's dsh web sessions** list next to them, as kind "dsh". A session counts as running while a `dsh web` process holds its `session.lock`. seimei finds them in that process's open files, and the server's port by its listening socket. seimei reads and messages them through that server's own HTTP API, `POST /api/<namespace>/<method>`, and never touches dsh's session files. The dispatcher's sessions, session_peek, alias and session_message tools reach them.
 
@@ -118,7 +118,7 @@ A browser turns on notifications in Settings, under Notifications. The page subs
 
 ## Search
 
-Search, in the drawer, finds the messages in the chat, the side threads and the shikigami that hold every word of a query, in any case, newest first. It reads what was said: the user's and seimei's messages, voice turns, reports, notes and captions. Tool calls and their output stay out.
+Search, in the drawer, finds messages in the chat, side threads and shikigami matching every query word, newest first. It searches spoken and written text (messages, voice turns, reports, notes and captions) and skips tool calls.
 
 `GET /api/search?q=` scans the logs the server already holds in memory, so there is no index to keep in step. A page holds 50 hits, and `before=<t>`, the last hit's time, gives the next. Each hit is `{in, log, name, id, t, type, lane, parts}`, where `in` is `chat`, `thread` or `worker` and `parts` alternate plain and matched text around the first match.
 
@@ -128,7 +128,7 @@ A hit in the chat opens the chat at its message, loading earlier history until i
 
 A card holds a tool call until the user answers it on the phone or the web. Cards come from three sources.
 
-1. seimei's own tools and plugins. They cover adopting and handing over sessions, the secret card, and plugin actions such as closing a window or a tab the user opened, see [security.md](security.md). A secret card takes its value in a POST of its own, to `/api/approvals/<id>/secret`, so the value is never in an event.
+1. seimei's own tools and plugins. They cover adopting and handing over sessions, the secret card, and plugin actions such as closing a window or tab, see [security.md](security.md). A secret card takes its value in a POST of its own, to `/api/approvals/<id>/secret`, so the value is never in an event.
 2. Claude Code's permission prompts, `can_use_tool`, in every mode but bypass. They offer the terminal's choices: Allow, Always allow, Allow edits for this session, and Deny with a note.
 3. Plan cards, in plan mode: Go ahead or Keep planning.
 
@@ -148,15 +148,15 @@ seimei keeps its config in `~/.config/seimei/` and its state in `~/.local/share/
 | `~/.local/state/seimei/seimei.log` | the OpenRC service's log |
 | `$XDG_RUNTIME_DIR/seimei/browser.sock` | the browser connector's socket |
 
-The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. `secrets/` holds the secrets the user gave on cards (mode 600 files in a mode 700 folder) and `secrets.json` their labels, times and devices without values. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness's reading never replaces another's. Its top-level `windows`, which the watch reads, are the dispatcher's harness's. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
+The state folder holds events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds watch rules, and `boot.json` with `sessions-seen.json` track reboot recovery. `secrets/` holds secrets given on cards (mode 600 in a mode 700 folder). `secrets.json` keeps their labels, times and devices without values. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness never overwrites another's reading. Its top-level `windows`, which the watch reads, belong to the dispatcher's harness. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
 
 ## Themes
 
-A theme is one token file in `web/themes/`, built by `contrib/themes.py` from a small dark and light palette. Adding a theme is one entry in `contrib/themes.py`.
+Built-in themes live as token files in `web/themes/`, generated by `contrib/themes.py` from dark and light palettes. `crates/core/src/theme.rs` resolves server defaults, the pure-black `oled` preset, and custom `[theme]` overrides on top of those palettes.
 
-The page sets the tokens as CSS variables in `theme.js`. The app reads the same files as assets in `Theme.kt`.
+The server returns `[server] name` and `[theme]` on `/api/hello` so clients apply them before login. `web/theme-boot.js` avoids a theme flash on load, and `web/theme.js` sets CSS variables. The Android app reads the same token files in `Theme.kt` and adds a selectable OLED preset in its picker.
 
-Material You has no fixed colors. The app uses Android's wallpaper scheme and sends its seed to `/api/theme`. The page rebuilds the same M3 scheme from that seed with material-color-utilities, vendored as `mcu.js`. When no phone has sent a seed, the page uses one picked on the page. The server never reads its own wallpaper.
+Material You has no fixed colors. The app uses Android's wallpaper scheme and sends its seed to `/api/theme`. The page rebuilds the same M3 scheme from that seed with material-color-utilities, vendored as `mcu.js`. When no phone has sent a seed, the page uses `[theme] seed` or one picked on the page. The server never reads its own wallpaper.
 
 ## Dictation
 
@@ -218,7 +218,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `approvals.rs`: cards that wait for the user.
 - `secrets.rs`: the secret tool's card, the files it writes in `secrets/`, and the list and Delete in Settings.
 
-State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `cost.rs`, `metrics.rs`, `watches.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`.
+State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `brand.rs`, `theme.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `usage_cache.rs`, `cost.rs`, `metrics.rs`, `watches.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`. `cost.rs` and `usage_cache.rs` track spend and prompt-cache hit and invalidation rates with persistent disk caches across harnesses. They separate idle expiries, stale replicas and prompt shrinks across Claude Code, Antigravity CLI and Codex transcripts.
 
 Dictation, voice and plugins:
 
@@ -233,8 +233,8 @@ The binary, the server and the clients:
 
 - `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, and `adb.rs` the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
-- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
-- `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic.
+- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer, `theme-boot.js`, `theme.js` and `themepick.js` for themes. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
+- `android/`: `android/app` holds the Compose phone app, and `android/wear` holds the Wear OS watch app. `android/shared` holds the shared API, chat model, theme tokens, `Dictate.kt`, `Voice.kt`, and native WebRTC AEC3 echo canceller.
 
 ## Tests
 

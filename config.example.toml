@@ -5,13 +5,15 @@ port = 8417                         # --dev uses port + 1
 origin = "http://localhost:8417"    # where the app and the web reach seimei (a tunnel's https URL); also the passkey domain
 # name = "seimei"                   # user-facing name in the web UI, apps and notifications
 # web = false                       # no phone server: the plugins only
+# adb = 5590                        # port on 127.0.0.1 for the watch's adb relay (docs/watch-adb.md); 0 is off
 
 # Default theme and optional custom color overrides for the web UI and apps.
 # [theme]
 # name = "Custom"                   # display name in the theme picker when custom colors are set
-# preset = "catppuccin"             # catppuccin, rose-pine, gruvbox, nord or material-you
+# preset = "catppuccin"             # catppuccin, rose-pine, gruvbox, nord, material-you or oled
 # mode = "system"                   # system, light or dark
 # accent = "mauve"                  # Catppuccin accent name, or a #RGB/#RRGGBB hex color
+# primary = "#cba6f7"               # hex accent for both sides (#RGB or #RRGGBB)
 # seed = "#6750a4"                  # default Material You seed color (#RGB or #RRGGBB)
 #
 # [theme.dark]                      # optional dark-mode token overrides (#RGB or #RRGGBB)
@@ -29,7 +31,7 @@ origin = "http://localhost:8417"    # where the app and the web reach seimei (a 
 # effort = "high"                   # low, medium, high, xhigh or max; default: the CLI's settings
 cwd = "~"
 # compact_window = 400000           # tokens at which its context compacts; default: what the plan's model holds
-# harness = "acp:codex"             # what it runs on: claude (the default) or an [agents] entry
+# harness = "claude"                # claude (the default) or an [agents] entry, e.g. "acp:codex"
 
 # What your plan affords; `seimei setup` writes these for Max or Pro (the Max values shown).
 [models]
@@ -68,7 +70,6 @@ enabled = []
 # backend = "niri"     # niri, sway, hyprland, kde, gnome or x11 (any EWMH window manager); found from the session when left out
 #                      # kde and gnome are Plasma 6 and GNOME 45 or later on Wayland
 #                      # gnome needs seimei's GNOME Shell extension, which `seimei setup` installs (it loads at the next login)
-# shell = "fish"       # the shell a restored Claude session runs in; $SHELL when left out
 # agent_idle_minutes = 30   # niri, kde, gnome: the agent display stops after this long without an agent using it
 
 # [plugins.browser]
@@ -107,7 +108,7 @@ enabled = []
 # protocol = "codex"
 
 [asr]
-# Dictation (docs/asr.md): the app's and the page's mic, and dictate on the laptop through <state>/asr.sock.
+# Dictation (docs/asr.md): the app's and the page's mic, and a local dictate tool through <state>/asr.sock.
 # key_file = "~/.config/seimei/openrouter-key"   # an OpenRouter key; without one the mic is not shown
 # model = "microsoft/mai-transcribe-2"
 # fallback = "mistralai/voxtral-mini-transcribe-3-0"
@@ -120,7 +121,7 @@ enabled = []
 # chat = true                       # rare words of the open chat's last 20 messages, its agent and project
 # names = true                      # running shikigami, sessions, projects
 # board = true                      # rare words of open board items
-# window = true                     # the laptop's focused window and its repo
+# window = true                     # the server's focused window and its repo
 # draft = true                      # rare words of the composer's draft
 # auto = true                       # the nightly list of your own rare words
 
@@ -146,7 +147,7 @@ enabled = []
 # Direct mode (docs/voice-direct.md): the dispatcher answers. It uses dictation's OpenRouter key, [asr] key_file.
 # engine = "phonic"                 # "direct" for direct mode
 # heygen_voice = ""                 # a voice in your HeyGen account, spoken on HeyGen's own API; empty for OpenRouter only
-# heygen_model = "heygen-voice-1-turbo"   # "heygen-voice-1-turbo-free" costs nothing until 2026-11-30
+# heygen_model = "heygen-voice-1-turbo"   # HeyGen speech model
 # heygen_key_file = "~/.config/heygen/api_key"
 # tts_fallback = true               # tts_voice on OpenRouter speaks when HeyGen fails
 # end_finished_ms = 400             # silence that ends a turn whose words sound finished

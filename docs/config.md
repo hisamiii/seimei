@@ -1,6 +1,6 @@
 # Configuration
 
-seimei reads `~/.config/seimei/config.toml`, and every key is optional. `config.example.toml` lists every key with its default.
+seimei reads `~/.config/seimei/config.toml`, and every key is optional. `config.example.toml` is a commented template of the common keys.
 
 ## Keys
 
@@ -35,7 +35,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | `[sessions]` | `terminal` | see below | the terminal a session opens in for the user |
 | `[approvals]` | `dispatcher` | `default` | the dispatcher's permission mode |
 | | `shikigami` | `default` | the permission mode and ceiling for shikigami |
-| | `deny_paths` | `[]` | paths no agent may read or edit, besides seimei's own secrets |
+| | `deny_paths` | `[]` | extra paths no agent may read or edit |
 | `[plugins]` | `enabled` | `[]` | the plugins to load |
 | `[workers]` | `harness` | `claude` | default shikigami harness when summon names none |
 | `[agents.<name>]` | `command`, `args`, `env` | none | an ACP agent a shikigami can run on |
@@ -97,7 +97,7 @@ Notes on the keys:
 - Setting `model` on `[agents.<name>]` (or `[dispatcher] model`) calls ACP `session/set_model` on open. Setting `models` lets summon and tune pick among those model ids for shikigami on that agent.
 - `[workers] harness` sets the default shikigami harness when summon leaves `harness` unset.
 - `harness` takes the same values as summon's harness option. A Codex dispatcher is an `[agents.<name>]` entry with `protocol = "codex"`.
-- On an ACP agent or Codex, `[approvals] dispatcher` works as for an ACP shikigami: seimei applies the mode, and what is left becomes a card. The agent uses its own model and auto-compaction window, so `model` and `compact_window` apply to Claude Code only; idle and manual compaction work on Claude Code and Antigravity CLI.
+- On an ACP agent or Codex, `[approvals] dispatcher` works as for an ACP shikigami: seimei applies the mode, and what is left becomes a card. The agent uses its own auto-compaction window, so `compact_window` applies to Claude Code only. `model` sets `--model` on Claude Code, the thread model on Codex, or `session/set_model` on ACP. Idle and manual compaction work on Claude Code and Antigravity CLI.
 - A changed `harness` starts a fresh session on the next start, seeded with the last handoff and the After compaction block.
 - `model` takes opus, sonnet, haiku, fable or a full model id. seimei runs `fable` as `[models] fable`, since Claude Code's own alias may still name an older Fable.
 - Without `effort`, the dispatcher gets the effort from Claude Code's settings (`effortLevel` and `modelSettings`). `effort` applies to Claude Code only.

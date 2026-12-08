@@ -4,11 +4,11 @@ Install seimei from a signed release, or build it from source, then run `seimei 
 
 ## Requirements
 
-seimei needs Linux on x86_64 and a logged-in Claude Code 2.1 or later. The phone needs HTTPS in front of seimei.
+seimei needs Linux on x86_64 and a logged-in Claude Code 2.1 or later (or an ACP or Codex agent configured under `[agents]`). The phone needs HTTPS in front of seimei.
 
 - Claude Code is installed and logged in as the user seimei runs as: run `claude`, then `/login`. seimei drives that installation with its login and settings, so it needs no API key.
 - HTTPS in front of seimei lets the phone reach it. [reach.md](reach.md) has recipes for Tailscale and a Cloudflare tunnel. Without it, seimei works only in the server's own browser.
-- The phone app needs Android 11 or later. An iPhone uses the web page, added to the Home Screen for notifications.
+- The phone app needs Android 11 or later, and `android/wear` builds the companion Wear OS app. An iPhone uses the web page, added to the Home Screen for notifications.
 - Each plugin needs its own programs, such as a supported window manager, playerctl or the browser extension. See [plugins.md](plugins.md).
 - A build from source needs Rust 1.86 or later (edition 2024) and a C compiler. openssl is vendored.
 - seimei runs as a systemd or OpenRC user service. Without either, start `seimei serve` at login yourself.
@@ -50,7 +50,7 @@ FCM delivers through Google Play services, with no distributor app and no backgr
 
 1. In the Firebase console, make a project and add an Android app with the package name `com.hisamiowo.seimei`. Save its `google-services.json` as `~/.local/share/seimei/firebase/google-services.json`.
 2. In the project's settings, under Service accounts, generate a private key. Save it as `~/.local/share/seimei/firebase/service-account.json` and `chmod 600` it. seimei sends with this key, and seimei always denies Claude Code sessions `firebase/`, whatever `deny_paths` holds.
-3. Install JDK 21 and the Android SDK, and point `ANDROID_HOME` at the SDK. The command-line tools are enough.
+3. Install JDK 21, `git`, `meson`, `ninja`, and the Android SDK, and point `ANDROID_HOME` at the SDK. The command-line tools are enough; Gradle installs the NDK and CMake for the echo canceller.
 4. Run `android/publish.sh minor`. With the Firebase config in place it builds the fcm flavor and puts the APK where Settings' Phone app offers it.
 5. Restart seimei so it picks up the service account.
 

@@ -1,6 +1,6 @@
 # The dispatcher on any harness
 
-This is a design for running the dispatcher on Claude Code, an ACP agent or Codex app-server, with Claude Code as the default. The shikigami already run on all three, and the dispatcher gets the same choice behind one trait.
+This document covers running the dispatcher on Claude Code, an ACP agent or Codex app-server, with Claude Code as the default. Both the dispatcher and shikigami support all three harnesses.
 
 - **Dispatcher**: the main seimei session the owner chats with.
 - **Shikigami**: the worker sessions the dispatcher starts.
@@ -9,7 +9,7 @@ Status: approved, with steps 1 to 9 built. An offline test pins the dispatcher, 
 
 ## 1. What the dispatcher needs from a harness
 
-The dispatcher needs the capabilities below from its harness. Claude Code gives all of them through stream-json, so `dispatcher.rs` calls its client directly today.
+The dispatcher needs the capabilities below from its harness. Claude Code provides all of them through stream-json.
 
 - **User turns**: send a message at any time; one sent mid-turn joins the running turn.
 - **Streaming**: text deltas, message and block bounds, tool calls and results, the turn's end. The tool calls also feed the audit log.
