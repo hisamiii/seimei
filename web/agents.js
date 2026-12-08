@@ -322,10 +322,16 @@ export async function setArchived(x, on, undo = true) {
   if (!r.ok) return snack(r.error);
   // An archived conversation is not kept in this browser.
   if (on && !(P && P.kind === x.kind && String(P.id) === String(x.id))) keep.drop(`${x.kind}-${x.id}`);
-  // The server's update follows; show it now.
-  if (x.kind === 'worker') for (const w of [...S.workers, ...(all || [])]) { if (w.id === x.id) w.archived = on; }
-  else if (x.kind === 'thread') for (const t of [...S.threads, ...(S.threadsAll || [])]) { if (t.id === x.id) t.archived = on; }
-  else for (const s of S.sessions) { if (s.pid === x.id) s.archived = on; }
+  // The server's update follows; show it now, replacing array refs so memoized counts/drawer lists refresh.
+  if (x.kind === 'worker') {
+    S.workers = S.workers.map((w) => (w.id === x.id ? { ...w, archived: on } : w));
+    if (all) all = all.map((w) => (w.id === x.id ? { ...w, archived: on } : w));
+  } else if (x.kind === 'thread') {
+    S.threads = S.threads.map((t) => (t.id === x.id ? { ...t, archived: on } : t));
+    if (S.threadsAll) S.threadsAll = S.threadsAll.map((t) => (t.id === x.id ? { ...t, archived: on } : t));
+  } else {
+    S.sessions = S.sessions.map((s) => (s.pid === x.id ? { ...s, archived: on } : s));
+  }
   if (P && P.kind === x.kind && P.id === x.id) {
     P.row.archived = on;
     head();

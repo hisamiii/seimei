@@ -39,7 +39,6 @@ export class Vad {
     this.powers = new Float64Array(5);
     this.powerCount = 0;
     this.powerPos = 0;
-    this.powerSum = 0;
     this.histCap = Math.max(1, Math.round(10000 / c.frameMs));
     this.ring = new Uint16Array(this.histCap);
     this.bins = new Uint16Array(HIST_BINS);
@@ -52,15 +51,12 @@ export class Vad {
     const db = frameDb(f);
     if (this.n * this.c.frameMs <= this.c.warmupMs) return false;
     const p = 10 ** (db / 10);
-    if (this.powerCount < 5) {
-      this.powers[this.powerCount++] = p;
-      this.powerSum += p;
-    } else {
-      this.powerSum += p - this.powers[this.powerPos];
-      this.powers[this.powerPos] = p;
-      this.powerPos = (this.powerPos + 1) % 5;
-    }
-    const level = 10 * Math.log10(Math.max(this.powerSum / this.powerCount, 1e-12));
+    this.powers[this.powerPos] = p;
+    this.powerPos = (this.powerPos + 1) % 5;
+    if (this.powerCount < 5) this.powerCount++;
+    let powerSum = 0;
+    for (let i = 0; i < this.powerCount; i++) powerSum += this.powers[i];
+    const level = 10 * Math.log10(Math.max(powerSum / this.powerCount, 1e-12));
     // Digital silence (a muted mic) says nothing about the room.
     if (db > -85) {
       const bin = Math.max(0, Math.min(HIST_BINS - 1, Math.round((level - HIST_MIN_DB) * HIST_SCALE)));

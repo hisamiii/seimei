@@ -44,6 +44,7 @@ function show(tab) {
     // Back at the bottom only if the reader was following when they left
     if (was !== 'chat' && following()) requestAnimationFrame(toBottom);
     if (S.lane === 't') showLane('t');
+    else if (S.lane === 'k') ensureTasks();
   } else SHOW[tab]?.();
   chrome();
   lift();

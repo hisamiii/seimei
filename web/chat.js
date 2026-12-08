@@ -1427,7 +1427,7 @@ function trimLane(box) {
       || cur.classList.contains('asking')
       || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
     if (!keep) {
-      cur.querySelectorAll('.rbody, .body').forEach((b) => clipWatch.unobserve(b));
+      unobserveClips(cur);
       cur.remove();
       removed = true;
     }
