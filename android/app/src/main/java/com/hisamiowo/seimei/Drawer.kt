@@ -422,6 +422,8 @@ fun SettingsTab(vm: Seimei) {
     if (notifications) NotificationsSheet(vm) { notifications = false }
     var secrets by remember { mutableStateOf(false) }
     if (secrets) SecretsSheet(vm) { secrets = false }
+    var serverConfig by remember { mutableStateOf(false) }
+    if (serverConfig) ServerConfigSheet(vm) { serverConfig = false }
     val x = LocalTokens.current
     val cs = MaterialTheme.colorScheme
     val rows = buildList<Triple<String, ImageVector, () -> Unit>> {
@@ -429,6 +431,7 @@ fun SettingsTab(vm: Seimei) {
         add(Triple(if (r != null) "Update to ${r.version}" else "About ${vm.brand}", Icons.info) { vm.about = true; vm.checkUpdate() })
         if (Delivery.available) add(Triple("Notifications", Icons.bell) { vm.pushTest = null; notifications = true })
         add(Triple("Theme", Icons.palette) { themes = true })
+        add(Triple("Server config", Icons.server) { serverConfig = true })
         add(Triple("Activity log", Icons.shield) { audit = true })
         add(Triple("Secrets", Icons.key) { secrets = true })
         add(Triple("Log out", Icons.logout) { vm.logOut() })

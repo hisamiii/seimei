@@ -1,0 +1,531 @@
+// Server config sheet: inspect and save non-secret config.toml sections from Settings.
+import { S, el, getJSON, toLogin, snack } from './util.js';
+import { sheet, sheetOpen, showSheet } from './sheet.js';
+import { applyServerTheme } from './theme.js';
+
+const BUILTIN_PLUGINS = ['desktop', 'browser', 'music', 'queue', 'watch'];
+const THEME_PRESETS = ['catppuccin', 'rose-pine', 'gruvbox', 'nord', 'material-you', 'oled'];
+const THEME_MODES = ['system', 'light', 'dark'];
+const EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
+const PERM_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'];
+const MODEL_TIERS = ['opus', 'sonnet', 'haiku', 'fable'];
+const CONTEXT_SIZES = ['200k', '256k', '400k', '1m'];
+const PROTOCOLS = ['acp', 'codex'];
+const VOICE_ENGINES = ['phonic', 'direct'];
+const TURN_TAKING = ['eager', 'patient'];
+const INTELLIGENCE = ['standard', 'high'];
+
+let reqSeq = 0;
+
+async function putConfig(body) {
+  const r = await fetch('api/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (r.status === 401) {
+    toLogin();
+    return null;
+  }
+  const data = await r.json().catch(() => null);
+  if (!r.ok) {
+    const msg = data?.error || `Save failed (${r.status})`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function makeDraft(cfg) {
+  const srv = cfg.server || {};
+  const host = cfg.host || {};
+  const sess = cfg.sessions || {};
+  const th = cfg.theme || {};
+  const disp = cfg.dispatcher || {};
+  const models = cfg.models || {};
+  const appr = cfg.approvals || {};
+  const workers = cfg.workers || {};
+  const agentsObj = cfg.agents || {};
+  const plugins = cfg.plugins || {};
+  const asr = cfg.asr || {};
+  const asrSrc = asr.sources || {};
+  const voice = cfg.voice || {};
+
+  const enabled = Array.isArray(plugins.enabled) ? plugins.enabled : [];
+  const agents = Object.keys(agentsObj).sort().map((name) => {
+    const a = agentsObj[name] || {};
+    return {
+      name,
+      command: a.command || '',
+      args: Array.isArray(a.args) ? a.args.join(' ') : '',
+      protocol: a.protocol || 'acp',
+      model: a.model || '',
+      models: Array.isArray(a.models) ? a.models.join(', ') : '',
+    };
+  });
+
+  return {
+    server: {
+      name: srv.name || '',
+      port: String(srv.port ?? 8417),
+      origin: srv.origin || '',
+      adb: String(srv.adb ?? 5590),
+      web: srv.web !== false,
+    },
+    host: { about: host.about || 'computer' },
+    sessions: { terminal: sess.terminal || '' },
+    theme: {
+      preset: th.preset || 'catppuccin',
+      mode: th.mode || 'system',
+      accent: th.accent || '',
+      primary: th.primary || '',
+      seed: th.seed || '',
+      name: th.name || '',
+    },
+    dispatcher: {
+      harness: disp.harness || '',
+      model: disp.model || '',
+      effort: disp.effort || '',
+      cwd: disp.cwd || '~',
+      compact_window: String(disp.compact_window ?? 400000),
+    },
+    models: {
+      work: models.work || 'opus',
+      routine: models.routine || 'sonnet',
+      quick: models.quick || 'haiku',
+      context: models.context || '1m',
+    },
+    approvals: {
+      dispatcher: appr.dispatcher || 'default',
+      shikigami: appr.shikigami || 'default',
+    },
+    workers: { harness: workers.harness || '' },
+    agents,
+    pluginsEnabled: new Set(enabled.filter((p) => BUILTIN_PLUGINS.includes(p))),
+    extraPlugins: enabled.filter((p) => !BUILTIN_PLUGINS.includes(p)).join(', '),
+    asr: {
+      model: asr.model || '',
+      fallback: asr.fallback || '',
+      language: asr.language || 'en',
+      vocab_max: String(asr.vocab_max ?? 100),
+      zdr: !!asr.zdr,
+      sources: {
+        chat: asrSrc.chat !== false,
+        names: asrSrc.names !== false,
+        board: asrSrc.board !== false,
+        window: asrSrc.window !== false,
+        draft: asrSrc.draft !== false,
+        auto: asrSrc.auto !== false,
+      },
+    },
+    voice: {
+      on: !!voice.on,
+      engine: voice.engine || 'phonic',
+      voice: voice.voice || '',
+      turn_taking: voice.turn_taking || 'eager',
+      intelligence_level: voice.intelligence_level || 'standard',
+      audio_speed: String(voice.audio_speed ?? 1.0),
+      default_language: voice.default_language || 'en',
+      idle: String(voice.idle ?? 300),
+      tts_model: voice.tts_model || '',
+      tts_voice: voice.tts_voice || '',
+      heygen_voice: voice.heygen_voice || '',
+      tts_fallback: voice.tts_fallback !== false,
+    },
+  };
+}
+
+function intField(raw, label) {
+  const n = Number(String(raw).trim());
+  if (!Number.isInteger(n)) throw new Error(`${label} must be an integer`);
+  return n;
+}
+
+function numField(raw, label) {
+  const n = Number(String(raw).trim());
+  if (!Number.isFinite(n)) throw new Error(`${label} must be a number`);
+  return n;
+}
+
+function draftToPayload(d) {
+  const agents = {};
+  for (const a of d.agents) {
+    const name = a.name.trim();
+    if (!name) throw new Error('Agent name is required');
+    agents[name] = {
+      command: a.command.trim(),
+      args: a.args.trim() ? a.args.trim().split(/\s+/) : [],
+      protocol: a.protocol || 'acp',
+      model: a.model.trim(),
+      models: a.models.split(',').map((s) => s.trim()).filter(Boolean),
+    };
+  }
+  const enabled = [...BUILTIN_PLUGINS.filter((p) => d.pluginsEnabled.has(p))];
+  for (const extra of d.extraPlugins.split(',').map((s) => s.trim()).filter(Boolean)) {
+    if (!enabled.includes(extra)) enabled.push(extra);
+  }
+  return {
+    config: {
+      server: {
+        name: d.server.name.trim(),
+        port: intField(d.server.port, '[server] port'),
+        origin: d.server.origin.trim(),
+        adb: intField(d.server.adb, '[server] adb'),
+        web: !!d.server.web,
+      },
+      host: { about: d.host.about.trim() },
+      sessions: { terminal: d.sessions.terminal.trim() },
+      theme: {
+        preset: d.theme.preset,
+        mode: d.theme.mode,
+        accent: d.theme.accent.trim(),
+        primary: d.theme.primary.trim(),
+        seed: d.theme.seed.trim(),
+        name: d.theme.name.trim(),
+      },
+      dispatcher: {
+        harness: d.dispatcher.harness.trim(),
+        model: d.dispatcher.model.trim(),
+        effort: d.dispatcher.effort,
+        cwd: d.dispatcher.cwd.trim(),
+        compact_window: intField(d.dispatcher.compact_window, '[dispatcher] compact_window'),
+      },
+      models: { ...d.models },
+      approvals: { ...d.approvals },
+      workers: { harness: d.workers.harness.trim() },
+      agents,
+      plugins: { enabled },
+      asr: {
+        model: d.asr.model.trim(),
+        fallback: d.asr.fallback.trim(),
+        language: d.asr.language.trim(),
+        vocab_max: intField(d.asr.vocab_max, '[asr] vocab_max'),
+        zdr: !!d.asr.zdr,
+        sources: { ...d.asr.sources },
+      },
+      voice: {
+        on: !!d.voice.on,
+        engine: d.voice.engine,
+        voice: d.voice.voice.trim(),
+        turn_taking: d.voice.turn_taking,
+        intelligence_level: d.voice.intelligence_level,
+        audio_speed: numField(d.voice.audio_speed, '[voice] audio_speed'),
+        default_language: d.voice.default_language.trim(),
+        idle: intField(d.voice.idle, '[voice] idle'),
+        tts_model: d.voice.tts_model.trim(),
+        tts_voice: d.voice.tts_voice.trim(),
+        heygen_voice: d.voice.heygen_voice.trim(),
+        tts_fallback: !!d.voice.tts_fallback,
+      },
+    },
+  };
+}
+
+function fieldInput(label, value, onInput, { placeholder = '', type = 'text' } = {}) {
+  const wrap = el('label', 'cfg-field');
+  wrap.append(el('span', 'cfg-lbl', label));
+  const inp = el('input', 'cfg-in');
+  inp.type = type;
+  inp.value = value ?? '';
+  if (placeholder) inp.placeholder = placeholder;
+  inp.addEventListener('input', () => onInput(inp.value));
+  wrap.append(inp);
+  return wrap;
+}
+
+function fieldSelect(label, value, options, onChange, labelOf = (v) => v) {
+  const wrap = el('label', 'cfg-field');
+  wrap.append(el('span', 'cfg-lbl', label));
+  const sel = el('select', 'cfg-in');
+  for (const opt of options) {
+    const o = el('option', null, labelOf(opt));
+    o.value = opt;
+    if (opt === value) o.selected = true;
+    sel.append(o);
+  }
+  sel.addEventListener('change', () => onChange(sel.value));
+  wrap.append(sel);
+  return wrap;
+}
+
+function fieldToggle(label, checked, onChange) {
+  const row = el('label', 'cfg-toggle');
+  const cb = el('input');
+  cb.type = 'checkbox';
+  cb.checked = !!checked;
+  cb.addEventListener('change', () => onChange(cb.checked));
+  row.append(el('span', null, label), cb);
+  return row;
+}
+
+function sectionBox(title, id, openId, setOpen, buildBody) {
+  const det = el('details', 'cfg-sec');
+  if (openId === id) det.open = true;
+  const sum = el('summary', 'cfg-sum sl', title);
+  det.addEventListener('toggle', () => {
+    if (det.open) setOpen(id);
+  });
+  const body = el('div', 'cfg-body');
+  buildBody(body);
+  det.append(sum, body);
+  return det;
+}
+
+export async function openServerConfig() {
+  const req = ++reqSeq;
+  const data = await getJSON('api/config');
+  if (!data || req !== reqSeq || S.tab !== 'settings' || (sheetOpen() && sheet.view !== 'config')) return;
+
+  const state = {
+    mode: 'form',
+    openSec: 'server',
+    draft: makeDraft(data.config || {}),
+    toml: data.toml || '',
+    meta: data.meta || {},
+    saving: false,
+    error: null,
+    savedLive: false,
+    restartRequired: false,
+    changed: [],
+  };
+
+  function render() {
+    const nodes = [el('h2', 'list', 'Server config')];
+
+    if (state.meta.config_path) {
+      nodes.push(el('code', 'cfg-path', state.meta.config_path));
+    }
+    const redacted = Array.isArray(state.meta.redacted) ? state.meta.redacted.length : 0;
+    nodes.push(el('p', 'usage-note', redacted
+      ? `${redacted} secret field(s) remain on disk and are never shown or modified here.`
+      : 'Secret files and keys are never shown or modified here.'));
+
+    if (state.restartRequired) {
+      const b = el('div', 'cfg-banner warn');
+      const list = state.changed.length ? ` (${state.changed.join(', ')})` : '';
+      b.append(el('b', null, 'Restart required'),
+        el('span', null, `Saved to config.toml${list}. Restart the server to apply changes.`));
+      nodes.push(b);
+    } else if (state.savedLive) {
+      const b = el('div', 'cfg-banner ok');
+      b.append(el('b', null, state.changed.length ? 'Saved and applied live' : 'No changes to save'));
+      nodes.push(b);
+    }
+    if (state.error) {
+      const b = el('div', 'cfg-banner err');
+      b.append(el('b', null, 'Could not save'), el('span', null, state.error));
+      nodes.push(b);
+    }
+
+    // Form vs Raw TOML toggle.
+    const seg = el('div', 'tseg');
+    seg.setAttribute('role', 'radiogroup');
+    seg.setAttribute('aria-label', 'Editor mode');
+    for (const [m, label] of [['form', 'Form'], ['toml', 'Raw TOML']]) {
+      const btn = el('button', `sl${state.mode === m ? ' on' : ''}`, label);
+      btn.type = 'button';
+      btn.setAttribute('role', 'radio');
+      btn.setAttribute('aria-checked', String(state.mode === m));
+      btn.addEventListener('click', () => {
+        if (state.mode === m) return;
+        state.mode = m;
+        state.error = null;
+        render();
+      });
+      seg.append(btn);
+    }
+    const modeRow = el('div', 'trow');
+    modeRow.append(seg);
+    nodes.push(modeRow);
+
+    if (state.mode === 'toml') {
+      nodes.push(el('p', 'usage-note', 'Non-secret sections only. Comments and secret fields on disk are preserved.'));
+      const ta = el('textarea', 'cfg-toml');
+      ta.rows = 16;
+      ta.spellcheck = false;
+      ta.value = state.toml;
+      ta.setAttribute('aria-label', 'Sanitized config.toml');
+      ta.addEventListener('input', () => { state.toml = ta.value; });
+      nodes.push(ta);
+    } else {
+      const d = state.draft;
+      const setOpen = (id) => { state.openSec = id; };
+
+      nodes.push(sectionBox('Server & branding', 'server', state.openSec, setOpen, (b) => {
+        b.append(
+          fieldInput('Brand name', d.server.name, (v) => { d.server.name = v; }, { placeholder: 'seimei' }),
+          fieldInput('Port', d.server.port, (v) => { d.server.port = v; }, { placeholder: '8417' }),
+          fieldInput('Origin', d.server.origin, (v) => { d.server.origin = v; }, { placeholder: 'https://...' }),
+          fieldInput('Watch adb port (0 = off)', d.server.adb, (v) => { d.server.adb = v; }, { placeholder: '5590' }),
+          fieldInput('Host description ([host] about)', d.host.about, (v) => { d.host.about = v; }, { placeholder: 'computer' }),
+          fieldInput('Session terminal command', d.sessions.terminal, (v) => { d.sessions.terminal = v; }, { placeholder: 'auto' }),
+          fieldToggle('Serve web & phone API', d.server.web, (v) => { d.server.web = v; }),
+        );
+      }));
+
+      nodes.push(sectionBox('Theme (applies live)', 'theme', state.openSec, setOpen, (b) => {
+        b.append(
+          fieldSelect('Preset', d.theme.preset, THEME_PRESETS, (v) => { d.theme.preset = v; }),
+          fieldSelect('Default mode', d.theme.mode, THEME_MODES, (v) => { d.theme.mode = v; }),
+          fieldInput('Accent (name or #RRGGBB)', d.theme.accent, (v) => { d.theme.accent = v; }, { placeholder: 'mauve' }),
+          fieldInput('Primary hex (#RRGGBB)', d.theme.primary, (v) => { d.theme.primary = v; }, { placeholder: '#cba6f7' }),
+          fieldInput('Material You seed (#RRGGBB)', d.theme.seed, (v) => { d.theme.seed = v; }, { placeholder: '#6750a4' }),
+          fieldInput('Custom theme name', d.theme.name, (v) => { d.theme.name = v; }, { placeholder: 'Custom' }),
+        );
+      }));
+
+      nodes.push(sectionBox('Dispatcher & models', 'dispatcher', state.openSec, setOpen, (b) => {
+        b.append(
+          fieldInput('Dispatcher harness', d.dispatcher.harness, (v) => { d.dispatcher.harness = v; }, { placeholder: 'default or acp:<name>' }),
+          fieldInput('Dispatcher model', d.dispatcher.model, (v) => { d.dispatcher.model = v; }, { placeholder: 'uses [models] work' }),
+          fieldSelect('Reasoning effort', d.dispatcher.effort, EFFORTS, (v) => { d.dispatcher.effort = v; }, (v) => v || 'default'),
+          fieldInput('Working directory (cwd)', d.dispatcher.cwd, (v) => { d.dispatcher.cwd = v; }, { placeholder: '~' }),
+          fieldInput('Compact window (tokens)', d.dispatcher.compact_window, (v) => { d.dispatcher.compact_window = v; }, { placeholder: '400000' }),
+          fieldSelect('Work model', d.models.work, MODEL_TIERS, (v) => { d.models.work = v; }),
+          fieldSelect('Routine model', d.models.routine, MODEL_TIERS, (v) => { d.models.routine = v; }),
+          fieldSelect('Quick model', d.models.quick, MODEL_TIERS, (v) => { d.models.quick = v; }),
+          fieldSelect('Max context', d.models.context, CONTEXT_SIZES, (v) => { d.models.context = v; }),
+          fieldSelect('Dispatcher approvals', d.approvals.dispatcher, PERM_MODES, (v) => { d.approvals.dispatcher = v; }),
+          fieldSelect('Shikigami ceiling', d.approvals.shikigami, PERM_MODES, (v) => { d.approvals.shikigami = v; }),
+        );
+      }));
+
+      nodes.push(sectionBox('Agents & workers', 'agents', state.openSec, setOpen, (b) => {
+        b.append(fieldInput('Default worker harness', d.workers.harness, (v) => { d.workers.harness = v; }, { placeholder: 'default or acp:<name>' }));
+        d.agents.forEach((a, idx) => {
+          const card = el('div', 'cfg-sub');
+          const head = el('div', 'cfg-sub-hd');
+          head.append(el('b', null, `[agents.${a.name || 'new'}]`));
+          const rm = el('button', 'btn text danger sl', 'Remove');
+          rm.type = 'button';
+          rm.addEventListener('click', () => {
+            d.agents.splice(idx, 1);
+            render();
+          });
+          head.append(rm);
+          card.append(
+            head,
+            fieldInput('Name', a.name, (v) => { a.name = v; }, { placeholder: 'agent' }),
+            fieldInput('Command', a.command, (v) => { a.command = v; }, { placeholder: 'dsh' }),
+            fieldInput('Args (space-separated)', a.args, (v) => { a.args = v; }, { placeholder: '--profile acp' }),
+            fieldSelect('Protocol', a.protocol, PROTOCOLS, (v) => { a.protocol = v; }),
+            fieldInput('Default model', a.model, (v) => { a.model = v; }),
+            fieldInput('Models (comma-separated)', a.models, (v) => { a.models = v; }),
+          );
+          b.append(card);
+        });
+        const add = el('button', 'btn tonal sl', 'Add agent');
+        add.type = 'button';
+        add.addEventListener('click', () => {
+          d.agents.push({ name: '', command: '', args: '', protocol: 'acp', model: '', models: '' });
+          state.openSec = 'agents';
+          render();
+        });
+        b.append(add);
+      }));
+
+      nodes.push(sectionBox('Plugins', 'plugins', state.openSec, setOpen, (b) => {
+        const chips = el('div', 'cfg-chips');
+        for (const p of BUILTIN_PLUGINS) {
+          const on = d.pluginsEnabled.has(p);
+          const chip = el('button', `cfg-chip sl${on ? ' on' : ''}`, p);
+          chip.type = 'button';
+          chip.setAttribute('aria-pressed', String(on));
+          chip.addEventListener('click', () => {
+            if (d.pluginsEnabled.has(p)) d.pluginsEnabled.delete(p);
+            else d.pluginsEnabled.add(p);
+            render();
+          });
+          chips.append(chip);
+        }
+        b.append(
+          chips,
+          fieldInput('Extra external plugins (comma-separated)', d.extraPlugins, (v) => { d.extraPlugins = v; }),
+        );
+      }));
+
+      nodes.push(sectionBox('ASR & Voice', 'asr_voice', state.openSec, setOpen, (b) => {
+        b.append(
+          el('h3', 'cfg-subh', 'Dictation ([asr])'),
+          fieldInput('Transcription model', d.asr.model, (v) => { d.asr.model = v; }),
+          fieldInput('Fallback model', d.asr.fallback, (v) => { d.asr.fallback = v; }),
+          fieldInput('Language', d.asr.language, (v) => { d.asr.language = v; }),
+          fieldInput('Vocab max (0-400)', d.asr.vocab_max, (v) => { d.asr.vocab_max = v; }),
+          fieldToggle('Zero-data-retention providers (zdr)', d.asr.zdr, (v) => { d.asr.zdr = v; }),
+          fieldToggle('Context: chat', d.asr.sources.chat, (v) => { d.asr.sources.chat = v; }),
+          fieldToggle('Context: names', d.asr.sources.names, (v) => { d.asr.sources.names = v; }),
+          fieldToggle('Context: board', d.asr.sources.board, (v) => { d.asr.sources.board = v; }),
+          fieldToggle('Context: window', d.asr.sources.window, (v) => { d.asr.sources.window = v; }),
+          fieldToggle('Context: draft', d.asr.sources.draft, (v) => { d.asr.sources.draft = v; }),
+          fieldToggle('Context: auto', d.asr.sources.auto, (v) => { d.asr.sources.auto = v; }),
+          el('h3', 'cfg-subh', 'Voice calls ([voice])'),
+          fieldToggle('Enable voice mode', d.voice.on, (v) => { d.voice.on = v; }),
+          fieldSelect('Engine', d.voice.engine, VOICE_ENGINES, (v) => { d.voice.engine = v; }),
+          fieldInput('Voice id', d.voice.voice, (v) => { d.voice.voice = v; }),
+          fieldSelect('Turn taking', d.voice.turn_taking, TURN_TAKING, (v) => { d.voice.turn_taking = v; }),
+          fieldSelect('Intelligence', d.voice.intelligence_level, INTELLIGENCE, (v) => { d.voice.intelligence_level = v; }),
+          fieldInput('Audio speed (0.5-1.5)', d.voice.audio_speed, (v) => { d.voice.audio_speed = v; }),
+          fieldInput('Default language', d.voice.default_language, (v) => { d.voice.default_language = v; }),
+          fieldInput('Idle timeout (s)', d.voice.idle, (v) => { d.voice.idle = v; }),
+          fieldInput('Direct TTS model', d.voice.tts_model, (v) => { d.voice.tts_model = v; }),
+          fieldInput('Direct TTS voice', d.voice.tts_voice, (v) => { d.voice.tts_voice = v; }),
+          fieldInput('HeyGen voice', d.voice.heygen_voice, (v) => { d.voice.heygen_voice = v; }),
+          fieldToggle('TTS fallback on OpenRouter', d.voice.tts_fallback, (v) => { d.voice.tts_fallback = v; }),
+        );
+      }));
+    }
+
+    const acts = el('div', 'cfg-acts');
+    const reload = el('button', 'btn text sl', 'Reload');
+    reload.type = 'button';
+    reload.disabled = state.saving;
+    reload.addEventListener('click', () => openServerConfig());
+
+    const save = el('button', 'btn filled sl', state.saving ? 'Saving…' : 'Save');
+    save.type = 'button';
+    save.disabled = state.saving;
+    save.addEventListener('click', async () => {
+      state.error = null;
+      state.savedLive = false;
+      let body;
+      try {
+        body = state.mode === 'toml' ? { toml: state.toml } : draftToPayload(state.draft);
+      } catch (e) {
+        state.error = e.message;
+        render();
+        return;
+      }
+      state.saving = true;
+      render();
+      try {
+        const res = await putConfig(body);
+        if (!res) return;
+        state.draft = makeDraft(res.config || {});
+        state.toml = res.toml || '';
+        state.meta = res.meta || state.meta;
+        state.changed = Array.isArray(res.changed) ? res.changed : [];
+        if (res.restart_required) {
+          state.restartRequired = true;
+        } else {
+          state.savedLive = true;
+        }
+        if (state.changed.some((k) => k === 'theme' || k.startsWith('theme.'))) {
+          const fresh = await getJSON('api/auth/me');
+          if (fresh) applyServerTheme(fresh.theme || null);
+        }
+        snack(res.restart_required ? 'Saved (restart required)' : 'Config saved');
+      } catch (e) {
+        state.error = e.message || 'Could not save config';
+      } finally {
+        state.saving = false;
+        if (sheet.view === 'config') render();
+      }
+    });
+    acts.append(reload, save);
+    nodes.push(acts);
+
+    sheet.body.replaceChildren(...nodes);
+  }
+
+  render();
+  showSheet('config');
+}

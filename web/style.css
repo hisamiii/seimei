@@ -934,3 +934,31 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 .lane-ghost { position: absolute; left: 0; right: 0; overflow: hidden; pointer-events: none; }
 .lane-ghost > * { position: absolute; left: 16px; right: 16px; }
 .lane-ghost * { animation: none !important; }
+
+/* ---------- server config sheet ---------- */
+.cfg-path { font: 12px/1.4 var(--mono); color: var(--text-3); word-break: break-all; }
+.cfg-banner { display: flex; flex-direction: column; gap: 3px; padding: 12px 14px; border-radius: 14px; font-size: 13.5px; line-height: 1.4; }
+.cfg-banner.warn { background: var(--warn-container); color: var(--on-warn-container); }
+.cfg-banner.ok { background: var(--ok-container); color: var(--on-ok-container); }
+.cfg-banner.err { background: var(--error-container); color: var(--on-error-container); }
+.cfg-sec { border-radius: 16px; background: var(--container-high); overflow: hidden; }
+.cfg-sum { list-style: none; cursor: pointer; padding: 14px 16px; font-size: 15px; font-weight: 500; color: var(--text); display: flex; align-items: center; justify-content: space-between; }
+.cfg-sum::-webkit-details-marker { display: none; }
+.cfg-sum::after { content: 'Edit'; font-size: 13px; font-weight: 500; color: var(--primary); }
+.cfg-sec[open] > .cfg-sum::after { content: 'Hide'; }
+.cfg-body { display: flex; flex-direction: column; gap: 10px; padding: 0 14px 14px; }
+.cfg-field { display: flex; flex-direction: column; gap: 4px; }
+.cfg-lbl { font-size: 12.5px; color: var(--text-2); }
+.cfg-in { width: 100%; box-sizing: border-box; padding: 9px 12px; border: 1px solid var(--outline); border-radius: 10px; background: var(--surface); color: var(--text); font: 14px var(--sans); }
+.cfg-in:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+.cfg-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 14px; color: var(--text); }
+.cfg-toggle input { width: 18px; height: 18px; accent-color: var(--primary); }
+.cfg-sub { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 12px; background: var(--container); }
+.cfg-sub-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; }
+.cfg-subh { margin: 6px 0 0; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.cfg-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.cfg-chip { padding: 7px 14px; border: 1px solid var(--outline); border-radius: 999px; background: var(--surface); color: var(--text-2); font: 500 13px var(--sans); cursor: pointer; }
+.cfg-chip.on { background: var(--primary-container); color: var(--on-primary-container); border-color: transparent; }
+.cfg-toml { width: 100%; box-sizing: border-box; padding: 12px; border: 1px solid var(--outline); border-radius: 12px; background: var(--surface); color: var(--text); font: 13px/1.45 var(--mono); resize: vertical; }
+.cfg-toml:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+.cfg-acts { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }

@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -103,17 +103,42 @@ struct Asset {
     gzip: bool,
 }
 
+/// Live-reloadable web assets and resolved `[theme]` config.
+struct WebBundle {
+    theme_config: seimei_core::theme::Config,
+    assets: HashMap<String, Asset>,
+    pages: HashMap<&'static str, Asset>,
+    web_etag: HeaderValue,
+}
+
+fn build_web_bundle(web: Option<&Path>, brand: &str, theme_config: seimei_core::theme::Config) -> WebBundle {
+    let (version, mut assets) = load_web(web, brand, &theme_config);
+    let mut pages = HashMap::new();
+    for name in ["index.html", "login.html"] {
+        let page = assets
+            .remove(name)
+            .map(|a| String::from_utf8_lossy(&raw_asset(&a)).into_owned())
+            .unwrap_or_default();
+        let page = theme_page(&brand_page(&page, brand), &theme_config)
+            .replace("\"static/", &format!("\"static/{version}/"));
+        let raw = Bytes::from(page);
+        pages.insert(name, pack_compressed(raw));
+    }
+    let web_etag = HeaderValue::from_str(&format!("\"{version}\"")).expect("valid etag");
+    WebBundle { theme_config, assets, pages, web_etag }
+}
+
 /// The server's shared state: the parts from core plus the web page's files, built once at startup.
 pub struct App {
     pub brand: String,
-    pub theme_config: seimei_core::theme::Config,
+    web_dir: Option<PathBuf>,
+    web: RwLock<WebBundle>,
+    pub config_path: PathBuf,
+    config_lock: Mutex<()>,
     pub events: Arc<EventLog>,
     pub auth: Option<Arc<Auth>>,
     pub origins: HashSet<String>,
     hosts: HashSet<String>,
-    assets: HashMap<String, Asset>,
-    pages: HashMap<&'static str, Asset>,
-    web_etag: HeaderValue,
     pub app_dir: PathBuf,
     pub theme: PathBuf,
     pub board: Arc<Mutex<Board>>,
@@ -187,19 +212,7 @@ impl App {
         // Only these Host headers are served: a page using DNS rebinding cannot read the API from the browser.
         let mut hosts: HashSet<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
         hosts.extend(origins.iter().filter_map(|o| url::Url::parse(o).ok()?.host_str().map(String::from)));
-        let (version, mut assets) = load_web(web.as_deref(), &brand, &theme_config);
-        let mut pages = HashMap::new();
-        for name in ["index.html", "login.html"] {
-            let page = assets
-                .remove(name)
-                .map(|a| String::from_utf8_lossy(&raw_asset(&a)).into_owned())
-                .unwrap_or_default();
-            let page = theme_page(&brand_page(&page, &brand), &theme_config)
-                .replace("\"static/", &format!("\"static/{version}/"));
-            let raw = Bytes::from(page);
-            pages.insert(name, pack_compressed(raw));
-        }
-        let web_etag = HeaderValue::from_str(&format!("\"{version}\"")).expect("valid etag");
+        let web_bundle = build_web_bundle(web.as_deref(), &brand, theme_config);
         let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
         let usage = Arc::new(Usage::new(state, Some(events.clone())));
         let cost = Arc::new(Cost::with_cache(
@@ -287,14 +300,14 @@ impl App {
         let watcher = Arc::new(Watcher::new(events.clone(), pool.clone()));
         Ok(App {
             brand,
-            theme_config,
+            web_dir: web,
+            web: RwLock::new(web_bundle),
+            config_path: seimei_core::util::config_file(),
+            config_lock: Mutex::new(()),
             events,
             auth,
             origins,
             hosts,
-            assets,
-            pages,
-            web_etag,
             app_dir: state.join("app"),
             theme: state.join("theme.json"),
             board,
@@ -317,6 +330,18 @@ impl App {
             shutdown: tokio::sync::watch::channel(false).0,
             secrets,
         })
+    }
+
+    /// Overrides the `config.toml` path (primarily for isolated tests).
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = path;
+        self
+    }
+
+    /// Rebuilds the in-memory web bundle so `[theme]` changes apply live without a server restart.
+    pub fn reload_theme(&self, theme_config: seimei_core::theme::Config) {
+        let next = build_web_bundle(self.web_dir.as_deref(), &self.brand, theme_config);
+        *self.web.write().unwrap() = next;
     }
 
     /// Closes open SSE and WebSocket streams so graceful shutdown completes without hanging.
@@ -630,6 +655,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/auth/me", get(me))
         .route("/api/app", get(app_info))
         .route("/api/app/seimei.apk", get(apk))
+        .route("/api/config", get(config_get).put(config_put))
         .route("/api/theme", get(theme_get).post(theme_set))
         .route("/api/tasks", get(tasks_view))
         .route("/api/tasks/archive", get(tasks_archive))
@@ -790,9 +816,10 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         return text(StatusCode::UNAUTHORIZED, "log in first");
     }
     let wants_gzip = accepts_gzip(req.headers());
-    let path_owned = if method == Method::POST { Some(path_str.to_string()) } else { None };
+    let mutating = matches!(method, Method::POST | Method::PUT);
+    let path_owned = if mutating { Some(path_str.to_string()) } else { None };
     let mut req = req;
-    if method == Method::POST {
+    if mutating {
         let path = path_owned.as_deref().unwrap_or("");
         let key = (method.as_str(), path);
         let declared: usize =
@@ -891,7 +918,10 @@ async fn index(State(app): Shared, headers: HeaderMap) -> Response {
         Some(a) if !a.session(&headers) => "login.html",
         _ => "index.html",
     };
-    let (data, is_gz) = asset_body(&app.pages[page], &headers);
+    let (data, is_gz) = {
+        let web = app.web.read().unwrap();
+        asset_body(&web.pages[page], &headers)
+    };
     with_gzip(
         (
             [
@@ -912,10 +942,13 @@ async fn static_file(
     UrlPath((_version, path)): UrlPath<(String, String)>,
 ) -> Response {
     // Old versions get the current files, so a page loaded before a restart still works.
-    let Some(asset) = app.assets.get(&path) else {
+    let loaded = {
+        let web = app.web.read().unwrap();
+        web.assets.get(&path).map(|asset| asset_body(asset, &headers))
+    };
+    let Some((data, is_gz)) = loaded else {
         return not_found().await;
     };
-    let (data, is_gz) = asset_body(asset, &headers);
     with_gzip(
         (
             [
@@ -932,23 +965,26 @@ async fn static_file(
 
 /// The service worker, from the site's root so it can show notifications for the whole page.
 async fn service_worker(State(app): Shared, headers: HeaderMap) -> Response {
-    if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == app.web_etag) {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")), (header::ETAG, app.web_etag.clone())],
-        )
-            .into_response();
-    }
-    let Some(asset) = app.assets.get("sw.js") else {
+    let (etag, loaded) = {
+        let web = app.web.read().unwrap();
+        if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == web.web_etag) {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")), (header::ETAG, web.web_etag.clone())],
+            )
+                .into_response();
+        }
+        (web.web_etag.clone(), web.assets.get("sw.js").map(|asset| asset_body(asset, &headers)))
+    };
+    let Some((data, is_gz)) = loaded else {
         return not_found().await;
     };
-    let (data, is_gz) = asset_body(asset, &headers);
     with_gzip(
         (
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
                 (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-                (header::ETAG, app.web_etag.clone()),
+                (header::ETAG, etag),
                 (header::VARY, HeaderValue::from_static("Accept-Encoding")),
             ],
             data,
@@ -961,7 +997,7 @@ async fn service_worker(State(app): Shared, headers: HeaderMap) -> Response {
 /// Public: tells the app's first-run check that this address is seimei, its user-facing name, and optional theme config. Nothing about the machine.
 async fn hello(State(app): Shared) -> Response {
     let mut body = json!({"seimei": 1, "name": app.brand});
-    if let Some(theme) = app.theme_config.api_json() {
+    if let Some(theme) = app.web.read().unwrap().theme_config.api_json() {
         body["theme"] = theme;
     }
     ok(body)
@@ -1045,7 +1081,7 @@ async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Respo
 async fn me(State(app): Shared) -> Response {
     let mut body = json!({"auth": app.auth.is_some(), "passkeys": app.auth.as_ref().map(|a| a.passkey_count()).unwrap_or(0),
                           "name": app.brand});
-    if let Some(theme) = app.theme_config.api_json() {
+    if let Some(theme) = app.web.read().unwrap().theme_config.api_json() {
         body["theme"] = theme;
     }
     ok(body)
@@ -1134,6 +1170,42 @@ async fn logout(State(app): Shared, headers: HeaderMap) -> Response {
     let mut r = ok(json!({"ok": true}));
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&auth(&app).del_cookie()).unwrap());
     r
+}
+
+/// Reads non-secret server configuration and read-only metadata. Never returns secret values or secret file contents.
+async fn config_get(State(app): Shared) -> Response {
+    let _guard = app.config_lock.lock().unwrap();
+    match seimei_core::config::load_view(&app.config_path) {
+        Ok(view) => ok(view),
+        Err(e) => json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})),
+    }
+}
+
+/// Validates and atomically writes non-secret server configuration to `config.toml` (mode 0600, `.bak` backup).
+async fn config_put(State(app): Shared, bytes: Bytes) -> Response {
+    let b = attempt!(body(&bytes));
+    let res = {
+        let _guard = app.config_lock.lock().unwrap();
+        seimei_core::config::apply_update(&app.config_path, &b)
+    };
+    match res {
+        Ok(saved) => {
+            if saved.changed.iter().any(|k| k == "theme" || k.starts_with("theme.")) {
+                app.reload_theme(saved.theme);
+            }
+            let mut resp = saved.view;
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("restart_required".into(), json!(saved.restart_required));
+                obj.insert("changed".into(), json!(saved.changed));
+            }
+            ok(resp)
+        }
+        Err(errors) => {
+            let msg = errors.join("; ");
+            json_status(StatusCode::BAD_REQUEST, json!({"ok": false, "error": msg, "errors": errors}))
+        }
+    }
 }
 
 /// The Material You seed the phone app last sent from its wallpaper; {} before any did.
@@ -1252,7 +1324,7 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
     buf.extend_from_slice(b",\"name\":");
     let _ = serde_json::to_writer(&mut buf, &app.brand);
-    if let Some(theme) = app.theme_config.api_json() {
+    if let Some(theme) = app.web.read().unwrap().theme_config.api_json() {
         buf.extend_from_slice(b",\"theme\":");
         let _ = serde_json::to_writer(&mut buf, &theme);
     }
@@ -2776,13 +2848,17 @@ mod tests {
         assert_eq!(body_json(me(State(def.clone())).await).await["name"], "seimei");
         assert_eq!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await["name"], "seimei");
         assert_eq!(body_json(threads::gallery(State(def.clone())).await).await["items"][0]["from"], "seimei");
-        let def_index = String::from_utf8_lossy(&raw_asset(&def.pages["index.html"])).into_owned();
-        let def_login = String::from_utf8_lossy(&raw_asset(&def.pages["login.html"])).into_owned();
-        assert!(def_index.contains("<title>seimei</title>"));
-        assert!(def_index.contains("<meta name=\"application-name\" content=\"seimei\">"));
-        assert!(def_login.contains("<h1>seimei</h1>"));
-        let def_manifest: Value = serde_json::from_slice(&raw_asset(&def.assets["manifest.webmanifest"])).unwrap();
-        assert_eq!((&def_manifest["name"], &def_manifest["short_name"]), (&json!("seimei"), &json!("seimei")));
+        {
+            let def_web = def.web.read().unwrap();
+            let def_index = String::from_utf8_lossy(&raw_asset(&def_web.pages["index.html"])).into_owned();
+            let def_login = String::from_utf8_lossy(&raw_asset(&def_web.pages["login.html"])).into_owned();
+            assert!(def_index.contains("<title>seimei</title>"));
+            assert!(def_index.contains("<meta name=\"application-name\" content=\"seimei\">"));
+            assert!(def_login.contains("<h1>seimei</h1>"));
+            let def_manifest: Value =
+                serde_json::from_slice(&raw_asset(&def_web.assets["manifest.webmanifest"])).unwrap();
+            assert_eq!((&def_manifest["name"], &def_manifest["short_name"]), (&json!("seimei"), &json!("seimei")));
+        }
 
         // Custom branding with HTML-special characters.
         let (custom, dir_custom) = make(Some("Kuro & <Lab>"));
@@ -2794,16 +2870,18 @@ mod tests {
             "Kuro & <Lab>"
         );
         assert_eq!(body_json(threads::gallery(State(custom.clone())).await).await["items"][0]["from"], "Kuro & <Lab>");
-        let custom_index = String::from_utf8_lossy(&raw_asset(&custom.pages["index.html"])).into_owned();
-        let custom_login = String::from_utf8_lossy(&raw_asset(&custom.pages["login.html"])).into_owned();
+        let custom_web = custom.web.read().unwrap();
+        let custom_index = String::from_utf8_lossy(&raw_asset(&custom_web.pages["index.html"])).into_owned();
+        let custom_login = String::from_utf8_lossy(&raw_asset(&custom_web.pages["login.html"])).into_owned();
         assert!(custom_index.contains("<title>Kuro &amp; &lt;Lab&gt;</title>"));
         assert!(custom_index.contains("<meta name=\"application-name\" content=\"Kuro &amp; &lt;Lab&gt;\">"));
         assert!(custom_index.contains("<h1 id=\"title\">Kuro &amp; &lt;Lab&gt;</h1>"));
         assert!(custom_index.contains("placeholder=\"Message Kuro &amp; &lt;Lab&gt;\""));
         assert!(custom_login.contains("<h1>Kuro &amp; &lt;Lab&gt;</h1>"));
-        let manifest: Value = serde_json::from_slice(&raw_asset(&custom.assets["manifest.webmanifest"])).unwrap();
+        let manifest: Value = serde_json::from_slice(&raw_asset(&custom_web.assets["manifest.webmanifest"])).unwrap();
         assert_eq!((&manifest["name"], &manifest["short_name"]), (&json!("Kuro & <Lab>"), &json!("Kuro & <Lab>")));
-        let sw_raw = raw_asset(&custom.assets["sw.js"]);
+        let sw_raw = raw_asset(&custom_web.assets["sw.js"]);
+        drop(custom_web);
         let sw = String::from_utf8_lossy(&sw_raw);
         assert!(sw.contains("d.title || \"Kuro & <Lab>\""), "{sw}");
 
@@ -2824,9 +2902,16 @@ mod tests {
         assert!(body_json(hello(State(def.clone())).await).await.get("theme").is_none());
         assert!(body_json(me(State(def.clone())).await).await.get("theme").is_none());
         assert!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await.get("theme").is_none());
-        assert!(!def.assets.contains_key("themes/custom.json"));
-        assert!(!String::from_utf8_lossy(&raw_asset(&def.pages["index.html"])).contains("name=\"seimei-theme\""));
-        assert!(!String::from_utf8_lossy(&raw_asset(&def.pages["login.html"])).contains("name=\"seimei-theme\""));
+        {
+            let def_web = def.web.read().unwrap();
+            assert!(!def_web.assets.contains_key("themes/custom.json"));
+            assert!(
+                !String::from_utf8_lossy(&raw_asset(&def_web.pages["index.html"])).contains("name=\"seimei-theme\"")
+            );
+            assert!(
+                !String::from_utf8_lossy(&raw_asset(&def_web.pages["login.html"])).contains("name=\"seimei-theme\"")
+            );
+        }
 
         // Custom [theme]: API exposes full resolved palette; web gets custom.json, meta tag, theme-color, manifest, and CSS vars.
         let (custom, dir_custom) = make(Some(
@@ -2854,18 +2939,21 @@ surface = "#fafbff"
             h["theme"]
         );
 
-        let custom_index = String::from_utf8_lossy(&raw_asset(&custom.pages["index.html"])).into_owned();
-        let custom_login = String::from_utf8_lossy(&raw_asset(&custom.pages["login.html"])).into_owned();
+        let custom_web = custom.web.read().unwrap();
+        let custom_index = String::from_utf8_lossy(&raw_asset(&custom_web.pages["index.html"])).into_owned();
+        let custom_login = String::from_utf8_lossy(&raw_asset(&custom_web.pages["login.html"])).into_owned();
         assert!(custom_index.contains("<meta name=\"theme-color\" content=\"#101218\">"));
         assert!(custom_index.contains("<meta name=\"seimei-theme\" content="));
         assert!(custom_login.contains("<meta name=\"seimei-theme\" content="));
-        let custom_asset: Value = serde_json::from_slice(&raw_asset(&custom.assets["themes/custom.json"])).unwrap();
+        let custom_asset: Value =
+            serde_json::from_slice(&raw_asset(&custom_web.assets["themes/custom.json"])).unwrap();
         assert_eq!(custom_asset["name"], "Midnight");
         assert_eq!(custom_asset["dark"]["surface"], "#101218");
-        let manifest: Value = serde_json::from_slice(&raw_asset(&custom.assets["manifest.webmanifest"])).unwrap();
+        let manifest: Value = serde_json::from_slice(&raw_asset(&custom_web.assets["manifest.webmanifest"])).unwrap();
         assert_eq!(manifest["background_color"], "#101218");
         assert_eq!(manifest["theme_color"], "#101218");
-        let css_raw = raw_asset(&custom.assets["style.css"]);
+        let css_raw = raw_asset(&custom_web.assets["style.css"]);
+        drop(custom_web);
         let css = String::from_utf8_lossy(&css_raw);
         assert!(css.contains("--surface:#101218;") && css.contains("--primary:#ff5599;"));
 

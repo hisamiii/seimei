@@ -155,6 +155,11 @@ fn normalize_name(raw: Option<&str>, fallback: &str) -> String {
     if trimmed.is_empty() { fallback.into() } else { trimmed }
 }
 
+/// Returns whether `key` names a supported palette token (or shorthand alias).
+pub fn is_valid_token(key: &str) -> bool {
+    canonical_token(key).is_some()
+}
+
 fn canonical_token(key: &str) -> Option<&'static str> {
     let norm = key.trim().to_ascii_lowercase().replace('_', "-");
     let mapped = match norm.as_str() {

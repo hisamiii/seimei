@@ -310,59 +310,7 @@ fn account(auth: &Auth, a: &Args, state: &std::path::Path) {
     }
 }
 
-/// config.toml (docs/config.md). The sections other modules read stay tables and go to them as they are.
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
-struct Config {
-    server: Server,
-    host: Host,
-    sessions: Sessions,
-    dispatcher: toml::Table,
-    workers: Option<toml::Table>,
-    approvals: toml::Table,
-    plugins: toml::Table,
-    models: Option<toml::Table>,
-    agents: Option<toml::Table>,
-    asr: Option<toml::Value>,
-    voice: Option<toml::Value>,
-    theme: Option<toml::Table>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(default)]
-struct Server {
-    port: u16,
-    origin: Option<String>,
-    /// User-facing brand name shown in the web UI, apps and notifications.
-    name: Option<String>,
-    web: bool,
-    /// The watch's adb relay on 127.0.0.1 (docs/watch-adb.md); 0 turns it off.
-    adb: u16,
-}
-
-impl Default for Server {
-    fn default() -> Self {
-        Server { port: 8417, origin: None, name: None, web: true, adb: 5590 }
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(default)]
-struct Host {
-    about: String,
-}
-
-impl Default for Host {
-    fn default() -> Self {
-        Host { about: "computer".into() }
-    }
-}
-
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
-struct Sessions {
-    terminal: Option<String>,
-}
+use seimei_core::config::Config;
 
 fn runtime(workers: usize) -> tokio::runtime::Runtime {
     // Cap async threads, keep blocking stacks lean, and retire idle blocking threads quickly so bursts do not starve or bloat RSS.

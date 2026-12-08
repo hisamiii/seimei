@@ -308,3 +308,104 @@ fn local_file_preview_and_deny_paths() {
     let trav = format!("{}/data/seimei/dev/sub/../auth.json", srv.home.display());
     assert_eq!(call(p, "GET", &format!("/api/local?path={trav}"), &h, b"").status, 403);
 }
+
+fn put_json(port: u16, path: &str, extra: &[&str], body: &str) -> Reply {
+    let origin = format!("Origin: http://localhost:{port}");
+    let mut h = vec!["Content-Type: application/json", origin.as_str()];
+    h.extend_from_slice(extra);
+    call(port, "PUT", path, &h, body.as_bytes())
+}
+
+/// `/api/config` requires auth and Origin on PUT, hides secrets, validates edits before touching disk, and writes mode-600 with `.bak`.
+#[test]
+fn server_config_api_enforces_auth_secrets_and_validation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let extra = r#"# User comment to keep
+name = "kuro"
+
+[asr]
+key_file = "~/.config/seimei/openrouter-key"
+model = "microsoft/mai-transcribe-2"
+
+[agents.dsh]
+command = "dsh"
+env = { API_KEY = "sk-never-leak-this" }
+"#;
+    let srv = start_with("cfg", extra);
+    let p = srv.port;
+    let cfg_path = srv.home.join("cfg/seimei/config.toml");
+    // Put a real secret file next to config.toml to prove its contents never appear in GET /api/config.
+    std::fs::write(srv.home.join("cfg/seimei/openrouter-key"), "or-secret-file-contents\n").unwrap();
+
+    // Unauthenticated GET and PUT are rejected.
+    assert_eq!(call(p, "GET", "/api/config", &[], b"").status, 401);
+    assert_eq!(put_json(p, "/api/config", &[], r#"{"config":{"server":{"name":"x"}}}"#).status, 401);
+
+    let cookie = login(p);
+    // Cookie PUT without Origin or with non-JSON Content-Type is rejected.
+    let no_origin = call(
+        p,
+        "PUT",
+        "/api/config",
+        &["Content-Type: application/json", cookie.as_str()],
+        br#"{"config":{"server":{"name":"x"}}}"#,
+    );
+    assert_eq!(no_origin.status, 403);
+
+    // Authenticated GET returns config and metadata without leaking any secret value or secret key.
+    let g = call(p, "GET", "/api/config", &[cookie.as_str()], b"");
+    assert_eq!(g.status, 200, "{}", g.body);
+    for secret in ["sk-never-leak-this", "or-secret-file-contents", "openrouter-key", "correct horse battery"] {
+        assert!(!g.body.contains(secret), "GET /api/config leaked {secret}: {}", g.body);
+    }
+    let gv: Value = serde_json::from_str(&g.body).unwrap();
+    assert_eq!(gv["config"]["server"]["name"], "kuro");
+    assert_eq!(gv["meta"]["exists"], true);
+
+    let before_disk = std::fs::read_to_string(&cfg_path).unwrap();
+
+    // Invalid edits return 400 JSON and never touch disk.
+    for bad in [
+        r#"{"config":{"theme":{"primary":"not-a-hex"}}}"#,
+        r#"{"config":{"server":{"port":0}}}"#,
+        r#"{"config":{"dispatcher":{"harness":"acp:nonexistent"}}}"#,
+        r#"{"toml":"[server]\nport = \"oops\"\n"}"#,
+        r#"{"toml":"[asr]\nkey_file = \"/etc/shadow\"\n"}"#,
+    ] {
+        let r = put_json(p, "/api/config", &[cookie.as_str()], bad);
+        assert_eq!(r.status, 400, "expected 400 for {bad}, got {}: {}", r.status, r.body);
+        let j: Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(j["ok"], false);
+        assert!(j["error"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before_disk);
+    }
+
+    // Live-reloadable [theme] change returns restart_required = false and updates /api/hello immediately.
+    let r = put_json(p, "/api/config", &[cookie.as_str()], r#"{"config":{"theme":{"preset":"nord","mode":"dark"}}}"#);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["restart_required"], false);
+    let hello: Value = serde_json::from_str(&call(p, "GET", "/api/hello", &[], b"").body).unwrap();
+    assert_eq!(hello["theme"]["preset"], "nord");
+    assert_eq!(hello["theme"]["mode"], "dark");
+
+    // Restart-required edit writes mode-600 with .bak and preserves comments + secrets on disk.
+    let r = put_json(p, "/api/config", &[cookie.as_str()], r#"{"config":{"host":{"about":"workstation"}}}"#);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["restart_required"], true);
+    assert!(j["changed"].as_array().unwrap().iter().any(|v| v == "host.about"));
+
+    let after_disk = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(after_disk.contains("# User comment to keep"));
+    assert!(after_disk.contains("sk-never-leak-this"));
+    assert!(after_disk.contains("openrouter-key"));
+    assert!(after_disk.contains("about = \"workstation\""));
+    assert_eq!(std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let bak = cfg_path.with_extension("toml.bak");
+    assert!(bak.exists());
+    assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o600);
+}

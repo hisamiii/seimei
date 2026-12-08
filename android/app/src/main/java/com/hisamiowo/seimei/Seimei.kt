@@ -219,6 +219,15 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
+    /** Refreshes server-provided theme defaults after a live config save. */
+    fun refreshServerMeta() {
+        viewModelScope.launch {
+            runCatching { api.get("api/auth/me") }.getOrNull()?.let { r ->
+                setServerTheme(r.optJSONObject("theme"))
+            }
+        }
+    }
+
     var online by mutableStateOf(false)
         private set
     var awaySince by mutableStateOf<Long?>(null)

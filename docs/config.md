@@ -2,6 +2,8 @@
 
 seimei reads `~/.config/seimei/config.toml`, and every key is optional. `config.example.toml` is a commented template of the common keys.
 
+You can also edit non-secret settings from Settings -> Server config in the web UI or the Android phone app. The server validates edits before saving atomically (mode 600, with a `.bak` copy) and leaves secret fields and files untouched on disk. Theme changes apply live, and other sections take effect after a server restart.
+
 ## Keys
 
 The table lists each section's keys, their defaults and what they set. Notes on some keys follow the table.
