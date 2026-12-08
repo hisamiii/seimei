@@ -259,12 +259,18 @@ struct BriefState {
     model: Value,
     effort: Value,
     pending: Vec<(String, f64, String, Value)>,
+    seen_blobs: HashSet<String>,
     out: Value,
 }
 
 impl BriefState {
     fn apply(&mut self, rows: Vec<Value>) {
         for row in rows {
+            if let Some(uuid) = row["uuid"].as_str().filter(|u| u.starts_with("blob-"))
+                && !self.seen_blobs.insert(uuid.to_string())
+            {
+                continue;
+            }
             if !row["effort"].is_null() && row["effort"] != "" {
                 self.effort = row["effort"].clone();
             }
@@ -375,6 +381,7 @@ pub fn brief(path: &Path) -> std::io::Result<Value> {
             model: Value::from(""),
             effort: Value::Null,
             pending: vec![],
+            seen_blobs: HashSet::new(),
             out: Value::Null,
         };
         let (rows, end) = rows_since(path, len.saturating_sub(TAIL), now());
@@ -535,5 +542,39 @@ mod tests {
         // Non-command and blank inputs return None.
         assert_eq!(full_command(&json!({"file_path": "/tmp/a.rs"}), "/tmp/a.rs"), None);
         assert_eq!(full_command(&json!({"command": "   \n  "}), ""), None);
+    }
+
+    #[test]
+    fn brief_state_skips_duplicate_blob_rows() {
+        let mut s = BriefState {
+            mtime: std::time::UNIX_EPOCH,
+            len: 0,
+            end: 0,
+            at: 0.0,
+            votes: vec![],
+            last: String::new(),
+            used: 0,
+            model: Value::from(""),
+            effort: Value::Null,
+            pending: vec![],
+            seen_blobs: HashSet::new(),
+            out: Value::Null,
+        };
+        let blob_row = json!({
+            "type": "assistant",
+            "uuid": "blob-abc",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "Read",
+                    "input": {"file_path": "~/Development/Projects/seimei/a.rs"}
+                }]
+            }
+        });
+        s.apply(vec![blob_row.clone()]);
+        s.apply(vec![blob_row]);
+        assert_eq!(s.votes.len(), 1);
+        assert_eq!(s.pending.len(), 1);
     }
 }

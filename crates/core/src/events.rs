@@ -80,12 +80,11 @@ fn id(ev: &Value) -> i64 {
 
 #[derive(serde::Deserialize)]
 struct IdOnly {
-    #[serde(default)]
-    id: i64,
+    id: Option<i64>,
 }
 
 fn parse_id(line: &[u8]) -> Option<i64> {
-    serde_json::from_slice::<IdOnly>(line).ok().map(|v| v.id)
+    serde_json::from_slice::<IdOnly>(line).ok()?.id
 }
 
 fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
@@ -227,7 +226,7 @@ fn repair_file(path: &Path, bad: usize) -> std::io::Result<()> {
 }
 
 impl EventLog {
-    /// Loads the log. Lines that are not JSON (a write cut short by a full disk) are left out: the file as it was goes to <name>.bad, and the log is written again without them.
+    /// Loads the log from its tail window. Corrupted lines in the scanned tail (a write cut short by a full disk) are repaired: the original goes to <name>.bad and the log is rewritten without broken lines.
     pub fn open(path: &Path) -> std::io::Result<EventLog> {
         Self::open_with_cache(path, CACHE)
     }
@@ -436,52 +435,50 @@ impl EventLog {
 
     /// Persist an event and send it to every client.
     pub fn add(&self, ev: Value) -> Event {
-        let ev = {
-            let mut g = self.inner.lock().unwrap();
-            let Value::Object(mut ev) = ev else { panic!("an event is an object") };
-            g.apply_lane(&mut ev);
-            let next = g.last_id + 1;
-            ev.insert("id".into(), json!(next));
-            ev.insert("t".into(), json!(now()));
-            let ev = Arc::new(Value::Object(ev));
-            if g.file.is_none() {
-                match open_append(&self.path) {
-                    Ok(f) => {
-                        g.file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                        g.file = Some(f);
-                    }
-                    Err(e) => eprintln!("seimei: {}: {e}", self.path.display()),
+        let mut g = self.inner.lock().unwrap();
+        let Value::Object(mut ev) = ev else { panic!("an event is an object") };
+        g.apply_lane(&mut ev);
+        let next = g.last_id + 1;
+        ev.insert("id".into(), json!(next));
+        ev.insert("t".into(), json!(now()));
+        let ev = Arc::new(Value::Object(ev));
+        if g.file.is_none() {
+            match open_append(&self.path) {
+                Ok(f) => {
+                    g.file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    g.file = Some(f);
                 }
+                Err(e) => eprintln!("seimei: {}: {e}", self.path.display()),
             }
-            let Inner { file, file_len, write_buf, .. } = &mut *g;
-            if let Some(file) = file.as_mut() {
-                write_buf.clear();
-                let _ = serde_json::to_writer(&mut *write_buf, &*ev);
-                write_buf.push(b'\n');
-                let prev = *file_len;
-                if let Err(e) = file.write_all(write_buf) {
-                    eprintln!("seimei: {}: {e}", self.path.display());
-                    // No half line: the next event must start on a line of its own.
-                    let _ = file.set_len(prev);
-                } else {
-                    *file_len = prev + write_buf.len() as u64;
-                }
-                if write_buf.capacity() > 64 * 1024 {
-                    write_buf.shrink_to(4096);
-                }
-            }
-            g.last_id = next;
-            if g.cache_cap == 0 {
-                g.has_older = true;
+        }
+        let Inner { file, file_len, write_buf, .. } = &mut *g;
+        if let Some(file) = file.as_mut() {
+            write_buf.clear();
+            let _ = serde_json::to_writer(&mut *write_buf, &*ev);
+            write_buf.push(b'\n');
+            let prev = *file_len;
+            if let Err(e) = file.write_all(write_buf) {
+                eprintln!("seimei: {}: {e}", self.path.display());
+                // No half line: the next event must start on a line of its own.
+                let _ = file.set_len(prev);
             } else {
-                if g.events.len() == g.cache_cap {
-                    g.events.pop_front();
-                    g.has_older = true;
-                }
-                g.events.push_back(ev.clone());
+                *file_len = prev + write_buf.len() as u64;
             }
-            ev
-        };
+            if write_buf.capacity() > 64 * 1024 {
+                write_buf.shrink_to(4096);
+            }
+        }
+        g.last_id = next;
+        if g.cache_cap == 0 {
+            g.has_older = true;
+        } else {
+            if g.events.len() == g.cache_cap {
+                g.events.pop_front();
+                g.has_older = true;
+            }
+            g.events.push_back(ev.clone());
+        }
+        // Hold inner across fanout (strict inner -> subs lock order) so concurrent adds deliver rising ids.
         self.fanout(&ev);
         ev
     }
@@ -1158,6 +1155,40 @@ mod tests {
         assert_eq!(client.recv().await.unwrap()["text"], "hi");
         drop(client);
         assert!(!l.has_subscribers());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn parse_id_returns_none_when_missing() {
+        assert_eq!(parse_id(br#"{"type":"user"}"#), None);
+        assert_eq!(parse_id(br#"{"id":42,"type":"user"}"#), Some(42));
+    }
+
+    #[tokio::test]
+    async fn concurrent_adds_fan_out_in_strict_id_order() {
+        let (l, p) = log("order");
+        let l = Arc::new(l);
+        let mut rx = l.subscribe();
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let l = l.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        l.add(json!({"type": "user", "text": format!("{t}-{i}")}));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut prev = 0;
+        for _ in 0..200 {
+            let ev = rx.recv().await.unwrap();
+            let cur = id(&ev);
+            assert_eq!(cur, prev + 1);
+            prev = cur;
+        }
         let _ = std::fs::remove_file(&p);
     }
 }

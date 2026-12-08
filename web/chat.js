@@ -593,6 +593,7 @@ function secretCard(ev) {
   card.expires = ev.expires || 0;
   approvals.set(ev.aid, card);
   if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
+  else openApprovals.add(ev.aid);
   return card;
 }
 

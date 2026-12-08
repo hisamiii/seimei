@@ -2,7 +2,7 @@
 import { $, S, hooks, clock, finePointer, viewing, closeView, keep, reduced } from './util.js';
 import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
-import { setThreads, showThreads, renderThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
+import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
 import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';

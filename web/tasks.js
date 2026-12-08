@@ -41,7 +41,7 @@ export function setTasks(b) {
   const key = JSON.stringify(next);
   if (key === lastBoardKey && root().childElementCount > 0) return;
   board = next;
-  keep.later('tasks', board);
+  keep.later('tasks', () => board);
   if (archView && moved) loadArch();
   lastBoardKey = key;
   if (!root().hidden) {

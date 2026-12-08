@@ -24,7 +24,10 @@ export function setThreads(ev) {
   S.threads = ev.list || [];
   S.threadsArchived = ev.archived || 0;
   threadRows(S.threads);
-  if (S.tab === 'threads') refreshAll();
+  if (S.tab === 'threads') {
+    renderThreads();
+    refreshAll();
+  }
   hooks.chrome();
 }
 
