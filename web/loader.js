@@ -104,7 +104,7 @@ function revoke(url) {
 }
 
 // Returns a cached CSS url(...) string for [color], baking it on demand.
-export function spriteUrl(color) {
+function spriteUrl(color) {
   const key = (color || '').trim();
   if (!key) return Promise.resolve(null);
   const hit = sprites.get(key);

@@ -99,6 +99,17 @@ export function el(tag, cls, text) {
   return e;
 }
 
+// Reconcile a container's children in place without detaching already-mounted nodes.
+export function syncChildren(parent, next) {
+  const keep = new Set(next);
+  for (const child of [...parent.children]) {
+    if (!keep.has(child)) child.remove();
+  }
+  for (let i = 0; i < next.length; i++) {
+    if (parent.children[i] !== next[i]) parent.insertBefore(next[i], parent.children[i] || null);
+  }
+}
+
 export function svg(path, size = 16) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   s.setAttribute('width', size);
@@ -271,11 +282,9 @@ export async function post(path, body) {
   return r.json();
 }
 
-// A short note at the bottom for taps that could not do anything.
-let snackTimer = 0;
 // A short message at the bottom; action ({ label, run }) adds a button such as Undo.
-// It sits above whatever holds the bottom edge, never over the field: a page's composer, or the composer and navigation bar.
-// The rail layout has only the composer there.
+// Sits above whatever holds the bottom edge (a page's composer, the chat composer, or the bottom dock).
+let snackTimer = 0;
 function snackPlace() {
   const s = $('snack');
   const page = document.querySelector('#spage:not([hidden]) .scomposer');

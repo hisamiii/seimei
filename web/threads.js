@@ -1,13 +1,12 @@
 // Side threads: their list and archive, and the sheets of a thread's page (details, its model, send to seimei, make it a shikigami).
 // The page itself is the agent page's (agents.js, kind 'thread').
-import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, getJSON, snack } from './util.js';
+import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, getJSON, snack, ICON } from './util.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { row, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows, refreshRelativeTimes } from './agents.js';
 
 // Two speech bubbles: a side conversation.
 export const THR = 'M4.5 4.5h9A1.5 1.5 0 0 1 15 6v5.5A1.5 1.5 0 0 1 13.5 13H8.5L5 16v-3h-.5A1.5 1.5 0 0 1 3 11.5V6a1.5 1.5 0 0 1 1.5-1.5zM18 8.5h1.5A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v3l-3.5-3h-4A1.5 1.5 0 0 1 10 15.5V16';
 const AGENTS = 'M6 4h3.5A1.5 1.5 0 0 1 11 5.5V9a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 9V5.5A1.5 1.5 0 0 1 6 4zM14.5 4H18a1.5 1.5 0 0 1 1.5 1.5V9A1.5 1.5 0 0 1 18 10.5h-3.5A1.5 1.5 0 0 1 13 9V5.5A1.5 1.5 0 0 1 14.5 4zM6 13.5h3.5A1.5 1.5 0 0 1 11 15v3.5A1.5 1.5 0 0 1 9.5 20H6a1.5 1.5 0 0 1-1.5-1.5V15A1.5 1.5 0 0 1 6 13.5zM14.5 13.5H18a1.5 1.5 0 0 1 1.5 1.5v3.5A1.5 1.5 0 0 1 18 20h-3.5a1.5 1.5 0 0 1-1.5-1.5V15a1.5 1.5 0 0 1 1.5-1.5z';
-const CHEV = 'M9 6l6 6-6 6';
 const MODELS = ['opus', 'sonnet', 'haiku'];
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
@@ -91,7 +90,7 @@ function archRow(n) {
   t.append(el('b', null, 'Archived'), el('span', null, `${n} thread${n === 1 ? '' : 's'}`));
   const tl = el('span', 'tile done');
   tl.append(svg(ARCH, 20));
-  b.append(tl, t, svg(CHEV, 20));
+  b.append(tl, t, svg(ICON.chev, 20));
   b.addEventListener('click', openThreadsArch);
   return b;
 }
@@ -133,7 +132,7 @@ function renderArch() {
   else page.append(el('div', 'empty', q ? 'No matches' : 'Nothing archived. Quiet ones move here after a day.'));
 }
 
-export function renderThreads() {
+function renderThreads() {
   const top = page.scrollTop;
   if (archView) {
     renderArch();
@@ -208,7 +207,7 @@ export function threadDetails(r, changed) {
     const tunes = el('div', 'tunes m3x-seg');
     const b = el('button', 'tune-row sl');
     b.type = 'button';
-    b.append(el('span', 'tk', 'Model'), el('span', 'tv', humanModel(r.model)), svg(CHEV, 18));
+    b.append(el('span', 'tk', 'Model'), el('span', 'tv', humanModel(r.model)), svg(ICON.chev, 18));
     b.addEventListener('click', () => modelSheet(r, changed));
     tunes.append(b);
     parts.push(tunes);

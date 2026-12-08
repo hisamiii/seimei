@@ -1,6 +1,6 @@
 // Settings: fingerprint login, the phone app and its pairing, this browser's notifications, the theme, the activity log, the secrets, and logging out.
 import { deviceName, register, supported } from './passkey.js';
-import { $, S, brand, whoName, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
+import { $, S, brand, whoName, el, svg, clock, dayKey, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
 import { main, toBottom } from './chat.js';
 import { sheet, sheetOpen, showSheet } from './sheet.js';
 import { openThemes } from './themepick.js';
@@ -38,7 +38,7 @@ const ICONS = {
 };
 
 // The Settings page: M3E segmented lists with trailing chevrons for sheet openers and a separate logout row.
-export function renderSettings() {
+function renderSettings() {
   const row = (icon, label, run, { chev = false, danger = false } = {}) => {
     const b = el('button', `mopt sl${danger ? ' danger' : ''}`);
     b.type = 'button';
@@ -168,7 +168,7 @@ async function openAudit() {
   const list = el('div', 'alist');
   let day = null;
   for (const c of r.calls) {
-    const d = new Date(c.t * 1000).toDateString();
+    const d = dayKey(c.t);
     if (d !== day) {
       day = d;
       list.append(el('div', 'aday', dayLabel(c.t)));

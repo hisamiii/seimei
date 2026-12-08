@@ -73,6 +73,7 @@ const BB = {
 const CAL = {
   B: 'ℬ', E: 'ℰ', F: 'ℱ', H: 'ℋ', I: 'ℐ', L: 'ℒ', M: 'ℳ', R: 'ℛ',
 };
+const FRAK = { C: 'ℭ', H: 'ℌ', I: 'ℑ', R: 'ℜ', Z: 'ℨ' };
 
 function styleChars(s, kind) {
   let out = '';
@@ -83,7 +84,7 @@ function styleChars(s, kind) {
     } else if (kind === 'cal' && code >= 65 && code <= 90) {
       out += CAL[ch] || String.fromCodePoint(0x1D49C + (code - 65));
     } else if (kind === 'frak' && code >= 65 && code <= 90) {
-      out += ({ C: 'ℭ', H: 'ℌ', I: 'ℑ', R: 'ℜ', Z: 'ℨ' })[ch] || String.fromCodePoint(0x1D504 + (code - 65));
+      out += FRAK[ch] || String.fromCodePoint(0x1D504 + (code - 65));
     } else if (kind === 'frak' && code >= 97 && code <= 122) {
       out += String.fromCodePoint(0x1D51E + (code - 97));
     } else {
@@ -200,13 +201,11 @@ class Parser {
       if (k.t === 'open') { depth++; out += '{'; }
       else if (k.t === 'close') { depth--; if (depth > 0) out += '}'; }
       else if (k.t === 'cmd') out += k.v.length === 1 ? k.v : (GREEK[k.v] || SYM_OP[k.v] || SYM_ID[k.v] || `\\${k.v}`);
-      else out += (out && k.t === 'id' && /[A-Za-z0-9]$/.test(out) ? '' : '') + k.v;
+      else out += k.v;
     }
     return out;
   }
 
-  // Reads raw text preserving spaces from the original TeX? For \text{...}, tokens lost spaces, so parse a clean text span.
-  // Handled in tokenizeText below via raw source, or simple token join when parsed from tokens.
   delim() {
     const t = this.next();
     if (!t) return '';

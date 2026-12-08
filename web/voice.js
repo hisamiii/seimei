@@ -1,8 +1,8 @@
 // Voice calls (docs/voice.md): the voice button in an empty composer starts a hands-free call with the voice partner over /api/voice/ws.
 // The microphone goes up as 16 kHz PCM16 without pause, silence included; the partner's audio comes down and plays at once.
 // The page cuts the partner off itself when the user talks over it, well before the partner's own detection does.
-import { $, S, el, snack, say, toLogin } from './util.js';
-import { render, toBottom, nearBottom } from './chat.js';
+import { $, S, snack, say, toLogin } from './util.js';
+import { render } from './chat.js';
 import { Down, Barge, BARGE, RATE, FRAME, toPcm16, fromPcm16, level } from './pcm.js';
 import { frameDb } from './phrases.js';
 import { Stream, streamable } from './stream.js';
@@ -93,7 +93,7 @@ async function start() {
     const c = {
       // Where the partner's audio goes: a context and the node to connect to (see PATHS).
       sink: player ? { stream: player, path: 'stream' } : { ctx, out, path: 'page' }, got: 0, peak: -Infinity, beeps: 0, fallback: '',
-      ctx, stream, ws, src, proc, out, t0: performance.now(), since: Date.now() / 1000, saying: '', down: new Down(ctx.sampleRate), barge: new Barge(BARGE, learned()),
+      ctx, stream, ws, src, proc, out, t0: performance.now(), since: Date.now() / 1000, down: new Down(ctx.sampleRate), barge: new Barge(BARGE, learned()),
       pending: new Float32Array(0), sources: new Set(), until: 0, muted: false, state: 'connecting',
       levels: Array(BARS).fill(0), mic: 0, heard: 0, lock: null, lastSec: -1,
       // What was scheduled to play, as [start, end, dBFS], for the echo check.

@@ -4,7 +4,7 @@
 // theme-boot.js puts the last tokens back before the first paint.
 
 const KEY = 'seimei.theme', VARS = 'seimei.themeVars', SEED = 'seimei.themeSeed';
-export const THEMES = ['catppuccin', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
+const THEMES = ['catppuccin', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
 const files = {};
 const dark = matchMedia('(prefers-color-scheme: dark)');
 let serverSeed = load(SEED);

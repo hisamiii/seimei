@@ -57,7 +57,7 @@ function showError(path, msg) {
   showSheet('file');
 }
 
-export async function openLocalFile(path, start = 0, end = 0) {
+async function openLocalFile(path, start = 0, end = 0) {
   if (!path) return;
   let res;
   try {

@@ -99,7 +99,8 @@ const ICONS = {
   Edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4',
   Search: 'M11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14zM16 16l4 4',
   Web: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18',
-  Tool: 'M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-2.4z',  Think: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
+  Tool: 'M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-2.4z',
+  Think: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
 };
 
 // The built-in plugins' tools (mcp__browser__browser_tabs) read like seimei's own, as they were named before them.
@@ -325,7 +326,7 @@ class Activity {
 
 // ---------- cards ----------
 
-export const loader = (cls = '', color = null) => {
+const loader = (cls = '', color = null) => {
   const l = el('span', `loader ${cls}`.trim());
   l.append(el('i'));
   if (color) tintLoader(l, color);
@@ -337,7 +338,6 @@ const ASK = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6
 const CHEV = 'M9.5 6l6 6-6 6';
 // The model as its product name ("opus" as "Opus"), then the effort
 const model = (ev) => [ev.model && humanModel(ev.model), ev.effort && humanEffort(ev.effort)].filter(Boolean).join(', ');
-const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
 
 // Incremental markdown update for a streaming bubble: completed top-level blocks are appended once and left untouched.
@@ -426,7 +426,7 @@ function workerCard(ev) {
   done.title = 'Mark done';
   done.setAttribute('aria-label', done.title);
   done.dataset.settle = ev.worker;
-  done.append(svg(ALLOW, 18));
+  done.append(svg(ICON.check, 18));
   head.append(badge, title, done);
   card.append(head);
   if (ev.text) {
@@ -502,8 +502,6 @@ const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1
 const PLAN = 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01';
 const PEN = 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4';
 const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled by a restart', cancelled: 'Canceled' };
-const ALLOW = 'M5 12.5l4.5 4.5L19 7.5';
-const ASKS = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
 const KEY = 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01';
 
 const SUB = { desktop: 'a desktop action' };
@@ -578,7 +576,7 @@ function secretCard(ev) {
   const foot = el('div', 'foot');
   const refuse = el('button', 'btn tonal sl morph', 'Refuse');
   const give = el('button', 'btn filled sl morph');
-  give.append(svg(ALLOW, 20), 'Give');
+  give.append(svg(ICON.check, 20), 'Give');
   refuse.type = give.type = 'button';
   give.disabled = true;
   foot.append(el('span', 'left'), refuse, give);
@@ -636,7 +634,7 @@ function approvalCard(ev) {
   const question = ev.action === 'question';
   const card = el('div', `wcard approval${perm ? ' perm' : ''}${ev.action === 'plan' ? ' plan' : ''}${question ? ' question' : ''}`);
   const badge = el('span', 'badge');
-  badge.append(svg(ev.action === 'plan' ? PLAN : question ? ASKS : LOCK, 18));
+  badge.append(svg(ev.action === 'plan' ? PLAN : question ? ASK : LOCK, 18));
   const head = el('div', 'head');
   const title = el('div', 'title');
   const actor = whoName(ev.who);
@@ -695,7 +693,7 @@ function approvalCard(ev) {
   const left = el('span', 'left');
   const deny = el('button', 'btn tonal sl morph', denyOpt?.label || 'Deny');
   const ok = el('button', 'btn filled sl morph');
-  ok.append(svg(ALLOW, 20), once?.label || 'Allow');
+  ok.append(svg(ICON.check, 20), once?.label || 'Allow');
   deny.type = ok.type = 'button';
   deny.addEventListener('click', () => answer('deny', 'deny', '', deny));
   ok.addEventListener('click', () => answer('approve', 'once', '', ok));
@@ -933,8 +931,6 @@ const inTraj = (ev) => ev.lane === 't';
 // Texts of the user's and seimei's messages by event id, for reply anchors and quotes.
 const said = new Map();
 const REPLY = 'M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11';
-const WAVE = 'M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4';
-const CHEVRON = 'M6 9l6 6 6-6';
 
 const ENDED = { done: 'finished', failed: 'failed', stopped: 'was stopped', interrupted: 'was interrupted' };
 
@@ -1284,7 +1280,7 @@ function clearStopping() {
   stopTimer = 0;
 }
 
-export function updateComposer() {
+function updateComposer() {
   if (!S.session.busy && stopping) clearStopping();
   const typing = input.value.trim() !== '' || attachments.length > 0;
   const stop = !!(S.session.busy && !typing);

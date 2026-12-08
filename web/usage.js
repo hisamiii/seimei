@@ -1,5 +1,5 @@
 // The Usage tab: harness picker, pool-grouped quota, unified sessions, API-equivalent yield, and cache telemetry.
-import { $, S, hooks, brand, el, svg, clock, fmtPct, getJSON, home, wearShape, ICON } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, fmtPct, getJSON, home, wearShape, ICON, syncChildren } from './util.js';
 import { nav } from './drawer.js';
 
 const page = $('usage');
@@ -9,16 +9,12 @@ const STALE_SEC = 15 * 60;
 const SESSION_LIMIT = 5;
 const PICK_KEY = 'seimei.usage-harness';
 
-const PATH_EXPAND = 'M6 9l6 6 6-6';
 const PATH_TERM = 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM7.5 10l3 2.5-3 2.5M12.5 15h4';
 const PATH_THREAD = 'M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-4 3V8a2 2 0 0 1 2-2z';
-const PATH_SPARK = 'M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z';
 const PATH_OPEN = 'M5 12h14M13 6l6 6-6 6';
 
 // Usage stays neutral until 80% warn and 90% error.
 export const tone = (u) => (u >= 0.9 ? 'bad' : u >= 0.8 ? 'warn' : 'ok');
-
-export { fmtPct };
 
 const usd = (n) => {
   const v = Number(n || 0);
@@ -118,7 +114,7 @@ function burnProjection(w, spanSec) {
 }
 
 function expandChevron() {
-  const s = svg(PATH_EXPAND, 20);
+  const s = svg(ICON.down, 20);
   s.classList.add('uchev');
   return s;
 }
@@ -685,7 +681,7 @@ function buildSessionTile(s) {
     wearShape(tile, s.name || s.id);
     if (s.state === 'working') tile.classList.add('work');
     else if (s.state === 'asking') tile.classList.add('ask');
-    tile.append(svg(PATH_SPARK, 19));
+    tile.append(svg(ICON.spark, 19));
   }
   return tile;
 }
@@ -1381,7 +1377,7 @@ function patchCache(hkey) {
           ui.showAllSessions = true;
           ui.openSession = f.id;
           patchSessions(hkey);
-          document.getElementById(`sess-${f.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          $(`sess-${f.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
         });
         return b;
       }));
@@ -1390,17 +1386,4 @@ function patchCache(hkey) {
   }
 
   syncChildren(dom.cacheGrp, nodes);
-}
-
-// Reconcile a container's children in place without detaching already-mounted nodes.
-function syncChildren(parent, next) {
-  const nextSet = new Set(next);
-  for (const child of [...parent.children]) {
-    if (!nextSet.has(child)) child.remove();
-  }
-  for (let i = 0; i < next.length; i++) {
-    if (parent.children[i] !== next[i]) {
-      parent.insertBefore(next[i], parent.children[i] || null);
-    }
-  }
 }

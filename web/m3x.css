@@ -12,12 +12,9 @@
   --shape-lg: 16px;
   --shape-lg-inc: 20px;
   --shape-xl: 28px;
-  --shape-xl-inc: 32px;
-  --shape-xxl: 48px;
   --shape-full: 999px;
 
   /* Emphasized type: same size, heavier weight (Google Sans Flex has the axis) */
-  --w-regular: 400;
   --w-emph: 600;
 
   /* Spatial springs (they overshoot: position, size, shape) */
@@ -161,7 +158,6 @@
 .tile { width: 44px; height: 44px; transition: border-radius var(--spring-ms) var(--spring); }
 .tile.ask { background: var(--warn); color: var(--on-warn); border-radius: var(--shape-lg); }
 .tile.work { border-radius: 50%; }
-.tile.work .loader > i { width: 28px; height: 28px; }
 .tile.idle { border-radius: 50%; }
 .tile.done { border-radius: 50%; background: var(--container-high); }
 .agroup.done .agent { background: color-mix(in srgb, var(--container) 55%, var(--surface-low)); }
@@ -831,10 +827,10 @@ body.offline .hello, body.offline #fp-card { display: none; }
 .qic[style*="--me"] { border-radius: 0; clip-path: var(--me); }
 .qt b { font-size: 16px; line-height: 24px; font-weight: 500; color: var(--on-warn-container); }
 .qt small, .qt span { color: var(--on-warn-container); opacity: .85; }
-.qcard .qopts, .qcard .opts { gap: 2px; }
-.qcard .qopt, .qcard .opt { border: 0; border-radius: var(--shape-xs); background: color-mix(in srgb, var(--warn) 10%, var(--warn-container)); min-height: 56px; }
-.qcard .qopt:first-child, .qcard .opt:first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
-.qcard .qopt:last-child, .qcard .opt:last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
+.qcard .qopts { gap: 2px; }
+.qcard .qopt { border: 0; border-radius: var(--shape-xs); background: color-mix(in srgb, var(--warn) 10%, var(--warn-container)); min-height: 56px; }
+.qcard .qopt:first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
+.qcard .qopt:last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
 .qnote { color: var(--on-warn-container); opacity: .85; font-size: 12px; line-height: 16px; }
 
 /* Stop on a working shikigami's page: the same square as in chat */
@@ -847,7 +843,6 @@ body.offline .hello, body.offline #fp-card { display: none; }
 /* ---------- Login: one mark, no tile behind it, no rules around "or" ---------- */
 .signin .mark { background: none; width: auto; height: auto; color: var(--primary); margin-bottom: 0; }
 .signin h1 { font-size: 28px; line-height: 36px; }
-.signin .sub { font-size: 14px; line-height: 20px; }
 .signin .btn { border-radius: 28px; font-size: 16px; font-weight: 500; }
 .signin .btn.filled { font-weight: var(--w-emph); }
 .signin .field { border-radius: var(--shape-lg); background: var(--container); box-shadow: inset 0 0 0 1px var(--outline-variant); }
@@ -930,14 +925,9 @@ body.offline .hello, body.offline #fp-card { display: none; }
 .prow .btn.text { min-height: 48px; padding: 0 16px; border-radius: 24px; }
 .prow .btn.text.danger { color: var(--error); }
 
-/* ---------- Menu ---------- */
-.menu { border-radius: var(--shape-lg); }
-.menu button { min-height: 48px; font-size: 14px; }
-
 /* ---------- On the type scale (12/14/16/20/22/28/34): what the rules above left between steps ---------- */
 code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14px; }
 .wcard.approval .choices.m3x-seg .choice small, .wcard.approval .choices.m3x-seg .choice code { font-size: 12px; }
-.wcard.approval .choices.m3x-seg .choice code { font-size: 12px; }
 .wcard.approval .foot .btn, .working, .prow .btn.text { font-size: 14px; }
 .wcard.approval.settled .foot .left { font-size: 12px; line-height: 16px; font-weight: 500; }
 .wcard.approval.approved .foot .left { color: var(--ok); }
@@ -954,23 +944,18 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 .stl h4, .sthread h4 { font-size: 16px; line-height: 24px; }
 .qopt b { font-size: 14px; line-height: 20px; }
 .qopt small { font-size: 12px; line-height: 16px; }
-.meter .pct { font-size: 34px; line-height: 40px; }
-.meter span, .meter .sub { font-size: 14px; line-height: 20px; }
 .usage-note { font-size: 14px; line-height: 20px; }
-.crow b, .urow b { font-size: 16px; line-height: 24px; }
 .away p { font-size: 16px; line-height: 24px; }
 .card .actions .btn { font-size: 14px; }
 .archrow .txt b { font-size: 16px; line-height: 24px; }
 .archrow .txt span { font-size: 14px; line-height: 20px; }
 .msg.assistant code { font-size: 14px; }
 .qt small { font-size: 12px; line-height: 16px; }
-.urow span, .urow time { font-size: 14px; line-height: 20px; }
 
 /* Busy button spinner and the jump-to-latest pill */
 .btn.busy { gap: 8px; }
 .btn.busy:disabled, .btn.held:disabled { opacity: 1; }
 .btn.held:disabled { opacity: .38; }
-.btn.busy::before { content: ""; flex: none; width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .8s linear infinite; }
 .jump { position: fixed; left: 50%; right: auto; transform: translateX(-50%); bottom: 96px; display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 18px 0 14px; border: 0; border-radius: var(--shape-full); background: var(--tonal); color: var(--on-tonal); font: 500 14px/20px var(--sans); box-shadow: 0 2px 8px rgb(0 0 0 / .28); z-index: 5; }
 .jump b { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--primary); color: var(--on-primary); font: 600 12px/20px var(--sans); text-align: center; font-variant-numeric: tabular-nums; }
 
@@ -1001,17 +986,12 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
    The selected ring sits in the box: 2 clear, then 2 ring. */
 .tdot { width: 48px; height: 48px; margin: 0; background-clip: content-box !important; padding: 4px; border: 0; box-sizing: border-box; }
 .tdot.on { box-shadow: inset 0 0 0 2px var(--text); }
-.tseed { width: 48px; height: 48px; }
-
-/* Nav: the active pill on primary (7.3:1 on the bar), its icon on-primary; the label keeps its color */
 
 /* Usage is neutral, as primary is for working: meters, percentages and the idle nav ring are on-surface-variant on an outline-variant track.
    Error only near the limit (90%+); the 5-hour note is plain supporting text.
    theme.js maps no outlineVariant, so it is mixed from the theme's outline. */
 :root { --outline-variant: color-mix(in srgb, var(--outline) 45%, var(--surface)); }
 .note.warn { color: var(--text-2); }
-.meter, .meter.ok, .meter.warn { --tone: var(--text-2); }
-.meter.bad { --tone: var(--error); }
 .ditem .ring-ico .t { stroke: var(--outline-variant); opacity: 1; }
 .ring-ico .f { stroke: var(--text-2); }
 .ditem[data-tone="warn"] .ring-ico .f { stroke: var(--warn); }
@@ -1043,7 +1023,6 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 .qcard .qopt small { color: var(--on-warn-container); opacity: .82; }
 
 /* Sending: the contained indicator in the button; the row fixes the widths, not the label */
-.btn.busy::before { content: none; }
 .wcard.approval .foot .btn.tonal { flex: 1 1 0; }
 .wcard.approval .foot .btn.filled { flex: 1.4 1 0; }
 .wcard.approval .choice.held:disabled { opacity: .38; }
@@ -1052,8 +1031,6 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 .tasks { padding-left: 0; padding-right: 0; }
 .tview { margin: 4px 0; }
 .tview + .tgrp { margin-top: 20px; }
-
-.archrow .cnt { flex: none; font-size: 14px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 
 /* The choices as one segmented group */
 .qcard .qopts { display: flex; flex-direction: column; }
@@ -1071,8 +1048,6 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 
 /* The note button round and tonal like Deny */
 .wcard.approval .foot .btn.icon { border-radius: 26px; background: var(--tonal); color: var(--on-tonal); }
-
-.usage-h { color: var(--text-2); }
 
 /* The buttons under the title */
 .card .actions { margin: 12px 0 0; gap: 8px; }
@@ -1118,20 +1093,6 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
   --shape-gem: polygon(50.65% 0.01%, 58.31% 1.67%, 64.99% 5.84%, 70.96% 10.15%, 76.68% 14.28%, 82.41% 18.42%, 88.15% 23.04%, 92.31% 29.13%, 94.33% 36.24%, 95.35% 43.42%, 96.37% 50.61%, 97.44% 58.15%, 98.47% 66.45%, 96.97% 74.71%, 92.39% 81.65%, 85.37% 86.31%, 78.02% 89.65%, 71.10% 92.79%, 64.25% 95.89%, 57.09% 98.92%, 49.35% 99.99%, 41.66% 98.52%, 34.60% 95.36%, 27.78% 92.24%, 20.84% 89.05%, 13.41% 85.64%, 6.71% 80.59%, 2.58% 73.38%, 1.60% 65.03%, 2.76% 56.85%, 3.85% 49.40%, 4.89% 42.25%, 5.95% 35.05%, 8.29% 28.06%, 12.74% 22.18%, 18.57% 17.73%, 24.29% 13.63%, 30.03% 9.51%, 36.08% 5.18%, 42.93% 1.25%);
   --shape-puffy-diamond: polygon(50.65% 0.02%, 58.16% 2.49%, 63.73% 9.55%, 66.92% 17.85%, 73.18% 18.96%, 78.24% 22.49%, 81.41% 27.80%, 82.05% 34.19%, 92.00% 36.96%, 98.22% 43.01%, 99.98% 50.65%, 97.51% 58.16%, 90.45% 63.73%, 82.15% 66.92%, 81.04% 73.18%, 77.51% 78.24%, 72.20% 81.41%, 65.81% 82.05%, 63.04% 92.00%, 56.99% 98.22%, 49.35% 99.98%, 41.84% 97.51%, 36.27% 90.45%, 33.08% 82.15%, 26.82% 81.04%, 21.76% 77.51%, 18.59% 72.20%, 17.95% 65.81%, 8.00% 63.04%, 1.78% 56.99%, 0.02% 49.35%, 2.49% 41.84%, 9.55% 36.27%, 17.85% 33.08%, 18.96% 26.82%, 22.49% 21.76%, 27.80% 18.59%, 34.19% 17.95%, 36.96% 8.00%, 43.01% 1.78%);
 }
-.shape-circle { clip-path: var(--shape-circle); }
-.shape-cookie4 { clip-path: var(--shape-cookie4); }
-.shape-cookie6 { clip-path: var(--shape-cookie6); }
-.shape-cookie9 { clip-path: var(--shape-cookie9); }
-.shape-cookie12 { clip-path: var(--shape-cookie12); }
-.shape-clover4 { clip-path: var(--shape-clover4); }
-.shape-clover8 { clip-path: var(--shape-clover8); }
-.shape-sunny { clip-path: var(--shape-sunny); }
-.shape-very-sunny { clip-path: var(--shape-very-sunny); }
-.shape-soft-burst { clip-path: var(--shape-soft-burst); }
-.shape-flower { clip-path: var(--shape-flower); }
-.shape-pentagon { clip-path: var(--shape-pentagon); }
-.shape-gem { clip-path: var(--shape-gem); }
-.shape-puffy-diamond { clip-path: var(--shape-puffy-diamond); }
 
 /* ===== final ===== */
 /* The expressive moments on top of the showcase and the shape library: by shape, weight, colour and motion, never by size.
@@ -1173,7 +1134,6 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
   content: ""; position: absolute; inset: 0; background: var(--primary); clip-path: var(--me);
   animation: tile-work 9s linear infinite; animation-delay: inherit;
 }
-.tile.sh.work .loader { display: none; }
 .tile.sh.work > svg { position: relative; z-index: 1; animation: none; }
 .tile.sh.idle { background: var(--container-highest); color: var(--text-2); }
 .tile.sh.ask { background: var(--warn); color: var(--on-warn); }
@@ -1217,23 +1177,19 @@ html.doc-hidden .tile.sh.work::before,
 html.doc-hidden .tr.k-run .prog i,
 html.doc-hidden .tr.k-run .prog i::before,
 html.doc-hidden .status[data-s="working"] .dot,
-html.doc-hidden .taskbar .dot,
 html.doc-hidden .chip .spin,
 html.doc-hidden .call.run b,
 html.doc-hidden .working::before,
-html.doc-hidden .spinner,
 html.doc-hidden .tile.work svg,
 html.doc-hidden .field .live .wait i,
 html.doc-hidden .fab.stopping .square,
 html.doc-hidden .field .mic.busy .spin,
-html.doc-hidden .btn.busy::before,
 body.spage-open #log .loader > i,
 body.spage-open #log .loader > i::before,
 body.spage-open #log .tr.k-run .prog i,
 body.spage-open #log .tr.k-run .prog i::before,
 body.spage-open #log .call.run b,
 body.spage-open #working::before,
-body.spage-open .taskbar .dot,
 body.spage-open #agents .tile.sh.work::before,
 body.spage-open #threads .tile.sh.work::before,
 body.spage-open #watches .tile.sh.work::before { animation-play-state: paused; }
@@ -1250,7 +1206,7 @@ body.spage-open #watches .tile.sh.work::before { animation-play-state: paused; }
 
 @media (prefers-reduced-motion: reduce) {
   .tile.sh.work::before, .tr.k-run .prog.zero i, .tr.k-run .prog.ind i, .allclear .shape,
-  .taskbar .dot, .fab.stopping .square, .field .mic.busy .spin, .call.run b, .field .live .wait i { animation: none; }
+  .fab.stopping .square, .field .mic.busy .spin, .call.run b, .field .live .wait i { animation: none; }
   .fab:active, .btn:active, .chip:active { scale: none; }
 }
 
@@ -1340,7 +1296,6 @@ h1[tabindex="-1"]:focus { outline: none; }
 .dhd svg { opacity: .7; }
 .tile.mini { flex: none; width: 28px; height: 28px; display: grid; place-items: center; }
 .tile.mini svg { width: 16px; height: 16px; }
-.tile.mini .loader { transform: scale(.6); }
 .ditem.ag .lbl { display: flex; align-items: baseline; gap: 6px; }
 .ditem.ag .lbl b { font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
 .ditem.ag .lbl small { flex: 1 1 0; min-width: 40px; font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; }

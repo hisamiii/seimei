@@ -1,9 +1,8 @@
-// One bottom sheet, filled with a shikigami, one of the user's sessions, or the activity log.
-import { $ } from './util.js';
+// One bottom sheet, filled with a details view, a picker, or a menu.
+import { $, reduced } from './util.js';
 
-export const sheet = { wrap: $('sheet-wrap'), body: $('sheet-body'), view: null, worker: null, log: null, renderer: null, head: null };
+export const sheet = { wrap: $('sheet-wrap'), body: $('sheet-body'), view: null };
 const panel = $('sheet');
-const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const CLOSE_FALLBACK_MS = 220;
 let closeTimer = null;
 let onEnd = null;
@@ -34,11 +33,7 @@ export function showSheet(view) {
   const wasOpen = sheetOpen();
   cancelClose();
   sheet.view = view;
-  if (view !== 'worker') {
-    sheet.worker = null;
-    sheet.renderer = null;
-  }
-  sheet.body.classList.toggle('scroll', view !== 'worker');
+  sheet.body.classList.add('scroll');
   sheet.wrap.hidden = false;
   if (backing) {
     // A close's history.back() is still in flight; re-push once its popstate settles.
@@ -51,14 +46,12 @@ export function showSheet(view) {
 export function closeSheet(fromHistory = false) {
   if (!sheetOpen()) return;
   sheet.view = null;
-  sheet.worker = null;
-  sheet.renderer = null;
   reopened = false;
   if (!fromHistory && !backing && history.state?.sheet) {
     backing = true;
     history.back();
   }
-  if (reducedMotion.matches) {
+  if (reduced()) {
     finishClose();
     return;
   }

@@ -113,11 +113,6 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .glyph.g22 { width: 22px; height: 22px; }
 .glyph.g40 { width: 40px; height: 40px; }
 .glyph.g48 { width: 48px; height: 48px; }
-.avatar {
-  flex: none; width: 40px; height: 40px; border-radius: 50%;
-  background: var(--primary-container); color: var(--on-primary-container);
-  display: grid; place-items: center;
-}
 .bar .titles { flex: 1; min-width: 0; }
 .bar h1 { display: inline; margin: 0; font-size: 22px; font-weight: 500; letter-spacing: -.01em; line-height: 28px; }
 .bar .harness { margin-left: 8px; font-size: 12px; line-height: 16px; color: var(--text-3); }
@@ -405,7 +400,6 @@ body.login > main { grid-row: 1; }
   background: var(--primary-container); color: var(--on-primary-container); display: grid; place-items: center;
 }
 .signin h1 { margin: 0; font-size: 28px; font-weight: 500; letter-spacing: -.02em; }
-.signin .sub { margin: -6px 0 14px; color: var(--text-3); }
 .signin .btn { min-height: 56px; border-radius: 18px; }
 .or { display: flex; align-items: center; gap: 12px; color: var(--text-3); font-size: 13px; }
 .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--container-high); }
@@ -470,11 +464,6 @@ body:not([data-tab="chat"]):not([data-tab="threads"]) #new-thread { display: non
 .wcard .body a { color: var(--primary); }
 .wcard .more { align-self: flex-start; border: 0; background: none; color: var(--primary); font-size: 13px; font-weight: 500; padding: 15px 8px; margin: -15px -8px; border-radius: 8px; }
 
-.run { --t-bg: var(--primary-container); --t-fg: var(--on-primary-container); --t-dot: var(--primary); }
-.ok { --t-bg: var(--ok-container); --t-fg: var(--on-ok-container); --t-dot: var(--ok); }
-.bad { --t-bg: var(--error-container); --t-fg: var(--on-error-container); --t-dot: var(--error); }
-.idle { --t-bg: var(--container-high); --t-fg: var(--text); --t-dot: var(--text-3); }
-
 /* Bottom sheet */
 @keyframes sheetUp { from { transform: translateY(100%); } to { transform: none; } }
 @keyframes sheetDown { from { transform: none; } to { transform: translateY(100%); } }
@@ -492,7 +481,6 @@ body:not([data-tab="chat"]):not([data-tab="threads"]) #new-thread { display: non
 .sheet-wrap.closing .sheet { animation: sheetDown var(--effects-fast-ms, 160ms) var(--effects-fast, ease-out) forwards; }
 .handle { flex: none; align-self: center; width: 32px; height: 4px; border-radius: 2px; background: var(--outline); margin: 16px 0 8px; }
 .sheet-body { display: flex; flex-direction: column; gap: 14px; min-height: 0; flex: 1; padding: 6px 20px 16px; }
-.sheet .question { background: var(--warn-container); color: var(--on-warn-container); border-radius: 16px; padding: 12px 14px; font-size: 14px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .sheet h2.list { margin: 0; font-size: 22px; font-weight: 500; }
 
 /* Images */
@@ -632,27 +620,8 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .wcard.approval .secret-box small { font-size: 12.5px; color: var(--text-3); padding: 0 4px; }
 
 /* Usage */
-.meter { display: flex; flex-direction: column; gap: 8px; background: var(--surface-low); border-radius: 20px; padding: 14px 16px; --tone: var(--ok); }
-.meter.warn { --tone: var(--warn); }
-.meter.bad { --tone: var(--error); }
-.meter .top { display: flex; align-items: baseline; justify-content: space-between; }
-.meter b { font-weight: 500; font-size: 15px; }
-.meter .pct { font-size: 28px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--tone); }
-.meter .bar-track { height: 8px; border-radius: 4px; background: var(--container-high); overflow: hidden; }
-.meter .bar-track i { display: block; height: 100%; border-radius: 4px; background: var(--tone); transition: width .6s var(--ease); }
-.meter .sub { font-size: 13px; color: var(--text-3); }
 .usage-note { margin: 0; font-size: 13px; color: var(--text-3); }
-.usage-h { margin: 6px 0 0; font-size: 14px; font-weight: 500; color: var(--text-2); }
-.ulist { display: flex; flex-direction: column; overflow-y: auto; }
-.urow { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 10px 0; border-top: 1px solid var(--container-high); }
-.urow:first-child { border-top: 0; }
-.urow b { font-weight: 500; font-size: 14px; }
-.urow time { font-size: 12px; color: var(--text-3); text-align: right; }
-.urow span { grid-column: 1 / 3; font-size: 13px; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.urow .tags { display: inline-flex; gap: 4px; margin-left: 8px; vertical-align: 1px; }
 .tag { font: 500 11px/16px var(--sans); font-style: normal; padding: 0 6px; border-radius: 6px; background: var(--container-high); color: var(--text-2); }
-.tag.yours { background: var(--tonal); color: var(--on-tonal); }
-.quota { display: flex; flex-direction: column; gap: 14px; }
 /* The harness picker: an M3 Expressive connected button group; the picked one turns fully round. */
 .hsel { display: flex; gap: 2px; }
 .hsel button {
@@ -663,25 +632,9 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .hsel button:first-child { border-radius: 20px 8px 8px 20px; }
 .hsel button:last-child { border-radius: 8px 20px 20px 8px; }
 .hsel button.on { border-radius: 20px; background: var(--primary); color: var(--on-primary); }
-.cost, .metrics { display: flex; flex-direction: column; gap: 8px; }
-.crow { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 2px 8px; padding: 10px 0; border: 0; border-top: 1px solid var(--container-high); background: none; text-align: left; }
-.crow:first-child { border-top: 0; }
-.crow b { font-weight: 500; font-size: 15px; }
-.crow .amt { font-size: 20px; font-variant-numeric: tabular-nums; }
-.crow small { grid-column: 1 / 3; font-size: 12px; color: var(--text-3); }
-.crow .chev { color: var(--text-3); transition: transform .2s var(--ease); }
-.crow.open .chev { transform: rotate(90deg); }
-.mfacts { padding: 2px 0 12px; font-size: 13px; gap: 4px 14px; }
-.mfacts dd { font-variant-numeric: tabular-nums; }
-.metrics .btn.text { align-self: flex-start; margin-top: 4px; }
-.cmodels { display: flex; flex-direction: column; gap: 6px; padding: 0 0 10px; }
-.cmodel { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; background: var(--surface-low); border-radius: 14px; padding: 8px 12px; font-size: 14px; }
-.cmodel .amt { font-variant-numeric: tabular-nums; }
-.cmodel small { grid-column: 1 / 3; font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 
 .sheet-body.scroll { overflow-y: auto; overscroll-behavior: contain; }
 
-/* Activity log */
 /* Phone app sheet */
 .pblock { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 16px 0 4px; }
 .pcode { display: flex; flex-direction: column; gap: 6px; }
@@ -705,7 +658,6 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .atop .tool { color: var(--text-2); }
 .atop .tag { font-size: 12px; padding: 0 8px; border-radius: 6px; background: var(--container-high); color: var(--text-2); }
 .arow.bad .tag { background: var(--error-container); color: var(--error); }
-.arow.ok .tag { background: var(--ok-container); color: var(--ok); }
 .arow code { font: 12px/1.45 var(--mono); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Tasks: the lane's box; its rows are in m3x.css */
@@ -742,20 +694,9 @@ body:not([data-tab="chat"]) .composer { display: none; }
 .ditem[data-tone="bad"] .ring-ico .f { stroke: var(--error); }
 .ditem[data-tone=""] .ring-ico .f { stroke: none; }
 
-/* Agents: M3 lists; running work shows a progress indicator, not a colored chip */
-.sec { display: flex; align-items: baseline; justify-content: space-between; padding: 16px 4px 8px; font-size: 14px; font-weight: 500; color: var(--primary); }
-.sec small { font-size: 12px; font-weight: 400; color: var(--text-3); }
-.group { display: flex; flex-direction: column; gap: 2px; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.spinner { flex: none; width: 24px; height: 24px; animation: spin 1.4s linear infinite; }
-.spinner circle { fill: none; stroke-width: 3; stroke-linecap: round; }
-.spinner .t { stroke: var(--container-highest); }
-.spinner .f { stroke: var(--primary); }
 .empty { display: flex; flex-direction: column; gap: 6px; align-items: center; text-align: center; padding: 64px 24px; color: var(--text-3); font-size: 14px; }
 .empty b { color: var(--text); font-size: 16px; font-weight: 500; }
-@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } }
-/* Meter cards sit one step below their page, as in the app. */
-.page .meter { background: var(--surface-lowest); }
 
 /* Details sheet: facts as a key/value list, actions as full-width tonal buttons */
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 8px 18px; margin: 0; font-size: 14px; line-height: 20px; }
@@ -903,7 +844,6 @@ body.spage-open { overflow: hidden; }
 /* Empty chat and the snackbar */
 .hello { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; pointer-events: none; color: var(--text-2); font-size: 17px; }
 .hello b { font-weight: 500; }
-.hello img { opacity: .9; }
 .hello[hidden] { display: none; }
 .snack {
   position: fixed; left: 50%; bottom: calc(96px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 30;
@@ -987,7 +927,6 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 .tdeny { background: var(--tonal); color: var(--on-tonal); }
 .tlbl { display: flex; flex-direction: column; padding: 0 6px 4px; font-size: 14px; }
 .tlbl span { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-3); }
-.tseed { width: 28px; height: 22px; padding: 0; border: 1px solid var(--outline); border-radius: 6px; background: none; cursor: pointer; }
 .tdots { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .tdot { width: 24px; height: 24px; border: 0; border-radius: 50%; padding: 0; cursor: pointer; }
 .tdot.on { box-shadow: 0 0 0 2px var(--container), 0 0 0 4px var(--text); }

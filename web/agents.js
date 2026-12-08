@@ -108,7 +108,7 @@ async function refreshAll() {
 
 // The theme's project colors (Catppuccin's by default); a project keeps its place in the list everywhere.
 const TINTS = ['#89b4fa', '#a6e3a1', '#94e2d5', '#cba6f7', '#f5c2e7', '#b4befe', '#f9e2af', '#74c7ec', '#eba0ac', '#fab387'];
-export function tint(project) {
+function tint(project) {
   if (!project) return themeNow?.['text-3'] || '#a6adc8';
   const tints = themeNow?.tints || TINTS;
   let h = 0;
@@ -341,7 +341,7 @@ export async function setArchived(x, on, undo = true) {
   if (undo) snack(`${on ? 'Archived' : 'Unarchived'} ${x.name}`, { label: 'Undo', run: () => setArchived(x, !on, false) });
 }
 
-export function rowMenu(x) {
+function rowMenu(x) {
   const opt = (icon, label, hint, run) => {
     const b = el('button', 'mopt sl');
     b.type = 'button';
@@ -371,7 +371,7 @@ function archRow(n) {
   t.append(el('b', null, 'Archived'), el('span', null, `${n} shikigami and session${n === 1 ? '' : 's'}`));
   const tl = el('span', 'tile done');
   tl.append(svg(ARCH, 20));
-  b.append(tl, t, svg('m9 6 6 6-6 6', 20));
+  b.append(tl, t, svg(ICON.chev, 20));
   b.addEventListener('click', openArch);
   return b;
 }
@@ -478,11 +478,11 @@ function ring(pct) {
     b.append(svg('M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 7.5v.01', 22));
     return b;
   }
-  const n = Math.max(0, Math.min(100, pct ?? 0));
-  b.setAttribute('aria-label', pct == null ? 'Details' : `Context ${n}% used`);
+  const n = Math.max(0, Math.min(100, pct));
+  b.setAttribute('aria-label', `Context ${n}% used`);
   b.innerHTML = `<svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><circle class="t" cx="18" cy="18" r="15"/>`
     + `<circle class="f" cx="18" cy="18" r="15" pathLength="100" stroke-dasharray="${n} 100" transform="rotate(-90 18 18)"/></svg>`;
-  b.append(el('span', null, pct == null ? '' : String(n)));
+  b.append(el('span', null, String(n)));
   b.classList.toggle('hot', n >= 80);
   return b;
 }
@@ -1208,7 +1208,7 @@ function details() {
     const tuneRow = (k, v) => {
       const b = el('button', 'tune-row sl');
       b.type = 'button';
-      b.append(el('span', 'tk', k), el('span', 'tv', v || 'Default'), svg(CHEV, 18));
+      b.append(el('span', 'tk', k), el('span', 'tv', v || 'Default'), svg(ICON.chev, 18));
       b.addEventListener('click', () => changeSheet(r));
       tunes.append(b);
     };
@@ -1283,7 +1283,6 @@ function details() {
 }
 
 const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z';
-const CHEV = 'M9 6l6 6-6 6';
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MODELS = ['opus', 'sonnet', 'haiku'];
 const MODE_LABEL = { plan: 'Plan', default: 'Default', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: "Only what's allowed", bypassPermissions: 'Bypass' };
@@ -1669,7 +1668,6 @@ export async function openAt(kind, id, event) {
   });
 }
 export const openThread = (id) => openPage('thread', id);
-export const pageKind = () => (P ? P.kind : null);
 
 // A new side thread, from the top bar or about a message of seimei's (quote: its event id and text): a page with no thread yet.
 export function openDraft(quote = null) {

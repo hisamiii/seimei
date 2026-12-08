@@ -1,5 +1,5 @@
 // The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, side threads, agents, watches, files; usage and settings at its foot.
-import { $, S, hooks, brand, el, svg, fmtPct, short, when } from './util.js';
+import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen } from './agents.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
@@ -12,10 +12,8 @@ const panel = $('drawer-nav');
 const list = $('drawer-list');
 const foot = $('drawer-foot');
 const desktop = matchMedia('(min-width: 1080px)');
-const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const isRail = () => desktop.matches;
 const CLOSE_FALLBACK_MS = 220;
-const CHEV = 'm9 6 6 6-6 6';
 const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 const FILES = 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01';
 const TUNE = 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z';
@@ -68,20 +66,10 @@ function setBadge(b, n) {
   }
 }
 
-function syncChildren(parent, next) {
-  const keep = new Set(next);
-  for (const child of [...parent.children]) {
-    if (!keep.has(child)) child.remove();
-  }
-  for (let i = 0; i < next.length; i++) {
-    if (parent.children[i] !== next[i]) parent.insertBefore(next[i], parent.children[i] || null);
-  }
-}
-
 function head(label, run) {
   const b = el('button', 'dhd sl');
   b.type = 'button';
-  b.append(el('span', null, label), svg(CHEV, 18));
+  b.append(el('span', null, label), svg(ICON.chev, 18));
   b.addEventListener('click', () => pick(run));
   return b;
 }
@@ -280,7 +268,7 @@ function finishClose() {
   wrap.hidden = true;
 }
 
-export function openDrawer() {
+function openDrawer() {
   if (isRail() || pageOpen() || sheetOpen()) return;
   if (backing) {
     // A close's history.back() is still in flight; keep the drawer open and re-push once popstate settles.
@@ -341,11 +329,11 @@ desktop.addEventListener('change', () => {
 if (isRail()) requestAnimationFrame(() => { renderDrawer(); loadWatches(); });
 
 // popstate: the drawer's entry is gone; then the pick, if any.
-export function drawerGone() {
+function drawerGone() {
   backing = false;
   const run = after;
   after = null;
-  if (isRail() || wrap.hidden || reducedMotion.matches) {
+  if (isRail() || wrap.hidden || reduced()) {
     finishClose();
   } else {
     cancelClose();

@@ -3,7 +3,7 @@
 // All tasks: one row per project; done items fold into "N done", and work done over a day ago goes to the Archived row.
 // The user ticks their own tasks (with Undo); a task with a shikigami opens its page.
 import { $, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel, ICON } from './util.js';
-import { openWorker, marked } from './agents.js';
+import { openWorker, marked, ARCH } from './agents.js';
 
 let board = keep.read('tasks') || { tasks: [], projects: [], archived: 0 };
 const VIEW = 'seimei.tb.view';
@@ -23,10 +23,6 @@ const root = () => $('tasks');
 const ASK = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
 const REVIEW = 'M9 4.5H6.5A1.5 1.5 0 0 0 5 6v13.5A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H15'
   + 'M9.8 3h4.4a.8.8 0 0 1 .8.8v1.4a.8.8 0 0 1-.8.8H9.8a.8.8 0 0 1-.8-.8V3.8a.8.8 0 0 1 .8-.8zM8.5 13.5l2.5 2.5 4.5-4.5';
-const CHECK = 'M5 12.5l4.5 4.5L19 7.5';
-const RIGHT = 'M9 6l6 6-6 6';
-const DOWN = 'M6 9l6 6 6-6';
-const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 const OPEN_DOT = 'M12 7.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z';
 // A paused item nobody touched this long gets flagged; seimei asks the user whether it is dead (the server's PAUSED_STALE)
 const STALE = 3 * 86400;
@@ -148,14 +144,14 @@ function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}
     tt.setAttribute('role', 'checkbox');
     tt.setAttribute('aria-checked', String(done));
     tt.setAttribute('aria-label', done ? `Reopen ${t.title}` : `Tick off ${t.title}`);
-    if (done) tt.append(svg(CHECK, 20));
+    if (done) tt.append(svg(ICON.check, 20));
     tt.addEventListener('click', (e) => { e.stopPropagation(); tick(t); });
     r.append(tt);
     if (!done) swipeToTick(r, t);
   } else if (cls.includes('in')) {
     // Consistent 40px leading slot in All tasks so every row title aligns on one vertical axis.
     const slot = el('span', `tt slot ${kind}`);
-    const ic = kind === 'ask' ? ASK : kind === 'review' ? REVIEW : kind === 'run' ? ICON.spark : kind === 'done' ? CHECK : OPEN_DOT;
+    const ic = kind === 'ask' ? ASK : kind === 'review' ? REVIEW : kind === 'run' ? ICON.spark : kind === 'done' ? ICON.check : OPEN_DOT;
     slot.append(svg(ic, 18));
     r.append(slot);
   }
@@ -205,7 +201,7 @@ function now(ts) {
     clearSince ??= Math.max(0, ...board.tasks.map((t) => t.done_at || 0)) || Date.now() / 1000;
     const c = el('div', 'allclear');
     const shape = el('span', 'shape');
-    const ic = svg(CHECK, 24);
+    const ic = svg(ICON.check, 24);
     ic.setAttribute('stroke-width', '2.4');
     shape.append(ic);
     const txt = el('span', 'txt');
@@ -264,7 +260,7 @@ function project(p, live, done, next) {
     tx.append(sum);
   }
   const tc = el('span', 'tc');
-  tc.append(svg(DOWN, 20));
+  tc.append(svg(ICON.down, 20));
   b.append(tx);
   if (open && live.length) b.append(el('span', 'pcnt', String(live.length)));
   b.append(tc);
@@ -283,7 +279,7 @@ function project(p, live, done, next) {
     const f = el('button', 'tfold in sl');
     f.type = 'button';
     f.setAttribute('aria-expanded', String(shown));
-    f.append(svg(CHECK, 18), shown ? 'Hide done' : `${done.length} done`);
+    f.append(svg(ICON.check, 18), shown ? 'Hide done' : `${done.length} done`);
     f.addEventListener('click', () => {
       if (shown) doneShown.delete(p.name);
       else doneShown.add(p.name);
@@ -329,7 +325,7 @@ function all() {
     b.setAttribute('aria-expanded', String(pausedShown));
     const s = el('span');
     s.append(el('b', null, plural(held.length, '1 paused project', 'paused projects')), el('small', null, held.map((p) => p.name).join(', ')));
-    b.append(s, svg(DOWN, 20));
+    b.append(s, svg(ICON.down, 20));
     b.addEventListener('click', () => { pausedShown = !pausedShown; renderTasks(); });
     out.push(b);
     if (pausedShown) out.push(group('board held', rows(held)));
@@ -376,7 +372,7 @@ function archRow(n) {
   t.append(el('span', null, gone.length ? `${gone.map((p) => p.name).join(', ')}: all done` : `${n} done`));
   const tl = el('span', 'tile done');
   tl.append(svg(ARCH, 20));
-  b.append(tl, t, svg(RIGHT, 20));
+  b.append(tl, t, svg(ICON.chev, 20));
   b.addEventListener('click', () => {
     archView = true;
     history.pushState({ tarch: true }, '');

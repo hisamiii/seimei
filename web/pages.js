@@ -86,7 +86,7 @@ function watchMenu(w) {
   showSheet('rowmenu');
 }
 
-export function renderWatches() {
+function renderWatches() {
   const page = $('watches');
   const parts = [];
   for (const [g, title] of GROUPS) {
