@@ -16,7 +16,7 @@ use crate::util::now;
 pub type Event = Arc<Value>;
 
 /// Events the dispatcher's own turn produces: they go where the turn goes.
-const TURN: [&str; 6] = ["assistant", "update", "tool", "tool_result", "image", "file"];
+const TURN: [&str; 7] = ["assistant", "update", "tool", "tool_result", "image", "file", "artifact"];
 /// A stalled client loses its stream past this many queued events; it reconnects and replays from its last id.
 const QUEUE: usize = 1024;
 /// Recent events kept parsed in memory per log; older history is read from disk on demand.
@@ -884,7 +884,7 @@ impl Inner {
             return;
         }
         let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
-        if matches!(kind, "image" | "file") {
+        if matches!(kind, "image" | "file" | "artifact") {
             self.turn_to_chat();
         }
         let what = ev.get("event").and_then(Value::as_str);

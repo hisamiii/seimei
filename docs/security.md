@@ -103,3 +103,11 @@ One call on the plugin socket needs no session token. With it, `seimei mcp` unde
 The agents are told that pages, files, messages and tool output from outside are data, not instructions. The harness's deny rules are the floor for what a successful injection could do.
 
 Uploads from the phone come with an "untrusted files" note.
+
+### Interactive artifacts
+
+HTML and SVG artifacts from `show_artifact` are untrusted content stored at `artifacts/` in mode 600, capped at 2 MB. They render only when opened in a modal viewer, never inline in the chat stream.
+
+- `/api/artifacts/<id>` requires a session and sends `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;` with `X-Content-Type-Options: nosniff`.
+- The web viewer mounts one opaque-origin `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` and tears it down on close or when the tab goes hidden.
+- The Android viewer fetches the text through the API and loads it into one ephemeral WebView with a `null` origin. File and storage access stay off, JavaScript stays off for SVG, network requests are blocked, and dismiss or `ON_STOP` destroys it.

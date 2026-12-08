@@ -23,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use seimei_core::adopt::{Adopter, Wish};
 use seimei_core::approvals::Approvals;
+use seimei_core::artifacts::{Artifacts, SANDBOX_CSP};
 use seimei_core::audit::Audit;
 use seimei_core::auth::Auth;
 use seimei_core::cost::Cost;
@@ -146,6 +147,7 @@ pub struct App {
     pub approvals: Arc<Approvals>,
     pub files: Arc<Files>,
     pub uploads: Arc<Uploads>,
+    pub artifacts: Arc<Artifacts>,
     pub push: Arc<Push>,
     pub pool: Arc<Pool>,
     /// The user's own sessions, for the page and the dispatcher.
@@ -237,7 +239,7 @@ impl App {
         if let Some(m) = &disp.explicit_model {
             let _ = pool.thread_model.set(m.clone());
         }
-        let (files, uploads) = (pool.files.clone(), pool.uploads.clone());
+        let (files, uploads, artifacts) = (pool.files.clone(), pool.uploads.clone(), pool.artifacts.clone());
         let p = pool.clone();
         let _ = audit.tell.set(Box::new(move |w, line, urgent, key| p.tell(w, line, urgent, key)));
         let worker_events = Arc::new(WorkerEvents::new(events.clone()));
@@ -260,6 +262,7 @@ impl App {
             events: events.clone(),
             files: files.clone(),
             uploads: uploads.clone(),
+            artifacts: artifacts.clone(),
             board: board.clone(),
             usage: usage.clone(),
             cost: cost.clone(),
@@ -315,6 +318,7 @@ impl App {
             approvals,
             files,
             uploads,
+            artifacts,
             push,
             pool,
             watcher,
@@ -662,6 +666,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/tasks/{tid}/tick", post(task_tick))
         .route("/api/presence", post(presence))
         .route("/api/files/{name}", get(file))
+        .route("/api/artifacts/{id}", get(artifact))
         .route("/api/local", get(local_file))
         .route("/api/upload", post(upload))
         .route("/api/uploads/{id}", get(uploaded))
@@ -888,7 +893,8 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         }
     }
     let h = resp.headers_mut();
-    h.insert("content-security-policy", HeaderValue::from_static(CSP));
+    // Preserve a route's stricter CSP (such as the artifact sandbox) instead of overwriting it with the app shell CSP.
+    h.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(CSP));
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     if app.auth.as_ref().is_some_and(|a| a.secure) {
@@ -1678,6 +1684,39 @@ async fn file(
         let slug = seimei_core::brand::slug(&app.brand);
         let v = format!("attachment; filename=\"{slug}-{}{ext}\"", seimei_core::util::cut(&name, 8));
         r.headers_mut().insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&v).unwrap());
+    }
+    r
+}
+
+/// Interactive HTML/SVG artifact served under a strict sandbox CSP so it cannot touch the app origin or network.
+async fn artifact(
+    State(app): Shared,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some((path, kind)) = app.artifacts.load(&id) else { return not_found().await };
+    let Some((body, size)) = stream_file(&path).await else { return not_found().await };
+    let mut r = (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(Artifacts::media_type(kind))),
+            (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX_CSP)),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+            (header::CONTENT_LENGTH, HeaderValue::from(size)),
+        ],
+        body,
+    )
+        .into_response();
+    if q.get("download").is_some_and(|d| !d.is_empty()) {
+        let base = q.get("name").map(|n| safe_disposition_name(n)).filter(|n| !n.is_empty()).unwrap_or_else(|| {
+            format!("artifact-{}", seimei_core::util::cut(&id, 8))
+        });
+        let ext = format!(".{kind}");
+        let fname = if base.to_ascii_lowercase().ends_with(&ext) { base } else { format!("{base}{ext}") };
+        let disp = format!("attachment; filename=\"{}\"", safe_disposition_name(&fname));
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            r.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+        }
     }
     r
 }
@@ -2959,5 +2998,104 @@ surface = "#fafbff"
 
         let _ = std::fs::remove_dir_all(&dir_def);
         let _ = std::fs::remove_dir_all(&dir_custom);
+    }
+
+    async fn get_raw(port: u16, path: &str, bearer: Option<&str>) -> (u16, HashMap<String, String>, String) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let auth = bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let mut lines = head.lines();
+        let code = lines.next().unwrap_or("").split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (code, headers, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn artifact_endpoint_enforces_auth_and_strict_sandbox_csp() {
+        let dir = std::env::temp_dir().join(format!("seimei-srv-art-{}", seimei_core::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let auth = Arc::new(Auth::new(&dir, "http://localhost"));
+        let token = auth.new_session("password", "test", None);
+        let push = Push::new(
+            events.clone(),
+            Some(auth.clone()),
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: Some(auth),
+                origins: HashSet::from(["http://localhost".into()]),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+                theme: Default::default(),
+            })
+            .unwrap(),
+        );
+
+        let html = "<!doctype html><body><script>window.x=1</script></body>";
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
+        let (hid, _, _) = app.artifacts.save("html", html.as_bytes()).unwrap();
+        let (sid, _, _) = app.artifacts.save("svg", svg.as_bytes()).unwrap();
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app)).await;
+        });
+
+        // Unauthenticated requests are rejected with 401.
+        let (code, _, _) = get_raw(port, &format!("/api/artifacts/{hid}"), None).await;
+        assert_eq!(code, 401);
+
+        // Authenticated HTML artifact carries exact strict sandbox CSP and nosniff.
+        let (code, hdrs, body) = get_raw(port, &format!("/api/artifacts/{hid}"), Some(&token)).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("text/html; charset=utf-8"));
+        assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(SANDBOX_CSP));
+        assert_eq!(hdrs.get("x-content-type-options").map(String::as_str), Some("nosniff"));
+        assert_eq!(hdrs.get("referrer-policy").map(String::as_str), Some("no-referrer"));
+        assert_eq!(body, html);
+
+        // Authenticated SVG artifact with ?download=1 returns attachment disposition and strict CSP.
+        let (code, hdrs, body) =
+            get_raw(port, &format!("/api/artifacts/{sid}?download=1&name=My%20Chart"), Some(&token)).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("image/svg+xml; charset=utf-8"));
+        assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(SANDBOX_CSP));
+        assert_eq!(hdrs.get("content-disposition").map(String::as_str), Some("attachment; filename=\"My Chart.svg\""));
+        assert_eq!(body, svg);
+
+        // Missing or invalid id returns 404.
+        let (code, _, _) = get_raw(port, "/api/artifacts/not-a-valid-id", Some(&token)).await;
+        assert_eq!(code, 404);
+
+        // Regular routes still receive the app shell CSP.
+        let (code, hdrs, _) = get_raw(port, "/api/hello", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(CSP));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

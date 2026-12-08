@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::adopt::{Adopter, Wish};
 use crate::archive::ENDED;
+use crate::artifacts::Artifacts;
 use crate::cost::Cost;
 use crate::events::EventLog;
 use crate::files::{Files, MAX_BYTES};
@@ -48,6 +49,7 @@ pub struct Tools {
     pub events: Arc<EventLog>,
     pub files: Arc<Files>,
     pub uploads: Arc<Uploads>,
+    pub artifacts: Arc<Artifacts>,
     pub board: Arc<Mutex<Board>>,
     pub usage: Arc<Usage>,
     pub cost: Arc<Cost>,
@@ -210,6 +212,68 @@ pub fn share(
     };
     events.add(ev);
     text(&said, false)
+}
+
+/// show_artifact for whoever calls it: validates kind, size, UTF-8, and denied paths, stores mode 0600, and emits an artifact event.
+pub fn share_artifact(
+    events: &EventLog,
+    artifacts: &Artifacts,
+    denied: &[String],
+    a: &Value,
+    from: Value,
+) -> Value {
+    let title = chars(arg(a, "title").trim(), 200);
+    if title.is_empty() {
+        return text("show_artifact needs a title.", true);
+    }
+    let kind_raw = arg(a, "kind");
+    let Some(kind) = Artifacts::valid_kind(&kind_raw) else {
+        return text("show_artifact: kind must be 'html' or 'svg'.", true);
+    };
+    let content = a.get("content").and_then(Value::as_str);
+    let raw_path = arg(a, "path");
+    let has_content = content.is_some_and(|s| !s.is_empty());
+    let has_path = !raw_path.trim().is_empty();
+    if has_content && has_path {
+        return text("show_artifact: pass either content or path, not both.", true);
+    }
+    if !has_content && !has_path {
+        return text("show_artifact: pass either content or path.", true);
+    }
+    let saved = if let Some(body) = content.filter(|s| !s.is_empty()) {
+        artifacts.save(kind, body.as_bytes())
+    } else {
+        let expanded = std::path::PathBuf::from(crate::paths::expand(raw_path.trim()));
+        if !expanded.is_absolute() {
+            return text("Refused: path must be absolute.", true);
+        }
+        if crate::permissions::path_denied(&expanded, denied) {
+            return text("Refused: that path is denied.", true);
+        }
+        let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        if crate::permissions::path_denied(&canon, denied) {
+            return text("Refused: that path is denied.", true);
+        }
+        artifacts.save_file(kind, &canon)
+    };
+    let (aid, kind, size) = match saved {
+        Ok(res) => res,
+        Err(e) => return text(&format!("Could not show artifact: {e}"), true),
+    };
+    // "artifact", not "id": the event log numbers every event with its own id.
+    let mut ev = json!({
+        "type": "artifact",
+        "artifact": aid,
+        "title": title,
+        "kind": kind,
+        "size": size,
+        "url": format!("/api/artifacts/{aid}"),
+    });
+    for (k, v) in from.as_object().into_iter().flatten() {
+        ev[k] = v.clone();
+    }
+    events.add(ev);
+    text(&format!("Shown artifact \"{title}\" to the user."), false)
 }
 
 /// head, then as many of the newest lines as fit in PEEK_MAX, saying where the rest is when some are left out.
@@ -730,6 +794,7 @@ impl Tools {
             "show_image" | "send_file" => {
                 share(&self.events, &self.files, &self.uploads, &self.pool.denied(), name, a, json!({}))
             }
+            "show_artifact" => share_artifact(&self.events, &self.artifacts, &self.pool.denied(), a, json!({})),
             "tasks" => {
                 let (t, error) = self.board.lock().unwrap().tool(a);
                 text(&t, error)
@@ -1283,6 +1348,98 @@ mod tests {
             assert!(res["content"][0]["text"].as_str().unwrap().contains("denied"), "{res}");
         }
         assert!(events.after(0).is_empty(), "refused share must not emit chat events");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn share_artifact_validates_and_round_trips_events() {
+        let base = std::env::temp_dir().join(format!("seimei-artifact-tool-{}", crate::util::uuid4()));
+        let secrets = base.join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        let secret_html = secrets.join("leak.html");
+        std::fs::write(&secret_html, "<p>secret</p>").unwrap();
+        let link_html = base.join("link.html");
+        std::os::unix::fs::symlink(&secret_html, &link_html).unwrap();
+
+        let log_path = base.join("events.jsonl");
+        let events = EventLog::open(&log_path).unwrap();
+        let artifacts = Artifacts::new(&base);
+        let denied = vec![format!("{}/", secrets.display())];
+
+        // Validation failures must not emit events.
+        let bad_svg = base.join("bad.svg");
+        std::fs::write(&bad_svg, [0xffu8, 0xfe, 0xfd]).unwrap();
+        let big_html = base.join("big.html");
+        std::fs::write(&big_html, vec![b'x'; crate::artifacts::MAX_BYTES + 1]).unwrap();
+        let bad_cases = [
+            json!({"title": "", "kind": "html", "content": "<p>x</p>"}),
+            json!({"title": "Bad kind", "kind": "js", "content": "alert(1)"}),
+            json!({"title": "Missing body", "kind": "html"}),
+            json!({"title": "Both", "kind": "html", "content": "<p>x</p>", "path": "/tmp/a.html"}),
+            json!({"title": "Relative", "kind": "html", "path": "relative.html"}),
+            json!({"title": "Denied", "kind": "html", "path": secret_html}),
+            json!({"title": "Symlink denied", "kind": "html", "path": link_html}),
+            json!({"title": "Bad utf8", "kind": "svg", "path": bad_svg}),
+            json!({"title": "Too big inline", "kind": "html", "content": "a".repeat(crate::artifacts::MAX_BYTES + 1)}),
+            json!({"title": "Too big file", "kind": "html", "path": big_html}),
+        ];
+        for args in bad_cases {
+            let res = share_artifact(&events, &artifacts, &denied, &args, json!({}));
+            assert_eq!(res["isError"], true, "expected error for {args}: {res}");
+        }
+        assert!(events.after(0).is_empty(), "invalid show_artifact calls must not emit events");
+
+        // An event-lane turn moves to chat when an artifact is shown.
+        events.set_turn(serde_json::Map::from_iter([
+            ("lane".into(), json!("t")),
+            ("turn".into(), json!(7)),
+            ("why".into(), json!("worker done")),
+        ]));
+        let html = "<!doctype html><h1>Demo</h1><script>console.log(1)</script>";
+        let res = share_artifact(
+            &events,
+            &artifacts,
+            &denied,
+            &json!({"title": "Demo Card", "kind": "html", "content": html}),
+            json!({}),
+        );
+        assert_eq!(res["isError"], false, "{res}");
+
+        let svg_path = base.join("chart.svg");
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"5\"/></svg>";
+        std::fs::write(&svg_path, svg).unwrap();
+        let res2 = share_artifact(
+            &events,
+            &artifacts,
+            &denied,
+            &json!({"title": "Chart", "kind": "svg", "path": svg_path}),
+            json!({"from": "worker-1", "worker": "w1", "lane": "c"}),
+        );
+        assert_eq!(res2["isError"], false, "{res2}");
+
+        // Re-open the log from disk to verify JSONL persistence round-trip.
+        drop(events);
+        let reopened = EventLog::open(&log_path).unwrap();
+        let all = reopened.after(0);
+        assert_eq!(all.len(), 2);
+        let e1 = &all[0];
+        let aid1 = e1["artifact"].as_str().unwrap();
+        assert_eq!(e1["type"], "artifact");
+        assert_eq!(e1["title"], "Demo Card");
+        assert_eq!(e1["kind"], "html");
+        assert_eq!(e1["size"], html.len());
+        assert_eq!(e1["url"], format!("/api/artifacts/{aid1}"));
+        assert_eq!(e1["lane"], "c");
+        assert!(e1["id"].as_i64().unwrap() > 0);
+        let (p1, k1) = artifacts.load(aid1).unwrap();
+        assert_eq!(k1, "html");
+        assert_eq!(std::fs::read_to_string(p1).unwrap(), html);
+
+        let e2 = &all[1];
+        let aid2 = e2["artifact"].as_str().unwrap();
+        assert_eq!((&e2["type"], &e2["kind"], &e2["from"]), (&json!("artifact"), &json!("svg"), &json!("worker-1")));
+        assert_eq!(e2["url"], format!("/api/artifacts/{aid2}"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

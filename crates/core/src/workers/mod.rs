@@ -25,6 +25,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::aliases::Aliases;
 use crate::approvals::Approvals;
 use crate::archive::Archive;
+use crate::artifacts::Artifacts;
 use crate::audit::{Audit, Call};
 use crate::cost::Cost;
 use crate::dispatcher::{result_text, summarize};
@@ -63,7 +64,7 @@ If you need a token, password or key, never ask the user to paste it: ask seimei
 Subagents are fine for searches and lookups; they run on {subagents}. No big parallel fan-outs.
 Start every task with a short step list (3-8 steps, TaskCreate) and keep it current as you go (TaskUpdate: in_progress when you start a step, completed when it is done; add or delete steps when the plan changes). It shows live as your task's steps on the user's board. Skip it only for a one-step job.
 When you switch to a queued board item, start it (mcp__shikigami__board); when it is deployed or delivered, ship it.
-To show the user a picture (a screenshot, a render) or hand them a file, use mcp__shikigami__show_image or mcp__shikigami__send_file.
+To show the user a picture (a screenshot, a render), hand them a file, or share an interactive HTML/SVG preview, use mcp__shikigami__show_image, mcp__shikigami__send_file, or mcp__shikigami__show_artifact.
 Before a reboot of the machine, leave what must happen after it with mcp__shikigami__after_reboot.
 ";
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -844,7 +845,7 @@ impl Worker {
         harness::after_tool_context(NUDGE)
     }
 
-    /// Its own tools: ask, board, show_image, send_file, after_reboot.
+    /// Its own tools: ask, board, show_image, send_file, show_artifact, after_reboot.
     fn call(&self, name: &str, a: &Value) -> Value {
         let text = crate::tools::text;
         match name {
@@ -858,6 +859,17 @@ impl Worker {
                     let caption =
                         if caption.is_empty() { String::new() } else { format!(": {}", chars(&caption, 200)) };
                     pool.tell(&self.id, &format!("showed the user {what}{caption}"), false, None);
+                }
+                r
+            }
+            "show_artifact" => {
+                let pool = self.pool();
+                let from = json!({"from": self.name(), "worker": self.id, "lane": "c"});
+                let r = crate::tools::share_artifact(&pool.events, &pool.artifacts, &pool.denied(), a, from);
+                if r["isError"] != true {
+                    let title = chars(as_text(&a["title"]).trim(), 200);
+                    let suffix = if title.is_empty() { String::new() } else { format!(": {title}") };
+                    pool.tell(&self.id, &format!("showed the user an artifact{suffix}"), false, None);
                 }
                 r
             }
@@ -1821,9 +1833,10 @@ pub struct Pool {
     usage: Arc<Usage>,
     pub(crate) approvals: Arc<Approvals>,
     pub audit: Arc<Audit>,
-    /// The pictures and files shown to the user, here for the shikigami's show_image and send_file.
+    /// The pictures, files, and artifacts shown to the user, here for the shikigami's share tools.
     pub files: Arc<Files>,
     pub uploads: Arc<Uploads>,
+    pub artifacts: Arc<Artifacts>,
     pub dispatcher: OnceLock<Arc<dyn Listener>>,
     /// The watch rules, for a shikigami's after_reboot note; set by the wiring.
     pub watches: OnceLock<Arc<crate::watches::Watches>>,
@@ -1880,6 +1893,7 @@ impl Pool {
                 audit: parts.audit,
                 files: Arc::new(Files::new(state)),
                 uploads: Arc::new(Uploads::new(state)),
+                artifacts: Arc::new(Artifacts::new(state)),
                 dispatcher: OnceLock::new(),
                 watches: OnceLock::new(),
                 push: OnceLock::new(),
@@ -2288,12 +2302,19 @@ impl Pool {
             return crate::tools::text("seimei found no session of the user's that runs this server.", true);
         };
         let from = json!({"from": s.name, "session": s.session_id, "lane": "c"});
-        let r = crate::tools::share(&self.events, &self.files, &self.uploads, &self.denied(), tool, args, from);
+        let r = if tool == "show_artifact" {
+            crate::tools::share_artifact(&self.events, &self.artifacts, &self.denied(), args, from)
+        } else {
+            crate::tools::share(&self.events, &self.files, &self.uploads, &self.denied(), tool, args, from)
+        };
         if r["isError"] != true {
-            let what = if tool == "show_image" { "an image" } else { "a file" };
-            let caption = chars(&as_text(&args["caption"]), 200);
-            let caption = if caption.is_empty() { caption } else { format!(": {caption}") };
-            self.notify(&format!("the user's session \"{}\" showed the user {what}{caption}", s.name), false, None);
+            let (what, label) = if tool == "show_artifact" {
+                ("an artifact", chars(as_text(&args["title"]).trim(), 200))
+            } else {
+                (if tool == "show_image" { "an image" } else { "a file" }, chars(&as_text(&args["caption"]), 200))
+            };
+            let suffix = if label.is_empty() { label } else { format!(": {label}") };
+            self.notify(&format!("the user's session \"{}\" showed the user {what}{suffix}", s.name), false, None);
         }
         r
     }

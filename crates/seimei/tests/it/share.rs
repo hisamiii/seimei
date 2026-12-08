@@ -74,6 +74,7 @@ async fn a_users_session_shares() {
     let calls = [
         json!({"name": "show_image", "arguments": {"path": img, "caption": "a dot"}}),
         json!({"name": "send_file", "arguments": {"path": txt}}),
+        json!({"name": "show_artifact", "arguments": {"title": "Box", "kind": "svg", "content": "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"}}),
     ];
     let sock = [("SEIMEI_SOCKET", socket.display().to_string())];
 
@@ -99,15 +100,18 @@ async fn a_users_session_shares() {
     .await
     .unwrap();
     let names: Vec<&Value> = got[1]["tools"].as_array().unwrap().iter().map(|t| &t["name"]).collect();
-    assert_eq!(names, [&json!("show_image"), &json!("send_file")]);
+    assert_eq!(names, [&json!("show_image"), &json!("send_file"), &json!("show_artifact")]);
     assert_eq!(got[2]["content"][0]["text"], "Shown to the user.", "{got:?}");
     assert_eq!(got[3]["content"][0]["text"], "Sent notes.txt to the user.", "{got:?}");
+    assert_eq!(got[4]["content"][0]["text"], "Shown artifact \"Box\" to the user.", "{got:?}");
     let all = events.after(0);
     let shown = all.iter().find(|e| e["type"] == "image").unwrap();
     let want = (&json!("my-work"), &json!("5e551011-0000-4000-8000-000000000001"), &json!("c"));
     assert_eq!((&shown["from"], &shown["session"], &shown["lane"]), want, "{shown}");
     let sent = all.iter().find(|e| e["type"] == "file").unwrap();
     assert_eq!((&sent["from"], &sent["name"]), (&json!("my-work"), &json!("notes.txt")), "{sent}");
+    let art = all.iter().find(|e| e["type"] == "artifact").unwrap();
+    assert_eq!((&art["from"], &art["title"], &art["kind"]), (&json!("my-work"), &json!("Box"), &json!("svg")), "{art}");
 
     // In one of seimei's own sessions it lists no tools: those have their own.
     let own = [sock[0].clone(), ("SEIMEI_SESSION", "seimei".to_string())];

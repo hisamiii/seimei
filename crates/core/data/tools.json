@@ -330,6 +330,42 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
+   "description": "Show the user an interactive HTML or SVG artifact as a collapsed preview card in the chat (opens in a sandboxed viewer on tap, up to 2 MB). Pass either content (inline UTF-8 HTML or SVG) or path (absolute path to an .html or .svg file).",
+   "inputSchema": {
+    "properties": {
+     "title": {
+      "type": "string",
+      "description": "short title shown on the preview card"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "html",
+       "svg"
+      ],
+      "description": "artifact format: html or svg"
+     },
+     "content": {
+      "type": "string",
+      "description": "inline UTF-8 HTML or SVG source (mutually exclusive with path)"
+     },
+     "path": {
+      "type": "string",
+      "description": "absolute path to an .html or .svg file (mutually exclusive with content)"
+     }
+    },
+    "required": [
+     "title",
+     "kind"
+    ],
+    "type": "object"
+   },
+   "name": "show_artifact"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
    "description": "List every running session on the server: your alias for it, name, status (idle, busy, waiting with what for, shell, parked, failed), kind, folder and last activity. Includes the user's own Claude Code sessions, the ones open in their dsh web (kind dsh), in Vibe (kind vibe) and in Antigravity CLI (kind agy). Aliased Claude Code ones show their SendMessage address, which holds through renames.",
    "inputSchema": {
     "properties": {},
@@ -973,6 +1009,39 @@
     "name": "send_file"
    },
    {
+    "description": "Show the user an interactive HTML or SVG artifact in the chat, marked as yours (opens in a sandboxed viewer on tap, up to 2 MB). Pass either content (inline UTF-8 HTML or SVG) or path (absolute path to an .html or .svg file).",
+    "inputSchema": {
+     "properties": {
+      "title": {
+       "type": "string",
+       "description": "short title shown on the preview card"
+      },
+      "kind": {
+       "type": "string",
+       "enum": [
+        "html",
+        "svg"
+       ],
+       "description": "artifact format: html or svg"
+      },
+      "content": {
+       "type": "string",
+       "description": "inline UTF-8 HTML or SVG source (mutually exclusive with path)"
+      },
+      "path": {
+       "type": "string",
+       "description": "absolute path to an .html or .svg file (mutually exclusive with content)"
+      }
+     },
+     "required": [
+      "title",
+      "kind"
+     ],
+     "type": "object"
+    },
+    "name": "show_artifact"
+   },
+   {
     "description": "Leave seimei a note for after the machine reboots, like your post-reboot checklist or what to resume and how. seimei hears it at its first start on the new boot, with what ran before. It lapses if no reboot comes within a day.",
     "inputSchema": {
      "properties": {
@@ -1042,6 +1111,39 @@
      "type": "object"
     },
     "name": "send_file"
+   },
+   {
+    "description": "Show the user an interactive HTML or SVG artifact in seimei's chat on their phone, marked as from this session (opens in a sandboxed viewer on tap, up to 2 MB). Pass either content or path.",
+    "inputSchema": {
+     "properties": {
+      "title": {
+       "type": "string",
+       "description": "short title shown on the preview card"
+      },
+      "kind": {
+       "type": "string",
+       "enum": [
+        "html",
+        "svg"
+       ],
+       "description": "artifact format: html or svg"
+      },
+      "content": {
+       "type": "string",
+       "description": "inline UTF-8 HTML or SVG source (mutually exclusive with path)"
+      },
+      "path": {
+       "type": "string",
+       "description": "absolute path to an .html or .svg file (mutually exclusive with content)"
+      }
+     },
+     "required": [
+      "title",
+      "kind"
+     ],
+     "type": "object"
+    },
+    "name": "show_artifact"
    }
   ]
  }

@@ -5,6 +5,7 @@ pub mod agy;
 pub mod aliases;
 pub mod approvals;
 pub mod archive;
+pub mod artifacts;
 pub mod asr;
 pub mod audit;
 pub mod auth;

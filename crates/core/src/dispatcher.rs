@@ -247,6 +247,7 @@ mod tests {
             watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
             files: pool.files.clone(),
             uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
             pool,
             worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
             events: events.clone(),
