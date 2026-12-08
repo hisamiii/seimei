@@ -1805,7 +1805,7 @@ mod tests {
         std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
 
         let notices = u.check_agy_cache(Some(&root), sid);
-        assert_eq!(notices, vec!["cache invalidated: 84k -> 0 cached (85k uncached, 7 min gap)"]);
+        assert_eq!(notices, vec!["cache invalidated: 84k -> 0 cached (85k uncached, 7 min gap, idle expiry)"]);
         // Re-scanning without new steps never double-emits.
         assert!(u.check_agy_cache(Some(&root), sid).is_empty());
 
@@ -1832,7 +1832,7 @@ mod tests {
         assert_eq!(
             transient,
             vec![
-                "cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (transient upstream miss, cache intact)"
+                "cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (1-step upstream miss, rebuilt)"
             ]
         );
         let _ = std::fs::remove_dir_all(&base);

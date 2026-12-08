@@ -2,7 +2,7 @@
 //! Reads every transcript in the harness's folder (seimei, shikigami and the user's own sessions), counts each API message once by its id (resumed sessions repeat messages) and prices it with the harness's table.
 //! Other machines on the same account are not included.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -370,7 +370,35 @@ pub fn pava_survival(obs: &[(u32, bool)]) -> (Option<f64>, Option<f64>, Option<f
     (median, min_miss, max_hit)
 }
 
-fn record_turn(prev: Option<&CacheTurn>, cur: &CacheTurn, explicit_ttl: bool, out: &mut CacheAgg) {
+/// Maximum prior turn prompt sizes retained since the last compaction to detect stale-replica hits.
+const PRIOR_TOTALS_CAP: usize = 256;
+
+fn track_prior_total(prior: &mut VecDeque<u64>, prev: Option<&CacheTurn>, cur: &CacheTurn) {
+    let total_in = cur.input + cur.cache_read + cur.cache_write;
+    let compacted = cur.compacted
+        || (total_in > 0
+            && prev.is_some_and(|p| {
+                let prev_total = p.input + p.cache_read + p.cache_write;
+                prev_total >= 4_000 && total_in * 2 < prev_total
+            }));
+    if compacted {
+        prior.clear();
+    }
+    if total_in > 0 {
+        if prior.len() >= PRIOR_TOTALS_CAP {
+            prior.pop_front();
+        }
+        prior.push_back(total_in);
+    }
+}
+
+fn record_turn(
+    prev: Option<&CacheTurn>,
+    cur: &CacheTurn,
+    prior_totals: &VecDeque<u64>,
+    explicit_ttl: bool,
+    out: &mut CacheAgg,
+) {
     let total_in = cur.input + cur.cache_read + cur.cache_write;
     let tok = Tokens {
         input: cur.input,
@@ -422,13 +450,25 @@ fn record_turn(prev: Option<&CacheTurn>, cur: &CacheTurn, explicit_ttl: bool, ou
         return;
     }
 
+    // A non-compaction prompt shrink signals a real client-side prefix change rather than cache eviction.
+    let prefix_shrank = total_in.saturating_add(2049) < prev_total;
     // A globally-hot static system prompt (a few thousand tokens) still hits after full session eviction.
     let full_miss = cur.cache_read < 1_024
         || cur.cache_read * 10 < prev_total
         || (cur.cache_read <= 10_240 && cur.cache_read * 5 < prev_total);
+    // Upstream stale-replica hits land on an earlier turn's prefill boundary (`prior_total + 1`, within +-2 tokens).
+    let stale_replica =
+        !full_miss && prior_totals.iter().any(|&pt| cur.cache_read.abs_diff(pt.saturating_add(1)) <= 2);
+
     out.rebuilds += 1;
-    if !full_miss {
+    if prefix_shrank {
         out.mid_context += 1;
+    } else if !full_miss {
+        if stale_replica {
+            out.eviction += 1;
+        } else {
+            out.mid_context += 1;
+        }
     } else if explicit_ttl {
         let ttl_sec = if p.write_1h > 0 || cur.write_1h > 0 { 3600.0 } else { 300.0 };
         if gap >= ttl_sec * 0.95 {
@@ -451,13 +491,15 @@ fn record_turn(prev: Option<&CacheTurn>, cur: &CacheTurn, explicit_ttl: bool, ou
 /// Fold one session's chronological turns at or after `start` into `out`, using the turn before `start` as baseline.
 pub fn fold_turns_since(turns: &[CacheTurn], start: f64, explicit_ttl: bool, out: &mut CacheAgg) {
     let mut prev: Option<&CacheTurn> = None;
+    let mut prior_totals: VecDeque<u64> = VecDeque::new();
     for cur in turns {
         if cur.input == 0 && cur.cache_read == 0 && cur.cache_write == 0 && cur.output == 0 {
             continue;
         }
         if cur.t >= start {
-            record_turn(prev, cur, explicit_ttl, out);
+            record_turn(prev, cur, &prior_totals, explicit_ttl, out);
         }
+        track_prior_total(&mut prior_totals, prev, cur);
         prev = Some(cur);
     }
 }
@@ -466,14 +508,16 @@ pub fn fold_turns_since(turns: &[CacheTurn], start: f64, explicit_ttl: bool, out
 pub fn build_hourly_cache(turns: &[CacheTurn], start: f64, end: f64, explicit_ttl: bool) -> Vec<(i64, CacheAgg)> {
     let mut by_hour: HashMap<i64, CacheAgg> = HashMap::new();
     let mut prev: Option<&CacheTurn> = None;
+    let mut prior_totals: VecDeque<u64> = VecDeque::new();
     for cur in turns {
         if cur.input == 0 && cur.cache_read == 0 && cur.cache_write == 0 && cur.output == 0 {
             continue;
         }
         if cur.t >= start && cur.t < end {
             let hour = (cur.t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
-            record_turn(prev, cur, explicit_ttl, by_hour.entry(hour).or_default());
+            record_turn(prev, cur, &prior_totals, explicit_ttl, by_hour.entry(hour).or_default());
         }
+        track_prior_total(&mut prior_totals, prev, cur);
         prev = Some(cur);
     }
     let mut out: Vec<(i64, CacheAgg)> = by_hour.into_iter().filter(|(_, v)| !v.is_empty()).collect();
@@ -2001,5 +2045,70 @@ mod tests {
         fold_turns_since(&turns, 0.0, false, &mut agg);
         assert_eq!((agg.idle, agg.mid_context, agg.eviction, agg.rebuilds), (1, 0, 0, 1));
         assert_eq!(agg.survival, vec![(600, false)]);
+    }
+
+    #[test]
+    fn cache_classifier_separates_stale_replicas_from_mid_context_and_prefix_shrinks() {
+        let turn = |t: f64, inp: u64, cr: u64, compacted: bool| CacheTurn {
+            t,
+            model: "gemini-4-neon-high".into(),
+            input: inp,
+            cache_read: cr,
+            cache_write: 0,
+            write_1h: 0,
+            write_5m: 0,
+            output: 200,
+            compacted,
+        };
+
+        // Partial drops matching an earlier turn's `prior_total + 1` (within +-2) classify as eviction, not mid_context.
+        let stale_turns = vec![
+            turn(1000.0, 48_681, 0, false),         // total = 48,681
+            turn(1020.0, 31_319, 48_681, false),    // total = 80,000 (hit)
+            turn(1040.0, 29_909, 80_000, false),    // total = 109,909 (hit)
+            turn(1045.0, 100_932, 48_682, false),   // exact prior_total + 1 -> eviction (stale replica)
+            turn(1055.0, 10_000, 149_614, false),   // total = 159,614 (hit)
+            turn(1060.0, 82_000, 79_999, false),    // prior_total + 1 - 2 -> eviction (within +-2)
+            turn(1070.0, 10_000, 161_999, false),   // total = 171,999 (hit)
+            turn(1075.0, 70_000, 109_912, false),   // prior_total + 1 + 2 -> eviction (within +-2)
+            turn(1085.0, 10_000, 179_912, false),   // total = 189,912 (hit)
+            turn(1090.0, 95_000, 100_000, false),   // matches no prior total -> true mid_context
+        ];
+        let mut agg = CacheAgg::default();
+        fold_turns_since(&stale_turns, 0.0, false, &mut agg);
+        assert_eq!((agg.eviction, agg.mid_context, agg.idle, agg.compact, agg.rebuilds), (3, 1, 0, 0, 4));
+        // Only the 5 hits enter PAVA survival; stale-replica and mid_context partial drops stay out.
+        assert_eq!(agg.survival, vec![(20, true), (20, true), (10, true), (10, true), (10, true)]);
+
+        // build_hourly_cache tracks prior totals across the start boundary and classifies stale replicas identically.
+        let hourly = build_hourly_cache(&stale_turns, 1042.0, 2000.0, false);
+        assert_eq!(hourly.len(), 1);
+        assert_eq!((hourly[0].1.eviction, hourly[0].1.mid_context, hourly[0].1.rebuilds), (3, 1, 4));
+
+        // Compaction clears the prior-totals window so pre-compaction sizes cannot mask post-compaction mid_context drops.
+        let compact_turns = vec![
+            turn(2000.0, 48_681, 0, false),         // pre-compaction total = 48,681
+            turn(2010.0, 51_319, 48_681, false),    // total = 100,000 (hit)
+            turn(2020.0, 20_000, 0, true),          // compaction resets prior_totals
+            turn(2030.0, 50_000, 20_000, false),    // total = 70,000 (hit)
+            turn(2040.0, 30_000, 48_682, false),    // matches pre-compaction total only -> mid_context
+        ];
+        let mut post_compact = CacheAgg::default();
+        fold_turns_since(&compact_turns, 0.0, false, &mut post_compact);
+        assert_eq!((post_compact.compact, post_compact.mid_context, post_compact.eviction), (1, 1, 0));
+
+        // Non-compaction prompt shrink (`cur_total + 2049 < prev_total`) classifies as mid_context even on full miss.
+        let shrink_turns = vec![
+            turn(3000.0, 49_273, 0, false),         // total = 49,273
+            turn(3294.0, 33_136, 0, false),         // 294s gap, prompt shrank > 2049 -> mid_context (not eviction)
+            turn(3900.0, 25_000, 0, false),         // 606s gap, prompt shrank > 2049 -> mid_context (not idle)
+        ];
+        let mut shrink = CacheAgg::default();
+        fold_turns_since(&shrink_turns, 0.0, false, &mut shrink);
+        assert_eq!(
+            (shrink.mid_context, shrink.eviction, shrink.idle, shrink.compact, shrink.rebuilds),
+            (2, 0, 0, 0, 2)
+        );
+        assert!(shrink.survival.is_empty());
     }
 }

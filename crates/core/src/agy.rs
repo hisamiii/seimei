@@ -2204,7 +2204,7 @@ fn format_gap(sec: f64) -> String {
 
 /// Detect a prompt cache invalidation between consecutive `PLANNER_RESPONSE` steps, ignoring compactions and block rounding.
 /// The notice reads `<prev prompt> -> <cached now>`: the whole prompt of the last step is the prefix the cache should hold, whatever of it was cached then.
-/// When `next` immediately rebounds to `prev`'s cached prefix on the same model, mark it as a transient upstream miss.
+/// Labels idle expiries (`>= 300s`), non-compaction prefix shrinks, and short-gap 1-step upstream misses that rebuild on the next step.
 pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option<&StepUsage>) -> Option<String> {
     let prev_total = prev.input_tokens + prev.cache_read_tokens;
     let cur_total = cur.input_tokens + cur.cache_read_tokens;
@@ -2222,18 +2222,28 @@ pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option
     let mut details = vec![format!("{} uncached", crate::usage::k(cur.input_tokens as f64))];
     let t_prev = secs(&Value::String(prev.created_at.clone()));
     let t_cur = secs(&Value::String(cur.created_at.clone()));
-    if t_prev > 0.0 && t_cur >= t_prev {
-        details.push(format!("{} gap", format_gap(t_cur - t_prev)));
+    let gap = (t_prev > 0.0 && t_cur >= t_prev).then_some(t_cur - t_prev);
+    if let Some(g) = gap {
+        details.push(format!("{} gap", format_gap(g)));
     }
     let model_changed = !prev.model.is_empty() && !cur.model.is_empty() && prev.model != cur.model;
     if model_changed {
         details.push(format!("model {} -> {}", prev.model, cur.model));
     }
-    let transient = next.is_some_and(|n| {
-        let same_model = !model_changed && (cur.model.is_empty() || n.model.is_empty() || cur.model == n.model);
-        same_model && n.cache_read_tokens >= prev_total.saturating_sub(2049)
-    });
-    let suffix = if transient { " (transient upstream miss, cache intact)" } else { "" };
+    let prefix_shrank = !model_changed && cur_total.saturating_add(2049) < prev_total;
+    if prefix_shrank {
+        details.push("prefix shrank".into());
+    } else if !model_changed && gap.is_some_and(|g| g >= 300.0) {
+        details.push("idle expiry".into());
+    }
+    let upstream_miss = !model_changed
+        && !prefix_shrank
+        && gap.is_some_and(|g| g < 300.0)
+        && next.is_some_and(|n| {
+            let same_model = cur.model.is_empty() || n.model.is_empty() || cur.model == n.model;
+            same_model && n.cache_read_tokens >= prev_total.saturating_sub(2049)
+        });
+    let suffix = if upstream_miss { " (1-step upstream miss, rebuilt)" } else { "" };
     Some(format!(
         "cache invalidated: {} -> {} cached ({}){suffix}",
         crate::usage::k(prev_total as f64),
@@ -2461,12 +2471,12 @@ mod tests {
         let c = step(4, 20_000, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
         assert_eq!(cache_invalidation_notice(&p, &c, None), None);
 
-        // Full bust (a 110k prompt -> 0 cached, 7 min gap).
+        // Full bust (a 110k prompt -> 0 cached, 7 min gap -> idle expiry).
         let p = step(4, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c = step(5, 110_000, 0, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, None).as_deref(),
-            Some("cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap)")
+            Some("cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap, idle expiry)")
         );
 
         // Partial bust (a 78k prompt -> 54k cached, 45 s gap).
@@ -2505,7 +2515,7 @@ mod tests {
             Some("cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)")
         );
 
-        // Transient 1-step upstream miss: next step immediately rebounds to the cached prefix.
+        // Short-gap 1-step upstream miss: next step immediately rebounds after cur rebuilds the cache.
         let p = step(10, 2_000, 108_000, "gemini-4-neon-high", "2026-11-28T12:14:00Z");
         let c = step(11, 111_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:10Z");
         let n = step(12, 2_000, 108_500, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
@@ -2513,15 +2523,75 @@ mod tests {
             cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
             Some(
                 "cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap) \
-                 (transient upstream miss, cache intact)"
+                 (1-step upstream miss, rebuilt)"
             )
         );
 
-        // Next step stays uncached: genuine invalidation, not transient.
+        // Next step stays uncached: genuine invalidation, not a 1-step miss.
         let n_miss = step(12, 113_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, Some(&n_miss)).as_deref(),
             Some("cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap)")
+        );
+    }
+
+    #[test]
+    fn cache_invalidation_separates_idle_expiry_prefix_shrink_and_short_gap_rebuilds() {
+        let step = |idx, inp, cache, model: &str, ts: &str| StepUsage {
+            step_index: idx,
+            input_tokens: inp,
+            cache_read_tokens: cache,
+            model: model.into(),
+            created_at: ts.into(),
+        };
+
+        // >= 300s idle LRU expiry stays labeled `idle expiry` even when the next step hits the rebuilt cache.
+        let p = step(1, 2_000, 451_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
+        let c_boundary = step(2, 458_000, 0, "gemini-4-neon-high", "2026-11-28T12:05:00Z");
+        let n = step(3, 1_500, 458_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z");
+        let msg = cache_invalidation_notice(&p, &c_boundary, Some(&n)).unwrap();
+        assert_eq!(msg, "cache invalidated: 453k -> 0 cached (458k uncached, 5 min gap, idle expiry)");
+        assert!(!msg.contains("1-step upstream miss"));
+
+        // Overnight gap with static system prompt still cached is also `idle expiry`.
+        let c_long = step(2, 444_000, 9_400, "gemini-4-neon-high", "2026-11-28T21:25:00Z");
+        let n_long = step(3, 1_500, 453_400, "gemini-4-neon-high", "2026-11-28T21:25:15Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c_long, Some(&n_long)).as_deref(),
+            Some("cache invalidated: 453k -> 9k cached (444k uncached, 9 h 25 min gap, idle expiry)")
+        );
+
+        // < 300s (299 s) partial stale-replica miss that rebuilds on the next step is labeled `(1-step upstream miss, rebuilt)`.
+        let p_short = step(10, 2_000, 108_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
+        let c_short = step(11, 101_000, 49_000, "gemini-4-neon-high", "2026-11-28T12:04:59Z");
+        let n_short = step(12, 1_000, 150_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z");
+        assert_eq!(
+            cache_invalidation_notice(&p_short, &c_short, Some(&n_short)).as_deref(),
+            Some("cache invalidated: 110k -> 49k cached (101k uncached, 4 min gap) (1-step upstream miss, rebuilt)")
+        );
+
+        // Non-compaction prompt shrink (`cur_total + 2049 < prev_total`) is labeled `prefix shrank` and never `1-step upstream miss`.
+        let p_shrink = step(20, 1_273, 48_000, "gemini-4-neon-high", "2026-11-28T07:52:20Z");
+        let c_shrink = step(21, 33_136, 0, "gemini-4-neon-high", "2026-11-28T07:57:14Z");
+        let n_shrink = step(22, 2_000, 31_087, "gemini-4-neon-high", "2026-11-28T07:57:30Z");
+        assert_eq!(
+            cache_invalidation_notice(&p_shrink, &c_shrink, Some(&n_shrink)).as_deref(),
+            Some("cache invalidated: 49k -> 0 cached (33k uncached, 4 min gap, prefix shrank)")
+        );
+
+        // Shrink after a >= 300s gap still reports `prefix shrank` rather than hiding under `idle expiry`.
+        let c_shrink_idle = step(21, 33_136, 0, "gemini-4-neon-high", "2026-11-28T08:02:20Z");
+        assert_eq!(
+            cache_invalidation_notice(&p_shrink, &c_shrink_idle, Some(&n_shrink)).as_deref(),
+            Some("cache invalidated: 49k -> 0 cached (33k uncached, 10 min gap, prefix shrank)")
+        );
+
+        // Boundary: `cur_total + 2049 == prev_total` is within block rounding and not flagged as `prefix shrank`.
+        let p_edge = step(30, 0, 50_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
+        let c_edge = step(31, 47_951, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
+        assert_eq!(
+            cache_invalidation_notice(&p_edge, &c_edge, None).as_deref(),
+            Some("cache invalidated: 50k -> 0 cached (48k uncached, 30 s gap)")
         );
     }
 
