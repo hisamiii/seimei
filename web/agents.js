@@ -1,7 +1,7 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
 import { Renderer, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
-import { sheet, showSheet, closeSheet } from './sheet.js';
+import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { current as themeNow } from './theme.js';
 import { THR, threadDetails, sendSheet, threadSeen } from './threads.js';
 
@@ -175,10 +175,10 @@ export function refreshRelativeTimes(root) {
   }
 }
 function syncAgentsTimer() {
-  const on = !document.hidden && S.tab === 'agents' && !archView && !pageOpen();
+  const on = !document.hidden && S.tab === 'agents' && !arch.isOpen() && !pageOpen();
   if (on && !agentsTimeTimer) {
     agentsTimeTimer = setInterval(() => {
-      if (document.hidden || S.tab !== 'agents' || archView || pageOpen()) return syncAgentsTimer();
+      if (document.hidden || S.tab !== 'agents' || arch.isOpen() || pageOpen()) return syncAgentsTimer();
       refreshRelativeTimes(page);
     }, 30000);
   } else if (!on && agentsTimeTimer) {
@@ -285,7 +285,7 @@ export function row(x, q = '') {
   return b;
 }
 
-function group(title, cls, items, q) {
+export function group(title, cls, items, q) {
   const sec = el('section', `agroup ${cls}`);
   const h = el('h2', null, title);
   h.hidden = !title;
@@ -295,25 +295,19 @@ function group(title, cls, items, q) {
 
 // ---------- the archive: rows hidden from the list; nothing is stopped or deleted ----------
 
-export const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
-let archView = false;
-let archQuery = '';
-let archUI = null;
-
-export const archOpen = () => archView;
-export function closeArch() {
-  archView = false;
-  archQuery = '';
-  if (archUI) archUI.input.value = '';
-  renderAgents();
-}
-
-function openArch() {
-  archView = true;
-  history.pushState({ arch: true }, '');
-  renderAgents();
-  page.scrollTop = 0;
-}
+export const ARCH = ICON.arch;
+const arch = createArchiveView({
+  stateKey: 'arch',
+  backLabel: 'Back to agents',
+  container: page,
+  items: archived,
+  match: (x, q) => x.find.some((f) => f && f.toLowerCase().includes(q)),
+  renderBody: (hits, q) => [hits.length ? group(q ? 'Matches' : '', 'done', hits, q)
+    : el('div', 'empty', q ? 'No matches' : 'Nothing archived. Idle ones move here after 12 hours.')],
+  onChange: renderAgents,
+});
+export const archOpen = arch.isOpen;
+export const closeArch = arch.close;
 
 export async function setArchived(x, on, undo = true) {
   const path = x.kind === 'worker' ? `api/workers/${encodeURIComponent(x.id)}/archive`
@@ -364,59 +358,10 @@ function archived() {
     ...S.sessions.filter((s) => s.archived).map(fromSession)].sort((a, b) => b.since - a.since);
 }
 
-function archRow(n) {
-  const b = el('button', 'archrow sl');
-  b.type = 'button';
-  const t = el('span', 'txt');
-  t.append(el('b', null, 'Archived'), el('span', null, `${n} shikigami and session${n === 1 ? '' : 's'}`));
-  const tl = el('span', 'tile done');
-  tl.append(svg(ARCH, 20));
-  b.append(tl, t, svg(ICON.chev, 20));
-  b.addEventListener('click', openArch);
-  return b;
-}
-
-function ensureArchUI() {
-  if (archUI) return archUI;
-  const head = el('div', 'ahead');
-  const back = el('button', 'back sl');
-  back.type = 'button';
-  back.setAttribute('aria-label', 'Back to agents');
-  back.append(svg('M15 5l-7 7 7 7', 22));
-  back.addEventListener('click', () => history.back());
-  const count = el('span', 'count');
-  head.append(back, el('h2', null, 'Archived'), count);
-  const search = el('label', 'asearch');
-  const input = el('input');
-  input.type = 'search';
-  input.placeholder = 'Search';
-  input.setAttribute('aria-label', 'Search the archive');
-  input.addEventListener('input', () => {
-    archQuery = input.value;
-    renderArch();
-  });
-  search.append(svg('M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5', 20), input);
-  archUI = { head, count, search, input };
-  return archUI;
-}
-
-function renderArch() {
-  const ui = ensureArchUI();
-  const list = archived();
-  const q = archQuery.trim().toLowerCase();
-  const hits = q ? list.filter((x) => x.find.some((f) => f && f.toLowerCase().includes(q))) : list;
-  ui.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
-  if (ui.input.value !== archQuery) ui.input.value = archQuery;
-  if (page.firstElementChild !== ui.head) page.replaceChildren(ui.head, ui.search);
-  while (ui.search.nextSibling) ui.search.nextSibling.remove();
-  if (hits.length) page.append(group(q ? 'Matches' : '', 'done', hits, q));
-  else page.append(el('div', 'empty', q ? 'No matches' : 'Nothing archived. Idle ones move here after 12 hours.'));
-}
-
 function renderAgents() {
-  if (archView) {
+  if (arch.isOpen()) {
     const top = page.scrollTop;
-    renderArch();
+    arch.render();
     page.scrollTop = top;
     return;
   }
@@ -440,8 +385,8 @@ function renderAgents() {
       parts.push(more);
     }
   }
-  const arch = archived().length;
-  if (arch) parts.push(archRow(arch));
+  const archCount = archived().length;
+  if (archCount) parts.push(arch.row(`${archCount} shikigami and session${archCount === 1 ? '' : 's'}`));
   if (!parts.length) {
     const empty = el('div', 'empty');
     empty.append(el('b', null, 'No shikigami or sessions yet'));
@@ -453,10 +398,7 @@ function renderAgents() {
 }
 
 export function showAgents() {
-  if (archView && !history.state?.arch) {
-    archView = false;
-    archQuery = '';
-  }
+  arch.sync();
   renderAgents();
   syncAgentsTimer();
   allFetch = 0;
@@ -1132,7 +1074,7 @@ document.addEventListener('visibilitychange', () => {
     pollTimer = 0;
     return;
   }
-  if (S.tab === 'agents' && !archView && !pageOpen()) refreshRelativeTimes(page);
+  if (S.tab === 'agents' && !arch.isOpen() && !pageOpen()) refreshRelativeTimes(page);
   // If offline, app.js es.onopen will call refreshPage() once the stream reconnects.
   if (S.online) refreshPage();
 });
@@ -1292,26 +1234,6 @@ function changeSheet(w) {
   const models = harnessModels(w);
   const efforts = harnessEfforts(w);
   const pick = { effort: w.effort_next || w.effort || w.effort_now || 'high', model: w.model, mode: w.mode };
-  const seg = (key, values, labelOf) => {
-    const row = el('div', 'seg');
-    row.setAttribute('role', 'radiogroup');
-    for (const v of values) {
-      const b = el('button', `sl${pick[key] === v ? ' on' : ''}`, labelOf(v));
-      b.type = 'button';
-      b.setAttribute('role', 'radio');
-      b.setAttribute('aria-checked', String(pick[key] === v));
-      b.addEventListener('click', () => {
-        pick[key] = v;
-        row.querySelectorAll('button').forEach((x) => {
-          const on = x === b;
-          x.classList.toggle('on', on);
-          x.setAttribute('aria-checked', String(on));
-        });
-      });
-      row.append(b);
-    }
-    return row;
-  };
   const modes = el('div', 'radios');
   const shown = ['plan', 'default', 'acceptEdits', 'bypassPermissions'];
   if (!shown.includes(w.mode)) shown.splice(3, 0, w.mode);
@@ -1324,42 +1246,30 @@ function changeSheet(w) {
     b.addEventListener('click', () => { pick.mode = m; modes.querySelectorAll('.radio').forEach((x) => x.classList.toggle('on', x === b)); });
     modes.append(b);
   }
-  const err = el('p', 'snote error');
-  err.hidden = true;
-  const cancel = el('button', 'btn text sl', 'Cancel');
-  const apply = el('button', 'btn filled sl', 'Apply');
-  cancel.type = apply.type = 'button';
-  cancel.addEventListener('click', () => details());
-  apply.addEventListener('click', async () => {
-    const p = P;
-    if (!p) return;
-    const body = {};
-    if (efforts.length && pick.effort !== (w.effort_next || w.effort || w.effort_now)) body.effort = pick.effort;
-    if (pick.model !== w.model) body.model = pick.model;
-    if (pick.mode !== w.mode) body.mode = pick.mode;
-    if (!Object.keys(body).length) return details();
-    apply.disabled = true;
-    const r = await postJSON(`api/workers/${encodeURIComponent(w.id)}/tune`, body);
-    apply.disabled = false;
-    if (P !== p) return;
-    if (!r.ok) {
-      err.textContent = r.error || "Couldn't change it";
-      err.hidden = false;
-      return;
-    }
-    P.row = { ...P.row, ...r };
-    details();
+  const parts = [];
+  if (efforts.length) parts.push(el('p', 'lab', 'Effort'), sheetSeg(efforts, pick.effort, (v) => { pick.effort = v; }, humanEffort));
+  if (models.length) parts.push(el('p', 'lab', 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; }, humanModel));
+  parts.push(el('p', 'hint', 'From its next turn. A new model rebuilds the cache once.'), el('p', 'lab', 'Permissions'), modes);
+  sheetForm({
+    view: 'change',
+    title: `Change ${w.name}`,
+    parts,
+    onCancel: details,
+    onOk: async ({ fail }) => {
+      const p = P;
+      if (!p) return;
+      const body = {};
+      if (efforts.length && pick.effort !== (w.effort_next || w.effort || w.effort_now)) body.effort = pick.effort;
+      if (pick.model !== w.model) body.model = pick.model;
+      if (pick.mode !== w.mode) body.mode = pick.mode;
+      if (!Object.keys(body).length) return details();
+      const r = await postJSON(`api/workers/${encodeURIComponent(w.id)}/tune`, body);
+      if (P !== p) return;
+      if (!r.ok) return fail(r.error || "Couldn't change it");
+      P.row = { ...P.row, ...r };
+      details();
+    },
   });
-  const btns = el('div', 'dbtns');
-  btns.append(cancel, apply);
-  const parts = [el('h2', 'change-h', `Change ${w.name}`)];
-  if (efforts.length) parts.push(el('p', 'lab', 'Effort'), seg('effort', efforts, humanEffort));
-  if (models.length) parts.push(el('p', 'lab', 'Model'), seg('model', models, humanModel));
-  parts.push(
-    el('p', 'hint', 'From its next turn. A new model rebuilds the cache once.'),
-    el('p', 'lab', 'Permissions'), modes, err, btns);
-  sheet.body.replaceChildren(...parts);
-  showSheet('change');
 }
 
 function stopButton(w, kind, id) {

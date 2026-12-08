@@ -1,5 +1,5 @@
 // One bottom sheet, filled with a details view, a picker, or a menu.
-import { $, reduced } from './util.js';
+import { $, el, reduced } from './util.js';
 
 export const sheet = { wrap: $('sheet-wrap'), body: $('sheet-body'), view: null };
 const panel = $('sheet');
@@ -76,3 +76,52 @@ export function sheetPop() {
 }
 
 $('scrim').addEventListener('click', () => closeSheet());
+
+export function sheetSeg(values, pick, set, labelOf) {
+  const box = el('div', 'seg');
+  box.setAttribute('role', 'radiogroup');
+  for (const v of values) {
+    const b = el('button', `sl${pick === v ? ' on' : ''}`, labelOf(v));
+    b.type = 'button';
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-checked', String(pick === v));
+    b.addEventListener('click', () => {
+      set(v);
+      box.querySelectorAll('button').forEach((x) => {
+        const on = x === b;
+        x.classList.toggle('on', on);
+        x.setAttribute('aria-checked', String(on));
+      });
+    });
+    box.append(b);
+  }
+  return box;
+}
+
+export function sheetForm({ view, title, parts, cancelLabel = 'Cancel', okLabel = 'Apply', disabled = false, canSubmit = null, onCancel, onOk }) {
+  const err = el('p', 'snote error');
+  err.hidden = true;
+  const fail = (text) => {
+    err.textContent = text;
+    err.hidden = false;
+  };
+  const cancel = el('button', 'btn text sl', cancelLabel);
+  const ok = el('button', 'btn filled sl', okLabel);
+  cancel.type = ok.type = 'button';
+  ok.disabled = disabled;
+  cancel.addEventListener('click', () => (onCancel ? onCancel() : closeSheet()));
+  ok.addEventListener('click', async () => {
+    if (ok.disabled) return;
+    ok.disabled = true;
+    try {
+      await onOk({ fail, ok });
+    } finally {
+      if (ok.isConnected) ok.disabled = canSubmit ? !canSubmit() : false;
+    }
+  });
+  const btns = el('div', 'dbtns');
+  btns.append(cancel, ok);
+  sheet.body.replaceChildren(el('h2', 'change-h', title), ...parts, err, btns);
+  showSheet(view);
+  return { ok, err, fail };
+}

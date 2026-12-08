@@ -517,7 +517,91 @@ export const ICON = {
   save: 'M12 4v11M7 10.5l5 5 5-5M5 19.5h14',
   close: 'M6 6l12 12M18 6L6 18',
   spark: 'M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z',
+  arch: 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4',
+  back: 'M15 5l-7 7 7 7',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5',
 };
+
+// Searchable archive sub-view shared by Agents, Tasks, and Side threads.
+export function createArchiveView({ stateKey, backLabel, searchLabel = 'Search the archive', container, scrollEl, items, match, renderBody, onOpen, onChange }) {
+  let open = false;
+  let query = '';
+  let ui = null;
+  const boxOf = () => (typeof container === 'function' ? container() : container);
+  const scrollerOf = () => (typeof scrollEl === 'function' ? scrollEl() : scrollEl || boxOf());
+
+  function ensureUI() {
+    if (ui) return ui;
+    const head = el('div', 'ahead');
+    const back = el('button', 'back sl');
+    back.type = 'button';
+    back.setAttribute('aria-label', backLabel);
+    back.append(svg(ICON.back, 22));
+    back.addEventListener('click', () => history.back());
+    const count = el('span', 'count');
+    head.append(back, el('h2', null, 'Archived'), count);
+    const search = el('label', 'asearch');
+    const input = el('input');
+    input.type = 'search';
+    input.placeholder = 'Search';
+    input.setAttribute('aria-label', searchLabel);
+    input.addEventListener('input', () => {
+      query = input.value;
+      render();
+    });
+    search.append(svg(ICON.search, 20), input);
+    ui = { head, count, search, input };
+    return ui;
+  }
+
+  function render(box = boxOf()) {
+    const u = ensureUI();
+    const list = items();
+    const q = query.trim().toLowerCase();
+    const hits = q ? list.filter((x) => match(x, q)) : list;
+    u.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
+    if (u.input.value !== query) u.input.value = query;
+    if (box.firstElementChild !== u.head) box.replaceChildren(u.head, u.search);
+    while (u.search.nextSibling) u.search.nextSibling.remove();
+    box.append(...renderBody(hits, q));
+  }
+
+  function reset() {
+    open = false;
+    query = '';
+    if (ui) ui.input.value = '';
+  }
+
+  function openView() {
+    open = true;
+    history.pushState({ [stateKey]: true }, '');
+    onChange();
+    const sc = scrollerOf();
+    if (sc) sc.scrollTop = 0;
+    onOpen?.();
+  }
+
+  function row(sub) {
+    const b = el('button', 'archrow sl');
+    b.type = 'button';
+    const t = el('span', 'txt');
+    t.append(el('b', null, 'Archived'), el('span', null, sub));
+    const tl = el('span', 'tile done');
+    tl.append(svg(ICON.arch, 20));
+    b.append(tl, t, svg(ICON.chev, 20));
+    b.addEventListener('click', openView);
+    return b;
+  }
+
+  return {
+    isOpen: () => open,
+    open: openView,
+    close: () => { reset(); onChange(); },
+    sync: () => { if (open && !history.state?.[stateKey]) reset(); },
+    render,
+    row,
+  };
+}
 
 vsave.append(svg(ICON.save, 20));
 $('viewer-close').append(svg(ICON.close, 20));
