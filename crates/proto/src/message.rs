@@ -163,22 +163,10 @@ impl Message {
     pub(crate) fn from_value_with_raw(mut v: Value, raw: Option<&str>) -> Message {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
-            "assistant" => match serde_json::from_value(v) {
-                Ok(m) => Message::Assistant(m),
-                Err(e) => Message::Unreadable { error: format!("assistant: {e}"), line: short(raw.unwrap_or("")) },
-            },
-            "user" => match serde_json::from_value(v) {
-                Ok(m) => Message::User(m),
-                Err(e) => Message::Unreadable { error: format!("user: {e}"), line: short(raw.unwrap_or("")) },
-            },
-            "result" => match serde_json::from_value(v) {
-                Ok(m) => Message::Result(m),
-                Err(e) => Message::Unreadable { error: format!("result: {e}"), line: short(raw.unwrap_or("")) },
-            },
-            "stream_event" => match serde_json::from_value(v) {
-                Ok(m) => Message::StreamEvent(m),
-                Err(e) => Message::Unreadable { error: format!("stream_event: {e}"), line: short(raw.unwrap_or("")) },
-            },
+            "assistant" => decode(v, "assistant", raw, Message::Assistant),
+            "user" => decode(v, "user", raw, Message::User),
+            "result" => decode(v, "result", raw, Message::Result),
+            "stream_event" => decode(v, "stream_event", raw, Message::StreamEvent),
             "system" => {
                 let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("").to_string();
                 Message::System(SystemMessage { subtype, data: v })
@@ -188,6 +176,13 @@ impl Message {
             ),
             _ => Message::Other(v),
         }
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(v: Value, kind: &str, raw: Option<&str>, wrap: fn(T) -> Message) -> Message {
+    match serde_json::from_value(v) {
+        Ok(m) => wrap(m),
+        Err(e) => Message::Unreadable { error: format!("{kind}: {e}"), line: short(raw.unwrap_or("")) },
     }
 }
 

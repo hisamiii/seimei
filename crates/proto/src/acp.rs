@@ -284,11 +284,7 @@ impl SessionSlot {
     }
 
     fn cancel_inflight(&self, rpc: &Rpc) {
-        let open: Vec<_> = self.inflight.lock().unwrap().drain().map(|(_, v)| v).collect();
-        for (id, task, answer) in open {
-            task.abort();
-            let _ = rpc.send(json!({"jsonrpc": "2.0", "id": id, "result": answer}));
-        }
+        cancel_inflight_map(&self.inflight, rpc);
     }
 
     fn abort_inflight(&self) {
@@ -681,15 +677,7 @@ impl Drop for Client {
         if let Owner::Shared { daemon, closed, guard } = &mut self.owner {
             if !*closed {
                 *closed = true;
-                let was_active = detach_slot(&self.slot, daemon, &self.rpc, &self.session_id);
-                if !self.session_id.is_empty() && daemon.state.is_alive() {
-                    if was_active {
-                        let _ = self.rpc.send(json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/cancel",
-                            "params": {"sessionId": self.session_id}
-                        }));
-                    }
+                if detach_and_cancel(&self.slot, daemon, &self.rpc, &self.session_id) {
                     let n = self.rpc.id();
                     let _ = self.rpc.send(json!({
                         "jsonrpc": "2.0",
@@ -704,13 +692,35 @@ impl Drop for Client {
     }
 }
 
-/// Detach a shared session slot from its router and cancel any open permission tasks; returns whether a turn was active.
-fn detach_slot(slot: &Option<Arc<SessionSlot>>, daemon: &Daemon, rpc: &Rpc, session_id: &str) -> bool {
-    let Some(slot) = slot else { return false };
-    slot.cancel_inflight(rpc);
-    daemon.router.remove_if(session_id, slot);
-    slot.close_events();
-    slot.active_prompt.swap(0, Ordering::SeqCst) != 0
+fn cancel_inflight_map(map: &Mutex<HashMap<String, (Value, AbortHandle, Value)>>, rpc: &Rpc) {
+    let open: Vec<_> = map.lock().unwrap().drain().map(|(_, v)| v).collect();
+    for (id, task, answer) in open {
+        task.abort();
+        let _ = rpc.send(json!({"jsonrpc": "2.0", "id": id, "result": answer}));
+    }
+}
+
+/// Detach a shared session slot, cancel any active turn, and return whether `session/close` should still be sent.
+fn detach_and_cancel(slot: &Option<Arc<SessionSlot>>, daemon: &Daemon, rpc: &Rpc, session_id: &str) -> bool {
+    let was_active = if let Some(slot) = slot {
+        slot.cancel_inflight(rpc);
+        daemon.router.remove_if(session_id, slot);
+        slot.close_events();
+        slot.active_prompt.swap(0, Ordering::SeqCst) != 0
+    } else {
+        false
+    };
+    if session_id.is_empty() || !daemon.state.is_alive() {
+        return false;
+    }
+    if was_active {
+        let _ = rpc.send(json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": session_id}
+        }));
+    }
+    true
 }
 
 fn supports_http_mcp_init(init: &Value) -> bool {
@@ -825,32 +835,19 @@ async fn open_session(
             }
         }
         None => {
-            let n = rpc.id();
-            let (tx, rx) = oneshot::channel();
-            rpc.pending.lock().unwrap().insert(n, Waiter::NewSession { slot: slot.clone(), tx });
-            if rpc.send(json!({"jsonrpc": "2.0", "id": n, "method": "session/new", "params": params})).is_err() {
-                rpc.pending.lock().unwrap().remove(&n);
-                slot.close_events();
-                return Err(fail_owner(owner, Error::Closed).await);
+            let s_slot = slot.clone();
+            match rpc_request_with(rpc, "session/new", params, REQUEST_TIMEOUT, |tx| Waiter::NewSession {
+                slot: s_slot,
+                tx,
+            })
+            .await
+            {
+                Ok(r) => (s(&r["sessionId"]), r),
+                Err(e) => {
+                    slot.close_events();
+                    return Err(fail_owner(owner, e).await);
+                }
             }
-            let r = match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
-                Ok(Ok(Ok(v))) => v,
-                Ok(Ok(Err(e))) => {
-                    slot.close_events();
-                    return Err(fail_owner(owner, Error::Refused(e)).await);
-                }
-                Ok(Err(_)) => {
-                    slot.close_events();
-                    return Err(fail_owner(owner, Error::Closed).await);
-                }
-                Err(_) => {
-                    rpc.pending.lock().unwrap().remove(&n);
-                    slot.close_events();
-                    return Err(fail_owner(owner, Error::Timeout("session/new".into())).await);
-                }
-            };
-            let sid = s(&r["sessionId"]);
-            (sid, r)
         }
     };
     let mut client = Client {
@@ -880,9 +877,19 @@ async fn rpc_request(rpc: &Rpc, method: &str, params: Value) -> Result<Value, Er
 }
 
 async fn rpc_request_timeout(rpc: &Rpc, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
+    rpc_request_with(rpc, method, params, timeout, Waiter::Once).await
+}
+
+async fn rpc_request_with(
+    rpc: &Rpc,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+    waiter: impl FnOnce(oneshot::Sender<Result<Value, String>>) -> Waiter,
+) -> Result<Value, Error> {
     let n = rpc.id();
     let (tx, rx) = oneshot::channel();
-    rpc.pending.lock().unwrap().insert(n, Waiter::Once(tx));
+    rpc.pending.lock().unwrap().insert(n, waiter(tx));
     if rpc.send(json!({"jsonrpc": "2.0", "id": n, "method": method, "params": params})).is_err() {
         rpc.pending.lock().unwrap().remove(&n);
         return Err(Error::Closed);
@@ -968,11 +975,6 @@ impl Client {
         self.codex.is_none() && self.init["agentCapabilities"]["promptCapabilities"]["image"] == json!(true)
     }
 
-    /// Whether the ACP agent supports HTTP MCP transport (advertised, or Antigravity ACP Server which handles it without advertising).
-    pub fn supports_http_mcp(&self) -> bool {
-        self.codex.is_none() && supports_http_mcp_init(&self.init)
-    }
-
     /// Whether the ACP agent accepts a new `session/prompt` mid-turn to steer the active turn.
     pub fn supports_steer(&self) -> bool {
         self.codex.is_none() && self.init["agentInfo"]["name"] == json!("Antigravity ACP Server")
@@ -1007,11 +1009,7 @@ impl Client {
         if let Some(slot) = &self.slot {
             slot.cancel_inflight(&self.rpc);
         } else {
-            let open: Vec<_> = self.rpc.inflight.lock().unwrap().drain().map(|(_, v)| v).collect();
-            for (id, task, answer) in open {
-                task.abort();
-                let _ = self.rpc.send(json!({"jsonrpc": "2.0", "id": id, "result": answer}));
-            }
+            cancel_inflight_map(&self.rpc.inflight, &self.rpc);
         }
         if let Some(turn) = &self.codex {
             return turn.cancel(&self.rpc);
@@ -1049,15 +1047,7 @@ impl Client {
                     return None;
                 }
                 *closed = true;
-                let was_active = detach_slot(&self.slot, daemon, &self.rpc, &self.session_id);
-                if !self.session_id.is_empty() && daemon.state.is_alive() {
-                    if was_active {
-                        let _ = self.rpc.send(json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/cancel",
-                            "params": {"sessionId": self.session_id}
-                        }));
-                    }
+                if detach_and_cancel(&self.slot, daemon, &self.rpc, &self.session_id) {
                     let _ = rpc_request_timeout(
                         &self.rpc,
                         "session/close",
