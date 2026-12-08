@@ -11,7 +11,7 @@ use seimei_core::util::{as_text, chars, flag};
 use seimei_core::workers::{EFFORTS, MODELS, NewThread, Quote, Summon, Worker};
 use serde_json::{Map, Value, json};
 
-use crate::{App, body, conflict, log_page, ok, said, text};
+use crate::{ApiResult, App, body, conflict, log_page, ok, said, text};
 
 type Shared = State<Arc<App>>;
 
@@ -26,34 +26,32 @@ pub async fn list(State(app): Shared) -> Response {
 }
 
 /// A new thread on the user's first message, from the top bar or from a message in the chat (quote: its event id).
-pub async fn start(State(app): Shared, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
-    let (said, shown, files) = attempt!(said(&app, &b));
+pub async fn start(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
+    let (said, shown, files) = said(&app, &b)?;
     if said.is_empty() {
-        return text(StatusCode::BAD_REQUEST, "a thread starts with a message");
+        return Err(text(StatusCode::BAD_REQUEST, "a thread starts with a message"));
     }
     let quote = match b["quote"].as_i64().or_else(|| as_text(&b["quote"]).parse().ok()) {
         None => None,
         Some(id) => {
             let ev = app.events.clone();
             let Some(ev) = tokio::task::spawn_blocking(move || ev.get(id)).await.ok().flatten() else {
-                return text(StatusCode::BAD_REQUEST, "no such message");
+                return Err(text(StatusCode::BAD_REQUEST, "no such message"));
             };
             let quoted = match ev["type"].as_str() {
                 Some("assistant") => as_text(&ev["text"]),
                 _ => seimei_core::dispatcher::quoted(&ev).0,
             };
             if quoted.is_empty() {
-                return text(StatusCode::BAD_REQUEST, &format!("not a message of {}'s", app.brand));
+                return Err(text(StatusCode::BAD_REQUEST, &format!("not a message of {}'s", app.brand)));
             }
             Some(Quote { id, text: quoted })
         }
     };
     let t = NewThread { text: said, shown: Some(shown), files, quote, by_seimei: false };
-    match app.pool.start_thread(t).await {
-        Ok(w) => ok(json!({"thread": app.pool.thread_row(&w)})),
-        Err(e) => conflict(e),
-    }
+    let w = app.pool.start_thread(t).await.map_err(conflict)?;
+    Ok(ok(json!({"thread": app.pool.thread_row(&w)})))
 }
 
 /// A thread's row and its log: the last PAGE events, or those after ?after= (a page's cached copy), as for a shikigami.
@@ -61,8 +59,8 @@ pub async fn history(
     State(app): Shared,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let w = attempt!(thread_of(&app, &id));
+) -> ApiResult {
+    let w = thread_of(&app, &id)?;
     let after = q.get("after").and_then(|a| a.parse::<i64>().ok());
     let (events, reset) = log_page(w.clone(), after).await;
     let mut row = app.pool.thread_row(&w);
@@ -70,45 +68,41 @@ pub async fn history(
     let open = listed["list"].as_array().into_iter().flatten().find(|r| r["id"] == json!(w.id));
     row["context"] = open.map_or(Value::Null, |r| r["context"].clone());
     let events: Vec<&Value> = events.iter().map(|e| &**e).collect();
-    ok(json!({"thread": row, "events": events, "reset": reset}))
+    Ok(ok(json!({"thread": row, "events": events, "reset": reset})))
 }
 
 /// The user writes in a thread.
-pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(thread_of(&app, &id));
-    let b = attempt!(body(&bytes));
-    let (said, shown, files) = attempt!(said(&app, &b));
+pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
+    let (said, shown, files) = said(&app, &b)?;
     if said.is_empty() {
-        return text(StatusCode::BAD_REQUEST, "400: Bad Request");
+        return Err(text(StatusCode::BAD_REQUEST, "400: Bad Request"));
     }
-    match app.pool.thread_say(&w, &said, Some(&shown), files, false, Map::new()).await {
-        Ok(()) => ok(json!({"ok": true})),
-        Err(e) => conflict(e),
-    }
+    app.pool.thread_say(&w, &said, Some(&shown), files, false, Map::new()).await.map_err(conflict)?;
+    Ok(ok(json!({"ok": true})))
 }
 
-pub async fn stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    let w = attempt!(thread_of(&app, &id));
+pub async fn stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = thread_of(&app, &id)?;
     w.stop().await;
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// The thread's summary of itself, for the send sheet.
-pub async fn summary(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    let w = attempt!(thread_of(&app, &id));
-    match app.pool.thread_summary(&w).await {
-        Ok(t) => ok(json!({"text": t})),
-        Err(e) => conflict(e),
-    }
+pub async fn summary(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let t = app.pool.thread_summary(&w).await.map_err(conflict)?;
+    Ok(ok(json!({"text": t})))
 }
 
 /// Send to seimei: the user's message in the main chat, tagged with the thread, answering the message it came from.
-pub async fn post(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(thread_of(&app, &id));
-    let b = attempt!(body(&bytes));
+pub async fn post(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
     let said = as_text(&b["text"]).trim().to_string();
     if said.is_empty() {
-        return text(StatusCode::BAD_REQUEST, "400: Bad Request");
+        return Err(text(StatusCode::BAD_REQUEST, "400: Bad Request"));
     }
     let quote = w.rec().thread.and_then(|t| t.quote);
     let reply = match quote {
@@ -121,49 +115,45 @@ pub async fn post(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
     app.approvals.chat();
     app.dispatcher.send_from_thread(&said, (&w.id, &w.name()), reply.as_deref());
     app.pool.thread_sent(&w);
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// The user saw the thread up to this event of its log.
-pub async fn seen(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(thread_of(&app, &id));
-    let b = attempt!(body(&bytes));
+pub async fn seen(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
     app.pool.thread_seen(&w, b["last"].as_i64().unwrap_or(0));
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// The user switches the thread's model.
-pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(thread_of(&app, &id));
-    let b = attempt!(body(&bytes));
-    match w.tune(None, Some(&as_text(&b["model"])), None, "the user").await {
-        Ok(_) => ok(app.pool.thread_row(&w)),
-        Err(e) => text(StatusCode::BAD_REQUEST, &e),
-    }
+pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
+    w.tune(None, Some(&as_text(&b["model"])), None, "the user")
+        .await
+        .map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
+    Ok(ok(app.pool.thread_row(&w)))
 }
 
-pub async fn rename(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(thread_of(&app, &id));
-    let b = attempt!(body(&bytes));
-    match app.pool.rename_thread(&w, &as_text(&b["name"])) {
-        Ok(()) => ok(app.pool.thread_row(&w)),
-        Err(e) => text(StatusCode::BAD_REQUEST, &e),
-    }
+pub async fn rename(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
+    app.pool.rename_thread(&w, &as_text(&b["name"])).map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
+    Ok(ok(app.pool.thread_row(&w)))
 }
 
-pub async fn archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(thread_of(&app, &id));
-    let b = attempt!(body(&bytes));
-    if let Err(e) = app.pool.set_thread_archived(&w, flag(&b["archived"])) {
-        return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    ok(json!({"archived": app.pool.archive.thread(&w.rec())}))
+pub async fn archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
+    app.pool.set_thread_archived(&w, flag(&b["archived"])).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(ok(json!({"archived": app.pool.archive.thread(&w.rec())})))
 }
 
 /// Make this a shikigami: the user's summon, with the thread's text as context.
-pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(thread_of(&app, &id));
-    let b = attempt!(body(&bytes));
+pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
     let pick = |k: &str, from: &[&str], or: &str| {
         let v = as_text(&b[k]);
         if from.contains(&v.as_str()) { v } else { or.to_string() }
@@ -196,10 +186,8 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
         worktree: None,
         quiet: false,
     };
-    match app.pool.thread_to_shikigami(&w, s).await {
-        Ok(sw) => ok(json!({"worker": sw.id, "name": sw.name(), "thread": app.pool.thread_row(&w)})),
-        Err(e) => conflict(e),
-    }
+    let sw = app.pool.thread_to_shikigami(&w, s).await.map_err(conflict)?;
+    Ok(ok(json!({"worker": sw.id, "name": sw.name(), "thread": app.pool.thread_row(&w)})))
 }
 
 /// The armed watch rules, one row each.

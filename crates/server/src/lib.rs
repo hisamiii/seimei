@@ -52,15 +52,7 @@ const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'se
                    connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const HEARTBEAT: Duration = Duration::from_secs(15);
 
-/// The handler's early return: Ok gives the value, Err is the response.
-macro_rules! attempt {
-    ($e:expr) => {
-        match $e {
-            Ok(x) => x,
-            Err(r) => return r,
-        }
-    };
-}
+pub(crate) type ApiResult = Result<Response, Response>;
 
 mod threads;
 
@@ -418,27 +410,38 @@ fn pack_asset(name: &str, data: Vec<u8>) -> Asset {
     }
 }
 
-/// Applies the configured brand name to the web manifest and service worker fallback.
-fn brand_assets(brand: &str, files: &mut [(String, Asset)]) {
-    for (name, asset) in files.iter_mut() {
-        if name == "manifest.webmanifest" {
-            let raw = raw_asset(asset);
-            if let Ok(mut v) = serde_json::from_slice::<Value>(&raw)
-                && let Some(obj) = v.as_object_mut()
-            {
-                obj.insert("name".into(), json!(brand));
-                obj.insert("short_name".into(), json!(brand));
-                if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
-                    *asset = pack_asset(name, bytes);
-                }
+/// Applies brand and theme mutations to raw asset bytes in one pass before packing.
+fn customize_raw(
+    name: &str,
+    raw: &[u8],
+    brand: &str,
+    surface: Option<&str>,
+    extra_css: Option<&str>,
+) -> Option<Vec<u8>> {
+    match name {
+        "manifest.webmanifest" => {
+            let mut v: Value = serde_json::from_slice(raw).ok()?;
+            let obj = v.as_object_mut()?;
+            obj.insert("name".into(), json!(brand));
+            obj.insert("short_name".into(), json!(brand));
+            if let Some(surface) = surface {
+                obj.insert("background_color".into(), json!(surface));
+                obj.insert("theme_color".into(), json!(surface));
             }
-        } else if name == "sw.js" {
-            let raw = raw_asset(asset);
-            let js = String::from_utf8_lossy(&raw);
-            let fallback = serde_json::to_string(brand).unwrap_or_else(|_| "\"seimei\"".into());
-            let out = js.replace("d.title || 'seimei'", &format!("d.title || {fallback}"));
-            *asset = pack_asset(name, out.into_bytes());
+            serde_json::to_vec_pretty(&v).ok()
         }
+        "sw.js" => {
+            let js = String::from_utf8_lossy(raw);
+            let fallback = serde_json::to_string(brand).unwrap_or_else(|_| "\"seimei\"".into());
+            Some(js.replace("d.title || 'seimei'", &format!("d.title || {fallback}")).into_bytes())
+        }
+        "style.css" => {
+            let extra = extra_css?;
+            let mut out = String::from_utf8_lossy(raw).into_owned();
+            out.push_str(extra);
+            Some(out.into_bytes())
+        }
+        _ => None,
     }
 }
 
@@ -456,47 +459,6 @@ fn brand_page(html: &str, brand: &str) -> String {
     .replace("<b>seimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
     .replace("placeholder=\"Message seimei\"", &format!("placeholder=\"Message {escaped}\""))
     .replace("aria-label=\"Message seimei\"", &format!("aria-label=\"Message {escaped}\""))
-}
-
-/// Applies `[theme]` defaults and custom palette to the web manifest, stylesheet, and generated `themes/custom.json`.
-fn theme_assets(theme: &seimei_core::theme::Config, files: &mut Vec<(String, Asset)>) {
-    if theme.is_empty() {
-        return;
-    }
-    let surface = theme.default_surface();
-    let css = theme.default_css();
-    for (name, asset) in files.iter_mut() {
-        if name == "manifest.webmanifest"
-            && let Some(surface) = &surface
-        {
-            let raw = raw_asset(asset);
-            if let Ok(mut v) = serde_json::from_slice::<Value>(&raw)
-                && let Some(obj) = v.as_object_mut()
-            {
-                obj.insert("background_color".into(), json!(surface));
-                obj.insert("theme_color".into(), json!(surface));
-                if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
-                    *asset = pack_asset(name, bytes);
-                }
-            }
-        } else if name == "style.css"
-            && let Some(extra) = &css
-        {
-            let raw = raw_asset(asset);
-            let mut out = String::from_utf8_lossy(&raw).into_owned();
-            out.push_str(extra);
-            *asset = pack_asset(name, out.into_bytes());
-        }
-    }
-    if let Some(custom_json) = theme.custom_theme_json() {
-        let packed = pack_asset("themes/custom.json", custom_json);
-        if let Some((_, existing)) = files.iter_mut().find(|(n, _)| n == "themes/custom.json") {
-            *existing = packed;
-        } else {
-            files.push(("themes/custom.json".into(), packed));
-            files.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-    }
 }
 
 /// Injects `<meta name="seimei-theme">` and updates `theme-color` in HTML shells when `[theme]` is configured.
@@ -529,6 +491,8 @@ fn theme_page(html: &str, theme: &seimei_core::theme::Config) -> String {
 /// The page files: the ones built in, or a snapshot of a folder at startup, so edits on disk never mix with a running server.
 /// Assets live under /static/<hash>/, so a restart gets fresh URLs past any cache.
 fn load_web(web: Option<&Path>, brand: &str, theme: &seimei_core::theme::Config) -> (String, HashMap<String, Asset>) {
+    let surface = (!theme.is_empty()).then(|| theme.default_surface()).flatten();
+    let extra_css = (!theme.is_empty()).then(|| theme.default_css()).flatten();
     let mut files: Vec<(String, Asset)> = vec![];
     if let Some(web) = web {
         let mut stack = vec![web.to_path_buf()];
@@ -539,8 +503,9 @@ fn load_web(web: Option<&Path>, brand: &str, theme: &seimei_core::theme::Config)
                     stack.push(p);
                 } else if let Ok(data) = std::fs::read(&p) {
                     let name = p.strip_prefix(web).unwrap().to_string_lossy().into_owned();
-                    let asset = pack_asset(&name, data);
-                    files.push((name, asset));
+                    let data = customize_raw(&name, &data, brand, surface.as_deref(), extra_css.as_deref())
+                        .unwrap_or(data);
+                    files.push((name.clone(), pack_asset(&name, data)));
                 }
             }
         }
@@ -548,11 +513,32 @@ fn load_web(web: Option<&Path>, brand: &str, theme: &seimei_core::theme::Config)
     } else {
         files = embedded::WEB
             .iter()
-            .map(|&(n, d, gz)| (n.to_string(), Asset { bytes: Bytes::from_static(d), gzip: gz }))
+            .map(|&(n, d, gz)| {
+                let asset = Asset { bytes: Bytes::from_static(d), gzip: gz };
+                let needs_edit = matches!(n, "manifest.webmanifest" | "sw.js")
+                    || (n == "style.css" && extra_css.is_some());
+                let asset = if needs_edit {
+                    let raw = raw_asset(&asset);
+                    match customize_raw(n, &raw, brand, surface.as_deref(), extra_css.as_deref()) {
+                        Some(updated) => pack_asset(n, updated),
+                        None => asset,
+                    }
+                } else {
+                    asset
+                };
+                (n.to_string(), asset)
+            })
             .collect();
     }
-    brand_assets(brand, &mut files);
-    theme_assets(theme, &mut files);
+    if let Some(custom_json) = (!theme.is_empty()).then(|| theme.custom_theme_json()).flatten() {
+        let packed = pack_asset("themes/custom.json", custom_json);
+        if let Some((_, existing)) = files.iter_mut().find(|(n, _)| n == "themes/custom.json") {
+            *existing = packed;
+        } else {
+            files.push(("themes/custom.json".into(), packed));
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
     (web_version(&files, brand, theme), files.into_iter().collect())
 }
 
@@ -755,6 +741,14 @@ fn ok_json_bytes(body: Vec<u8>) -> Response {
 
 fn ok(v: Value) -> Response {
     json_status(StatusCode::OK, v)
+}
+
+/// Runs a blocking closure off the async runtime and wraps its JSON result as a 200 response.
+async fn blocking_json<F>(f: F) -> Response
+where
+    F: FnOnce() -> Value + Send + 'static,
+{
+    ok(tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| json!({})))
 }
 
 async fn not_found() -> Response {
@@ -1016,13 +1010,13 @@ fn logged_in(app: &App, how: &str, headers: &HeaderMap) -> Response {
     r
 }
 
-async fn login_password(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn login_password(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let (good, wait) = auth(&app).check_password(&as_text(&b["password"])).await;
     if good {
-        return logged_in(&app, "password", &headers);
+        return Ok(logged_in(&app, "password", &headers));
     }
-    json_status(StatusCode::UNAUTHORIZED, json!({"ok": false, "wait": wait}))
+    Ok(json_status(StatusCode::UNAUTHORIZED, json!({"ok": false, "wait": wait})))
 }
 
 async fn passkey_options(State(app): Shared) -> Response {
@@ -1050,27 +1044,23 @@ fn fresh_login(app: &App, headers: &HeaderMap) -> Result<(), Response> {
     Err(json_status(StatusCode::FORBIDDEN, json!({"error": "Log out and in again first"})))
 }
 
-async fn register_options(State(app): Shared, headers: HeaderMap) -> Response {
-    if let Err(r) = fresh_login(&app, &headers) {
-        return r;
-    }
-    match auth(&app).register_options() {
+async fn register_options(State(app): Shared, headers: HeaderMap) -> ApiResult {
+    fresh_login(&app, &headers)?;
+    Ok(match auth(&app).register_options() {
         Ok(o) => ok(o),
         Err(e) => json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.0})),
-    }
+    })
 }
 
-async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    if let Err(r) = fresh_login(&app, &headers) {
-        return r;
-    }
-    let b = attempt!(body(&bytes));
+async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    fresh_login(&app, &headers)?;
+    let b = body(&bytes)?;
     let name = as_text(&b["name"]);
     if let Err(e) = auth(&app).register_verify(&b["credential"], &name) {
-        return json_status(
+        return Err(json_status(
             StatusCode::BAD_REQUEST,
             json!({"ok": false, "error": seimei_core::util::chars(&e.0, 200)}),
-        );
+        ));
     }
     App::alarm(
         &app.events,
@@ -1081,7 +1071,7 @@ async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Respo
             if name.is_empty() { "Unnamed" } else { &name }
         ),
     );
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 async fn me(State(app): Shared) -> Response {
@@ -1093,21 +1083,19 @@ async fn me(State(app): Shared) -> Response {
     ok(body)
 }
 
-async fn pair(State(app): Shared, headers: HeaderMap) -> Response {
+async fn pair(State(app): Shared, headers: HeaderMap) -> ApiResult {
     // Only a fresh browser login hands out codes: a phone cannot pair further phones.
     if Auth::bearer(&headers).is_some() {
-        return json_status(StatusCode::FORBIDDEN, json!({"error": "pair from the web page"}));
+        return Err(json_status(StatusCode::FORBIDDEN, json!({"error": "pair from the web page"})));
     }
-    if let Err(r) = fresh_login(&app, &headers) {
-        return r;
-    }
+    fresh_login(&app, &headers)?;
     let (code, exp) = auth(&app).pair_code();
-    ok(json!({"code": code, "expires": exp}))
+    Ok(ok(json!({"code": code, "expires": exp})))
 }
 
-async fn claim(State(app): Shared, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
-    match auth(&app).claim(&as_text(&b["code"]), &as_text(&b["name"]), &as_text(&b["public_key"])) {
+async fn claim(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
+    Ok(match auth(&app).claim(&as_text(&b["code"]), &as_text(&b["name"]), &as_text(&b["public_key"])) {
         Ok(device) => {
             let name = auth(&app).device(&device).map(|d| d.name).unwrap_or_default();
             App::alarm(
@@ -1122,20 +1110,20 @@ async fn claim(State(app): Shared, bytes: Bytes) -> Response {
             tokio::time::sleep(Duration::from_secs(1)).await;
             json_status(StatusCode::UNAUTHORIZED, json!({"error": seimei_core::util::chars(&e.0, 200)}))
         }
-    }
+    })
 }
 
-async fn device_challenge(State(app): Shared, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
-    match auth(&app).device_challenge(&as_text(&b["device"])) {
+async fn device_challenge(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
+    Ok(match auth(&app).device_challenge(&as_text(&b["device"])) {
         Ok(nonce) => ok(json!({"nonce": nonce})),
         Err(_) => json_status(StatusCode::UNAUTHORIZED, json!({"error": "unknown device"})),
-    }
+    })
 }
 
-async fn device_login(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
-    match auth(&app).device_login(
+async fn device_login(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
+    Ok(match auth(&app).device_login(
         &as_text(&b["device"]),
         &as_text(&b["nonce"]),
         &as_text(&b["signature"]),
@@ -1143,7 +1131,7 @@ async fn device_login(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> R
     ) {
         Ok(token) => ok(json!({"token": token})),
         Err(_) => json_status(StatusCode::UNAUTHORIZED, json!({"error": "login failed"})),
-    }
+    })
 }
 
 async fn devices(State(app): Shared, headers: HeaderMap) -> Response {
@@ -1188,8 +1176,8 @@ async fn config_get(State(app): Shared) -> Response {
 }
 
 /// Validates and atomically writes non-secret server configuration to `config.toml` (mode 0600, `.bak` backup).
-async fn config_put(State(app): Shared, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn config_put(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let res = {
         let _guard = app.config_lock.lock().unwrap();
         seimei_core::config::apply_update(&app.config_path, &b)
@@ -1205,11 +1193,11 @@ async fn config_put(State(app): Shared, bytes: Bytes) -> Response {
                 obj.insert("restart_required".into(), json!(saved.restart_required));
                 obj.insert("changed".into(), json!(saved.changed));
             }
-            ok(resp)
+            Ok(ok(resp))
         }
         Err(errors) => {
             let msg = errors.join("; ");
-            json_status(StatusCode::BAD_REQUEST, json!({"ok": false, "error": msg, "errors": errors}))
+            Err(json_status(StatusCode::BAD_REQUEST, json!({"ok": false, "error": msg, "errors": errors})))
         }
     }
 }
@@ -1219,11 +1207,11 @@ async fn theme_get(State(app): Shared) -> Response {
     ok(read_json(&app.theme).filter(Value::is_object).unwrap_or(json!({})))
 }
 
-async fn theme_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn theme_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let seed = as_text(&b["seed"]).to_lowercase();
     if seed.len() != 7 || !seed.starts_with('#') || !seed[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
-        return json_status(StatusCode::BAD_REQUEST, json!({"error": "seed is #rrggbb"}));
+        return Err(json_status(StatusCode::BAD_REQUEST, json!({"error": "seed is #rrggbb"})));
     }
     let from = match app.auth.as_ref().and_then(|a| a.device_of(&headers)) {
         Some(d) => auth(&app).device(&d).map(|d| json!(d.name)).unwrap_or(Value::Null),
@@ -1233,13 +1221,13 @@ async fn theme_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Resp
     if read_json(&app.theme).and_then(|t| t["seed"].as_str().map(String::from)).as_deref() != Some(seed.as_str()) {
         if let Err(e) = write_json(&app.theme, &rec) {
             let error = format!("Couldn't save the theme: {e}");
-            return json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": error}));
+            return Err(json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": error})));
         }
         let mut ev = rec.clone();
         ev["type"] = json!("theme");
         app.events.flash(ev);
     }
-    ok(rec)
+    Ok(ok(rec))
 }
 
 async fn tasks_view(State(app): Shared) -> Response {
@@ -1254,10 +1242,10 @@ async fn tasks_archive(State(app): Shared, Query(q): Query<HashMap<String, Strin
 }
 
 /// The user ticks one of their own items off (or back on).
-async fn task_tick(State(app): Shared, UrlPath(tid): UrlPath<String>, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn task_tick(State(app): Shared, UrlPath(tid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let done = b["done"].as_bool().unwrap_or(false);
-    match app.board.lock().unwrap().tick(&tid, done) {
+    Ok(match app.board.lock().unwrap().tick(&tid, done) {
         Ok(t) => {
             let did = if done { "ticked off" } else { "reopened" };
             let line = format!("the user {did} their task {} {} ({}) on the board", t.id, t.title, t.project);
@@ -1266,7 +1254,7 @@ async fn task_tick(State(app): Shared, UrlPath(tid): UrlPath<String>, bytes: Byt
         }
         Err(tasks::Error::NotFound(_)) => text(StatusCode::NOT_FOUND, "no such task"),
         Err(e) => json_status(StatusCode::FORBIDDEN, json!({"error": e.to_string()})),
-    }
+    })
 }
 
 async fn app_info(State(app): Shared) -> Response {
@@ -1344,14 +1332,14 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
 const HITS: usize = 50;
 
 /// History search (docs/architecture.md): the chat, the side threads and the shikigami, newest first, paged by `before` (a time).
-async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> ApiResult {
     let before = match q.get("before").filter(|b| !b.is_empty()).map(|b| b.parse::<f64>()) {
         None => None,
         Some(Ok(b)) if b.is_finite() => Some(b),
-        Some(_) => return bad_request(),
+        Some(_) => return Err(bad_request()),
     };
     let query = q.get("q").cloned().unwrap_or_default();
-    let (hits, more) = tokio::task::spawn_blocking(move || {
+    Ok(blocking_json(move || {
         use seimei_core::search::{LogSource, search_logs};
         let threads = app.pool.threads();
         let workers = app.pool.all();
@@ -1363,11 +1351,10 @@ async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) ->
         for w in &workers {
             sources.push(LogSource { kind: "worker", id: w.id.clone(), name: w.name(), log: &w.log });
         }
-        search_logs(&sources, &query, before, HITS)
+        let (hits, more) = search_logs(&sources, &query, before, HITS);
+        json!({"hits": hits, "more": more})
     })
-    .await
-    .unwrap_or_default();
-    ok(json!({"hits": hits, "more": more}))
+    .await)
 }
 
 /// A request another site started, by its Sec-Fetch-Site. The app sends none.
@@ -1524,24 +1511,24 @@ fn this_phone(app: &App, headers: &HeaderMap) -> Result<String, Response> {
 }
 
 /// What the app needs to register (the VAPID key) and how this phone is reached now.
-async fn push_info(State(app): Shared, headers: HeaderMap) -> Response {
-    let dev = attempt!(this_phone(&app, &headers));
+async fn push_info(State(app): Shared, headers: HeaderMap) -> ApiResult {
+    let dev = this_phone(&app, &headers)?;
     let rec = auth(&app).device(&dev).and_then(|d| d.push);
-    ok(json!({"vapid": app.push.webpush.public(), "way": rec.as_ref().map(Push::way),
-              "sending": rec.as_ref().is_some_and(|r| app.push.can_send(r))}))
+    Ok(ok(json!({"vapid": app.push.webpush.public(), "way": rec.as_ref().map(Push::way),
+                 "sending": rec.as_ref().is_some_and(|r| app.push.can_send(r))})))
 }
 
 /// The app registers after each login: {"token"} from Firebase, {"up": {endpoint, p256dh, auth}} from a UnifiedPush app, or {"ws": true} for the background connection (the answer carries its secret).
 /// Nothing turns them off.
-async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let dev = attempt!(this_phone(&app, &headers));
-    let b = attempt!(body(&bytes));
+async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let dev = this_phone(&app, &headers)?;
+    let b = body(&bytes)?;
     let mut out = json!({"ok": true});
     let rec = if let Some(up) = b.get("up").filter(|u| u.is_object()) {
         let field = |k: &str, n: usize| json!(seimei_core::util::cut(up[k].as_str().unwrap_or(""), n));
         let rec = json!({"up": field("endpoint", 2048), "p256dh": field("p256dh", 200), "auth": field("auth", 100)});
         if !push_mod::valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
-            return text(StatusCode::BAD_REQUEST, "not a push endpoint");
+            return Err(text(StatusCode::BAD_REQUEST, "not a push endpoint"));
         }
         Some(rec)
     } else if b.get("ws").is_some_and(|w| w.as_bool() == Some(true) || w.as_i64().is_some_and(|n| n != 0)) {
@@ -1556,16 +1543,16 @@ async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Res
     }
     auth(&app).set_push(&dev, rec.clone());
     out["sending"] = json!(rec.as_ref().is_some_and(|r| app.push.can_send(r)));
-    ok(out)
+    Ok(ok(out))
 }
 
-async fn push_test(State(app): Shared, headers: HeaderMap) -> Response {
-    let dev = attempt!(this_phone(&app, &headers));
+async fn push_test(State(app): Shared, headers: HeaderMap) -> ApiResult {
+    let dev = this_phone(&app, &headers)?;
     if auth(&app).device(&dev).and_then(|d| d.push).is_none() {
-        return text(StatusCode::CONFLICT, "this phone has no notifications registered");
+        return Err(text(StatusCode::CONFLICT, "this phone has no notifications registered"));
     }
     app.push.test(&dev);
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// What the page needs to subscribe this browser (the VAPID key), and whether it is subscribed.
@@ -1579,24 +1566,24 @@ async fn web_push_info(State(app): Shared, headers: HeaderMap) -> Response {
 
 /// The page subscribes this browser with its Push API subscription ({endpoint, keys: {p256dh, auth}}), and a test notification follows; {"off": true} stops it.
 /// It ends with the browser's session.
-async fn web_push_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
+async fn web_push_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
     let Some(id) = auth(&app).browser_of(&headers) else {
-        return text(StatusCode::FORBIDDEN, "the phone app has its own notifications");
+        return Err(text(StatusCode::FORBIDDEN, "the phone app has its own notifications"));
     };
-    let b = attempt!(body(&bytes));
+    let b = body(&bytes)?;
     if flag(&b["off"]) {
         auth(&app).set_browser_push(&id, None);
-        return ok(json!({"on": false}));
+        return Ok(ok(json!({"on": false})));
     }
     let field = |v: &Value, n: usize| json!(seimei_core::util::cut(v.as_str().unwrap_or(""), n));
     let rec = json!({"up": field(&b["endpoint"], 2048), "p256dh": field(&b["keys"]["p256dh"], 200),
                      "auth": field(&b["keys"]["auth"], 100)});
     if !push_mod::valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
-        return text(StatusCode::BAD_REQUEST, "not a push subscription");
+        return Err(text(StatusCode::BAD_REQUEST, "not a push subscription"));
     }
     auth(&app).set_browser_push(&id, Some(rec));
     app.push.test(&id);
-    ok(json!({"on": true}))
+    Ok(ok(json!({"on": true})))
 }
 
 /// GET /api/push/ws with "Authorization: Push <device> <secret>": the secret only opens this stream.
@@ -1645,14 +1632,14 @@ async fn push_ws(
 }
 
 /// The app tells which view it shows (chat, another tab, an agent's page): replies skip only the chat.
-async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let view = seimei_core::util::chars(&as_text(&b["view"]), 20);
     let dev = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
     if !view.is_empty() {
         app.push.shows(dev.as_deref(), &view);
     }
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// An image: ?w=thumb for the chat-sized one, ?download=1 for the original as a download.
@@ -1873,7 +1860,7 @@ async fn usage_view(State(app): Shared) -> Response {
 
 /// Today and weekly sessions per harness, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
 async fn usage_today(State(app): Shared) -> Response {
-    let today = tokio::task::spawn_blocking(move || {
+    blocking_json(move || {
         let own = app.pool.own_sessions();
         let mut meta = app.pool.session_meta(&app.worker_events);
         if let Some(sid) = app.dispatcher.session_id() {
@@ -1894,43 +1881,37 @@ async fn usage_today(State(app): Shared) -> Response {
             &own,
             &meta,
         )
-    });
-    ok(today.await.unwrap_or_else(|_| json!({})))
+    })
+    .await
 }
 
 async fn cost_view(State(app): Shared) -> Response {
-    let me = app.clone();
-    let summary = tokio::task::spawn_blocking(move || {
-        let own = me.pool.own_sessions();
-        me.usage.cost_all(
-            &me.cost,
+    blocking_json(move || {
+        let own = app.pool.own_sessions();
+        app.usage.cost_all(
+            &app.cost,
             &seimei_core::agy::default_root(),
             &seimei_core::usage_cache::default_codex_root(),
             &own,
         )
-    });
-    ok(summary.await.unwrap_or_else(|_| json!({})))
+    })
+    .await
 }
 
 async fn metrics_view(State(app): Shared) -> Response {
-    let rows = tokio::task::spawn_blocking(move || app.metrics(None)).await.unwrap_or_default();
-    ok(json!({"workers": rows}))
+    blocking_json(move || json!({"workers": app.metrics(None)})).await
 }
 
 /// One shikigami's run so far, for the details sheet: kept off the page's own load, since pricing takes a while.
-async fn worker_metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    if app.pool.get(&id).is_none() {
-        return text(StatusCode::NOT_FOUND, "404: Not Found");
-    }
-    let rows = tokio::task::spawn_blocking(move || app.metrics(Some(&id))).await.unwrap_or_default();
-    ok(json!({"metrics": rows.into_iter().next()}))
+async fn worker_metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let _ = worker_of(&app, &id)?;
+    Ok(blocking_json(move || json!({"metrics": app.metrics(Some(&id)).into_iter().next()})).await)
 }
 
 async fn audit(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
     let path = app.audit.clone();
-    let calls = tokio::task::spawn_blocking(move || seimei_core::audit::tail(&path, limit)).await.unwrap_or_default();
-    ok(json!({"calls": calls}))
+    blocking_json(move || json!({"calls": seimei_core::audit::tail(&path, limit)})).await
 }
 
 async fn workers_all(State(app): Shared) -> Response {
@@ -1999,8 +1980,8 @@ async fn worker_history(
 const MAX_IMAGES: usize = 6;
 const MAX_FILES: usize = 10;
 
-async fn send(State(app): Shared, bytes: Bytes) -> Response {
-    let mut b = attempt!(body(&bytes));
+async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let mut b = body(&bytes)?;
     drop(bytes);
     let said = as_text(&b["text"]).trim().to_string();
     let take_list = |b: &mut Value, k: &str| match b[k].take() {
@@ -2009,31 +1990,31 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
         _ => None,
     };
     let (Some(mut images), Some(attached)) = (take_list(&mut b, "images"), take_list(&mut b, "files")) else {
-        return text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"));
+        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
     };
     if (said.is_empty() && images.is_empty() && attached.is_empty())
         || images.len() > MAX_IMAGES
         || attached.len() > MAX_FILES
     {
-        return text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"));
+        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
     }
     let id = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
     let infos: Option<Vec<Value>> = attached.iter().map(|f| app.uploads.info(&id(f))).collect();
-    let Some(infos) = infos else { return text(StatusCode::BAD_REQUEST, "unknown file") };
+    let Some(infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
     // Every image is checked before any is stored, so a refused one leaves none behind.
     let mut raw_b64s: Vec<String> = Vec::with_capacity(images.len());
     for img in &mut images {
         let Value::String(raw_b64) = img["data"].take() else {
-            return text(StatusCode::BAD_REQUEST, "an image is not base64");
+            return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
         };
         let Some(data) = seimei_core::util::b64_decode(&raw_b64) else {
-            return text(StatusCode::BAD_REQUEST, "an image is not base64");
+            return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
         };
         if data.len() > MAX_MODEL_BYTES {
-            return text(StatusCode::BAD_REQUEST, "an image is larger than 5 MB");
+            return Err(text(StatusCode::BAD_REQUEST, "an image is larger than 5 MB"));
         }
         if let Err(e) = Files::check(&data) {
-            return text(StatusCode::BAD_REQUEST, &seimei_core::util::chars(&e, 200));
+            return Err(text(StatusCode::BAD_REQUEST, &seimei_core::util::chars(&e, 200)));
         }
         raw_b64s.push(raw_b64);
     }
@@ -2041,14 +2022,14 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
     let (mut names, mut saved) = (vec![], vec![]);
     for raw_b64 in raw_b64s {
         let Some(data) = seimei_core::util::b64_decode(&raw_b64) else {
-            return text(StatusCode::BAD_REQUEST, "an image is not base64");
+            return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
         };
         match app.files.save(&data) {
             Ok((name, kind)) => {
                 names.push(name);
                 saved.push((kind.to_string(), raw_b64));
             }
-            Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, &seimei_core::util::chars(&e, 200)),
+            Err(e) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &seimei_core::util::chars(&e, 200))),
         }
     }
     let cid = Some(seimei_core::util::chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
@@ -2071,7 +2052,7 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
     };
     app.approvals.chat();
     app.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 async fn interrupt(State(app): Shared) -> Response {
@@ -2080,40 +2061,40 @@ async fn interrupt(State(app): Shared) -> Response {
 }
 
 /// The user's tap on a card: approve or deny, with a permission card's option and a note for the agent.
-async fn decide(State(app): Shared, UrlPath(aid): UrlPath<String>, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn decide(State(app): Shared, UrlPath(aid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let approve = match b["decision"].as_str() {
         Some("approve") => true,
         Some("deny") => false,
-        _ => return bad_request(),
+        _ => return Err(bad_request()),
     };
     let option =
         Some(seimei_core::util::chars(&as_text(&b["option"]), 40)).filter(|o| !o.is_empty() && b["option"] != false);
     let note = Some(seimei_core::util::chars(as_text(&b["note"]).trim(), 2000)).filter(|n| !n.is_empty());
     // A secret card is given its value on its own POST: here it can only be refused.
     if approve && app.secrets.is_open(&aid) {
-        return text(StatusCode::BAD_REQUEST, "a secret card takes its value");
+        return Err(text(StatusCode::BAD_REQUEST, "a secret card takes its value"));
     }
     if !app.approvals.decide(&aid, approve, option, note) {
-        return text(StatusCode::CONFLICT, "already answered or expired");
+        return Err(text(StatusCode::CONFLICT, "already answered or expired"));
     }
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// A secret card's value, in a POST of its own: it never goes through the event stream, a card's event or the log.
-async fn secret_give(State(app): Shared, UrlPath(aid): UrlPath<String>, headers: HeaderMap, bytes: Bytes) -> Response {
+async fn secret_give(State(app): Shared, UrlPath(aid): UrlPath<String>, headers: HeaderMap, bytes: Bytes) -> ApiResult {
     if other_site(&headers) {
-        return text(StatusCode::FORBIDDEN, "forbidden");
+        return Err(text(StatusCode::FORBIDDEN, "forbidden"));
     }
-    let b = attempt!(body(&bytes));
-    let Some(value) = b["value"].as_str() else { return bad_request() };
+    let b = body(&bytes)?;
+    let Some(value) = b["value"].as_str() else { return Err(bad_request()) };
     let by = requester(&app, &headers).unwrap_or_default();
-    match app.secrets.give(&aid, value, &by) {
+    Ok(match app.secrets.give(&aid, value, &by) {
         Ok(()) => ok(json!({"ok": true})),
         Err(Refused::Gone) => text(StatusCode::CONFLICT, "already answered or expired"),
         Err(Refused::Bad(why)) => json_status(StatusCode::BAD_REQUEST, json!({"error": why})),
         Err(Refused::Failed(why)) => json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": why})),
-    }
+    })
 }
 
 /// Settings' list of secrets: names, labels, when and from where; never a value.
@@ -2168,16 +2149,16 @@ pub(crate) fn said(app: &App, b: &Value) -> Result<(String, String, Vec<Value>),
 }
 
 /// The user writes to a shikigami on its page.
-async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(worker_of(&app, &id));
-    let b = attempt!(body(&bytes));
-    let (said, shown, chips) = attempt!(said(&app, &b));
+async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = worker_of(&app, &id)?;
+    let b = body(&bytes)?;
+    let (said, shown, chips) = said(&app, &b)?;
     if said.is_empty() {
-        return bad_request();
+        return Err(bad_request());
     }
     let asked = w.state() == "asking";
     if let Err(e) = w.send(&said, Some(&shown), chips).await {
-        return conflict(e);
+        return Err(conflict(e));
     }
     // The main chat says the user answered or messaged it; an open "asks" card settles on it.
     let quote = if shown.is_empty() { "(files)".to_string() } else { seimei_core::util::chars(&shown, 200) };
@@ -2190,26 +2171,26 @@ async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
         seimei_core::util::chars(&said, 500)
     );
     app.dispatcher.note(&line, None);
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// The user marks a shikigami's question done without an answer: its open card in the chat settles, and nothing reaches the shikigami.
-async fn worker_settle(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    let w = attempt!(worker_of(&app, &id));
+async fn worker_settle(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = worker_of(&app, &id)?;
     app.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "user"}));
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
-async fn worker_stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    let w = attempt!(worker_of(&app, &id));
+async fn worker_stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = worker_of(&app, &id)?;
     w.stop().await;
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// The user changes a shikigami's effort, model, permission mode or wakeup muting (the page's Details and Change sheets).
-async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(worker_of(&app, &id));
-    let b = attempt!(body(&bytes));
+async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = worker_of(&app, &id)?;
+    let b = body(&bytes)?;
     let pick = |k: &str| Some(as_text(&b[k])).filter(|v| !v.is_empty());
     let quiet = b.get("quiet").and_then(Value::as_bool);
     let tuned = async {
@@ -2219,19 +2200,17 @@ async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
         w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, "the user").await
     };
     match tuned.await {
-        Ok(_) => ok(app.pool.info(&w.rec())),
-        Err(e) => text(StatusCode::BAD_REQUEST, &e),
+        Ok(_) => Ok(ok(app.pool.info(&w.rec()))),
+        Err(e) => Err(text(StatusCode::BAD_REQUEST, &e)),
     }
 }
 
 /// Hide a shikigami from the Agents list, or bring it back; nothing is stopped or deleted.
-async fn worker_archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(worker_of(&app, &id));
-    let b = attempt!(body(&bytes));
-    if let Err(e) = app.pool.set_archived(&w, flag(&b["archived"])) {
-        return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    ok(json!({"archived": app.pool.archive.worker(&w.rec())}))
+async fn worker_archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = worker_of(&app, &id)?;
+    let b = body(&bytes)?;
+    app.pool.set_archived(&w, flag(&b["archived"])).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(ok(json!({"archived": app.pool.archive.worker(&w.rec())})))
 }
 
 /// Session transcripts hold the typed paths: show them as file chips, like the main chat.
@@ -2338,13 +2317,13 @@ async fn session(
     State(app): Shared,
     UrlPath(pid): UrlPath<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let (sess, path) = attempt!(user_session(&app, &pid).await);
+) -> ApiResult {
+    let (sess, path) = user_session(&app, &pid).await?;
     let start =
         q.get("from").filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())).and_then(|f| f.parse().ok());
     let info = fresh_session_info(app.watcher.row(sess.pid), &sess);
     if let Some(src) = sessions::source_for(&sess) {
-        return outside_session(app.clone(), src, sess, info, start).await;
+        return Ok(outside_session(app.clone(), src, sess, info, start).await);
     }
     let (rec, spid) = (sess.rec.clone(), sess.screen_pid());
     let read = tokio::task::spawn_blocking(move || {
@@ -2360,8 +2339,8 @@ async fn session(
     .await;
     let (mut tl, b, ask, live, reach) = match read {
         Ok(Ok(got)) => got,
-        Ok(Err(e)) => return text(StatusCode::INTERNAL_SERVER_ERROR, &e),
-        Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(Err(e)) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &e)),
+        Err(e) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
     };
     let mut info = info;
     info["stoppable"] = json!(reach.is_none() && (sess.rec["kind"] != "bg" || sess.elsewhere()));
@@ -2375,7 +2354,7 @@ async fn session(
     out["live"] = json!(live);
     out["via"] = json!(via(&sess, reach.is_none()));
     out["reach"] = json!(reach);
-    ok(out)
+    Ok(ok(out))
 }
 
 /// An external session's page: its events from cursor `start` on, its open question and running call.
@@ -2419,65 +2398,51 @@ fn via(sess: &Live, typed: bool) -> Option<&'static str> {
 }
 
 /// Hide one of the user's sessions from the list, or bring it back. The session keeps running.
-async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> Response {
-    let (sess, _) = attempt!(user_session(&app, &pid).await);
-    let b = attempt!(body(&bytes));
+async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let (sess, _) = user_session(&app, &pid).await?;
+    let b = body(&bytes)?;
     let on = flag(&b["archived"]);
-    if let Err(e) = app.watcher.set_archived(&sess.session_id, on) {
-        return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    ok(json!({"archived": on}))
+    app.watcher.set_archived(&sess.session_id, on).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(ok(json!({"archived": on})))
 }
 
 /// Interrupt the active turn of one of the user's own sessions without closing it.
-async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Response {
-    let (sess, _) = attempt!(user_session(&app, &pid).await);
+async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> ApiResult {
+    let (sess, _) = user_session(&app, &pid).await?;
     if let Some(src) = sessions::source_for(&sess) {
-        return match src.stop(&sess).await {
-            Ok(()) => {
-                app.watcher.nudge();
-                ok(json!({"ok": true}))
-            }
-            Err(e) => conflict(e),
-        };
+        src.stop(&sess).await.map_err(conflict)?;
+        app.watcher.nudge();
+        return Ok(ok(json!({"ok": true})));
     }
     let (spid, elsewhere, name) = (sess.screen_pid(), sess.elsewhere(), sess.name.clone());
     if sess.rec["kind"] == "bg" && !elsewhere {
-        return conflict("Cannot interrupt a background session without an open terminal.");
+        return Err(conflict("Cannot interrupt a background session without an open terminal."));
     }
-    match terminal::interrupt(spid, elsewhere.then_some(name.as_str())).await {
-        Ok(()) => {
-            app.watcher.nudge();
-            ok(json!({"ok": true}))
-        }
-        Err(e) => conflict(e),
-    }
+    terminal::interrupt(spid, elsewhere.then_some(name.as_str())).await.map_err(conflict)?;
+    app.watcher.nudge();
+    Ok(ok(json!({"ok": true})))
 }
 
 /// Type the user's message into the session's own terminal window; without one, write it to the session's inbox.
-async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> Response {
-    let (sess, _) = attempt!(user_session(&app, &pid).await);
-    let b = attempt!(body(&bytes));
-    let lines = attempt!(attachment_lines(&app, &b["files"]));
+async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let (sess, _) = user_session(&app, &pid).await?;
+    let b = body(&bytes)?;
+    let lines = attachment_lines(&app, &b["files"])?;
     let said = format!("{}{lines}", as_text(&b["text"]).trim());
     if said.trim().is_empty() || said.chars().count() > 20000 {
-        return text(StatusCode::BAD_REQUEST, "text, up to 20000 characters");
+        return Err(text(StatusCode::BAD_REQUEST, "text, up to 20000 characters"));
     }
     if let Some(src) = sessions::source_for(&sess) {
-        return match src.send(&sess, said.trim()).await {
-            Ok(outcome) => {
-                app.watcher.nudge();
-                let mut res = json!({"ok": true});
-                if let Some(via) = outcome.via {
-                    res["via"] = json!(via);
-                }
-                if let Some(note) = outcome.note {
-                    res["note"] = json!(note);
-                }
-                ok(res)
-            }
-            Err(e) => conflict(e),
-        };
+        let outcome = src.send(&sess, said.trim()).await.map_err(conflict)?;
+        app.watcher.nudge();
+        let mut res = json!({"ok": true});
+        if let Some(via) = outcome.via {
+            res["via"] = json!(via);
+        }
+        if let Some(note) = outcome.note {
+            res["note"] = json!(note);
+        }
+        return Ok(ok(res));
     }
     // A background job shown in a parked terminal: typed there while its title names the job, else through its inbox.
     let (pid, elsewhere, name) = (sess.screen_pid(), sess.elsewhere(), sess.name.clone());
@@ -2493,7 +2458,7 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
         match harness::reply_to_job(&sess.rec, said.trim()).await {
             Ok(()) => {
                 app.watcher.nudge();
-                return ok(json!({"ok": true, "via": "job"}));
+                return Ok(ok(json!({"ok": true, "via": "job"})));
             }
             Err(e) if harness::job_reachable(&sess.rec) => job_err = Some(e),
             Err(_) => {}
@@ -2503,34 +2468,30 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
         return match harness::relay(&inbox, app.dispatcher.mode(), said.trim()).await {
             Ok(Delivery::Inbox) => {
                 app.watcher.nudge();
-                ok(json!({"ok": true, "via": "seimei"}))
+                Ok(ok(json!({"ok": true, "via": "seimei"})))
             }
             Ok(Delivery::Held(_)) => {
                 app.watcher.nudge();
-                ok(json!({"ok": true, "via": "seimei", "held": true, "note": harness::held_note(&sess.rec)}))
+                Ok(ok(json!({"ok": true, "via": "seimei", "held": true, "note": harness::held_note(&sess.rec)})))
             }
-            Ok(Delivery::Refused(why)) => conflict(why),
-            Err(e) => conflict(format!("Its inbox did not take the message: {e}")),
+            Ok(Delivery::Refused(why)) => Err(conflict(why)),
+            Err(e) => Err(conflict(format!("Its inbox did not take the message: {e}"))),
         };
     }
     if !typed && let Some(e) = job_err {
-        return conflict(format!("The background job did not take the message: {e}"));
+        return Err(conflict(format!("The background job did not take the message: {e}")));
     }
-    match terminal::type_message(pid, said.trim(), elsewhere.then_some(name.as_str())).await {
-        Ok(()) => {
-            app.watcher.nudge();
-            ok(json!({"ok": true}))
-        }
-        Err(e) => conflict(e),
-    }
+    terminal::type_message(pid, said.trim(), elsewhere.then_some(name.as_str())).await.map_err(conflict)?;
+    app.watcher.nudge();
+    Ok(ok(json!({"ok": true})))
 }
 
 /// Press an option of the session's open question, or answer it in the user's words.
-async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> Response {
-    let (sess, path) = attempt!(user_session(&app, &pid).await);
-    let b = attempt!(body(&bytes));
+async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let (sess, path) = user_session(&app, &pid).await?;
+    let b = body(&bytes)?;
     if let Some(app) = sess.app() {
-        return conflict(format!("Answer this one in {app}"));
+        return Err(conflict(format!("Answer this one in {app}")));
     }
     let (rec, spid) = (sess.rec.clone(), sess.screen_pid());
     let ask = tokio::task::spawn_blocking(move || {
@@ -2545,20 +2506,20 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
     .ok()
     .flatten();
     let Some(ask) = ask.filter(|a| a["tool_id"] == b["tool_id"]) else {
-        return json_status(StatusCode::CONFLICT, json!({"error": "That question was already answered"}));
+        return Err(conflict("That question was already answered"));
     };
     if !truthy(&ask["answerable"]) {
-        return json_status(StatusCode::CONFLICT, json!({"error": "Answer this one on the server"}));
+        return Err(conflict("Answer this one on the server"));
     }
     let q = &ask["questions"][0];
     let question = as_text(&q["question"]);
     let options: Vec<String> =
         q["options"].as_array().into_iter().flatten().filter(|o| o.is_object()).map(|o| as_text(&o["label"])).collect();
     let done = if b.get("text").is_some() {
-        let lines = attempt!(attachment_lines(&app, &b["files"]));
+        let lines = attachment_lines(&app, &b["files"])?;
         let said = format!("{}{lines}", as_text(&b["text"]).trim());
         if said.trim().is_empty() {
-            return text(StatusCode::BAD_REQUEST, "text");
+            return Err(text(StatusCode::BAD_REQUEST, "text"));
         }
         let other = ask["other"].as_i64().filter(|&o| o != 0).unwrap_or(options.len() as i64 + 1);
         terminal::answer_text(sess.screen_pid(), &question, other, said.trim()).await
@@ -2570,26 +2531,19 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
             _ => None,
         };
         let Some(n) = n.filter(|&n| n >= 1 && n <= options.len() as i64) else {
-            return text(StatusCode::BAD_REQUEST, "option");
+            return Err(text(StatusCode::BAD_REQUEST, "option"));
         };
         terminal::answer(sess.screen_pid(), &question, n, &options[n as usize - 1]).await
     };
-    match done {
-        Ok(()) => {
-            app.watcher.nudge();
-            ok(json!({"ok": true}))
-        }
-        Err(e) => conflict(e),
-    }
+    done.map_err(conflict)?;
+    app.watcher.nudge();
+    Ok(ok(json!({"ok": true})))
 }
 
 /// Open on server: the shikigami's session opens in a terminal there, and stays a shikigami.
-async fn worker_laptop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    let w = attempt!(worker_of(&app, &id));
-    let win = match w.hand_over().await {
-        Ok(win) => win,
-        Err(e) => return conflict(e),
-    };
+async fn worker_laptop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = worker_of(&app, &id)?;
+    let win = w.hand_over().await.map_err(conflict)?;
     app.events.add(json!({"type": "system", "text": format!("{} is open in a terminal on the server", w.name())}));
     let line = format!(
         "the user opened shikigami {} ({}) on the server: its session now runs in a terminal window there, so message \
@@ -2598,32 +2552,27 @@ async fn worker_laptop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Resp
         w.id
     );
     app.dispatcher.note(&line, None);
-    ok(json!({"ok": true, "window": win.map(|w| w["id"].clone())}))
+    Ok(ok(json!({"ok": true, "window": win.map(|w| w["id"].clone())})))
 }
 
 /// Take over: the shikigami becomes one of the user's sessions (their tap is the OK).
-async fn worker_release(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    let w = attempt!(worker_of(&app, &id));
+async fn worker_release(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = worker_of(&app, &id)?;
     if w.state() == "released" {
-        return json_status(StatusCode::CONFLICT, json!({"error": format!("{} is your session already.", w.name())}));
+        return Err(conflict(format!("{} is your session already.", w.name())));
     }
-    let said = match app.adopter.release(&w, false).await {
-        Ok(said) => said,
-        Err(e) => return conflict(e),
-    };
+    let said = app.adopter.release(&w, false).await.map_err(conflict)?;
     if w.state() != "released" {
-        return json_status(StatusCode::CONFLICT, json!({"error": said}));
+        return Err(conflict(said));
     }
     app.dispatcher.note(&format!("the user took it themselves: {said}"), None);
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// Hand off: adopt this session as a shikigami, through the same card as seimei's adopt.
-async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Response {
-    let (sess, _) = attempt!(user_session(&app, &pid).await);
-    if let Err(e) = app.pool.adopt_harness(&sess.kind) {
-        return conflict(format!("{}: {e}", sess.name));
-    }
+async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> ApiResult {
+    let (sess, _) = user_session(&app, &pid).await?;
+    app.pool.adopt_harness(&sess.kind).map_err(|e| conflict(format!("{}: {e}", sess.name)))?;
     let app = app.clone();
     tokio::spawn(async move {
         let said = match app.adopter.request(&sess.pid.to_string(), "idle", Wish::default()).await {
@@ -2633,7 +2582,7 @@ async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Res
         let line = format!("the user tapped Hand off on their session \"{}\": {said}", sess.name);
         app.dispatcher.note(&line, None);
     });
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 #[cfg(test)]
@@ -2835,9 +2784,9 @@ mod tests {
     #[tokio::test]
     async fn session_stop_route_returns_404_for_missing_or_invalid_pid() {
         let (app, dir) = test_app("sstop", None, Default::default(), |_, _, _| {});
-        let resp = session_stop(State(app.clone()), UrlPath("not-a-pid".into())).await;
+        let resp = session_stop(State(app.clone()), UrlPath("not-a-pid".into())).await.into_response();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let resp = session_stop(State(app), UrlPath("999999999".into())).await;
+        let resp = session_stop(State(app), UrlPath("999999999".into())).await.into_response();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2885,7 +2834,10 @@ mod tests {
         // Default branding: "seimei".
         let (def, dir_def) = make(None);
         assert_eq!(def.brand, "seimei");
-        assert_eq!(body_json(hello(State(def.clone())).await).await, json!({"seimei": 1, "name": "seimei"}));
+        let h_def = body_json(hello(State(def.clone())).await).await;
+        assert_eq!((&h_def["seimei"], &h_def["name"]), (&json!(1), &json!("seimei")));
+        assert_eq!(h_def["harnesses"]["default"], harness::KIND);
+        assert_eq!(h_def["harnesses"]["list"][harness::KIND]["effort"], true);
         assert_eq!(body_json(me(State(def.clone())).await).await["name"], "seimei");
         assert_eq!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await["name"], "seimei");
         assert_eq!(body_json(threads::gallery(State(def.clone())).await).await["items"][0]["from"], "seimei");
@@ -2904,7 +2856,9 @@ mod tests {
         // Custom branding with HTML-special characters.
         let (custom, dir_custom) = make(Some("Kuro & <Lab>"));
         assert_eq!(custom.brand, "Kuro & <Lab>");
-        assert_eq!(body_json(hello(State(custom.clone())).await).await, json!({"seimei": 1, "name": "Kuro & <Lab>"}));
+        let h_custom = body_json(hello(State(custom.clone())).await).await;
+        assert_eq!((&h_custom["seimei"], &h_custom["name"]), (&json!(1), &json!("Kuro & <Lab>")));
+        assert!(h_custom["harnesses"]["list"][harness::KIND]["models"].is_array());
         assert_eq!(body_json(me(State(custom.clone())).await).await["name"], "Kuro & <Lab>");
         assert_eq!(
             body_json(history(State(custom.clone()), Query(HashMap::new())).await).await["name"],
