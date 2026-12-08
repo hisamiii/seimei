@@ -41,7 +41,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -111,7 +110,6 @@ private fun ThreadArchive(vm: Seimei, now: Long) {
         vm.threadArchQuery = ""
     }
     val gesture = predictiveBack(onBack = close)
-    val cs = MaterialTheme.colorScheme
     val all = remember(vm.allThreads) { (vm.allThreads ?: emptyList()).filter { it.optBoolean("archived") }.map(::fromThread) }
     val q = vm.threadArchQuery.trim().lowercase()
     val hits = remember(all, q) { if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } } }
@@ -204,12 +202,12 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
         "model" -> ModelSheet(vm, pg) { view = "details" }
         "shikigami" -> ShikigamiSheet(vm, pg, back = { view = "details" }, done = close)
         else -> Sheet(close, r.str("name")) {
-            Text("Side thread", Modifier.padding(top = 0.dp), fontSize = 13.sp, color = LocalExtra.current.text3)
+            Text("Side thread", fontSize = 13.sp, color = LocalExtra.current.text3)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (r.str("shikigami").isNotEmpty()) Fact("Model", r.str("model"))
                 else TuneFact("Model", r.str("model")) { view = "model" }
                 Fact("Context", r.context()?.let { "$it% used" } ?: "")
-                Fact("Started", atTime(r.optDouble("created")).replace(Regex("^at "), "today at ").cap())
+                Fact("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
             }
             if (r.str("shikigami").isEmpty()) FilledTonalButton({ view = "shikigami" }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Icon(Icons.agents, null, Modifier.size(18.dp))

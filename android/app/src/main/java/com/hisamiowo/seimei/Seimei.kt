@@ -39,7 +39,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -278,17 +277,12 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     /** The Usage tab's harness: "all" or one harness key. */
     var usageHarness by mutableStateOf(prefs.usageHarness)
         private set
-    /** Each shikigami's run (api/metrics), newest first. */
-    var metrics by mutableStateOf<List<JSONObject>?>(null)
-        private set
     /** Every shikigami, finished ones from days ago too; fetched while the Agents tab shows. */
     var allWorkers by mutableStateOf<List<JSONObject>?>(null)
         private set
     var page by mutableStateOf<Page?>(null)
         private set
     var seen by mutableStateOf(JSONObject(prefs.seen))
-        private set
-    var visible by mutableStateOf(false)
         private set
     var tab by mutableStateOf("chat")
         private set
@@ -689,7 +683,6 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     fun onStart() {
         foreground = true
-        visible = true
         CallService.call?.trackLevels = true
         if (chatInView) unread = 0
         Push.visible = true
@@ -708,7 +701,6 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     fun onStop() {
         foreground = false
-        visible = false
         CallService.call?.trackLevels = false
         Push.visible = false
         backgroundSince = System.currentTimeMillis()
@@ -844,58 +836,48 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     private fun saveChat(now: Boolean = false) {
         if (!chatDirty || events.isEmpty() || prefs.device == null) return
         chatSave?.cancel()
-        if (now) {
+        fun snapshot(): List<JSONObject>? {
+            if (!chatDirty || events.isEmpty() || prefs.device == null) return null
             chatDirty = false
-            val snap = events.takeLast(Store.CHAT_KEEP)
-            chatSave = viewModelScope.launch(Dispatchers.IO + NonCancellable) {
-                val data = JSONObject().put("events", Store.tail(snap, Store.CHAT_KEEP)).toString()
-                store.write(Store.CHAT, data)
-            }
-            return
+            return events.takeLast(Store.CHAT_KEEP)
         }
-        chatSave = viewModelScope.launch {
+        fun write(snap: List<JSONObject>) {
+            store.write(Store.CHAT, JSONObject().put("events", Store.tail(snap, Store.CHAT_KEEP)).toString())
+        }
+        chatSave = if (now) {
+            val snap = snapshot() ?: return
+            viewModelScope.launch(Dispatchers.IO + NonCancellable) { write(snap) }
+        } else viewModelScope.launch {
             delay(1500)
-            if (!chatDirty || events.isEmpty() || prefs.device == null) return@launch
-            chatDirty = false
-            val snap = events.takeLast(Store.CHAT_KEEP)
-            withContext(Dispatchers.IO + NonCancellable) {
-                val data = JSONObject().put("events", Store.tail(snap, Store.CHAT_KEEP)).toString()
-                store.write(Store.CHAT, data)
-            }
+            val snap = snapshot() ?: return@launch
+            withContext(Dispatchers.IO + NonCancellable) { write(snap) }
         }
     }
 
     private fun savePage(pg: Page, now: Boolean = false) {
         if (!pg.dirty || pg.id.isEmpty()) return
         pg.save?.cancel()
-        if (now) {
+        fun snapshot(): (() -> Unit)? {
+            if (!pg.dirty || pg.id.isEmpty()) return null
             pg.dirty = false
             val raw = ArrayList(pg.raw)
             val last = pg.last
             val row = pg.row
             val next = pg.next
             val key = Store.pageKey(pg.kind, pg.id)
-            pg.save = viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+            return {
                 val data = JSONObject().put("events", JSONArray(raw)).put("last", last).put("row", row)
                     .put("shape", Store.SESSION_SHAPE).apply { next?.let { put("next", it) } }.toString()
                 store.write(key, data)
             }
-            return
         }
-        pg.save = viewModelScope.launch {
+        pg.save = if (now) {
+            val write = snapshot() ?: return
+            viewModelScope.launch(Dispatchers.IO + NonCancellable) { write() }
+        } else viewModelScope.launch {
             delay(1000)
-            if (!pg.dirty || pg.id.isEmpty()) return@launch
-            pg.dirty = false
-            val raw = ArrayList(pg.raw)
-            val last = pg.last
-            val row = pg.row
-            val next = pg.next
-            val key = Store.pageKey(pg.kind, pg.id)
-            withContext(Dispatchers.IO + NonCancellable) {
-                val data = JSONObject().put("events", JSONArray(raw)).put("last", last).put("row", row)
-                    .put("shape", Store.SESSION_SHAPE).apply { next?.let { put("next", it) } }.toString()
-                store.write(key, data)
-            }
+            val write = snapshot() ?: return@launch
+            withContext(Dispatchers.IO + NonCancellable) { write() }
         }
     }
 
@@ -1698,19 +1680,21 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
+    private fun fileMeta(uri: Uri): Pair<String, Long> = try {
+        getApplication<Application>().contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst()) (c.getString(0) ?: "file") to (if (c.isNull(1)) -1L else c.getLong(1)) else null
+        }
+    } catch (e: Exception) {
+        null
+    } ?: ("file" to -1L)
+
     /** Photos and files for the page: each uploads to the server at once, and the message names it by path. */
     fun pageAttach(uris: List<Uri>) {
         val pg = page ?: return
         val cr = getApplication<Application>().contentResolver
         for (uri in uris) {
             if (pg.files.size >= MAX_FILES) break
-            val (name, size) = try {
-                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) (c.getString(0) ?: "file") to (if (c.isNull(1)) -1L else c.getLong(1)) else null
-                }
-            } catch (e: Exception) {
-                null
-            } ?: ("file" to -1L)
+            val (name, size) = fileMeta(uri)
             if (size > MAX_FILE) {
                 pg.note = "$name is larger than 50 MB."
                 continue
@@ -1872,11 +1856,9 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             coroutineScope {
                 val uJob = async { runCatching { api.get("api/usage") }.getOrNull() }
                 val cJob = async { runCatching { api.get("api/cost") }.getOrNull() }
-                val mJob = async { runCatching { api.get("api/metrics") }.getOrNull() }
                 val tJob = async { runCatching { api.get("api/usage/today") }.getOrNull() }
                 uJob.await()?.let { if (it.optString("type") == "usage") usage = it }
                 cJob.await()?.let { if (it.has("all")) cost = it }
-                mJob.await()?.let { metrics = it.optJSONArray("workers")?.objects() }
                 tJob.await()?.let { if (it.optString("type") == "usage_today") usageToday = it }
             }
         }
@@ -2077,13 +2059,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 continue
             }
             if (attachments.count { it is Attachment.Doc } >= MAX_FILES) break
-            val (name, size) = try {
-                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) (c.getString(0) ?: "file") to (if (c.isNull(1)) -1L else c.getLong(1)) else null
-                }
-            } catch (e: Exception) {
-                null
-            } ?: ("file" to -1L)
+            val (name, size) = fileMeta(uri)
             if (size > MAX_FILE) {
                 chat.local("$name is larger than 50 MB.")
                 publish()
@@ -2309,13 +2285,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         return Attachment.Photo(Base64.getEncoder().encodeToString(bytes), bmp.asImageBitmap())
     }
 
-    /** A picture from the server, fetched with the login token: the chat-sized thumbnail, kept in a small cache.
-     * Or the original for the full-screen view, not cached since it can be big. */
-    suspend fun image(name: String, full: Boolean = false): ImageBitmap? {
-        if (!full) images.get(name)?.let { return it }
-        val cap = if (full) 4096 else 2048
+    private suspend fun loadImage(key: String, apiPath: String, full: Boolean, cap: Int): ImageBitmap? {
+        if (!full) images.get(key)?.let { return it }
         return try {
-            val bytes = api.bytes(if (full) "api/files/$name" else "api/files/$name?w=thumb")
+            val bytes = api.bytes(apiPath)
             val bmp = withContext(Dispatchers.Default) {
                 ImageDecoder.decodeBitmap(ImageDecoder.createSource(bytes)) { dec, info, _ ->
                     val side = maxOf(info.size.width, info.size.height)
@@ -2325,12 +2298,17 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     }
                 }.asImageBitmap()
             }
-            if (!full) images.put(name, bmp)
+            if (!full) images.put(key, bmp)
             bmp
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }
+
+    /** A picture from the server, fetched with the login token: the chat-sized thumbnail, kept in a small cache.
+     * Or the original for the full-screen view, not cached since it can be big. */
+    suspend fun image(name: String, full: Boolean = false): ImageBitmap? =
+        loadImage(name, if (full) "api/files/$name" else "api/files/$name?w=thumb", full, if (full) 4096 else 2048)
 
     /** Pictures saved from the full-screen view this run, and the ones on their way. */
     var picturesSaved by mutableStateOf(setOf<String>())
@@ -2391,38 +2369,17 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-    suspend fun localImage(path: String, full: Boolean = false): ImageBitmap? {
-        val key = "local:$path"
-        if (!full) images.get(key)?.let { return it }
-        val cap = if (full) 4096 else 1600
-        return try {
-            val bytes = api.bytes("api/local?raw=1&path=${localPathParam(path)}")
-            val bmp = withContext(Dispatchers.Default) {
-                ImageDecoder.decodeBitmap(ImageDecoder.createSource(bytes)) { dec, info, _ ->
-                    val side = maxOf(info.size.width, info.size.height)
-                    if (side > cap) {
-                        val f = cap.toFloat() / side
-                        dec.setTargetSize((info.size.width * f).toInt(), (info.size.height * f).toInt())
-                    }
-                }.asImageBitmap()
-            }
-            if (!full) images.put(key, bmp)
-            bmp
-        } catch (_: Exception) {
-            null
-        }
-    }
+    suspend fun localImage(path: String, full: Boolean = false): ImageBitmap? =
+        loadImage("local:$path", "api/local?raw=1&path=${localPathParam(path)}", full, if (full) 4096 else 1600)
 
-    fun saveLocalPicture(path: String) {
-        val key = "local:$path"
+    private fun saveToPictures(key: String, displayName: String, mimeName: String, apiPath: String, onError: () -> Unit) {
         if (key in picturesSaving || key in picturesSaved) return
         picturesSaving = picturesSaving + key
         val cr = getApplication<Application>().contentResolver
-        val fileName = path.substringAfterLast('/').ifEmpty { "image.png" }
         viewModelScope.launch {
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, mimeOf(fileName))
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, mimeOf(mimeName))
                 put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/seimei")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
@@ -2430,15 +2387,22 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             try {
                 uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Pictures")
                 val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
-                out.use { api.download("api/local?raw=1&download=1&path=${localPathParam(path)}", it) }
+                out.use { api.download(apiPath, it) }
                 withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null) }
                 picturesSaved = picturesSaved + key
             } catch (e: Exception) {
                 uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
-                if (e !is kotlinx.coroutines.CancellationException) tell("Couldn't save $fileName", null)
+                if (e !is kotlinx.coroutines.CancellationException) onError()
             } finally {
                 picturesSaving = picturesSaving - key
             }
+        }
+    }
+
+    fun saveLocalPicture(path: String) {
+        val fileName = path.substringAfterLast('/').ifEmpty { "image.png" }
+        saveToPictures("local:$path", fileName, fileName, "api/local?raw=1&download=1&path=${localPathParam(path)}") {
+            tell("Couldn't save $fileName", null)
         }
     }
 
@@ -2468,32 +2432,9 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     /** Saves the original into Pictures/seimei. */
     fun savePicture(name: String) {
-        if (name in picturesSaving || name in picturesSaved) return
-        picturesSaving = picturesSaving + name
-        val cr = getApplication<Application>().contentResolver
-        viewModelScope.launch {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "seimei-${name.take(8)}.${name.substringAfterLast('.')}")
-                put(MediaStore.Images.Media.MIME_TYPE, mimeOf(name))
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/seimei")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            var uri: Uri? = null
-            try {
-                uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Pictures")
-                val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
-                out.use { api.download("api/files/$name", it) }
-                withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null) }
-                picturesSaved = picturesSaved + name
-            } catch (e: Exception) {
-                uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
-                if (e !is kotlinx.coroutines.CancellationException) {
-                    chat.local("Couldn't save the picture")
-                    publish()
-                }
-            } finally {
-                picturesSaving = picturesSaving - name
-            }
+        saveToPictures(name, "seimei-${name.take(8)}.${name.substringAfterLast('.')}", name, "api/files/$name") {
+            chat.local("Couldn't save the picture")
+            publish()
         }
     }
 

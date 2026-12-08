@@ -36,7 +36,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -63,7 +62,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import kotlinx.coroutines.launch
-import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.foundation.layout.Column
@@ -99,7 +97,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -127,13 +124,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import org.json.JSONObject
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.text.TextStyle
 import android.app.Activity
 import android.content.Context
@@ -148,7 +143,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.graphics.SolidColor
 
 // ---------- the chat list ----------
 
@@ -233,7 +227,6 @@ fun ChatTab(vm: Seimei, lane: String) {
     var leftAt by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(follow) { leftAt = if (follow) null else rows.firstOrNull()?.key }
     val missed = leftAt?.let { k -> rows.indexOfFirst { it.key == k }.takeIf { it > 0 } } ?: 0
-    Column(Modifier.fillMaxSize()) {
     Box(Modifier.fillMaxSize()) {
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -289,7 +282,6 @@ fun ChatTab(vm: Seimei, lane: String) {
                 Text("$missed", style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold, color = cs.onPrimary)
             }
         }
-    }
     }
     }
     zoom?.let { Zoom(vm, it) { zoom = null } }
@@ -391,7 +383,7 @@ fun TrigRow(t: Item.Trig) {
 @Composable
 fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false, onPicture: (String) -> Unit) {
     when (item) {
-        is Item.Day -> NotePill(dayLabel(item.t), "", day = true)
+        is Item.Day -> NotePill(dayLabel(item.t), "")
         is Item.Msg -> if (item.role == "user") UserMsg(item, vm, onPicture) else AssistantMsg(item, vm, chat)
         is Item.Fold -> FoldPill(item, vm)
         is Item.Trig -> TrigRow(item)
@@ -416,18 +408,20 @@ fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false,
     }
 }
 
+private val FMT_DAY = DateTimeFormatter.ofPattern("EEEE, d MMMM")
+
 fun dayLabel(t: Double): String {
     val d = dayOf(t)
     val today = LocalDate.now()
     return when (d) {
         today -> "Today"
         today.minusDays(1) -> "Yesterday"
-        else -> d.format(DateTimeFormatter.ofPattern("EEEE, d MMMM"))
+        else -> d.format(FMT_DAY)
     }
 }
 
 @Composable
-fun NotePill(text: String, level: String, day: Boolean = false) {
+fun NotePill(text: String, level: String) {
     // A note is a centred line, no pill; a usage warning reads in text-2, an error in the error colour
     val color = when (level) {
         "error" -> MaterialTheme.colorScheme.error
@@ -457,7 +451,7 @@ fun Away(vm: Seimei) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("Can't reach the server", fontSize = 22.sp, lineHeight = 34.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
-        Text("Since ${clock(vm.awaySince!! / 1000.0)}. Reconnects on its own.", Modifier.padding(top = 0.dp),
+        Text("Since ${clock(vm.awaySince!! / 1000.0)}. Reconnects on its own.",
             fontSize = 16.sp, lineHeight = 24.sp, color = LocalExtra.current.text2, textAlign = TextAlign.Center)
         Text("Try now", Modifier.heightIn(min = 48.dp).clip(CircleShape).background(LocalTokens.current.tonal).clickable { vm.retryNow() }
             .padding(horizontal = 24.dp, vertical = 14.dp), fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
@@ -816,7 +810,7 @@ fun ActivityChip(a: Item.Activity, live: JSONObject? = null) {
                 color = if (failed > 0) err else LocalExtra.current.text2, modifier = Modifier.weight(1f, fill = false),
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.width(8.dp))
-            Icon(Icons.chev, null, Modifier.size(20.dp).then(if (open) Modifier.rotate90() else Modifier), tint = LocalExtra.current.text3)
+            Icon(Icons.chev, null, Modifier.size(20.dp).then(if (open) Modifier.rotate(90f) else Modifier), tint = LocalExtra.current.text3)
         }
         if (open) Column(Modifier.padding(start = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             for (s in a.steps) when (s) {
@@ -887,7 +881,7 @@ fun LivePill(a: Item.Activity, live: JSONObject, open: Boolean, toggle: () -> Un
             val since = live.optDouble("since", 0.0)
             if (since > 0) ElapsedText(since)
             Spacer(Modifier.width(6.dp))
-            Icon(Icons.chev, null, Modifier.size(14.dp).then(if (open) Modifier.rotate90() else Modifier), tint = LocalExtra.current.text3)
+            Icon(Icons.chev, null, Modifier.size(14.dp).then(if (open) Modifier.rotate(90f) else Modifier), tint = LocalExtra.current.text3)
         }
         Text(live.str("what"), style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
             modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp))
@@ -903,8 +897,6 @@ fun LivePill(a: Item.Activity, live: JSONObject, open: Boolean, toggle: () -> Un
         }
     }
 }
-
-fun Modifier.rotate90() = this.rotate(90f)
 
 @Composable
 fun CallRow(c: Call) {
@@ -970,7 +962,6 @@ fun CardHead(icon: androidx.compose.ui.graphics.vector.ImageVector, bg: Color, f
 val BAD_BG: Color @Composable get() = LocalTokens.current.errorContainer
 val OK_BG: Color @Composable get() = LocalTokens.current.okContainer
 
-/** A quiet line naming a shikigami, one tap from its page: what seimei's own sentence above didn't say. */
 /** Whose picture or file it is when not seimei's: a shikigami's line opens its page, a session's only names it. */
 @Composable
 fun Sharer(from: String, worker: String, what: String, vm: Seimei) {
@@ -979,6 +970,7 @@ fun Sharer(from: String, worker: String, what: String, vm: Seimei) {
     else Text("$from $what", fontSize = 13.sp, color = LocalExtra.current.text3, modifier = Modifier.padding(bottom = 6.dp))
 }
 
+/** A quiet line naming a shikigami, one tap from its page: what seimei's own sentence above didn't say. */
 @Composable
 fun EvLine(name: String, rest: String, small: String, failed: Boolean = false, shape: Shape = RoundedCornerShape(12.dp),
     modifier: Modifier = Modifier, fill: Boolean = failed, open: () -> Unit) {
@@ -1122,7 +1114,7 @@ fun settledText(a: Item.Approval): String {
         }
         o == "approved" && a.action == "plan" -> "Went ahead"
         o == "denied" && d?.by == "chat" -> "Denied: you wrote in the chat"
-        o == "denied" && !d?.note.isNullOrEmpty() -> "Denied: “${d!!.note}”"
+        o == "denied" && !d?.note.isNullOrEmpty() -> "Denied: “${d.note}”"
         else -> OUTCOME[o] ?: o
     }
 }
@@ -1279,11 +1271,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
             val focus = remember { FocusRequester() }
             LaunchedEffect(Unit) { focus.requestFocus() }
             TextField(note, { note = it }, Modifier.fillMaxWidth().focusRequester(focus), placeholder = { Text(if (question) "Answer ${a.who}" else "Note for ${a.who}") }, minLines = 2, maxLines = 5,
-                shape = RoundedCornerShape(12.dp),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = cs.surfaceContainerHigh, unfocusedContainerColor = cs.surfaceContainerHigh,
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                ))
+                shape = RoundedCornerShape(12.dp), colors = fieldColors())
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (a.outcome != null) {
@@ -1421,11 +1409,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false,
                         imeAction = if (s.multiline) ImeAction.Default else ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { give() }),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = cs.surfaceContainerHigh, unfocusedContainerColor = cs.surfaceContainerHigh,
-                        focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                    ))
+                    shape = RoundedCornerShape(12.dp), colors = fieldColors())
                 Text(error.ifEmpty { "It goes to a file your agents use by path, never to the chat" }, fontSize = 12.sp, lineHeight = 16.sp,
                     color = if (error.isEmpty()) ex.text3 else cs.error, modifier = Modifier.padding(horizontal = 4.dp))
             }

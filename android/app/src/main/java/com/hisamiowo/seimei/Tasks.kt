@@ -13,7 +13,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -84,7 +83,6 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
@@ -256,7 +254,7 @@ private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, more: 
     } else item(key = "clear") { AllClear(vm) }
     if (n.running.isNotEmpty()) {
         item(key = "running") { TaskGroupTitle("Running", n.running.size, MaterialTheme.colorScheme.primary) }
-        group("r", n.running.mapIndexed { i, t -> t.id to { s: Shape -> TaskRow(vm, t, s, "run", listOfNotNull(t.owner, t.current), bar = true) } })
+        group("r", n.running.map { t -> t.id to { s: Shape -> TaskRow(vm, t, s, "run", listOfNotNull(t.owner, t.current), bar = true) } })
     }
     if (n.next.isNotEmpty()) {
         item(key = "next") { TaskGroupTitle("Up next", null, LocalExtra.current.text2) }
@@ -333,7 +331,6 @@ private fun TaskArchive(vm: Seimei, b: Board?) {
         vm.taskArchQuery = ""
     }
     val gesture = predictiveBack(onBack = close)
-    val cs = MaterialTheme.colorScheme
     val all = remember(b, vm.taskArch) {
         val old = vm.taskArch.map { task(it) }
         val ids = old.map { it.id }.toSet()
@@ -356,11 +353,7 @@ private fun TaskArchive(vm: Seimei, b: Board?) {
                 placeholder = { Text("Search") },
                 leadingIcon = { Icon(Icons.search, null, Modifier.size(20.dp)) },
                 trailingIcon = { if (vm.taskArchQuery.isNotEmpty()) IconButton({ vm.taskArchQuery = "" }) { Icon(Icons.close, "Clear the search", Modifier.size(18.dp)) } },
-                shape = RoundedCornerShape(24.dp),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = cs.surfaceContainerHigh, unfocusedContainerColor = cs.surfaceContainerHigh,
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                ))
+                shape = RoundedCornerShape(24.dp), colors = fieldColors())
         }
         if (hits.isEmpty()) item("none") {
             Text(if (q.isEmpty()) "Nothing done yet. Done items move here a day after." else "No matches",
@@ -484,7 +477,7 @@ private fun Tick(vm: Seimei, t: Task, modifier: Modifier) {
         ) {
             if (done) Icon(Icons.check, null, Modifier.size(20.dp), tint = tk.ok)
             else Box(Modifier.size(24.dp).drawBehind {
-                drawCircle(tk.warn, size.minDimension / 2 - 1.dp.toPx(), style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
+                drawCircle(tk.warn, size.minDimension / 2 - 1.dp.toPx(), style = Stroke(2.dp.toPx()))
             })
         }
     }

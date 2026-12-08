@@ -39,12 +39,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -64,7 +61,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
@@ -74,9 +70,7 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -87,7 +81,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Button
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.ui.semantics.Role
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -126,9 +119,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.graphics.SolidColor
 
 /** Working agents, and how many things wait on the user. */
 fun agentCounts(vm: Seimei): Pair<Int, Int> {
@@ -280,7 +270,6 @@ fun ArchiveList(vm: Seimei, now: Long) {
         vm.archQuery = ""
     }
     val gesture = predictiveBack(onBack = close)
-    val cs = MaterialTheme.colorScheme
     val all = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
     val q = vm.archQuery.trim().lowercase()
     val hits = remember(all, q) { if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } } }
@@ -299,11 +288,7 @@ fun ArchiveList(vm: Seimei, now: Long) {
                 placeholder = { Text("Search") },
                 leadingIcon = { Icon(Icons.search, null, Modifier.size(20.dp)) },
                 trailingIcon = { if (vm.archQuery.isNotEmpty()) IconButton({ vm.archQuery = "" }) { Icon(Icons.close, "Clear the search", Modifier.size(18.dp)) } },
-                shape = RoundedCornerShape(24.dp),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = cs.surfaceContainerHigh, unfocusedContainerColor = cs.surfaceContainerHigh,
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                ))
+                shape = RoundedCornerShape(24.dp), colors = fieldColors())
         }
         if (hits.isEmpty()) item("none") {
             Text(if (q.isEmpty()) "Nothing archived. Idle ones move here after 12 hours." else "No matches",
@@ -379,38 +364,35 @@ fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, conte
 
 @Composable
 fun AgentTile(a: Agent) {
-    // Shape and tone say the state: a warm squircle asks, the loading indicator works, a circle waits or is done
     val t = LocalTokens.current
     val cs = MaterialTheme.colorScheme
-    val (bg, color) = when {
-        a.state == "ask" -> t.warn to t.onWarn
-        a.state == "work" -> cs.primaryContainer to cs.primary
-        a.bad -> cs.surfaceContainerHigh to cs.error
-        else -> cs.surfaceContainerHigh to LocalExtra.current.text2
-    }
-    // A live one wears its identity shape (a working one morphs it, with a centered upright glyph); finished ones are circles
+    // A live one wears its identity shape (a working one morphs it, with a centered upright glyph); finished ones are circles.
     if (a.state != "done") {
-        val work = a.state == "work"
-        ShapeTile(a.name, 44.dp, if (work) cs.primary else if (a.state == "idle") t.containerHighest else bg, work) {
-            when (a.state) {
-                "ask" -> Icon(Icons.question, null, Modifier.size(20.dp), tint = color)
-                "work" -> Icon(a.icon ?: if (a.kind == "session") Icons.bash else Icons.spark, null, Modifier.size(20.dp), tint = cs.onPrimary)
-                "idle" -> Icon(a.icon ?: Icons.clock, null, Modifier.size(20.dp), tint = color)
+        val (bg, color) = when (a.state) {
+            "ask" -> t.warn to t.onWarn
+            "work" -> cs.primary to cs.onPrimary
+            "idle" -> t.containerHighest to (if (a.bad) cs.error else LocalExtra.current.text2)
+            else -> cs.surfaceContainerHigh to (if (a.bad) cs.error else LocalExtra.current.text2)
+        }
+        ShapeTile(a.name, 44.dp, bg, a.state == "work") {
+            val icon = when (a.state) {
+                "ask" -> Icons.question
+                "work" -> a.icon ?: if (a.kind == "session") Icons.bash else Icons.spark
+                "idle" -> a.icon ?: Icons.clock
+                else -> null
             }
+            if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = color)
         }
         return
     }
-    Box(Modifier.size(44.dp).clip(CircleShape).background(bg), contentAlignment = Alignment.Center) {
-        when (a.state) {
-            "ask" -> Icon(Icons.question, null, Modifier.size(20.dp), tint = color)
-            "idle" -> Icon(Icons.clock, null, Modifier.size(20.dp), tint = color)
-            else -> Icon(when {
-                a.bad -> Icons.alert
-                a.end == "stopped" -> Icons.stopped
-                a.end == "interrupted" -> Icons.restarted
-                else -> Icons.check
-            }, null, Modifier.size(20.dp), tint = color)
-        }
+    val glyph = when {
+        a.bad -> Icons.alert
+        a.end == "stopped" -> Icons.stopped
+        a.end == "interrupted" -> Icons.restarted
+        else -> Icons.check
+    }
+    Box(Modifier.size(44.dp).clip(CircleShape).background(cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+        Icon(glyph, null, Modifier.size(20.dp), tint = if (a.bad) cs.error else LocalExtra.current.text2)
     }
 }
 
@@ -580,7 +562,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
                         contentPadding = PaddingValues(horizontal = 16.dp)) {
                         Text("Send", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                     }
-                if (!thread && canHand) FilledTonalButton({ vm.handoff(pg) }, Modifier.height(40.dp).padding(end = 0.dp)
+                if (!thread && canHand) FilledTonalButton({ vm.handoff(pg) }, Modifier.height(40.dp)
                     .semantics { contentDescription = if (pg.kind == "worker") "Take over ${a.name}" else "Hand ${a.name} off to ${vm.brand}" },
                     contentPadding = PaddingValues(horizontal = 16.dp)) {
                     Text(if (pg.kind == "worker") "Take over" else "Hand off", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
@@ -989,8 +971,8 @@ fun Details(vm: Seimei, pg: Page) {
             Fact("Compacts at", r.str("context_cap"))
             Fact("Subagents", r.str("subagents"))
             Fact("Context", r.context()?.let { "$it% used" } ?: "")
-            if (pg.kind == "worker") Fact("Started", atTime(r.optDouble("created")).replace(Regex("^at "), "today at ").cap())
-            else Fact("Last active", atTime(r.optDouble("active")).replace(Regex("^at "), "today at ").cap())
+            if (pg.kind == "worker") Fact("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
+            else Fact("Last active", atTime(r.optDouble("active")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
             // What its run took (metrics.rs), once the server has priced it.
             if (pg.kind == "worker") pg.metrics?.let { m -> for ((k, v) in metricFacts(m, vm.brand)) Fact(k, v) }
         }

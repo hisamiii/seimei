@@ -75,7 +75,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.ScrollIndicator
@@ -117,7 +116,6 @@ fun Dots(on: Int, n: Int, modifier: Modifier) {
 /** A header that scrolls away with the content and comes back as soon as the list moves back toward its start. */
 class Lift(shown: Boolean, private val h: Float) : NestedScrollConnection {
     var offset by mutableFloatStateOf(if (shown) 0f else -h)
-    val shown get() = offset > -h / 2
 
     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
         offset = (offset + available.y).coerceIn(-h, 0f)
@@ -166,8 +164,6 @@ fun BoxScope.Header(vm: Model, lift: Lift, title: @Composable () -> Unit) {
 
 /** Total waiting items shown on the menu badge: unread threads and agents asking. */
 fun newsCount(vm: Model): Int = vm.threads.sumOf { maxOf(0, it.optInt("unread")) } + vm.agents().count { it.state == "ask" }
-
-fun news(vm: Model) = newsCount(vm) > 0
 
 /** A log that ends at the bottom (the newest last), cut and faded under the clock; [room] keeps its oldest row clear of the header. */
 @Composable

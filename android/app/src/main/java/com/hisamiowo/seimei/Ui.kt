@@ -1,7 +1,6 @@
 package com.hisamiowo.seimei
 
 import com.hisamiowo.seimei.shared.R
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.animation.core.Animatable
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
@@ -40,7 +39,6 @@ import android.content.Intent
 import android.net.Uri
 import androidx.core.content.IntentCompat
 import android.content.pm.PackageManager
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.os.Build
@@ -88,13 +86,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.LocalContentColor
@@ -130,23 +124,13 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.semantics.Role
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.indication
-import androidx.compose.material3.ripple
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.ui.unit.DpOffset
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.text.rememberTextMeasurer
 
 // ---------- theme: the picked theme's tokens (Theme.kt) arranged as Material 3 tonal roles, as on the web page ----------
@@ -193,8 +177,8 @@ fun isDark(mode: String) = when (mode) { "dark" -> true; "light" -> false; else 
 fun SeimeiTheme(theme: String, mode: String, accent: String?, custom: org.json.JSONObject? = null, content: @Composable () -> Unit) {
     val ctx = LocalContext.current
     val dark = isDark(mode)
-    val t = androidx.compose.runtime.remember(theme, dark, accent, custom) { themeTokens(ctx, theme, dark, accent, custom) }
-    val scheme = androidx.compose.runtime.remember(t, dark) { schemeOf(t, dark) }
+    val t = remember(theme, dark, accent, custom) { themeTokens(ctx, theme, dark, accent, custom) }
+    val scheme = remember(t, dark) { schemeOf(t, dark) }
     androidx.compose.runtime.CompositionLocalProvider(LocalTokens provides t, LocalExtra provides Extra(t.ok, t.warn, t.text2, t.text3)) {
         MaterialTheme(colorScheme = scheme, typography = SeimeiType, content = content)
     }
@@ -255,7 +239,7 @@ class MainActivity : ComponentActivity() {
             SeimeiTheme(vm.theme, vm.themeMode, vm.accent, vm.customTheme) {
                 // Status and navigation bar icons follow the theme's side, not only the system's.
                 val dark = isDark(vm.themeMode)
-                androidx.compose.runtime.LaunchedEffect(dark) {
+                LaunchedEffect(dark) {
                     val clear = android.graphics.Color.TRANSPARENT
                     enableEdgeToEdge(
                         if (dark) androidx.activity.SystemBarStyle.dark(clear) else androidx.activity.SystemBarStyle.light(clear, clear),

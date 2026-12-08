@@ -98,6 +98,7 @@ private val COMBINING = mapOf(
 
 private val SPACES = mapOf("," to 0.17f, ":" to 0.22f, ";" to 0.28f, "!" to 0f, " " to 0.25f, "quad" to 1.0f, "qquad" to 2.0f)
 private val TEXT_CMDS = setOf("text", "textrm", "mathrm", "operatorname")
+private val TEXT_ESC = Regex("""\\([{}%$#&_])""")
 private val MATRIX_DELIMS = mapOf(
     "pmatrix" to ("(" to ")"), "bmatrix" to ("[" to "]"), "Bmatrix" to ("{" to "}"),
     "vmatrix" to ("|" to "|"), "Vmatrix" to ("‖" to "‖"), "matrix" to ("" to ""), "smallmatrix" to ("" to ""),
@@ -153,7 +154,7 @@ private fun tokenize(src: String): List<Tok> {
                                     k++
                                 }
                                 val raw = src.substring(start, if (depth == 0) k - 1 else k)
-                                    .replace(Regex("""\\([{}%$#&_])"""), "$1")
+                                    .replace(TEXT_ESC, "$1")
                                 toks.add(Tok(TokKind.TEXT, raw))
                                 i = k
                                 continue

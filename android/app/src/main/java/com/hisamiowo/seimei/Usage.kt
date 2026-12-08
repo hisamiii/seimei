@@ -80,17 +80,10 @@ private val EFFORT_SUFFIX = Regex("-(high|medium|low|minimal)$", RegexOption.IGN
 private val VENDOR_PREFIX = Regex("^[a-z]+-(?=opus|sonnet|haiku|fable|mythos)", RegexOption.IGNORE_CASE)
 private val VER_2 = Regex("-(\\d+)-(\\d+)$")
 private val VER_1 = Regex("-(\\d+)$")
-private val SPARK_ICON = icon("M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z", stroke = 1.9f)
+private val FMT_EEE = DateTimeFormatter.ofPattern("EEE")
+private val FMT_MMM_D = DateTimeFormatter.ofPattern("MMM d")
 
 private fun <T> expressiveFastSpatial(): SpringSpec<T> = spring(dampingRatio = 0.6f, stiffness = 800f)
-
-/** Usage stays neutral until 80% warn and 90% error. */
-@Composable
-fun toneColor(u: Double): Color = when {
-    u >= 0.9 -> MaterialTheme.colorScheme.error
-    u >= 0.8 -> LocalExtra.current.warn
-    else -> LocalExtra.current.text2
-}
 
 /** Accessible warning text on neutral containers in both dark and light themes. */
 @Composable
@@ -170,7 +163,7 @@ private fun resetClock(t: Double): String {
     val z = ZoneId.systemDefault()
     val d = Instant.ofEpochMilli((t * 1000.0).toLong()).atZone(z)
     return if (d.toLocalDate() == LocalDate.now(z)) clock(t)
-    else d.format(DateTimeFormatter.ofPattern("EEE")) + " " + clock(t)
+    else d.format(FMT_EEE) + " " + clock(t)
 }
 
 private fun sinceDayLabel(ts: Double): String {
@@ -178,13 +171,13 @@ private fun sinceDayLabel(ts: Double): String {
     val z = ZoneId.systemDefault()
     val d = Instant.ofEpochMilli((ts * 1000.0).toLong()).atZone(z)
     return if (d.toLocalDate() == LocalDate.now(z)) "Since ${clock(ts)}"
-    else "Since ${d.format(DateTimeFormatter.ofPattern("EEE"))} ${clock(ts)}"
+    else "Since ${d.format(FMT_EEE)} ${clock(ts)}"
 }
 
 private fun sinceDateLabel(ts: Double): String {
     if (ts <= 0.0) return ""
     val d = Instant.ofEpochMilli((ts * 1000.0).toLong()).atZone(ZoneId.systemDefault())
-    return "Since ${d.format(DateTimeFormatter.ofPattern("MMM d"))}"
+    return "Since ${d.format(FMT_MMM_D)}"
 }
 
 private val POOL_MODELS_RE = Regex("\\s+models$", RegexOption.IGNORE_CASE)
@@ -817,13 +810,12 @@ private fun SessionTile(s: JSONObject) {
                 Modifier.size(40.dp).clip(shape(shapeName)).background(bg),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(SPARK_ICON, null, Modifier.size(19.dp), tint = fg)
+                Icon(Icons.spark, null, Modifier.size(19.dp), tint = fg)
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SessionsSection(
     vm: Seimei,
@@ -1693,16 +1685,6 @@ private fun CacheSection(
         }
     }
 }
-
-@Composable
-fun Heading(text: String) = Text(
-    text,
-    fontSize = 14.sp,
-    lineHeight = 20.sp,
-    fontWeight = FontWeight.SemiBold,
-    color = LocalExtra.current.text2,
-    modifier = Modifier.padding(top = 14.dp),
-)
 
 /** The facts of one shikigami's run, for the agent details sheet. */
 fun metricFacts(m: JSONObject, brand: String = DEFAULT_BRAND): List<Pair<String, String>> {

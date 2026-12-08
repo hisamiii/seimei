@@ -318,10 +318,6 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         cm.unregisterNetworkCallback(routes)
     }
 
-    /**
-     * A new route, or none: the stream over the old one would hang until its read timeout, so it goes now.
-     * On a new route the stream opens again at once, without the backoff's wait.
-     */
     private var inAmbient = false
     private var draftSave: Job? = null
     private var deltaFlush: Job? = null
@@ -355,6 +351,10 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         online = false
     }
 
+    /**
+     * A new route, or none: the stream over the old one would hang until its read timeout, so it goes now.
+     * On a new route the stream opens again at once, without the backoff's wait.
+     */
     private fun reroute(n: Network?) {
         val first = !routed
         routed = true

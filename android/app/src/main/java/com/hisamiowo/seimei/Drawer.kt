@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -97,9 +96,6 @@ import java.time.LocalDate
 private const val RECENT_THREADS = 3
 private const val RECENT_AGENTS = 4
 private const val RECENT_WATCHES = 3
-
-/** Whether the menu icon has news: a thread or an agent needs attention, or seimei has unread messages out of view. */
-fun drawerNews(vm: Seimei): Boolean = drawerNewsCount(vm) > 0
 
 /** Total waiting items shown on the menu badge: unread threads, agents waiting on the user, and unread chat messages. */
 fun drawerNewsCount(vm: Seimei): Int =
@@ -349,7 +345,7 @@ private fun Empty(title: String, line: String) {
 private sealed interface FileRow {
     data class Day(val label: String, val key: String) : FileRow
     data class Pics(val names: List<String>, val key: String) : FileRow
-    data class Doc(val item: org.json.JSONObject, val key: String) : FileRow
+    data class Doc(val item: JSONObject, val key: String) : FileRow
 }
 
 @Composable

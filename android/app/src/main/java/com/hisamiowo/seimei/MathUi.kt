@@ -266,6 +266,8 @@ private fun MathExpr(
     }
 }
 
+private val STRETCHY_DELIMS = setOf("(", ")", "[", "]", "{", "}", "|", "‖", "⟨", "⟩", "⌊", "⌋", "⌈", "⌉")
+
 /** Stretchy vector delimiter matching the intrinsic height of fractions, matrices, and cases. */
 @Composable
 private fun StretchyDelim(sym: String, size: Float, color: Color) {
@@ -274,7 +276,7 @@ private fun StretchyDelim(sym: String, size: Float, color: Color) {
         else -> (size * 0.45f).dp.coerceIn(7.dp, 12.dp)
     }
     val strokeColor = color.copy(alpha = 0.9f)
-    if (sym !in setOf("(", ")", "[", "]", "{", "}", "|", "‖", "⟨", "⟩", "⌊", "⌋", "⌈", "⌉")) {
+    if (sym !in STRETCHY_DELIMS) {
         Text(sym, color = color, fontSize = size.sp, fontFamily = FontFamily.Serif, softWrap = false)
         return
     }

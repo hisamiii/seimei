@@ -90,7 +90,6 @@ fun anchorText(text: String) = text.replace(WHITESPACE, " ").trim().let { if (it
 /** Events in lane "t" happened on their own (events.rs): the trajectory gets them whole, the chat a fold line. */
 fun JSONObject.inTraj() = str("lane") == "t"
 
-
 /** Shikigami id -> its open "asks" card, wherever it was drawn: a report in the trajectory settles a card in the chat. */
 class Asks : HashMap<String, Pair<Chat, Int>>()
 
