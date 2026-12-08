@@ -4,6 +4,7 @@ import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, 
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
+import { artifactCard } from './artifact.js';
 import { renderTasks } from './tasks.js';
 import { sentDictated } from './mic.js';
 import { tintLoader } from './loader.js';
@@ -125,6 +126,7 @@ function phrase(name, n) {
   if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
   if (name === 'mcp__seimei__show_image') return n === 1 ? 'showed you an image' : `showed you ${n} images`;
   if (name === 'mcp__seimei__send_file') return n === 1 ? 'sent you a file' : `sent you ${n} files`;
+  if (name === 'mcp__seimei__show_artifact') return n === 1 ? 'showed you an artifact' : `showed you ${n} artifacts`;
   if (name === 'mcp__seimei__browser_tabs') return 'looked at your tabs';
   if (name === 'mcp__seimei__browser_read') return n === 1 ? 'read a page' : `read ${n} page parts`;
   if (name === 'mcp__seimei__browser_open') return n === 1 ? 'opened a tab' : `opened ${n} tabs`;
@@ -869,6 +871,12 @@ function sentFile(ev) {
   return fig;
 }
 
+function shownArtifact(ev) {
+  const fig = el('figure', 'shown artifact');
+  fig.append(...sharer(ev, 'showed you an artifact'), artifactCard(ev));
+  return fig;
+}
+
 function message(ev) {
   const node = el('div', `msg ${ev.type}`);
   if (ev.type === 'assistant') node.innerHTML = md(ev.text);
@@ -1248,6 +1256,7 @@ export class Renderer {
     }
     else if (ev.type === 'image') this.put(shown(ev));
     else if (ev.type === 'file') this.put(sentFile(ev));
+    else if (ev.type === 'artifact') this.put(shownArtifact(ev));
     else if (ev.type === 'approval') {
       replyable(this.put(approvalCard(ev)), ev, `${whoName(ev.who)} wants to ${ev.target}`);
       this.card = { aid: ev.aid, done: outcomes.get(ev.aid)?.t ?? null };
@@ -1469,7 +1478,7 @@ export function addEvent(ev) {
     trimLiveDom();
     toBottom();
   }
-  else if (/^(user|assistant|approval|worker|image)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
+  else if (/^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
     missed++;
     jumpState();
   }

@@ -12,6 +12,7 @@ import { account } from './account.js';
 import './local.js';
 import './voice.js';
 import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
+import { artifactOpen, closeArtifact } from './artifact.js';
 import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
 import { initLoader } from './loader.js';
 
@@ -118,6 +119,7 @@ window.addEventListener('popstate', () => {
   const run = afterPop;
   afterPop = null;
   if (viewing()) closeView(true);
+  else if (artifactOpen()) closeArtifact(true);
   else if (sheetPop()) {}
   else if (sheetOpen()) closeSheet(true);
   else if (drawerPop()) {}
@@ -139,6 +141,7 @@ window.addEventListener('popstate', () => {
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (viewing()) closeView();
+  else if (artifactOpen()) closeArtifact();
   else if (sheetOpen()) closeSheet();
   else if (drawerOpen()) closeDrawer();
 });
@@ -210,7 +213,7 @@ function handle(ev) {
     if (raw.length > 2 * KEEP_CHAT) raw = raw.slice(-KEEP_CHAT);
     saveChat();
     // seimei's count is for the conversation; the trajectory keeps its own.
-    if (!chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file)$/.test(ev.type)) {
+    if (!chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
       S.unread = (S.unread || 0) + 1;
     }
     renderSoon();
