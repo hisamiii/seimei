@@ -32,12 +32,50 @@ fun materialTokens(ctx: Context, cs: ColorScheme, dark: Boolean): Tokens {
     return Tokens(m, List(t.length()) { hex(t.getString(it)) })
 }
 
+/** Themes offered in the phone's picker: the shared ones plus pure-black OLED. */
+val APP_THEMES = THEMES + "oled"
+
+/** True-black OLED surfaces in dark mode (and pure white in light) paired with [base]'s accent and status colors. */
+fun oledTokens(base: Tokens, dark: Boolean): Tokens {
+    val surface = if (dark) Color.Black else Color.White
+    val m = if (dark) mapOf(
+        "surface" to surface, "surface-low" to surface, "surface-lowest" to Color(0xFF0D0D12),
+        "container" to Color(0xFF14141A), "container-high" to Color(0xFF1D1D25), "container-highest" to Color(0xFF272732),
+        "primary" to base.primary, "on-primary" to base.onPrimary,
+        "primary-container" to mix(base.primaryContainer, surface, .75f), "on-primary-container" to base.onPrimaryContainer,
+        "inverse-primary" to base.inversePrimary, "tint" to mix(base.primary, surface, .08f),
+        "tonal" to Color(0xFF20202B), "on-tonal" to Color(0xFFE4E6F5),
+        "ok" to base.ok, "warn" to base.warn, "error" to base.error,
+        "text" to Color(0xFFF0F2FA), "text-2" to Color(0xFFC2C6D8), "text-3" to Color(0xFF8E93A8), "outline" to Color(0xFF525568),
+        "warn-container" to mix(base.warn, surface, .18f), "on-warn-container" to base.onWarnContainer,
+        "ok-container" to mix(base.ok, surface, .18f), "on-ok-container" to base.onOkContainer,
+        "error-container" to mix(base.error, surface, .20f), "on-error-container" to base.onErrorContainer,
+        "on-warn" to base.onWarn,
+    ) else mapOf(
+        "surface" to surface, "surface-low" to Color(0xFFF6F6FA), "surface-lowest" to Color(0xFFEEEEF4),
+        "container" to Color(0xFFF2F2F7), "container-high" to Color(0xFFE8E8F0), "container-highest" to Color(0xFFDCDCE6),
+        "primary" to base.primary, "on-primary" to base.onPrimary,
+        "primary-container" to base.primaryContainer, "on-primary-container" to base.onPrimaryContainer,
+        "inverse-primary" to base.inversePrimary, "tint" to mix(base.primary, surface, .07f),
+        "tonal" to Color(0xFFE2E4F0), "on-tonal" to Color(0xFF3A3D52),
+        "ok" to base.ok, "warn" to base.warn, "error" to base.error,
+        "text" to Color(0xFF1C1D24), "text-2" to Color(0xFF45475A), "text-3" to Color(0xFF66697D), "outline" to Color(0xFF8A8D9E),
+        "warn-container" to base.warnContainer, "on-warn-container" to base.onWarnContainer,
+        "ok-container" to base.okContainer, "on-ok-container" to base.onOkContainer,
+        "error-container" to base.errorContainer, "on-error-container" to base.onErrorContainer,
+        "on-warn" to base.onWarn,
+    )
+    return Tokens(m, base.tints)
+}
+
 /** Material You needs Android 12 (the wallpaper colors); older phones get Catppuccin. */
 val dynamicColors get() = Build.VERSION.SDK_INT >= 31
 
-fun themeTokens(ctx: Context, name: String, dark: Boolean, accent: String?): Tokens =
-    if (name == "material-you" && dynamicColors) materialTokens(ctx, if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx), dark)
-    else fixedTokens(ctx, if (name in THEMES && name != "material-you") name else "catppuccin", dark, accent)
+fun themeTokens(ctx: Context, name: String, dark: Boolean, accent: String?): Tokens = when {
+    name == "oled" -> oledTokens(fixedTokens(ctx, "catppuccin", dark, accent), dark)
+    name == "material-you" && dynamicColors -> materialTokens(ctx, if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx), dark)
+    else -> fixedTokens(ctx, if (name in THEMES && name != "material-you") name else "catppuccin", dark, accent)
+}
 
 /** Active theme primary ARGB for system notifications outside Compose. */
 fun notificationAccent(ctx: Context): Int = runCatching {
