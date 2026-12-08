@@ -1,48 +1,43 @@
 package com.hisamiowo.seimei
 
-import androidx.compose.runtime.mutableStateListOf
 import android.app.Activity
 import android.app.Application
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
-import android.os.Environment
-import android.provider.MediaStore
-import android.provider.OpenableColumns
-import android.webkit.MimeTypeMap
-import androidx.core.content.FileProvider
-import java.io.File
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.UserNotAuthenticatedException
 import android.util.Log
 import android.util.LruCache
+import android.webkit.MimeTypeMap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.lifecycle.AndroidViewModel
+import androidx.core.content.FileProvider
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.ProviderException
@@ -53,140 +48,9 @@ enum class Phase { Pair, Locked, Ready }
 /** Text and files another app handed over through the share sheet. */
 data class Shared(val text: String, val uris: List<Uri>)
 
-sealed interface Attachment {
-    class Photo(val data: String, val preview: ImageBitmap) : Attachment
-
-    /** Any other file: it goes up to the server as soon as it is picked, and the message names it by id. */
-    class Doc(val name: String, val preview: ImageBitmap? = null) : Attachment {
-        var id by mutableStateOf<String?>(null)
-        var uploading by mutableStateOf(true)
-        var job: Job? = null
-    }
-}
-
-/** A message shown before the server echoes it back; a failed one waits for a retry tap. */
-class Pending(val cid: String, val text: String, val sending: List<Attachment>, val reply: ReplyTo? = null) {
-    var failed by mutableStateOf(false)
-}
-
-/** The full-screen page of one agent: a shikigami ("worker", by id), one of the user's sessions ("session", by pid), or a side thread ("thread", by id).
- * A draft thread has no id until its first message starts it. */
-class Page(val kind: String, id: String) {
-    var id by mutableStateOf(id)
-    /** Set once: a draft that becomes a thread stays the same screen. */
-    val key = "$kind:$id"
-    var row by mutableStateOf(JSONObject())
-    var items by mutableStateOf<List<Item>>(emptyList())
-    /** The open question (an AskUserQuestion input, plus tool_id and answerable). */
-    var ask by mutableStateOf<JSONObject?>(null)
-    /** The call that runs now: tool_id, tool, what, since, and its last output lines. */
-    var live by mutableStateOf<JSONObject?>(null)
-    /** Why the app cannot type into this session, or null. */
-    var reach by mutableStateOf<String?>(null)
-    /** How a message reaches it: typed into its terminal window, "job" (its background job's reply), "seimei" (the dispatcher's SendMessage), or null. */
-    var via by mutableStateOf<String?>(null)
-    var note by mutableStateOf<String?>(null)
-    var draft by mutableStateOf("")
-    var files by mutableStateOf<List<Attachment.Doc>>(emptyList())
-    /** The hint's name for this chat (docs/asr.md): "w:<id>" or "s:<pid>". */
-    val chatKey get() = (when (kind) { "worker" -> "w:"; "thread" -> "t:"; else -> "s:" }) + id
-    var details by mutableStateOf(false)
-    var stopping by mutableStateOf(false)
-    /** A shikigami's run so far (metrics.rs), fetched when its details open. */
-    var metrics by mutableStateOf<JSONObject?>(null)
-    internal var chat = Chat()
-    /** The events as they came (the last Store.PAGE_KEEP), for the copy kept on the phone. */
-    internal var raw: List<JSONObject> = emptyList()
-    internal var next: Long? = null
-    internal var last = 0L
-    internal var gapAt = 0L
-    internal var poll: Job? = null
-    internal var save: Job? = null
-    internal var dirty = false
-    /** The stream says a session's transcript grew: its poll reads at once. */
-    internal val poke = Channel<Unit>(Channel.CONFLATED)
-    /** Messages sent to a session, shown dimmed until its transcript has them. */
-    val sent = mutableStateListOf<Pending>()
-
-    /** Adds what is new in [evs], updates streaming events with an existing id in place, or starts over on [reset]. */
-    fun take(evs: List<JSONObject>, reset: Boolean): Boolean {
-        if (reset) {
-            chat = Chat()
-            last = 0L
-            gapAt = 0L
-            raw = evs.takeLast(Store.PAGE_KEEP)
-            raw.forEach(chat::add)
-            for (e in evs) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
-            for (e in evs) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
-            items = chat.items.toList()
-            return true
-        }
-        if (evs.isEmpty()) return false
-        val byId = HashMap<String, Int>(raw.size)
-        raw.forEachIndexed { i, e -> e.opt("id")?.toString()?.let { byId[it] = i } }
-        val merged = raw.toMutableList()
-        val fresh = ArrayList<JSONObject>()
-        var replaced = false
-        for (e in evs) {
-            val id = e.opt("id")?.toString()
-            val pos = id?.let(byId::get)
-            if (pos != null) {
-                val prev = merged[pos]
-                if (e.str("text") != prev.str("text") || e.str("summary") != prev.str("summary") || e.str("command") != prev.str("command")) {
-                    merged[pos] = e
-                    replaced = true
-                }
-            } else {
-                if (id != null) byId[id] = merged.size
-                merged.add(e)
-                fresh.add(e)
-            }
-        }
-        if (fresh.isEmpty() && !replaced) return false
-        val outOfOrder = kind != "session" && fresh.any { it.opt("id") is Number && it.getLong("id") < last }
-        if (outOfOrder) {
-            val all = merged.sortedBy { if (it.opt("id") is Number) it.getLong("id") else Long.MAX_VALUE }
-            raw = all.takeLast(Store.PAGE_KEEP)
-            chat = Chat()
-            raw.forEach(chat::add)
-        } else if (replaced) {
-            raw = merged.takeLast(Store.PAGE_KEEP)
-            chat = Chat()
-            raw.forEach(chat::add)
-        } else {
-            raw = merged.takeLast(Store.PAGE_KEEP)
-            fresh.forEach(chat::add)
-        }
-        // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
-        for (e in fresh) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
-        for (e in fresh) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
-        items = chat.items.toList()
-        return true
-    }
-}
-
-class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
-    val prefs = Prefs(app)
-    private val store = Store(app.noBackupFilesDir)
-    /** The chat as last seen, read from the phone while the app starts and unlocks. */
-    private val stored = viewModelScope.async(Dispatchers.IO) { if (prefs.device != null) store.read(Store.CHAT) else null }
-    private var restored = false
+class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     private val storedBoard = viewModelScope.async(Dispatchers.IO) { if (prefs.device != null) store.read(Store.TASKS) else null }
-    private var chatSave: Job? = null
-    private var chatDirty = false
     private var boardSave: Job? = null
-    private var draftSave: Job? = null
-    private var asrCheckedAt = 0L
-    private var voiceCheckedAt = 0L
-    private val deltaBuf = StringBuilder()
-    private var deltaLane = "c"
-    private var deltaFlush: Job? = null
-    private var lastDeltaFlush = 0L
-    /** Counts page opens, so a slow answer for a page no longer wanted is dropped. */
-    private var opening = 0
-    override var api = Api(prefs.server)
-        private set
-    override val scope get() = viewModelScope
 
     var phase by mutableStateOf(if (prefs.device != null && DeviceKey.exists()) Phase.Locked else Phase.Pair)
         private set
@@ -199,25 +63,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     /** What the server step's field starts with: the saved server, or the one Change went back from. */
     var lastServer = prefs.server
 
-    var theme by mutableStateOf(prefs.theme)
-        private set
     var themeMode by mutableStateOf(prefs.themeMode)
         private set
     var accent by mutableStateOf(prefs.accent)
         private set
-    var customTheme by mutableStateOf(prefs.customTheme)
-        private set
-
-    private fun setServerTheme(raw: JSONObject?) {
-        val encoded = raw?.toString()
-        if (encoded != prefs.serverThemeJson) {
-            prefs.serverThemeJson = encoded
-            customTheme = prefs.customTheme
-            theme = prefs.theme
-            themeMode = prefs.themeMode
-            accent = prefs.accent
-        }
-    }
 
     private fun applyHello(hello: JSONObject?) {
         val parsed = parseHarnesses(hello)
@@ -236,16 +85,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-    var online by mutableStateOf(false)
-        private set
     var awaySince by mutableStateOf<Long?>(null)
-        private set
-    var connected by mutableStateOf(false)
-        private set
-    var busy by mutableStateOf(false)
-        private set
-    /** What the dispatcher runs on: the default harness, or "acp:<name>" for an ACP agent or Codex. */
-    var harness by mutableStateOf("")
         private set
     var harnesses by mutableStateOf<Map<String, HarnessCaps>>(emptyMap())
         private set
@@ -258,11 +98,6 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         harnessModels(row, harnesses, (if (thread) threadHarness else "").ifEmpty { defaultHarness }.ifEmpty { harness })
     fun effortsFor(row: JSONObject, thread: Boolean = false): List<String> =
         harnessEfforts(row, harnesses, (if (thread) threadHarness else "").ifEmpty { defaultHarness }.ifEmpty { harness })
-    var items by mutableStateOf<List<Item>>(emptyList())
-        private set
-    /** The trajectory: what happened on its own (see Chat.fold); the chat shows a line for each run of it. */
-    var trail by mutableStateOf<List<Item>>(emptyList())
-        private set
     /** Which of the two the chat tab shows: "c" (chat) or "t" (trajectory). */
     var lane by mutableStateOf("c")
     /** The screen has moved off its rest (the chat off its end, a list off its top): the top bar fills. */
@@ -281,24 +116,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     var focusComposer by mutableStateOf(false)
     /** A row to scroll to and flash, by key, in the lane on screen. */
     var goto by mutableStateOf<String?>(null)
-    var live by mutableStateOf("")
-        private set
-    /** The lane of the turn streaming into live. */
-    var liveLane by mutableStateOf("c")
-        private set
-    var waiting by mutableStateOf(0)
-        private set
     var hasOlder by mutableStateOf(false)
         private set
     var loadingOlder by mutableStateOf(false)
         private set
-    var workers by mutableStateOf<List<JSONObject>>(emptyList())
-        private set
-    var sessions by mutableStateOf<List<JSONObject>>(emptyList())
-        private set
-    var usage by mutableStateOf<JSONObject?>(null)
-        private set
-    var cost by mutableStateOf<JSONObject?>(null)
     /** Today per harness and per session, seimei's and the user's own (api/usage/today). */
     var usageToday by mutableStateOf<JSONObject?>(null)
         private set
@@ -308,28 +129,8 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     /** Every shikigami, finished ones from days ago too; fetched while the Agents tab shows. */
     var allWorkers by mutableStateOf<List<JSONObject>?>(null)
         private set
-    var page by mutableStateOf<Page?>(null)
-        private set
-    var seen by mutableStateOf(JSONObject(prefs.seen))
-        private set
     var tab by mutableStateOf("chat")
         private set
-    var brand by mutableStateOf(prefs.brand)
-        private set
-
-    private fun applyBrand(raw: String?) {
-        val next = normalizeBrand(raw)
-        if (next != brand) {
-            brand = next
-            prefs.brand = next
-            Push.syncChannels(getApplication())
-        }
-    }
-
-    /** Counts the user's sends from the chat: the chat jumps to the end on each. */
-    var sent by mutableStateOf(0)
-        private set
-    val pending = mutableStateListOf<Pending>()
     /** The line TalkBack reads (one polite live region): a card that arrives, a reply, a card that settles. */
     var said by mutableStateOf("")
 
@@ -354,8 +155,6 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         snack = text
     }
 
-    /** A short note for a tap that could not do anything; the screen shows it once. */
-    var snack by mutableStateOf<String?>(null)
     /** What the snack's Undo does, set together with snack. */
     var undo: (() -> Unit)? = null
     /** The label of the snackbar's action that runs undo. */
@@ -372,46 +171,64 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     /** seimei's chat messages that came while the chat was not on screen. */
     var unread by mutableStateOf(0)
 
-    /** The open side threads (the stream's listing) and how many are archived; all of them, archived too, from api/threads. */
-    var threads by mutableStateOf<List<JSONObject>>(emptyList())
-    var threadsArchived by mutableStateOf(0)
-    var allThreads by mutableStateOf<List<JSONObject>?>(null)
     var threadArchOpen by mutableStateOf(false)
     var threadArchQuery by mutableStateOf("")
-    /** The folder seimei last summoned in: where a shikigami made from a thread starts. */
-    var lastCwd by mutableStateOf("")
-    /** The armed watch rules (watches.rs rows), and every picture and file of the chat (api/gallery). */
-    var watches by mutableStateOf<List<JSONObject>>(emptyList())
-    var gallery by mutableStateOf<List<JSONObject>?>(null)
     /** Whether the chat itself is in front of the user: its tab, no page over it, the app on screen. */
     val chatInView get() = tab == "chat" && page == null && foreground
-
-    var draft by mutableStateOf(prefs.draft)
-        private set
-    /** The mic in the composers; shown when the server can transcribe (GET api/asr). */
-    val dictation = Dictation(this)
-    var asrOn by mutableStateOf(false)
-        private set
     var attachments by mutableStateOf<List<Attachment>>(emptyList())
         private set
-    /** The talk button on an empty composer; shown when the server has voice mode on (GET api/voice). */
-    var voiceOn by mutableStateOf(false)
-        private set
-    /** How fast the voice partner talks, kept on this phone; it counts from the next call. */
-    var voiceSpeed by mutableStateOf(prefs.voiceSpeed)
-        private set
 
-    private var events = ArrayList<JSONObject>()
-    private var chat = Chat()
-    private var trailChat = Chat(lane = "t")
-    private var lastId = 0L
     private var firstId = 0L
-    private var stream: Job? = null
-    private var foreground = false
     private var backgroundSince = 0L
     private val images = LruCache<String, ImageBitmap>(48)
     private var allFetched = 0L
-    private var costFetched = 0L
+
+    override val isReady get() = phase == Phase.Ready
+    override val clientName = "phone"
+    override fun currentView() = if (page != null) "page" else tab
+    override fun asrScreen() = if (page != null) "agents" else tab
+    override fun onPresenceView(view: String) { Push.onChat = view == "chat"; if (view == "chat") Push.cancel(getApplication(), "reply") }
+    override fun onBrandChanged(brand: String) = Push.syncChannels(getApplication())
+    override fun onServerThemeChanged() { themeMode = prefs.themeMode; accent = prefs.accent }
+    override fun onSpeedChanged(speed: Double) { CallService.call?.changeSpeed(speed) }
+    override fun onStreamOpen() { awaySince = null; loadBoard() }
+    override suspend fun onBeforeRestore() { if (board == null) board = storedBoard.await() }
+    override fun onHistoryMeta(r: JSONObject) { if (r.has("harnesses")) applyHello(r) }
+    override fun onHistoryLoaded() = shown()
+    override fun onExtraStreamEvent(type: String, ev: JSONObject) { if (type == "tasks") takeBoard(ev) }
+    override fun onWorkersTaken() { if (tab == "agents") refreshAll() }
+    override fun onThreadsTaken(moved: Boolean) { if (tab == "threads" && (threadArchOpen || moved)) loadThreads() }
+    override fun onThreadViewed(pg: Page) = seenSoon(pg)
+    override fun onPageClosed() { if (tab == "chat") unread = 0; presence() }
+
+    override fun onConnectStart(scope: CoroutineScope, began: Long): Job {
+        awaySince = null
+        // Quiet reconnect: only call the server away if it does not answer within the grace period.
+        return scope.launch { delay(GRACE); if (!online && awaySince == null) awaySince = began }
+    }
+
+    override suspend fun prepareStream(freshAuth: Boolean) {
+        viewModelScope.launch { runCatching { api.get("api/hello") }.getOrNull()?.let(::applyHello) }
+    }
+
+    override fun onStreamError(e: Exception): Boolean? =
+        if (e is HttpError && e.code == 401) { lock(); false } else null
+
+    override fun onStreamDisconnected(wasOnline: Boolean, began: Long) {
+        if (wasOnline) awaySince = System.currentTimeMillis()
+        else if (awaySince == null) awaySince = began
+    }
+
+    override fun onChatEvent(ev: JSONObject) {
+        val type = ev.str("type")
+        // The partner's finished turn takes the place of its live line.
+        if (type == "voice" && ev.str("who") == "partner") CallService.call?.clearSaying()
+        // A card answered here withdraws its notification at once, without waiting for the server's cancel.
+        if (type == "approval_done") Push.settled(getApplication(), ev.str("aid"))
+        if (System.currentTimeMillis() / 1000.0 - ev.optDouble("t", 0.0) < 60) spoken(ev)?.let { said = it }
+        // The chat dot is for the conversation; the trajectory keeps its own count.
+        if (!chatInView && !ev.inTraj() && type in setOf("assistant", "approval", "worker", "image", "file", "artifact")) unread++
+    }
 
     // ---------- pairing and login ----------
 
@@ -627,14 +444,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     }
 
     /** Tells the server how to reach this phone (Firebase, a push app, or the background connection). */
-    fun registerPush() {
-        viewModelScope.launch {
-            try {
-                Delivery.register(getApplication(), api, prefs)
-            } catch (e: IOException) {
-            }
-        }
-    }
+    fun registerPush() = launchIo { Delivery.register(getApplication(), api, prefs) }
 
     private fun unpaired(why: String?) {
         Delivery.forget(getApplication(), prefs)
@@ -651,19 +461,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     /** No copies of conversations stay on a phone that is not paired (or pairs with another server). */
     private fun forgetConversations() {
-        restored = true
-        chatSave?.cancel()
-        chatDirty = false
-        clearLive()
-        page?.let { it.poll?.cancel(); it.save?.cancel() }
-        page = null
-        opening++
-        events = ArrayList()
-        lastId = 0
         firstId = 0
         hasOlder = false
         board = null
-        rebuild()
+        resetChatState()
         viewModelScope.launch(Dispatchers.IO) { store.clear() }
     }
 
@@ -678,7 +479,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         loggedOut = byHand
         clearLive()
         stream?.cancel()
-        page?.let { it.poll?.cancel(); it.poll = null }
+        stopPagePoll()
         api.closeStream()
         api.token = null
         viewModelScope.launch(NonCancellable) { api.endPageSession() }
@@ -734,19 +535,8 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         Push.visible = false
         backgroundSince = System.currentTimeMillis()
         Push.lockAt = backgroundSince + LOCK_AFTER
-        flushDraft()
         flushBoard()
-        flushDelta()
-        saveChat(now = true)
-        page?.let {
-            savePage(it, now = true)
-            it.poll?.cancel()
-            it.poll = null
-        }
-        stream?.cancel()
-        stream = null
-        api.closeStream()
-        online = false
+        suspendTransport()
     }
 
     private fun start() {
@@ -757,160 +547,13 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         sendSeed()
     }
 
-    private fun wakePage() {
-        val pg = page ?: return
-        if (pg.kind == "session") {
-            if (pg.poll?.isActive != true) pg.poll = viewModelScope.launch { pollSession(pg) }
-            pg.poke.trySend(Unit)
-        }
-    }
-
     /** Try now, on the away block: reconnect at once instead of at the next backoff step. */
     fun retryNow() = connect()
-
-    private fun connect() {
-        stream?.cancel()
-        val began = System.currentTimeMillis()
-        awaySince = null
-        online = false
-        stream = viewModelScope.launch {
-            // Quiet reconnect: only call the server away if it does not answer within the grace period.
-            val grace = launch {
-                delay(GRACE)
-                if (!online && awaySince == null) awaySince = began
-            }
-            var wait = 1000L
-            while (isActive) {
-                val ch = Channel<JSONObject>(Channel.UNLIMITED)
-                val reader = launch { for (ev in ch) handle(ev) }
-                try {
-                    restore()
-                    launch { runCatching { api.get("api/hello") }.getOrNull()?.let(::applyHello) }
-                    if (events.isEmpty()) loadHistory() else catchUp()
-                    api.stream(lastId, onOpen = { ch.trySend(OPEN) }) { ch.trySend(it) }
-                } catch (e: HttpError) {
-                    if (e.code == 401) {
-                        ch.close()
-                        return@launch lock()
-                    }
-                } catch (e: IOException) {
-                } catch (e: JSONException) {
-                }
-                ch.close()
-                reader.join()
-                if (!isActive) break
-                if (online) {
-                    awaySince = System.currentTimeMillis()
-                    wait = 1000L
-                }
-                online = false
-                grace.cancel()
-                if (awaySince == null) awaySince = began
-                delay(wait)
-                wait = (wait * 2).coerceAtMost(10_000L)
-            }
-        }
-    }
-
-    private suspend fun loadHistory() {
-        val r = api.get("api/history?limit=200")
-        if (r.has("name")) applyBrand(r.optString("name"))
-        if (r.has("harnesses")) applyHello(r)
-        setServerTheme(r.optJSONObject("theme"))
-        val evs = r.getJSONArray("events")
-        events = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
-        lastId = r.getLong("last")
-        r.optJSONObject("state")?.let { setState(it) }
-        takeWorkers(r.optJSONArray("workers").objects())
-        r.optJSONObject("threads")?.let(::takeThreads)
-        // A send that got through while the connection was down is in the history now.
-        val echoed = events.map { it.str("cid") }.toSet()
-        pending.removeAll { it.cid in echoed }
-        shown()
-        chatDirty = true
-        saveChat()
-    }
-
-    /** The chat kept on the phone, drawn at once on the first connect; the stream then brings what came since. */
-    private suspend fun restore() {
-        if (restored) return
-        restored = true
-        if (board == null) board = storedBoard.await()
-        val c = stored.await() ?: return
-        if (events.isNotEmpty()) return
-        val evs = c.optJSONArray("events").objects()
-        if (evs.isEmpty()) return
-        events = ArrayList(evs)
-        lastId = events.last().optLong("id")
-        shown()
-    }
-
-    /** With a copy at hand, only the state and the list come fresh; a copy further behind than the chat keeps is fetched anew, as on the web page: the replay would replace it all. */
-    private suspend fun catchUp() {
-        val r = api.get("api/history?limit=0")
-        if (r.has("name")) applyBrand(r.optString("name"))
-        if (r.has("harnesses")) applyHello(r)
-        setServerTheme(r.optJSONObject("theme"))
-        val last = r.getLong("last")
-        if (last < lastId || last - lastId > Store.CHAT_KEEP) return loadHistory()
-        r.optJSONObject("state")?.let { setState(it) }
-        takeWorkers(r.optJSONArray("workers").objects())
-        r.optJSONObject("threads")?.let(::takeThreads)
-    }
 
     private fun shown() {
         firstId = events.firstOrNull()?.optLong("id") ?: 0
         hasOlder = firstId > 1
         rebuild()
-    }
-
-    /** Keeps the chat's last events on the phone, a moment after they change (or [now], when leaving the app). */
-    private fun saveChat(now: Boolean = false) {
-        if (!chatDirty || events.isEmpty() || prefs.device == null) return
-        chatSave?.cancel()
-        fun snapshot(): List<JSONObject>? {
-            if (!chatDirty || events.isEmpty() || prefs.device == null) return null
-            chatDirty = false
-            return events.takeLast(Store.CHAT_KEEP)
-        }
-        fun write(snap: List<JSONObject>) {
-            store.write(Store.CHAT, JSONObject().put("events", Store.tail(snap, Store.CHAT_KEEP)).toString())
-        }
-        chatSave = if (now) {
-            val snap = snapshot() ?: return
-            viewModelScope.launch(Dispatchers.IO + NonCancellable) { write(snap) }
-        } else viewModelScope.launch {
-            delay(1500)
-            val snap = snapshot() ?: return@launch
-            withContext(Dispatchers.IO + NonCancellable) { write(snap) }
-        }
-    }
-
-    private fun savePage(pg: Page, now: Boolean = false) {
-        if (!pg.dirty || pg.id.isEmpty()) return
-        pg.save?.cancel()
-        fun snapshot(): (() -> Unit)? {
-            if (!pg.dirty || pg.id.isEmpty()) return null
-            pg.dirty = false
-            val raw = ArrayList(pg.raw)
-            val last = pg.last
-            val row = pg.row
-            val next = pg.next
-            val key = Store.pageKey(pg.kind, pg.id)
-            return {
-                val data = JSONObject().put("events", JSONArray(raw)).put("last", last).put("row", row)
-                    .put("shape", Store.SESSION_SHAPE).apply { next?.let { put("next", it) } }.toString()
-                store.write(key, data)
-            }
-        }
-        pg.save = if (now) {
-            val write = snapshot() ?: return
-            viewModelScope.launch(Dispatchers.IO + NonCancellable) { write() }
-        } else viewModelScope.launch {
-            delay(1000)
-            val write = snapshot() ?: return@launch
-            withContext(Dispatchers.IO + NonCancellable) { write() }
-        }
     }
 
     private val olderLock = Mutex()
@@ -939,32 +582,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 rebuild()
             }
             hasOlder = evs.length() > 0 && firstId > 1
-        } catch (e: IOException) {
+        } catch (_: IOException) {
         } finally {
             loadingOlder = false
         }
-    }
-
-    private fun rebuild() {
-        val asks = Asks()
-        chat = Chat(asks = asks)
-        trailChat = Chat(lane = "t", asks = asks)
-        events.forEach(::route)
-        publish()
-    }
-
-    /** One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line. */
-    private fun route(ev: JSONObject) {
-        if (ev.inTraj()) {
-            trailChat.add(ev)
-            chat.fold(ev)
-        } else chat.add(ev)
-    }
-
-    private fun publish() {
-        items = chat.items.toList()
-        trail = trailChat.items.toList()
-        waiting = chat.waiting
     }
 
     // ---------- chat | trajectory ----------
@@ -983,93 +604,6 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     fun cancelReply() {
         replyTo = null
-    }
-
-    private fun clearLive() {
-        deltaFlush?.cancel()
-        deltaFlush = null
-        deltaBuf.setLength(0)
-        live = ""
-    }
-
-    private fun flushDelta() {
-        deltaFlush?.cancel()
-        deltaFlush = null
-        if (deltaBuf.isEmpty()) return
-        if (live.isEmpty()) liveLane = deltaLane
-        live += deltaBuf.toString()
-        deltaBuf.setLength(0)
-        lastDeltaFlush = System.currentTimeMillis()
-    }
-
-    // Batch streaming text deltas so fast token bursts do not re-parse Markdown on every chunk.
-    private fun pushDelta(ev: JSONObject) {
-        val text = ev.str("text")
-        if (text.isEmpty()) return
-        if (live.isEmpty() && deltaBuf.isEmpty()) deltaLane = if (ev.str("lane") == "t") "t" else "c"
-        deltaBuf.append(text)
-        val elapsed = System.currentTimeMillis() - lastDeltaFlush
-        if (elapsed >= 40L) {
-            flushDelta()
-        } else if (deltaFlush?.isActive != true) {
-            deltaFlush = viewModelScope.launch {
-                delay(40L - elapsed)
-                flushDelta()
-            }
-        }
-    }
-
-    private fun setState(ev: JSONObject) {
-        connected = ev.optBoolean("connected")
-        busy = ev.optBoolean("busy")
-        harness = ev.optString("harness")
-        if (!busy) clearLive()
-    }
-
-    private fun handle(ev: JSONObject) {
-        if (ev === OPEN) {
-            online = true
-            awaySince = null
-            presence()
-            loadBoard()
-            refreshPage()
-            val now = System.currentTimeMillis()
-            if (now - asrCheckedAt > 10 * 60_000L) checkAsr()
-            if (now - voiceCheckedAt > 10 * 60_000L) checkVoice()
-            return
-        }
-        val type = ev.str("type")
-        if (ev.has("id")) {
-            val id = ev.getLong("id")
-            if (id <= lastId) return
-            lastId = id
-            if (type == "assistant") clearLive()
-            // The partner's finished turn takes the place of its live line.
-            if (type == "voice" && ev.str("who") == "partner") CallService.call?.clearSaying()
-            if (type == "user" && ev.str("cid").isNotEmpty()) pending.removeAll { it.cid == ev.str("cid") }
-            events.add(ev)
-            chatDirty = true
-            route(ev)
-            publish()
-            // A card answered here withdraws its notification at once, without waiting for the server's cancel
-            if (type == "approval_done") Push.settled(getApplication(), ev.str("aid"))
-            if (System.currentTimeMillis() / 1000.0 - ev.optDouble("t", 0.0) < 60) spoken(ev)?.let { said = it }
-            saveChat()
-            // The chat dot is for the conversation; the trajectory keeps its own count.
-            if (!chatInView && !ev.inTraj() && type in setOf("assistant", "approval", "worker", "image", "file", "artifact")) unread++
-            return
-        }
-        when (type) {
-            "state" -> setState(ev)
-            "delta" -> pushDelta(ev)
-            "workers" -> takeWorkers(ev.optJSONArray("list").objects())
-            "sessions" -> takeSessions(ev.optJSONArray("list").objects())
-            "w" -> workerEvent(ev)
-            "threads" -> takeThreads(ev)
-            "s" -> sessionEvent(ev)
-            "usage" -> usage = ev
-            "tasks" -> takeBoard(ev)
-        }
     }
 
     // ---------- the task board ----------
@@ -1095,14 +629,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     }
 
     /** The whole board, on each connect: changes made while away went by on the stream. */
-    private fun loadBoard() {
-        viewModelScope.launch {
-            try {
-                takeBoard(api.get("api/tasks"))
-            } catch (e: IOException) {
-            }
-        }
-    }
+    private fun loadBoard() = launchIo { takeBoard(api.get("api/tasks")) }
 
     /** The user ticks one of their own items off, or back on; shown at once, confirmed by the board that follows. */
     fun tick(id: String, done: Boolean, offerUndo: Boolean = true) {
@@ -1132,14 +659,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     var taskArchOpen by mutableStateOf(false)
     var taskArchQuery by mutableStateOf("")
 
-    fun loadTaskArch() {
-        viewModelScope.launch {
-            try {
-                taskArch = api.get("api/tasks/archive").optJSONArray("tasks").objects()
-            } catch (e: IOException) {
-            }
-        }
-    }
+    fun loadTaskArch() = launchIo { taskArch = api.get("api/tasks/archive").optJSONArray("tasks").objects() }
 
     fun toggleProject(name: String, open: Boolean) {
         boardOpen = JSONObject(boardOpen.toString()).put(name, open)
@@ -1166,73 +686,18 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         presence()
     }
 
-    /** Tells the server which view is on screen: a finished turn notifies everywhere but on the chat. */
-    private fun presence() {
-        val view = if (page != null) "page" else tab
-        Push.onChat = view == "chat"
-        if (view == "chat") Push.cancel(getApplication(), "reply")
-        if (!foreground || !online) return
-        viewModelScope.launch {
-            try {
-                api.post("api/presence", JSONObject().put("view", view))
-            } catch (e: IOException) {
-            } catch (e: JSONException) {
-            }
-        }
-    }
-
     // ---------- shikigami and sessions ----------
-
-    private fun takeWorkers(list: List<JSONObject>) {
-        workers = list
-        page?.takeIf { it.kind == "worker" }?.let { pg ->
-            list.firstOrNull { it.str("id") == pg.id }?.let { w -> pg.row = pg.row.merged(w) }
-        }
-        if (tab == "agents") refreshAll()
-    }
 
     private fun refreshAll(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - allFetched < 2000) return
         allFetched = now
-        viewModelScope.launch {
-            try {
-                val all = api.get("api/workers").getJSONArray("workers").objects()
-                allWorkers = all
-                val gone = all.filter { it.optBoolean("archived") }.map { Store.pageKey("worker", it.str("id")) }
-                withContext(Dispatchers.IO) { gone.forEach(store::drop) }
-            } catch (e: IOException) {
-            }
+        launchIo {
+            val all = api.get("api/workers").getJSONArray("workers").objects()
+            allWorkers = all
+            val gone = all.filter { it.optBoolean("archived") }.map { Store.pageKey("worker", it.str("id")) }
+            withContext(Dispatchers.IO) { gone.forEach(store::drop) }
         }
-    }
-
-    private fun takeSessions(list: List<JSONObject>) {
-        // A session seen for the first time starts read; only turns that end after that get marked.
-        var fresh = false
-        val s = JSONObject(seen.toString())
-        for (x in list) {
-            val id = x.str("session_id")
-            if (id.isNotEmpty() && !s.has(id)) {
-                s.put(id, if (x.str("status") == "busy") 0.0 else x.optDouble("active", 0.0))
-                fresh = true
-            }
-        }
-        if (fresh) saveSeen(s)
-        sessions = list
-        page?.takeIf { it.kind == "session" }?.let { pg ->
-            list.firstOrNull { it.optLong("pid").toString() == pg.id }?.let { pg.row = pg.row.merged(it) }
-        }
-    }
-
-    private fun saveSeen(s: JSONObject) {
-        seen = s
-        prefs.seen = s.toString()
-    }
-
-    private fun JSONObject.merged(o: JSONObject): JSONObject {
-        val r = JSONObject(toString())
-        o.keys().forEach { r.put(it, o.get(it)) }
-        return r
     }
 
     fun openWorker(id: String) = openPage("worker", id)
@@ -1241,226 +706,17 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     fun openSession(pid: Long) = openPage("session", pid.toString())
 
-    private fun openPage(kind: String, id: String) {
-        val token = ++opening
-        page?.poll?.cancel()
-        viewModelScope.launch {
-            val kept = withContext(Dispatchers.IO) { store.read(Store.pageKey(kind, id)) }
-                ?.takeIf { kind != "session" || it.optInt("shape") == Store.SESSION_SHAPE }
-            if (token != opening) return@launch
-            fun listedNow() = when (kind) {
-                "worker" -> workers.firstOrNull { it.str("id") == id }
-                "thread" -> threads.firstOrNull { it.str("id") == id } ?: allThreads?.firstOrNull { it.str("id") == id }
-                else -> sessions.firstOrNull { it.optLong("pid").toString() == id }
-            } ?: JSONObject()
-            val shown = kept?.let { k ->
-                Page(kind, id).also { pg ->
-                    pg.take(k.optJSONArray("events").objects(), reset = true)
-                    pg.last = k.optLong("last")
-                    if (k.has("next") && !k.isNull("next")) pg.next = k.getLong("next")
-                    pg.row = (k.optJSONObject("row") ?: JSONObject()).merged(listedNow())
-                    page = pg
-                    presence()
-                }
-            }
-            var activePg = shown
-            try {
-                var r = api.get(when {
-                    kind == "worker" || kind == "thread" -> "api/${kind}s/$id" + if (shown != null) "?after=${shown.last}" else ""
-                    shown?.next != null -> "api/sessions/$id?from=${shown.next}"
-                    else -> "api/sessions/$id"
-                })
-                // A pid reused by another session, or a transcript that shrank: load it fresh.
-                val sid = shown?.row?.str("session_id").orEmpty()
-                val sidChanged = kind == "session" && shown?.next != null && sid.isNotEmpty() && r.getJSONObject("session").str("session_id") != sid
-                val shrunk = kind == "session" && shown?.next != null && r.opt("next") is Number && r.getLong("next") < shown.next!!
-                if ((sidChanged || shrunk) && !r.optBoolean("reset"))
-                    r = api.get("api/sessions/$id").put("reset", true)
-                if (token != opening) return@launch
-                val pg = shown ?: Page(kind, id)
-                activePg = pg
-                val freshListed = listedNow()
-                val prevNext = pg.next
-                val prevRow = pg.row.toString()
-                val changed = pg.take(r.getJSONArray("events").objects(), reset = shown == null || r.optBoolean("reset"))
-                if (kind == "worker") pg.row = pg.row.merged(freshListed).merged(r.getJSONObject("worker"))
-                else if (kind == "thread") pg.row = pg.row.merged(freshListed).merged(r.getJSONObject("thread"))
-                else {
-                    pg.row = pg.row.merged(freshListed)
-                    takeSession(pg, r)
-                }
-                if (shown == null) {
-                    page = pg
-                    presence()
-                }
-                if (shown == null || changed || pg.next != prevNext || pg.row.toString() != prevRow) {
-                    pg.dirty = true
-                    savePage(pg)
-                }
-                if (kind == "thread") seenSoon(pg)
-            } catch (e: HttpError) {
-                if (shown == null) snack = "Couldn't reach the server"
-                else if (e.code == 404) shown.note = "Gone from the server: this is the last copy"
-            } catch (e: IOException) {
-                snack = if (shown == null) "Couldn't reach the server" else "Offline: this is the last copy"
-            } finally {
-                // Start session polling only after the initial fetch settles, so the two cannot race.
-                if (foreground && kind == "session" && token == opening && activePg != null && page === activePg && activePg.poll?.isActive != true) {
-                    activePg.poll = viewModelScope.launch { pollSession(activePg) }
-                }
-            }
-        }
-    }
-
     /** A shikigami's run so far, for its details: priced on the server when asked, not with every page load. */
     fun loadMetrics(pg: Page) {
-        if (pg.kind != "worker") return
-        viewModelScope.launch {
-            try {
-                pg.metrics = api.get("api/workers/${pg.id}/metrics").optJSONObject("metrics")
-            } catch (e: IOException) {
-            }
-        }
-    }
-
-    private fun takeSession(pg: Page, r: JSONObject) {
-        if (r.opt("next") is Number) pg.next = r.getLong("next")
-        pg.row = pg.row.merged(r.getJSONObject("session"))
-        pg.reach = r.str("reach").ifEmpty { null }
-        pg.via = r.str("via").ifEmpty { null }
-        pg.ask = r.optJSONObject("ask")
-        pg.live = r.optJSONObject("doing")?.let { d -> JSONObject(d.toString()).put("output", r.optJSONObject("live")?.optJSONArray("output") ?: JSONArray()) }
-        val s = pg.row
-        val id = s.str("session_id")
-        val active = s.optDouble("active", 0.0)
-        if (id.isNotEmpty() && seen.optDouble(id, -1.0) != active) {
-            saveSeen(JSONObject(seen.toString()).put(id, active))
-        }
-    }
-
-    /** A session's page follows its transcript from where the last read ended: at once when the stream says it grew. */
-    private suspend fun pollSession(pg: Page) {
-        while (foreground) {
-            // SSE "s" pokes pg.poke immediately on growth; this timer is only a low-frequency fallback.
-            val fallbackMs = if (online) 15_000L else 4_000L
-            withTimeoutOrNull(fallbackMs) { pg.poke.receive() }
-            if (!foreground || phase != Phase.Ready) break
-            try {
-                val url = if (pg.next != null) "api/sessions/${pg.id}?from=${pg.next}" else "api/sessions/${pg.id}"
-                var r = api.get(url)
-                val sid = pg.row.str("session_id")
-                val sidChanged = sid.isNotEmpty() && r.getJSONObject("session").str("session_id").let { it.isNotEmpty() && it != sid }
-                val shrunk = pg.next != null && r.opt("next") is Number && r.getLong("next") < pg.next!!
-                if ((sidChanged || shrunk) && !r.optBoolean("reset")) {
-                    // The transcript was replaced or shrank: reload fresh in place so any unsent draft stays intact.
-                    withContext(Dispatchers.IO) { store.drop(Store.pageKey("session", pg.id)) }
-                    r = api.get("api/sessions/${pg.id}").put("reset", true)
-                }
-                if (page !== pg) return
-                val prevNext = pg.next
-                val prevRow = pg.row.toString()
-                val changed = pg.take(r.getJSONArray("events").objects(), r.optBoolean("reset"))
-                takeSession(pg, r)
-                if (changed || pg.next != prevNext || pg.row.toString() != prevRow) {
-                    pg.dirty = true
-                    savePage(pg)
-                }
-            } catch (e: HttpError) {
-                if (e.code == 404) {
-                    pg.reach = "The session has ended"
-                    return
-                }
-            } catch (e: IOException) {
-            }
-        }
-    }
-
-    /** Back online: the open page fetches what came while the stream was down. */
-    private fun refreshPage(after: Long? = null) {
-        if (page?.kind == "session") {
-            wakePage()
-            return
-        }
-        val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id.isNotEmpty() } ?: return
-        viewModelScope.launch {
-            try {
-                val r = api.get("api/${pg.kind}s/${pg.id}?after=${after ?: pg.last}")
-                if (page !== pg) return@launch
-                val prevRow = pg.row.toString()
-                val changed = pg.take(r.getJSONArray("events").objects(), reset = r.optBoolean("reset"))
-                val base = if (pg.kind == "worker")
-                    workers.firstOrNull { it.str("id") == pg.id }?.let { pg.row.merged(it) } ?: pg.row
-                else pg.row
-                pg.row = base.merged(r.getJSONObject(pg.kind))
-                if (changed || pg.row.toString() != prevRow) {
-                    pg.dirty = true
-                    savePage(pg)
-                }
-                if (pg.kind == "thread") seenSoon(pg)
-            } catch (e: IOException) {
-            }
-        }
-    }
-
-    private fun sessionEvent(ev: JSONObject) {
-        page?.takeIf { it.kind == "session" && it.id == ev.optLong("pid").toString() }?.poke?.trySend(Unit)
-    }
-
-    private fun workerEvent(ev: JSONObject) {
-        val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id == ev.str("worker") } ?: return
-        val e = ev.optJSONObject("ev") ?: return
-        val prev = pg.last
-        val id = if (e.opt("id") is Number) e.getLong("id") else null
-        // The page loaded the log a moment ago; skip what it already holds.
-        if (id != null && id <= prev) return
-        val gapped = id != null && prev > 0 && id > prev + 1 && pg.gapAt != id
-        if (pg.take(listOf(e), reset = false)) {
-            pg.dirty = true
-            savePage(pg)
-        }
-        if (pg.kind == "thread") seenSoon(pg)
-        if (gapped) {
-            pg.gapAt = id
-            refreshPage(prev)
-        }
-    }
-
-    fun closePage() {
-        opening++
-        page?.poll?.cancel()
-        page = null
-        if (tab == "chat") unread = 0
-        presence()
+        if (pg.kind == "worker") launchIo { pg.metrics = api.get("api/workers/${pg.id}/metrics").optJSONObject("metrics") }
     }
 
     // ---------- side threads ----------
 
-    private fun takeThreads(l: JSONObject) {
-        threads = l.optJSONArray("list").objects()
-        val moved = l.optInt("archived") != threadsArchived
-        threadsArchived = l.optInt("archived")
-        page?.takeIf { it.kind == "thread" && it.id.isNotEmpty() }?.let { pg ->
-            threads.firstOrNull { it.str("id") == pg.id }?.let { pg.row = pg.row.merged(it) }
-        }
-        if (tab == "threads" && (threadArchOpen || moved)) loadThreads()
-    }
-
-    /** All the threads, archived too, and the folder a shikigami made from one starts in. */
-    fun loadThreads() {
-        viewModelScope.launch {
-            try {
-                val r = api.get("api/threads")
-                allThreads = r.optJSONArray("threads").objects()
-                lastCwd = r.str("cwd").ifEmpty { lastCwd }
-            } catch (e: IOException) {
-            }
-        }
-    }
-
     /** A new side thread, from the top bar or about a message of seimei's: a page with no thread yet, until the first send. */
     fun openDraft(quote: ReplyTo? = null) {
         opening++
-        page?.poll?.cancel()
+        stopPagePoll()
         val row = JSONObject().put("name", "").put("state", "new")
         if (quote != null) row.put("quote", JSONObject().put("id", quote.id).put("text", quote.text))
         page = Page("thread", "").also { it.row = row }
@@ -1477,7 +733,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             if (page !== pg || !foreground || pg.id.isEmpty()) return@launch
             try {
                 api.post("api/threads/${pg.id}/seen", JSONObject().put("last", pg.last))
-            } catch (e: IOException) {
+            } catch (_: IOException) {
             }
         }
     }
@@ -1490,7 +746,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         allThreads = allThreads?.let(::put)
         page?.takeIf { it.kind == "thread" && it.id == id }?.let {
             it.row = it.row.merged(row)
-            it.dirty = true
+            markPageDirty(it)
         }
     }
 
@@ -1532,16 +788,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         errorOf(e)
     }
 
-    // ---------- watches and files ----------
-
-    fun loadWatches() {
-        viewModelScope.launch {
-            try {
-                watches = api.get("api/watches").optJSONArray("watches").objects()
-            } catch (e: IOException) {
-            }
-        }
-    }
+    // ---------- watches and search ----------
 
     fun removeWatch(id: String) {
         viewModelScope.launch {
@@ -1609,105 +856,6 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 }
                 show("chat")
                 showLane(if (h.str("lane") == "t") "t" else "c", "e$id")
-            }
-        }
-    }
-
-    fun loadGallery() {
-        viewModelScope.launch {
-            try {
-                gallery = api.get("api/gallery").optJSONArray("items").objects()
-            } catch (e: IOException) {
-            }
-        }
-    }
-
-    private fun errorOf(e: IOException): String = (e as? HttpError)?.let {
-        try { JSONObject(it.body).str("error") } catch (x: JSONException) { "" }
-    }.orEmpty().ifEmpty { if (e is HttpError) "The server said no (${e.code})" else "The server didn't answer" }
-
-    /** Sends the page's draft and files: to a shikigami, as the answer to an open question, or typed into a session. */
-    fun pageSend() {
-        val pg = page ?: return
-        val text = pg.draft.trim()
-        val files = pg.files
-        if (text.isEmpty() && files.isEmpty()) return
-        dictation.sent(pg.chatKey, text)
-        pg.draft = ""
-        pg.files = emptyList()
-        val ask = pg.ask
-        val shown = if (pg.kind != "session" || ask?.optBoolean("answerable") != true)
-            Pending(java.util.UUID.randomUUID().toString().take(12), text.ifEmpty { files.joinToString(", ") { it.name } }, emptyList()).also { pg.sent.add(it) }
-        else null
-        viewModelScope.launch {
-            try {
-                files.forEach { it.job?.join() }
-                val ready = files.mapNotNull { it.id }
-                if (text.isEmpty() && ready.isEmpty()) {
-                    shown?.let { pg.sent.remove(it) }
-                    pg.note = "Couldn't upload the attachment"
-                    return@launch
-                }
-                val body = JSONObject().put("text", text).put("files", JSONArray(ready))
-                when {
-                    pg.kind == "worker" -> {
-                        api.post("api/workers/${pg.id}/send", body)
-                        if (!online) refreshPage()
-                    }
-                    pg.kind == "thread" && pg.id.isEmpty() -> {
-                        pg.row.optJSONObject("quote")?.let { body.put("quote", it.optLong("id")) }
-                        val row = api.post("api/threads", body).getJSONObject("thread")
-                        // The draft is a thread now: its log so far, and the stream's events for it from here
-                        pg.id = row.str("id")
-                        pg.row = pg.row.merged(row)
-                        refreshPage()
-                    }
-                    pg.kind == "thread" -> {
-                        api.post("api/threads/${pg.id}/send", body)
-                        if (!online) refreshPage()
-                    }
-                    ask != null && ask.optBoolean("answerable") -> {
-                        api.post("api/sessions/${pg.id}/answer", body.put("tool_id", ask.str("tool_id")))
-                        viewModelScope.launch { delay(500); if (page === pg) pg.poke.trySend(Unit) }
-                    }
-                    else -> {
-                        val r = api.post("api/sessions/${pg.id}/send", body)
-                        // The session held a relayed message for the user's OK: say where to give it.
-                        if (r.optBoolean("held")) snack = r.str("note").ifEmpty { "It waits for your OK in the session" }
-                        else if (r.str("via") == "seimei") snack = "$brand passes it on"
-                        viewModelScope.launch { delay(500); if (page === pg) pg.poke.trySend(Unit) }
-                    }
-                }
-                pg.note = null
-                // If the stream missed the echo for a worker or thread send, pull its log.
-                if (shown != null && pg.kind != "session") {
-                    viewModelScope.launch {
-                        delay(800)
-                        if (page === pg && shown in pg.sent) refreshPage()
-                    }
-                }
-            } catch (e: IOException) {
-                shown?.let { pg.sent.remove(it) }
-                if (pg.draft.isEmpty()) pg.draft = text
-                pg.files = files.filter { it.id != null } + pg.files
-                pg.note = errorOf(e)
-            }
-        }
-    }
-
-    /** Presses option n (from 1) of the session's open question. */
-    fun pageAnswer(n: Int, onDone: (Boolean) -> Unit) {
-        val pg = page ?: return
-        val ask = pg.ask ?: return
-        viewModelScope.launch {
-            try {
-                api.post("api/sessions/${pg.id}/answer", JSONObject().put("tool_id", ask.str("tool_id")).put("option", n))
-                pg.note = null
-                viewModelScope.launch { delay(500); if (page === pg) pg.poke.trySend(Unit) }
-                onDone(true)
-            } catch (e: IOException) {
-                pg.note = errorOf(e)
-                onDone(false)
             }
         }
     }
@@ -1807,46 +955,24 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
         page?.takeIf { it.kind == a.kind && it.id == a.id }?.let {
             it.row = it.row.merged(JSONObject().put("archived", on))
-            it.dirty = true
+            markPageDirty(it)
         }
     }
 
     /** A shikigami's question that went stale: its card settles as done, and nothing reaches the shikigami. */
-    fun workerSettle(id: String) {
-        viewModelScope.launch {
-            try {
-                api.post("api/workers/$id/settle")
-            } catch (e: IOException) {
-            }
-        }
-    }
-
-    fun workerStop(id: String, kind: String = "worker", onFail: () -> Unit = {}) {
-        viewModelScope.launch {
-            try {
-                api.post("api/${kind}s/$id/stop")
-                if (kind == "session") page?.takeIf { it.kind == "session" && it.id == id }?.poke?.trySend(Unit)
-            } catch (e: HttpError) {
-                snack = runCatching { JSONObject(e.body).optString("error") }.getOrNull()?.ifEmpty { null } ?: errorOf(e)
-                onFail()
-            } catch (e: IOException) {
-                snack = errorOf(e)
-                onFail()
-            }
-        }
-    }
+    fun workerSettle(id: String) = launchIo { api.post("api/workers/$id/settle") }
 
     /** The Change sheet: a new effort, model or permission mode for a shikigami; null when it took. */
     suspend fun workerTune(pg: Page, body: JSONObject): String? = try {
         pg.row = pg.row.merged(api.post("api/workers/${pg.id}/tune", body))
-        pg.dirty = true
+        markPageDirty(pg)
         loadMetrics(pg)
         null
     } catch (e: HttpError) {
         // The server says why as {"error": ...}; the page shows that line too.
         runCatching { JSONObject(e.body).optString("error") }.getOrNull()?.ifEmpty { null }
             ?: e.body.trim().take(200).ifEmpty { "The server said no (${e.code})" }
-    } catch (e: IOException) {
+    } catch (_: IOException) {
         "The server didn't answer"
     }
 
@@ -1854,10 +980,8 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     suspend fun workerLaptop(id: String): String? = try {
         api.post("api/workers/$id/laptop")
         null
-    } catch (e: HttpError) {
-        try { JSONObject(e.body).optString("error") } catch (x: JSONException) { "" }.ifEmpty { "The server said no (${e.code})" }
     } catch (e: IOException) {
-        "The server didn't answer"
+        errorOf(e)
     }
 
     /** Take over (a shikigami goes on as the user's own session) or Hand off (a session becomes a shikigami once its chat card is approved). */
@@ -1870,8 +994,6 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     closePage()
                     snack = "${pg.row.str("name")} is yours, on the server"
                 } else snack = "Allow it in Chat to hand it off"
-            } catch (e: HttpError) {
-                snack = try { JSONObject(e.body).optString("error") } catch (x: JSONException) { "" }.ifEmpty { errorOf(e) }
             } catch (e: IOException) {
                 snack = errorOf(e)
             }
@@ -1880,129 +1002,28 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     // ---------- usage ----------
 
-    fun refreshCost() {
-        val now = System.currentTimeMillis()
-        if (now - costFetched < 15_000) return
-        costFetched = now
-        viewModelScope.launch {
-            coroutineScope {
-                val uJob = async { runCatching { api.get("api/usage") }.getOrNull() }
-                val cJob = async { runCatching { api.get("api/cost") }.getOrNull() }
-                val tJob = async { runCatching { api.get("api/usage/today") }.getOrNull() }
-                uJob.await()?.let { if (it.optString("type") == "usage") usage = it }
-                cJob.await()?.let { if (it.has("all")) cost = it }
-                tJob.await()?.let { if (it.optString("type") == "usage_today") usageToday = it }
-            }
+    fun refreshCost() = throttledCost {
+        coroutineScope {
+            val uJob = async { runCatching { api.get("api/usage") }.getOrNull() }
+            val cJob = async { runCatching { api.get("api/cost") }.getOrNull() }
+            val tJob = async { runCatching { api.get("api/usage/today") }.getOrNull() }
+            uJob.await()?.let { if (it.optString("type") == "usage") usage = it }
+            cJob.await()?.let { if (it.has("all")) cost = it }
+            tJob.await()?.let { if (it.optString("type") == "usage_today") usageToday = it }
         }
     }
 
-    fun pickHarness(key: String) {
-        usageHarness = key
-        prefs.usageHarness = key
-    }
+    fun pickHarness(key: String) { usageHarness = key; prefs.usageHarness = key }
 
     // ---------- actions ----------
 
-    fun edit(text: String) {
-        draft = text
-        draftSave?.cancel()
-        if (text.isEmpty()) {
-            draftSave = null
-            prefs.draft = ""
-            return
-        }
-        draftSave = viewModelScope.launch {
-            delay(500)
-            prefs.draft = draft
-        }
-    }
-
-    private fun flushDraft() {
-        draftSave?.cancel()
-        draftSave = null
-        prefs.draft = draft
-    }
-
-    private fun checkVoice() {
-        viewModelScope.launch {
-            try {
-                voiceOn = api.get("api/voice").optBoolean("enabled")
-                voiceCheckedAt = System.currentTimeMillis()
-            } catch (e: IOException) {
-            } catch (e: JSONException) {
-                voiceOn = false
-            }
-        }
-    }
-
     /** The talk button: a hands-free call with the voice partner (docs/voice.md), which goes on in [CallService]. */
-    fun startCall() {
-        CallService.start(getApplication(), api, voiceSpeed)
-    }
+    fun startCall() = CallService.start(getApplication(), api, voiceSpeed)
 
-    /** The call bar's speed button: the next speed, for the partner's next words and the calls after. */
-    fun nextSpeed() {
-        val v = Voice.nextSpeed(voiceSpeed)
-        prefs.voiceSpeed = v
-        voiceSpeed = v
-        CallService.call?.changeSpeed(v)
-    }
-
-    private fun checkAsr() {
-        viewModelScope.launch {
-            try {
-                asrOn = api.get("api/asr").optBoolean("enabled")
-                asrCheckedAt = System.currentTimeMillis()
-            } catch (e: IOException) {
-            } catch (e: JSONException) {
-                asrOn = false
-            }
-        }
-    }
-
-    /** What the server needs besides the audio: where the user is and what is in the draft (docs/asr.md). */
-    fun asrHint(chat: String, text: String): JSONObject =
-        JSONObject().put("client", "phone").put("chat", chat).put("screen", if (page != null) "agents" else tab).put("draft", text.takeLast(2000))
-
-    fun send() {
-        val text = draft.trim()
-        val sending = attachments
-        if (text.isEmpty() && sending.isEmpty()) return
-        if (!online) {
-            snack = "Offline. Your message stays here."
-            return
-        }
-        dictation.sent("chat", text)
-        edit("")
+    fun send() = sendChat(attachments, replyTo) {
         attachments = emptyList()
-        val reply = replyTo
         replyTo = null
         if (lane != "c") lane = "c"
-        deliver(Pending(java.util.UUID.randomUUID().toString().take(12), text, sending, reply))
-    }
-
-    fun retry(p: Pending) {
-        pending.remove(p)
-        // A file whose upload failed is gone; the rest go again.
-        deliver(Pending(p.cid + "r", p.text, p.sending.filter { it !is Attachment.Doc || it.id != null }, p.reply))
-    }
-
-    private fun deliver(p: Pending) {
-        pending.add(p)
-        sent++
-        viewModelScope.launch {
-            val docs = p.sending.filterIsInstance<Attachment.Doc>()
-            try {
-                docs.forEach { it.job?.join() }
-                if (docs.any { it.id == null }) throw IOException("upload failed")
-                val imgs = JSONArray()
-                p.sending.filterIsInstance<Attachment.Photo>().forEach { imgs.put(JSONObject().put("data", it.data)) }
-                api.post("api/send", JSONObject().put("text", p.text).put("cid", p.cid).put("images", imgs)
-                    .put("files", JSONArray(docs.map { it.id })).apply { p.reply?.let { put("reply", it.id) } })
-            } catch (e: IOException) {
-                if (p in pending) p.failed = true
-            }
-        }
     }
 
     fun interrupt(onFail: () -> Unit = {}) {
@@ -2012,25 +1033,6 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             } catch (e: IOException) {
                 snack = errorOf(e)
                 onFail()
-            }
-        }
-    }
-
-    /** Answers a card; a permission card also names its option, and a deny can carry a note for the agent. */
-    fun decide(aid: String, approve: Boolean, option: String? = null, note: String? = null, landed: (Boolean) -> Unit = {}, onFail: () -> Unit) {
-        viewModelScope.launch {
-            try {
-                api.post("api/approvals/$aid", JSONObject().put("decision", if (approve) "approve" else "deny")
-                    .apply { option?.let { put("option", it) }; if (!note.isNullOrEmpty()) put("note", note) })
-                landed(true)
-            } catch (e: IOException) {
-                // 409: answered elsewhere, the event stream settles the card.
-                if (e is HttpError && e.code == 409) return@launch
-                landed(false)
-                onFail()
-                undo = { decide(aid, approve, option, note, landed, onFail) }
-                snackAction = "Retry"
-                snack = "Couldn't send your answer"
             }
         }
     }
@@ -2493,7 +1495,6 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     }
 
     companion object {
-        val OPEN = JSONObject()
         const val GRACE = 8000L
         const val LOCK_AFTER = 5 * 60_000L
         const val MAX_SIDE = 1568
