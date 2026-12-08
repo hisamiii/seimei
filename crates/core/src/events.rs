@@ -18,7 +18,7 @@ pub type Event = Arc<Value>;
 /// Events the dispatcher's own turn produces: they go where the turn goes.
 const TURN: [&str; 6] = ["assistant", "update", "tool", "tool_result", "image", "file"];
 /// A stalled client loses its stream past this many queued events; it reconnects and replays from its last id.
-const QUEUE: usize = 256;
+const QUEUE: usize = 1024;
 /// Recent events kept parsed in memory per log; older history is read from disk on demand.
 pub const CACHE: usize = 64;
 /// Byte cap for cached events per log so oversized tool outputs do not pin megabytes in RAM.

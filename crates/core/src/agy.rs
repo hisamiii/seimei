@@ -34,7 +34,7 @@ const USER_CHARS: usize = 16000;
 const THOUGHT_CHARS: usize = 30000;
 const ASSISTANT_CHARS: usize = 40000;
 /// Tail read from a transcript for peeks and pages.
-const TAIL: u64 = 4 << 20;
+const TAIL: u64 = 16 << 20;
 /// Tail read from a transcript for list rows and briefs.
 const BRIEF_TAIL: u64 = 512 << 10;
 /// Maximum timeline events returned per session page response (matching `sessions::timeline` and client `PAGE_KEEP`).

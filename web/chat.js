@@ -1354,35 +1354,51 @@ export function onDelta(text, lane) {
 const MAX_DOM = 600;
 const TRIM_TO = 450;
 
-function trimLiveDom() {
-  const big = thread.childElementCount > MAX_DOM ? thread : traj.childElementCount > MAX_DOM ? traj : null;
-  if (!big) return;
-  const kids = big.children;
+function trimLane(box) {
+  if (box.childElementCount <= MAX_DOM) return false;
+  const kids = box.children;
   let cutId = 0;
   for (let i = Math.max(0, kids.length - TRIM_TO); i < kids.length; i++) {
     const id = Number(kids[i].dataset.id);
     if (id > 0) { cutId = id; break; }
   }
-  if (!cutId) return;
+  if (!cutId) return false;
+  let removed = false;
+  let cur = box.firstElementChild;
+  while (cur) {
+    const next = cur.nextElementSibling;
+    const id = Number(cur.dataset.id);
+    if (id >= cutId) break;
+    const keep = cur.classList.contains('older') || cur.classList.contains('empty')
+      || cur.classList.contains('traj-empty') || cur.classList.contains('live')
+      || cur.classList.contains('asking')
+      || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
+    if (!keep) {
+      cur.querySelectorAll('.rbody, .body').forEach((b) => clipWatch.unobserve(b));
+      cur.remove();
+      removed = true;
+    }
+    cur = next;
+  }
+  return removed;
+}
+
+function trimLiveDom() {
+  const trimmed = trimLane(thread) | trimLane(traj);
+  if (!trimmed) return;
+  // Clamp firstId to the oldest kept DOM element across both lanes so loadOlder never duplicates kept cards or messages.
+  let minId = Infinity;
   for (const box of [thread, traj]) {
-    let cur = box.firstElementChild;
-    while (cur) {
-      const next = cur.nextElementSibling;
+    for (let cur = box.firstElementChild; cur; cur = cur.nextElementSibling) {
       const id = Number(cur.dataset.id);
-      if (id >= cutId) break;
-      const keep = cur.classList.contains('older') || cur.classList.contains('empty')
-        || cur.classList.contains('traj-empty') || cur.classList.contains('live')
-        || cur.classList.contains('asking')
-        || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
-      if (!keep) {
-        cur.querySelectorAll('.rbody, .body').forEach((b) => clipWatch.unobserve(b));
-        cur.remove();
+      if (id > 0) {
+        if (id < minId) minId = id;
+        break;
       }
-      cur = next;
     }
   }
-  if (!firstId || cutId > firstId) firstId = cutId;
-  older.hidden = olderT.hidden = firstId <= 1;
+  if (Number.isFinite(minId) && (!firstId || minId > firstId)) firstId = minId;
+  older.hidden = olderT.hidden = !firstId || firstId <= 1;
 }
 
 // A logged event: draw it, keep the streaming reply last, and follow the bottom.
