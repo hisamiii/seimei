@@ -46,7 +46,8 @@ fn votes(inp: &Value) -> Vec<String> {
 
 /// Whole transcript rows (user, assistant and prompts queued while the agent worked; no sidechains or compaction summaries) from byte start on (a start mid-line skips to the next line), and where they end.
 pub(crate) fn rows_from(path: &Path, start: u64) -> (Vec<Value>, u64) {
-    let (lines, end) = lines_from(path, start);
+    let Ok(data) = read_from(path, start) else { return (vec![], start) };
+    let (lines, end) = parse_lines(&data, start, false);
     (lines.into_iter().map(|(_, r)| r).filter(kept).collect(), end)
 }
 
@@ -81,12 +82,6 @@ fn parse_lines(data: &[u8], start: u64, want_api: bool) -> (Vec<(u64, Value)>, u
         }
     }
     (out, start + end as u64)
-}
-
-/// Every parsed line from byte start on, with its offset, and where they end.
-fn lines_from(path: &Path, start: u64) -> (Vec<(u64, Value)>, u64) {
-    let Ok(data) = read_from(path, start) else { return (vec![], start) };
-    parse_lines(&data, start, false)
 }
 
 fn kept(r: &Value) -> bool {
@@ -394,41 +389,39 @@ pub fn brief(path: &Path) -> std::io::Result<Value> {
             None
         }
     };
-    let mut state = if let Some(mut s) = prev {
-        let (rows, end) = rows_since(path, s.end, now());
-        s.apply(rows);
-        s.mtime = mtime;
-        s.len = len;
-        s.end = end;
-        s.at = now();
-        s.used = Instant::now();
-        s.out = s.build();
-        s
-    } else {
-        let mut s = BriefState {
-            mtime,
-            len,
-            end: 0,
-            at: now(),
-            used: Instant::now(),
-            votes: vec![],
-            last: String::new(),
-            used_tokens: 0,
-            model: Value::from(""),
-            effort: Value::Null,
-            pending: vec![],
-            seen_blobs: HashSet::new(),
-            out: Value::Null,
-        };
-        let (rows, end) = rows_since(path, len.saturating_sub(TAIL), now());
-        s.end = end;
-        s.apply(rows);
-        s.out = s.build();
-        s
+    let (mut state, start) = match prev {
+        Some(s) => {
+            let start = s.end;
+            (s, start)
+        }
+        None => (
+            BriefState {
+                mtime,
+                len,
+                end: 0,
+                at: 0.0,
+                used: Instant::now(),
+                votes: vec![],
+                last: String::new(),
+                used_tokens: 0,
+                model: Value::from(""),
+                effort: Value::Null,
+                pending: vec![],
+                seen_blobs: HashSet::new(),
+                out: Value::Null,
+            },
+            len.saturating_sub(TAIL),
+        ),
     };
-    let out = state.out.clone();
+    let (rows, end) = rows_since(path, start, now());
+    state.apply(rows);
+    state.mtime = mtime;
+    state.len = len;
+    state.end = end;
     state.at = now();
     state.used = Instant::now();
+    state.out = state.build();
+    let out = state.out.clone();
     let mut cache = BRIEFS.lock().unwrap();
     if cache.len() >= 64 {
         cache.clear();

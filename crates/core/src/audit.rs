@@ -51,7 +51,6 @@ fn brief(inp: &Value) -> String {
         end -= 1;
     }
     w.buf.truncate(end);
-    // SAFETY: truncated at a valid UTF-8 boundary above.
     let text = String::from_utf8(w.buf).unwrap_or_default();
     if !w.truncated && text.chars().count() <= 1500 {
         text
@@ -98,12 +97,14 @@ impl Audit {
     fn write(&self, mut rec: Value) {
         rec["t"] = json!((crate::util::now() * 1000.0).round() / 1000.0);
         let mut g = self.writer.lock().unwrap();
-        if g.file.is_some() && g.len > AUDIT_ROTATE {
+        let over = if g.file.is_some() {
+            g.len > AUDIT_ROTATE
+        } else {
+            std::fs::metadata(&self.path).is_ok_and(|m| m.len() > AUDIT_ROTATE)
+        };
+        if over {
             g.file = None;
             g.len = 0;
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let _ = std::fs::rename(&self.path, self.path.with_file_name(format!("audit-{stamp}.jsonl")));
-        } else if g.file.is_none() && std::fs::metadata(&self.path).is_ok_and(|m| m.len() > AUDIT_ROTATE) {
             let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let _ = std::fs::rename(&self.path, self.path.with_file_name(format!("audit-{stamp}.jsonl")));
         }
@@ -174,7 +175,6 @@ impl Audit {
 /// Recent tool calls from the audit log, newest first, each marked when it failed.
 /// Streams backwards in chunks from EOF within a 2 MiB window and stops as soon as `limit` calls are collected.
 pub fn tail(path: &Path, limit: usize) -> Vec<Value> {
-    use std::io::{Read, Seek, SeekFrom};
     if limit == 0 {
         return vec![];
     }
@@ -184,22 +184,13 @@ pub fn tail(path: &Path, limit: usize) -> Vec<Value> {
         return vec![];
     }
     const WINDOW: u64 = 2 << 20;
-    const CHUNK: u64 = 64 * 1024;
     let floor = len.saturating_sub(WINDOW);
-    let mut end = len;
-    let mut carry: Vec<u8> = Vec::new();
-    let mut chunk: Vec<u8> = Vec::new();
     let mut out: Vec<Value> = Vec::with_capacity(limit.min(512));
     let mut failed: HashSet<String> = HashSet::new();
-
-    let mut visit = |line: &[u8]| -> bool {
-        let trimmed = line.trim_ascii();
-        if trimmed.is_empty() {
-            return true;
-        }
-        let is_failed = memchr::memmem::find(trimmed, b"\"failed\"").is_some();
-        let is_call = memchr::memmem::find(trimmed, b"\"call\"").is_some();
-        if !is_failed && !is_call {
+    let _ = crate::events::visit_lines_rev(&mut file, floor, len, |trimmed| {
+        if memchr::memmem::find(trimmed, b"\"failed\"").is_none()
+            && memchr::memmem::find(trimmed, b"\"call\"").is_none()
+        {
             return true;
         }
         let Ok(mut r) = serde_json::from_slice::<Value>(trimmed) else { return true };
@@ -219,48 +210,6 @@ pub fn tail(path: &Path, limit: usize) -> Vec<Value> {
             _ => {}
         }
         true
-    };
-
-    while end > floor {
-        let start = end.saturating_sub(CHUNK).max(floor);
-        let take = (end - start) as usize;
-        chunk.resize(take, 0);
-        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut chunk).is_err() {
-            break;
-        }
-        end = start;
-        let mut slice = &chunk[..];
-        if !carry.is_empty() {
-            if let Some(nl) = memchr::memrchr(b'\n', slice) {
-                let mut combined = Vec::with_capacity((slice.len() - (nl + 1)) + carry.len());
-                combined.extend_from_slice(&slice[nl + 1..]);
-                combined.extend_from_slice(&carry);
-                carry.clear();
-                if !visit(&combined) {
-                    return out;
-                }
-                slice = &slice[..nl];
-            } else {
-                let mut next = Vec::with_capacity(slice.len() + carry.len());
-                next.extend_from_slice(slice);
-                next.extend_from_slice(&carry);
-                carry = next;
-                continue;
-            }
-        }
-        while let Some(nl) = memchr::memrchr(b'\n', slice) {
-            if !visit(&slice[nl + 1..]) {
-                return out;
-            }
-            slice = &slice[..nl];
-        }
-        if !slice.is_empty() {
-            carry.extend_from_slice(slice);
-        }
-    }
-    // Only process the leading carry at offset 0; at floor > 0 it is a cut mid-line.
-    if floor == 0 && !carry.is_empty() {
-        visit(&carry);
-    }
+    });
     out
 }

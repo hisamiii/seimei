@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use chrono::{Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::util::now;
+use crate::util::{now, parse_rfc3339, write_json_compact};
 
 pub use crate::workers::harness::{PRICES, PRICES_CHECKED};
 use crate::workers::harness::{FAST, LONG};
@@ -490,9 +490,20 @@ fn record_turn(
 
 /// Fold one session's chronological turns at or after `start` into `out`, using the turn before `start` as baseline.
 pub fn fold_turns_since(turns: &[CacheTurn], start: f64, explicit_ttl: bool, out: &mut CacheAgg) {
+    fold_turns_with_prev(None, turns, start, explicit_ttl, out);
+}
+
+/// Fold chronological turns at or after `start` into `out`, seeded with an optional preceding turn.
+pub(crate) fn fold_turns_with_prev(
+    seed: Option<&CacheTurn>,
+    turns: &[CacheTurn],
+    start: f64,
+    explicit_ttl: bool,
+    out: &mut CacheAgg,
+) {
     let mut prev: Option<&CacheTurn> = None;
     let mut prior_totals: VecDeque<u64> = VecDeque::new();
-    for cur in turns {
+    for cur in seed.into_iter().chain(turns.iter()) {
         if cur.input == 0 && cur.cache_read == 0 && cur.cache_write == 0 && cur.output == 0 {
             continue;
         }
@@ -771,28 +782,7 @@ struct CacheFileRef<'a> {
 }
 
 fn save_cache(path: &Path, files: &HashMap<PathBuf, FileEntry>) -> bool {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let cache = CacheFileRef { version: CACHE_VERSION, files };
-    let wrote = (|| -> std::io::Result<()> {
-        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
-        serde_json::to_writer(&mut w, &cache).map_err(std::io::Error::other)?;
-        w.flush()?;
-        let f = w.into_inner().map_err(|e| e.into_error())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if wrote.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    true
+    write_json_compact(path, &CacheFileRef { version: CACHE_VERSION, files }).is_ok()
 }
 
 struct Message {
@@ -1146,22 +1136,13 @@ impl Cost {
         }
         for m in s.messages.values() {
             let (usd, key) = cost(&m.model, &m.tokens);
+            let mut single = Spend::default();
+            single.add(usd, &m.tokens);
+            let model_key = key.unwrap_or(&m.model);
             for (i, (_, start)) in periods.iter().enumerate() {
-                if m.t < *start {
-                    continue;
+                if m.t >= *start {
+                    add_spend(&mut out[i], model_key, &single);
                 }
-                let p = &mut out[i];
-                p.0 += usd;
-                p.1 += 1;
-                let row = p.2.entry(key.unwrap_or(&m.model).to_string()).or_insert_with(
-                    || json!({"usd": 0.0, "messages": 0, "input": 0, "cache_write": 0, "cache_read": 0, "output": 0}),
-                );
-                row["usd"] = json!(row["usd"].as_f64().unwrap_or(0.0) + usd);
-                bump(row, "messages", 1);
-                bump(row, "input", m.tokens.input);
-                bump(row, "output", m.tokens.output);
-                bump(row, "cache_read", m.tokens.cache_read);
-                bump(row, "cache_write", m.tokens.cache_write);
             }
         }
         let round = |x: f64| (x * 100.0).round() / 100.0;
@@ -1422,11 +1403,7 @@ impl Scan {
         let Ok(d) = serde_json::from_slice::<Value>(line) else { return None };
         let sid = d["sessionId"].as_str().unwrap_or(stem);
         if d["type"] == "system" && d["subtype"] == "compact_boundary" {
-            let t = d["timestamp"]
-                .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.timestamp_millis() as f64 / 1000.0)
-                .unwrap_or(0.0);
+            let t = d["timestamp"].as_str().and_then(parse_rfc3339).unwrap_or(0.0);
             if t > 0.0 {
                 compacts.entry(sid.to_string()).or_default().push(t);
             }
@@ -1451,11 +1428,7 @@ impl Scan {
             return None;
         }
         let tokens = Tokens::from_json(u);
-        let t = d["timestamp"]
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.timestamp_millis() as f64 / 1000.0)
-            .unwrap_or(0.0);
+        let t = d["timestamp"].as_str().and_then(parse_rfc3339).unwrap_or(0.0);
         if let Some(cwd) = d["cwd"].as_str().filter(|c| !c.is_empty()) {
             folders.entry(sid.to_string()).or_insert_with(|| cwd.to_string());
         }
@@ -1491,6 +1464,7 @@ impl Scan {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
 
     fn ts(secs: f64) -> String {
         chrono::DateTime::from_timestamp(secs as i64, 0).unwrap().to_rfc3339()

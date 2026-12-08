@@ -356,7 +356,7 @@ impl Harness for Session {
 }
 
 /// Token use as the default harness counts it per model: cache reads apart from input.
-fn model_usage(u: &Value, model: &str) -> Value {
+pub(crate) fn model_usage(u: &Value, model: &str) -> Value {
     let t = if u["total"].is_object() { &u["total"] } else { u };
     let n = |k: &str| t[k].as_i64().unwrap_or(0);
     let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);

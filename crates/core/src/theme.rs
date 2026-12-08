@@ -82,10 +82,11 @@ impl Side {
     }
 
     fn css_vars(&self) -> String {
+        use std::fmt::Write;
         let mut out = String::new();
         for k in TOKENS {
             if let Some(v) = self.tokens.get(k) {
-                out.push_str(&format!("--{k}:{v};"));
+                let _ = write!(out, "--{k}:{v};");
             }
         }
         out
@@ -134,17 +135,12 @@ pub fn normalize_hex(raw: &str) -> Option<String> {
     }
     match hex.len() {
         3 => {
-            let b = hex.as_bytes();
-            let expand = |c: u8| {
-                let lo = (c as char).to_ascii_lowercase();
-                [lo, lo]
-            };
             let mut out = String::with_capacity(7);
             out.push('#');
-            for &ch in b {
-                let pair = expand(ch);
-                out.push(pair[0]);
-                out.push(pair[1]);
+            for b in hex.bytes() {
+                let c = (b as char).to_ascii_lowercase();
+                out.push(c);
+                out.push(c);
             }
             Some(out)
         }
@@ -203,47 +199,54 @@ fn load_builtin_side(preset: &str, dark: bool, named_accent: Option<&str>) -> Si
     }
     if preset == "oled" {
         let surface = if dark { "#000000" } else { "#ffffff" };
-        let set = |m: &mut BTreeMap<String, String>, k: &str, v: &str| {
-            m.insert(k.into(), v.into());
-        };
-        if dark {
-            set(&mut tokens, "surface", surface);
-            set(&mut tokens, "surface-low", surface);
-            set(&mut tokens, "surface-lowest", "#0d0d12");
-            set(&mut tokens, "container", "#14141a");
-            set(&mut tokens, "container-high", "#1d1d25");
-            set(&mut tokens, "container-highest", "#272732");
-            let pc = mix(&tokens["primary-container"], surface, 0.75);
-            let tint = mix(&tokens["primary"], surface, 0.08);
-            let wc = mix(&tokens["warn"], surface, 0.18);
-            let oc = mix(&tokens["ok"], surface, 0.18);
-            let ec = mix(&tokens["error"], surface, 0.20);
-            tokens.insert("primary-container".into(), pc);
-            tokens.insert("tint".into(), tint);
-            set(&mut tokens, "tonal", "#20202b");
-            set(&mut tokens, "on-tonal", "#e4e6f5");
-            set(&mut tokens, "text", "#f0f2fa");
-            set(&mut tokens, "text-2", "#c2c6d8");
-            set(&mut tokens, "text-3", "#8e93a8");
-            set(&mut tokens, "outline", "#525568");
-            tokens.insert("warn-container".into(), wc);
-            tokens.insert("ok-container".into(), oc);
-            tokens.insert("error-container".into(), ec);
+        let fixed: &[(&str, &str)] = if dark {
+            &[
+                ("surface", surface),
+                ("surface-low", surface),
+                ("surface-lowest", "#0d0d12"),
+                ("container", "#14141a"),
+                ("container-high", "#1d1d25"),
+                ("container-highest", "#272732"),
+                ("tonal", "#20202b"),
+                ("on-tonal", "#e4e6f5"),
+                ("text", "#f0f2fa"),
+                ("text-2", "#c2c6d8"),
+                ("text-3", "#8e93a8"),
+                ("outline", "#525568"),
+            ]
         } else {
-            set(&mut tokens, "surface", surface);
-            set(&mut tokens, "surface-low", "#f6f6fa");
-            set(&mut tokens, "surface-lowest", "#eeeef4");
-            set(&mut tokens, "container", "#f2f2f7");
-            set(&mut tokens, "container-high", "#e8e8f0");
-            set(&mut tokens, "container-highest", "#dcdce6");
+            &[
+                ("surface", surface),
+                ("surface-low", "#f6f6fa"),
+                ("surface-lowest", "#eeeef4"),
+                ("container", "#f2f2f7"),
+                ("container-high", "#e8e8f0"),
+                ("container-highest", "#dcdce6"),
+                ("tonal", "#e2e4f0"),
+                ("on-tonal", "#3a3d52"),
+                ("text", "#1c1d24"),
+                ("text-2", "#45475a"),
+                ("text-3", "#66697d"),
+                ("outline", "#8a8d9e"),
+            ]
+        };
+        for &(k, v) in fixed {
+            tokens.insert(k.into(), v.into());
+        }
+        if dark {
+            for (dst, src, weight) in [
+                ("primary-container", "primary-container", 0.75),
+                ("tint", "primary", 0.08),
+                ("warn-container", "warn", 0.18),
+                ("ok-container", "ok", 0.18),
+                ("error-container", "error", 0.20),
+            ] {
+                let mixed = mix(&tokens[src], surface, weight);
+                tokens.insert(dst.into(), mixed);
+            }
+        } else {
             let tint = mix(&tokens["primary"], surface, 0.07);
             tokens.insert("tint".into(), tint);
-            set(&mut tokens, "tonal", "#e2e4f0");
-            set(&mut tokens, "on-tonal", "#3a3d52");
-            set(&mut tokens, "text", "#1c1d24");
-            set(&mut tokens, "text-2", "#45475a");
-            set(&mut tokens, "text-3", "#66697d");
-            set(&mut tokens, "outline", "#8a8d9e");
         }
     }
     let tints = side
@@ -506,22 +509,16 @@ impl Config {
         }
 
         let custom_name = normalize_name(t.get("name").and_then(|v| v.as_str()), "Custom");
-        let dark_over = match t.get("dark") {
-            Some(toml::Value::Table(sub)) => parse_side_overrides("theme.dark", sub),
+        let parse_side = |key: &str, section: &str| match t.get(key) {
+            Some(toml::Value::Table(sub)) => parse_side_overrides(section, sub),
             Some(_) => {
-                eprintln!("WARNING seimei.theme: [theme.dark] must be a table; ignored");
+                eprintln!("WARNING seimei.theme: [{section}] must be a table; ignored");
                 SideOverrides::default()
             }
             None => SideOverrides::default(),
         };
-        let light_over = match t.get("light") {
-            Some(toml::Value::Table(sub)) => parse_side_overrides("theme.light", sub),
-            Some(_) => {
-                eprintln!("WARNING seimei.theme: [theme.light] must be a table; ignored");
-                SideOverrides::default()
-            }
-            None => SideOverrides::default(),
-        };
+        let dark_over = parse_side("dark", "theme.dark");
+        let light_over = parse_side("light", "theme.light");
 
         let has_custom = hex_primary.is_some() || !dark_over.is_empty() || !light_over.is_empty();
         if has_custom {
@@ -545,24 +542,22 @@ impl Config {
             && self.custom.is_none()
     }
 
-    /// JSON payload exposed in `/api/hello`, `/api/auth/me` and `/api/history`; None when `[theme]` is unconfigured.
-    pub fn api_json(&self) -> Option<Value> {
+    fn base_json(&self) -> Option<Map<String, Value>> {
         if self.is_empty() {
             return None;
         }
         let mut obj = Map::new();
-        if let Some(p) = &self.preset {
-            obj.insert("preset".into(), json!(p));
+        for (k, v) in [("preset", &self.preset), ("mode", &self.mode), ("accent", &self.accent), ("seed", &self.seed)] {
+            if let Some(v) = v {
+                obj.insert(k.into(), json!(v));
+            }
         }
-        if let Some(m) = &self.mode {
-            obj.insert("mode".into(), json!(m));
-        }
-        if let Some(a) = &self.accent {
-            obj.insert("accent".into(), json!(a));
-        }
-        if let Some(s) = &self.seed {
-            obj.insert("seed".into(), json!(s));
-        }
+        Some(obj)
+    }
+
+    /// JSON payload exposed in `/api/hello`, `/api/auth/me` and `/api/history`; None when `[theme]` is unconfigured.
+    pub fn api_json(&self) -> Option<Value> {
+        let mut obj = self.base_json()?;
         if let Some(c) = &self.custom {
             obj.insert("custom".into(), c.to_json());
         }
@@ -571,22 +566,7 @@ impl Config {
 
     /// Compact JSON for `<meta name="seimei-theme">`; points the web page at `themes/custom.json` instead of inlining all tokens.
     pub fn web_meta_json(&self) -> Option<String> {
-        if self.is_empty() {
-            return None;
-        }
-        let mut obj = Map::new();
-        if let Some(p) = &self.preset {
-            obj.insert("preset".into(), json!(p));
-        }
-        if let Some(m) = &self.mode {
-            obj.insert("mode".into(), json!(m));
-        }
-        if let Some(a) = &self.accent {
-            obj.insert("accent".into(), json!(a));
-        }
-        if let Some(s) = &self.seed {
-            obj.insert("seed".into(), json!(s));
-        }
+        let mut obj = self.base_json()?;
         if self.custom.is_some() {
             obj.insert("custom".into(), json!(true));
         }

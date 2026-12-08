@@ -563,10 +563,7 @@ impl Usage {
         let seen = d["seen"].as_object_mut().expect("seen is an object");
         let base = seen.shift_remove(session).or(fresh.then(|| json!({})));
         seen.insert(session.into(), Value::Object(totals.clone()));
-        while seen.len() > 300 {
-            let Some(first) = seen.keys().next().cloned() else { break };
-            seen.shift_remove(&first);
-        }
+        cap_map(seen, 300);
         let Some(base) = base else {
             save_json(&self.path, &*d);
             return;
@@ -625,10 +622,7 @@ impl Usage {
             return;
         }
         cache.insert(session.into(), val);
-        while cache.len() > 300 {
-            let Some(first) = cache.keys().next().cloned() else { break };
-            cache.shift_remove(&first);
-        }
+        cap_map(cache, 300);
         save_json(&self.path, &*d);
     }
 
@@ -662,10 +656,7 @@ impl Usage {
             let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
             cache.shift_remove(session);
             cache.insert(session.into(), val);
-            while cache.len() > 300 {
-                let Some(first) = cache.keys().next().cloned() else { break };
-                cache.shift_remove(&first);
-            }
+            cap_map(cache, 300);
             save_json(&self.path, &*d);
         }
         notices
@@ -817,27 +808,26 @@ impl Usage {
 
         // Enriched per-harness day and week session lists.
         let mut by_harness = Map::new();
+        let harness_window = |key: &str, week_start: f64, has_wk: bool, day_list: Vec<Value>, week_list: Vec<Value>| {
+            json!({
+                "title": harness_title(key),
+                "day_start": day,
+                "week_start": week_start,
+                "has_weekly_quota": has_wk,
+                "day": day_list,
+                "week": week_list,
+            })
+        };
 
-        // 1. Antigravity
         if agy_rollup.has_data() {
             let wk_usd: f64 = agy_rollup.week_models.values().map(|s| s.usd).sum();
             let proj_full = projected_full_week(wk_usd, agy_wk_util);
-            let day_list = enrich_transcript_sessions(agy::KIND, &agy_rollup.sessions_day, agy_root, own, meta, proj_full);
-            let week_list = enrich_transcript_sessions(agy::KIND, &agy_rollup.sessions_week, agy_root, own, meta, proj_full);
-            by_harness.insert(
-                agy::KIND.into(),
-                json!({
-                    "title": harness_title(agy::KIND),
-                    "day_start": day,
-                    "week_start": agy_week,
-                    "has_weekly_quota": agy_has_wk,
-                    "day": day_list,
-                    "week": week_list,
-                }),
-            );
+            let owner_of = |s: &SessionSummary| agy_session_owner(agy_root, &s.sid, own);
+            let day_list = enrich_summary_sessions(agy::KIND, &agy_rollup.sessions_day, meta, proj_full, owner_of);
+            let week_list = enrich_summary_sessions(agy::KIND, &agy_rollup.sessions_week, meta, proj_full, owner_of);
+            by_harness.insert(agy::KIND.into(), harness_window(agy::KIND, agy_week, agy_has_wk, day_list, week_list));
         }
 
-        // 2. Built-in harness
         let builtin_week_map = cost.sessions(builtin_week, f64::INFINITY);
         if !builtin_day_map.is_empty() || !builtin_week_map.is_empty() || cost.first_ts().is_some() {
             let wk_usd: f64 = builtin_week_map.values().map(|s| s.usd).sum();
@@ -846,33 +836,19 @@ impl Usage {
             let week_list = enrich_builtin_sessions(cost, &builtin_week_map, own, meta, proj_full);
             by_harness.insert(
                 harness::KIND.into(),
-                json!({
-                    "title": harness_title(harness::KIND),
-                    "day_start": day,
-                    "week_start": builtin_week,
-                    "has_weekly_quota": builtin_has_wk,
-                    "day": day_list,
-                    "week": week_list,
-                }),
+                harness_window(harness::KIND, builtin_week, builtin_has_wk, day_list, week_list),
             );
         }
 
-        // 3. Codex
         if codex_rollup.has_data() {
             let wk_usd: f64 = codex_rollup.week_models.values().map(|s| s.usd).sum();
             let proj_full = projected_full_week(wk_usd, codex_wk_util);
-            let day_list = enrich_codex_sessions(&codex_rollup.sessions_day, own, meta, proj_full);
-            let week_list = enrich_codex_sessions(&codex_rollup.sessions_week, own, meta, proj_full);
+            let owner_of = |s: &SessionSummary| codex_session_owner(s, own);
+            let day_list = enrich_summary_sessions(CODEX_KIND, &codex_rollup.sessions_day, meta, proj_full, owner_of);
+            let week_list = enrich_summary_sessions(CODEX_KIND, &codex_rollup.sessions_week, meta, proj_full, owner_of);
             by_harness.insert(
                 CODEX_KIND.into(),
-                json!({
-                    "title": harness_title(CODEX_KIND),
-                    "day_start": day,
-                    "week_start": codex_week,
-                    "has_weekly_quota": codex_has_wk,
-                    "day": day_list,
-                    "week": week_list,
-                }),
+                harness_window(CODEX_KIND, codex_week, codex_has_wk, day_list, week_list),
             );
         }
 
@@ -930,72 +906,24 @@ impl Usage {
             );
         }
 
-        // 2. Antigravity
         let (a_week, a_has_wk, a_wk_util) = self.harness_week_window(agy::KIND, at);
         let agy_rollup = self.agy.rollup(agy_root, day, a_week);
         if agy_rollup.has_data() {
-            let day_j = HarnessRollup::period_json(&agy_rollup.day_models);
-            let week_j = HarnessRollup::period_json(&agy_rollup.week_models);
-            let all_j = HarnessRollup::period_json(&agy_rollup.all_models);
-            let wk_usd = week_j["usd"].as_f64().unwrap_or(0.0);
-            let flagged_day = flagged_agy(&agy_rollup.sessions_day, agy_root, own);
-            let flagged_week = flagged_agy(&agy_rollup.sessions_week, agy_root, own);
+            let owner_of = |s: &SessionSummary| agy_session_owner(agy_root, &s.sid, own);
             by_harness.insert(
                 agy::KIND.into(),
-                json!({
-                    "title": harness_title(agy::KIND),
-                    "day_start": day,
-                    "week_start": a_week,
-                    "has_weekly_quota": a_has_wk,
-                    "first_ts": agy_rollup.first_ts,
-                    "prices_checked": HarnessRollup::prices_checked(),
-                    "estimated": true,
-                    "weekly_utilization": a_wk_util,
-                    "yield": yield_json(wk_usd, a_wk_util),
-                    "day": day_j,
-                    "week": week_j,
-                    "all": all_j,
-                    "cache": {
-                        "ttl_kind": "lru",
-                        "day": agy_rollup.cache_day.to_json(false, flagged_day),
-                        "week": agy_rollup.cache_week.to_json(false, flagged_week),
-                    },
-                }),
+                rollup_cost_json(agy::KIND, day, a_week, a_has_wk, a_wk_util, &agy_rollup, owner_of),
             );
         }
 
-        // 3. Codex
         if !codex_root.as_os_str().is_empty() {
             let (c_week, c_has_wk, c_wk_util) = self.harness_week_window(CODEX_KIND, at);
             let codex_rollup = self.codex.lock().unwrap().rollup(codex_root, day, c_week);
             if codex_rollup.has_data() {
-                let day_j = HarnessRollup::period_json(&codex_rollup.day_models);
-                let week_j = HarnessRollup::period_json(&codex_rollup.week_models);
-                let all_j = HarnessRollup::period_json(&codex_rollup.all_models);
-                let wk_usd = week_j["usd"].as_f64().unwrap_or(0.0);
-                let flagged_day = flagged_codex(&codex_rollup.sessions_day, own);
-                let flagged_week = flagged_codex(&codex_rollup.sessions_week, own);
+                let owner_of = |s: &SessionSummary| codex_session_owner(s, own);
                 by_harness.insert(
                     CODEX_KIND.into(),
-                    json!({
-                        "title": harness_title(CODEX_KIND),
-                        "day_start": day,
-                        "week_start": c_week,
-                        "has_weekly_quota": c_has_wk,
-                        "first_ts": codex_rollup.first_ts,
-                        "prices_checked": HarnessRollup::prices_checked(),
-                        "estimated": true,
-                        "weekly_utilization": c_wk_util,
-                        "yield": yield_json(wk_usd, c_wk_util),
-                        "day": day_j,
-                        "week": week_j,
-                        "all": all_j,
-                        "cache": {
-                            "ttl_kind": "lru",
-                            "day": codex_rollup.cache_day.to_json(false, flagged_day),
-                            "week": codex_rollup.cache_week.to_json(false, flagged_week),
-                        },
-                    }),
+                    rollup_cost_json(CODEX_KIND, day, c_week, c_has_wk, c_wk_util, &codex_rollup, owner_of),
                 );
             }
         }
@@ -1250,17 +1178,62 @@ fn cache_hit_pct(s: &Spend) -> f64 {
     ((s.cache_read as f64 / total_in as f64) * 1000.0).round() / 10.0
 }
 
-#[allow(clippy::too_many_arguments)]
+fn cap_map(map: &mut Map<String, Value>, max: usize) {
+    while map.len() > max {
+        let Some(first) = map.keys().next().cloned() else { break };
+        map.shift_remove(&first);
+    }
+}
+
+fn rollup_cost_json(
+    key: &str,
+    day: f64,
+    week: f64,
+    has_wk: bool,
+    wk_util: Option<f64>,
+    rollup: &HarnessRollup,
+    owner_of: impl Fn(&SessionSummary) -> (String, &'static str),
+) -> Value {
+    let day_j = HarnessRollup::period_json(&rollup.day_models);
+    let week_j = HarnessRollup::period_json(&rollup.week_models);
+    let all_j = HarnessRollup::period_json(&rollup.all_models);
+    let wk_usd = week_j["usd"].as_f64().unwrap_or(0.0);
+    let flagged_day = flagged_summaries(&rollup.sessions_day, &owner_of);
+    let flagged_week = flagged_summaries(&rollup.sessions_week, &owner_of);
+    json!({
+        "title": harness_title(key),
+        "day_start": day,
+        "week_start": week,
+        "has_weekly_quota": has_wk,
+        "first_ts": rollup.first_ts,
+        "prices_checked": HarnessRollup::prices_checked(),
+        "estimated": true,
+        "weekly_utilization": wk_util,
+        "yield": yield_json(wk_usd, wk_util),
+        "day": day_j,
+        "week": week_j,
+        "all": all_j,
+        "cache": {
+            "ttl_kind": "lru",
+            "day": rollup.cache_day.to_json(false, flagged_day),
+            "week": rollup.cache_week.to_json(false, flagged_week),
+        },
+    })
+}
+
+struct SessionFallback {
+    model: String,
+    effort: String,
+    cwd: String,
+    wall: f64,
+}
+
 fn enrich_session_json(
     harness: &str,
     sid: &str,
-    name: String,
-    who: &'static str,
+    (name, who): (String, &'static str),
     spend: &Spend,
-    model_fallback: String,
-    effort_fallback: String,
-    cwd_fallback: String,
-    wall_fallback: f64,
+    fallback: SessionFallback,
     meta: Option<&SessionMeta>,
     proj_full: Option<f64>,
 ) -> Value {
@@ -1273,11 +1246,11 @@ fn enrich_session_json(
             other => other.to_string(),
         })
         .unwrap_or_else(|| "idle".to_string());
-    let model = meta.filter(|m| !m.model.is_empty()).map_or(model_fallback, |m| m.model.clone());
-    let effort = meta.filter(|m| !m.effort.is_empty()).map_or(effort_fallback, |m| m.effort.clone());
+    let model = meta.filter(|m| !m.model.is_empty()).map_or(fallback.model, |m| m.model.clone());
+    let effort = meta.filter(|m| !m.effort.is_empty()).map_or(fallback.effort, |m| m.effort.clone());
     let context = meta.map_or_else(String::new, |m| m.context.clone());
-    let cwd = meta.filter(|m| !m.cwd.is_empty()).map_or(cwd_fallback, |m| m.cwd.clone());
-    let wall_sec = meta.filter(|m| m.wall_sec > 0.0).map_or(wall_fallback, |m| m.wall_sec);
+    let cwd = meta.filter(|m| !m.cwd.is_empty()).map_or(fallback.cwd, |m| m.cwd.clone());
+    let wall_sec = meta.filter(|m| m.wall_sec > 0.0).map_or(fallback.wall, |m| m.wall_sec);
     let busy_sec = meta.map_or(0.0, |m| m.busy_sec);
     let weekly_share = proj_full.filter(|&p| p > 0.0 && spend.usd > 0.0).map(|p| r1((spend.usd / p) * 100.0));
     json!({
@@ -1347,85 +1320,37 @@ fn enrich_builtin_sessions(
     let mut out: Vec<Value> = sessions
         .iter()
         .map(|(sid, spend)| {
-            let (name, who) = own.get(sid).map_or_else(|| (session_name(cost, sid, own), "yours"), |l| owner(l));
-            let model = cost.model(sid).unwrap_or_default();
-            let cwd = cost.folder(sid).unwrap_or_default();
-            let wall = cost.span(sid).map_or(0.0, |(a, b)| (b - a).max(0.0));
-            enrich_session_json(
-                harness::KIND,
-                sid,
-                name,
-                who,
-                spend,
-                model,
-                String::new(),
-                cwd,
-                wall,
-                meta.get(sid),
-                proj_full,
-            )
+            let who = own.get(sid).map_or_else(|| (session_name(cost, sid, own), "yours"), |l| owner(l));
+            let fallback = SessionFallback {
+                model: cost.model(sid).unwrap_or_default(),
+                effort: String::new(),
+                cwd: cost.folder(sid).unwrap_or_default(),
+                wall: cost.span(sid).map_or(0.0, |(a, b)| (b - a).max(0.0)),
+            };
+            enrich_session_json(harness::KIND, sid, who, spend, fallback, meta.get(sid), proj_full)
         })
         .collect();
     sort_session_values(&mut out);
     out
 }
 
-fn enrich_transcript_sessions(
+fn enrich_summary_sessions(
     harness_key: &str,
     sessions: &[SessionSummary],
-    agy_root: &Path,
-    own: &Own,
     meta: &HashMap<String, SessionMeta>,
     proj_full: Option<f64>,
+    owner_of: impl Fn(&SessionSummary) -> (String, &'static str),
 ) -> Vec<Value> {
     let mut out: Vec<Value> = sessions
         .iter()
         .map(|s| {
-            let (name, who) = agy_session_owner(agy_root, &s.sid, own);
-            let wall = (s.last_ts - s.first_ts).max(0.0);
-            enrich_session_json(
-                harness_key,
-                &s.sid,
-                name,
-                who,
-                &s.spend,
-                s.model.clone(),
-                s.effort.clone(),
-                s.cwd.clone(),
-                wall,
-                meta.get(&s.sid),
-                proj_full,
-            )
-        })
-        .collect();
-    sort_session_values(&mut out);
-    out
-}
-
-fn enrich_codex_sessions(
-    sessions: &[SessionSummary],
-    own: &Own,
-    meta: &HashMap<String, SessionMeta>,
-    proj_full: Option<f64>,
-) -> Vec<Value> {
-    let mut out: Vec<Value> = sessions
-        .iter()
-        .map(|s| {
-            let (name, who) = codex_session_owner(s, own);
-            let wall = (s.last_ts - s.first_ts).max(0.0);
-            enrich_session_json(
-                CODEX_KIND,
-                &s.sid,
-                name,
-                who,
-                &s.spend,
-                s.model.clone(),
-                s.effort.clone(),
-                s.cwd.clone(),
-                wall,
-                meta.get(&s.sid),
-                proj_full,
-            )
+            let fallback = SessionFallback {
+                model: s.model.clone(),
+                effort: s.effort.clone(),
+                cwd: s.cwd.clone(),
+                wall: (s.last_ts - s.first_ts).max(0.0),
+            };
+            enrich_session_json(harness_key, &s.sid, owner_of(s), &s.spend, fallback, meta.get(&s.sid), proj_full)
         })
         .collect();
     sort_session_values(&mut out);
@@ -1448,15 +1373,19 @@ fn build_flagged(mut items: Vec<(String, String, String, f64, u64)>) -> Vec<Valu
         .collect()
 }
 
+fn low_cache_hit(s: &Spend) -> Option<(f64, u64)> {
+    let total_in = s.input + s.cache_read + s.cache_write;
+    if total_in < FLAGGED_MIN_TOKENS {
+        return None;
+    }
+    let hit = s.cache_read as f64 / total_in as f64;
+    (hit < FLAGGED_HIT_THRESHOLD).then_some((hit, total_in))
+}
+
 fn flagged_builtin(cost: &Cost, sessions: &HashMap<String, Spend>, own: &Own) -> Vec<Value> {
     let mut items = vec![];
     for (sid, s) in sessions {
-        let total_in = s.input + s.cache_read + s.cache_write;
-        if total_in < FLAGGED_MIN_TOKENS {
-            continue;
-        }
-        let hit = s.cache_read as f64 / total_in as f64;
-        if hit < FLAGGED_HIT_THRESHOLD {
+        if let Some((hit, total_in)) = low_cache_hit(s) {
             let (name, _) = own.get(sid).map_or_else(|| (session_name(cost, sid, own), "yours"), |l| owner(l));
             items.push((sid.clone(), name, cost.model(sid).unwrap_or_default(), hit, total_in));
         }
@@ -1464,32 +1393,14 @@ fn flagged_builtin(cost: &Cost, sessions: &HashMap<String, Spend>, own: &Own) ->
     build_flagged(items)
 }
 
-fn flagged_agy(sessions: &[SessionSummary], agy_root: &Path, own: &Own) -> Vec<Value> {
+fn flagged_summaries(
+    sessions: &[SessionSummary],
+    owner_of: impl Fn(&SessionSummary) -> (String, &'static str),
+) -> Vec<Value> {
     let mut items = vec![];
     for s in sessions {
-        let total_in = s.spend.input + s.spend.cache_read + s.spend.cache_write;
-        if total_in < FLAGGED_MIN_TOKENS {
-            continue;
-        }
-        let hit = s.spend.cache_read as f64 / total_in as f64;
-        if hit < FLAGGED_HIT_THRESHOLD {
-            let (name, _) = agy_session_owner(agy_root, &s.sid, own);
-            items.push((s.sid.clone(), name, s.model.clone(), hit, total_in));
-        }
-    }
-    build_flagged(items)
-}
-
-fn flagged_codex(sessions: &[SessionSummary], own: &Own) -> Vec<Value> {
-    let mut items = vec![];
-    for s in sessions {
-        let total_in = s.spend.input + s.spend.cache_read + s.spend.cache_write;
-        if total_in < FLAGGED_MIN_TOKENS {
-            continue;
-        }
-        let hit = s.spend.cache_read as f64 / total_in as f64;
-        if hit < FLAGGED_HIT_THRESHOLD {
-            let (name, _) = codex_session_owner(s, own);
+        if let Some((hit, total_in)) = low_cache_hit(&s.spend) {
+            let (name, _) = owner_of(s);
             items.push((s.sid.clone(), name, s.model.clone(), hit, total_in));
         }
     }

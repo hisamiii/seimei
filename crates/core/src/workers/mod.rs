@@ -2196,10 +2196,10 @@ impl Pool {
         let by_worker = events.get();
         let at = now();
         let mut out = HashMap::new();
-        for w in self.all() {
+        let mut add = |w: Arc<Worker>, is_thread: bool| {
             let rec = w.rec();
-            if rec.state == "released" || rec.session_id.is_empty() {
-                continue;
+            if (!is_thread && rec.state == "released") || rec.session_id.is_empty() {
+                return;
             }
             let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
@@ -2207,8 +2207,8 @@ impl Pool {
             out.insert(
                 rec.session_id,
                 crate::usage::SessionMeta {
-                    worker_id: Some(rec.id),
-                    thread_id: None,
+                    worker_id: (!is_thread).then(|| rec.id.clone()),
+                    thread_id: is_thread.then_some(rec.id),
                     state: rec.state,
                     model: rec.model,
                     effort: rec.effort.unwrap_or_default(),
@@ -2216,41 +2216,27 @@ impl Pool {
                     cwd: rec.cwd,
                     wall_sec: m["wall"].as_f64().unwrap_or(0.0),
                     busy_sec: m["busy"].as_f64().unwrap_or(0.0),
-                    reopened: m["reopened"] == true,
-                    followups: m["followups"].as_u64().unwrap_or(0) as usize,
-                    followups_seimei: m["followups_by"]["seimei"].as_u64().unwrap_or(0) as usize,
-                    followups_user: m["followups_by"]["user"].as_u64().unwrap_or(0) as usize,
-                    asks: m["asks"].as_u64().unwrap_or(0) as usize,
+                    reopened: !is_thread && m["reopened"] == true,
+                    followups: if is_thread { 0 } else { m["followups"].as_u64().unwrap_or(0) as usize },
+                    followups_seimei: if is_thread {
+                        0
+                    } else {
+                        m["followups_by"]["seimei"].as_u64().unwrap_or(0) as usize
+                    },
+                    followups_user: if is_thread {
+                        0
+                    } else {
+                        m["followups_by"]["user"].as_u64().unwrap_or(0) as usize
+                    },
+                    asks: if is_thread { 0 } else { m["asks"].as_u64().unwrap_or(0) as usize },
                 },
             );
+        };
+        for w in self.all() {
+            add(w, false);
         }
         for w in self.threads() {
-            let rec = w.rec();
-            if rec.session_id.is_empty() {
-                continue;
-            }
-            let log = w.log.scan_user_events();
-            let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
-            let m = metrics::worker_evs(&rec, &log, evs, None, at);
-            out.insert(
-                rec.session_id,
-                crate::usage::SessionMeta {
-                    worker_id: None,
-                    thread_id: Some(rec.id),
-                    state: rec.state,
-                    model: rec.model,
-                    effort: rec.effort.unwrap_or_default(),
-                    context: rec.context_cap,
-                    cwd: rec.cwd,
-                    wall_sec: m["wall"].as_f64().unwrap_or(0.0),
-                    busy_sec: m["busy"].as_f64().unwrap_or(0.0),
-                    reopened: false,
-                    followups: 0,
-                    followups_seimei: 0,
-                    followups_user: 0,
-                    asks: 0,
-                },
-            );
+            add(w, true);
         }
         out
     }

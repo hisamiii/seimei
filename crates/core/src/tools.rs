@@ -323,10 +323,9 @@ fn upper_first(s: &str) -> String {
 
 /// The summon tool as listed: tools.json's with the plan's models and contexts, plus a tools option when plugins can be granted and a harness option when config has ACP agents.
 pub fn summon_spec(groups: &[String], agents: &[String]) -> Value {
-    let empty = std::collections::BTreeMap::new();
     let map: std::collections::BTreeMap<String, crate::workers::Agent> =
         agents.iter().map(|a| (a.clone(), crate::workers::Agent::default())).collect();
-    summon_spec_with(groups, if agents.is_empty() { &empty } else { &map }, None)
+    summon_spec_with(groups, &map, None)
 }
 
 fn summon_spec_with(

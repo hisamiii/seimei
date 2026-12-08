@@ -147,12 +147,18 @@ fn seek_to_id(file: &mut File, len: u64, target: i64) -> std::io::Result<(u64, u
     Ok((lo, hi))
 }
 
-/// Walks lines backwards from byte offset `end` down to 0 in chunks, stopping when `visit` returns false.
-fn visit_lines_rev(file: &mut File, mut end: u64, mut visit: impl FnMut(&[u8]) -> bool) -> std::io::Result<()> {
+/// Walks lines backwards from byte offset `end` down to `floor` in chunks, stopping when `visit` returns false.
+/// Only visits the leading carry at `floor == 0`; at `floor > 0` it may be a cut mid-line.
+pub(crate) fn visit_lines_rev(
+    file: &mut File,
+    floor: u64,
+    mut end: u64,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> std::io::Result<()> {
     let mut carry: Vec<u8> = Vec::new();
     let mut chunk: Vec<u8> = Vec::new();
-    while end > 0 {
-        let start = end.saturating_sub(REV_CHUNK);
+    while end > floor {
+        let start = end.saturating_sub(REV_CHUNK).max(floor);
         let take = (end - start) as usize;
         chunk.resize(take, 0);
         file.seek(SeekFrom::Start(start))?;
@@ -191,9 +197,11 @@ fn visit_lines_rev(file: &mut File, mut end: u64, mut visit: impl FnMut(&[u8]) -
             carry.extend_from_slice(slice);
         }
     }
-    let trimmed = carry.trim_ascii();
-    if !trimmed.is_empty() {
-        visit(trimmed);
+    if floor == 0 {
+        let trimmed = carry.trim_ascii();
+        if !trimmed.is_empty() {
+            visit(trimmed);
+        }
     }
     Ok(())
 }
@@ -243,7 +251,97 @@ fn repair_file(path: &Path, bad: usize) -> std::io::Result<()> {
 impl EventLog {
     /// Loads the log from its tail window. Corrupted lines in the scanned tail (a write cut short by a full disk) are repaired: the original goes to <name>.bad and the log is rewritten without broken lines.
     pub fn open(path: &Path) -> std::io::Result<EventLog> {
-        Self::open_with_cache(path, CACHE)
+        let mut events: VecDeque<(Event, usize)> = VecDeque::new();
+        let mut cache_bytes = 0usize;
+        let mut last_id = 0;
+        let mut has_older = false;
+        match File::open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(mut file) => {
+                let len = file.metadata()?.len();
+                if len > 0 {
+                    let mut window = REV_CHUNK.min(len);
+                    let mut buf = Vec::new();
+                    let (collected, more, missing_nl, bad) = loop {
+                        let start = len.saturating_sub(window);
+                        file.seek(SeekFrom::Start(start))?;
+                        buf.clear();
+                        file.read_to_end(&mut buf)?;
+                        let missing_nl = buf.last() != Some(&b'\n');
+                        let trusted = if start == 0 {
+                            &buf[..]
+                        } else {
+                            match memchr::memchr(b'\n', &buf) {
+                                Some(pos) => &buf[pos + 1..],
+                                None => &[],
+                            }
+                        };
+                        let mut rev: Vec<(Event, usize)> = Vec::with_capacity(CACHE + 1);
+                        let mut rev_bytes = 0usize;
+                        let mut bad = 0usize;
+                        let mut extra = false;
+                        for line in trusted.rsplit(|&b| b == b'\n') {
+                            let trimmed = line.trim_ascii();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            match serde_json::from_slice::<Value>(trimmed) {
+                                Ok(ev) => {
+                                    let sz = trimmed.len();
+                                    if rev.len() < CACHE && (rev.is_empty() || rev_bytes + sz <= CACHE_BYTES) {
+                                        rev.push((Arc::new(ev), sz));
+                                        rev_bytes += sz;
+                                    } else {
+                                        extra = true;
+                                        if start > 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => bad += 1,
+                            }
+                        }
+                        if extra || start == 0 {
+                            break (rev, extra || start > 0, missing_nl, bad);
+                        }
+                        window = window.saturating_mul(2).min(len);
+                    };
+                    drop(file);
+                    if let Some((newest, _)) = collected.first() {
+                        last_id = id(newest);
+                    }
+                    has_older = more;
+                    for (ev, sz) in collected.into_iter().rev() {
+                        cache_bytes += sz;
+                        events.push_back((ev, sz));
+                    }
+                    if bad > 0 || missing_nl {
+                        repair_file(path, bad)?;
+                    }
+                }
+            }
+        }
+        let file = open_append(path)?;
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let inner = Mutex::new(Inner {
+            events,
+            cache_cap: CACHE,
+            cache_bytes,
+            last_id,
+            has_older,
+            file: Some(file),
+            file_len,
+            write_buf: Vec::with_capacity(1024),
+            turn: Map::new(),
+        });
+        Ok(EventLog {
+            inner,
+            subs: Mutex::new(vec![]),
+            path: path.into(),
+            clients: Arc::new(AtomicUsize::new(0)),
+            sub_wake: Notify::new(),
+        })
     }
 
     /// Loads the log without keeping parsed events or an open append FD in memory; seeks from EOF for `last_id`.
@@ -269,7 +367,7 @@ impl EventLog {
                         let trusted = if start == 0 {
                             &buf[..]
                         } else {
-                            match buf.iter().position(|&b| b == b'\n') {
+                            match memchr::memchr(b'\n', &buf) {
                                 Some(pos) => &buf[pos + 1..],
                                 None => &[],
                             }
@@ -314,109 +412,6 @@ impl EventLog {
             file: None,
             file_len: 0,
             write_buf: Vec::new(),
-            turn: Map::new(),
-        });
-        Ok(EventLog {
-            inner,
-            subs: Mutex::new(vec![]),
-            path: path.into(),
-            clients: Arc::new(AtomicUsize::new(0)),
-            sub_wake: Notify::new(),
-        })
-    }
-
-    fn open_with_cache(path: &Path, cache_cap: usize) -> std::io::Result<EventLog> {
-        let mut events: VecDeque<(Event, usize)> = VecDeque::new();
-        let mut cache_bytes = 0usize;
-        let mut last_id = 0;
-        let mut has_older = false;
-        match File::open(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-            Ok(mut file) => {
-                let len = file.metadata()?.len();
-                if len > 0 {
-                    let want = cache_cap.saturating_add(1);
-                    let mut window = REV_CHUNK.min(len);
-                    let mut buf = Vec::new();
-                    let (collected, more, missing_nl, bad) = loop {
-                        let start = len.saturating_sub(window);
-                        file.seek(SeekFrom::Start(start))?;
-                        buf.clear();
-                        file.read_to_end(&mut buf)?;
-                        let missing_nl = buf.last() != Some(&b'\n');
-                        let trusted = if start == 0 {
-                            &buf[..]
-                        } else {
-                            match memchr::memchr(b'\n', &buf) {
-                                Some(pos) => &buf[pos + 1..],
-                                None => &[],
-                            }
-                        };
-                        let mut rev: Vec<(Event, usize)> = Vec::with_capacity(want.min(1024));
-                        let mut rev_bytes = 0usize;
-                        let mut bad = 0usize;
-                        let mut extra = false;
-                        for line in trusted.rsplit(|&b| b == b'\n') {
-                            let trimmed = line.trim_ascii();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            match serde_json::from_slice::<Value>(trimmed) {
-                                Ok(ev) => {
-                                    let sz = trimmed.len();
-                                    if rev.len() < cache_cap && (rev.is_empty() || rev_bytes + sz <= CACHE_BYTES) {
-                                        rev.push((Arc::new(ev), sz));
-                                        rev_bytes += sz;
-                                    } else {
-                                        if rev.is_empty() {
-                                            // cache_cap == 0: track newest id without keeping it in cache.
-                                            rev.push((Arc::new(ev), sz));
-                                        }
-                                        extra = true;
-                                        if start > 0 {
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(_) => bad += 1,
-                            }
-                        }
-                        if extra || start == 0 {
-                            break (rev, extra || start > 0, missing_nl, bad);
-                        }
-                        window = window.saturating_mul(2).min(len);
-                    };
-                    drop(file);
-                    if let Some((newest, _)) = collected.first() {
-                        last_id = id(newest);
-                    }
-                    if cache_cap == 0 {
-                        has_older = !collected.is_empty() || more;
-                    } else {
-                        has_older = more;
-                        for (ev, sz) in collected.into_iter().rev() {
-                            cache_bytes += sz;
-                            events.push_back((ev, sz));
-                        }
-                    }
-                    if bad > 0 || missing_nl {
-                        repair_file(path, bad)?;
-                    }
-                }
-            }
-        }
-        let file = open_append(path)?;
-        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let inner = Mutex::new(Inner {
-            events,
-            cache_cap,
-            cache_bytes,
-            last_id,
-            has_older,
-            file: Some(file),
-            file_len,
-            write_buf: Vec::with_capacity(1024),
             turn: Map::new(),
         });
         Ok(EventLog {
@@ -768,7 +763,7 @@ impl EventLog {
         if len == 0 {
             return;
         }
-        let _ = visit_lines_rev(&mut file, len, visit);
+        let _ = visit_lines_rev(&mut file, 0, len, visit);
     }
 
     /// Streams only `type == "user"` events (`t` and `text`) without materializing the rest of a worker log.
@@ -783,27 +778,17 @@ impl EventLog {
                 .collect();
         }
         drop(g);
-        let Ok(file) = File::open(&self.path) else { return vec![] };
-        let mut reader = BufReader::new(file);
-        let mut buf = Vec::new();
         let mut out = Vec::new();
-        loop {
-            buf.clear();
-            let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
-            if n == 0 {
-                break;
+        self.for_each_line(|trimmed| {
+            if !has_bytes(trimmed, b"\"type\":\"user\"") && !has_bytes(trimmed, b"\"type\": \"user\"") {
+                return;
             }
-            let trimmed = buf.trim_ascii();
-            if trimmed.is_empty()
-                || (!has_bytes(trimmed, b"\"type\":\"user\"") && !has_bytes(trimmed, b"\"type\": \"user\""))
+            if let Ok(u) = serde_json::from_slice::<UserLine>(trimmed)
+                && u.kind.as_deref() == Some("user")
             {
-                continue;
-            }
-            let Ok(u) = serde_json::from_slice::<UserLine>(trimmed) else { continue };
-            if u.kind.as_deref() == Some("user") {
                 out.push(json!({"type": "user", "t": u.t.unwrap_or(0.0), "text": u.text.unwrap_or_default()}));
             }
-        }
+        });
         out
     }
 
@@ -859,7 +844,7 @@ impl EventLog {
             Some(f) => seek_to_id(&mut file, len, f).map_or(len, |(_, hi)| hi),
         };
         let mut rev = Vec::with_capacity(limit.min(4096));
-        let _ = visit_lines_rev(&mut file, stop_at, |line| {
+        let _ = visit_lines_rev(&mut file, 0, stop_at, |line| {
             if let Some(f) = first
                 && parse_id(line).is_some_and(|eid| eid >= f)
             {
@@ -899,11 +884,9 @@ impl Inner {
             return;
         }
         let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
-        let is_img_or_file = kind == "image" || kind == "file";
-        if is_img_or_file {
+        if matches!(kind, "image" | "file") {
             self.turn_to_chat();
         }
-        let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
         let what = ev.get("event").and_then(Value::as_str);
         if TURN.contains(&kind) || (kind == "worker" && what == Some("summoned")) {
             // The answered message only matters on the reply text.

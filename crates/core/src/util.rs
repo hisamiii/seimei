@@ -84,6 +84,32 @@ pub fn write_json(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
     write_file(path, &serde_json::to_vec_pretty(data)?)
 }
 
+/// Atomic compact JSON write, 600, streamed through a 64 KiB buffer for large cache files.
+pub(crate) fn write_json_compact(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{n}", std::process::id()));
+    let wrote = (|| -> std::io::Result<()> {
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        serde_json::to_writer(&mut w, data).map_err(std::io::Error::other)?;
+        w.flush()?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if wrote.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    wrote
+}
+
 /// Atomic write, 600: each write has its own tmp file so two writers of one file do not collide.
 pub fn write_file(path: &Path, buf: &[u8]) -> std::io::Result<()> {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -291,6 +317,11 @@ pub fn text_parts(content: &serde_json::Value) -> String {
 pub fn stamp(ms: &serde_json::Value) -> String {
     let at = chrono::DateTime::from_timestamp_millis(ms.as_i64().unwrap_or(0)).unwrap_or_default();
     at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Parses an RFC 3339 timestamp into Unix seconds.
+pub(crate) fn parse_rfc3339(s: &str) -> Option<f64> {
+    chrono::DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.timestamp_millis() as f64 / 1000.0)
 }
 
 /// A yes or no from a tool call or a page: true, a non-zero number, or "true", "yes" or "1" (models send strings at times, and "false" must stay false).

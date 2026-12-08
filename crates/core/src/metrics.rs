@@ -143,6 +143,7 @@ pub fn text(rows: &[Value]) -> String {
     };
     let or = |v: &Value, d: &str| if v.as_str().is_some_and(|x| !x.is_empty()) { s(v) } else { d.to_string() };
     let f = |v: &Value| v.as_f64().unwrap_or(0.0);
+    use std::fmt::Write;
     for m in rows {
         let t = &m["tokens"];
         let mut line = format!(
@@ -155,18 +156,16 @@ pub fn text(rows: &[Value]) -> String {
             s(&m["cwd"])
         );
         if m["adopted"] == true {
-            line += " (adopted)";
+            line.push_str(" (adopted)");
         }
-        line += &format!(
-            " | {} / {} / {} / {}, ${:.2}",
+        let _ = write!(
+            line,
+            " | {} / {} / {} / {}, ${:.2} | {} (busy {}), {} | {} asks, {} follow-ups ({}+{}), {}",
             k(f(&t["input"])),
             k(f(&t["cache_read"])),
             k(f(&t["cache_write"])),
             k(f(&t["output"])),
-            f(&m["usd"])
-        );
-        line += &format!(
-            " | {} (busy {}), {} | {} asks, {} follow-ups ({}+{}), {}",
+            f(&m["usd"]),
             span(f(&m["wall"])),
             span(f(&m["busy"])),
             s(&m["state"]),
@@ -178,7 +177,7 @@ pub fn text(rows: &[Value]) -> String {
         );
         for x in m["tunes"].as_array().into_iter().flatten() {
             let at = local_time(f(&x["t"]), "%H:%M");
-            line += &format!(" | {} by {} at {at}", s(&x["what"]), s(&x["by"]));
+            let _ = write!(line, " | {} by {} at {at}", s(&x["what"]), s(&x["by"]));
         }
         lines.push(line);
     }

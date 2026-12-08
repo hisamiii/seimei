@@ -3,19 +3,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::cost::{
-    CacheAgg, CacheTurn, EXTRA_PRICES_CHECKED, Spend, Tokens, build_hourly_cache, cost, fold_turns_since, is_priced,
+    CacheAgg, CacheTurn, EXTRA_PRICES_CHECKED, Spend, Tokens, build_hourly_cache, cost, fold_turns_with_prev, is_priced,
 };
-use crate::util::now;
+use crate::util::{now, parse_rfc3339, write_json_compact};
 
 const CACHE_VERSION: u32 = 2;
 const RETAIN_RAW: f64 = 86400.0;
@@ -235,14 +234,7 @@ impl Entry {
             }
         }
         if !self.recent_turns.is_empty() {
-            if let Some(prev) = &self.prev_before_recent {
-                let mut turns = Vec::with_capacity(self.recent_turns.len() + 1);
-                turns.push(prev.clone());
-                turns.extend_from_slice(&self.recent_turns);
-                fold_turns_since(&turns, start, false, out);
-            } else {
-                fold_turns_since(&self.recent_turns, start, false, out);
-            }
+            fold_turns_with_prev(self.prev_before_recent.as_ref(), &self.recent_turns, start, false, out);
         }
     }
 
@@ -286,28 +278,7 @@ fn load_cache(path: &Path) -> Option<CacheFile> {
 }
 
 fn save_cache(path: &Path, files: &HashMap<PathBuf, Entry>) {
-    static WRITES: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let n = WRITES.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{n}", std::process::id()));
-    let cache = CacheFileRef { version: CACHE_VERSION, files };
-    let wrote = (|| -> std::io::Result<()> {
-        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
-        serde_json::to_writer(&mut w, &cache).map_err(std::io::Error::other)?;
-        w.flush()?;
-        let f = w.into_inner().map_err(|e| e.into_error())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if wrote.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = write_json_compact(path, &CacheFileRef { version: CACHE_VERSION, files });
 }
 
 type FileSig = (u64, u64, i64, i64);
@@ -533,11 +504,7 @@ fn parse_agy_transcript(path: &Path, sid: &str, sig: (u64, u64, i64, i64), at: f
                 if input == 0 && output == 0 && cache_read == 0 {
                     continue;
                 }
-                let t = v
-                    .created_at
-                    .as_deref()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map_or(0.0, |dt| dt.timestamp_millis() as f64 / 1000.0);
+                let t = v.created_at.as_deref().and_then(parse_rfc3339).unwrap_or(0.0);
                 let key = v.step_index.unwrap_or(u64::MAX - idx);
                 steps.insert(
                     key,
@@ -738,10 +705,7 @@ fn parse_codex_transcript(path: &Path, fallback_sid: &str, sig: (u64, u64, i64, 
                 }
                 // Codex `input_tokens` includes `cached_input_tokens`.
                 let uncached_in = d_in_all.saturating_sub(d_cached);
-                let t = v["timestamp"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map_or(0.0, |dt| dt.timestamp_millis() as f64 / 1000.0);
+                let t = v["timestamp"].as_str().and_then(parse_rfc3339).unwrap_or(0.0);
                 turns.push(CacheTurn {
                     t,
                     model: model.clone(),
@@ -765,6 +729,7 @@ fn parse_codex_transcript(path: &Path, fallback_sid: &str, sig: (u64, u64, i64, 
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn persists_across_restarts_and_invalidates_on_change() {

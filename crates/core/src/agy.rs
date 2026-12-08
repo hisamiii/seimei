@@ -13,10 +13,9 @@ use std::time::{Duration, Instant};
 use seimei_proto::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use crate::cost::Spend;
 use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
 use crate::transcripts::summary;
-use crate::util::{as_text, chars, mtime, now};
+use crate::util::{as_text, chars, mtime, now, parse_rfc3339};
 use crate::workers::Agent;
 
 /// The kind its rows carry in the session list.
@@ -1241,9 +1240,7 @@ fn call_summary(args: &Value) -> String {
 
 /// Parse an RFC 3339 timestamp (`2026-11-28T12:16:43Z`) to Unix seconds.
 fn secs(v: &Value) -> f64 {
-    v.as_str()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map_or(0.0, |dt| dt.timestamp_millis() as f64 / 1000.0)
+    v.as_str().and_then(parse_rfc3339).unwrap_or(0.0)
 }
 
 /// Tool calls still awaiting a matching completed result step at the end of `steps`.
@@ -1791,11 +1788,7 @@ pub fn parse_quota(raw: &Value, primary_model: &str) -> Option<(Map<String, Valu
             };
             let wtitle = window_title(win, b["name"].as_str().unwrap_or(""));
             let label = if short.is_empty() { wtitle } else { format!("{short} {wtitle}") };
-            let resets_at = b["reset_time"]
-                .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
-                .filter(|&t| t > 0.0);
+            let resets_at = b["reset_time"].as_str().and_then(parse_rfc3339).filter(|&t| t > 0.0);
             if is_primary && remaining <= 0.0 {
                 rejected = true;
             }
@@ -2122,75 +2115,6 @@ pub fn read_step_usage(root: Option<&Path>, sid: &str, after_step: Option<u64>) 
     out
 }
 
-/// Per session, the tokens its transcript's steps used since a start time, for the Usage tab's sessions today.
-/// A transcript whose size and time did not change since the last read is not read again.
-#[derive(Default)]
-pub struct Tally {
-    files: HashMap<PathBuf, (u64, f64, f64, Spend)>,
-}
-
-impl Tally {
-    /// Every session under `root` with steps since `start`, by session id. Blocking: it reads files.
-    pub fn since(&mut self, root: &Path, start: f64) -> Vec<(String, Spend)> {
-        let mut out = vec![];
-        let mut seen = HashMap::new();
-        for e in std::fs::read_dir(root.join("brain")).into_iter().flatten().flatten() {
-            let sid = e.file_name().to_string_lossy().into_owned();
-            let path = transcript_path(root, &sid);
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
-            let changed = mtime(&path);
-            if changed < start {
-                continue;
-            }
-            let spend = match self.files.remove(&path) {
-                Some(c) if (c.0, c.1, c.2) == (meta.len(), changed, start) => c.3,
-                _ => steps_since(&path, start),
-            };
-            if spend.calls > 0 {
-                out.push((sid, spend.clone()));
-            }
-            seen.insert(path, (meta.len(), changed, start, spend));
-        }
-        self.files = seen;
-        out
-    }
-}
-
-/// The tokens of a transcript's `PLANNER_RESPONSE` steps made at or after `start`, each step counted once.
-fn steps_since(path: &Path, start: f64) -> Spend {
-    let Ok(file) = std::fs::File::open(path) else { return Spend::default() };
-    let mut steps: BTreeMap<u64, [u64; 3]> = BTreeMap::new();
-    for (i, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
-        if !line.contains("\"PLANNER_RESPONSE\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v["type"] != "PLANNER_RESPONSE" {
-            continue;
-        }
-        let t = v["created_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-        if t.is_none_or(|t| (t.timestamp_millis() as f64 / 1000.0) < start) {
-            continue;
-        }
-        let n = |k: &str| v[k].as_u64().unwrap_or(0);
-        let tokens = [n("input_tokens"), n("output_tokens"), n("cache_read_tokens")];
-        if tokens == [0; 3] {
-            continue;
-        }
-        // A step written twice keeps its last line; a step without an index counts on its own.
-        steps.insert(v["step_index"].as_u64().unwrap_or(u64::MAX - i as u64), tokens);
-    }
-    let mut s = Spend::default();
-    for [input, output, cache_read] in steps.into_values() {
-        s.calls += 1;
-        s.input += input;
-        s.output += output;
-        s.cache_read += cache_read;
-        s.context += input + cache_read;
-    }
-    s
-}
-
 fn format_gap(sec: f64) -> String {
     let sec = sec.round().max(0.0) as i64;
     if sec >= 3600 {
@@ -2220,8 +2144,8 @@ pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option
         return None;
     }
     let mut details = vec![format!("{} uncached", crate::usage::k(cur.input_tokens as f64))];
-    let t_prev = secs(&Value::String(prev.created_at.clone()));
-    let t_cur = secs(&Value::String(cur.created_at.clone()));
+    let t_prev = parse_rfc3339(&prev.created_at).unwrap_or(0.0);
+    let t_cur = parse_rfc3339(&cur.created_at).unwrap_or(0.0);
     let gap = (t_prev > 0.0 && t_cur >= t_prev).then_some(t_cur - t_prev);
     if let Some(g) = gap {
         details.push(format!("{} gap", format_gap(g)));

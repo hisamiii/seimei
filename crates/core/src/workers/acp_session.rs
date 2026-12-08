@@ -236,20 +236,9 @@ impl Session {
         let pre_usage = if acp_agy {
             self.acp_usage = None;
             None
-        } else if let Some(u) = self.acp_usage.take() {
-            let t = if u["total"].is_object() { &u["total"] } else { &u };
-            let n = |k: &str| t[k].as_i64().unwrap_or(0);
-            let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);
-            let write = t["cacheWriteInputTokens"].as_i64().or_else(|| t["cachedWriteTokens"].as_i64()).unwrap_or(0);
-            let model = if r.model.is_empty() { "acp" } else { r.model.as_str() };
-            Some(json!({model: {
-                "inputTokens": (n("inputTokens") - cached).max(0),
-                "outputTokens": n("outputTokens"),
-                "cacheReadInputTokens": cached,
-                "cacheCreationInputTokens": write,
-            }}))
         } else {
-            None
+            let model = if r.model.is_empty() { "acp" } else { r.model.as_str() };
+            self.acp_usage.take().map(|u| crate::harness::acp::model_usage(&u, model))
         };
         let is_aside = self.aside.is_some();
         let cache_notices = if acp_agy || pre_usage.is_some() {
@@ -295,12 +284,11 @@ impl Session {
             let text = split_title(&self.last_text).1.trim().to_string();
             let error = match &end {
                 Ok(reason) if reason == "end_turn" => None,
-                Ok(reason) | Err(reason) => Some(match reason.as_str() {
-                    "max_tokens" => "Ran out of tokens".to_string(),
-                    "max_turn_requests" => "Hit its limit of model requests for a turn".to_string(),
-                    "refusal" => "Refused".to_string(),
-                    r => crate::util::turn_error(if text.is_empty() { r } else { &text }),
-                }),
+                Ok(reason) | Err(reason) => Some(
+                    acp_stop_reason(reason)
+                        .map(String::from)
+                        .unwrap_or_else(|| crate::util::turn_error(if text.is_empty() { reason } else { &text })),
+                ),
             };
             self.thread_finish(text, error, stopped);
             return;
@@ -316,12 +304,7 @@ impl Session {
                     self.done(&text);
                 }
                 Ok(reason) | Err(reason) => {
-                    let why = match reason.as_str() {
-                        "max_tokens" => "Ran out of tokens".to_string(),
-                        "max_turn_requests" => "Hit its limit of model requests for a turn".to_string(),
-                        "refusal" => "Refused".to_string(),
-                        r => format!("Failed: {r}"),
-                    };
+                    let why = acp_stop_reason(&reason).map(String::from).unwrap_or_else(|| format!("Failed: {reason}"));
                     self.w.set("failed", |r| r.summary = why.clone());
                     let said = if text.is_empty() { why } else { format!("{why} It said: {text}") } + &unsent;
                     self.pool.report(&self.w, "failed", &said);
@@ -329,6 +312,15 @@ impl Session {
             }
         }
         self.go_idle();
+    }
+}
+
+fn acp_stop_reason(reason: &str) -> Option<&'static str> {
+    match reason {
+        "max_tokens" => Some("Ran out of tokens"),
+        "max_turn_requests" => Some("Hit its limit of model requests for a turn"),
+        "refusal" => Some("Refused"),
+        _ => None,
     }
 }
 
@@ -521,7 +513,7 @@ pub enum Mode {
 /// An ACP agent's request under a shikigami's mode, as the default harness would treat the call: its own tools and reads go on, bypass allows the rest, acceptEdits file edits, and what is left is a card (dontAsk and plan refuse it instead).
 /// A command or file call that came without its command or path is a card even in bypass: nothing says what it runs or touches. own: tool name prefixes that never ask (mcp__shikigami, granted plugins).
 pub fn acp_mode(mode: &str, tool: &str, own: &[String]) -> Mode {
-    if own.iter().any(|p| tool == p || tool.starts_with(&format!("{p}__"))) {
+    if own.iter().any(|p| tool.strip_prefix(p.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))) {
         return Mode::Allow;
     }
     // dsh's job tools only read or stop a command that was asked for.
