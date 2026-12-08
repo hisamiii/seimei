@@ -34,6 +34,12 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
+      # webrtc.sh builds the echo canceller once per ABI with meson and ninja.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends meson ninja-build
+      - uses: actions/cache@v4
+        with:
+          path: android/shared/build/webrtc
+          key: webrtc-${{ runner.os }}-${{ hashFiles('android/shared/src/main/cpp/webrtc.sh', 'android/shared/build.gradle.kts') }}
       # The foss flavor: the fcm one needs a Firebase config that stays outside the repo.
       - run: ./gradlew --no-daemon testFossDebugUnitTest assembleFossDebug
 
