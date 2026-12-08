@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use super::speech::{By, RATE, Splitter};
 use super::vad::{Cut, Cutter};
-use super::{Down, Up, Voice};
+use super::{CallSession, Up, Voice, ev_str, is_chat_lane};
 use crate::asr::{Asr, Context};
 use crate::util::chars;
 
@@ -53,31 +53,20 @@ struct Timing {
     think: Vec<u64>,
 }
 
-struct Direct {
-    v: Arc<Voice>,
-    asr: Arc<Asr>,
-    /// Speech recognition's language hint: the language of the user's last turn.
-    language: String,
-    /// The user paused, and has not spoken since: the turn ends once the pause is as long as its words call for.
-    paused: bool,
-    /// The last message sent whose reply has not come yet.
-    answering: Option<i64>,
-    /// The user spoke again before that reply came: what they heard of it. Their next message completes the last one.
-    folded: Option<String>,
-    speed: f64,
-    /// The level of the user's own speech in this call, in dBFS: the quietest of their last turns that went out, so a watch at rest still counts.
-    user_db: Option<f64>,
-    user_levels: VecDeque<f64>,
-    turn_db: f64,
-    down: mpsc::Sender<Down>,
-    done: mpsc::UnboundedSender<Done>,
-    cutter: Cutter,
-    asr_ctx: Context,
-    think_ctx: String,
-    /// The user's turn: its number, the clauses' texts as they come, and whether it ended.
-    turn: u64,
+impl Timing {
+    fn new(end: Instant, text: Option<Instant>) -> Timing {
+        Timing { end, words: String::new(), text, sent: None, delta: None, stt: vec![], think: vec![] }
+    }
+}
+
+/// Per-turn state for speech recognition and pre-think, reset on each new turn.
+#[derive(Default)]
+struct Turn {
+    id: u64,
     clauses: Vec<Option<String>>,
     ended: bool,
+    /// The user paused, and has not spoken since: the turn ends once the pause is as long as its words call for.
+    paused: bool,
     thinking: bool,
     thought: Option<Instant>,
     /// The words the last pre-think had.
@@ -87,17 +76,17 @@ struct Direct {
     windowing: bool,
     asked: HashSet<String>,
     lookups: Vec<(String, String)>,
-    /// This turn's speech recognition and pre-think times.
     stt_ms: Vec<u64>,
     think_ms: Vec<u64>,
     timing: Option<Timing>,
-    /// This call's messages to the dispatcher, by event id, and their timings until the first sound.
-    mine: HashSet<i64>,
-    timings: Vec<(i64, Timing)>,
-    /// The reply that streams: its splitter, and whether this block got any delta.
+    db: Option<f64>,
+}
+
+/// Output speech splitter, TTS render queue and playback buffer.
+#[derive(Default)]
+struct Play {
     split: Splitter,
     streamed: bool,
-    /// Pieces to render, rendered audio waiting for its turn, and the audio going out.
     epoch: u64,
     next_seq: u64,
     out_seq: u64,
@@ -109,62 +98,53 @@ struct Direct {
     /// The page's live line has words: the next piece joins it after a space.
     live: bool,
     out: VecDeque<u8>,
-    /// When the client is done playing what was sent.
-    clock: Instant,
     /// What the user heard of the reply that plays, and of a reply they cut.
     heard: String,
     cut: Option<String>,
-    said_state: &'static str,
+}
+
+struct Direct {
+    s: CallSession,
+    asr: Arc<Asr>,
+    done: mpsc::UnboundedSender<Done>,
+    /// Speech recognition's language hint: the language of the user's last turn.
+    language: String,
+    /// The last message sent whose reply has not come yet.
+    answering: Option<i64>,
+    /// The user spoke again before that reply came: what they heard of it. Their next message completes the last one.
+    folded: Option<String>,
+    /// The level of the user's own speech in this call, in dBFS: the quietest of their last turns that went out, so a watch at rest still counts.
+    user_db: Option<f64>,
+    user_levels: VecDeque<f64>,
+    cutter: Cutter,
+    asr_ctx: Context,
+    think_ctx: String,
+    turn: Turn,
+    /// This call's messages to the dispatcher, by event id, and their timings until the first sound.
+    mine: HashSet<i64>,
+    timings: Vec<(i64, Timing)>,
+    play: Play,
+    /// When the client is done playing what was sent.
+    clock: Instant,
     /// A hang up or mute the dispatcher asked for, waiting for its words before the ask to play.
     pending: Option<Pending>,
-    /// A mute is a pause both ways: the user's mic is muted on the client, and seimei says nothing until it ends.
-    muted: bool,
     /// A timed mute's end.
     unmute_at: Option<Instant>,
-    /// The whole call, for the summary.
-    lines: Vec<String>,
-    started: Instant,
 }
 
 /// Words that end a turn after a short pause: a full stop, and no word that leads on.
 /// A comma, an ellipsis, no stop at all, or a last word such as "and", "like" or "um" trails off: the user may go on.
 pub fn finished(words: &str) -> bool {
     // Only joining words and fillers: speech recognition may put a stop after any fragment, and "what it's for." is finished.
-    const LEADS_ON: &[&str] = &[
-        "and",
-        "but",
-        "so",
-        "or",
-        "like",
-        "um",
-        "uh",
-        "uhm",
-        "erm",
-        "hmm",
-        "mm",
-        "because",
-        "cause",
-        "и",
-        "а",
-        "но",
-        "или",
-        "чтобы",
-        "если",
-        "потому",
-        "типа",
-        "ну",
-        "э",
-        "эм",
-        "ээ",
-        "мм",
-    ];
+    const LEADS_ON: &str =
+        "and but so or like um uh uhm erm hmm mm because cause и а но или чтобы если потому типа ну э эм ээ мм";
     let w = words.trim();
     if w.ends_with("...") || w.ends_with('…') || !w.ends_with(['.', '!', '?']) {
         return false;
     }
     let last = w.rsplit(char::is_whitespace).next().unwrap_or("");
     let last: String = last.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-    !LEADS_ON.contains(&last.as_str())
+    !LEADS_ON.split(' ').any(|x| x == last)
 }
 
 /// Words that are only fillers, such as "Mm. Um.": no turn, and no barge's words.
@@ -212,7 +192,6 @@ fn language_name(code: &str) -> &str {
     }
 }
 
-/// PCM16 mono at RATE as a WAV file.
 /// What a call tool asks for, once the words before it played.
 enum Act {
     HangUp,
@@ -246,24 +225,18 @@ fn tone(muting: bool) -> Vec<u8> {
     pcm
 }
 
+/// PCM16 mono at RATE as a WAV file.
 fn wav(pcm: &[i16]) -> Vec<u8> {
     let data = (pcm.len() * 2) as u32;
     let mut w = Vec::with_capacity(44 + data as usize);
     w.extend_from_slice(b"RIFF");
     w.extend_from_slice(&(36 + data).to_le_bytes());
-    w.extend_from_slice(b"WAVEfmt ");
-    w.extend_from_slice(&16u32.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
     w.extend_from_slice(&RATE.to_le_bytes());
     w.extend_from_slice(&(RATE * 2).to_le_bytes());
-    w.extend_from_slice(&2u16.to_le_bytes());
-    w.extend_from_slice(&16u16.to_le_bytes());
-    w.extend_from_slice(b"data");
+    w.extend_from_slice(b"\x02\0\x10\0data");
     w.extend_from_slice(&data.to_le_bytes());
-    for s in pcm {
-        w.extend_from_slice(&s.to_le_bytes());
-    }
+    w.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
     w
 }
 
@@ -275,7 +248,7 @@ fn secs(a: Instant, b: Option<Instant>) -> String {
 fn contexts(v: &Voice) -> (Context, String) {
     let src = v.sources();
     let chat: Vec<String> = (src.chat.iter().rev())
-        .filter(|e| matches!(e["type"].as_str(), Some("user" | "assistant")) && e["lane"] != "t")
+        .filter(|e| matches!(e["type"].as_str(), Some("user" | "assistant")) && is_chat_lane(e))
         .filter_map(|e| e["text"].as_str().map(|t| chars(t, 300)))
         .take(20)
         .collect::<Vec<_>>()
@@ -283,12 +256,11 @@ fn contexts(v: &Voice) -> (Context, String) {
         .rev()
         .collect();
     let board: Vec<String> = src.board.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-    let names = v.keywords(&src);
     let asr = Context {
         client: "voice".into(),
         chat: chat.clone(),
         agent: vec!["seimei".into()],
-        names,
+        names: v.keywords(&src),
         board,
         ..Default::default()
     };
@@ -302,83 +274,49 @@ fn contexts(v: &Voice) -> (Context, String) {
     (asr, think)
 }
 
-/// `speed` is the client's own, 1 for normal: seimei's speech is stretched to it, at the same pitch.
-pub async fn call(v: Arc<Voice>, mut up: mpsc::Receiver<Up>, down: mpsc::Sender<Down>, speed: f64) {
-    let Some(asr) = v.asr.clone().filter(|a| a.enabled()) else {
-        let _ = down.try_send(Down::Json(json!({"type": "error", "text": "voice needs dictation's OpenRouter key"})));
-        let _ = down.try_send(Down::Json(json!({"type": "state", "state": "ended"})));
+pub(crate) async fn call(s: CallSession, mut up: mpsc::Receiver<Up>) {
+    let Some(asr) = s.v.asr.clone().filter(|a| a.enabled()) else {
+        s.error("voice needs dictation's OpenRouter key");
         return;
     };
-    let mut live = v.events.subscribe();
     let (done, mut done_rx) = mpsc::unbounded_channel();
+    let language = asr.cfg.language.clone();
     let mut c = Direct {
-        v: v.clone(),
-        language: asr.cfg.language.clone(),
+        s,
         asr,
-        down,
         done,
-        cutter: Cutter::default(),
-        paused: false,
+        language,
         answering: None,
         folded: None,
-        speed,
         user_db: None,
         user_levels: VecDeque::new(),
-        turn_db: f64::NEG_INFINITY,
+        cutter: Cutter::default(),
         asr_ctx: Context::default(),
         think_ctx: String::new(),
-        turn: 0,
-        clauses: vec![],
-        ended: false,
-        thinking: false,
-        thought: None,
-        thought_words: String::new(),
-        window: None,
-        windowing: false,
-        asked: HashSet::new(),
-        lookups: vec![],
-        stt_ms: vec![],
-        think_ms: vec![],
-        timing: None,
+        turn: Turn::default(),
         mine: HashSet::new(),
         timings: vec![],
-        split: Splitter::new(),
-        streamed: false,
-        epoch: 0,
-        next_seq: 0,
-        out_seq: 0,
-        queue: VecDeque::new(),
-        rendering: 0,
-        rendered: BTreeMap::new(),
-        ends: BTreeMap::new(),
-        live: false,
-        out: VecDeque::new(),
+        play: Play::default(),
         clock: Instant::now(),
-        heard: String::new(),
-        cut: None,
-        said_state: "",
         pending: None,
-        muted: false,
         unmute_at: None,
-        lines: vec![],
-        started: Instant::now(),
     };
-    c.cutter.set_gate(Some(c.v.cfg.floor_db));
+    c.cutter.set_gate(Some(c.s.v.cfg.floor_db));
     c.refresh();
-    c.v.tts().warm();
-    c.state("listening");
-    v.line.open();
+    c.s.v.tts().warm();
+    c.s.state("listening");
+    c.s.open_line();
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     loop {
         tokio::select! {
             msg = up.recv() => match msg {
                 Some(Up::Audio(pcm)) => c.mic(&pcm),
                 Some(Up::Barge) => c.barge(),
-                Some(Up::Speed(s)) => if s.is_finite() { c.speed = s.clamp(0.5, 1.5) },
-                Some(Up::Mute(on)) => c.pressed_mute(on),
+                Some(Up::Speed(sp)) => c.s.set_speed(sp),
+                Some(Up::Mute(on)) => c.set_muted(on, "the user", false),
                 Some(Up::End) | None => break,
             },
-            ev = live.recv() => match ev {
+            ev = c.s.live.recv() => match ev {
                 Some(ev) => c.event(&ev),
                 None => break,
             },
@@ -391,23 +329,9 @@ pub async fn call(v: Arc<Voice>, mut up: mpsc::Receiver<Up>, down: mpsc::Sender<
             }
         }
     }
-    v.line.close();
-    c.state("ended");
-    v.ended(&c.lines, c.started.elapsed().as_secs(), false);
 }
 
 impl Direct {
-    fn say(&self, msg: Value) {
-        let _ = self.down.try_send(Down::Json(msg));
-    }
-
-    fn state(&mut self, s: &'static str) {
-        if self.said_state != s {
-            self.said_state = s;
-            self.say(json!({"type": "state", "state": s}));
-        }
-    }
-
     /// seimei's audio still plays on the client, or its echo may still come back.
     /// Audio held back while the user talks does not count: the microphone must still hear them finish.
     fn speaking(&self) -> bool {
@@ -415,7 +339,7 @@ impl Direct {
     }
 
     fn refresh(&self) {
-        let (v, done) = (self.v.clone(), self.done.clone());
+        let (v, done) = (self.s.v.clone(), self.done.clone());
         tokio::spawn(async move {
             if let Ok((asr, think)) = tokio::task::spawn_blocking(move || contexts(&v)).await {
                 let _ = done.send(Done::Contexts { asr, think });
@@ -426,7 +350,7 @@ impl Direct {
     fn mic(&mut self, pcm: &[u8]) {
         let mut samples: Vec<i16> = pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
         // Muted: nothing the mic hears counts, even from a client that does not mute itself.
-        if self.muted {
+        if self.s.muted {
             samples.fill(0);
         }
         // While seimei speaks the microphone may be its echo, unless the user barged in and holds the turn.
@@ -439,103 +363,80 @@ impl Direct {
         }
     }
 
+    fn transcribe(&self, pcm: Vec<i16>, idx: usize, window: bool) {
+        let mut ctx = self.asr_ctx.clone();
+        ctx.language = Some(self.language.clone());
+        let (asr, done, turn) = (self.asr.clone(), self.done.clone(), self.turn.id);
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let text = match asr.transcribe(&wav(&pcm), &ctx).await {
+                Ok(v) => ev_str(&v, "text").to_string(),
+                Err(e) => {
+                    if !window {
+                        eprintln!("seimei: voice: speech recognition: {e}");
+                    }
+                    String::new()
+                }
+            };
+            let msg = if window {
+                Done::Window { turn, idx, text }
+            } else {
+                Done::Text { turn, idx, text, ms: t0.elapsed().as_millis() as u64 }
+            };
+            let _ = done.send(msg);
+        });
+    }
+
     fn cut(&mut self, cut: Cut) {
         match cut {
             Cut::Start => {
                 // Speech before the last turn's words went out belongs to that turn.
-                if !self.ended {
+                if !self.turn.ended {
                     self.new_turn();
                 } else {
-                    self.ended = false;
+                    self.turn.ended = false;
                 }
-                self.paused = false;
+                self.turn.paused = false;
             }
             Cut::Pause => {
-                self.paused = true;
+                self.turn.paused = true;
                 let quiet = Duration::from_millis(u64::from(self.cutter.quiet_ms()));
                 let end = Instant::now().checked_sub(quiet).unwrap_or_else(Instant::now);
-                let text = self.all_heard().then(Instant::now);
-                self.timing = Some(Timing {
-                    end,
-                    words: String::new(),
-                    text,
-                    sent: None,
-                    delta: None,
-                    stt: vec![],
-                    think: vec![],
-                });
+                self.turn.timing = Some(Timing::new(end, self.all_heard().then(Instant::now)));
                 self.check_end();
             }
             Cut::Resume => {
-                self.paused = false;
-                self.timing = None;
+                self.turn.paused = false;
+                self.turn.timing = None;
             }
             Cut::Clause(pcm, db) => {
-                let idx = self.clauses.len();
-                self.clauses.push(None);
+                let idx = self.turn.clauses.len();
+                self.turn.clauses.push(None);
                 // Far quieter than the user: someone else in the room, or a TV.
                 if let Some(user) = self.user_db
-                    && db < user - self.v.cfg.near_db
+                    && db < user - self.s.v.cfg.near_db
                 {
                     eprintln!("seimei: voice: a clause at {db:.0} dB, the user at {user:.0} dB: not theirs, dropped");
-                    self.clauses[idx] = Some(String::new());
+                    self.turn.clauses[idx] = Some(String::new());
                     self.check_end();
                     self.maybe_send();
                     return;
                 }
-                self.turn_db = self.turn_db.max(db);
-                let mut ctx = self.asr_ctx.clone();
-                ctx.language = Some(self.language.clone());
-                let (asr, done, turn) = (self.asr.clone(), self.done.clone(), self.turn);
-                tokio::spawn(async move {
-                    let t0 = Instant::now();
-                    let text = match asr.transcribe(&wav(&pcm), &ctx).await {
-                        Ok(v) => v["text"].as_str().unwrap_or("").trim().to_string(),
-                        Err(e) => {
-                            eprintln!("seimei: voice: speech recognition: {e}");
-                            String::new()
-                        }
-                    };
-                    let ms = t0.elapsed().as_millis() as u64;
-                    let _ = done.send(Done::Text { turn, idx, text, ms });
-                });
+                self.turn.db = Some(self.turn.db.map_or(db, |cur| cur.max(db)));
+                self.transcribe(pcm, idx, false);
             }
             Cut::Window(pcm) => {
-                if self.windowing {
-                    return;
+                if !self.turn.windowing {
+                    self.turn.windowing = true;
+                    self.transcribe(pcm, self.turn.clauses.len(), true);
                 }
-                self.windowing = true;
-                let idx = self.clauses.len();
-                let mut ctx = self.asr_ctx.clone();
-                ctx.language = Some(self.language.clone());
-                let (asr, done, turn) = (self.asr.clone(), self.done.clone(), self.turn);
-                tokio::spawn(async move {
-                    let text = match asr.transcribe(&wav(&pcm), &ctx).await {
-                        Ok(v) => v["text"].as_str().unwrap_or("").trim().to_string(),
-                        Err(_) => String::new(),
-                    };
-                    let _ = done.send(Done::Window { turn, idx, text });
-                });
             }
             Cut::End => {
-                self.ended = true;
-                self.paused = false;
-                if self.timing.is_none() {
-                    let end = Instant::now();
-                    self.timing = Some(Timing {
-                        end,
-                        words: String::new(),
-                        text: None,
-                        sent: None,
-                        delta: None,
-                        stt: vec![],
-                        think: vec![],
-                    });
-                }
+                self.turn.ended = true;
+                self.turn.paused = false;
                 let heard = self.all_heard();
-                if let Some(t) = &mut self.timing
-                    && heard
-                {
+                let t = self.turn.timing.get_or_insert_with(|| Timing::new(Instant::now(), None));
+                if heard {
                     t.text.get_or_insert_with(Instant::now);
                 }
                 self.maybe_send();
@@ -545,15 +446,15 @@ impl Direct {
 
     /// The user paused and every clause has its text: words that sound finished end the turn after a short pause, words that trail off after a long one.
     fn check_end(&mut self) {
-        if !self.paused || self.ended || !self.all_heard() {
+        if !self.turn.paused || self.turn.ended || !self.all_heard() {
             return;
         }
-        let cfg = &self.v.cfg;
+        let cfg = &self.s.v.cfg;
         let ms = if finished(&self.words()) { cfg.end_finished_ms } else { cfg.end_trailing_ms };
         if self.cutter.quiet_ms() >= ms {
             self.cutter.close();
-            self.paused = false;
-            self.ended = true;
+            self.turn.paused = false;
+            self.turn.ended = true;
             self.maybe_send();
         } else {
             self.cutter.set_end(ms);
@@ -564,7 +465,7 @@ impl Direct {
     /// Its reply stops, the rest of it is not spoken, and the next message completes it, so the dispatcher answers both as one.
     fn fold(&mut self) {
         let Some(id) = self.answering.take() else { return };
-        let heard = self.heard.trim().to_string();
+        let heard = self.play.heard.trim().to_string();
         self.mine.remove(&id);
         self.timings.retain(|(t, _)| *t != id);
         self.silence();
@@ -578,122 +479,104 @@ impl Direct {
         if let Some(p) = &mut self.pending {
             p.done.get_or_insert_with(Instant::now);
         }
-        self.epoch += 1;
-        self.queue.clear();
-        self.rendered.clear();
-        self.rendering = 0;
-        self.out_seq = self.next_seq;
-        for (_, text) in std::mem::take(&mut self.ends) {
+        self.play.epoch += 1;
+        self.play.queue.clear();
+        self.play.rendered.clear();
+        self.play.rendering = 0;
+        self.play.out_seq = self.play.next_seq;
+        for (_, text) in std::mem::take(&mut self.play.ends) {
             self.said(text);
         }
-        let had = !self.out.is_empty() || self.speaking();
-        self.out.clear();
+        let had = !self.play.out.is_empty() || self.speaking();
+        self.play.out.clear();
         self.clock = Instant::now().checked_sub(TAIL).unwrap_or_else(Instant::now);
-        self.split = Splitter::new();
-        self.streamed = false;
-        self.heard.clear();
+        self.play.split = Splitter::new();
+        self.play.streamed = false;
+        self.play.heard.clear();
         if had {
-            self.say(json!({"type": "flush"}));
+            self.s.say(json!({"type": "flush"}));
         }
     }
 
     fn new_turn(&mut self) {
-        self.turn += 1;
-        self.clauses.clear();
-        self.ended = false;
-        self.thinking = false;
-        self.thought = None;
-        self.thought_words.clear();
-        self.window = None;
-        self.windowing = false;
-        self.asked.clear();
-        self.lookups.clear();
-        self.timing = None;
-        self.stt_ms.clear();
-        self.think_ms.clear();
-        self.turn_db = f64::NEG_INFINITY;
+        self.turn = Turn { id: self.turn.id + 1, ..Turn::default() };
         self.refresh();
     }
 
     /// The turn's words so far, the clauses that have their text.
     fn words(&self) -> String {
-        let parts: Vec<&str> = self.clauses.iter().flatten().map(String::as_str).filter(|t| !t.is_empty()).collect();
-        parts.join(" ")
+        self.turn.clauses.iter().flatten().map(String::as_str).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")
     }
 
     fn all_heard(&self) -> bool {
-        self.clauses.iter().all(Option::is_some)
+        self.turn.clauses.iter().all(Option::is_some)
     }
 
     /// Pre-think on the words so far, when there are new ones and it is not too soon.
     /// The words are the clauses heard so far, then the window of the clause after them.
     fn maybe_think(&mut self) {
-        if self.ended || self.thinking || self.thought.is_some_and(|t| t.elapsed() < THINK_EVERY) {
+        if self.turn.ended || self.turn.thinking || self.turn.thought.is_some_and(|t| t.elapsed() < THINK_EVERY) {
             return;
         }
-        let upto = self.clauses.iter().take_while(|c| c.is_some()).count();
-        let mut parts: Vec<String> = self.clauses[..upto].iter().flatten().cloned().collect();
-        if let Some((idx, text)) = &self.window
+        let upto = self.turn.clauses.iter().take_while(|c| c.is_some()).count();
+        let mut parts: Vec<String> = self.turn.clauses[..upto].iter().flatten().cloned().collect();
+        if let Some((idx, text)) = &self.turn.window
             && *idx == upto
         {
             parts.push(text.clone());
         }
         let words = parts.join(" ").trim().to_string();
-        if words.is_empty() || words == self.thought_words {
+        if words.is_empty() || words == self.turn.thought_words {
             return;
         }
-        self.thought_words = words.clone();
-        self.thinking = true;
-        self.thought = Some(Instant::now());
-        let (v, done, turn, ctx) = (self.v.clone(), self.done.clone(), self.turn, self.think_ctx.clone());
+        self.turn.thought_words = words.clone();
+        self.turn.thinking = true;
+        self.turn.thought = Some(Instant::now());
+        let (v, done, turn, ctx) = (self.s.v.clone(), self.done.clone(), self.turn.id, self.think_ctx.clone());
         tokio::spawn(async move {
             let t0 = Instant::now();
             let guess = v.think().guess(&ctx, &words).await.unwrap_or_else(|e| {
                 eprintln!("seimei: voice: pre-think: {e}");
                 Default::default()
             });
-            let ms = t0.elapsed().as_millis() as u64;
-            let _ = done.send(Done::Guess { turn, guess, ms });
+            let _ = done.send(Done::Guess { turn, guess, ms: t0.elapsed().as_millis() as u64 });
         });
     }
 
     /// The turn ended and every clause has its text: the words go to the dispatcher.
     fn maybe_send(&mut self) {
-        if !self.ended || !self.all_heard() {
+        if !self.turn.ended || !self.all_heard() {
             return;
         }
         let words = self.words();
-        let t = self.timing.take();
+        let t = self.turn.timing.take();
         if words.is_empty() || fillers_only(&words) {
             if !words.is_empty() {
                 eprintln!("seimei: voice: only fillers, no turn: {words:?}");
             }
             // Nothing came of it: a cut reply stays cut, but no message goes on from the last one.
             if let Some(heard) = self.folded.take().filter(|h| !h.is_empty()) {
-                self.cut = Some(heard);
+                self.play.cut = Some(heard);
             }
             self.new_turn();
             return;
         }
         // The user's level, for telling their voice from others'.
-        if self.turn_db.is_finite() {
-            self.user_levels.push_back(self.turn_db);
+        if let Some(db) = self.turn.db {
+            self.user_levels.push_back(db);
             if self.user_levels.len() > USER_TURNS {
                 self.user_levels.pop_front();
             }
             let user = self.user_levels.iter().copied().fold(f64::INFINITY, f64::min);
             self.user_db = Some(user);
-            let gate = self.v.cfg.floor_db.max(user - self.v.cfg.near_db);
+            let gate = self.s.v.cfg.floor_db.max(user - self.s.v.cfg.near_db);
             self.cutter.set_gate(Some(gate));
-            eprintln!(
-                "seimei: voice: turn at {:.0} dB, the user at {user:.0} dB, voice opens at {gate:.0} dB",
-                self.turn_db
-            );
+            eprintln!("seimei: voice: turn at {db:.0} dB, the user at {user:.0} dB, voice opens at {gate:.0} dB");
         }
         let mut extra = vec![];
-        let language = language_of(&words, &self.v.cfg.additional_languages);
+        let language = language_of(&words, &self.s.v.cfg.additional_languages);
         if let Some(lang) = language
-            && lang != self.v.cfg.default_language
+            && lang != self.s.v.cfg.default_language
         {
             extra.push(format!("[voice call: the user spoke {}; answer in it]", language_name(lang)));
         }
@@ -707,25 +590,25 @@ impl Direct {
             extra.push(format!(
                 "[voice call: the user goes on from their last message, which they had not finished: answer both as one request. {heard}]"
             ));
-            self.cut = None;
+            self.play.cut = None;
         }
-        if let Some(cut) = self.cut.take() {
+        if let Some(cut) = self.play.cut.take() {
             extra.push(format!("[voice call: the user cut your last reply off after \"{}\"]", chars(&cut, 300)));
         }
-        if !self.lookups.is_empty() {
+        if !self.turn.lookups.is_empty() {
             extra.push("[looked up while the user talked; check anything that matters]".into());
-            for (key, out) in &self.lookups {
+            for (key, out) in &self.turn.lookups {
                 extra.push(format!("{key}:\n{}", chars(out, LOOKUP_MAX)));
             }
         }
-        let id = self.v.dispatcher.send_spoken(&words, &extra.join("\n"));
+        let id = self.s.v.dispatcher.send_spoken(&words, &extra.join("\n"));
         self.mine.insert(id);
         self.answering = Some(id);
-        self.lines.push(format!("user: {words}"));
-        self.say(json!({"type": "said", "who": "user", "text": words}));
+        self.s.lines.push(format!("user: {words}"));
+        self.s.said("user", &words);
         if let Some(mut t) = t {
-            t.stt = std::mem::take(&mut self.stt_ms);
-            t.think = std::mem::take(&mut self.think_ms);
+            t.stt = std::mem::take(&mut self.turn.stt_ms);
+            t.think = std::mem::take(&mut self.turn.think_ms);
             t.words = chars(&words, 80);
             t.sent = Some(Instant::now());
             self.timings.push((id, t));
@@ -740,17 +623,18 @@ impl Direct {
                 self.think_ctx = think;
             }
             Done::Text { turn, idx, text, ms } => {
-                if turn != self.turn || idx >= self.clauses.len() {
+                if turn != self.turn.id || idx >= self.turn.clauses.len() {
                     return;
                 }
                 // The user's first real words while seimei still answers them: their last message was not done.
                 if self.answering.is_some() && !text.is_empty() && !fillers_only(&text) {
                     self.fold();
                 }
-                self.clauses[idx] = Some(text);
-                self.stt_ms.push(ms);
-                if let Some(t) = &mut self.timing
-                    && self.clauses.iter().all(Option::is_some)
+                self.turn.clauses[idx] = Some(text);
+                self.turn.stt_ms.push(ms);
+                let heard = self.all_heard();
+                if let Some(t) = &mut self.turn.timing
+                    && heard
                 {
                     t.text = Some(Instant::now());
                 }
@@ -759,27 +643,25 @@ impl Direct {
                 self.maybe_send();
             }
             Done::Window { turn, idx, text } => {
-                self.windowing = false;
-                if turn == self.turn && !text.is_empty() {
-                    self.window = Some((idx, text));
+                self.turn.windowing = false;
+                if turn == self.turn.id && !text.is_empty() {
+                    self.turn.window = Some((idx, text));
                     self.maybe_think();
                 }
             }
             Done::Guess { turn, guess, ms } => {
-                if turn != self.turn {
+                if turn != self.turn.id {
                     return;
                 }
-                self.thinking = false;
-                self.think_ms.push(ms);
+                self.turn.thinking = false;
+                self.turn.think_ms.push(ms);
                 for (name, params) in guess.lookups {
-                    let key = format!(
-                        "{name}({})",
-                        params.as_object().and_then(|o| o.values().next()).and_then(Value::as_str).unwrap_or("")
-                    );
-                    if !self.asked.insert(key.clone()) {
+                    let arg = params.as_object().and_then(|o| o.values().next()).and_then(Value::as_str).unwrap_or("");
+                    let key = format!("{name}({arg})");
+                    if !self.turn.asked.insert(key.clone()) {
                         continue;
                     }
-                    let (v, done, turn) = (self.v.clone(), self.done.clone(), self.turn);
+                    let (v, done, turn) = (self.s.v.clone(), self.done.clone(), self.turn.id);
                     tokio::spawn(async move {
                         let input = json!({"tool": name, "input": params});
                         let out = tokio::task::spawn_blocking(move || {
@@ -794,19 +676,19 @@ impl Direct {
                 self.maybe_think();
             }
             Done::Lookup { turn, key, out } => {
-                if turn == self.turn {
-                    self.lookups.push((key, out));
+                if turn == self.turn.id {
+                    self.turn.lookups.push((key, out));
                 }
             }
             Done::Audio { epoch, seq, text, pcm, by, ms } => {
-                if epoch != self.epoch {
+                if epoch != self.play.epoch {
                     return;
                 }
-                self.rendering -= 1;
+                self.play.rendering -= 1;
                 if pcm.is_empty() {
                     eprintln!("seimei: voice: tts gave nothing for {:?} in {ms} ms", chars(&text, 60));
                 }
-                self.rendered.insert(seq, (text, pcm, by));
+                self.play.rendered.insert(seq, (text, pcm, by));
                 self.render();
             }
         }
@@ -815,22 +697,31 @@ impl Direct {
     /// A piece of a reply to speak, in order.
     fn speak(&mut self, text: String) {
         // Muted: the reply is only text in the chat.
-        if self.muted {
+        if self.s.muted {
             return;
         }
-        self.queue.push_back(text);
+        self.play.queue.push_back(text);
         self.render();
+    }
+
+    fn speak_all(&mut self, text: &str) {
+        let mut s = Splitter::new();
+        let mut pieces = s.push(text);
+        pieces.extend(s.end());
+        for p in pieces {
+            self.speak(p);
+        }
     }
 
     /// Render the next pieces, and move rendered ones out in order.
     fn render(&mut self) {
-        while self.rendering < RENDERING
-            && let Some(text) = self.queue.pop_front()
+        while self.play.rendering < RENDERING
+            && let Some(text) = self.play.queue.pop_front()
         {
             let (v, done, epoch, seq, speed) =
-                (self.v.clone(), self.done.clone(), self.epoch, self.next_seq, self.speed);
-            self.next_seq += 1;
-            self.rendering += 1;
+                (self.s.v.clone(), self.done.clone(), self.play.epoch, self.play.next_seq, self.s.speed);
+            self.play.next_seq += 1;
+            self.play.rendering += 1;
             tokio::spawn(async move {
                 let t0 = Instant::now();
                 let (pcm, by) = v.tts().speak(&text).await.unwrap_or_else(|e| {
@@ -838,23 +729,22 @@ impl Direct {
                     (vec![], By::OpenRouter)
                 });
                 let pcm = super::speech::stretch(&pcm, speed);
-                let ms = t0.elapsed().as_millis() as u64;
-                let _ = done.send(Done::Audio { epoch, seq, text, pcm, by, ms });
+                let _ = done.send(Done::Audio { epoch, seq, text, pcm, by, ms: t0.elapsed().as_millis() as u64 });
             });
         }
-        while !self.pending.as_ref().is_some_and(|p| self.out_seq >= p.mark)
-            && let Some((text, pcm, by)) = self.rendered.remove(&self.out_seq)
+        while !self.pending.as_ref().is_some_and(|p| self.play.out_seq >= p.mark)
+            && let Some((text, pcm, by)) = self.play.rendered.remove(&self.play.out_seq)
         {
-            let seq = self.out_seq;
-            self.out_seq += 1;
+            let seq = self.play.out_seq;
+            self.play.out_seq += 1;
             if !pcm.is_empty() {
                 self.first_sound(by);
                 self.saying(&text);
-                self.heard.push_str(&text);
-                self.heard.push(' ');
-                self.out.extend(pcm);
+                self.play.heard.push_str(&text);
+                self.play.heard.push(' ');
+                self.play.out.extend(pcm);
             }
-            if let Some(all) = self.ends.remove(&seq) {
+            if let Some(all) = self.play.ends.remove(&seq) {
                 self.said(all);
             }
             // The last piece before a hang up or mute: it acts once this has played.
@@ -871,23 +761,23 @@ impl Direct {
 
     /// A piece on the page's live line as it starts to play.
     fn saying(&mut self, text: &str) {
-        let text = if self.live { format!(" {text}") } else { text.to_string() };
-        self.live = true;
-        self.say(json!({"type": "saying", "text": text}));
+        let text = if self.play.live { format!(" {text}") } else { text.to_string() };
+        self.play.live = true;
+        self.s.say(json!({"type": "saying", "text": text}));
     }
 
     /// A reply ended: the page's live line becomes a finished turn.
     fn said(&mut self, text: String) {
-        self.live = false;
-        self.say(json!({"type": "said", "who": "partner", "text": text}));
+        self.play.live = false;
+        self.s.said("partner", &text);
     }
 
     /// The reply's text ended: the page hears so once its last piece plays, or now when all of it went out.
     fn reply_ended(&mut self, text: String) {
-        if self.queue.is_empty() && self.out_seq == self.next_seq {
+        if self.play.queue.is_empty() && self.play.out_seq == self.play.next_seq {
             self.said(text);
         } else {
-            self.ends.insert(self.next_seq + self.queue.len() as u64 - 1, text);
+            self.play.ends.insert(self.play.next_seq + self.play.queue.len() as u64 - 1, text);
         }
     }
 
@@ -897,56 +787,59 @@ impl Direct {
         if self.cutter.in_turn() {
             return;
         }
-        if self.clock < now && !self.out.is_empty() {
+        if self.clock < now && !self.play.out.is_empty() {
             self.clock = now;
         }
-        while !self.out.is_empty() && self.clock < now + AHEAD {
-            let n = CHUNK.min(self.out.len());
-            let chunk: Vec<u8> = self.out.drain(..n).collect();
+        while !self.play.out.is_empty() && self.clock < now + AHEAD {
+            let n = CHUNK.min(self.play.out.len());
+            let chunk: Vec<u8> = self.play.out.drain(..n).collect();
             self.clock += Duration::from_secs_f64(n as f64 / (2.0 * f64::from(RATE)));
-            let _ = self.down.try_send(Down::Audio(chunk));
+            self.s.audio(chunk);
         }
-        let state = if self.out.is_empty() && self.clock <= now { "listening" } else { "speaking" };
-        if state == "listening" && self.said_state == "speaking" && !self.heard.is_empty() {
-            self.heard.clear();
+        let state = if self.play.out.is_empty() && self.clock <= now { "listening" } else { "speaking" };
+        if state == "listening" && self.s.said_state == "speaking" && !self.play.heard.is_empty() {
+            self.play.heard.clear();
         }
-        self.state(state);
+        self.s.state(state);
     }
 
     /// A call tool of the dispatcher's (a flashed `call` event): it comes right after the reply text before it.
     /// A hang up or a mute waits for that text to play; the words after it are not spoken.
     fn call_tool(&mut self, ev: &Value) {
-        let what = ev["do"].as_str().unwrap_or("");
+        let what = ev_str(ev, "do");
         if what == "unmute" {
             self.pending = None;
-            self.set_muted(false, "seimei");
+            self.set_muted(false, "seimei", true);
             return;
         }
         let act = match what {
             "hang up" => Act::HangUp,
-            "mute" if !self.muted => Act::Mute(ev["seconds"].as_f64().map(Duration::from_secs_f64)),
+            "mute" if !self.s.muted => Act::Mute(ev["seconds"].as_f64().map(Duration::from_secs_f64)),
             _ => return,
         };
         // The text before the tool is whole: a sentence still in the splitter is spoken too.
-        if let Some(rest) = self.split.end() {
+        if let Some(rest) = self.play.split.end() {
             self.speak(rest);
         }
-        let mark = self.next_seq + self.queue.len() as u64;
-        let done = (self.out_seq >= mark).then(|| self.played_at());
-        eprintln!("seimei: voice: seimei asks to {what} after {} more piece(s)", mark.saturating_sub(self.out_seq));
+        let mark = self.play.next_seq + self.play.queue.len() as u64;
+        let done = (self.play.out_seq >= mark).then(|| self.played_at());
+        eprintln!(
+            "seimei: voice: seimei asks to {what} after {} more piece(s)",
+            mark.saturating_sub(self.play.out_seq)
+        );
         self.pending = Some(Pending { act, mark, done, asked: Instant::now() });
     }
 
     /// When the client will have played all the audio that went or goes out so far.
     fn played_at(&self) -> Instant {
-        self.clock.max(Instant::now()) + Duration::from_secs_f64(self.out.len() as f64 / (2.0 * f64::from(RATE)))
+        self.clock.max(Instant::now()) + Duration::from_secs_f64(self.play.out.len() as f64 / (2.0 * f64::from(RATE)))
     }
 
     /// Each tick: a pending hang up or mute whose words played, and a timed mute's end. True to hang up.
     fn act(&mut self) -> bool {
         let now = Instant::now();
-        if self.muted && self.unmute_at.is_some_and(|t| t <= now) {
-            self.set_muted(false, "the timer");
+        if self.s.muted && self.unmute_at.is_some_and(|t| t <= now) {
+            self.set_muted(false, "the timer", true);
         }
         let Some(p) = &self.pending else { return false };
         if !p.done.is_some_and(|t| t + HANG_TAIL <= now) {
@@ -960,7 +853,7 @@ impl Direct {
                 true
             }
             Act::Mute(secs) => {
-                self.set_muted(true, "seimei");
+                self.set_muted(true, "seimei", true);
                 self.unmute_at = secs.map(|s| now + s);
                 eprintln!("seimei: voice: the mute went out {ms} ms after seimei asked");
                 false
@@ -968,56 +861,45 @@ impl Direct {
         }
     }
 
-    /// seimei mutes or unmutes: the client sets its mute button so, and a short tone says it, falling for mute and rising for unmute.
+    /// Mutes or unmutes the call; when `notify` is true, updates the client's mute button and plays a short tone.
     /// A mute also stops seimei's voice: what plays and what is queued is cut.
-    fn set_muted(&mut self, on: bool, by: &str) {
+    fn set_muted(&mut self, on: bool, by: &str, notify: bool) {
+        if !notify && on && self.pending.as_ref().is_some_and(|p| matches!(p.act, Act::Mute(_))) {
+            self.pending = None;
+        }
         self.unmute_at = None;
-        if self.muted == on {
+        if self.s.muted == on {
             return;
         }
         if on {
             self.silence();
         }
-        self.muted = on;
-        eprintln!("seimei: voice: {by} {} the call", if on { "muted" } else { "unmuted" });
-        self.say(json!({"type": "mute", "muted": on}));
-        self.out.extend(tone(on));
-        self.send_audio();
-    }
-
-    /// The user pressed their mute button: the same pause, with no tone, since they know.
-    fn pressed_mute(&mut self, on: bool) {
-        eprintln!("seimei: voice: the user {} the call", if on { "muted" } else { "unmuted" });
-        if on && self.pending.as_ref().is_some_and(|p| matches!(p.act, Act::Mute(_))) {
-            self.pending = None;
+        self.s.set_muted(on, by, notify);
+        if notify {
+            self.play.out.extend(tone(on));
+            self.send_audio();
         }
-        self.unmute_at = None;
-        if on && !self.muted {
-            self.silence();
-        }
-        self.muted = on;
     }
 
     /// The client heard the user over seimei and cut its playback: what is still to say is dropped.
     fn barge(&mut self) {
-        let heard = self.heard.trim().to_string();
-        eprintln!("seimei: voice: barge{}", if self.speaking() { "" } else { ", seimei was quiet" });
-        if !self.speaking() {
+        let heard = self.play.heard.trim().to_string();
+        if !self.s.barge(self.speaking(), "seimei") {
             return;
         }
         // Quiet now: the words that set the barge off, which the client sends next, are the user's turn.
         self.silence();
         if !heard.is_empty() {
-            self.lines.push(format!("(the user cut seimei off after: {heard})"));
+            self.s.lines.push(format!("(the user cut seimei off after: {heard})"));
         }
         // A reply still coming stops here: the rest of it is not spoken, and the words that cut it complete the last message.
-        self.heard = heard.clone();
+        self.play.heard = heard.clone();
         if self.answering.is_some() {
             self.fold();
         } else if !heard.is_empty() {
-            self.cut = Some(heard);
+            self.play.cut = Some(heard);
         }
-        self.heard.clear();
+        self.play.heard.clear();
         for cut in self.cutter.barge() {
             self.cut(cut);
         }
@@ -1026,54 +908,44 @@ impl Direct {
     /// A thread event: seimei's replies to this call stream in as deltas, and its news in the chat is said whole.
     fn event(&mut self, ev: &Value) {
         let re = ev["re"].as_i64().is_some_and(|r| self.mine.contains(&r));
-        match ev["type"].as_str().unwrap_or("") {
+        match ev_str(ev, "type") {
             // The user typed in the chat while muted: they are back, so the mic is live again. The message itself is a normal one.
-            "user" if ev["voice"] != true && ev.get("thread").is_none() && self.muted => {
-                self.set_muted(false, "a typed message");
+            "user" if ev["voice"] != true && ev.get("thread").is_none() && self.s.muted => {
+                self.set_muted(false, "a typed message", true);
             }
             "call" => self.call_tool(ev),
             "delta" if re && ev["lane"] == "c" => {
                 if let Some((_, t)) = self.timings.iter_mut().find(|(id, _)| Some(*id) == ev["re"].as_i64()) {
                     t.delta.get_or_insert_with(Instant::now);
                 }
-                self.streamed = true;
-                for piece in self.split.push(ev["text"].as_str().unwrap_or("")) {
+                self.play.streamed = true;
+                for piece in self.play.split.push(ev["text"].as_str().unwrap_or("")) {
                     self.speak(piece);
                 }
             }
-            "assistant" if ev["lane"].as_str().unwrap_or("c") == "c" => {
-                let text = ev["text"].as_str().unwrap_or("").trim().to_string();
+            "assistant" if is_chat_lane(ev) => {
+                let text = ev_str(ev, "text");
+                let from_event = ev.get("from").is_some_and(|f| !f.is_null());
                 if re {
                     if self.answering == ev["re"].as_i64() {
                         self.answering = None;
                     }
-                    if self.streamed {
-                        if let Some(rest) = self.split.end() {
+                    if self.play.streamed {
+                        if let Some(rest) = self.play.split.end() {
                             self.speak(rest);
                         }
                     } else {
                         // A harness that does not stream: the whole reply at once.
-                        let mut s = Splitter::new();
-                        let mut pieces = s.push(&text);
-                        pieces.extend(s.end());
-                        for p in pieces {
-                            self.speak(p);
-                        }
+                        self.speak_all(text);
                     }
-                    self.streamed = false;
-                    self.split = Splitter::new();
-                } else if ev.get("from").is_some_and(|f| !f.is_null()) && !text.is_empty() {
+                    (self.play.streamed, self.play.split) = (false, Splitter::new());
+                } else if from_event && !text.is_empty() {
                     // An event turn's reply that came to the chat: news the user should hear.
-                    let mut s = Splitter::new();
-                    let mut pieces = s.push(&text);
-                    pieces.extend(s.end());
-                    for p in pieces {
-                        self.speak(p);
-                    }
+                    self.speak_all(text);
                 }
-                if !text.is_empty() && (re || ev.get("from").is_some_and(|f| !f.is_null())) {
-                    self.lines.push(format!("seimei: {text}"));
-                    self.reply_ended(text);
+                if !text.is_empty() && (re || from_event) {
+                    self.s.lines.push(format!("seimei: {text}"));
+                    self.reply_ended(text.into());
                 }
             }
             _ => {}
@@ -1084,8 +956,7 @@ impl Direct {
     fn first_sound(&mut self, by: By) {
         let Some(i) = self.timings.iter().position(|(_, t)| t.delta.is_some()) else { return };
         let (_, t) = self.timings.remove(i);
-        let stt: Vec<String> = t.stt.iter().map(|ms| ms.to_string()).collect();
-        let think: Vec<String> = t.think.iter().map(|ms| ms.to_string()).collect();
+        let ms = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         eprintln!(
             "seimei: voice: direct turn: from the end of speech: text {}, sent {}, first delta {}, first reply sound {} by {}; stt ms [{}], pre-think ms [{}], after {:?}",
             secs(t.end, t.text),
@@ -1093,8 +964,8 @@ impl Direct {
             secs(t.end, t.delta),
             secs(t.end, Some(Instant::now())),
             by.name(),
-            stt.join(", "),
-            think.join(", "),
+            ms(&t.stt),
+            ms(&t.think),
             t.words,
         );
     }

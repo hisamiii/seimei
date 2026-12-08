@@ -263,12 +263,12 @@ pub fn stretch(pcm: &[u8], speed: f64) -> Vec<u8> {
 #[derive(Default)]
 pub struct Splitter {
     buf: String,
-    first: bool,
+    continued: bool,
 }
 
 impl Splitter {
     pub fn new() -> Splitter {
-        Splitter { buf: String::new(), first: true }
+        Splitter::default()
     }
 
     /// More text; the pieces it completes.
@@ -279,7 +279,7 @@ impl Splitter {
             let piece: String = self.buf.drain(..at).collect();
             if let Some(p) = clean(&piece) {
                 out.push(p);
-                self.first = false;
+                self.continued = true;
             }
         }
         out
@@ -287,7 +287,7 @@ impl Splitter {
 
     /// The reply ended: what is left.
     pub fn end(&mut self) -> Option<String> {
-        self.first = true;
+        self.continued = false;
         clean(&std::mem::take(&mut self.buf))
     }
 
@@ -312,7 +312,7 @@ impl Splitter {
             if b[i] == b'\n' {
                 return Some(i + 1);
             }
-            if self.first && matches!(b[i], b',' | b';' | b':') && next.is_some_and(|n| n.is_ascii_whitespace()) {
+            if !self.continued && matches!(b[i], b',' | b';' | b':') && next.is_some_and(|n| n.is_ascii_whitespace()) {
                 let words = self.buf[..i].split_whitespace().count();
                 if words >= FIRST_WORDS {
                     return Some(i + 2);

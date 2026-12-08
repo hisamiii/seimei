@@ -106,10 +106,15 @@ pub struct Config {
 
 impl Config {
     pub fn from_toml(t: Option<&toml::Value>) -> Config {
-        let s = |k: &str, d: &str| t.and_then(|t| t.get(k)).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+        let get = |k: &str| t.and_then(|t| t.get(k));
+        let s = |k: &str, d: &str| get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+        let flag = |k: &str, d: bool| get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+        let int = |k: &str, d: i64| get(k).and_then(|v| v.as_integer()).unwrap_or(d);
+        let num = |k: &str, d: f64| {
+            get(k).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).unwrap_or(d)
+        };
         let list = |k: &str| -> Option<Vec<String>> {
-            let v = t.and_then(|t| t.get(k))?;
-            Some(v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect())
+            Some(get(k)?.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect())
         };
         let mut sections = list("sections").unwrap_or_else(|| pack::SECTIONS.map(String::from).to_vec());
         sections.retain(|x| {
@@ -129,34 +134,22 @@ impl Config {
             );
             multilingual_mode = "request".into();
         }
-        let num = |k: &str, d: f64| {
-            t.and_then(|t| t.get(k))
-                .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
-                .unwrap_or(d)
-        };
-        let ms = |k: &str, d: i64| {
-            t.and_then(|t| t.get(k)).and_then(|v| v.as_integer()).unwrap_or(d).clamp(300, 10_000) as u32
-        };
-        let pronounce = (t.and_then(|t| t.get("pronounce")).and_then(|p| p.as_table()).into_iter().flatten())
+        let pronounce = (get("pronounce").and_then(|p| p.as_table()).into_iter().flatten())
             .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
             .collect();
         Config {
-            on: t.and_then(|t| t.get("on")).and_then(|v| v.as_bool()).unwrap_or(false),
+            on: flag("on", false),
             url: s("url", "wss://api.phonic.ai/v1/sts/ws"),
             key_file: expand(&s("key_file", "~/.config/phonic/api_key")).into(),
             model: s("model", "phonic-1"),
             voice: s("voice", ""),
             turn_taking: s("turn_taking", "eager"),
             intelligence_level: s("intelligence_level", "standard"),
-            audio_speed: t
-                .and_then(|t| t.get("audio_speed"))
-                .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
-                .unwrap_or(1.0)
-                .clamp(0.5, 1.5),
+            audio_speed: num("audio_speed", 1.0).clamp(0.5, 1.5),
             default_language: s("default_language", "en"),
             additional_languages,
             multilingual_mode,
-            idle: t.and_then(|t| t.get("idle")).and_then(|v| v.as_integer()).unwrap_or(300).clamp(10, 3600) as u64,
+            idle: int("idle", 300).clamp(10, 3600) as u64,
             sections,
             memory: Some(s("memory", "")).filter(|m| !m.is_empty()).map(|m| expand(&m).into()),
             roots: list("roots").unwrap_or_default().iter().map(|r| expand(r).into()).collect(),
@@ -172,9 +165,9 @@ impl Config {
             heygen_model: s("heygen_model", "heygen-voice-1-turbo"),
             heygen_key_file: expand(&s("heygen_key_file", "~/.config/heygen/api_key")).into(),
             heygen_url: s("heygen_url", "https://api.heygen.com").trim_end_matches('/').to_string(),
-            tts_fallback: t.and_then(|t| t.get("tts_fallback")).and_then(|v| v.as_bool()).unwrap_or(true),
-            end_finished_ms: ms("end_finished_ms", 400),
-            end_trailing_ms: ms("end_trailing_ms", 2500),
+            tts_fallback: flag("tts_fallback", true),
+            end_finished_ms: int("end_finished_ms", 400).clamp(300, 10_000) as u32,
+            end_trailing_ms: int("end_trailing_ms", 2500).clamp(300, 10_000) as u32,
             near_db: num("near_db", 15.0).clamp(3.0, 40.0),
             floor_db: num("floor_db", -60.0).clamp(-90.0, -10.0),
             think_model: s("think_model", "mistralai/mistral-small-3.2-24b-instruct"),
@@ -217,12 +210,105 @@ impl Line {
         self.calls.load(Ordering::Relaxed) > 0
     }
 
-    fn open(&self) {
+    pub(crate) fn open(&self) {
         self.calls.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.calls.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn ev_str<'a>(ev: &'a Value, key: &str) -> &'a str {
+    ev[key].as_str().unwrap_or("").trim()
+}
+
+pub(crate) fn is_chat_lane(ev: &Value) -> bool {
+    ev["lane"].as_str().unwrap_or("c") == "c"
+}
+
+/// Shared client-facing lifecycle for a voice call, owned by either the Phonic bridge or a direct call.
+/// Manages client framing, state transitions, speed and mute state, event subscription, transcript lines and end cleanup.
+pub(crate) struct CallSession {
+    pub(crate) v: Arc<Voice>,
+    down: mpsc::Sender<Down>,
+    pub(crate) live: mpsc::Receiver<crate::events::Event>,
+    pub(crate) said_state: &'static str,
+    pub(crate) speed: f64,
+    pub(crate) muted: bool,
+    pub(crate) lines: Vec<String>,
+    started: Instant,
+    summary: bool,
+    line_open: bool,
+}
+
+impl CallSession {
+    pub(crate) fn new(v: Arc<Voice>, down: mpsc::Sender<Down>, speed: Option<f64>, direct: bool) -> Self {
+        let live = v.events.subscribe();
+        let speed = speed.filter(|s| s.is_finite()).unwrap_or(v.cfg.audio_speed).clamp(0.5, 1.5);
+        let (said_state, muted, lines, started, summary, line_open) =
+            ("", false, vec![], Instant::now(), !direct, false);
+        CallSession { v, down, live, said_state, speed, muted, lines, started, summary, line_open }
+    }
+
+    pub(crate) fn open_line(&mut self) {
+        if !self.line_open {
+            self.v.line.open();
+            self.line_open = true;
+        }
+    }
+
+    pub(crate) fn say(&self, msg: Value) {
+        let _ = self.down.try_send(Down::Json(msg));
+    }
+
+    pub(crate) fn audio(&self, pcm: Vec<u8>) {
+        let _ = self.down.try_send(Down::Audio(pcm));
+    }
+
+    pub(crate) fn state(&mut self, s: &'static str) {
+        if self.said_state != s {
+            self.said_state = s;
+            self.say(json!({"type": "state", "state": s}));
+        }
+    }
+
+    pub(crate) fn said(&self, who: &str, text: &str) {
+        self.say(json!({"type": "said", "who": who, "text": text}));
+    }
+
+    pub(crate) fn error(&self, text: &str) {
+        self.say(json!({"type": "error", "text": text}));
+    }
+
+    pub(crate) fn set_speed(&mut self, s: f64) {
+        if s.is_finite() {
+            self.speed = s.clamp(0.5, 1.5);
+        }
+    }
+
+    pub(crate) fn barge(&self, speaking: bool, who: &str) -> bool {
+        let tail = if speaking { String::new() } else { format!(", {who} was quiet") };
+        eprintln!("seimei: voice: barge{tail}");
+        speaking
+    }
+
+    pub(crate) fn set_muted(&mut self, on: bool, by: &str, notify: bool) {
+        self.muted = on;
+        eprintln!("seimei: voice: {by} {} the call", if on { "muted" } else { "unmuted" });
+        if notify {
+            self.say(json!({"type": "mute", "muted": on}));
+        }
+    }
+}
+
+impl Drop for CallSession {
+    fn drop(&mut self) {
+        if self.line_open {
+            self.v.line.close();
+        }
+        self.state("ended");
+        self.v.ended(&self.lines, self.started.elapsed().as_secs(), self.summary);
     }
 }
 
@@ -436,16 +522,16 @@ impl Voice {
 
     /// A lookup's answer. Blocking: it reads files and state.
     pub fn lookup(&self, name: &str, p: &Value) -> String {
-        let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
+        let s = |k: &str| p[k].as_str().unwrap_or("");
         let out = match name {
             "board" | "shikigami" | "sessions" => tool_text(&(self.read)(name, p)),
-            "search_notes" => lookups::search_notes(&self.notes(), &s("query")),
-            "search_memory" => lookups::search_memory(&self.memory_index(), &s("query")),
+            "search_notes" => lookups::search_notes(&self.notes(), s("query")),
+            "search_memory" => lookups::search_memory(&self.memory_index(), s("query")),
             "read_memory" => match &self.cfg.memory {
-                Some(dir) => lookups::read_memory(dir, &s("name")),
+                Some(dir) => lookups::read_memory(dir, s("name")),
                 None => "There is no memory folder.".into(),
             },
-            "recent_chat" => lookups::recent_chat(&self.events.before(None, usize::MAX), &s("query")),
+            "recent_chat" => lookups::recent_chat(&self.events.before(None, usize::MAX), s("query")),
             "read_chat" => {
                 let line = p["line"].as_i64().or_else(|| s("line").trim_start_matches('#').trim().parse().ok());
                 match line {
@@ -453,8 +539,8 @@ impl Voice {
                     None => "Say the line's number from recent_chat.".into(),
                 }
             }
-            "read_file" => self.reach().read_file(&s("path")),
-            "search_files" => self.reach().search_files(&s("query")),
+            "read_file" => self.reach().read_file(s("path")),
+            "search_files" => self.reach().search_files(s("query")),
             _ => format!("{name} is not one of your tools."),
         };
         chars(&out, lookups::OUT_MAX)
@@ -480,36 +566,42 @@ impl Voice {
     /// It goes on in a new conversation, with a fresh pack, when Phonic's socket drops or the conversation reaches its time limit.
     /// `speed` is the client's own audio_speed, over the config's; Phonic takes it only when a conversation starts.
     pub async fn call(self: Arc<Self>, mut up: mpsc::Receiver<Up>, down: mpsc::Sender<Down>, speed: Option<f64>) {
-        if self.cfg.engine == "direct" {
-            let speed = speed.filter(|s| s.is_finite()).unwrap_or(self.cfg.audio_speed).clamp(0.5, 1.5);
-            return direct::call(self, up, down, speed).await;
+        let direct = self.cfg.engine == "direct";
+        let session = CallSession::new(self, down, speed, direct);
+        if direct {
+            return direct::call(session, up).await;
         }
-        let mut live = self.events.subscribe();
-        let mut call = Call::new(self.clone(), down);
-        call.speed = speed.filter(|s| s.is_finite()).map(|s| s.clamp(0.5, 1.5));
+        let mut call = Call {
+            s: session,
+            conv: ConvState::default(),
+            user_turns: 0,
+            cards: HashSet::new(),
+            asks: vec![],
+            replies: VecDeque::new(),
+            out: vec![],
+            transcript: vec![],
+        };
         let mut failures = 0;
         loop {
-            call.state("connecting");
+            call.s.state("connecting");
             let started = Instant::now();
-            let end = match call.conversation(&mut up, &mut live).await {
+            let end = match call.conversation(&mut up).await {
                 Ok(end) => end,
                 Err(e) => {
                     eprintln!("seimei: voice: {e}");
-                    call.say(json!({"type": "error", "text": e}));
+                    call.s.error(&e);
                     End::Dropped
                 }
             };
             failures = if started.elapsed() > Duration::from_secs(60) { 1 } else { failures + 1 };
             let at_limit = started.elapsed().as_secs() + 120 >= MAX_CONVERSATION;
             match end {
-                End::Dropped if failures <= RETRIES => call.state("reconnecting"),
-                End::Closed if at_limit => call.state("reconnecting"),
+                End::Dropped if failures <= RETRIES => call.s.state("reconnecting"),
+                End::Closed if at_limit => call.s.state("reconnecting"),
                 _ => break,
             }
             call.lost();
         }
-        call.state("ended");
-        call.end();
     }
 }
 
@@ -552,10 +644,9 @@ struct Ask {
 
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// One call's state across its conversations.
-struct Call {
-    v: Arc<Voice>,
-    down: mpsc::Sender<Down>,
+/// Per-conversation transient state reset on reconnect.
+#[derive(Default)]
+struct ConvState {
     conversation: String,
     offered: HashSet<String>,
     user_speaking: bool,
@@ -564,22 +655,8 @@ struct Call {
     said: String,
     /// The part of `said` that went to the client with its audio: after a barge, the words the user heard.
     sent: String,
-    /// The user's turns in this call.
-    user_turns: usize,
-    /// Approval cards the partner was told about.
-    cards: HashSet<String>,
     /// The client's barge: the partner's audio is held back until its own detection agrees or BARGE_HOLD passes.
     barge: Option<Instant>,
-    asks: Vec<Ask>,
-    /// generate_reply messages that wait until both sides are quiet.
-    replies: VecDeque<Value>,
-    /// Upstream messages from finished tool calls and the client.
-    out: Vec<Value>,
-    /// The call's turns since the dispatcher's last reply, for its keyed note.
-    transcript: Vec<String>,
-    /// The whole call: both sides' turns, the asks to seimei and its answers, for the summary.
-    lines: Vec<String>,
-    started: Instant,
     /// The last microphone frame with speech in it.
     spoke: Option<Instant>,
     turn: Option<Turn>,
@@ -587,49 +664,36 @@ struct Call {
     running: HashMap<String, (String, Instant)>,
     /// A generate_reply that went out to speak seimei's answer, until its first sound.
     answer: Option<Instant>,
-    speed: Option<f64>,
+}
+
+/// One call's state across its conversations.
+struct Call {
+    s: CallSession,
+    conv: ConvState,
+    /// The user's turns in this call.
+    user_turns: usize,
+    /// Approval cards the partner was told about.
+    cards: HashSet<String>,
+    asks: Vec<Ask>,
+    /// generate_reply messages that wait until both sides are quiet.
+    replies: VecDeque<Value>,
+    /// Upstream messages from finished tool calls and the client.
+    out: Vec<Value>,
+    /// The call's turns since the dispatcher's last reply, for its keyed note.
+    transcript: Vec<String>,
 }
 
 impl Call {
-    fn new(v: Arc<Voice>, down: mpsc::Sender<Down>) -> Call {
-        Call {
-            v,
-            down,
-            conversation: String::new(),
-            offered: HashSet::new(),
-            user_speaking: false,
-            partner_speaking: false,
-            said: String::new(),
-            sent: String::new(),
-            user_turns: 0,
-            cards: HashSet::new(),
-            barge: None,
-            asks: vec![],
-            replies: VecDeque::new(),
-            out: vec![],
-            transcript: vec![],
-            lines: vec![],
-            started: Instant::now(),
-            spoke: None,
-            turn: None,
-            running: HashMap::new(),
-            answer: None,
-            speed: None,
-        }
+    fn tool_out(&mut self, id: &str, output: Value) {
+        self.out.push(json!({"type": "tool_call_output", "tool_call_id": id, "output": output}));
     }
 
-    fn say(&self, msg: Value) {
-        let _ = self.down.try_send(Down::Json(msg));
+    fn system(&mut self, msg: String) {
+        self.out.push(json!({"type": "add_system_message", "system_message": msg}));
     }
 
-    fn state(&self, s: &str) {
-        self.say(json!({"type": "state", "state": s}));
-    }
-
-    /// The call is over: its card in the chat gets the length, and the dispatcher reads the transcript to write the summary.
-    /// A call where nobody said a word leaves no card.
-    fn end(&self) {
-        self.v.ended(&self.lines, self.started.elapsed().as_secs(), true);
+    fn reply(&mut self, msg: String) {
+        self.replies.push_back(json!({"type": "generate_reply", "system_message": msg}));
     }
 
     /// The conversation went away: open tool calls died with it, so answers still to come are spoken with generate_reply.
@@ -637,30 +701,20 @@ impl Call {
         for a in &mut self.asks {
             a.closed = true;
         }
-        self.user_speaking = false;
-        self.partner_speaking = false;
-        self.barge = None;
-        self.said.clear();
-        self.turn = None;
-        self.running.clear();
-        self.answer = None;
+        self.conv = ConvState::default();
     }
 
     async fn connect(&self) -> Result<Socket, String> {
-        let key = std::fs::read_to_string(&self.v.cfg.key_file).map_err(|_| "no Phonic key".to_string())?;
-        let mut req = self.v.cfg.url.as_str().into_client_request().map_err(|e| format!("voice url: {e}"))?;
+        let key = std::fs::read_to_string(&self.s.v.cfg.key_file).map_err(|_| "no Phonic key".to_string())?;
+        let mut req = self.s.v.cfg.url.as_str().into_client_request().map_err(|e| format!("voice url: {e}"))?;
         let auth = format!("Bearer {}", key.trim()).parse().map_err(|_| "a bad Phonic key".to_string())?;
         req.headers_mut().insert("authorization", auth);
         let (sock, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| format!("Phonic: {e}"))?;
         Ok(sock)
     }
 
-    async fn conversation(
-        &mut self,
-        up: &mut mpsc::Receiver<Up>,
-        live: &mut mpsc::Receiver<crate::events::Event>,
-    ) -> Result<End, String> {
-        let v = self.v.clone();
+    async fn conversation(&mut self, up: &mut mpsc::Receiver<Up>) -> Result<End, String> {
+        let v = self.s.v.clone();
         let (prompt, mut config) = tokio::task::spawn_blocking(move || {
             let src = v.sources();
             let p = pack::build(&src, &v.cfg.sections);
@@ -669,15 +723,13 @@ impl Call {
         })
         .await
         .map_err(|e| e.to_string())?;
-        if let Some(s) = self.speed {
-            config["audio_speed"] = json!(s);
-        }
-        self.offered = (config["tools"].as_array().into_iter().flatten())
+        config["audio_speed"] = json!(self.s.speed);
+        self.conv.offered = (config["tools"].as_array().into_iter().flatten())
             .filter_map(|t| t["tool_schema"]["function"]["name"].as_str().map(String::from))
             .collect();
         let sizes: serde_json::Map<String, Value> =
             prompt.sizes.iter().map(|(n, s)| (n.to_string(), json!(s))).collect();
-        self.v.audit("", "", "voice_pack", &json!({"chars": prompt.text.chars().count(), "sections": sizes}));
+        self.s.v.audit("", "", "voice_pack", &json!({"chars": prompt.text.chars().count(), "sections": sizes}));
         let mut sock = self.connect().await?;
         sock.send(Message::text(config.to_string())).await.map_err(|e| e.to_string())?;
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Value>();
@@ -699,31 +751,28 @@ impl Call {
                 msg = up.recv() => match msg {
                     Some(Up::Audio(pcm)) => {
                         if speech(&pcm) {
-                            self.spoke = Some(Instant::now());
+                            self.conv.spoke = Some(Instant::now());
                         }
-                        let chunk = json!({"type": "audio_chunk", "audio": base64::engine::general_purpose::STANDARD.encode(&pcm)});
-                        if sock.send(Message::text(chunk.to_string())).await.is_err() {
-                            return Ok(End::Dropped);
-                        }
+                        let audio = base64::engine::general_purpose::STANDARD.encode(&pcm);
+                        self.out.push(json!({"type": "audio_chunk", "audio": audio}));
                     }
                     Some(Up::Speed(_) | Up::Mute(_)) => {}
                     Some(Up::Barge) => {
-                        eprintln!("seimei: voice: barge from the page{}", if self.partner_speaking { "" } else { ", the partner was quiet" });
-                        if self.partner_speaking {
-                            self.barge = Some(Instant::now());
+                        if self.s.barge(self.conv.partner_speaking, "the partner") {
+                            self.conv.barge = Some(Instant::now());
                         }
                     }
                     Some(Up::End) | None => {
                         // A hang-up in the middle of a reply: what the partner said of it is a cut turn.
-                        if self.partner_speaking {
-                            let sent = std::mem::take(&mut self.sent);
+                        if self.conv.partner_speaking {
+                            let sent = std::mem::take(&mut self.conv.sent);
                             self.heard("partner", &sent, true);
                         }
                         let _ = sock.close(None).await;
                         return Ok(End::Client);
                     }
                 },
-                ev = live.recv() => match ev {
+                ev = self.s.live.recv() => match ev {
                     Some(ev) => self.chat(&ev),
                     None => {
                         let _ = sock.close(None).await;
@@ -736,8 +785,8 @@ impl Call {
                 },
                 _ = tick.tick() => self.timers(),
             }
-            if !self.user_speaking && !self.partner_speaking && !self.replies.is_empty() {
-                self.answer = Some(Instant::now());
+            if !self.conv.user_speaking && !self.conv.partner_speaking && !self.replies.is_empty() {
+                self.conv.answer = Some(Instant::now());
                 self.out.extend(self.replies.drain(..));
             }
             for m in std::mem::take(&mut self.out) {
@@ -749,8 +798,8 @@ impl Call {
     }
 
     fn timers(&mut self) {
-        if self.barge.is_some_and(|b| b.elapsed() > BARGE_HOLD) && !self.user_speaking {
-            self.barge = None;
+        if self.conv.barge.is_some_and(|b| b.elapsed() > BARGE_HOLD) && !self.conv.user_speaking {
+            self.conv.barge = None;
         }
         for a in self.asks.iter_mut().filter(|a| !a.closed && a.at.elapsed() > ASK_WAIT) {
             a.closed = true;
@@ -761,22 +810,25 @@ impl Call {
 
     /// One event from Phonic.
     fn upstream(&mut self, ev: &Value, done: &mpsc::UnboundedSender<Value>) {
-        let s = |k: &str| ev[k].as_str().unwrap_or("").to_string();
-        match ev["type"].as_str().unwrap_or("") {
+        let s = |k: &str| ev[k].as_str().unwrap_or("");
+        match s("type") {
             "conversation_created" => {
-                self.conversation = s("conversation_id");
-                self.state("listening");
+                self.conv.conversation = s("conversation_id").into();
+                self.s.state("listening");
             }
             "audio_chunk" => {
-                let text = spaced(&self.said, &s("text"));
-                self.said.push_str(&text);
+                let text = spaced(&self.conv.said, s("text"));
+                self.conv.said.push_str(&text);
                 let pcm = base64::engine::general_purpose::STANDARD.decode(s("audio")).unwrap_or_default();
                 let audible = pcm.as_chunks::<2>().0.iter().any(|b| i16::from_le_bytes(*b).saturating_abs() > AUDIBLE);
-                if self.barge.is_none() && !pcm.is_empty() && (self.partner_speaking || audible || !text.is_empty()) {
-                    let _ = self.down.try_send(Down::Audio(pcm));
+                if self.conv.barge.is_none()
+                    && !pcm.is_empty()
+                    && (self.conv.partner_speaking || audible || !text.is_empty())
+                {
+                    self.s.audio(pcm);
                     if !text.is_empty() {
-                        self.sent.push_str(&text);
-                        self.say(json!({"type": "saying", "text": text}));
+                        self.conv.sent.push_str(&text);
+                        self.s.say(json!({"type": "saying", "text": text}));
                     }
                     if audible {
                         self.first_sound();
@@ -784,40 +836,40 @@ impl Call {
                 }
             }
             "assistant_started_speaking" => {
-                (self.partner_speaking, self.barge) = (true, None);
-                self.said.clear();
-                self.sent.clear();
-                self.state("speaking");
+                (self.conv.partner_speaking, self.conv.barge) = (true, None);
+                self.conv.said.clear();
+                self.conv.sent.clear();
+                self.s.state("speaking");
             }
             "assistant_finished_speaking" => {
-                self.partner_speaking = false;
-                let said = std::mem::take(&mut self.said);
+                self.conv.partner_speaking = false;
+                let said = std::mem::take(&mut self.conv.said);
                 self.heard("partner", &said, false);
-                self.state("listening");
+                self.s.state("listening");
             }
             "interrupted_response" => {
-                self.partner_speaking = false;
-                self.said.clear();
+                self.conv.partner_speaking = false;
+                self.conv.said.clear();
                 // The cut line is what the user heard: what went to the client, or Phonic's text when that is shorter.
                 // Phonic's runs on past the client's while the page's barge holds the audio back.
-                let sent = std::mem::take(&mut self.sent);
+                let sent = std::mem::take(&mut self.conv.sent);
                 let text = s("text");
-                self.heard("partner", if text.trim().len() < sent.trim().len() { &text } else { &sent }, true);
-                self.say(json!({"type": "flush"}));
+                self.heard("partner", if text.trim().len() < sent.trim().len() { text } else { &sent }, true);
+                self.s.say(json!({"type": "flush"}));
             }
             "user_started_speaking" => {
-                self.user_speaking = true;
-                if self.partner_speaking {
-                    self.say(json!({"type": "flush"}));
+                self.conv.user_speaking = true;
+                if self.conv.partner_speaking {
+                    self.s.say(json!({"type": "flush"}));
                 }
             }
             "user_finished_speaking" => {
-                self.user_speaking = false;
-                if let Some(spoke) = self.spoke {
-                    self.turn = Some(Turn { spoke, heard: Instant::now(), tools: vec![], words: String::new() });
+                self.conv.user_speaking = false;
+                if let Some(spoke) = self.conv.spoke {
+                    self.conv.turn = Some(Turn { spoke, heard: Instant::now(), tools: vec![], words: String::new() });
                 }
             }
-            "input_text" => self.heard("user", &s("text"), false),
+            "input_text" => self.heard("user", s("text"), false),
             "tool_call" => self.tool_call(ev, done),
             "error" => {
                 let text = chars(ev["error"]["message"].as_str().unwrap_or("Phonic reported an error"), 300);
@@ -825,7 +877,7 @@ impl Call {
                 let why =
                     ev.get("param_errors").map(|p| format!(": {}", chars(&p.to_string(), 300))).unwrap_or_default();
                 eprintln!("seimei: voice: Phonic error: {text}{why}");
-                self.say(json!({"type": "error", "text": text}));
+                self.s.error(&text);
             }
             _ => {}
         }
@@ -844,47 +896,43 @@ impl Call {
         if cut {
             ev["cut"] = json!(true);
         }
-        self.v.events.add(ev);
-        self.say(json!({"type": "said", "who": who, "text": text}));
-        if let Some(t) = self.turn.as_mut().filter(|_| who == "user") {
+        self.s.v.events.add(ev);
+        self.s.said(who, text);
+        if let Some(t) = self.conv.turn.as_mut().filter(|_| who == "user") {
             t.words = chars(text, 80);
         }
-        let name = if who == "user" { "user" } else { "partner" };
-        self.transcript.push(format!("{name}: {text}"));
-        self.lines.push(format!("{name}: {text}"));
+        let line = format!("{}: {text}", if who == "user" { "user" } else { "partner" });
+        self.transcript.push(line.clone());
+        self.s.lines.push(line);
         let mut note = self.transcript.join("\n");
         if note.chars().count() > NOTE_MAX {
             let skip = note.chars().count() - NOTE_MAX;
             note = format!("[...]{}", note.chars().skip(skip).collect::<String>());
         }
         let head = "Voice call so far (the user talking with the voice partner, which paraphrases and cannot act):";
-        self.v.dispatcher.note(&format!("{head}\n{note}"), Some("voice"));
+        self.s.v.dispatcher.note(&format!("{head}\n{note}"), Some("voice"));
     }
 
     fn tool_call(&mut self, ev: &Value, done: &mpsc::UnboundedSender<Value>) {
-        let id = ev["tool_call_id"].as_str().unwrap_or("").to_string();
-        let name = ev["tool_name"].as_str().unwrap_or("").to_string();
+        let (id, name) = (ev["tool_call_id"].as_str().unwrap_or(""), ev["tool_name"].as_str().unwrap_or(""));
         let params = ev["parameters"].clone();
-        self.v.audit(&self.conversation, &id, &name, &params);
-        if !self.offered.contains(&name) {
-            let output = format!("{name} is not one of your tools.");
-            self.out.push(json!({"type": "tool_call_output", "tool_call_id": id, "output": output}));
-            return;
+        self.s.v.audit(&self.conv.conversation, id, name, &params);
+        if !self.conv.offered.contains(name) {
+            return self.tool_out(id, json!(format!("{name} is not one of your tools.")));
         }
         if name == "ask_seimei" {
-            if let Some(t) = &mut self.turn {
+            if let Some(t) = &mut self.conv.turn {
                 t.tools.push("ask_seimei".into());
             }
-            let topic = params["topic"].as_str().unwrap_or("").trim();
-            return self.ask(&id, params["request"].as_str().unwrap_or("").trim(), topic);
+            return self.ask(id, ev_str(&params, "request"), ev_str(&params, "topic"));
         }
-        self.running.insert(id.clone(), (name.clone(), Instant::now()));
-        let (v, done) = (self.v.clone(), done.clone());
+        let (id, name) = (id.to_string(), name.to_string());
+        self.conv.running.insert(id.clone(), (name.clone(), Instant::now()));
+        let (v, done) = (self.s.v.clone(), done.clone());
         tokio::spawn(async move {
             let output = if matches!(name.as_str(), "search_web" | "fetch_page") {
                 v.web(&name, &params).await
             } else {
-                let v = v.clone();
                 tokio::task::spawn_blocking(move || v.lookup(&name, &params)).await.unwrap_or_default()
             };
             let _ = done.send(json!({"type": "tool_call_output", "tool_call_id": id, "output": output}));
@@ -894,8 +942,8 @@ impl Call {
     /// A lookup's output is ready: its time goes with the turn.
     fn ran(&mut self, out: &Value) {
         let id = out["tool_call_id"].as_str().unwrap_or("");
-        if let Some((name, at)) = self.running.remove(id)
-            && let Some(t) = &mut self.turn
+        if let Some((name, at)) = self.conv.running.remove(id)
+            && let Some(t) = &mut self.conv.turn
         {
             t.tools.push(format!("{name} {:.2} s", at.elapsed().as_secs_f64()));
         }
@@ -903,63 +951,58 @@ impl Call {
 
     /// The partner's first sound after the user's turn or after a reply to seimei's answer: one line in the server log.
     fn first_sound(&mut self) {
-        if let Some(t) = self.turn.take() {
+        if let Some(t) = self.conv.turn.take() {
             let tools = if t.tools.is_empty() { "none".to_string() } else { t.tools.join(", ") };
             eprintln!(
                 "seimei: voice: turn: first sound {:.2} s after the user's speech, Phonic heard the end at {:.2} s, tools: {tools}, level {}, after {:?}",
                 t.spoke.elapsed().as_secs_f64(),
                 (t.heard - t.spoke).as_secs_f64(),
-                self.v.cfg.intelligence_level,
+                self.s.v.cfg.intelligence_level,
                 t.words,
             );
-        } else if let Some(at) = self.answer.take() {
+        } else if let Some(at) = self.conv.answer.take() {
             eprintln!("seimei: voice: answer: first sound {:.2} s after the reply request", at.elapsed().as_secs_f64());
         }
     }
 
     fn ask(&mut self, call_id: &str, request: &str, topic: &str) {
         if request.is_empty() {
-            let output = "Say what to ask seimei.";
-            self.out.push(json!({"type": "tool_call_output", "tool_call_id": call_id, "output": output}));
-            return;
+            return self.tool_out(call_id, json!("Say what to ask seimei."));
         }
-        let event = self.v.dispatcher.send_voice(request);
-        self.lines.push(format!("partner asked seimei: {request}"));
-        self.say(json!({"type": "asking", "request": request}));
-        let topic = if topic.is_empty() { chars(request, 60) } else { chars(topic, 60) };
-        let (at, turns) = (Instant::now(), self.user_turns);
-        let ask = Ask {
-            call_id: call_id.into(),
+        let event = self.s.v.dispatcher.send_voice(request);
+        self.s.lines.push(format!("partner asked seimei: {request}"));
+        self.s.say(json!({"type": "asking", "request": request}));
+        let topic = chars(if topic.is_empty() { request } else { topic }, 60);
+        let (call_id, request) = (call_id.into(), request.into());
+        self.asks.push(Ask {
+            call_id,
             event,
-            request: request.into(),
-            at,
+            request,
+            at: Instant::now(),
             closed: false,
             topic,
-            turns,
+            turns: self.user_turns,
             answered: false,
-        };
-        self.asks.push(ask);
+        });
     }
 
     /// A thread event during the call: the dispatcher's answer to an ask, or news the partner should know.
     fn chat(&mut self, ev: &Value) {
-        let s = |k: &str| ev[k].as_str().unwrap_or("").trim().to_string();
         let at = local_time(ev["t"].as_f64().unwrap_or_else(now), "%H:%M");
-        match ev["type"].as_str().unwrap_or("") {
+        match ev_str(ev, "type") {
             "assistant" => {
                 // The dispatcher ran a turn: the notes it had are delivered.
                 self.transcript.clear();
-                let text = s("text");
+                let text = ev_str(ev, "text");
                 let turns = self.user_turns;
                 if let Some(a) = self.asks.iter_mut().find(|a| ev["re"].as_i64() == Some(a.event)) {
-                    let (request, topic) = (a.request.clone(), a.topic.clone());
-                    a.answered = true;
-                    self.lines.push(format!("seimei answered: {text}"));
+                    let (call_id, request, topic) = (a.call_id.clone(), a.request.clone(), a.topic.clone());
                     let late = turns > a.turns;
-                    if !a.closed {
-                        a.closed = true;
-                        let output = json!({"seimei": text});
-                        self.out.push(json!({"type": "tool_call_output", "tool_call_id": a.call_id, "output": output}));
+                    let emit = !a.closed;
+                    (a.answered, a.closed) = (true, true);
+                    self.s.lines.push(format!("seimei answered: {text}"));
+                    if emit {
+                        self.tool_out(&call_id, json!({"seimei": text}));
                     }
                     let msg = if late {
                         format!(
@@ -970,49 +1013,44 @@ impl Call {
                             "seimei answered the request \"{request}\": {text}\nTell the user in your own words, in a sentence or two."
                         )
                     };
-                    self.replies.push_back(json!({"type": "generate_reply", "system_message": msg}));
-                    self.say(json!({"type": "answered", "request": request}));
-                } else if ev["lane"] != "t" {
-                    let msg = format!("[{at}] seimei said in the chat: {}", chars(&text, DELTA_MAX));
-                    self.out.push(json!({"type": "add_system_message", "system_message": msg}));
+                    self.reply(msg);
+                    self.s.say(json!({"type": "answered", "request": request}));
+                } else if is_chat_lane(ev) {
+                    self.system(format!("[{at}] seimei said in the chat: {}", chars(text, DELTA_MAX)));
                 }
             }
             "user" if ev["voice"] != true => {
-                let msg = format!("[{at}] the user typed to seimei: {}", chars(&s("text"), DELTA_MAX));
-                self.out.push(json!({"type": "add_system_message", "system_message": msg}));
+                self.system(format!("[{at}] the user typed to seimei: {}", chars(ev_str(ev, "text"), DELTA_MAX)));
             }
             // seimei waits on the user's ok for something it does for an open ask: the partner says so, once per card.
-            "approval" if s("who") == "seimei" && !s("aid").is_empty() => {
-                let Some(a) = self.asks.iter().rev().find(|a| !a.answered) else { return };
-                if !self.cards.insert(s("aid")) {
+            "approval" if ev_str(ev, "who") == "seimei" && !ev_str(ev, "aid").is_empty() => {
+                let Some(topic) = self.asks.iter().rev().find(|a| !a.answered).map(|a| a.topic.clone()) else { return };
+                if !self.cards.insert(ev_str(ev, "aid").into()) {
                     return;
                 }
-                let what = [s("sub"), s("target")].into_iter().find(|x| !x.is_empty()).unwrap_or_default();
-                let msg = if s("action") == "secret" {
+                let what = [ev_str(ev, "sub"), ev_str(ev, "target")].into_iter().find(|x| !x.is_empty()).unwrap_or("");
+                let msg = if ev_str(ev, "action") == "secret" {
                     // Never "say it to me": a secret spoken aloud would reach the transcript.
                     format!(
-                        "seimei needs a secret from the user before it can go on with {}: {}. Tell the user in a sentence: the card is in the chat on the phone, and they type it there, never aloud.",
-                        a.topic,
+                        "seimei needs a secret from the user before it can go on with {topic}: {}. Tell the user in a sentence: the card is in the chat on the phone, and they type it there, never aloud.",
                         chars(ev["secret"]["label"].as_str().unwrap_or("a secret"), 80)
                     )
                 } else {
                     format!(
-                        "seimei needs the user's ok on the phone before it can go on with {}: it asks to {}. Tell the user in a sentence: the card is in the chat, and they tap Allow or Deny there.",
-                        a.topic,
-                        chars(&what, 120)
+                        "seimei needs the user's ok on the phone before it can go on with {topic}: it asks to {}. Tell the user in a sentence: the card is in the chat, and they tap Allow or Deny there.",
+                        chars(what, 120)
                     )
                 };
-                self.replies.push_back(json!({"type": "generate_reply", "system_message": msg}));
+                self.reply(msg);
             }
-            "worker" if matches!(s("event").as_str(), "done" | "failed" | "asking") => {
-                let what = match s("event").as_str() {
+            "worker" if matches!(ev_str(ev, "event"), "done" | "failed" | "asking") => {
+                let what = match ev_str(ev, "event") {
                     "done" => "finished",
                     "failed" => "failed",
                     _ => "asks",
                 };
-                let text = chars(&s("text"), DELTA_MAX);
-                let msg = format!("[{at}] shikigami {} {what}: {text}", s("name"));
-                self.out.push(json!({"type": "add_system_message", "system_message": msg}));
+                let text = chars(ev_str(ev, "text"), DELTA_MAX);
+                self.system(format!("[{at}] shikigami {} {what}: {text}", ev_str(ev, "name")));
             }
             _ => {}
         }
