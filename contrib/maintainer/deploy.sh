@@ -141,8 +141,6 @@ if [ -z "${SEIMEI_DEPLOY_TEST:-}" ]; then
     cfg=${XDG_CONFIG_HOME:-$HOME/.config}
     python3 "$app/plugins/browser/extension/install.py" "$app/plugins/browser/extension" "$HOME/.local/share/seimei/seimei.xpi" \
         "$cfg/seimei/config.toml" "$HOME/.mozilla/native-messaging-hosts" "$cfg/mozilla/native-messaging-hosts" >/dev/null
-    # The old name, for one release, until an installed copy that points at it is gone.
-    ln -sfn seimei.xpi "$HOME/.local/share/seimei/seimei-waterfox.xpi"
     [ -z "$systemd" ] || systemctl --user reenable seimei.service seimei-tunnel.service 2>/dev/null
 fi
 
@@ -216,9 +214,8 @@ else
         { mkdir -p "/sys/fs/cgroup$top/seimei-ctl" && echo $$ >"/sys/fs/cgroup$top/seimei-ctl/cgroup.procs"; } 2>/dev/null ||
             echo "deploy: still in $(sed -n 's/^0:://p' /proc/$$/cgroup)"
     fi
-    # rc-service hands its environment to the service, and this one may be a shikigami's shell: restart from the desktop session's, or a minimal one.
+    # rc-service inherits our env, which may be a shikigami's: restart from the oldest niri compositor's env (not a dying `niri msg`), or a minimal one.
     # niri sets WAYLAND_DISPLAY and NIRI_SOCKET for what it starts, not in its own environment.
-    # The oldest: the compositor itself, not a "niri msg" that just ended and is not reaped yet.
     niri=$(pgrep -o -u "$(id -u)" -x niri)
     if [ -n "$niri" ] && [ -r "/proc/$niri/environ" ]; then
         xargs -0 -a "/proc/$niri/environ" sh -c 'exec env -i "$@" ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY=$WAYLAND_DISPLAY} \

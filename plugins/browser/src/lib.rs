@@ -330,7 +330,7 @@ impl Browser {
     async fn agent_ready(&self) -> Result<&Browser, String> {
         let b = self.agent.as_deref().ok_or("this is the agent browser already")?;
         let (Some(start), Some(sock)) = (self.starter.get(), self.agent_sock.get()) else {
-            return Err("The agent browser needs the desktop plugin on niri.".into());
+            return Err("The agent browser needs the desktop plugin on niri, KDE Plasma or GNOME.".into());
         };
         // On every call: it starts what is missing, and the use keeps the agent display from its idle stop.
         start(sock.clone()).await?;

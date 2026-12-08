@@ -69,6 +69,9 @@ pub const PLUGIN: Factory = Factory {
         if let Some(m) = own.get("agent_idle_minutes").and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64))) {
             d.agent.set_idle(m);
         }
+        if let Some(b) = s("browser") {
+            d.agent.set_browser(b);
+        }
         eprintln!("seimei: desktop backend: {}", d.b.meta().name);
         Ok(Arc::new(DesktopPlugin(Arc::new(d))))
     },

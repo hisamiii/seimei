@@ -183,7 +183,6 @@ impl Backend for Hyprland {
             let (w, h) = (m["width"].as_f64().unwrap_or(0.0), m["height"].as_f64().unwrap_or(0.0));
             let (w, h) = if portrait { (h, w) } else { (w, h) };
             let scale = if truthy(&m["scale"]) { m["scale"].clone() } else { json!(1) };
-            // Python's round(): halves go to the even neighbour.
             let r = |v: f64| (v / s).round_ties_even() as i64;
             out.push((
                 as_text(&m["name"]),

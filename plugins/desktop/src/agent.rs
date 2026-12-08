@@ -64,6 +64,8 @@ user_pref("layout.frame_rate", 10);
 /// The headless display's Wayland socket name, in the runtime dir.
 const HEADLESS: &str = "seimei-agent";
 const SIZE: (u32, u32) = (1280, 800);
+/// Standard Firefox-family binaries checked for the agent browser and remote-instance detection.
+const GECKO_BROWSERS: [&str; 4] = ["firefox", "firefox-esr", "librewolf", "floorp"];
 
 /// The running agent display: its compositor, that compositor's pid, and what its apps carry in their environment.
 #[derive(Clone)]
@@ -80,6 +82,7 @@ pub struct Agent {
     dir: PathBuf,
     ctx: Ctx,
     idle: Mutex<Duration>,
+    browser: Mutex<Option<String>>,
     up: Mutex<Option<Up>>,
     used: Mutex<Instant>,
     idle_reaped: AtomicBool,
@@ -272,11 +275,16 @@ impl Agent {
             dir: state.join("agent-display"),
             ctx,
             idle: Mutex::new(Duration::from_secs_f64(idle_minutes.max(1.0) * 60.0)),
+            browser: Mutex::new(None),
             up: Mutex::default(),
             used: Mutex::new(Instant::now()),
             idle_reaped: AtomicBool::new(false),
             starting: Default::default(),
         }
+    }
+
+    pub fn set_browser(&self, cmd: &str) {
+        *self.browser.lock().unwrap() = Some(cmd.to_string());
     }
 
     fn config(&self) -> PathBuf {
@@ -618,8 +626,15 @@ impl Agent {
         if std::fs::read(&dest).ok().as_ref() != Some(&new) {
             std::fs::write(&dest, &new).map_err(|e| e.to_string())?;
         }
+        let pick = match self.browser.lock().unwrap().as_deref() {
+            Some(cmd) => sh_quote(cmd),
+            None => format!(
+                "\"$({})\"",
+                GECKO_BROWSERS.iter().map(|b| format!("command -v {b}")).collect::<Vec<_>>().join(" || ")
+            ),
+        };
         let line = format!(
-            "SEIMEI_BROWSER_SOCK={} exec \"$(command -v firefox || command -v waterfox)\" --no-remote --profile {}",
+            "SEIMEI_BROWSER_SOCK={} exec {pick} --no-remote --profile {}",
             sh_quote(&sock.display().to_string()),
             sh_quote(&profile.display().to_string())
         );
@@ -666,11 +681,11 @@ fn overview(up: &Up) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-/// Firefox started plainly hands the URL to the user's running Firefox.
+/// Firefox-family browsers started plainly hand the URL to the user's running instance.
 fn joins_users_browser(command: &str) -> bool {
     let first = command.split_whitespace().next().unwrap_or("");
     let name = first.rsplit('/').next().unwrap_or(first);
-    (name.starts_with("firefox") || name.starts_with("waterfox")) && !command.contains("--no-remote")
+    GECKO_BROWSERS.iter().any(|b| name.starts_with(b)) && !command.contains("--no-remote")
 }
 
 impl Desktop {

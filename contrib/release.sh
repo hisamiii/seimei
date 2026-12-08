@@ -15,7 +15,7 @@ ext=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"]
 signed=$(python3 -c 'import json,sys,zipfile; print(json.loads(zipfile.ZipFile(sys.argv[1]).read("manifest.json"))["version"])' plugins/browser/extension/seimei.xpi)
 [ "$ext" = "$signed" ] || { echo "plugins/browser/extension/seimei.xpi is $signed, the extension $ext: run plugins/browser/extension/sign.py"; exit 1; }
 asset=seimei-$(uname -m)-linux
-# Fully static (musl, mimalloc, vendored openssl): runs on any Linux of this arch.
+# Fully static (musl, jemalloc, vendored openssl): runs on any Linux of this arch.
 # Needs rust-musl and musl (musl-gcc).
 target=$(uname -m)-unknown-linux-musl
 export "CC_$(echo "$target" | tr - _)=musl-gcc"

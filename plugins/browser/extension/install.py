@@ -1,7 +1,7 @@
-"""Installs the browser connector from a checkout (deploys and `seimei setup` do this): the native-messaging host, its manifest in each hosts folder given, and the extension.
-The host is a script beside the xpi that runs `<checkout>/bin/seimei browser-host`; the user installs the extension once (about:addons, Install Add-on From File).
+"""Installs the browser connector from a checkout (source deploys run this; `seimei setup` writes the manifests itself): the native-messaging host, its manifest in each hosts folder given, and the extension.
+The host is a script beside the xpi that runs `<checkout>/bin/seimei browser-host` (or `--binary PATH`); the user installs the extension once (about:addons, Install Add-on From File).
 The extension is seimei.xpi here when sign.py signed the version in manifest.json, else it is packed here unsigned. Its id: the signed file's, else [plugins.browser] extension_id, else the one the installed host allows (so an older install keeps working), else seimei@localhost.
-Usage: install.py <this folder> <xpi to write> <config.toml> <native-messaging hosts dir>..."""
+Usage: install.py [--binary PATH] <this folder> <xpi to write> <config.toml> <native-messaging hosts dir>..."""
 import json
 import shlex
 import shutil
@@ -38,7 +38,7 @@ def signed(src: Path) -> tuple[str, str] | None:
         return None
 
 
-def install(src: Path, xpi: Path, config: Path, hosts: list[Path]) -> str:
+def install(src: Path, xpi: Path, config: Path, hosts: list[Path], binary: Path | None = None) -> str:
     version = json.loads((src / "manifest.json").read_text())["version"]
     sig = signed(src)
     if sig and sig[1] == version:
@@ -55,7 +55,8 @@ def install(src: Path, xpi: Path, config: Path, hosts: list[Path]) -> str:
         pack(src, eid, xpi)
     script = xpi.parent / "browser-host"
     tmp = script.with_suffix(".tmp")
-    tmp.write_text(f"#!/bin/sh\nexec {shlex.quote(str(src.resolve().parents[2] / 'bin/seimei'))} browser-host\n")
+    seimei_bin = binary.resolve() if binary else src.resolve().parents[2] / "bin/seimei"
+    tmp.write_text(f"#!/bin/sh\nexec {shlex.quote(str(seimei_bin))} browser-host\n")
     tmp.chmod(0o700)
     tmp.replace(script)
     host = json.dumps({"name": "seimei", "description": "seimei connector", "path": str(script),
@@ -83,4 +84,8 @@ def pack(src: Path, eid: str, xpi: Path) -> None:
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    print(install(Path(a[0]), Path(a[1]), Path(a[2]), [Path(h) for h in a[3:]] or HOSTS))
+    binary = None
+    if len(a) >= 2 and a[0] == "--binary":
+        binary = Path(a[1])
+        a = a[2:]
+    print(install(Path(a[0]), Path(a[1]), Path(a[2]), [Path(h) for h in a[3:]] or HOSTS, binary=binary))
