@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="watch_control_about">Lets seimei on your computer read and act on this watch\'s screen over adb: its elements, taps, text and volume. It never fills password fields.</string>
+    <!-- The caffeine tile's description in the watch's tile picker. -->
+    <string name="caffeine_tile_description">keep the watch screen on, tap to toggle</string>
 </resources>
