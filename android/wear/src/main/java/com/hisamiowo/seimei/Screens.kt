@@ -61,7 +61,6 @@ import com.hisamiowo.seimei.shared.R
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.time.LocalDate
-import java.time.format.DateTimeFormatter
 
 /** A list screen: rows from the top, room for the clock above and the round edge below. */
 @Composable
@@ -75,8 +74,6 @@ fun Screen(state: LazyListState = rememberLazyListState(), top: Dp = 34.dp, cont
         ScrollIndicator(state, Modifier.align(Alignment.CenterEnd))
     }
 }
-
-private val DAY_FMT = DateTimeFormatter.ofPattern("EEE")
 
 /** Relative times move on by themselves while awake; paused in ambient mode. */
 @Composable
@@ -366,8 +363,7 @@ fun Usage(vm: Model) {
         if (cost != null) {
             item("h-cost") { Label("At API prices", t.text2, Modifier.padding(top = 6.dp)) }
             val wkStart = cost.optDouble("week_start", 0.0)
-            val since = if (wkStart > 0.0) "Since " + java.time.Instant.ofEpochMilli((wkStart * 1000).toLong())
-                .atZone(java.time.ZoneId.systemDefault()).format(DAY_FMT) + " " + clock(wkStart) else ""
+            val since = if (wkStart > 0.0) sinceDayLabel(wkStart) else ""
             val rows = listOf(Triple("day", "Today", ""), Triple("week", "This week", since), Triple("all", "All time", ""))
                 .filter { cost.optJSONObject(it.first) != null }
             itemsIndexed(rows, key = { _, r -> "c" + r.first }) { i, (key, label, sub) ->

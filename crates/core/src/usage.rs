@@ -128,10 +128,14 @@ struct Row {
 impl Row {
     fn json(&self) -> Value {
         let s = &self.spend;
+        let hit_pct = cache_hit_pct(s);
+        let c_tone = tone_lo(hit_pct, 55.0, 75.0);
         json!({
             "harness": self.harness, "id": self.id, "name": self.name, "who": self.who,
             "usd": self.usd.map(|u| (u * 100.0).round() / 100.0), "calls": s.calls, "input": s.input,
             "output": s.output, "cache_read": s.cache_read, "cache_write": s.cache_write,
+            "display_model": "", "cache_hit_pct": hit_pct, "cache_pct": fmt_rate_pct(hit_pct),
+            "cache_tone": c_tone, "role_label": session_role_label(self.who, "idle", c_tone),
         })
     }
 
@@ -362,24 +366,42 @@ impl Usage {
                 continue;
             }
             // A window past its reset has started over; the next reading fills it in.
-            for w in windows.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+            for (wkey, w) in windows.as_object_mut().into_iter().flat_map(|m| m.iter_mut()) {
                 if w["resets_at"].as_f64().is_some_and(|r| r > 0.0 && r <= at) {
                     w["utilization"] = json!(0.0);
                     w["stale"] = json!(true);
                 }
+                if let Some(used) = w["utilization"].as_f64() {
+                    let span = window_span_sec(wkey, w);
+                    w["tone"] = json!(tone_hi(used, 0.8, 0.9));
+                    w["span_sec"] = json!(span as u64);
+                    w["projection"] =
+                        burn_projection(used, w["resets_at"].as_f64().unwrap_or(0.0), span, at).unwrap_or(Value::Null);
+                }
             }
+            let pools = group_quota_pools(windows.as_object().expect("windows is an object"));
+            let has_wk = windows["seven_day"]["resets_at"].as_f64().is_some_and(|r| r > 0.0);
             let title = harness_title(&k);
             by.insert(
                 k,
-                json!({"title": title, "source": h["source"], "windows": windows, "status": h["status"], "updated": h["updated"]}),
+                json!({
+                    "title": title, "source": h["source"], "windows": windows, "status": h["status"],
+                    "updated": h["updated"], "pools": pools, "week_label": week_label(has_wk),
+                }),
             );
         }
-        let top = main.as_ref().and_then(|k| by.get(k)).cloned().unwrap_or_else(|| json!({"windows": {}}));
+        let top = main
+            .as_ref()
+            .and_then(|k| by.get(k))
+            .cloned()
+            .unwrap_or_else(|| json!({"windows": {}, "pools": [], "week_label": "7 days"}));
         json!({
             "type": "usage",
             "harness": main,
             "source": top["source"],
             "windows": top["windows"],
+            "pools": top["pools"],
+            "week_label": top["week_label"],
             "status": top["status"],
             "updated": top["updated"],
             "by_harness": by,
@@ -684,7 +706,14 @@ impl Usage {
     }
 
     /// Collect rollups and weekly window metadata for all transcript-backed harnesses.
-    fn harness_rollups(&self, cost: &Cost, agy_root: &Path, codex_root: &Path, at: f64, day: f64) -> [HarnessWindow; 3] {
+    fn harness_rollups(
+        &self,
+        cost: &Cost,
+        agy_root: &Path,
+        codex_root: &Path,
+        at: f64,
+        day: f64,
+    ) -> [HarnessWindow; 3] {
         cost.refresh();
         let make = |key: &'static str, explicit_ttl: bool, rollup: HarnessRollup| {
             let (week, has_wk, wk_util) = self.harness_week_window(key, at);
@@ -764,6 +793,11 @@ impl Usage {
             let wk_usd: f64 = h.rollup.week_models.values().map(|s| s.usd).sum();
             let proj_full = projected_full_week(wk_usd, h.wk_util);
             let agy = (h.key == agy::KIND).then_some(agy_root);
+            let wlabel = week_label(h.has_wk);
+            let (day_rows, day_split) =
+                enrich_sessions(h.key, &h.rollup.sessions_day, own, agy, meta, proj_full, "today");
+            let (week_rows, week_split) =
+                enrich_sessions(h.key, &h.rollup.sessions_week, own, agy, meta, proj_full, &wlabel.to_lowercase());
             by_harness.insert(
                 h.key.into(),
                 json!({
@@ -771,8 +805,11 @@ impl Usage {
                     "day_start": day,
                     "week_start": h.week,
                     "has_weekly_quota": h.has_wk,
-                    "day": enrich_sessions(h.key, &h.rollup.sessions_day, own, agy, meta, proj_full),
-                    "week": enrich_sessions(h.key, &h.rollup.sessions_week, own, agy, meta, proj_full),
+                    "week_label": wlabel,
+                    "day": day_rows,
+                    "week": week_rows,
+                    "day_split": day_split,
+                    "week_split": week_split,
                 }),
             );
         }
@@ -992,9 +1029,8 @@ fn external_session_name(sid: &str, title: Option<&str>, cwd: Option<&str>, fall
     if let Some(t) = title.filter(|t| !t.is_empty()) {
         return format!("{t} ({short})");
     }
-    let folder = cwd
-        .and_then(|c| Path::new(c).file_name().map(|n| n.to_string_lossy().into_owned()))
-        .filter(|f| !f.is_empty());
+    let folder =
+        cwd.and_then(|c| Path::new(c).file_name().map(|n| n.to_string_lossy().into_owned())).filter(|f| !f.is_empty());
     match folder {
         Some(f) => format!("{f} ({short})"),
         None if fallback_q => format!("? ({short})"),
@@ -1080,9 +1116,9 @@ struct HarnessWindow {
 }
 
 fn rollup_cost_json(h: &HarnessWindow, day: f64, own: &Own, agy_root: Option<&Path>) -> Value {
-    let day_j = HarnessRollup::period_json(&h.rollup.day_models);
-    let week_j = HarnessRollup::period_json(&h.rollup.week_models);
-    let all_j = HarnessRollup::period_json(&h.rollup.all_models);
+    let day_j = enrich_period_json(HarnessRollup::period_json(&h.rollup.day_models));
+    let week_j = enrich_period_json(HarnessRollup::period_json(&h.rollup.week_models));
+    let all_j = enrich_period_json(HarnessRollup::period_json(&h.rollup.all_models));
     let wk_usd = week_j["usd"].as_f64().unwrap_or(0.0);
     let flagged_day = flagged_sessions(h.key, &h.rollup.sessions_day, own, agy_root);
     let flagged_week = flagged_sessions(h.key, &h.rollup.sessions_week, own, agy_root);
@@ -1091,6 +1127,7 @@ fn rollup_cost_json(h: &HarnessWindow, day: f64, own: &Own, agy_root: Option<&Pa
         "day_start": day,
         "week_start": h.week,
         "has_weekly_quota": h.has_wk,
+        "week_label": week_label(h.has_wk),
         "first_ts": h.rollup.first_ts,
         "prices_checked": if h.explicit_ttl { crate::cost::PRICES_CHECKED } else { HarnessRollup::prices_checked() },
         "estimated": !h.explicit_ttl,
@@ -1101,8 +1138,8 @@ fn rollup_cost_json(h: &HarnessWindow, day: f64, own: &Own, agy_root: Option<&Pa
         "all": all_j,
         "cache": {
             "ttl_kind": if h.explicit_ttl { "explicit" } else { "lru" },
-            "day": h.rollup.cache_day.to_json(h.explicit_ttl, flagged_day),
-            "week": h.rollup.cache_week.to_json(h.explicit_ttl, flagged_week),
+            "day": enrich_cache_json(h.rollup.cache_day.to_json(h.explicit_ttl, flagged_day)),
+            "week": enrich_cache_json(h.rollup.cache_week.to_json(h.explicit_ttl, flagged_week)),
         },
     })
 }
@@ -1114,13 +1151,28 @@ fn enrich_sessions(
     agy_root: Option<&Path>,
     meta: &HashMap<String, SessionMeta>,
     proj_full: Option<f64>,
-) -> Vec<Value> {
+    scope_label: &str,
+) -> (Vec<Value>, Value) {
     let r2 = |x: f64| (x * 100.0).round() / 100.0;
     let r1 = |x: f64| (x * 10.0).round() / 10.0;
-    let mut out: Vec<Value> = sessions
+    let mut total_usd = 0.0;
+    let mut yours_usd = 0.0;
+    let owners: Vec<(String, &'static str)> = sessions
         .iter()
         .map(|s| {
-            let (name, who) = session_owner(harness_key, s, own, agy_root);
+            let own_info = session_owner(harness_key, s, own, agy_root);
+            let u = r2(s.spend.usd);
+            total_usd += u;
+            if own_info.1 == "yours" {
+                yours_usd += u;
+            }
+            own_info
+        })
+        .collect();
+    let mut out: Vec<Value> = sessions
+        .iter()
+        .zip(owners)
+        .map(|(s, (name, who))| {
             let m = meta.get(&s.sid);
             let state = m
                 .map(|m| match m.state.as_str() {
@@ -1132,8 +1184,38 @@ fn enrich_sessions(
             let model = m.filter(|m| !m.model.is_empty()).map_or_else(|| s.model.clone(), |m| m.model.clone());
             let effort = m.filter(|m| !m.effort.is_empty()).map_or_else(|| s.effort.clone(), |m| m.effort.clone());
             let cwd = m.filter(|m| !m.cwd.is_empty()).map_or_else(|| s.cwd.clone(), |m| m.cwd.clone());
-            let wall_sec = m.filter(|m| m.wall_sec > 0.0).map_or_else(|| (s.last_ts - s.first_ts).max(0.0), |m| m.wall_sec);
-            let weekly_share = proj_full.filter(|&p| p > 0.0 && s.spend.usd > 0.0).map(|p| r1((s.spend.usd / p) * 100.0));
+            let wall_sec = m
+                .filter(|m| m.wall_sec > 0.0)
+                .map_or_else(|| (s.last_ts - s.first_ts).max(0.0), |m| m.wall_sec)
+                .round();
+            let busy_sec = m.map_or(0.0, |m| m.busy_sec).round();
+            let followups = m.map_or(0, |m| m.followups);
+            let by_seimei = m.map_or(0, |m| m.followups_seimei);
+            let by_user = m.map_or(0, |m| m.followups_user);
+            let asks = m.map_or(0, |m| m.asks);
+            let usd = r2(s.spend.usd);
+            let hit_pct = cache_hit_pct(&s.spend);
+            let c_tone = tone_lo(hit_pct, 55.0, 75.0);
+            let weekly_share =
+                proj_full.filter(|&p| p > 0.0 && s.spend.usd > 0.0).map(|p| r1((s.spend.usd / p) * 100.0));
+            let mut share_parts = Vec::new();
+            if let Some(w) = weekly_share.filter(|&w| w > 0.0) {
+                let wf = if w < 10.0 { format!("{w:.1}") } else { format!("{}", w.round() as i64) };
+                share_parts.push(format!("~{wf}% weekly"));
+            }
+            if total_usd > 0.0 {
+                let sh = ((usd / total_usd) * 100.0).round().max(1.0) as i64;
+                share_parts.push(format!("{sh}% {scope_label}"));
+            }
+            let time_text = if wall_sec > 0.0 || busy_sec > 0.0 {
+                if busy_sec > 0.0 {
+                    format!("{}, busy {}", fmt_dur(wall_sec), fmt_dur(busy_sec))
+                } else {
+                    fmt_dur(wall_sec)
+                }
+            } else {
+                String::new()
+            };
             json!({
                 "harness": harness_key,
                 "id": s.sid,
@@ -1143,19 +1225,23 @@ fn enrich_sessions(
                 "thread_id": m.and_then(|m| m.thread_id.clone()),
                 "state": state,
                 "model": model,
+                "display_model": fmt_model(&model),
+                "short_model": short_model(&model),
                 "effort": effort,
                 "context": m.map_or_else(String::new, |m| m.context.clone()),
                 "cwd": cwd,
                 "source": (who == "yours").then_some("Terminal session"),
-                "wall_sec": wall_sec.round(),
-                "busy_sec": m.map_or(0.0, |m| m.busy_sec).round(),
+                "wall_sec": wall_sec,
+                "busy_sec": busy_sec,
+                "time_text": time_text,
                 "reopened": m.is_some_and(|m| m.reopened),
-                "followups": m.map_or(0, |m| m.followups),
+                "followups": followups,
                 "followups_by": {
-                    "seimei": m.map_or(0, |m| m.followups_seimei),
-                    "user": m.map_or(0, |m| m.followups_user),
+                    "seimei": by_seimei,
+                    "user": by_user,
                 },
-                "asks": m.map_or(0, |m| m.asks),
+                "asks": asks,
+                "reopened_text": reopened_text(who, followups, by_seimei, by_user, asks),
                 "calls": s.spend.calls,
                 "input": s.spend.input,
                 "cache_read": s.spend.cache_read,
@@ -1167,9 +1253,13 @@ fn enrich_sessions(
                     "cache_write": s.spend.cache_write,
                     "output": s.spend.output,
                 },
-                "usd": r2(s.spend.usd),
-                "cache_hit_pct": cache_hit_pct(&s.spend),
+                "usd": usd,
+                "cache_hit_pct": hit_pct,
+                "cache_pct": fmt_rate_pct(hit_pct),
+                "cache_tone": c_tone,
+                "role_label": session_role_label(who, &state, c_tone),
                 "weekly_quota_share_pct": weekly_share,
+                "share_text": share_parts.join(", "),
             })
         })
         .collect();
@@ -1186,15 +1276,14 @@ fn enrich_sessions(
             tok(b).cmp(&tok(a))
         })
     });
-    out
+    let split = json!({
+        "yours_usd": r2(yours_usd),
+        "agents_usd": r2((total_usd - yours_usd).max(0.0)),
+    });
+    (out, split)
 }
 
-fn flagged_sessions(
-    harness_key: &str,
-    sessions: &[SessionSummary],
-    own: &Own,
-    agy_root: Option<&Path>,
-) -> Vec<Value> {
+fn flagged_sessions(harness_key: &str, sessions: &[SessionSummary], own: &Own, agy_root: Option<&Path>) -> Vec<Value> {
     let mut items = vec![];
     for s in sessions {
         let total_in = s.spend.input + s.spend.cache_read + s.spend.cache_write;
@@ -1211,15 +1300,398 @@ fn flagged_sessions(
     items
         .into_iter()
         .map(|(id, name, model, hit_rate, total_in)| {
+            let pct_val = hit_rate * 100.0;
             json!({
                 "id": id,
                 "name": name,
                 "model": model,
+                "display_model": fmt_model(&model),
                 "hit_rate": (hit_rate * 10000.0).round() / 10000.0,
+                "cache_pct": fmt_rate_pct(pct_val),
+                "cache_tone": tone_lo(pct_val, 55.0, 75.0),
                 "total_in": total_in,
             })
         })
         .collect()
+}
+
+fn week_label(has_wk: bool) -> &'static str {
+    if has_wk { "Quota week" } else { "7 days" }
+}
+
+fn tone_hi(v: f64, warn: f64, bad: f64) -> &'static str {
+    if v >= bad {
+        "bad"
+    } else if v >= warn {
+        "warn"
+    } else {
+        "ok"
+    }
+}
+
+fn tone_lo(v: f64, bad: f64, warn: f64) -> &'static str {
+    if v < bad {
+        "bad"
+    } else if v < warn {
+        "warn"
+    } else {
+        "ok"
+    }
+}
+
+fn fmt_rate_pct(pct_val: f64) -> String {
+    if !pct_val.is_finite() || pct_val <= 0.0 {
+        return "0%".into();
+    }
+    let tenths = (pct_val.min(100.0) * 10.0).round() as i64;
+    if tenths <= 0 {
+        "0%".into()
+    } else if tenths >= 1000 {
+        "100%".into()
+    } else {
+        format!("{:.1}%", tenths as f64 / 10.0)
+    }
+}
+
+fn fmt_dur(sec: f64) -> String {
+    let s = sec.max(0.0);
+    if s < 60.0 {
+        return format!("{}s", (s.round() as i64).max(1));
+    }
+    let mins = (s / 60.0).round() as i64;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let (hrs, rem_m) = (mins / 60, mins % 60);
+    if hrs < 48 {
+        return if rem_m > 0 && hrs < 12 { format!("{hrs}h {rem_m}m") } else { format!("{hrs}h") };
+    }
+    let (days, rem_h) = (hrs / 24, hrs % 24);
+    if rem_h > 0 { format!("{days}d {rem_h}h") } else { format!("{days}d") }
+}
+
+/// Format a raw model id into a human-readable product name.
+fn fmt_model(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some((h, r)) = s.split_once('-')
+        && !h.is_empty()
+        && h.bytes().all(|b| b.is_ascii_alphabetic())
+        && ["opus", "sonnet", "haiku", "fable", "mythos"].iter().any(|f| r.to_ascii_lowercase().starts_with(f))
+    {
+        s = r;
+    }
+    if let Some((h, t)) = s.rsplit_once('-')
+        && matches!(t.to_ascii_lowercase().as_str(), "high" | "medium" | "low" | "minimal")
+    {
+        s = h;
+    }
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let spaced = match s.rsplit_once('-') {
+        Some((h, t)) if digits(t) => match h.rsplit_once('-') {
+            Some((p, m)) if digits(m) => format!("{p} {m}.{t}"),
+            _ => format!("{h} {t}"),
+        },
+        _ => s.to_string(),
+    };
+    if spaced.len() >= 4 && spaced[..4].eq_ignore_ascii_case("gpt-") {
+        let words: Vec<String> = spaced[4..]
+            .replace('-', " ")
+            .split(' ')
+            .map(|w| match w.to_ascii_lowercase().as_str() {
+                "oss" => "OSS".into(),
+                "codex" => "Codex".into(),
+                "mini" => "Mini".into(),
+                "nano" => "Nano".into(),
+                "luna" => "Luna".into(),
+                _ if w.len() > 1
+                    && w.as_bytes()[w.len() - 1].eq_ignore_ascii_case(&b'b')
+                    && digits(&w[..w.len() - 1]) =>
+                {
+                    w.to_ascii_uppercase()
+                }
+                _ => w.to_string(),
+            })
+            .collect();
+        return format!("GPT-{}", words.join(" "));
+    }
+    spaced
+        .replace('-', " ")
+        .split(' ')
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn short_model(raw: &str) -> String {
+    let full = fmt_model(raw);
+    let low = full.to_ascii_lowercase();
+    if low.starts_with("gemini ") && low.ends_with(" flash") {
+        return "Flash".into();
+    }
+    if low.starts_with("gpt-") && low.ends_with(" codex mini") {
+        return "Mini".into();
+    }
+    if !(low.starts_with("opus") || low.starts_with("gemini") || low.starts_with("gpt"))
+        && let Some((head, tail)) = full.rsplit_once(' ')
+        && tail.bytes().any(|b| b.is_ascii_digit())
+        && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return head.to_string();
+    }
+    full
+}
+
+fn short_pool_name(group: &str) -> String {
+    let mut s = group.trim();
+    if let Some((head, tail)) = s.rsplit_once(' ')
+        && tail.eq_ignore_ascii_case("models")
+    {
+        s = head.trim_end();
+    }
+    s.split_whitespace().map(|w| if w.eq_ignore_ascii_case("and") { "&" } else { w }).collect::<Vec<_>>().join(" ")
+}
+
+fn window_span_sec(key: &str, w: &Value) -> f64 {
+    match (key, w["window"].as_str().unwrap_or("")) {
+        ("five_hour", _) | (_, "5h") => FIVE,
+        ("seven_day", _) | (_, "weekly") => 7.0 * 86400.0,
+        _ => 0.0,
+    }
+}
+
+fn card_window_label(key: &str, w: &Value, pool_name: &str) -> String {
+    match (key, w["window"].as_str().unwrap_or("")) {
+        ("five_hour", _) | (_, "5h") => "5-hour".into(),
+        ("seven_day", _) | (_, "weekly") => "Weekly".into(),
+        _ => {
+            let raw = w["label"].as_str().filter(|s| !s.is_empty()).unwrap_or(key);
+            if !pool_name.is_empty()
+                && raw.get(..pool_name.len()).is_some_and(|p| p.eq_ignore_ascii_case(pool_name))
+                && raw.as_bytes().get(pool_name.len()) == Some(&b' ')
+            {
+                raw[pool_name.len() + 1..].to_string()
+            } else {
+                raw.to_string()
+            }
+        }
+    }
+}
+
+fn burn_projection(used: f64, resets_at: f64, span_sec: f64, at: f64) -> Option<Value> {
+    if resets_at <= at || span_sec <= 0.0 {
+        return None;
+    }
+    let elapsed = (1.0 - (resets_at - at) / span_sec).clamp(0.0, 1.0);
+    if used < 0.02 || elapsed < 0.08 {
+        return None;
+    }
+    let at_reset = used / elapsed;
+    if at_reset >= 1.0 {
+        let rate = used / (elapsed * span_sec);
+        let eta = if rate > 0.0 { (1.0 - used).max(0.0) / rate } else { 0.0 };
+        let tone = if used >= 0.9 || eta < 3600.0 { "bad" } else { "warn" };
+        Some(json!({"text": format!("Hits limit in ~{}", fmt_dur(eta)), "tone": tone}))
+    } else {
+        Some(json!({"text": format!("~{}% by reset", (at_reset * 100.0).round() as i64), "tone": "ok"}))
+    }
+}
+
+fn group_quota_pools(windows: &Map<String, Value>) -> Vec<Value> {
+    let mut groups: Vec<(String, Vec<(String, &Value)>)> = Vec::new();
+    for (k, w) in windows.iter().filter(|(_, w)| w["utilization"].as_f64().is_some()) {
+        let g = short_pool_name(w["group"].as_str().unwrap_or(""));
+        if let Some((_, list)) = groups.iter_mut().find(|(name, _)| *name == g) {
+            list.push((k.clone(), w));
+        } else {
+            groups.push((g, vec![(k.clone(), w)]));
+        }
+    }
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let multi = groups.len() > 1;
+    let primary_idx = groups.iter().position(|(_, l)| l.iter().any(|(k, _)| k == "five_hour")).unwrap_or(0);
+    let build = |g: String, mut list: Vec<(String, &Value)>, is_primary: bool| {
+        list.sort_by_key(|(k, w)| match (k.as_str(), w["window"].as_str().unwrap_or("")) {
+            ("five_hour", _) | (_, "5h") => 0u8,
+            ("seven_day", _) | (_, "weekly") => 1,
+            _ => 2,
+        });
+        let name = if is_primary {
+            if multi && !g.is_empty() { g } else { String::new() }
+        } else if g.is_empty() {
+            "Other".into()
+        } else {
+            g
+        };
+        let wins: Vec<Value> = list
+            .into_iter()
+            .map(|(k, w)| {
+                json!({
+                    "key": k, "label": card_window_label(&k, w, &name),
+                    "utilization": w["utilization"], "resets_at": w["resets_at"],
+                    "stale": w["stale"].as_bool().unwrap_or(false), "tone": w["tone"],
+                    "span_sec": w["span_sec"], "projection": w["projection"],
+                })
+            })
+            .collect();
+        json!({"name": name, "primary": is_primary, "windows": wins})
+    };
+    let mut pools = Vec::with_capacity(groups.len());
+    let (pg, plist) = groups.remove(primary_idx);
+    pools.push(build(pg, plist, true));
+    pools.extend(groups.into_iter().map(|(g, list)| build(g, list, false)));
+    pools
+}
+
+fn session_role_label(who: &str, state: &str, cache_tone: &str) -> Option<&'static str> {
+    let role = match state {
+        "working" => Some("working"),
+        "asking" => Some("needs you"),
+        _ => match who {
+            "seimei" => None,
+            "yours" => Some("yours"),
+            "thread" => Some("side thread"),
+            _ => Some("shikigami"),
+        },
+    };
+    if cache_tone != "ok" && role == Some("shikigami") { None } else { role }
+}
+
+fn reopened_text(who: &str, followups: usize, by_seimei: usize, by_user: usize, asks: usize) -> String {
+    if who != "shikigami" {
+        return String::new();
+    }
+    let from: Vec<String> = [(by_seimei, "seimei"), (by_user, "you")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, who)| format!("{n} {who}"))
+        .collect();
+    let mut parts = vec![if followups > 0 {
+        let count = if followups == 1 { "Once".into() } else { format!("{followups} times") };
+        if from.is_empty() { count } else { format!("{count} ({})", from.join(", ")) }
+    } else {
+        "Never".into()
+    }];
+    if asks > 0 {
+        parts.push(format!("{asks} {}", if asks == 1 { "question" } else { "questions" }));
+    }
+    parts.join(", ")
+}
+
+fn enrich_period_json(mut period: Value) -> Value {
+    let total_usd = period["usd"].as_f64().unwrap_or(0.0);
+    let denom = if total_usd > 0.0 { total_usd } else { 1.0 };
+    let mut rows: Vec<(String, f64, u64, u64, u64, u64)> = period["models"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(id, m)| {
+            let u = |k: &str| m[k].as_u64().unwrap_or(0);
+            (id.clone(), m["usd"].as_f64().unwrap_or(0.0), u("input"), u("cache_read"), u("cache_write"), u("output"))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| (b.5 + b.2 + b.3).cmp(&(a.5 + a.2 + a.3))));
+    let (mut out_tok, mut in_tok) = (0u64, 0u64);
+    let mut model_list = Vec::with_capacity(rows.len());
+    let mut split_parts = Vec::with_capacity(rows.len());
+    for (id, usd, inp, cr, cw, out) in rows {
+        out_tok += out;
+        in_tok += inp + cr + cw;
+        let share_pct = ((usd / denom) * 100.0).round() as i64;
+        let (disp, short) = (fmt_model(&id), short_model(&id));
+        split_parts.push(format!("{share_pct}% {short}"));
+        model_list.push(json!({
+            "id": id, "display_model": disp, "short_model": short, "share_pct": share_pct,
+            "usd": usd, "input": inp, "cache_read": cr, "cache_write": cw, "output": out,
+            "total_tokens": inp + cr + cw + out,
+        }));
+    }
+    period["total_tokens"] = json!(out_tok + in_tok);
+    period["output_tokens"] = json!(out_tok);
+    period["input_tokens"] = json!(in_tok);
+    period["model_split"] = json!(if model_list.len() > 1 { split_parts.join(", ") } else { String::new() });
+    period["model_list"] = Value::Array(model_list);
+    period
+}
+
+fn ttl_display_json(c: &Value) -> Value {
+    if c["ttl_kind"] == "explicit" {
+        let sec = c["explicit_ttl_sec"].as_u64().unwrap_or(0);
+        let (val, note) = match sec {
+            3600.. => ("1h", "From 1h cache writes"),
+            1.. => ("5m", "From 5m cache writes"),
+            0 => ("None", "No cache writes yet"),
+        };
+        return json!({"label": "TTL", "val": val, "note": note});
+    }
+    let (med, min_m, max_h) =
+        (c["observed_median_sec"].as_f64(), c["min_miss_sec"].as_f64(), c["max_hit_sec"].as_f64());
+    let val = match (med, max_h) {
+        (Some(m), _) => format!("~{} median", fmt_dur(m)),
+        (None, Some(h)) => format!(">{}", fmt_dur(h)),
+        (None, None) => "Measuring".into(),
+    };
+    let note = match (min_m, max_h) {
+        (Some(m), Some(h)) => {
+            let (lo, hi) = (m.min(h), m.max(h));
+            if lo == hi {
+                format!("{} observed", fmt_dur(lo))
+            } else {
+                format!("{} to {} range", fmt_dur(lo), fmt_dur(hi))
+            }
+        }
+        (None, Some(h)) => format!("Survived up to {}", fmt_dur(h)),
+        (Some(m), None) => format!("Missed after {}", fmt_dur(m)),
+        (None, None) => "Not enough gaps yet".into(),
+    };
+    json!({"label": "TTL (LRU)", "val": val, "note": note})
+}
+
+fn enrich_cache_json(mut c: Value) -> Value {
+    let hit_pct = c["hit_rate"].as_f64().unwrap_or(0.0) * 100.0;
+    let hero_tone = if c["continuing_turns"].as_u64().unwrap_or(0) > 0 || hit_pct > 0.0 {
+        tone_lo(hit_pct, 60.0, 80.0)
+    } else {
+        "ok"
+    };
+    let inv_pct = c["invalidation_rate"].as_f64().unwrap_or(0.0) * 100.0;
+    let inv_tone = tone_hi(inv_pct, 10.0, 20.0);
+    let rebuilds = c["rebuilds"].as_u64().unwrap_or(0);
+    let causes = &c["causes"];
+    let first = if c["ttl_kind"] == "explicit" {
+        ("ttl", "TTL", causes["ttl"].as_u64().unwrap_or(0))
+    } else {
+        ("idle", "idle", causes["idle"].as_u64().unwrap_or(0))
+    };
+    let mid = causes["mid_context"].as_u64().unwrap_or(0);
+    let mid_tone = if mid >= 10 { if hero_tone == "bad" { "bad" } else { "warn" } } else { "" };
+    let hot_mid = inv_tone != "ok" && mid >= 10;
+    let summary = if hot_mid {
+        format!("{mid} mid-context")
+    } else {
+        format!("{rebuilds} {}", if rebuilds == 1 { "rebuild" } else { "rebuilds" })
+    };
+    let cause_list = json!([
+        {"key": first.0, "label": first.1, "count": first.2, "tone": ""},
+        {"key": "mid", "label": "mid-context", "count": mid, "tone": mid_tone},
+        {"key": "compact", "label": "compact", "count": causes["compact"].as_u64().unwrap_or(0), "tone": ""},
+        {"key": "evict", "label": "eviction", "count": causes["eviction"].as_u64().unwrap_or(0), "tone": ""},
+    ]);
+    c["hit_pct"] = json!(fmt_rate_pct(hit_pct));
+    c["cache_tone"] = json!(hero_tone);
+    c["invalidation_pct"] = json!(fmt_rate_pct(inv_pct));
+    c["invalidation_tone"] = json!(inv_tone);
+    c["ttl_display"] = ttl_display_json(&c);
+    c["cause_list"] = cause_list;
+    c["invalidation_summary"] = json!({"text": summary, "hot": hot_mid});
+    c
 }
 
 /// A token count, short: 1.2M, 340k, 512.
@@ -1557,9 +2029,7 @@ mod tests {
         let transient = u2.check_agy_cache(Some(&root), sid);
         assert_eq!(
             transient,
-            vec![
-                "cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (1-step upstream miss, rebuilt)"
-            ]
+            vec!["cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (1-step upstream miss, rebuilt)"]
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1573,9 +2043,7 @@ mod tests {
         std::fs::create_dir_all(&projects).unwrap();
 
         let u = Usage::new(&state, None);
-        let tok = |inp: i64, out: i64| {
-            json!({"m": {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}})
-        };
+        let tok = |inp: i64, out: i64| json!({"m": {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}});
         // Dispatcher runs on built-in harness, then switches to codex, then has another turn on each.
         u.turn("seimei", harness::KIND, "s-builtin", Some(&tok(100, 500)), true);
         u.turn("seimei", "codex", "s-codex", Some(&tok(20, 80)), true);
@@ -1585,7 +2053,10 @@ mod tests {
         let snap = u.snapshot();
         let sessions = snap["today"]["sessions"].as_object().unwrap();
         assert_eq!(sessions.len(), 2);
-        assert_eq!((sessions["seimei"]["harness"].as_str(), sessions["seimei"]["output"].as_i64()), (Some(harness::KIND), Some(700)));
+        assert_eq!(
+            (sessions["seimei"]["harness"].as_str(), sessions["seimei"]["output"].as_i64()),
+            (Some(harness::KIND), Some(700))
+        );
         assert_eq!(
             (sessions["seimei (codex)"]["harness"].as_str(), sessions["seimei (codex)"]["output"].as_i64()),
             (Some("codex"), Some(140))
@@ -1631,28 +2102,23 @@ mod tests {
         };
         std::fs::write(
             &healthy,
-            [
-                agy_step(1, &ts_wk, 100_000, 900_000, 50_000),
-                agy_step(2, &ts_day, 10_000, 190_000, 20_000),
-            ]
-            .join("\n")
+            [agy_step(1, &ts_wk, 100_000, 900_000, 50_000), agy_step(2, &ts_day, 10_000, 190_000, 20_000)].join("\n")
                 + "\n",
         )
         .unwrap();
         std::fs::write(
             &bad,
-            [
-                agy_step(1, &ts_day, 100_000, 0, 10_000),
-                agy_step(2, &ts_day2, 100_000, 100_000, 10_000),
-            ]
-            .join("\n")
+            [agy_step(1, &ts_day, 100_000, 0, 10_000), agy_step(2, &ts_day2, 100_000, 100_000, 10_000)].join("\n")
                 + "\n",
         )
         .unwrap();
 
         let u = Usage::new(&state, None);
         let mut wins = Map::new();
-        wins.insert("five_hour".into(), json!({"label": "Gemini 5-hour", "utilization": 0.2, "resets_at": at + 3600.0}));
+        wins.insert(
+            "five_hour".into(),
+            json!({"label": "Gemini 5-hour", "utilization": 0.2, "resets_at": at + 3600.0}),
+        );
         wins.insert(
             "seven_day".into(),
             json!({"label": "Gemini Weekly", "utilization": 0.25, "resets_at": at + 4.0 * 86400.0}),
@@ -1680,7 +2146,12 @@ mod tests {
         let c = u.cost_all(&cost, &agy_root, &codex_root, &own);
         let agy_c = &c["by_harness"]["agy"];
         assert_eq!(agy_c["has_weekly_quota"], true);
+        assert_eq!(agy_c["week_label"], "Quota week");
         assert!(agy_c["week"]["usd"].as_f64().unwrap() > agy_c["day"]["usd"].as_f64().unwrap());
+        assert_eq!(agy_c["week"]["model_list"][0]["display_model"], "Gemini 4 Neon");
+        assert!(agy_c["week"]["total_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(agy_c["cache"]["day"]["ttl_display"]["label"], "TTL (LRU)");
+        assert_eq!(agy_c["cache"]["day"]["cause_list"].as_array().unwrap().len(), 4);
         let wk_usd = agy_c["week"]["usd"].as_f64().unwrap();
         // Weekly util is 0.25 -> at_100_pct ~= 4 * wk_usd.
         let at100 = agy_c["yield"]["at_100_pct"].as_f64().unwrap();
@@ -1689,17 +2160,94 @@ mod tests {
         assert_eq!(flagged_day.len(), 1);
         assert_eq!(flagged_day[0]["id"], "s-bad");
         assert_eq!(flagged_day[0]["name"], "bad-worker");
+        assert_eq!(flagged_day[0]["display_model"], "Gemini 4 Neon");
+        assert_eq!(flagged_day[0]["cache_tone"], "bad");
+        assert_eq!(flagged_day[0]["cache_pct"], "33.3%");
 
         let t = u.today_enriched(&cost, &agy_root, &codex_root, &own, &meta);
+        assert_eq!(t["by_harness"]["agy"]["week_label"], "Quota week");
         let day_rows = t["by_harness"]["agy"]["day"].as_array().unwrap();
         assert_eq!(day_rows.len(), 2);
         let wrow = day_rows.iter().find(|r| r["id"] == "s-bad").unwrap();
         assert_eq!(wrow["worker_id"], "w-1");
         assert_eq!(wrow["state"], "working");
+        assert_eq!(wrow["display_model"], "Gemini 4 Neon");
+        assert_eq!(wrow["role_label"], "working");
+        assert_eq!(wrow["cache_tone"], "bad");
+        assert_eq!(wrow["cache_pct"], "33.3%");
+        assert_eq!(wrow["reopened_text"], "Never");
+        assert_eq!(wrow["time_text"], "10m, busy 8m");
+        assert!(wrow["share_text"].as_str().unwrap().contains("today"));
         assert!(wrow["cache_hit_pct"].as_f64().unwrap() < 40.0);
         assert!(wrow["weekly_quota_share_pct"].as_f64().unwrap() > 0.0);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn derived_analytics_format_models_pools_projections_and_cache_ttl() {
+        assert_eq!(fmt_model("vendor-opus-4-6-high"), "Opus 4.6");
+        assert_eq!(fmt_model("acme-sonnet-4"), "Sonnet 4");
+        assert_eq!(fmt_model("gemini-2.5-flash"), "Gemini 2.5 Flash");
+        assert_eq!(fmt_model("gpt-5.3-codex-mini"), "GPT-5.3 Codex Mini");
+        assert_eq!(fmt_model("gpt-oss-120b"), "GPT-OSS 120B");
+        assert_eq!(short_model("vendor-opus-4-6"), "Opus 4.6");
+        assert_eq!(short_model("acme-sonnet-4-6"), "Sonnet");
+        assert_eq!(short_model("gemini-2.5-flash"), "Flash");
+        assert_eq!(short_model("gpt-5.3-codex-mini"), "Mini");
+        assert_eq!(short_pool_name("Third-party and GPT models"), "Third-party & GPT");
+
+        assert_eq!(fmt_rate_pct(0.0), "0%");
+        assert_eq!(fmt_rate_pct(87.34), "87.3%");
+        assert_eq!(fmt_rate_pct(100.0), "100%");
+        assert_eq!(reopened_text("shikigami", 0, 0, 0, 1), "Never, 1 question");
+        assert_eq!(reopened_text("shikigami", 2, 1, 1, 0), "2 times (1 seimei, 1 you)");
+        assert_eq!(reopened_text("yours", 1, 1, 0, 0), "");
+
+        // Burn projections: quiet when early, steady % when under 100%, warn/bad when pacing over 100%.
+        let at = 1_800_000_000.0;
+        assert!(burn_projection(0.01, at + 3600.0, FIVE, at).is_none());
+        let ok_p = burn_projection(0.25, at + 9000.0, FIVE, at).unwrap();
+        assert_eq!((ok_p["text"].as_str(), ok_p["tone"].as_str()), (Some("~50% by reset"), Some("ok")));
+        let warn_p = burn_projection(0.6, at + 9000.0, FIVE, at).unwrap();
+        assert_eq!((warn_p["text"].as_str(), warn_p["tone"].as_str()), (Some("Hits limit in ~1h 40m"), Some("warn")));
+        let bad_p = burn_projection(0.92, at + 9000.0, FIVE, at).unwrap();
+        assert_eq!(bad_p["tone"], "bad");
+
+        // Multi-pool grouping puts the five_hour pool first and strips pool prefix from custom labels.
+        let dir = std::env::temp_dir().join(format!("seimei-usage-pools-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = Usage::new(&dir, None);
+        let mut wins = Map::new();
+        wins.insert("3p-weekly".into(), json!({"label": "Third-party & GPT Weekly", "group": "Third-party and GPT models", "window": "weekly", "utilization": 0.1, "resets_at": at + 86400.0}));
+        wins.insert("3p-5h".into(), json!({"label": "Third-party & GPT 5-hour", "group": "Third-party and GPT models", "window": "5h", "utilization": 0.4, "resets_at": at + 3600.0}));
+        wins.insert("seven_day".into(), json!({"label": "Gemini Weekly", "group": "Gemini Models", "window": "weekly", "utilization": 0.2, "resets_at": at + 86400.0}));
+        wins.insert("five_hour".into(), json!({"label": "Gemini 5-hour", "group": "Gemini Models", "window": "5h", "utilization": 0.85, "resets_at": at + 3600.0}));
+        u.set_windows(agy::KIND, wins, "allowed", agy::KIND);
+        let snap = u.snapshot();
+        let pools = snap["pools"].as_array().unwrap();
+        assert_eq!(pools.len(), 2);
+        assert_eq!((pools[0]["name"].as_str(), pools[0]["primary"].as_bool()), (Some("Gemini"), Some(true)));
+        assert_eq!(pools[0]["windows"][0]["label"], "5-hour");
+        assert_eq!(pools[0]["windows"][0]["tone"], "warn");
+        assert_eq!(pools[0]["windows"][1]["label"], "Weekly");
+        assert_eq!(
+            (pools[1]["name"].as_str(), pools[1]["primary"].as_bool()),
+            (Some("Third-party & GPT"), Some(false))
+        );
+        assert_eq!(pools[1]["windows"][0]["label"], "5-hour");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // TTL display covers explicit and LRU modes.
+        assert_eq!(ttl_display_json(&json!({"ttl_kind": "explicit", "explicit_ttl_sec": 3600}))["val"], "1h");
+        assert_eq!(ttl_display_json(&json!({"ttl_kind": "explicit", "explicit_ttl_sec": 300}))["val"], "5m");
+        let lru = ttl_display_json(
+            &json!({"ttl_kind": "lru", "observed_median_sec": 420.0, "min_miss_sec": 300.0, "max_hit_sec": 600.0}),
+        );
+        assert_eq!(
+            (lru["label"].as_str(), lru["val"].as_str(), lru["note"].as_str()),
+            (Some("TTL (LRU)"), Some("~7m median"), Some("5m to 10m range"))
+        );
     }
 
     #[tokio::test]
