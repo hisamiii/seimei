@@ -688,6 +688,7 @@ fun AppScreen(vm: Seimei) {
     if (vm.about) AboutSheet(vm) { vm.about = false }
     vm.localPreview?.let { LocalFileSheet(vm, it) { vm.localPreview = null } }
     vm.localImageViewer?.let { LocalLightbox(vm, it) { vm.localImageViewer = null } }
+    vm.openArtifact?.let { ArtifactSheet(vm, it) { vm.openArtifact = null } }
 }
 
 /** Chat, Trajectory and Tasks: Lateral, the incoming lane slides in from the side of its tab (emphasized decelerate). */

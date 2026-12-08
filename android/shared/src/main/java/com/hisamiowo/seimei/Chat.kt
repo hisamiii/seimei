@@ -50,6 +50,9 @@ sealed interface Item {
     /** A file seimei, a shikigami or a session handed over to download. */
     data class Sent(override val key: String, val file: FileRef, val caption: String, val t: Double = 0.0,
         val from: String = "", val worker: String = "") : Item
+    /** An interactive HTML or SVG artifact shown as a collapsed preview card. */
+    data class Artifact(override val key: String, val artifact: ArtifactRef, val t: Double = 0.0,
+        val from: String = "", val worker: String = "") : Item
 }
 
 /** One choice on a permission card: kind once, rule, dir, mode or deny; a rule option carries its rule and where. */
@@ -99,6 +102,9 @@ private val ENDED = mapOf("done" to "finished", "failed" to "failed", "stopped" 
 data class FileRef(val id: String, val name: String, val size: Long, val kind: String)
 
 fun JSONObject.fileRef(id: String = str("id")) = FileRef(id, str("name"), optLong("size"), str("kind"))
+
+/** An interactive HTML or SVG artifact stored on the server (artifacts.rs), loaded only when opened. */
+data class ArtifactRef(val id: String, val title: String, val kind: String, val size: Long, val url: String)
 
 /** A file a session's prompt attached from the host, opened through api/local; no path when the server denies it, size -1 when unknown. */
 data class LocalRef(val path: String, val name: String, val size: Long, val kind: String)
@@ -386,6 +392,11 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             "image" -> put(Item.Shown(key, ev.str("file"), ev.str("caption"), ev.optInt("w"), ev.optInt("h"), ev.str("from"), ev.str("worker")))
             // "file", not "id": the event log numbers every event with its own id.
             "file" -> put(Item.Sent(key, ev.fileRef(ev.str("file")), ev.str("caption"), t, ev.str("from"), ev.str("worker")))
+            "artifact" -> {
+                val aid = ev.str("artifact").ifEmpty { ev.str("url").substringAfterLast('/') }
+                val url = ev.str("url").ifEmpty { "/api/artifacts/$aid" }
+                put(Item.Artifact(key, ArtifactRef(aid, ev.str("title"), ev.str("kind"), ev.optLong("size"), url), t, ev.str("from"), ev.str("worker")))
+            }
             "approval" -> {
                 val aid = ev.str("aid")
                 approvals[aid] = put(Item.Approval(key, aid, ev.str("who"), ev.str("action"), ev.str("target"),
@@ -469,6 +480,7 @@ private fun phraseOf(name: String, n: Int): String = when {
     name == "mcp__seimei__stop" -> "stopped a shikigami"
     name == "mcp__seimei__show_image" -> if (n == 1) "showed you an image" else "showed you $n images"
     name == "mcp__seimei__send_file" -> if (n == 1) "sent you a file" else "sent you $n files"
+    name == "mcp__seimei__show_artifact" -> if (n == 1) "showed you an artifact" else "showed you $n artifacts"
     name == "mcp__seimei__browser_tabs" -> "looked at your tabs"
     name == "mcp__seimei__browser_read" -> if (n == 1) "read a page" else "read $n page parts"
     name == "mcp__seimei__browser_open" -> if (n == 1) "opened a tab" else "opened $n tabs"

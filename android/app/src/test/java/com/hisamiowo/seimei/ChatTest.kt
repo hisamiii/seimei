@@ -173,6 +173,28 @@ class ChatTest {
         assertEquals("3.0 MB", sizeText(3L shl 20))
     }
 
+    @Test fun artifacts() {
+        val c = Chat(utc)
+        c.add(ev("artifact", kv = arrayOf(
+            "artifact" to "0123456789abcdef0123456789abcdef",
+            "title" to "Demo Graph",
+            "kind" to "svg",
+            "size" to 4096,
+            "url" to "/api/artifacts/0123456789abcdef0123456789abcdef",
+            "from" to "worker-1",
+            "worker" to "w1",
+        )))
+        val item = c.items.last() as Item.Artifact
+        assertEquals(
+            ArtifactRef("0123456789abcdef0123456789abcdef", "Demo Graph", "svg", 4096L, "/api/artifacts/0123456789abcdef0123456789abcdef"),
+            item.artifact,
+        )
+        assertEquals("worker-1", item.from)
+        assertEquals("w1", item.worker)
+        assertEquals("showed you an artifact", phrase("mcp__seimei__show_artifact", 1))
+        assertEquals("showed you 2 artifacts", phrase("mcp__seimei__show_artifact", 2))
+    }
+
     @Test fun sessionTimelineEvents() {
         // A session's transcript names events by uuid, and tool results carry no id at all.
         val c = Chat(utc)

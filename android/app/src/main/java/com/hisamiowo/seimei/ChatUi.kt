@@ -396,6 +396,10 @@ fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false,
             FileChip(vm, item.file, Modifier.widthIn(max = 320.dp), expired = expired(item.t))
             if (item.caption.isNotEmpty()) Text(item.caption, fontSize = 13.sp, color = LocalExtra.current.text3, modifier = Modifier.padding(top = 6.dp))
         }
+        is Item.Artifact -> Column(Modifier.fillMaxWidth()) {
+            Sharer(item.from, item.worker, "showed you an artifact", vm)
+            ArtifactCard(item.artifact, Modifier.widthIn(max = 320.dp)) { vm.openArtifact = item.artifact }
+        }
         is Item.Shown -> Column(Modifier.fillMaxWidth()) {
             // Never more than twice its own size (a 16 px icon stays small, at least 48dp) and at most 480dp tall.
             val density = LocalDensity.current.density
@@ -598,6 +602,38 @@ fun FileChip(vm: Seimei, f: FileRef, modifier: Modifier = Modifier, onUser: Bool
         if (gone) Unit
         else if (saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = sub)
         else Icon(if (saved) Icons.open else Icons.download, if (saved) "Open" else "Download", Modifier.size(18.dp), tint = sub)
+    }
+}
+
+/** Lightweight static preview card for an HTML or SVG artifact; never mounts a WebView inside the chat list. */
+@Composable
+fun ArtifactCard(a: ArtifactRef, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val sub = LocalExtra.current.text3
+    val badge = if (a.kind == "svg") "SVG" else "HTML"
+    val sz = if (a.size < 1024) "${a.size} B" else sizeText(a.size)
+    Row(
+        modifier.clip(RoundedCornerShape(16.dp))
+            .background(cs.surfaceContainerHigh)
+            .clickable(onClick = onOpen)
+            .padding(start = 10.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(cs.secondaryContainer), contentAlignment = Alignment.Center) {
+            Icon(Icons.code, null, Modifier.size(20.dp), tint = cs.onSecondaryContainer)
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(a.title.ifEmpty { "Artifact" }, color = cs.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(badge, color = cs.onSecondaryContainer, fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(cs.secondaryContainer).padding(horizontal = 6.dp, vertical = 1.dp))
+                Text(sz, color = sub, fontSize = 12.sp)
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Icon(Icons.open, "Open", Modifier.size(18.dp), tint = sub)
     }
 }
 

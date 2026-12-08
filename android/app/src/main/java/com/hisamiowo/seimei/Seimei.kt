@@ -1033,7 +1033,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             if (System.currentTimeMillis() / 1000.0 - ev.optDouble("t", 0.0) < 60) spoken(ev)?.let { said = it }
             saveChat()
             // The chat dot is for the conversation; the trajectory keeps its own count.
-            if (!chatInView && !ev.inTraj() && type in setOf("assistant", "approval", "worker", "image", "file")) unread++
+            if (!chatInView && !ev.inTraj() && type in setOf("assistant", "approval", "worker", "image", "file", "artifact")) unread++
             return
         }
         when (type) {
@@ -2338,6 +2338,28 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     var localPreview by mutableStateOf<LocalPreview?>(null)
     var localImageViewer by mutableStateOf<String?>(null)
+    var openArtifact by mutableStateOf<ArtifactRef?>(null)
+
+    suspend fun fetchArtifact(a: ArtifactRef): String =
+        api.text(a.url.ifEmpty { "api/artifacts/${a.id}" })
+
+    fun downloadArtifact(a: ArtifactRef) {
+        val ext = if (a.kind == "svg") ".svg" else ".html"
+        val clean = a.title.trim().replace(Regex("[^a-zA-Z0-9._ -]+"), "_").trimStart('.').ifEmpty { "artifact" }
+        val fileName = if (clean.lowercase().endsWith(ext)) clean else "$clean$ext"
+        val path = a.url.trimStart('/').ifEmpty { "api/artifacts/${a.id}" } + "?download=1"
+        viewModelScope.launch {
+            try {
+                saveDownload(fileName, path)
+                tell("Saved $fileName to Downloads", null)
+            } catch (e: Exception) {
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    val reason = (e.message ?: e.javaClass.simpleName).take(120)
+                    tell("Couldn't download $fileName ($reason)", null)
+                }
+            }
+        }
+    }
 
     private fun localPathParam(path: String): String =
         java.net.URLEncoder.encode(path, "UTF-8").replace("+", "%20")
