@@ -117,9 +117,10 @@ fun NotificationsSheet(vm: Seimei, done: () -> Unit) {
                 }
             }
             // Each kind opens its own channel's settings: sound, vibration, on the lock screen.
+            val about = Push.about(vm.brand)
             for ((id, name, _) in Push.CHANNELS) {
                 if (id == "listen" && !vm.prefs.listen) continue
-                SheetRow(bell, name, Push.ABOUT[id].orEmpty()) {
+                SheetRow(bell, name, about[id].orEmpty()) {
                     ctx.startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName).putExtra(Settings.EXTRA_CHANNEL_ID, id))
                 }

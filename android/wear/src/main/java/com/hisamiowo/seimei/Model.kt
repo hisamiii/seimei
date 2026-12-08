@@ -149,7 +149,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-    private fun setBrand(raw: String?) {
+    private fun applyBrand(raw: String?) {
         val next = normalizeBrand(raw)
         if (next != brand) {
             brand = next
@@ -278,7 +278,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
         api.closeStream()
         Session.api = null
         prefs.device = null
-        setBrand(null)
+        applyBrand(null)
         setServerTheme(null)
         WatchKey.delete()
         store.clear()
@@ -450,7 +450,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     private suspend fun loadHistory() {
         val r = api.get("api/history?limit=200")
-        if (r.has("name")) setBrand(r.optString("name"))
+        if (r.has("name")) applyBrand(r.optString("name"))
         setServerTheme(r.optJSONObject("theme"))
         val evs = r.getJSONArray("events")
         events = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
@@ -478,7 +478,7 @@ class Model(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     private suspend fun catchUp() {
         val r = api.get("api/history?limit=0")
-        if (r.has("name")) setBrand(r.optString("name"))
+        if (r.has("name")) applyBrand(r.optString("name"))
         setServerTheme(r.optJSONObject("theme"))
         val last = r.getLong("last")
         if (last < lastId || last - lastId > Store.CHAT_KEEP) return loadHistory()

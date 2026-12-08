@@ -295,7 +295,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     var brand by mutableStateOf(prefs.brand)
         private set
 
-    private fun setBrand(raw: String?) {
+    private fun applyBrand(raw: String?) {
         val next = normalizeBrand(raw)
         if (next != brand) {
             brand = next
@@ -407,7 +407,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             try {
                 val hello = Api(a.url).get("api/hello")
                 if (hello.has("seimei")) {
-                    if (hello.has("name")) setBrand(hello.optString("name"))
+                    if (hello.has("name")) applyBrand(hello.optString("name"))
                     setServerTheme(hello.optJSONObject("theme"))
                     pairServer = a.url
                     authError = null
@@ -617,7 +617,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         Delivery.forget(getApplication(), prefs)
         DeviceKey.delete()
         prefs.device = null
-        setBrand(null)
+        applyBrand(null)
         setServerTheme(null)
         api.token = null
         Push.live = null
@@ -792,7 +792,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     private suspend fun loadHistory() {
         val r = api.get("api/history?limit=200")
-        if (r.has("name")) setBrand(r.optString("name"))
+        if (r.has("name")) applyBrand(r.optString("name"))
         setServerTheme(r.optJSONObject("theme"))
         val evs = r.getJSONArray("events")
         events = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
@@ -825,7 +825,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     /** With a copy at hand, only the state and the list come fresh; a copy further behind than the chat keeps is fetched anew, as on the web page: the replay would replace it all. */
     private suspend fun catchUp() {
         val r = api.get("api/history?limit=0")
-        if (r.has("name")) setBrand(r.optString("name"))
+        if (r.has("name")) applyBrand(r.optString("name"))
         setServerTheme(r.optJSONObject("theme"))
         val last = r.getLong("last")
         if (last < lastId || last - lastId > Store.CHAT_KEEP) return loadHistory()

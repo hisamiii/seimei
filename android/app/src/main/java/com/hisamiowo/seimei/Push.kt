@@ -38,7 +38,7 @@ object Push {
     )
     fun brand(ctx: Context): String = Prefs(ctx).brand
 
-    private fun about(brand: String): Map<String, String> = mapOf(
+    fun about(brand: String): Map<String, String> = mapOf(
         "approval" to "What a session wants to run, edit, or do",
         "quiet" to "Pings without sound",
         "ping" to "What $brand tells you",
