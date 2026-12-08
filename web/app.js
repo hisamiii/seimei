@@ -1,5 +1,5 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
-import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced } from './util.js';
+import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, getJSON, setHello } from './util.js';
 import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
@@ -469,6 +469,7 @@ async function start() {
   }
   const url = kept?.length ? 'api/history?limit=0' : 'api/history?limit=200';
   account();
+  getJSON('api/hello').then(setHello);
   let res = await fetch(url).catch(() => null);
   // Nothing kept and no history yet (the server asleep, the phone offline): back off until it comes.
   let startWait = 2000;

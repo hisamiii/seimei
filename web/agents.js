@@ -1,5 +1,5 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
 import { Renderer, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { current as themeNow } from './theme.js';
@@ -1200,6 +1200,7 @@ function details() {
   }
   // Tunable controls as full-width 48px clickable segmented action rows.
   const tunable = P.kind === 'worker' && !['released', 'laptop'].includes(r.state);
+  const efforts = harnessEfforts(r);
   const effort = r.effort || r.effort_now;
   const effortText = r.effort_next ? `${humanEffort(effort)} -> ${humanEffort(r.effort_next)} next turn`
     : effort ? `${humanEffort(effort)}${r.effort || P.kind !== 'worker' ? '' : ' (default)'}` : 'Default';
@@ -1213,7 +1214,7 @@ function details() {
       tunes.append(b);
     };
     tuneRow('Model', humanModel(r.model));
-    tuneRow('Effort', effortText);
+    if (efforts.length) tuneRow('Effort', effortText);
     tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Default');
     const quietBtn = el('button', 'tune-row sl');
     quietBtn.type = 'button';
@@ -1283,13 +1284,13 @@ function details() {
 }
 
 const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z';
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const MODELS = ['opus', 'sonnet', 'haiku'];
 const MODE_LABEL = { plan: 'Plan', default: 'Default', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: "Only what's allowed", bypassPermissions: 'Bypass' };
 const MODE_NOTE = { plan: 'Propose a plan first', default: 'Ask before edits and commands', acceptEdits: 'Commands still ask', auto: 'Agent decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
 
 // One sheet for effort, model and permissions: only the user changes these here (seimei's tune tool does effort and model).
 function changeSheet(w) {
+  const models = harnessModels(w);
+  const efforts = harnessEfforts(w);
   const pick = { effort: w.effort_next || w.effort || w.effort_now || 'high', model: w.model, mode: w.mode };
   const seg = (key, values, labelOf) => {
     const row = el('div', 'seg');
@@ -1333,7 +1334,7 @@ function changeSheet(w) {
     const p = P;
     if (!p) return;
     const body = {};
-    if (pick.effort !== (w.effort_next || w.effort || w.effort_now)) body.effort = pick.effort;
+    if (efforts.length && pick.effort !== (w.effort_next || w.effort || w.effort_now)) body.effort = pick.effort;
     if (pick.model !== w.model) body.model = pick.model;
     if (pick.mode !== w.mode) body.mode = pick.mode;
     if (!Object.keys(body).length) return details();
@@ -1351,10 +1352,13 @@ function changeSheet(w) {
   });
   const btns = el('div', 'dbtns');
   btns.append(cancel, apply);
-  sheet.body.replaceChildren(el('h2', 'change-h', `Change ${w.name}`),
-    el('p', 'lab', 'Effort'), seg('effort', EFFORTS, humanEffort), el('p', 'lab', 'Model'), seg('model', MODELS, humanModel),
+  const parts = [el('h2', 'change-h', `Change ${w.name}`)];
+  if (efforts.length) parts.push(el('p', 'lab', 'Effort'), seg('effort', efforts, humanEffort));
+  if (models.length) parts.push(el('p', 'lab', 'Model'), seg('model', models, humanModel));
+  parts.push(
     el('p', 'hint', 'From its next turn. A new model rebuilds the cache once.'),
     el('p', 'lab', 'Permissions'), modes, err, btns);
+  sheet.body.replaceChildren(...parts);
   showSheet('change');
 }
 

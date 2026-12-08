@@ -1,4 +1,4 @@
-// Cuts dictation into phrases at pauses (docs/asr.md), the way the laptop's dictate tool does, so each phrase is transcribed while the next is spoken.
+// Cuts dictation into phrases at pauses (docs/asr.md) so each phrase is transcribed while the next is spoken.
 // An energy VAD: the level, smoothed over 100 ms, against the room's noise floor (the 5th percentile of the last 10 s).
 // No DOM here: mic.js feeds it 20 ms frames, and node runs it on a WAV in the tests.
 

@@ -104,8 +104,8 @@ const ICONS = {
   Think: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
 };
 
-// The built-in plugins' tools (mcp__browser__browser_tabs) read like seimei's own, as they were named before them.
-const ours = name => name.replace(/^mcp__(desktop|browser|music|queue)__/, 'mcp__seimei__');
+// Map built-in plugin tool prefixes onto mcp__seimei__ for shared phrasing.
+const ours = name => name.replace(/^mcp__(desktop|browser|music|queue|watch)__/, 'mcp__seimei__');
 
 function phrase(name, n) {
   name = ours(name);
@@ -118,7 +118,7 @@ function phrase(name, n) {
   if (/^(Agent|Task)$/.test(name)) return `started ${plural(n, 'a subagent', 'subagents')}`;
   if (/^(TodoWrite|TaskCreate|TaskUpdate|TaskList|TaskGet)$/.test(name)) return 'updated its steps';
   if (name === 'ToolSearch') return 'loaded tools';
-  if (name === 'AskUserQuestion') return n === 1 ? 'asked you a question' : `asked you ${n} questions`;
+  if (name === 'AskUserQuestion' || name === 'mcp__seimei__ask') return n === 1 ? 'asked you a question' : `asked you ${n} questions`;
   if (name === 'mcp__seimei__workers') return 'checked the shikigami';
   if (name === 'mcp__seimei__peek') return n === 1 ? 'looked in on a shikigami' : `looked in on shikigami ${n} times`;
   if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
@@ -1158,8 +1158,8 @@ export class Renderer {
       this.activity = null;
       this.trig(ev);
     } else if (this.lane === 'c' && !ev.from) this.from = null;
-    // The summoned card already says it.
-    if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion')) return;
+    // The summoned and question cards already say it.
+    if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask')) return;
     if (ev.type === 'tool') {
       if (!this.activity) {
         this.activity = new Activity();

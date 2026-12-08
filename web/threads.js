@@ -1,14 +1,12 @@
 // Side threads: their list and archive, and the sheets of a thread's page (details, its model, send to seimei, make it a shikigami).
 // The page itself is the agent page's (agents.js, kind 'thread').
-import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, getJSON, snack, ICON } from './util.js';
+import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, getJSON, snack, ICON } from './util.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { row, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows, refreshRelativeTimes } from './agents.js';
 
 // Two speech bubbles: a side conversation.
 export const THR = 'M4.5 4.5h9A1.5 1.5 0 0 1 15 6v5.5A1.5 1.5 0 0 1 13.5 13H8.5L5 16v-3h-.5A1.5 1.5 0 0 1 3 11.5V6a1.5 1.5 0 0 1 1.5-1.5zM18 8.5h1.5A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v3l-3.5-3h-4A1.5 1.5 0 0 1 10 15.5V16';
 const AGENTS = 'M6 4h3.5A1.5 1.5 0 0 1 11 5.5V9a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 9V5.5A1.5 1.5 0 0 1 6 4zM14.5 4H18a1.5 1.5 0 0 1 1.5 1.5V9A1.5 1.5 0 0 1 18 10.5h-3.5A1.5 1.5 0 0 1 13 9V5.5A1.5 1.5 0 0 1 14.5 4zM6 13.5h3.5A1.5 1.5 0 0 1 11 15v3.5A1.5 1.5 0 0 1 9.5 20H6a1.5 1.5 0 0 1-1.5-1.5V15A1.5 1.5 0 0 1 6 13.5zM14.5 13.5H18a1.5 1.5 0 0 1 1.5 1.5v3.5A1.5 1.5 0 0 1 18 20h-3.5a1.5 1.5 0 0 1-1.5-1.5V15a1.5 1.5 0 0 1 1.5-1.5z';
-const MODELS = ['opus', 'sonnet', 'haiku'];
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 
 const page = $('threads');
@@ -258,7 +256,8 @@ function seg(values, pick, set, labelOf) {
 }
 
 function modelSheet(r, changed) {
-  let model = r.model;
+  const models = harnessModels(r);
+  let model = r.model || models[0] || 'opus';
   const err = errNote();
   const { btns, ok } = buttons('Cancel', 'Apply', () => threadDetails(r, changed), async () => {
     if (model === r.model) return threadDetails(r, changed);
@@ -270,7 +269,7 @@ function modelSheet(r, changed) {
     changed(next);
     threadDetails(next, changed);
   });
-  sheet.body.replaceChildren(el('h2', 'change-h', `Change ${r.name}`), el('p', 'lab', 'Model'), seg(MODELS, model, (v) => { model = v; }, humanModel),
+  sheet.body.replaceChildren(el('h2', 'change-h', `Change ${r.name}`), el('p', 'lab', 'Model'), seg(models, model, (v) => { model = v; }, humanModel),
     el('p', 'hint', 'From its next message. A new model rebuilds the cache once.'), err, btns);
   showSheet('change');
 }
@@ -309,7 +308,9 @@ export async function sendSheet(r) {
 // Make this a shikigami: a summon with the thread's text as context; the thread is read-only after.
 async function shikigamiSheet(r, changed) {
   if (!cwd) await refreshAll(true);
-  const pick = { model: r.model || 'opus', effort: 'high' };
+  const models = harnessModels(r);
+  const efforts = harnessEfforts(r);
+  const pick = { model: r.model || models[0] || 'opus', effort: 'high' };
   const field = (tag, cls, value, label) => {
     const f = el(tag, cls);
     if (tag === 'input') f.type = 'text';
@@ -326,9 +327,9 @@ async function shikigamiSheet(r, changed) {
   const err = errNote();
   const { btns, ok } = buttons('Cancel', 'Summon', () => threadDetails(r, changed), async () => {
     ok.disabled = true;
-    const res = await postJSON(`api/threads/${r.id}/shikigami`, {
-      name: name.value.trim(), cwd: folder.value.trim(), model: pick.model, effort: pick.effort, task: task.value.trim(),
-    });
+    const body = { name: name.value.trim(), cwd: folder.value.trim(), model: pick.model, task: task.value.trim() };
+    if (efforts.length) body.effort = pick.effort;
+    const res = await postJSON(`api/threads/${r.id}/shikigami`, body);
     ok.disabled = false;
     if (!res.ok) return fail(err, res.error);
     closeSheet();
@@ -337,10 +338,11 @@ async function shikigamiSheet(r, changed) {
   });
   ok.disabled = true;
   task.addEventListener('input', () => { ok.disabled = !task.value.trim(); });
-  sheet.body.replaceChildren(el('h2', 'change-h', 'Make this a shikigami'),
-    el('p', 'lab', 'Name'), name, el('p', 'lab', 'Folder'), folder,
-    el('p', 'lab', 'Model'), seg(MODELS, pick.model, (v) => { pick.model = v; }, humanModel),
-    el('p', 'lab', 'Effort'), seg(EFFORTS, pick.effort, (v) => { pick.effort = v; }, humanEffort),
-    el('p', 'lab', 'Task'), task, err, btns);
+  const parts = [el('h2', 'change-h', 'Make this a shikigami'),
+    el('p', 'lab', 'Name'), name, el('p', 'lab', 'Folder'), folder];
+  if (models.length) parts.push(el('p', 'lab', 'Model'), seg(models, pick.model, (v) => { pick.model = v; }, humanModel));
+  if (efforts.length) parts.push(el('p', 'lab', 'Effort'), seg(efforts, pick.effort, (v) => { pick.effort = v; }, humanEffort));
+  parts.push(el('p', 'lab', 'Task'), task, err, btns);
+  sheet.body.replaceChildren(...parts);
   showSheet('tshiki');
 }

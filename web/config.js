@@ -1,12 +1,12 @@
 // Server config sheet: inspect and save non-secret config.toml sections from Settings.
-import { S, el, getJSON, toLogin, snack } from './util.js';
+import { S, el, getJSON, toLogin, snack, EFFORTS as EFFORT_LEVELS } from './util.js';
 import { sheet, sheetOpen, showSheet } from './sheet.js';
 import { applyServerTheme } from './theme.js';
 
 const BUILTIN_PLUGINS = ['desktop', 'browser', 'music', 'queue', 'watch'];
 const THEME_PRESETS = ['catppuccin', 'rose-pine', 'gruvbox', 'nord', 'material-you', 'oled'];
 const THEME_MODES = ['system', 'light', 'dark'];
-const EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORTS = ['', ...EFFORT_LEVELS];
 const PERM_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'];
 const MODEL_TIERS = ['opus', 'sonnet', 'haiku', 'fable'];
 const CONTEXT_SIZES = ['200k', '256k', '400k', '1m'];
