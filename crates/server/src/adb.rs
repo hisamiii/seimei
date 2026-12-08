@@ -164,9 +164,18 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as T;
 
-    /// adb's side, the relay and the watch's socket: bytes cross both ways, and a quiet relay closes as idle.
-    #[tokio::test]
-    async fn pipes_both_ways_and_closes_when_idle() {
+    type WsClient = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+    async fn setup_pipe(
+        idle: Duration,
+    ) -> (
+        Arc<Relay>,
+        u64,
+        TcpStream,
+        WsClient,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<String>,
+    ) {
         let relay = Arc::new(Relay::default());
         let r = relay.clone();
         let router = axum::Router::new().route(
@@ -182,15 +191,19 @@ mod tests {
         let web_addr = web.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(web, router).await.unwrap() });
         let adb = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = TcpStream::connect(adb.local_addr().unwrap()).await.unwrap();
+        let client = TcpStream::connect(adb.local_addr().unwrap()).await.unwrap();
         let (tcp, _) = adb.accept().await.unwrap();
-
         let (id, rx) = relay.open();
-        let (mut watch, _) = tokio_tungstenite::connect_async(format!("ws://{web_addr}/ws?id={id}")).await.unwrap();
-        let sock = rx.await.unwrap();
-        let (_tx, shut) = tokio::sync::watch::channel(false);
-        let piped = tokio::spawn(pipe(tcp, sock, Duration::from_millis(300), shut));
+        let (watch, _) = tokio_tungstenite::connect_async(format!("ws://{web_addr}/ws?id={id}")).await.unwrap();
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let piped = tokio::spawn(pipe(tcp, rx.await.unwrap(), idle, shut_rx));
+        (relay, id, client, watch, shut_tx, piped)
+    }
 
+    /// adb's side, the relay and the watch's socket: bytes cross both ways, and a quiet relay closes as idle.
+    #[tokio::test]
+    async fn pipes_both_ways_and_closes_when_idle() {
+        let (relay, id, mut client, mut watch, _shut, piped) = setup_pipe(Duration::from_millis(300)).await;
         client.write_all(b"CNXN").await.unwrap();
         let got = watch.next().await.unwrap().unwrap();
         assert_eq!(got.into_data().as_ref(), b"CNXN");
@@ -208,27 +221,7 @@ mod tests {
     /// The watch's reason for closing, like adbd not listening, reaches the log.
     #[tokio::test]
     async fn the_watch_says_why_it_closed() {
-        let relay = Arc::new(Relay::default());
-        let r = relay.clone();
-        let router = axum::Router::new().route(
-            "/ws",
-            axum::routing::get(move |ws: WebSocketUpgrade| async move {
-                let tx = r.take(1).unwrap();
-                ws.on_upgrade(move |s| async move {
-                    let _ = tx.send(s);
-                })
-            }),
-        );
-        let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let web_addr = web.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(web, router).await.unwrap() });
-        let adb = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _client = TcpStream::connect(adb.local_addr().unwrap()).await.unwrap();
-        let (tcp, _) = adb.accept().await.unwrap();
-        let (_, rx) = relay.open();
-        let (mut watch, _) = tokio_tungstenite::connect_async(format!("ws://{web_addr}/ws")).await.unwrap();
-        let (_tx, shut) = tokio::sync::watch::channel(false);
-        let piped = tokio::spawn(pipe(tcp, rx.await.unwrap(), IDLE, shut));
+        let (_relay, _id, _client, mut watch, _shut, piped) = setup_pipe(IDLE).await;
         let reason = "adbd is not listening on 5555";
         let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame { code: 1011.into(), reason: reason.into() };
         watch.send(T::Close(Some(frame))).await.unwrap();
@@ -237,27 +230,7 @@ mod tests {
 
     #[tokio::test]
     async fn pipe_exits_promptly_on_shutdown_signal() {
-        let relay = Arc::new(Relay::default());
-        let r = relay.clone();
-        let router = axum::Router::new().route(
-            "/ws",
-            axum::routing::get(move |ws: WebSocketUpgrade| async move {
-                let tx = r.take(1).unwrap();
-                ws.on_upgrade(move |s| async move {
-                    let _ = tx.send(s);
-                })
-            }),
-        );
-        let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let web_addr = web.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(web, router).await.unwrap() });
-        let adb = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _client = TcpStream::connect(adb.local_addr().unwrap()).await.unwrap();
-        let (tcp, _) = adb.accept().await.unwrap();
-        let (_, rx) = relay.open();
-        let (_watch, _) = tokio_tungstenite::connect_async(format!("ws://{web_addr}/ws")).await.unwrap();
-        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
-        let piped = tokio::spawn(pipe(tcp, rx.await.unwrap(), IDLE, shut_rx));
+        let (_relay, _id, _client, _watch, shut_tx, piped) = setup_pipe(IDLE).await;
         let _ = shut_tx.send(true);
         assert_eq!(piped.await.unwrap(), "shutdown");
     }

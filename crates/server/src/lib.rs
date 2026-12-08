@@ -197,11 +197,7 @@ impl App {
             let page = theme_page(&brand_page(&page, &brand), &theme_config)
                 .replace("\"static/", &format!("\"static/{version}/"));
             let raw = Bytes::from(page);
-            let asset = match gzip_bytes(&raw) {
-                Some(gz) if gz.len() < raw.len() => Asset { bytes: gz, gzip: true },
-                _ => Asset { bytes: raw, gzip: false },
-            };
-            pages.insert(name, asset);
+            pages.insert(name, pack_compressed(raw));
         }
         let web_etag = HeaderValue::from_str(&format!("\"{version}\"")).expect("valid etag");
         let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
@@ -362,21 +358,9 @@ impl App {
         ev
     }
 
-    fn state(&self) -> Value {
-        self.dispatcher.state()
-    }
-
-    fn workers(&self) -> Value {
-        self.pool.listing()
-    }
-
     /// Metrics for every shikigami (or one), newest first. Blocking: it prices transcripts.
     fn metrics(&self, only: Option<&str>) -> Vec<Value> {
         self.pool.metrics(&self.cost, &self.worker_events, only)
-    }
-
-    fn sessions(&self) -> Value {
-        self.watcher.snapshot()
     }
 }
 
@@ -388,15 +372,20 @@ fn raw_asset(asset: &Asset) -> Bytes {
     if asset.gzip { gunzip_bytes(&asset.bytes).unwrap_or_else(|| asset.bytes.clone()) } else { asset.bytes.clone() }
 }
 
+fn pack_compressed(raw: Bytes) -> Asset {
+    match gzip_bytes(&raw, flate2::Compression::default()) {
+        Some(gz) if gz.len() < raw.len() => Asset { bytes: gz, gzip: true },
+        _ => Asset { bytes: raw, gzip: false },
+    }
+}
+
 fn pack_asset(name: &str, data: Vec<u8>) -> Asset {
     let keep_raw = matches!(name, "index.html" | "login.html");
-    if !keep_raw && is_compressible(name) && data.len() >= 256 {
-        match gzip_bytes(&data) {
-            Some(gz) if gz.len() < data.len() => Asset { bytes: gz, gzip: true },
-            _ => Asset { bytes: Bytes::from(data), gzip: false },
-        }
+    let raw = Bytes::from(data);
+    if !keep_raw && is_compressible(name) && raw.len() >= 256 {
+        pack_compressed(raw)
     } else {
-        Asset { bytes: Bytes::from(data), gzip: false }
+        Asset { bytes: raw, gzip: false }
     }
 }
 
@@ -566,9 +555,9 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .is_some_and(|s| s.split(',').any(|p| p.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("gzip")))
 }
 
-fn gzip_bytes(data: &[u8]) -> Option<Bytes> {
+fn gzip_bytes(data: &[u8], level: flate2::Compression) -> Option<Bytes> {
     use std::io::Write;
-    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::default());
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), level);
     enc.write_all(data).ok()?;
     enc.finish().ok().map(Bytes::from)
 }
@@ -593,19 +582,19 @@ fn asset_body(asset: &Asset, headers: &HeaderMap) -> (Bytes, bool) {
     }
 }
 
+fn with_gzip(mut r: Response, is_gz: bool) -> Response {
+    if is_gz {
+        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    r
+}
+
 /// Streams a regular file from disk in 32 KiB chunks instead of loading multi-megabyte downloads into RAM.
 async fn stream_file(path: &Path) -> Option<(Body, u64)> {
     let file = tokio::fs::File::open(path).await.ok()?;
     let size = file.metadata().await.ok()?.len();
     let stream = tokio_util::io::ReaderStream::with_capacity(file, 32 * 1024);
     Some((Body::from_stream(stream), size))
-}
-
-fn gzip_fast(data: &[u8]) -> Option<Bytes> {
-    use std::io::Write;
-    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::fast());
-    enc.write_all(data).ok()?;
-    enc.finish().ok().map(Bytes::from)
 }
 
 fn mime(name: &str) -> &'static str {
@@ -859,7 +848,7 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     {
         let (mut parts, body) = resp.into_parts();
         if let Ok(raw) = axum::body::to_bytes(body, usize::MAX).await {
-            if let Some(gz) = gzip_fast(&raw).filter(|g| g.len() < raw.len()) {
+            if let Some(gz) = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len()) {
                 parts.headers.remove(header::CONTENT_LENGTH);
                 parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
                 parts.headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
@@ -903,19 +892,18 @@ async fn index(State(app): Shared, headers: HeaderMap) -> Response {
         _ => "index.html",
     };
     let (data, is_gz) = asset_body(&app.pages[page], &headers);
-    let mut r = (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::VARY, "Accept-Encoding"),
-        ],
-        data,
+    with_gzip(
+        (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            data,
+        )
+            .into_response(),
+        is_gz,
     )
-        .into_response();
-    if is_gz {
-        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    r
 }
 
 async fn static_file(
@@ -928,19 +916,18 @@ async fn static_file(
         return not_found().await;
     };
     let (data, is_gz) = asset_body(asset, &headers);
-    let mut r = (
-        [
-            (header::CONTENT_TYPE, mime(&path)),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            (header::VARY, "Accept-Encoding"),
-        ],
-        data,
+    with_gzip(
+        (
+            [
+                (header::CONTENT_TYPE, mime(&path)),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            data,
+        )
+            .into_response(),
+        is_gz,
     )
-        .into_response();
-    if is_gz {
-        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    r
 }
 
 /// The service worker, from the site's root so it can show notifications for the whole page.
@@ -956,20 +943,19 @@ async fn service_worker(State(app): Shared, headers: HeaderMap) -> Response {
         return not_found().await;
     };
     let (data, is_gz) = asset_body(asset, &headers);
-    let mut r = (
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            (header::ETAG, app.web_etag.clone()),
-            (header::VARY, HeaderValue::from_static("Accept-Encoding")),
-        ],
-        data,
+    with_gzip(
+        (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (header::ETAG, app.web_etag.clone()),
+                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+            ],
+            data,
+        )
+            .into_response(),
+        is_gz,
     )
-        .into_response();
-    if is_gz {
-        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    r
 }
 
 /// Public: tells the app's first-run check that this address is seimei, its user-facing name, and optional theme config. Nothing about the machine.
@@ -1259,9 +1245,9 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     buf.extend_from_slice(b"],\"last\":");
     let _ = serde_json::to_writer(&mut buf, &app.events.last_id());
     buf.extend_from_slice(b",\"state\":");
-    let _ = serde_json::to_writer(&mut buf, &app.state());
+    let _ = serde_json::to_writer(&mut buf, &app.dispatcher.state());
     buf.extend_from_slice(b",\"workers\":");
-    let _ = serde_json::to_writer(&mut buf, &app.workers()["list"]);
+    let _ = serde_json::to_writer(&mut buf, &app.pool.listing()["list"]);
     buf.extend_from_slice(b",\"threads\":");
     let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
     buf.extend_from_slice(b",\"name\":");
@@ -1394,52 +1380,57 @@ async fn stream_events(
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     mut last: i64,
 ) {
-    {
-        let send = |b: Bytes| {
-            let tx = tx.clone();
-            async move { tx.send(Ok(b)).await.is_ok() }
-        };
-        let ev = app.events.clone();
-        let missed = tokio::task::spawn_blocking(move || ev.after(last)).await.unwrap_or_default();
-        for ev in missed {
-            if !send(sse(&app.sized(&ev))).await {
-                return;
-            }
-            last = ev["id"].as_i64().unwrap_or(last);
+    let send = |b: Bytes| {
+        let tx = tx.clone();
+        async move { tx.send(Ok(b)).await.is_ok() }
+    };
+    let ev = app.events.clone();
+    let missed = tokio::task::spawn_blocking(move || ev.after(last)).await.unwrap_or_default();
+    for ev in missed {
+        if !send(sse(&app.sized(&ev))).await {
+            return;
         }
-        for snap in [app.state(), app.workers(), app.pool.thread_listing(), app.usage.snapshot(), app.sessions()] {
-            if !send(sse(&snap)).await {
-                return;
-            }
+        last = ev["id"].as_i64().unwrap_or(last);
+    }
+    let snaps = [
+        app.dispatcher.state(),
+        app.pool.listing(),
+        app.pool.thread_listing(),
+        app.usage.snapshot(),
+        app.watcher.snapshot(),
+    ];
+    for snap in snaps {
+        if !send(sse(&snap)).await {
+            return;
         }
-        let mut checked = Instant::now();
-        loop {
-            // Re-check the login on a clock, not only when quiet: a busy turn must not outlive an unpaired phone.
-            if let Some(a) = &app.auth
-                && checked.elapsed() > HEARTBEAT
-            {
-                if !a.session(headers) {
-                    break;
-                }
-                checked = Instant::now();
-            }
-            let chunk = match tokio::time::timeout(HEARTBEAT, sub.recv()).await {
-                // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
-                Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
-                Ok(None) => break,
-                Ok(Some(ev)) => {
-                    if let Some(id) = ev.get("id").and_then(Value::as_i64) {
-                        if id <= last {
-                            continue;
-                        }
-                        last = id;
-                    }
-                    sse(&app.sized(&ev))
-                }
-            };
-            if !send(chunk).await {
+    }
+    let mut checked = Instant::now();
+    loop {
+        // Re-check the login on a clock, not only when quiet: a busy turn must not outlive an unpaired phone.
+        if let Some(a) = &app.auth
+            && checked.elapsed() > HEARTBEAT
+        {
+            if !a.session(headers) {
                 break;
             }
+            checked = Instant::now();
+        }
+        let chunk = match tokio::time::timeout(HEARTBEAT, sub.recv()).await {
+            // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
+            Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
+            Ok(None) => break,
+            Ok(Some(ev)) => {
+                if let Some(id) = ev.get("id").and_then(Value::as_i64) {
+                    if id <= last {
+                        continue;
+                    }
+                    last = id;
+                }
+                sse(&app.sized(&ev))
+            }
+        };
+        if !send(chunk).await {
+            break;
         }
     }
 }
@@ -1849,6 +1840,21 @@ async fn workers_all(State(app): Shared) -> Response {
 /// Events a worker's page loads at most at once.
 const PAGE: usize = 400;
 
+/// Loads up to `PAGE` events from a worker or thread log, incrementally after `after` when still in range.
+pub(crate) async fn log_page(w: Arc<workers::Worker>, after: Option<i64>) -> (Vec<Event>, bool) {
+    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
+        Some(a) if a <= w.log.last_id() => (w.log.after(a), false),
+        _ => (w.log.before(None, PAGE), true),
+    })
+    .await
+    .unwrap_or_else(|_| (vec![], true));
+    if events.len() > PAGE {
+        events.drain(..events.len() - PAGE);
+        reset = true;
+    }
+    (events, reset)
+}
+
 /// A shikigami's row and its log: the last PAGE events, or those after ?after= (a page's cached copy).
 /// When more than PAGE came since, only the last PAGE come, with "reset": the copy is too old to extend.
 async fn worker_history(
@@ -1858,17 +1864,7 @@ async fn worker_history(
 ) -> Response {
     let Some(w) = app.pool.get(&id) else { return text(StatusCode::NOT_FOUND, "404: Not Found") };
     let after = q.get("after").filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok());
-    let w2 = w.clone();
-    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
-        Some(a) if a <= w2.log.last_id() => (w2.log.after(a), false),
-        _ => (w2.log.before(None, PAGE), true),
-    })
-    .await
-    .unwrap_or_else(|_| (vec![], true));
-    if events.len() > PAGE {
-        events.drain(..events.len() - PAGE);
-        reset = true;
-    }
+    let (events, reset) = log_page(w.clone(), after).await;
     let rec = w.rec();
     let mut row = app.pool.info(&rec);
     row["task"] = json!(rec.task);
@@ -2044,23 +2040,28 @@ fn worker_of(app: &App, id: &str) -> Result<Arc<seimei_core::workers::Worker>, R
     app.pool.get(id).ok_or_else(|| text(StatusCode::NOT_FOUND, "404: Not Found"))
 }
 
-/// The user writes to a shikigami on its page.
-async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(worker_of(&app, &id));
-    let b = attempt!(body(&bytes));
+/// What the user wrote, with the paths of their files for the session, and the files as chips for the log.
+pub(crate) fn said(app: &App, b: &Value) -> Result<(String, String, Vec<Value>), Response> {
     let shown = as_text(&b["text"]).trim().to_string();
-    let infos = attempt!(attached(&app, &b["files"]));
+    let infos = attached(app, &b["files"])?;
     let mut said = shown.clone();
     if !infos.is_empty() {
         said += ATTACHED;
         said += &infos.iter().map(|i| i["path"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n");
     }
-    let said = said.trim().to_string();
+    let chips =
+        infos.iter().map(|i| json!({"id": i["id"], "name": i["name"], "size": i["size"], "kind": i["kind"]})).collect();
+    Ok((said.trim().to_string(), shown, chips))
+}
+
+/// The user writes to a shikigami on its page.
+async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
+    let w = attempt!(worker_of(&app, &id));
+    let b = attempt!(body(&bytes));
+    let (said, shown, chips) = attempt!(said(&app, &b));
     if said.is_empty() {
         return bad_request();
     }
-    let chips: Vec<Value> =
-        infos.iter().map(|i| json!({"id": i["id"], "name": i["name"], "size": i["size"], "kind": i["kind"]})).collect();
     let asked = w.state() == "asking";
     if let Err(e) = w.send(&said, Some(&shown), chips).await {
         return conflict(e);
@@ -2087,13 +2088,9 @@ async fn worker_settle(State(app): Shared, UrlPath(id): UrlPath<String>) -> Resp
 }
 
 async fn worker_stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    match worker_of(&app, &id) {
-        Ok(w) => {
-            w.stop().await;
-            ok(json!({"ok": true}))
-        }
-        Err(r) => r,
-    }
+    let w = attempt!(worker_of(&app, &id));
+    w.stop().await;
+    ok(json!({"ok": true}))
 }
 
 /// The user changes a shikigami's effort, model, permission mode or wakeup muting (the page's Details and Change sheets).
@@ -2547,30 +2544,23 @@ mod tests {
         (code, body.to_string())
     }
 
-    #[tokio::test]
-    async fn mcp_http_route_roundtrip_and_auth() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-mcp-{}", seimei_core::util::uuid4()));
+    fn test_app(
+        tag: &str,
+        brand: Option<&str>,
+        theme: seimei_core::theme::Config,
+        prep: impl FnOnce(&Path, &EventLog, &Plugins),
+    ) -> (Arc<App>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("seimei-server-{tag}-{}", seimei_core::util::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
+        let fcm = seimei_core::push::Fcm::new(dir.join("fcm.json"));
+        let wp = seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost");
+        let push = match brand {
+            Some(b) => Push::with_brand(events.clone(), None, fcm, wp, b),
+            None => Push::new(events.clone(), None, fcm, wp),
+        };
         let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        plugins.set_http_base(format!("http://127.0.0.1:{port}"));
-
-        let own = plugins.own_server("seimei", None);
-        let token = own["headers"]["Authorization"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("Bearer ")
-            .unwrap()
-            .to_string();
-
+        prep(&dir, &events, &plugins);
         let app = Arc::new(
             App::new(Setup {
                 events,
@@ -2585,10 +2575,28 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
-                theme: Default::default(),
+                theme,
             })
             .unwrap(),
         );
+        (app, dir)
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_http_route_roundtrip_and_auth() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut token = String::new();
+        let (app, dir) = test_app("mcp", None, Default::default(), |_, _, plugins| {
+            plugins.set_http_base(format!("http://127.0.0.1:{port}"));
+            let own = plugins.own_server("seimei", None);
+            token = own["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
+        });
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router(app)).await;
         });
@@ -2660,59 +2668,33 @@ mod tests {
 
     #[tokio::test]
     async fn worker_history_resets_when_after_exceeds_cold_log() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-wh-{}", seimei_core::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let wdir = dir.join("workers");
-        std::fs::create_dir_all(&wdir).unwrap();
-        let wlog = EventLog::open(&wdir.join("w1.jsonl")).unwrap();
-        wlog.add(json!({"type": "user", "text": "one"}));
-        wlog.add(json!({"type": "assistant", "text": "two"}));
-        drop(wlog);
-        std::fs::write(
-            dir.join("workers.json"),
-            json!([{"id": "w1", "name": "alpha", "cwd": "/tmp", "task": "t", "state": "done", "created": 1.0, "ended": 2.0}])
-                .to_string(),
-        )
-        .unwrap();
-        let app = Arc::new(
-            App::new(Setup {
-                events,
-                auth: None,
-                origins: ["https://example.test".into()].into(),
-                web: None,
-                state: dir.clone(),
-                push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                theme: Default::default(),
-            })
-            .unwrap(),
-        );
+        let (app, dir) = test_app("wh", None, Default::default(), |dir, _, _| {
+            let wdir = dir.join("workers");
+            std::fs::create_dir_all(&wdir).unwrap();
+            let wlog = EventLog::open(&wdir.join("w1.jsonl")).unwrap();
+            wlog.add(json!({"type": "user", "text": "one"}));
+            wlog.add(json!({"type": "assistant", "text": "two"}));
+            std::fs::write(
+                dir.join("workers.json"),
+                json!([{
+                    "id": "w1", "name": "alpha", "cwd": "/tmp", "task": "t",
+                    "state": "done", "created": 1.0, "ended": 2.0
+                }])
+                    .to_string(),
+            )
+            .unwrap();
+        });
         // Stale cursor (after=99 > last_id=2) must reset and return the worker's events.
         let resp =
             worker_history(State(app.clone()), UrlPath("w1".into()), Query([("after".into(), "99".into())].into()))
                 .await;
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let v = body_json(resp).await;
         assert_eq!(v["reset"], true);
         assert_eq!(v["events"].as_array().unwrap().len(), 2);
 
         // Normal cursor (after=1) returns only event 2 without reset.
         let resp = worker_history(State(app), UrlPath("w1".into()), Query([("after".into(), "1".into())].into())).await;
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let v = body_json(resp).await;
         assert_eq!(v["reset"], false);
         assert_eq!(v["events"].as_array().unwrap().len(), 1);
         assert_eq!(v["events"][0]["text"], "two");
@@ -2721,47 +2703,17 @@ mod tests {
 
     #[tokio::test]
     async fn history_and_gallery_serve_disk_fallback_events() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-hist-{}", seimei_core::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        // Seed more than CACHE (64) events so history and gallery hit the disk-fallback scan via spawn_blocking.
-        events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
-        for i in 0..80 {
-            events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
-        }
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let app = Arc::new(
-            App::new(Setup {
-                events,
-                auth: None,
-                origins: ["https://example.test".into()].into(),
-                web: None,
-                state: dir.clone(),
-                push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                theme: Default::default(),
-            })
-            .unwrap(),
-        );
-        let resp = history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await;
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let (app, dir) = test_app("hist", None, Default::default(), |_, events, _| {
+            // Seed more than CACHE (64) events so history and gallery hit the disk-fallback scan via spawn_blocking.
+            events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+            for i in 0..80 {
+                events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
+            }
+        });
+        let v = body_json(history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await).await;
         assert_eq!(v["events"].as_array().unwrap().len(), 81);
 
-        let resp = threads::gallery(State(app)).await;
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let v = body_json(threads::gallery(State(app)).await).await;
         assert_eq!(v["items"].as_array().unwrap().len(), 1);
         assert_eq!(v["items"][0]["file"], "f1");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2769,34 +2721,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_stop_route_returns_404_for_missing_or_invalid_pid() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-sstop-{}", seimei_core::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let app = Arc::new(
-            App::new(Setup {
-                events,
-                auth: None,
-                origins: ["https://example.test".into()].into(),
-                web: None,
-                state: dir.clone(),
-                push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                theme: Default::default(),
-            })
-            .unwrap(),
-        );
+        let (app, dir) = test_app("sstop", None, Default::default(), |_, _, _| {});
         let resp = session_stop(State(app.clone()), UrlPath("not-a-pid".into())).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let resp = session_stop(State(app), UrlPath("999999999".into())).await;
@@ -2806,34 +2731,7 @@ mod tests {
 
     #[tokio::test]
     async fn external_session_prompts_show_uploads_as_chips() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-sfiles-{}", seimei_core::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let app = Arc::new(
-            App::new(Setup {
-                events,
-                auth: None,
-                origins: ["https://example.test".into()].into(),
-                web: None,
-                state: dir.clone(),
-                push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                theme: Default::default(),
-            })
-            .unwrap(),
-        );
+        let (app, dir) = test_app("sfiles", None, Default::default(), |_, _, _| {});
         let src = dir.join("notes.txt");
         std::fs::write(&src, b"hello").unwrap();
         let up = app.uploads.add(&src, None).unwrap();
@@ -2866,50 +2764,9 @@ mod tests {
     #[tokio::test]
     async fn branding_defaults_to_seimei_and_applies_custom_name() {
         let make = |brand: Option<&str>| {
-            let dir = std::env::temp_dir().join(format!("seimei-server-brand-{}", seimei_core::util::uuid4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-            events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
-            let push = match brand {
-                Some(b) => Push::with_brand(
-                    events.clone(),
-                    None,
-                    seimei_core::push::Fcm::new(dir.join("fcm.json")),
-                    seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-                    b,
-                ),
-                None => Push::new(
-                    events.clone(),
-                    None,
-                    seimei_core::push::Fcm::new(dir.join("fcm.json")),
-                    seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-                ),
-            };
-            let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-            let app = Arc::new(
-                App::new(Setup {
-                    events,
-                    auth: None,
-                    origins: ["https://example.test".into()].into(),
-                    web: None,
-                    state: dir.clone(),
-                    push,
-                    dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                    shikigami: "default".into(),
-                    terminal: "sh".into(),
-                    plugins,
-                    asr: None,
-                    voice: seimei_core::voice::Config::from_toml(None),
-                    theme: Default::default(),
-                })
-                .unwrap(),
-            );
-            (app, dir)
-        };
-
-        let body_json = |resp: Response| async {
-            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-            serde_json::from_slice::<Value>(&bytes).unwrap()
+            test_app("brand", brand, Default::default(), |_, events, _| {
+                events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+            })
         };
 
         // Default branding: "seimei".
@@ -2957,44 +2814,9 @@ mod tests {
     #[tokio::test]
     async fn custom_theme_config_flows_to_api_and_web_assets() {
         let make = |theme_toml: Option<&str>| {
-            let dir = std::env::temp_dir().join(format!("seimei-server-theme-{}", seimei_core::util::uuid4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-            let push = Push::new(
-                events.clone(),
-                None,
-                seimei_core::push::Fcm::new(dir.join("fcm.json")),
-                seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-            );
-            let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-            let theme = match theme_toml {
-                Some(s) => seimei_core::theme::Config::from_toml_str(s).unwrap(),
-                None => Default::default(),
-            };
-            let app = Arc::new(
-                App::new(Setup {
-                    events,
-                    auth: None,
-                    origins: ["https://example.test".into()].into(),
-                    web: None,
-                    state: dir.clone(),
-                    push,
-                    dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                    shikigami: "default".into(),
-                    terminal: "sh".into(),
-                    plugins,
-                    asr: None,
-                    voice: seimei_core::voice::Config::from_toml(None),
-                    theme,
-                })
-                .unwrap(),
-            );
-            (app, dir)
-        };
-
-        let body_json = |resp: Response| async {
-            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-            serde_json::from_slice::<Value>(&bytes).unwrap()
+            let theme =
+                theme_toml.map_or_else(Default::default, |s| seimei_core::theme::Config::from_toml_str(s).unwrap());
+            test_app("theme", None, theme, |_, _, _| {})
         };
 
         // Omitted [theme]: no "theme" field in API responses, no custom.json, no seimei-theme meta tag.

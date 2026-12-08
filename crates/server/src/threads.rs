@@ -11,26 +11,12 @@ use seimei_core::util::{as_text, chars, flag};
 use seimei_core::workers::{EFFORTS, MODELS, NewThread, Quote, Summon, Worker};
 use serde_json::{Map, Value, json};
 
-use crate::{ATTACHED, App, PAGE, attached, body, conflict, ok, text};
+use crate::{App, body, conflict, log_page, ok, said, text};
 
 type Shared = State<Arc<App>>;
 
 fn thread_of(app: &App, id: &str) -> Result<Arc<Worker>, Response> {
     app.pool.thread(id).filter(|w| w.id == id).ok_or_else(|| text(StatusCode::NOT_FOUND, "404: Not Found"))
-}
-
-/// What the user wrote, with the paths of their files for the session, and the files as chips for the log.
-fn said(app: &App, b: &Value) -> Result<(String, String, Vec<Value>), Response> {
-    let shown = as_text(&b["text"]).trim().to_string();
-    let infos = attached(app, &b["files"])?;
-    let mut said = shown.clone();
-    if !infos.is_empty() {
-        said += ATTACHED;
-        said += &infos.iter().map(|i| i["path"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n");
-    }
-    let chips =
-        infos.iter().map(|i| json!({"id": i["id"], "name": i["name"], "size": i["size"], "kind": i["kind"]})).collect();
-    Ok((said.trim().to_string(), shown, chips))
 }
 
 /// Every thread, open and archived, newest first; and the folder a shikigami made from one starts in.
@@ -78,17 +64,7 @@ pub async fn history(
 ) -> Response {
     let w = attempt!(thread_of(&app, &id));
     let after = q.get("after").and_then(|a| a.parse::<i64>().ok());
-    let w2 = w.clone();
-    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
-        Some(a) if a <= w2.log.last_id() => (w2.log.after(a), false),
-        _ => (w2.log.before(None, PAGE), true),
-    })
-    .await
-    .unwrap_or_else(|_| (vec![], true));
-    if events.len() > PAGE {
-        events.drain(..events.len() - PAGE);
-        reset = true;
-    }
+    let (events, reset) = log_page(w.clone(), after).await;
     let mut row = app.pool.thread_row(&w);
     let listed = app.pool.thread_listing();
     let open = listed["list"].as_array().into_iter().flatten().find(|r| r["id"] == json!(w.id));
@@ -194,14 +170,15 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
     };
     let contexts = seimei_core::plan::get().contexts();
     let context = if contexts.contains(&"256k") { "256k" } else { contexts[0] };
-    let name = Some(as_text(&b["name"])).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| w.name());
-    let harness = w.rec().harness.clone().or_else(|| app.pool.default_harness().map(String::from));
+    let rec = w.rec();
+    let name = Some(as_text(&b["name"])).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| rec.name.clone());
+    let harness = rec.harness.clone().or_else(|| app.pool.default_harness().map(String::from));
     let model = match harness.as_deref().and_then(|h| app.pool.agent(h)) {
         Some(a) => {
             let v = as_text(&b["model"]);
             if !a.models.is_empty() && a.models.iter().any(|m| m == &v) { v } else { String::new() }
         }
-        None => pick("model", &MODELS, &w.rec().model),
+        None => pick("model", &MODELS, &rec.model),
     };
     let s = Summon {
         name,
@@ -215,7 +192,7 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
         link: None,
         tools: vec![],
         mode: None,
-        harness: w.rec().harness.clone(),
+        harness: rec.harness,
         worktree: None,
         quiet: false,
     };

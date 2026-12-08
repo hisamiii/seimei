@@ -141,26 +141,26 @@ pub fn config_text(port: u16, origin: &str, about: &str, plan: &str, terminal: &
             }
             _ => line,
         };
-        let line = match line {
-            l if l.starts_with("# Optional: copy to") => {
-                "# Written by `seimei setup`; the example in the source has every option.".into()
+        let line = if let Some((_, new)) = plan_lines(plan).iter().find(|(k, _)| line.starts_with(k)) {
+            keep(line, new)
+        } else {
+            match line {
+                l if l.starts_with("# Optional: copy to") => {
+                    "# Written by `seimei setup`; the example in the source has every option.".into()
+                }
+                l if l.starts_with("port = ") => l.replacen("port = 8417     ", &format!("port = {port:<9}"), 1),
+                l if l.starts_with("origin = ") => {
+                    format!("origin = {}{}", q(origin), &l[l.find("    #").unwrap_or(l.len())..])
+                }
+                l if l.starts_with("about = ") => {
+                    format!("about = {}{}", q(about), &l[l.find("    #").unwrap_or(l.len())..])
+                }
+                l if l.starts_with("terminal = ") => {
+                    format!("terminal = {}{}", q(terminal), &l[l.find("   #").unwrap_or(l.len())..])
+                }
+                "enabled = []" => format!("enabled = [{list}]"),
+                l => l.into(),
             }
-            l if l.starts_with("port = ") => l.replacen("port = 8417     ", &format!("port = {port:<9}"), 1),
-            l if l.starts_with("origin = ") => {
-                format!("origin = {}{}", q(origin), &l[l.find("    #").unwrap_or(l.len())..])
-            }
-            l if l.starts_with("about = ") => {
-                format!("about = {}{}", q(about), &l[l.find("    #").unwrap_or(l.len())..])
-            }
-            l if l.starts_with("terminal = ") => {
-                format!("terminal = {}{}", q(terminal), &l[l.find("   #").unwrap_or(l.len())..])
-            }
-            l if plan_lines(plan).iter().any(|(k, _)| l.starts_with(k)) => {
-                let (_, new) = plan_lines(plan).iter().find(|(k, _)| l.starts_with(k)).unwrap();
-                keep(l, new)
-            }
-            "enabled = []" => format!("enabled = [{list}]"),
-            l => l.into(),
         };
         out.push_str(&line);
         out.push('\n');

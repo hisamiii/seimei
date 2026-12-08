@@ -25,18 +25,20 @@ static MALLOC_CONF: MallocConf = MallocConf(
     c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false,thp:never,background_thread:false".as_ptr(),
 );
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn _rjem_mallctl(
+        name: *const std::ffi::c_char,
+        oldp: *mut std::ffi::c_void,
+        oldlenp: *mut libc::size_t,
+        newp: *mut std::ffi::c_void,
+        newlen: libc::size_t,
+    ) -> libc::c_int;
+}
+
 /// Purges unused dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL` = 4096).
 #[cfg(target_os = "linux")]
 fn purge_jemalloc() {
-    unsafe extern "C" {
-        fn _rjem_mallctl(
-            name: *const std::ffi::c_char,
-            oldp: *mut std::ffi::c_void,
-            oldlenp: *mut libc::size_t,
-            newp: *mut std::ffi::c_void,
-            newlen: libc::size_t,
-        ) -> libc::c_int;
-    }
     // SAFETY: arena.4096.purge takes null pointers and is thread-safe in jemalloc.
     unsafe {
         _rjem_mallctl(c"arena.4096.purge".as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
@@ -541,9 +543,6 @@ fn main() {
         }
         let stop = {
             let app = app.clone();
-            let events = events.clone();
-            let dispatcher = app.dispatcher.clone();
-            let pool = app.pool.clone();
             async move {
                 let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
                 tokio::select! {
@@ -551,16 +550,16 @@ fn main() {
                     _ = tokio::signal::ctrl_c() => {},
                 }
                 // A reply cut off mid-stream would vanish without a word.
-                if dispatcher.busy() {
+                if app.dispatcher.busy() {
                     let text = format!("{} restarted mid-reply; that turn was cut off.", app.brand);
-                    events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
+                    app.events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
                 }
                 // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
                 app.shutdown_streams();
                 // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
                 let agents = async {
-                    tokio::join!(dispatcher.close(), pool.close_all());
-                    pool.acp.close_all().await;
+                    tokio::join!(app.dispatcher.close(), app.pool.close_all());
+                    app.pool.acp.close_all().await;
                 };
                 let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
                 tokio::spawn(async {
@@ -644,15 +643,7 @@ fn main() {
         tokio::spawn(app.uploads.clone().run());
         // Release startup churn right away, again once boot tasks settle, and every minute while idle.
         seimei_core::util::trim_heap();
-        let (trim_d, trim_pool, trim_cost, trim_usage, trim_asr, trim_we, trim_files) = (
-            app.dispatcher.clone(),
-            app.pool.clone(),
-            app.cost.clone(),
-            app.usage.clone(),
-            app.asr.clone(),
-            app.worker_events.clone(),
-            app.files.clone(),
-        );
+        let trim_app = app.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
             seimei_core::util::trim_heap();
@@ -660,17 +651,17 @@ fn main() {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                if !trim_d.busy() && trim_pool.running() == 0 {
-                    trim_cost.evict_idle();
-                    trim_usage.evict_idle();
-                    trim_we.evict_idle();
-                    trim_files.evict_idle();
+                if !trim_app.dispatcher.busy() && trim_app.pool.running() == 0 {
+                    trim_app.cost.evict_idle();
+                    trim_app.usage.evict_idle();
+                    trim_app.worker_events.evict_idle();
+                    trim_app.files.evict_idle();
                     seimei_core::agy::evict_idle();
                     seimei_core::vibe::evict_idle();
                     seimei_core::transcripts::evict_idle();
                     seimei_core::sessions::evict_idle();
                     seimei_core::workers::harness::evict_idle();
-                    if let Some(asr) = &trim_asr {
+                    if let Some(asr) = &trim_app.asr {
                         asr.evict_idle();
                     }
                     seimei_core::util::trim_heap();
@@ -770,17 +761,8 @@ async fn deploy_note(
 
 #[cfg(all(test, target_os = "linux"))]
 mod alloc_tests {
-    use std::ffi::{CStr, c_char, c_int, c_void};
-
-    unsafe extern "C" {
-        fn _rjem_mallctl(
-            name: *const c_char,
-            oldp: *mut c_void,
-            oldlenp: *mut libc::size_t,
-            newp: *mut c_void,
-            newlen: libc::size_t,
-        ) -> c_int;
-    }
+    use super::_rjem_mallctl;
+    use std::ffi::{CStr, c_char, c_void};
 
     fn read_opt<T: Default>(name: &CStr) -> T {
         let mut val = T::default();
@@ -837,7 +819,6 @@ mod alloc_tests {
             )
         };
         assert_eq!(purge_rc, 0, "mallctl arena.4096.purge failed: {purge_rc}");
-        // Verify purge_jemalloc runs cleanly without error.
         super::purge_jemalloc();
     }
 }
