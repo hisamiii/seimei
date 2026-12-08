@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use seimei_core::plugins::args::{mcp_value, opt_f64};
 use seimei_core::plugins::link::{Link, runtime_path};
-use seimei_core::plugins::{Builtin, Factory, Fut, Host, Session, int, shot_file, size, strip};
+use seimei_core::plugins::{Builtin, Fut, Host, Session, int, shot_file, size, strip};
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, b64_decode, flag, now, truthy};
 
@@ -257,17 +258,14 @@ pub const CHROMIUM_EXTENSION: [(&str, &str); 3] = [
 /// Its id, fixed by the key in chromium.json.
 pub const CHROMIUM_ID: &str = "kcccbpncfdoejafmognmlmhhpolcndif";
 
-pub const PLUGIN: Factory = Factory {
+seimei_core::builtin_factory! {
     name: "browser",
     what: "the browser, through the seimei extension",
     needs: "seimei.xpi from the release page",
     found: || false,
-    manifest: include_str!("../plugin.toml"),
-    prompt: include_str!("../prompt.md"),
-    spec: include_str!("../tools.json"),
     hosted: true,
     make: |_, state| Ok(Arc::new(Browser::new(Some(state)))),
-};
+}
 
 impl Builtin for Browser {
     fn call<'a>(&'a self, tool: &'a str, args: &'a Value, session: &'a dyn Session) -> Fut<'a, Value> {
@@ -605,8 +603,7 @@ impl Browser {
                 if ["selector", "text", "gone"].contains(&what.as_str()) && !truthy(&a["value"]) {
                     return Err(format!("waiting for {what} needs a value"));
                 }
-                let timeout =
-                    if truthy(&a["timeout"]) { a["timeout"].as_f64().unwrap_or(0.0).clamp(1.0, 60.0) } else { 10.0 };
+                let timeout = if truthy(&a["timeout"]) { opt_f64(a, "timeout").unwrap_or(0.0).clamp(1.0, 60.0) } else { 10.0 };
                 let mut args = json!({"tab": tab, "for": what, "timeout": timeout});
                 if truthy(&a["value"]) {
                     args["value"] = a["value"].clone();
@@ -629,13 +626,14 @@ impl Browser {
 
     /// One tool call, for the session that makes it.
     pub async fn call(&self, tool: &str, a: &Value, session: &dyn Session) -> Value {
-        if a["browser"] == "agent" {
-            return match self.agent_ready().await {
-                Ok(b) => b.run(tool, a, session).await.unwrap_or_else(|e| text(&e, true)),
-                Err(e) => text(&e, true),
-            };
-        }
-        self.run(tool, a, session).await.unwrap_or_else(|e| text(&e, true))
+        mcp_value(if a["browser"] == "agent" {
+            match self.agent_ready().await {
+                Ok(b) => b.run(tool, a, session).await,
+                Err(e) => Err(e),
+            }
+        } else {
+            self.run(tool, a, session).await
+        })
     }
 
     /// The agent browser itself: all its tabs are seimei's.

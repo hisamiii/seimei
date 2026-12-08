@@ -8,21 +8,19 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-use seimei_core::plugins::{Builtin, Factory, Fut, Session, int, shot_file};
+use seimei_core::plugins::args::{mcp_result, mcp_value, opt_i64};
+use seimei_core::plugins::{Builtin, Fut, Session, int, shot_file};
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, b64, chars, on_path, sh_quote, truthy};
 
-pub const PLUGIN: Factory = Factory {
+seimei_core::builtin_factory! {
     name: "watch",
     what: "the Wear OS watch: its screen, taps, elements, apps, media and volume",
     needs: "adb, the watch app's adb relay and its accessibility service",
     found: || on_path("adb"),
-    manifest: include_str!("../plugin.toml"),
-    prompt: include_str!("../prompt.md"),
-    spec: include_str!("../tools.json"),
     hosted: false,
     make: |cfg, _| Ok(Arc::new(Watch::new(cfg))),
-};
+}
 
 /// The relay's address on this computer, as config [server] adb sets it.
 const SERIAL: &str = "127.0.0.1:5590";
@@ -291,7 +289,7 @@ impl Watch {
             return text(&e, true);
         }
         let done = match tool {
-            "screen" => return self.screen(a, state).await,
+            "screen" => return mcp_value(self.screen(a, state).await),
             "ui_tree" => self.service(json!({"cmd": "tree"})).await.map(|r| describe_tree(&r, &as_text(&a["filter"]))),
             "tap" => self.tap(a).await,
             "swipe" => self.swipe(a).await,
@@ -301,30 +299,19 @@ impl Watch {
             "media" => self.media(a).await,
             _ => self.volume(a).await,
         };
-        match done {
-            Ok(t) => text(&t, false),
-            Err(e) => text(&e, true),
-        }
+        mcp_result(done)
     }
 
-    async fn screen(&self, a: &Value, state: &Path) -> Value {
-        let png = match self.adb(&["exec-out", "screencap", "-p"], SLOW).await {
-            Ok(b) => b,
-            Err(e) => return text(&e, true),
-        };
-        let Some((w, h)) = png_size(&png) else {
-            return text(&format!("screencap gave no PNG: {}", chars(&lossy(&png), 200)), true);
-        };
-        let path = match shot_file(&state.join("watch-shots"), &png, "image/png") {
-            Ok(p) => p,
-            Err(e) => return text(&e, true),
-        };
+    async fn screen(&self, a: &Value, state: &Path) -> Result<Value, String> {
+        let png = self.adb(&["exec-out", "screencap", "-p"], SLOW).await?;
+        let (w, h) = png_size(&png).ok_or_else(|| format!("screencap gave no PNG: {}", chars(&lossy(&png), 200)))?;
+        let path = shot_file(&state.join("watch-shots"), &png, "image/png")?;
         let note = format!("{}\nThe watch's screen, {w}x{h}; tap and swipe take pixels of this image.", path.display());
         if truthy(&a["show"]) {
-            return json!({"content": [{"type": "image", "data": b64(&png), "mimeType": "image/png"},
-                                      {"type": "text", "text": note}], "isError": false});
+            return Ok(json!({"content": [{"type": "image", "data": b64(&png), "mimeType": "image/png"},
+                                         {"type": "text", "text": note}], "isError": false}));
         }
-        text(&note, false)
+        Ok(text(&note, false))
     }
 
     async fn tap(&self, a: &Value) -> Result<String, String> {
@@ -351,7 +338,7 @@ impl Watch {
             let r = self.service(json!({"cmd": "scroll", "ref": int(&a["ref"])?, "direction": dir})).await?;
             return Ok(as_text(&r));
         }
-        let ms = if a["ms"].is_null() { 300 } else { int(&a["ms"])?.clamp(10, 5000) };
+        let ms = opt_i64(a, "ms")?.map_or(300, |m| m.clamp(10, 5000));
         let xy = if dir.is_empty() {
             [pixel(a, "x1")?, pixel(a, "y1")?, pixel(a, "x2")?, pixel(a, "y2")?]
         } else {
@@ -381,8 +368,8 @@ impl Watch {
     async fn set_text(&self, a: &Value) -> Result<String, String> {
         let Some(t) = a["text"].as_str() else { return Err("set_text needs text".into()) };
         let mut req = json!({"cmd": "set_text", "text": t, "enter": truthy(&a["enter"])});
-        if !a["ref"].is_null() {
-            req["ref"] = json!(int(&a["ref"])?);
+        if let Some(r) = opt_i64(a, "ref")? {
+            req["ref"] = json!(r);
         }
         self.service(req).await.map(|r| as_text(&r))
     }
@@ -430,8 +417,8 @@ impl Watch {
 
     async fn volume(&self, a: &Value) -> Result<String, String> {
         let mut req = json!({"cmd": "volume", "stream": if truthy(&a["stream"]) { as_text(&a["stream"]) } else { "music".into() }});
-        if !a["set"].is_null() {
-            req["set"] = json!(int(&a["set"])?);
+        if let Some(s) = opt_i64(a, "set")? {
+            req["set"] = json!(s);
         }
         if truthy(&a["change"]) {
             req["change"] = a["change"].clone();

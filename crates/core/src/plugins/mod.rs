@@ -884,6 +884,104 @@ pub fn strip(s: &str) -> &str {
     s.trim_matches(space)
 }
 
+/// Shared MCP tool-argument parsing, reply formatting, and blocking dispatch for built-in plugins.
+pub mod args {
+    use serde_json::Value;
+
+    use crate::tools::text;
+    use crate::util::as_text;
+
+    /// Required JSON argument `k`, or `"<k> is missing"`.
+    pub fn req<'a>(a: &'a Value, k: &str) -> Result<&'a Value, String> {
+        a.get(k).ok_or_else(|| format!("{k} is missing"))
+    }
+
+    /// Required string argument `k` (coerced with `as_text`).
+    pub fn req_str(a: &Value, k: &str) -> Result<String, String> {
+        req(a, k).map(as_text)
+    }
+
+    /// Optional non-empty string argument `k`.
+    pub fn opt_str(a: &Value, k: &str) -> Option<String> {
+        a.get(k).filter(|v| !v.is_null()).map(as_text).filter(|s| !s.is_empty())
+    }
+
+    /// Required integer argument `k` (accepts numbers and trimmed integer strings).
+    pub fn req_i64(a: &Value, k: &str) -> Result<i64, String> {
+        super::int(req(a, k)?)
+    }
+
+    /// Optional integer argument `k` (None when absent or null).
+    pub fn opt_i64(a: &Value, k: &str) -> Result<Option<i64>, String> {
+        match a.get(k) {
+            Some(v) if !v.is_null() => super::int(v).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Required finite float argument `k` (accepts numbers and trimmed float strings).
+    pub fn req_f64(a: &Value, k: &str) -> Result<f64, String> {
+        let n = match req(a, k)? {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => super::strip(s).parse().ok(),
+            _ => None,
+        };
+        n.ok_or_else(|| format!("{k} must be a number"))
+    }
+
+    /// Optional float argument `k`.
+    pub fn opt_f64(a: &Value, k: &str) -> Option<f64> {
+        a.get(k).and_then(Value::as_f64)
+    }
+
+    /// Wrap a `Result<String, String>` as an MCP text reply.
+    pub fn mcp_result(r: Result<String, String>) -> Value {
+        match r {
+            Ok(t) => text(&t, false),
+            Err(e) => text(&e, true),
+        }
+    }
+
+    /// Wrap a `Result<Value, String>` as an MCP reply, turning `Err` into an error text reply.
+    pub fn mcp_value(r: Result<Value, String>) -> Value {
+        r.unwrap_or_else(|e| text(&e, true))
+    }
+
+    /// Run a blocking plugin task off the async runtime.
+    pub async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        tokio::task::spawn_blocking(f).await.expect("a plugin blocking task")
+    }
+}
+
+/// Defines a built-in plugin's `pub const PLUGIN: Factory` with standard `plugin.toml`, `prompt.md`, and `tools.json` includes.
+#[macro_export]
+macro_rules! builtin_factory {
+    (
+        name: $name:expr,
+        what: $what:expr,
+        needs: $needs:expr,
+        found: $found:expr,
+        hosted: $hosted:expr,
+        $(prompt: $prompt:expr,)?
+        $(spec: $spec:expr,)?
+        make: $make:expr $(,)?
+    ) => {
+        pub const PLUGIN: $crate::plugins::Factory = $crate::plugins::Factory {
+            name: $name,
+            what: $what,
+            needs: $needs,
+            found: $found,
+            manifest: include_str!("../plugin.toml"),
+            prompt: $crate::builtin_factory!(@or $($prompt)? ; include_str!("../prompt.md")),
+            spec: $crate::builtin_factory!(@or $($spec)? ; include_str!("../tools.json")),
+            hosted: $hosted,
+            make: $make,
+        };
+    };
+    (@or $v:expr ; $def:expr) => { $v };
+    (@or ; $def:expr) => { $def };
+}
+
 /// Screenshots shot_file keeps.
 const SHOTS_KEPT: usize = 30;
 

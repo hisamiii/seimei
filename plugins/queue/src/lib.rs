@@ -13,25 +13,22 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use seimei_core::plugins::{Builtin, Factory, Fut, Host, Session, strip};
+use seimei_core::plugins::args::{mcp_result, run_blocking};
+use seimei_core::plugins::{Builtin, Fut, Host, Session, strip};
 use seimei_core::sessions::{self, Own};
-use seimei_core::tools::text;
 use seimei_core::util::{self, as_text, chars, now, read_json};
 use seimei_core::watches::{Watches, mins};
 
 use gate::{Gate, runtime_dir};
 
-pub const PLUGIN: Factory = Factory {
+seimei_core::builtin_factory! {
     name: "queue",
     what: "GPU turns: every session's GPU and NPU commands take turns",
     needs: "claude-queue (its shim and command prefix)",
     found: || util::on_path("claude-queue"),
-    manifest: include_str!("../plugin.toml"),
-    prompt: include_str!("../prompt.md"),
-    spec: include_str!("../tools.json"),
     hosted: false,
     make: |cfg, _| Ok(Arc::new(Queue::new(cfg))),
-};
+}
 
 impl Builtin for Queue {
     fn call<'a>(&'a self, tool: &'a str, _args: &'a Value, session: &'a dyn Session) -> Fut<'a, Value> {
@@ -179,35 +176,32 @@ pub fn launch() -> &'static str {
     }
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f).await.expect("a blocking task")
-}
-
 /// One tool call.
 pub async fn call(tool: &str, session: &dyn Session) -> Value {
-    let Some(snap) = blocking(|| ask(&json!({"op": "status"}))).await else {
-        return text("The queue is not running (seimei serve is down, or the queue plugin is off).", true);
-    };
+    mcp_result(call_inner(tool, session).await)
+}
+
+async fn call_inner(tool: &str, session: &dyn Session) -> Result<String, String> {
+    let snap = run_blocking(|| ask(&json!({"op": "status"})))
+        .await
+        .ok_or("The queue is not running (seimei serve is down, or the queue plugin is off).")?;
     match tool {
-        "queue" => {
-            let names = names(session.state());
-            text(&describe(&snap, &names), false)
-        }
+        "queue" => Ok(describe(&snap, &names(session.state()))),
         "queue_stop" => {
             let h = &snap["holder"];
             if h.is_null() {
-                return text("Nobody holds the turn.", true);
+                return Err("Nobody holds the turn.".into());
             }
             let req = json!({"op": "stop", "id": h["id"]});
-            match blocking(move || ask(&req)).await {
+            match run_blocking(move || ask(&req)).await {
                 Some(r) if r["ok"] == true => {
-                    text(&format!("Sent SIGTERM to {} processes of {}.", r["stopped"], as_text(&h["id"])), false)
+                    Ok(format!("Sent SIGTERM to {} processes of {}.", r["stopped"], as_text(&h["id"])))
                 }
-                Some(r) => text(&format!("Could not stop it: {}", as_text(&r["error"])), true),
-                None => text("The queue stopped answering.", true),
+                Some(r) => Err(format!("Could not stop it: {}", as_text(&r["error"]))),
+                None => Err("The queue stopped answering.".into()),
             }
         }
-        _ => text(&format!("no such tool: {tool}"), true),
+        _ => Err(format!("no such tool: {tool}")),
     }
 }
 

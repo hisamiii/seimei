@@ -7,21 +7,19 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-use seimei_core::plugins::{Builtin, Factory, Fut, Session};
-use seimei_core::tools::text;
+use seimei_core::plugins::args::{mcp_result, opt_f64};
+use seimei_core::plugins::{Builtin, Fut, Session};
 use seimei_core::util::{as_text, on_path, truthy};
 
-pub const PLUGIN: Factory = Factory {
+seimei_core::builtin_factory! {
     name: "music",
     what: "Quod Libet and the session's media players",
     needs: "quodlibet or an MPRIS player, playerctl",
     found: || on_path("quodlibet") || on_path("playerctl"),
-    manifest: include_str!("../plugin.toml"),
-    prompt: "",
-    spec: include_str!("../tools.json"),
     hosted: false,
+    prompt: "",
     make: |_, _| Ok(Arc::new(Music)),
-};
+}
 
 struct Music;
 
@@ -164,16 +162,11 @@ async fn resolve(cmd: &str, mut args: Map<String, Value>) -> Result<Map<String, 
     Ok(args)
 }
 
-async fn music(a: &Value) -> Value {
+async fn music(a: &Value) -> Result<String, String> {
     let cmd = a["command"].as_str().unwrap_or("");
-    let args = match resolve(cmd, a["args"].as_object().cloned().unwrap_or_default()).await {
-        Ok(args) => args,
-        Err(e) => return text(&e, true),
-    };
-    match bridge(cmd, &args).await {
-        Ok(r) => text(&describe(cmd, &r), false),
-        Err(e) => text(&e, true),
-    }
+    let args = resolve(cmd, a["args"].as_object().cloned().unwrap_or_default()).await?;
+    let r = bridge(cmd, &args).await?;
+    Ok(describe(cmd, &r))
 }
 
 /// playerctl's exit code and output; 124 when it hangs.
@@ -189,34 +182,34 @@ async fn playerctl(args: &[String]) -> (i32, String, String) {
     }
 }
 
-async fn media(a: &Value) -> Value {
+async fn media(a: &Value) -> Result<String, String> {
     let act = a["action"].as_str().unwrap_or("");
     if act == "status" {
         let format = "{{playerName}}: {{status}} {{artist}} - {{title}} ({{album}}) \
                       {{duration(position)}}/{{duration(mpris:length)}} volume {{volume}}";
         let (_, out, _) = playerctl(&["-a".into(), "metadata".into(), "--format".into(), format.into()]).await;
-        return text(if out.is_empty() { "No media players are running." } else { &out }, false);
+        return Ok(if out.is_empty() { "No media players are running.".into() } else { out });
     }
     let mut argv = vec![];
     if truthy(&a["player"]) {
         argv.extend(["-p".to_string(), as_text(&a["player"])]);
     }
     if act == "volume" {
-        argv.extend(["volume".to_string(), format!("{:.2}", a["volume"].as_f64().unwrap_or(0.5))]);
+        argv.extend(["volume".to_string(), format!("{:.2}", opt_f64(a, "volume").unwrap_or(0.5))]);
     } else {
         argv.push(act.to_string());
     }
     match playerctl(&argv).await {
-        (0, out, _) => text(if out.is_empty() { "Done." } else { &out }, false),
-        (_, _, err) => text(if err.is_empty() { "Failed." } else { &err }, true),
+        (0, out, _) => Ok(if out.is_empty() { "Done.".into() } else { out }),
+        (_, _, err) => Err(if err.is_empty() { "Failed.".into() } else { err }),
     }
 }
 
 /// One tool call.
 pub async fn call(tool: &str, a: &Value) -> Value {
-    match tool {
+    mcp_result(match tool {
         "music" => music(a).await,
         "media" => media(a).await,
-        _ => text(&format!("no such tool: {tool}"), true),
-    }
+        _ => Err(format!("no such tool: {tool}")),
+    })
 }

@@ -16,7 +16,8 @@ use super::gnome::{self, Gnome};
 use super::kde::Kde;
 use super::niri::Niri;
 use super::vinput::Op;
-use super::{Desktop, Session, int, label, native, reply, uinput};
+use super::{Desktop, Session, int, label, native, uinput};
+use seimei_core::plugins::args::mcp_result;
 use seimei_core::procfs;
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, chars, sh_quote, truthy};
@@ -599,7 +600,7 @@ impl Desktop {
     /// The desktop tools with display "agent", and agent_display.
     pub(super) async fn agent_tool(self: &Arc<Self>, tool: &str, args: &Value, session: &dyn Session) -> Value {
         self.agent.touch();
-        reply(match tool {
+        mcp_result(match tool {
             "agent_display" => match args["go"].as_str().unwrap_or("status") {
                 "start" => match self.agent.start(self).await {
                     Ok(_) => Ok(self.blocking(|d| d.agent.status()).await),
@@ -755,7 +756,7 @@ impl Desktop {
                 Err(e) => return text(&e, true),
             }
         }
-        reply(
+        mcp_result(
             self.blocking(move |d| {
                 let env = match &inner {
                     Some(up) => up.b.env()?,
