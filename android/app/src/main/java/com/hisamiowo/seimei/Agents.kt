@@ -333,7 +333,7 @@ val SpringEasing = Easing { t ->
     SPRING_K[i] + (SPRING_K[i + 1] - SPRING_K[i]) * (x - i)
 }
 
-/** A tile in its owner's identity shape, as on the web (m3x.css).
+/** A tile in its owner's identity shape, as on the web (style.css).
  * A working one morphs between that shape and the soft burst and turns slowly in the draw phase. */
 @Composable
 fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, content: @Composable () -> Unit) {

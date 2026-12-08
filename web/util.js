@@ -147,7 +147,7 @@ const DAY_SHORT_FMT = new Intl.DateTimeFormat(undefined, { day: 'numeric', month
 export const clock = (t) => CLOCK_FMT.format(new Date(t * 1000));
 export const dayKey = (t) => new Date(t * 1000).toDateString();
 export const home = (p) => (p || '').replace(/^\/home\/[^/]+/, '~');
-// A shikigami's identity: an M3 Expressive shape (m3x.css), the same for a name everywhere, and a phase so working tiles don't morph in step.
+// A shikigami's identity: an M3 Expressive shape (style.css), the same for a name everywhere, and a phase so working tiles don't morph in step.
 // The order and the salt keep each name on its shape.
 const SHAPES = ['cookie4', 'cookie12', 'cookie6', 'sunny', 'cookie9', 'flower', 'clover8', 'clover4', 'puffy-diamond', 'gem', 'pentagon'];
 function nameHash(name) {
