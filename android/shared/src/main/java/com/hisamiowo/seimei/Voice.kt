@@ -278,9 +278,11 @@ class Uplink(echo: Double, private val out: Out) {
     var mic = 0f
         private set
 
+    private val silence = ShortArray(Voice.FRAME)
+
     fun push(frame: ShortArray) {
         val quiet = muted
-        val f = if (quiet) ShortArray(frame.size) else frame
+        val f = if (quiet) (if (frame.size == silence.size) silence else ShortArray(frame.size)) else frame
         if (!quiet && barge.push(f, out.level())) {
             barges++
             out.barge()
@@ -292,7 +294,7 @@ class Uplink(echo: Double, private val out: Out) {
             held.addLast(f)
             if (held.size > Voice.GATE_KEEP) held.removeFirst()
             gated++
-            out.send(ShortArray(f.size))
+            out.send(if (f.size == silence.size) silence else ShortArray(f.size))
         } else {
             held.clear()
             out.send(f)

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.FrameRateCategory
@@ -54,12 +55,16 @@ private fun spring(t: Float): Float {
     return SPRING[i] + (SPRING[i + 1] - SPRING[i]) * (x - i)
 }
 
+/** False for tab content occluded behind an open agent/thread/session page, pausing hidden infinite loaders. */
+val LocalTabVisible = compositionLocalOf { true }
+
 /** The loading indicator; with a container it sits in a primary-container circle, as the contained variant. */
 @Composable
 fun Loader(size: Dp = 48.dp, contained: Boolean = true, color: Color = MaterialTheme.colorScheme.primary, modifier: Modifier = Modifier) {
     val reduced = reducedMotion()
     val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
-    val t = if (started) {
+    val active = started && LocalTabVisible.current
+    val t = if (active) {
         rememberInfiniteTransition("loader").animateFloat(
             0f, 1f, infiniteRepeatable(tween(if (reduced) 6000 else 4900, easing = LinearEasing), RepeatMode.Restart), "t",
         )
@@ -71,7 +76,7 @@ fun Loader(size: Dp = 48.dp, contained: Boolean = true, color: Color = MaterialT
     ) {
         Canvas(Modifier.size(size * (38f / 48f)).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer { rotationZ = 720f * (t?.value ?: 0f) }) {
             val tv = t?.value ?: 0f
-            if (reduced || !started) {
+            if (reduced || !active) {
                 val shape = LOADER_SHAPES[1]
                 writePolyPath(path, shape, shape, 0f, this.size.width, this.size.height)
             } else {

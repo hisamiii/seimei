@@ -114,31 +114,48 @@ fun auditWhat(c: JSONObject): String {
     return if (raw == "{}") "" else raw
 }
 
+private val MCP_PREFIX_RE = Regex("^mcp__.+?__")
+
+private data class AuditRow(val time: String, val who: String, val tool: String, val failed: Boolean, val what: String)
+
 /** Menu, then Activity log: every tool call of seimei and the shikigami, newest first, a day at a time, one segmented list a day. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ActivitySheet(vm: Seimei, done: () -> Unit) {
-    val r by produceState<JSONObject?>(null) { value = runCatching { vm.api.get("api/audit?limit=300") }.getOrNull() }
+    val grouped by produceState<List<Pair<String, List<AuditRow>>>?>(null) {
+        val r = runCatching { vm.api.get("api/audit?limit=300") }.getOrNull()
+        val calls = r?.optJSONArray("calls").objects()
+        value = calls.groupBy { dayOf(it.optDouble("t")) }.values.map { day ->
+            dayLabel(day.first().optDouble("t")) to day.map { c ->
+                AuditRow(
+                    time = clock(c.optDouble("t")),
+                    who = c.str("who"),
+                    tool = c.str("tool").replace(MCP_PREFIX_RE, ""),
+                    failed = c.optBoolean("failed"),
+                    what = auditWhat(c),
+                )
+            }
+        }
+    }
     val tk = LocalTokens.current
     Sheet(done, "Activity log") {
-        val calls = r?.optJSONArray("calls").objects()
-        if (r == null) Text("Loading…", fontSize = 14.sp, color = tk.text3)
-        else if (calls.isEmpty()) Text("Nothing yet", fontSize = 14.sp, color = tk.text3)
-        for ((day, rows) in calls.groupBy { dayOf(it.optDouble("t")) }) {
+        val days = grouped
+        if (days == null) Text("Loading…", fontSize = 14.sp, color = tk.text3)
+        else if (days.isEmpty()) Text("Nothing yet", fontSize = 14.sp, color = tk.text3)
+        else for ((label, rows) in days) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(dayLabel(rows.first().optDouble("t")), Modifier.padding(top = 12.dp, bottom = 4.dp), fontSize = 14.sp, lineHeight = 22.sp,
+                Text(label, Modifier.padding(top = 12.dp, bottom = 4.dp), fontSize = 14.sp, lineHeight = 22.sp,
                     fontWeight = FontWeight.SemiBold, color = tk.text2)
                 for ((i, c) in rows.withIndex()) {
                     Column(Modifier.fillMaxWidth().clip(segment(i, rows.size)).background(tk.containerHigh)
                         .padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                            Text(clock(c.optDouble("t")), fontSize = 12.sp, lineHeight = 20.sp, color = tk.text3, style = TNUM)
-                            Text(c.str("who"), fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.text)
-                            Text(c.str("tool").replace(Regex("^mcp__.+?__"), ""), fontSize = 14.sp, lineHeight = 20.sp, color = tk.text2)
-                            if (c.optBoolean("failed")) Text("Failed", fontSize = 12.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.error)
+                            Text(c.time, fontSize = 12.sp, lineHeight = 20.sp, color = tk.text3, style = TNUM)
+                            Text(c.who, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.text)
+                            Text(c.tool, fontSize = 14.sp, lineHeight = 20.sp, color = tk.text2)
+                            if (c.failed) Text("Failed", fontSize = 12.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.error)
                         }
-                        val what = auditWhat(c)
-                        if (what.isNotEmpty()) Text(what, fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp, color = tk.text3,
+                        if (c.what.isNotEmpty()) Text(c.what, fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp, color = tk.text3,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }

@@ -359,7 +359,7 @@ fun SwipeReply(onReply: () -> Unit, content: @Composable () -> Unit) {
         },
     )) {
         Icon(Icons.reply, "Reply", Modifier.align(Alignment.CenterEnd).padding(end = 4.dp).size(22.dp)
-            .alpha((dx / mark).coerceIn(0f, 1f)), tint = MaterialTheme.colorScheme.primary)
+            .graphicsLayer { alpha = (dx / mark).coerceIn(0f, 1f) }, tint = MaterialTheme.colorScheme.primary)
         // The swipe has a spoken twin for TalkBack
         Box(Modifier.offset { IntOffset(-dx.roundToInt(), 0) }.semantics {
             customActions = listOf(CustomAccessibilityAction("Reply") { onReply(); true })

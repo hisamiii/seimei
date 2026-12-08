@@ -187,8 +187,11 @@ private fun sinceDateLabel(ts: Double): String {
     return "Since ${d.format(DateTimeFormatter.ofPattern("MMM d"))}"
 }
 
+private val POOL_MODELS_RE = Regex("\\s+models$", RegexOption.IGNORE_CASE)
+private val POOL_AND_RE = Regex("\\s+and\\s+", RegexOption.IGNORE_CASE)
+
 private fun shortPoolName(group: String): String =
-    group.trim().replace(Regex("\\s+models$", RegexOption.IGNORE_CASE), "").replace(Regex("\\s+and\\s+", RegexOption.IGNORE_CASE), " & ")
+    group.trim().replace(POOL_MODELS_RE, "").replace(POOL_AND_RE, " & ")
 
 private fun cardWindowLabel(key: String, w: JSONObject, poolName: String?): String {
     val win = w.str("window")

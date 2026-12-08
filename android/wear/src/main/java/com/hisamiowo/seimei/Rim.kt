@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
@@ -46,13 +47,11 @@ private const val MAX_ARCS = 8
 @Composable
 fun Rim(vm: Model, usageArc: Boolean = true) {
     val t = LocalT.current
-    val states = vm.agents().map { it.state }.sortedBy { when (it) { "ask" -> 0; "work" -> 1; else -> 2 } }.take(MAX_ARCS)
+    val states = remember(vm.workers, vm.sessions, vm.seen) {
+        vm.agents().map { it.state }.sortedBy { when (it) { "ask" -> 0; "work" -> 1; else -> 2 } }.take(MAX_ARCS)
+    }
     val five = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
     val share = five?.optDouble("utilization", 0.0)?.toFloat()?.coerceIn(0f, 1f)
-    val pulse = if (states.firstOrNull() == "ask" && !ambient()) {
-        val run = rememberInfiniteTransition("rim")
-        run.animateFloat(.25f, .8f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse), "pulse")
-    } else null
     val idle = mix(t.containerHighest, t.text3, .55f)
     val ctx = LocalContext.current
     val paint = remember(ctx) {
@@ -64,12 +63,15 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
     }
     val path = remember { android.graphics.Path() }
     Box(Modifier.fillMaxSize()) {
+        // Isolate the pulsing ask-arc glow so static arcs and curved text never re-rasterize at 60 fps.
+        if (states.firstOrNull() == "ask" && !ambient()) {
+            AskRimGlow(t.warn)
+        }
         Canvas(Modifier.fillMaxSize()) {
             val k = size.minDimension / 480f
             var a = FIRST
-            for ((i, s) in states.withIndex()) {
+            for (s in states) {
                 val c = when (s) { "ask" -> t.warn; "work" -> t.primary; else -> idle }
-                if (i == 0 && s == "ask" && pulse != null) arc(a - SEG, SEG, R, 16f * k, c.copy(alpha = .35f * pulse.value), k)
                 arc(a - SEG, SEG, R, W * k, c, k)
                 a -= SEG + GAP
             }
@@ -93,6 +95,16 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
                 .clickable(onClickLabel = "Agents") { vm.push(Screen.Agents) }
                 .semantics { contentDescription = "Agents" },
         )
+    }
+}
+
+@Composable
+private fun AskRimGlow(color: Color) {
+    val run = rememberInfiniteTransition("rim")
+    val pulse = run.animateFloat(.25f, .8f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse), "pulse")
+    Canvas(Modifier.fillMaxSize().graphicsLayer { alpha = .35f * pulse.value }) {
+        val k = size.minDimension / 480f
+        arc(FIRST - SEG, SEG, R, 16f * k, color, k)
     }
 }
 

@@ -18,24 +18,59 @@ fun frameDb(f: ShortArray): Double {
 /** An energy VAD: the level, smoothed over 100 ms, against the room's noise floor (the 5th percentile of the last 10 s). Feed it 20 ms frames. */
 class Vad(private val c: Phrases.Cut) {
     private var n = 0
-    private val powers = ArrayDeque<Double>()
-    private val history = ArrayDeque<Double>()
+    private val powers = DoubleArray(5)
+    private var powerCount = 0
+    private var powerPos = 0
+    private val histCap = max(1, 10000 / c.frameMs)
+    private val ring = ShortArray(histCap)
+    private val bins = IntArray(HIST_BINS)
+    private var histLen = 0
+    private var ringPos = 0
 
     fun voice(f: ShortArray, inPhrase: Boolean): Boolean {
         n++
         val db = frameDb(f)
         if (n * c.frameMs <= c.warmupMs) return false
-        powers.addLast(10.0.pow(db / 10))
-        if (powers.size > 5) powers.removeFirst()
-        val level = 10 * log10(powers.sum() / powers.size)
+        val p = 10.0.pow(db / 10)
+        powers[powerPos] = p
+        powerPos = (powerPos + 1) % 5
+        if (powerCount < 5) powerCount++
+        var powerSum = 0.0
+        for (i in 0 until powerCount) powerSum += powers[i]
+        val level = 10 * log10(max(powerSum / powerCount, 1e-12))
         // Digital silence (a muted mic) says nothing about the room.
         if (db > -85) {
-            history.addLast(level)
-            if (history.size > 10000 / c.frameMs) history.removeFirst()
+            val bin = ((level - HIST_MIN_DB) * HIST_SCALE).roundToInt().coerceIn(0, HIST_BINS - 1)
+            if (histLen == histCap) {
+                bins[ring[ringPos].toInt()]--
+            } else {
+                histLen++
+            }
+            ring[ringPos] = bin.toShort()
+            bins[bin]++
+            ringPos = (ringPos + 1) % histCap
         }
-        val noise = if (history.size < 10) -60.0 else history.sorted()[floor(history.size / 20.0).toInt()]
+        var noise = -60.0
+        if (histLen >= 10) {
+            val target = floor(histLen / 20.0).toInt()
+            var acc = 0
+            for (b in 0 until HIST_BINS) {
+                acc += bins[b]
+                if (acc > target) {
+                    noise = HIST_MIN_DB + b.toDouble() / HIST_SCALE
+                    break
+                }
+            }
+        }
         val margin = c.marginDb - if (inPhrase) c.holdDb else 0.0
         return level > max(noise + margin, c.minDb)
+    }
+
+    companion object {
+        // 0.25 dB histogram bins across [-100, 0] dBFS for O(1) noise-floor lookup without sorting.
+        private const val HIST_BINS = 400
+        private const val HIST_MIN_DB = -100.0
+        private const val HIST_SCALE = 4.0
     }
 }
 
