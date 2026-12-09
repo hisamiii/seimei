@@ -23,22 +23,48 @@ const CODEX_KIND: &str = "codex";
 const FLAGGED_MIN_TOKENS: u64 = 100_000;
 const FLAGGED_HIT_THRESHOLD: f64 = 0.75;
 
-const NAMES: [(&str, &str); 2] = [("five_hour", "5-hour"), ("seven_day", "Weekly")];
+const NAMES: [(&str, &str); 5] = [
+    ("five_hour", "5-hour"),
+    ("seven_day", "Weekly"),
+    ("seven_day_opus", "Weekly (Opus)"),
+    ("seven_day_sonnet", "Weekly (Sonnet)"),
+    ("seven_day_oauth_apps", "Weekly (OAuth)"),
+];
 const WARN_AT: [f64; 2] = [0.8, 0.95];
 const FIVE: f64 = 5.0 * 3600.0;
 const TOP: usize = 10;
 const AGY_POLL: Duration = Duration::from_secs(300);
 pub const AGY_MIN_GAP: f64 = 120.0;
 
-fn name(key: &str) -> &str {
-    NAMES.iter().find(|n| n.0 == key).map_or(key, |n| n.1)
+fn title_words(raw: &str) -> String {
+    let mut out = Vec::new();
+    for part in raw.split('_').filter(|p| !p.is_empty()) {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_uppercase().chain(chars).collect::<String>());
+        }
+    }
+    if out.is_empty() { raw.to_string() } else { out.join(" ") }
+}
+
+fn name(key: &str) -> String {
+    if let Some((_, label)) = NAMES.iter().find(|(k, _)| *k == key) {
+        return (*label).to_string();
+    }
+    if let Some(rest) = key.strip_prefix("seven_day_").filter(|r| !r.is_empty()) {
+        return format!("Weekly ({})", title_words(rest));
+    }
+    if let Some(rest) = key.strip_prefix("five_hour_").filter(|r| !r.is_empty()) {
+        return format!("5-hour ({})", title_words(rest));
+    }
+    title_words(key)
 }
 
 fn window_label(key: &str, w: &Value) -> String {
     if let Some(l) = w["label"].as_str().filter(|s| !s.is_empty()) {
         return l.to_string();
     }
-    name(key).to_string()
+    name(key)
 }
 
 /// Format a utilization fraction (0.0..=1.0) as a percentage with two decimal places.
@@ -507,7 +533,7 @@ impl Usage {
             if let Some(r) = resets.filter(|_| wkey == "five_hour") {
                 peak(&mut h["history"], r, used);
             }
-            let label = Usage::warn_label(&d, key, name(&wkey).to_string());
+            let label = Usage::warn_label(&d, key, name(&wkey));
             self.warn(&mut d, key, &wkey, &label, used, resets);
         }
         let h = Usage::entry(&mut d, key);
@@ -1461,6 +1487,8 @@ fn window_span_sec(key: &str, w: &Value) -> f64 {
     match (key, w["window"].as_str().unwrap_or("")) {
         ("five_hour", _) | (_, "5h") => FIVE,
         ("seven_day", _) | (_, "weekly") => 7.0 * 86400.0,
+        (k, _) if k.starts_with("five_hour_") => FIVE,
+        (k, _) if k.starts_with("seven_day_") => 7.0 * 86400.0,
         _ => 0.0,
     }
 }
@@ -1470,14 +1498,17 @@ fn card_window_label(key: &str, w: &Value, pool_name: &str) -> String {
         ("five_hour", _) | (_, "5h") => "5-hour".into(),
         ("seven_day", _) | (_, "weekly") => "Weekly".into(),
         _ => {
-            let raw = w["label"].as_str().filter(|s| !s.is_empty()).unwrap_or(key);
+            let raw = match w["label"].as_str().filter(|s| !s.is_empty()) {
+                Some(l) => l.to_string(),
+                None => name(key),
+            };
             if !pool_name.is_empty()
                 && raw.get(..pool_name.len()).is_some_and(|p| p.eq_ignore_ascii_case(pool_name))
                 && raw.as_bytes().get(pool_name.len()) == Some(&b' ')
             {
                 raw[pool_name.len() + 1..].to_string()
             } else {
-                raw.to_string()
+                raw
             }
         }
     }
@@ -2280,6 +2311,54 @@ mod tests {
         // Explicit refresh with 0s min_age succeeds and clears dirty again.
         assert!(u.refresh_agy(0.0).await.unwrap());
         assert!(!u.agy.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_keys_humanize_in_labels_pools_and_reports() {
+        assert_eq!(name("five_hour"), "5-hour");
+        assert_eq!(name("seven_day"), "Weekly");
+        assert_eq!(name("seven_day_opus"), "Weekly (Opus)");
+        assert_eq!(name("seven_day_sonnet"), "Weekly (Sonnet)");
+        assert_eq!(name("seven_day_oauth_apps"), "Weekly (OAuth)");
+        assert_eq!(name("seven_day_overage_included"), "Weekly (Overage Included)");
+        assert_eq!(name("five_hour_burst"), "5-hour (Burst)");
+        assert_eq!(name("extra_usage_tier"), "Extra Usage Tier");
+
+        let dir = std::env::temp_dir().join(format!("seimei-usage-labels-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = Usage::new(&dir, None);
+        let at = now();
+        let ev = json!({
+            "status": "allowed",
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.25, "resetsAt": at + 3600.0},
+                "seven_day": {"utilization": 0.40, "resetsAt": at + 4.0 * 86400.0},
+                "seven_day_opus": {"utilization": 0.15, "resetsAt": at + 4.0 * 86400.0},
+                "seven_day_sonnet": {"utilization": 0.10, "resetsAt": at + 4.0 * 86400.0},
+                "seven_day_oauth_apps": {"utilization": 0.05, "resetsAt": at + 4.0 * 86400.0},
+                "custom_window_key": {"utilization": 0.02, "resetsAt": at + 86400.0},
+            }
+        });
+        u.limit(&ev, harness::KIND, "seimei", "s1");
+
+        let snap = u.snapshot();
+        let wins = snap["pools"][0]["windows"].as_array().unwrap();
+        let label_for =
+            |k: &str| wins.iter().find(|w| w["key"] == k).and_then(|w| w["label"].as_str()).unwrap().to_string();
+        assert_eq!(label_for("five_hour"), "5-hour");
+        assert_eq!(label_for("seven_day"), "Weekly");
+        assert_eq!(label_for("seven_day_opus"), "Weekly (Opus)");
+        assert_eq!(label_for("seven_day_sonnet"), "Weekly (Sonnet)");
+        assert_eq!(label_for("seven_day_oauth_apps"), "Weekly (OAuth)");
+        assert_eq!(label_for("custom_window_key"), "Custom Window Key");
+
+        let report = u.report(None, &HashMap::new());
+        assert!(report.contains("Weekly (Opus) window: 15.00% used"), "{report}");
+        assert!(report.contains("Weekly (Sonnet) window: 10.00% used"), "{report}");
+        assert!(report.contains("Weekly (OAuth) window: 5.00% used"), "{report}");
+        assert!(report.contains("Custom Window Key window: 2.00% used"), "{report}");
+        assert!(!report.contains("seven_day_opus"), "{report}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
