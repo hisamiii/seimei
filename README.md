@@ -1,39 +1,57 @@
 <p align="center"><img src="docs/banner.png" alt="seimei" width="100%"></p>
 
-# seimei
+<p align="center">A self-hosted remote and orchestrator for local agents, with web, Android, and Wear OS clients.</p>
 
-Tailscale, SSH, and tmux work fine until you are juggling three agents from a phone screen. seimei keeps one persistent dispatcher session on your Linux machine, delegates longer jobs to background worker sessions (`shikigami`) on isolated git worktrees, and turns permission prompts and secret inputs into tap-to-approve cards with push alerts. You can also watch, message, and adopt live terminal sessions from a phone, watch, or browser.
+<p align="center">
+  <a href="#install">Install</a> | <a href="docs/config.md">Configuration</a> | <a href="docs/architecture.md">Architecture</a> | <a href="docs/security.md">Security</a>
+</p>
 
-## What it does
+## About
 
-- **Dispatcher, shikigami, and side threads**: one permanent chat session coordinates work on a shared task board, summons background worker sessions (`shikigami`) with optional git worktrees, and opens read-only side threads for quick tangents.
-- **Approval, secret, and artifact cards**: harness permission prompts become tap-to-approve cards with push notifications. Secret cards write tokens directly to mode-600 files without putting values into chat or model context. Interactive HTML and SVG outputs open inside sandboxed viewers.
-- **Live terminal sessions**: follow transcripts of your own running sessions, send messages into them from phone or web, adopt supported sessions as shikigami, or hand a shikigami back to a terminal on the machine.
-- **Single binary and native clients**: one Rust binary with an embedded plain JS and CSS web UI (no frontend build step), paired with native Kotlin Android (`android/app`) and Wear OS (`android/wear`) apps.
-- **Config, themes, and telemetry**: edit server config in-app, pick built-in or custom `[theme]` palettes (including OLED and Material You), and inspect per-harness quota, spend, and prompt-cache hit rates.
-- **Voice and opt-in plugins**: context-biased dictation and voice calls, plus opt-in plugins for the Linux desktop, Firefox or Chromium tabs, media players, GPU turn-taking, and Wear OS adb control.
+One persistent dispatcher session runs on your Linux machine and answers from your phone, watch, or browser.
+When a task needs real work, it spawns background worker sessions (`shikigami`) in their own git worktrees and tracks them on a shared task board.
 
-## Harness support
+You do not have to leave your terminal behind.
+seimei watches the agent sessions you already have open on the machine so you can read their output, send messages into them, adopt a session into the board, or hand a worker back to a terminal window.
 
-seimei drives your installed agent CLIs using their own logins. Both the dispatcher and shikigami run on Claude Code, Codex app-server, or agents speaking ACP (Agent Client Protocol) such as Antigravity CLI (`agy`), Mistral Vibe (`vibe-acp`), and `dsh` (an ACP coding CLI with a web server). `seimei setup` detects installed harnesses and writes the matching config.
+Quick tangents can branch off into read-only side threads so they stay out of your main context until you want a summary pulled back.
 
-| Harness | Setup | Watch and message | Adopt and handoff | `deny_paths` |
+Everything runs locally as your Linux user, using the agent CLIs and logins you already have installed.
+
+## Features
+
+- Single Rust server binary with an embedded plain JS/CSS web UI (no Node or frontend build step)
+- Native Kotlin apps for Android (`android/app`) and Wear OS (`android/wear`)
+- Multi-harness support for Claude Code, Antigravity CLI (`agy`), Codex, Mistral Vibe, and `dsh`
+- Tap-to-approve permission cards with push notifications
+- [Secret cards](docs/security.md) that write keys straight to mode-600 files without putting values into chat or model context
+- Sandboxed HTML and SVG artifact cards, mounted only when opened
+- [Dictation](docs/asr.md) and hands-free [voice calls](docs/voice.md)
+- Per-harness usage, spend, and prompt-cache telemetry
+- In-app server config editor and custom `[theme]` palettes (including OLED and Material You)
+- Opt-in [MCP plugins](docs/plugins.md):
+  - Linux desktop control (niri, KDE Plasma, GNOME, Hyprland)
+  - Firefox and Chromium tab control
+  - Media player control, GPU/NPU turn-taking, and Wear OS adb relay
+
+## Harnesses
+
+`seimei setup` detects installed harnesses and writes the matching config.
+
+| Harness | Setup | Watch / message | Adopt / handoff | `deny_paths` |
 |---|---|---|---|---|
-| Claude Code | Built-in default (`claude`) | Transcripts, kitty typing, peer socket, daemon relay | Yes (interactive and background) | Yes (Read/Edit only, not shell) |
-| Antigravity CLI (`agy`) | Auto-detected (`[agents.agy]`, ACP) | Transcripts, kitty typing, peer socket | Yes (with `[agents]` entry) | No (harness permissions) |
-| Codex | Auto-detected (`[agents.codex]`, `codex app-server`) | Dispatcher and shikigami only | No | No (Codex sandbox/config) |
-| Mistral Vibe (`vibe-acp`) | Auto-detected (`[agents.vibe]`, ACP) | Session store, kitty typing, peer socket | No | No (harness permissions) |
-| `dsh` | Auto-detected (`[agents.dsh]`, ACP + `contrib/dsh/`) | `dsh web` HTTP API, peer socket | No | No (harness permissions) |
+| Claude Code (`claude`) | Built-in default | Transcripts, kitty, peer socket, daemon | Yes | Read/Edit only (not shell) |
+| Antigravity CLI (`agy`) | Auto-detected (ACP) | Transcripts, kitty, peer socket | Yes | No |
+| Codex (`codex app-server`) | Auto-detected | Dispatcher and workers only | No | No |
+| Mistral Vibe (`vibe-acp`) | Auto-detected (ACP) | Session store, kitty, peer socket | No | No |
+| `dsh` | Auto-detected (ACP) | `dsh web` API, peer socket | No | No |
 
-## Security
-
-Agents run as your Linux user under their harness's permission mode (`default` asks on cards; bypass mode skips permission prompts). `deny_paths` applies only to Claude Code's file tools (Read and Edit) and does not block shell commands; other harnesses enforce their own permission settings. Every tool call is written to `audit.jsonl`. Read [docs/security.md](docs/security.md) before enabling bypass mode (`bypassPermissions`).
+`deny_paths` only guards Claude Code's file tools against seimei's own secret files and does not block shell commands.
+Every tool call is logged to `audit.jsonl`; read [docs/security.md](docs/security.md) before enabling `bypassPermissions`.
 
 ## Install
 
-You need Linux on x86_64 (systemd, OpenRC, or running `seimei serve` directly), at least one logged-in agent harness (Claude Code 2.1+, Antigravity CLI, Codex, Mistral Vibe, or `dsh`), and HTTPS in front of `127.0.0.1:8417` for phone access, passkeys, and push notifications ([docs/reach.md](docs/reach.md)).
-
-Build from source with Rust 1.86+ and a C compiler:
+Requires Linux x86_64, Rust 1.86+ with a C compiler, at least one logged-in agent CLI, and HTTPS in front of `127.0.0.1:8417` ([docs/reach.md](docs/reach.md)).
 
 ```sh
 cargo build --release -p seimei
@@ -41,45 +59,25 @@ install -m755 target/release/seimei ~/.local/bin/seimei
 seimei setup
 ```
 
-`seimei setup` detects your installed harnesses, writes `~/.config/seimei/config.toml` (see [config.example.toml](config.example.toml)), sets your login password, and installs the user service. Open your configured HTTPS origin in a browser to log in, add a passkey, and turn on notifications.
+`seimei setup` writes `~/.config/seimei/config.toml` ([config.example.toml](config.example.toml)), sets your login password, and installs the systemd or OpenRC user service.
 
-`contrib/release.sh` builds the static `musl` Linux release binary and signs it with `minisign` against `contrib/minisign.pub`. Signed release binaries update in place with `seimei update`.
+Build Android and Wear OS from `android/` ([docs/install.md](docs/install.md)) and pair with `seimei pair`.
+`contrib/release.sh` builds a static `musl` binary signed with `minisign` (`contrib/minisign.pub`), which updates in place with `seimei update`.
 
-For Android or Wear OS, build the apps from `android/` (`android/publish.sh` for the phone app and `android/wear` for the watch app; see [docs/install.md](docs/install.md)) or install from GitHub releases once published, then pair with `seimei pair`.
-
-## Commands
-
-```sh
-seimei [serve] [--model NAME]      # run the server (optional one-run dispatcher model)
-seimei setup                       # write config, set password, install user service
-seimei update [--check]            # install the latest signed release
-seimei version                     # print the version
-seimei passwd [--keep-sessions]    # set a new password (ends active sessions unless --keep-sessions)
-seimei pair                        # print a pairing code for the phone or watch app
-seimei devices [--revoke ID]       # list or unpair devices
-seimei passkeys [--clear]          # list or remove browser passkeys
-seimei logout-all                  # end every active session
-seimei lockdown                    # end sessions, clear passkeys, unpair all devices
-seimei screen-password [--clear]   # set or clear the screen lock password for the desktop plugin
-seimei mcp                         # stdio MCP server for your own terminal sessions
-seimei --dev [--no-login]          # local test server on port + 1 with separate state
-```
-
-State lives in `~/.local/share/seimei/` (mode 700), and config lives in `~/.config/seimei/config.toml`.
+State lives in `~/.local/share/seimei/` (mode 700). Run `seimei --help` for server commands.
 
 ## Docs
 
-- [docs/install.md](docs/install.md): requirements, release and source installs, phone app, removal.
-- [docs/reach.md](docs/reach.md): HTTPS in front of seimei with Tailscale, Cloudflare Tunnel, or a reverse proxy.
-- [docs/config.md](docs/config.md): every `config.toml` key, permission modes, CLI commands, environment variables.
-- [docs/security.md](docs/security.md): access control, denied paths, approval and secret cards, audit log, bypass caveats.
-- [docs/dispatcher-harness.md](docs/dispatcher-harness.md): running the dispatcher on Claude Code, ACP agents, or Codex.
-- [docs/plugins.md](docs/plugins.md): built-in plugins, agent display and browser, external MCP servers, writing plugins.
-- [docs/architecture.md](docs/architecture.md): processes, sessions, events, themes, telemetry, code map, tests.
-- [docs/asr.md](docs/asr.md): dictation, context word list, privacy.
-- [docs/voice.md](docs/voice.md) and [docs/voice-direct.md](docs/voice-direct.md): Phonic and direct voice modes.
-- [docs/watch-adb.md](docs/watch-adb.md): adb relay to the Wear OS watch app.
-- [docs/troubleshooting.md](docs/troubleshooting.md): logs, login issues, notifications, recovery.
+- [docs/install.md](docs/install.md) - installs, Android and Wear OS builds, removal
+- [docs/reach.md](docs/reach.md) - Tailscale Serve, Cloudflare Tunnel, or reverse proxy
+- [docs/config.md](docs/config.md) - `config.toml` keys, permission modes, CLI commands
+- [docs/security.md](docs/security.md) - auth, `deny_paths`, approval and secret cards, audit log
+- [docs/dispatcher-harness.md](docs/dispatcher-harness.md) - Claude Code, ACP, and Codex details
+- [docs/plugins.md](docs/plugins.md) - built-in and custom MCP plugins
+- [docs/architecture.md](docs/architecture.md) - processes, events, themes, telemetry, code map
+- [docs/asr.md](docs/asr.md), [docs/voice.md](docs/voice.md), [docs/voice-direct.md](docs/voice-direct.md) - dictation and voice calls
+- [docs/watch-adb.md](docs/watch-adb.md) - Wear OS adb relay
+- [docs/troubleshooting.md](docs/troubleshooting.md) - logs, login, push notifications, recovery
 
 ## License
 
