@@ -4,23 +4,23 @@ Install seimei from a signed release, or build it from source, then run `seimei 
 
 ## Requirements
 
-seimei needs Linux on x86_64 and a logged-in Claude Code 2.1 or later (or an ACP or Codex agent configured under `[agents]`). The phone needs HTTPS in front of seimei.
+seimei needs Linux on x86_64 and at least one logged-in agent CLI (Claude Code, Antigravity CLI, Codex, Mistral Vibe, or dsh). The phone needs HTTPS in front of seimei.
 
-- Claude Code is installed and logged in as the user seimei runs as: run `claude`, then `/login`. seimei drives that installation with its login and settings, so it needs no API key.
+- At least one supported agent CLI is installed and logged in as the user seimei runs as: Claude Code, `agy`, Codex, Mistral Vibe, or `dsh`. seimei drives those tools with their own logins and settings, so it needs no API key.
 - HTTPS in front of seimei lets the phone reach it. [reach.md](reach.md) has recipes for Tailscale and a Cloudflare tunnel. Without it, seimei works only in the server's own browser.
-- The phone app needs Android 11 or later, and `android/wear` builds the companion Wear OS app. An iPhone uses the web page, added to the Home Screen for notifications.
-- Each plugin needs its own programs, such as a supported window manager, playerctl or the browser extension. See [plugins.md](plugins.md).
+- The phone app needs Android 11 or later, and the watch app needs Wear OS 4 or later. An iPhone uses the web page, added to the Home Screen for notifications.
+- Each plugin needs its own programs, such as a supported window manager, playerctl, or the browser extension. See [plugins.md](plugins.md).
 - A build from source needs Rust 1.86 or later (edition 2024) and a C compiler. openssl is vendored.
 - seimei runs as a systemd or OpenRC user service. Without either, start `seimei serve` at login yourself.
 
 ## From a release
 
-A release is one signed binary, `seimei-x86_64-linux`. Check its signature, put it on your PATH and run `seimei setup`.
+A release ships the signed static binary `seimei-x86_64-linux`, along with `seimei.apk`, `seimei-wear.apk`, and `seimei.xpi`. Check the server binary's signature, put it on your PATH, and run `seimei setup`.
 
-1. Download `seimei-x86_64-linux` and `seimei-x86_64-linux.minisig` from the release page.
+1. Download `seimei-x86_64-linux` and `seimei-x86_64-linux.minisig` from the [releases page](https://github.com/hisamiii/seimei/releases/latest).
 2. Check the signature with `minisign -V -p minisign.pub -m seimei-x86_64-linux`. The key is `contrib/minisign.pub` in this repo.
 3. Put the binary where it stays, for example `~/.local/bin/seimei`, and make it executable.
-4. Run `seimei setup`. It checks Claude Code and asks how the phone reaches the server, your plan, the terminal and the plugins. Then it writes `~/.config/seimei/config.toml`, sets the password, writes the user service and offers to start it.
+4. Run `seimei setup`. It detects installed agent harnesses and asks how the phone reaches the server, your plan, the terminal, and the plugins. Then it writes `~/.config/seimei/config.toml`, sets the password, writes the user service, and offers to start it.
 5. Open the address setup prints and log in. From Settings in the drawer, add a passkey, pair the phone app and turn on notifications. `seimei pair` prints the pairing code.
 
 Running `seimei setup` again leaves what is there alone.
@@ -40,7 +40,7 @@ A build from source does not update itself. Pull and build again.
 
 ## The phone app
 
-The release page has `seimei.apk`, the foss phone build, and `seimei-wear.apk` for Wear OS 4 or later. On first run each asks for seimei's address, and `seimei pair` gives the code to pair it.
+The [releases page](https://github.com/hisamiii/seimei/releases/latest) ships `seimei.apk` for Android, `seimei-wear.apk` for Wear OS 4 or later, and `seimei.xpi` for the Firefox browser plugin. On first run the phone and watch apps ask for seimei's address, and `seimei pair` gives the code to pair them.
 
 The foss build gets notifications through a UnifiedPush distributor, such as ntfy, when the phone has one. Otherwise it keeps a background connection to seimei.
 
@@ -58,7 +58,7 @@ FCM delivers through Google Play services, with no distributor app and no backgr
 
 ## Remove
 
-Stop and disable the service, then delete the binary, `~/.config/seimei/`, `~/.local/share/seimei/` and the service file setup wrote. Claude Code's own sessions and transcripts stay where Claude Code keeps them.
+Stop and disable the service, then delete the binary, `~/.config/seimei/`, `~/.local/share/seimei/` and the service file setup wrote. Your agent CLIs keep their own sessions and transcripts untouched.
 
 - systemd: `systemctl --user disable --now seimei`. The service file is `~/.config/systemd/user/seimei.service`.
 - OpenRC: `rc-update --user del seimei default`, then `rc-service --user seimei stop`. The service file is `~/.config/rc/init.d/seimei`.

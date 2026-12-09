@@ -34,6 +34,25 @@ Everything runs locally as your Linux user, using the agent CLIs and logins you 
   - Firefox and Chromium tab control
   - Media player control, GPU/NPU turn-taking, and Wear OS adb relay
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/desktop.png" alt="Desktop web view with sidebar and shared task board" width="100%">
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/screenshots/chat.png" alt="Mobile chat with side thread and approval card" width="100%"></td>
+    <td align="center" width="33%"><img src="docs/screenshots/agents.png" alt="Mobile agents list with shikigami and watched sessions" width="100%"></td>
+    <td align="center" width="33%"><img src="docs/screenshots/usage.png" alt="Mobile usage, API-equivalent spend, and prompt-cache telemetry" width="100%"></td>
+  </tr>
+  <tr>
+    <td align="center">Chat and approval cards</td>
+    <td align="center">Agents and watched sessions</td>
+    <td align="center">Spend and prompt-cache telemetry</td>
+  </tr>
+</table>
+
 ## Harnesses
 
 `seimei setup` detects installed harnesses and writes the matching config.
@@ -51,7 +70,23 @@ Every tool call is logged to `audit.jsonl`; read [docs/security.md](docs/securit
 
 ## Install
 
-Requires Linux x86_64, Rust 1.86+ with a C compiler, at least one logged-in agent CLI, and HTTPS in front of `127.0.0.1:8417` ([docs/reach.md](docs/reach.md)).
+Requires Linux x86_64, at least one logged-in agent CLI, and HTTPS in front of `127.0.0.1:8417` ([docs/reach.md](docs/reach.md)).
+
+Download `seimei-x86_64-linux` and `seimei-x86_64-linux.minisig` from the [latest release](https://github.com/hisamiii/seimei/releases/latest), verify the signature against [`contrib/minisign.pub`](contrib/minisign.pub), and run setup:
+
+```sh
+minisign -V -p contrib/minisign.pub -m seimei-x86_64-linux
+install -m755 seimei-x86_64-linux ~/.local/bin/seimei
+seimei setup
+```
+
+`seimei setup` detects installed harnesses, writes `~/.config/seimei/config.toml` ([config.example.toml](config.example.toml)), sets your login password, and installs the systemd or OpenRC user service.
+Signed releases update in place with `seimei update`.
+
+The [Releases](https://github.com/hisamiii/seimei/releases/latest) page also ships `seimei.apk` (Android FOSS), `seimei-wear.apk` (Wear OS), and `seimei.xpi` (Firefox browser-plugin extension).
+Pair phone and watch clients with `seimei pair`.
+
+To build from source instead (requires Rust 1.86+ and a C compiler):
 
 ```sh
 cargo build --release -p seimei
@@ -59,12 +94,7 @@ install -m755 target/release/seimei ~/.local/bin/seimei
 seimei setup
 ```
 
-`seimei setup` writes `~/.config/seimei/config.toml` ([config.example.toml](config.example.toml)), sets your login password, and installs the systemd or OpenRC user service.
-
-Build Android and Wear OS from `android/` ([docs/install.md](docs/install.md)) and pair with `seimei pair`.
-`contrib/release.sh` builds a static `musl` binary signed with `minisign` (`contrib/minisign.pub`), which updates in place with `seimei update`.
-
-State lives in `~/.local/share/seimei/` (mode 700). Run `seimei --help` for server commands.
+State lives in `~/.local/share/seimei/` (mode 700). Run `seimei --help` for server commands, or see [docs/install.md](docs/install.md) for custom Firebase/FCM Android builds and removal.
 
 ## Docs
 
