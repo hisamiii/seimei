@@ -2,7 +2,7 @@
 
 # seimei
 
-Tailscale, SSH, and tmux work fine until you are juggling three coding agents from a phone screen. seimei keeps one persistent dispatcher session on your Linux machine, delegates longer jobs to background worker sessions (`shikigami`) on isolated git worktrees, and turns permission prompts and secret inputs into tap-to-approve cards with push alerts. You can also watch, message, and adopt live terminal sessions from a phone, watch, or browser.
+Tailscale, SSH, and tmux work fine until you are juggling three agents from a phone screen. seimei keeps one persistent dispatcher session on your Linux machine, delegates longer jobs to background worker sessions (`shikigami`) on isolated git worktrees, and turns permission prompts and secret inputs into tap-to-approve cards with push alerts. You can also watch, message, and adopt live terminal sessions from a phone, watch, or browser.
 
 ## What it does
 
