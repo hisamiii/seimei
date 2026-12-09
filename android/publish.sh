@@ -1,15 +1,21 @@
 #!/bin/sh
 # publish.sh minor|patch|major|X.Y.Z: build a signed release APK where the web page's Phone app sheet offers it. SEIMEI_FLAVOR=fcm|foss picks the push flavor.
-# publish.sh release OUT: a foss build with no server built in, at the last published version, written to OUT for a GitHub release; the page keeps its APK.
+# publish.sh release OUT [WEAR_OUT]: foss phone build (and optional Wear OS build) with no server or Firebase built in, at the last published version; the page keeps its APK.
 # The signing key is made once and kept outside the repo. Back it up: updates only install over the same key.
 # The version name is semver (minor for features, patch for fixes); the version code counts up.
 set -eu
 out=
+wear_out=
 case "${1:-}" in
     major|minor|patch) bump=$1 ;;
     [0-9]*.[0-9]*.[0-9]*) bump=set ;;
-    release) bump=same; out=${2:?usage: publish.sh release OUT}; out=$(readlink -f "$out") ;;
-    *) echo "usage: publish.sh minor|patch|major|X.Y.Z, or release OUT" >&2; exit 2 ;;
+    release)
+        bump=same
+        out=${2:?usage: publish.sh release OUT [WEAR_OUT]}
+        out=$(readlink -f "$out")
+        if [ -n "${3:-}" ]; then wear_out=$(readlink -f "$3"); fi
+        ;;
+    *) echo "usage: publish.sh minor|patch|major|X.Y.Z, or release OUT [WEAR_OUT]" >&2; exit 2 ;;
 esac
 here=$(dirname "$(readlink -f "$0")")
 state="${XDG_DATA_HOME:-$HOME/.local/share}/seimei"
@@ -49,13 +55,23 @@ server=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "
 case "$server" in https://*) ;; *) server="" ;; esac
 [ -n "$out" ] && server=""
 Flavor=$(echo "$flavor" | cut -c1 | tr a-z A-Z)$(echo "$flavor" | cut -c2-)
+firebase=true
+[ -n "$out" ] && firebase=false
+tasks=":app:assemble${Flavor}Release"
+[ -n "$wear_out" ] && tasks="$tasks :wear:assembleRelease"
 # No daemons left behind: a release build is a one-off, and a parked gradle or kotlin daemon holds gigabytes
-nice -n 19 ./gradlew -q --console=plain --no-daemon -Pkotlin.compiler.execution.strategy=in-process "assemble${Flavor}Release" -Pseimei.versionCode="$code" -Pseimei.versionName="$name" \
-    -Pseimei.server="$server"
+# shellcheck disable=SC2086
+nice -n 19 ./gradlew -q --console=plain --no-daemon -Pkotlin.compiler.execution.strategy=in-process $tasks \
+    -Pseimei.versionCode="$code" -Pseimei.versionName="$name" -Pseimei.server="$server" -Pseimei.firebase="$firebase"
 apk="$here/app/build/outputs/apk/$flavor/release/app-$flavor-release.apk"
 if [ -n "$out" ]; then
     cp "$apk" "$out"
     echo "built seimei $name for the release: $out ($(du -h "$out" | cut -f1))"
+    if [ -n "$wear_out" ]; then
+        wear_apk="$here/wear/build/outputs/apk/release/wear-release.apk"
+        cp "$wear_apk" "$wear_out"
+        echo "built seimei-wear $name for the release: $wear_out ($(du -h "$wear_out" | cut -f1))"
+    fi
     exit 0
 fi
 cp "$apk" "$state/app/seimei.apk.tmp"

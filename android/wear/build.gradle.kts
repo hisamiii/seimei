@@ -15,7 +15,7 @@ val firebase = file(System.getProperty("user.home") + "/.local/share/seimei/fire
 
 @Suppress("UNCHECKED_CAST")
 fun firebaseFields(pkg: String): Map<String, String> {
-    if (!firebase.exists()) return emptyMap()
+    if (project.findProperty("seimei.firebase") == "false" || !firebase.exists()) return emptyMap()
     val json = JsonSlurper().parse(firebase) as Map<String, Any?>
     val project = json["project_info"] as Map<String, Any?>
     val client = (json["client"] as List<Map<String, Any?>>).firstOrNull {

@@ -40,7 +40,7 @@ A build from source does not update itself. Pull and build again.
 
 ## The phone app
 
-The release page has `seimei.apk`, the foss build. On first run it asks for seimei's address, and `seimei pair` gives the code to pair it.
+The release page has `seimei.apk`, the foss phone build, and `seimei-wear.apk` for Wear OS 4 or later. On first run each asks for seimei's address, and `seimei pair` gives the code to pair it.
 
 The foss build gets notifications through a UnifiedPush distributor, such as ntfy, when the phone has one. Otherwise it keeps a background connection to seimei.
 
