@@ -195,10 +195,9 @@ The code map lists where each part lives. Paths are relative to the repo root.
 `crates/core/src` holds the sessions:
 
 - `dispatcher.rs`: the permanent session and the routing of event turns, on the harness `[dispatcher] harness` names. Its prompt is `dispatcher.md`.
-- `harness/`: the `Harness` trait the dispatcher's turns read, as `Ev` events. `harness/claude.rs` is the Claude Code implementation, and `harness/acp.rs` the one for ACP agents and Codex.
+- `harness/`: the `Harness` trait that dispatcher, shikigami and side-thread turns read as `Ev` events. `harness/claude.rs` is the Claude Code implementation, and `harness/acp.rs` the one for ACP agents and Codex.
 - `workers/`: shikigami, with summon, resume and hand-over. `workers/thread.rs` holds the side threads, which run on the same sessions, and `workers/worktree.rs` a shikigami's own git worktree.
 - `workers/claude.rs`: the Claude Code adapter. It holds the CLI flags and env, the transcript and session-registry layout, hooks, settings paths, tool names and model prices.
-- `workers/acp_session.rs`: the adapter for ACP and Codex agents.
 - `tools.rs`: the dispatcher's MCP tools, with schemas in `data/tools.json`.
 - `sessions.rs`, `transcripts.rs` and `adopt.rs`: the user's own sessions.
 - `dsh_web.rs`: the user's sessions in a dsh web server, through its HTTP API.
