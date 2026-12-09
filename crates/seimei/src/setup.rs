@@ -104,6 +104,46 @@ fn older(version: &str, than: (u32, u32)) -> bool {
     (n.next().unwrap_or(0), n.next().unwrap_or(0)) < than
 }
 
+/// Known non-default agent harnesses that setup can detect and wire under [agents.<name>].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentPreset {
+    pub name: &'static str,
+    pub bins: &'static [&'static str],
+    pub command: &'static str,
+    pub args: &'static [&'static str],
+    pub protocol: Option<&'static str>,
+}
+
+const AGENT_PRESETS: [AgentPreset; 4] = [
+    AgentPreset { name: "agy", bins: &["agy"], command: "agy", args: &["acp"], protocol: None },
+    AgentPreset { name: "codex", bins: &["codex"], command: "codex", args: &["app-server"], protocol: Some("codex") },
+    AgentPreset { name: "vibe", bins: &["vibe-acp", "vibe"], command: "vibe-acp", args: &[], protocol: None },
+    AgentPreset { name: "dsh", bins: &["dsh"], command: "dsh", args: &["--profile", "acp"], protocol: None },
+];
+
+/// Non-default agent harnesses found via `installed`, in preference order.
+pub fn detected_agents(installed: impl Fn(&str) -> bool) -> Vec<&'static AgentPreset> {
+    AGENT_PRESETS.iter().filter(|a| a.bins.iter().any(|b| installed(b))).collect()
+}
+
+/// Look up a built-in non-default agent preset by its config name.
+pub fn agent_preset(name: &str) -> Option<&'static AgentPreset> {
+    AGENT_PRESETS.iter().find(|a| a.name == name)
+}
+
+fn agent_block(a: &AgentPreset) -> String {
+    let q = |s: &str| toml::Value::String(s.into()).to_string();
+    let mut s = format!("[workers]\nharness = \"acp:{}\"\n\n[agents.{}]\ncommand = {}\n", a.name, a.name, q(a.command));
+    if !a.args.is_empty() {
+        let args = a.args.iter().map(|x| q(x)).collect::<Vec<_>>().join(", ");
+        s.push_str(&format!("args = [{args}]\n"));
+    }
+    if let Some(proto) = a.protocol {
+        s.push_str(&format!("protocol = {}\n", q(proto)));
+    }
+    s
+}
+
 /// A plan's lines in config.toml: the dispatcher's model and compaction point, and [models]. Max keeps the example's.
 pub fn plan_lines(plan: &str) -> &'static [(&'static str, &'static str)] {
     match plan {
@@ -118,7 +158,16 @@ pub fn plan_lines(plan: &str) -> &'static [(&'static str, &'static str)] {
 }
 
 /// config.toml from the example, with these answers in place of its defaults.
-pub fn config_text(port: u16, origin: &str, about: &str, plan: &str, terminal: &str, enabled: &[&str]) -> String {
+/// When `agent` is set, setup writes [workers] and [agents.<name>] and keeps default-harness model keys commented.
+pub fn config_text(
+    port: u16,
+    origin: &str,
+    about: &str,
+    plan: Option<&str>,
+    agent: Option<&AgentPreset>,
+    terminal: &str,
+    enabled: &[&str],
+) -> String {
     let q = |s: &str| toml::Value::String(s.into()).to_string();
     // A new value keeps the line's comment, in its column.
     let keep = |l: &str, new: &str| match l.find('#') {
@@ -129,22 +178,38 @@ pub fn config_text(port: u16, origin: &str, about: &str, plan: &str, terminal: &
     let mut out = String::new();
     let mut section = "";
     for line in EXAMPLE.lines() {
+        if line == "[asr]"
+            && let Some(a) = agent
+        {
+            out.push_str(&agent_block(a));
+            out.push('\n');
+        }
         if line.starts_with('[') {
             section = line;
         }
-        // The example leaves these commented (their defaults come from the plan and the machine); setup sets them.
-        let set = ["[dispatcher]", "[models]", "[sessions]"].contains(&section);
+        // Only uncomment default-harness plan sections when configuring the default harness.
+        let set = if plan.is_some() {
+            ["[dispatcher]", "[models]", "[sessions]"].contains(&section)
+        } else {
+            section == "[sessions]"
+        };
         let line = match line.strip_prefix("# ") {
             // The comment keeps its column.
             Some(bare) if set && bare.split_once(" = ").is_some_and(|(k, _)| !k.contains(' ')) => {
-                &bare.replacen("  #", "    #", 1)
+                bare.replacen("  #", "    #", 1)
             }
-            _ => line,
+            Some(bare) if section == "[dispatcher]" && agent.is_some() && bare.starts_with("harness = ") => {
+                let shifted = bare.replacen("  #", "    #", 1);
+                keep(&shifted, &format!("harness = \"acp:{}\"", agent.unwrap().name))
+            }
+            _ => line.to_string(),
         };
-        let line = if let Some((_, new)) = plan_lines(plan).iter().find(|(k, _)| line.starts_with(k)) {
-            keep(line, new)
+        let line = if let Some(p) = plan
+            && let Some((_, new)) = plan_lines(p).iter().find(|(k, _)| line.starts_with(k))
+        {
+            keep(&line, new)
         } else {
-            match line {
+            match line.as_str() {
                 l if l.starts_with("# Optional: copy to") => {
                     "# Written by `seimei setup`; the example in the source has every option.".into()
                 }
@@ -159,7 +224,7 @@ pub fn config_text(port: u16, origin: &str, about: &str, plan: &str, terminal: &
                     format!("terminal = {}{}", q(terminal), &l[l.find("   #").unwrap_or(l.len())..])
                 }
                 "enabled = []" => format!("enabled = [{list}]"),
-                l => l.into(),
+                _ => line,
             }
         };
         out.push_str(&line);
@@ -474,14 +539,27 @@ fn terminal_bridge(state: &Path) {
     );
 }
 
+fn ask_plan() -> String {
+    println!(
+        "\nYour Claude plan sets the defaults: max (opus, up to 1m of context) or pro (sonnet and 200k, so the \
+         5-hour window lasts). Other plans and API keys: pick the closer one and edit [models] later."
+    );
+    loop {
+        match ask("Plan", "max").to_lowercase().as_str() {
+            p @ ("max" | "pro") => break p.to_string(),
+            _ => println!("max or pro."),
+        }
+    }
+}
+
 /// The interactive first run; `read_secret` reads the password without echo (tests pass a scripted one).
 pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugins::Factory]) {
     println!("seimei setup: what is already set up stays as it is.\n");
 
     // The agent's CLI: seimei drives the user's own, on its own login.
+    let others = detected_agents(on_path);
     let have_default = match harness::version() {
         None => {
-            let others: Vec<&str> = ["agy", "codex", "vibe", "dsh"].into_iter().filter(|b| on_path(b)).collect();
             if others.is_empty() {
                 println!(
                     "Warning: Claude Code was not found, and no ACP/Codex CLI (agy, codex, vibe, dsh) is on PATH. \
@@ -489,11 +567,8 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
                      config.toml before starting seimei."
                 );
             } else {
-                println!(
-                    "Claude Code was not found; found {}. Configure it under [agents] and [dispatcher] harness in \
-                     config.toml (docs/config.md).",
-                    others.join(", ")
-                );
+                let names: Vec<&str> = others.iter().map(|a| a.name).collect();
+                println!("Claude Code was not found; found {}.", names.join(", "));
             }
             false
         }
@@ -554,20 +629,34 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
             );
         }
         let about = ask("How should the prompts call this machine (e.g. \"desktop, a Linux workstation\")", "computer");
-        let plan = if have_default {
-            println!(
-                "\nYour Claude plan sets the defaults: max (opus, up to 1m of context) or pro (sonnet and 200k, so the \
-                 5-hour window lasts). Other plans and API keys: pick the closer one and edit [models] later."
-            );
-            loop {
-                match ask("Plan", "max").to_lowercase().as_str() {
-                    p @ ("max" | "pro") => break p.to_string(),
-                    _ => println!("max or pro."),
-                }
-            }
+        let (plan, agent) = if have_default && others.is_empty() {
+            (Some(ask_plan()), None)
+        } else if !have_default && others.is_empty() {
+            (None, None)
+        } else if !have_default && others.len() == 1 {
+            let a = others[0];
+            println!("\nUsing {} as the dispatcher and shikigami harness.", a.name);
+            (None, Some(a))
         } else {
-            "max".into()
+            let mut choices: Vec<&str> = Vec::new();
+            if have_default {
+                choices.push(harness::KIND);
+            }
+            choices.extend(others.iter().map(|a| a.name));
+            let default = choices[0];
+            println!("\nAgent harness to run the dispatcher and shikigami ({}).", choices.join(", "));
+            let picked = loop {
+                let ans = ask("Harness", default).to_lowercase();
+                if let Some(&c) = choices.iter().find(|&&c| c == ans) {
+                    break c;
+                }
+                println!("Pick one of: {}.", choices.join(", "));
+            };
+            if picked == harness::KIND { (Some(ask_plan()), None) } else { (None, agent_preset(picked)) }
         };
+        if agent.is_some_and(|a| a.name == "dsh") {
+            println!("Note: for dsh, add contrib/dsh/ to its acp profile (see contrib/dsh/cordis.patch.yml).");
+        }
         println!(
             "\nA session you take over from a shikigami opens in a terminal here ({{cwd}} and {{title}} filled in)."
         );
@@ -585,7 +674,7 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
         if let Some(dir) = cfg_path.parent() {
             std::fs::create_dir_all(dir).unwrap_or_else(|e| fail(&format!("{}: {e}", dir.display())));
         }
-        std::fs::write(&cfg_path, config_text(port, &origin, &about, &plan, &terminal, &enabled))
+        std::fs::write(&cfg_path, config_text(port, &origin, &about, plan.as_deref(), agent, &terminal, &enabled))
             .unwrap_or_else(|e| fail(&format!("{}: {e}", cfg_path.display())));
         println!("Wrote {}.", cfg_path.display());
         origin
@@ -668,18 +757,54 @@ mod tests {
         assert_eq!(t(Some("/usr/bin/foot"), |_| false), "foot -D {cwd} -T {title}");
         assert_eq!(t(Some("st"), |n| n == "konsole"), "konsole --workdir {cwd} -p tabtitle={title} -e");
         assert_eq!(t(None, |_| false), "kitty -d {cwd} --title {title}");
-        let cfg = super::config_text(8417, "http://localhost:8417", "pc", "pro", "foot -D {cwd} -T {title}", &[]);
+        let cfg =
+            super::config_text(8417, "http://localhost:8417", "pc", Some("pro"), None, "foot -D {cwd} -T {title}", &[]);
         let parsed: toml::Table = cfg.parse().unwrap();
+        assert!(seimei_core::config::validate_table(&parsed).is_ok());
         assert_eq!(parsed["sessions"]["terminal"].as_str(), Some("foot -D {cwd} -T {title}"));
         assert_eq!(parsed["dispatcher"]["model"].as_str(), Some("sonnet"));
         assert_eq!(parsed["dispatcher"]["compact_window"].as_integer(), Some(160000));
         assert_eq!(parsed["models"]["work"].as_str(), Some("sonnet"));
         assert_eq!(parsed["models"]["context"].as_str(), Some("200k"));
         assert!(cfg.contains("compact_window = 160000             # tokens at which"), "{cfg}");
-        let max: toml::Table = super::config_text(1, "o", "a", "max", "t", &[]).parse().unwrap();
+        let max: toml::Table =
+            super::config_text(1, "http://localhost:1", "a", Some("max"), None, "t", &[]).parse().unwrap();
+        assert!(seimei_core::config::validate_table(&max).is_ok());
         assert_eq!(max["dispatcher"]["model"].as_str(), Some("opus"));
         assert_eq!(max["models"]["context"].as_str(), Some("1m"));
         let rc = super::remote_control_text("pw");
         assert!(rc.lines().any(|l| l == "remote_control_password \"pw\" ls send-text send-key get-text"), "{rc}");
+    }
+
+    #[test]
+    fn non_default_harness_config_writes_agents_and_skips_default_models() {
+        let found = super::detected_agents(|b| matches!(b, "vibe-acp" | "codex"));
+        let names: Vec<&str> = found.iter().map(|a| a.name).collect();
+        assert_eq!(names, vec!["codex", "vibe"]);
+
+        for name in ["agy", "codex", "vibe", "dsh"] {
+            let preset = super::agent_preset(name).unwrap();
+            let cfg = super::config_text(8417, "https://box.tail1234.ts.net", "box", None, Some(preset), "kitty", &[]);
+            let parsed: toml::Table = cfg.parse().unwrap();
+            let valid = seimei_core::config::validate_table(&parsed).unwrap_or_else(|e| panic!("{name}: {e:?}\n{cfg}"));
+            let expected_harness = format!("acp:{name}");
+            assert_eq!(parsed["dispatcher"]["harness"].as_str(), Some(expected_harness.as_str()), "{name}");
+            assert_eq!(parsed["workers"]["harness"].as_str(), Some(expected_harness.as_str()), "{name}");
+            assert!(parsed["dispatcher"].get("model").is_none(), "{name} should not set default model:\n{cfg}");
+            assert!(parsed["dispatcher"].get("effort").is_none(), "{name} should not set effort:\n{cfg}");
+            assert!(parsed["models"].as_table().unwrap().is_empty(), "{name} should leave [models] commented:\n{cfg}");
+            let agents = seimei_core::workers::agents_from(valid.agents.as_ref());
+            let a = agents.get(name).unwrap_or_else(|| panic!("missing [agents.{name}]:\n{cfg}"));
+            assert_eq!(a.command, preset.command);
+            assert_eq!(a.args, preset.args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+            assert_eq!(a.protocol, preset.protocol.unwrap_or("acp"));
+        }
+
+        // With no harness installed, setup leaves default-harness model lines commented.
+        let empty = super::config_text(8417, "http://localhost:8417", "box", None, None, "kitty", &[]);
+        let parsed: toml::Table = empty.parse().unwrap();
+        assert!(seimei_core::config::validate_table(&parsed).is_ok());
+        assert!(parsed["dispatcher"].get("model").is_none());
+        assert!(parsed["models"].as_table().unwrap().is_empty());
     }
 }

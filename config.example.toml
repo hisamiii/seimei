@@ -106,6 +106,9 @@ enabled = []
 # command = "codex"
 # args = ["app-server"]
 # protocol = "codex"
+# Mistral Vibe speaks ACP through its `vibe-acp` binary.
+# [agents.vibe]
+# command = "vibe-acp"
 
 [asr]
 # Dictation (docs/asr.md): the app's and the page's mic, and a local dictate tool through <state>/asr.sock.

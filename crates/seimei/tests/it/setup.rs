@@ -159,7 +159,7 @@ fn setup_defaults_and_no_agent_cli() {
     assert!(!out.contains("Plan [max]"), "{out}");
     assert!(h.exists("cfg/seimei/config.toml"));
 
-    // With an ACP/Codex binary on PATH, setup notes it instead of warning that none was found.
+    // With an ACP/Codex binary on PATH, setup wires [agents.<name>] and [dispatcher] harness cleanly.
     let h = Home::new("acp_only");
     std::fs::remove_file(h.base.join("bin/claude")).unwrap();
     let agy = h.base.join("bin/agy");
@@ -170,7 +170,29 @@ fn setup_defaults_and_no_agent_cli() {
     assert!(o.status.success(), "{out}");
     assert!(out.contains("Claude Code was not found; found agy."), "{out}");
     assert!(!out.contains("Plan [max]"), "{out}");
-    assert!(h.exists("cfg/seimei/config.toml"));
+    let cfg: toml::Table = h.read("cfg/seimei/config.toml").parse().unwrap();
+    assert_eq!(cfg["dispatcher"]["harness"].as_str(), Some("acp:agy"));
+    assert!(cfg["dispatcher"].get("model").is_none());
+    assert_eq!(cfg["workers"]["harness"].as_str(), Some("acp:agy"));
+    assert_eq!(cfg["agents"]["agy"]["command"].as_str(), Some("agy"));
+    assert_eq!(cfg["agents"]["agy"]["args"].as_array().unwrap(), &[toml::Value::String("acp".into())]);
+
+    // When both the default harness and another CLI exist, the user can pick the non-default harness.
+    let h = Home::new("pick_codex");
+    let codex = h.base.join("bin/codex");
+    std::fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // port, reach, about, harness=codex, terminal, 5 plugins, password x2, bridge=n, start=n.
+    let o = h.run(&["setup"], "\n\n\ncodex\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(!out.contains("Plan [max]"), "{out}");
+    let cfg: toml::Table = h.read("cfg/seimei/config.toml").parse().unwrap();
+    assert_eq!(cfg["dispatcher"]["harness"].as_str(), Some("acp:codex"));
+    assert!(cfg["dispatcher"].get("model").is_none());
+    assert_eq!(cfg["workers"]["harness"].as_str(), Some("acp:codex"));
+    assert_eq!(cfg["agents"]["codex"]["command"].as_str(), Some("codex"));
+    assert_eq!(cfg["agents"]["codex"]["protocol"].as_str(), Some("codex"));
 }
 
 #[test]
