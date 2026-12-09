@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -125,7 +126,8 @@ fun AboutSheet(vm: Seimei, onClose: () -> Unit) {
     val r = vm.release
     val st = Updater.state
     ModalBottomSheet(onClose, containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+        Column(Modifier.fillMaxWidth().nestedScroll(remember { sheetBottomScrollGuard() }).verticalScroll(rememberScrollState())
+            .navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("${vm.brand} for Android", fontSize = 20.sp)
             Text("Version ${BuildConfig.VERSION_NAME}", fontSize = 14.sp, color = LocalExtra.current.text3)

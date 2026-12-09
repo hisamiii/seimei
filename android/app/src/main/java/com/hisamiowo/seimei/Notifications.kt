@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -65,7 +66,8 @@ fun NotificationsSheet(vm: Seimei, done: () -> Unit) {
     val route = remember(seen) { Delivery.route(ctx, vm.prefs) }
     val apps = remember(seen) { Delivery.pushApps(ctx) }
     ModalBottomSheet(done, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = cs.surfaceContainer) {
-        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
+        Column(Modifier.fillMaxWidth().nestedScroll(remember { sheetBottomScrollGuard() }).verticalScroll(rememberScrollState())
+            .navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Notifications", fontSize = 22.sp)
             Spacer(Modifier.height(8.dp))

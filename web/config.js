@@ -257,12 +257,16 @@ function fieldToggle(label, checked, onChange) {
   return row;
 }
 
-function sectionBox(title, id, openId, setOpen, buildBody) {
+function sectionBox(title, id, openSecs, buildBody) {
   const det = el('details', 'cfg-sec');
-  if (openId === id) det.open = true;
-  const sum = el('summary', 'cfg-sum sl', title);
+  if (openSecs.has(id)) det.open = true;
+  const sum = el('summary', 'cfg-sum sl');
+  const tog = el('span', 'cfg-tog');
+  tog.setAttribute('aria-hidden', 'true');
+  sum.append(el('span', null, title), tog);
   det.addEventListener('toggle', () => {
-    if (det.open) setOpen(id);
+    if (det.open) openSecs.add(id);
+    else openSecs.delete(id);
   });
   const body = el('div', 'cfg-body');
   buildBody(body);
@@ -277,7 +281,7 @@ export async function openServerConfig() {
 
   const state = {
     mode: 'form',
-    openSec: 'server',
+    openSecs: new Set(['server']),
     draft: makeDraft(data.config || {}),
     toml: data.toml || '',
     meta: data.meta || {},
@@ -288,7 +292,8 @@ export async function openServerConfig() {
     changed: [],
   };
 
-  function render() {
+  function render({ scrollTop: keepScroll = true } = {}) {
+    const prevScroll = keepScroll ? sheet.body.scrollTop : 0;
     const nodes = [el('h2', 'list', 'Server config')];
 
     if (state.meta.config_path) {
@@ -329,7 +334,7 @@ export async function openServerConfig() {
         if (state.mode === m) return;
         state.mode = m;
         state.error = null;
-        render();
+        render({ scrollTop: false });
       });
       seg.append(btn);
     }
@@ -348,9 +353,8 @@ export async function openServerConfig() {
       nodes.push(ta);
     } else {
       const d = state.draft;
-      const setOpen = (id) => { state.openSec = id; };
 
-      nodes.push(sectionBox('Server & branding', 'server', state.openSec, setOpen, (b) => {
+      nodes.push(sectionBox('Server & branding', 'server', state.openSecs, (b) => {
         b.append(
           fieldInput('Brand name', d.server.name, (v) => { d.server.name = v; }, { placeholder: 'seimei' }),
           fieldInput('Port', d.server.port, (v) => { d.server.port = v; }, { placeholder: '8417' }),
@@ -362,7 +366,7 @@ export async function openServerConfig() {
         );
       }));
 
-      nodes.push(sectionBox('Theme (applies live)', 'theme', state.openSec, setOpen, (b) => {
+      nodes.push(sectionBox('Theme (applies live)', 'theme', state.openSecs, (b) => {
         b.append(
           fieldSelect('Preset', d.theme.preset, THEME_PRESETS, (v) => { d.theme.preset = v; }),
           fieldSelect('Default mode', d.theme.mode, THEME_MODES, (v) => { d.theme.mode = v; }),
@@ -373,7 +377,7 @@ export async function openServerConfig() {
         );
       }));
 
-      nodes.push(sectionBox('Dispatcher & models', 'dispatcher', state.openSec, setOpen, (b) => {
+      nodes.push(sectionBox('Dispatcher & models', 'dispatcher', state.openSecs, (b) => {
         b.append(
           fieldInput('Dispatcher harness', d.dispatcher.harness, (v) => { d.dispatcher.harness = v; }, { placeholder: 'default or acp:<name>' }),
           fieldInput('Dispatcher model', d.dispatcher.model, (v) => { d.dispatcher.model = v; }, { placeholder: 'uses [models] work' }),
@@ -389,7 +393,7 @@ export async function openServerConfig() {
         );
       }));
 
-      nodes.push(sectionBox('Agents & workers', 'agents', state.openSec, setOpen, (b) => {
+      nodes.push(sectionBox('Agents & workers', 'agents', state.openSecs, (b) => {
         b.append(fieldInput('Default worker harness', d.workers.harness, (v) => { d.workers.harness = v; }, { placeholder: 'default or acp:<name>' }));
         d.agents.forEach((a, idx) => {
           const card = el('div', 'cfg-sub');
@@ -417,13 +421,13 @@ export async function openServerConfig() {
         add.type = 'button';
         add.addEventListener('click', () => {
           d.agents.push({ name: '', command: '', args: '', protocol: 'acp', model: '', models: '' });
-          state.openSec = 'agents';
+          state.openSecs.add('agents');
           render();
         });
         b.append(add);
       }));
 
-      nodes.push(sectionBox('Plugins', 'plugins', state.openSec, setOpen, (b) => {
+      nodes.push(sectionBox('Plugins', 'plugins', state.openSecs, (b) => {
         const chips = el('div', 'cfg-chips');
         for (const p of BUILTIN_PLUGINS) {
           const on = d.pluginsEnabled.has(p);
@@ -443,7 +447,7 @@ export async function openServerConfig() {
         );
       }));
 
-      nodes.push(sectionBox('ASR & Voice', 'asr_voice', state.openSec, setOpen, (b) => {
+      nodes.push(sectionBox('ASR & Voice', 'asr_voice', state.openSecs, (b) => {
         b.append(
           el('h3', 'cfg-subh', 'Dictation ([asr])'),
           fieldInput('Transcription model', d.asr.model, (v) => { d.asr.model = v; }),
@@ -491,7 +495,7 @@ export async function openServerConfig() {
         body = state.mode === 'toml' ? { toml: state.toml } : draftToPayload(state.draft);
       } catch (e) {
         state.error = e.message;
-        render();
+        render({ scrollTop: false });
         return;
       }
       state.saving = true;
@@ -517,15 +521,16 @@ export async function openServerConfig() {
         state.error = e.message || 'Could not save config';
       } finally {
         state.saving = false;
-        if (sheet.view === 'config') render();
+        if (sheet.view === 'config') render({ scrollTop: false });
       }
     });
     acts.append(reload, save);
     nodes.push(acts);
 
     sheet.body.replaceChildren(...nodes);
+    sheet.body.scrollTop = prevScroll;
   }
 
-  render();
+  render({ scrollTop: false });
   showSheet('config');
 }

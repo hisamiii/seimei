@@ -31,10 +31,12 @@ function finishClose() {
 
 export function showSheet(view) {
   const wasOpen = sheetOpen();
+  const switched = !wasOpen || sheet.view !== view;
   cancelClose();
   sheet.view = view;
   sheet.body.classList.add('scroll');
   sheet.wrap.hidden = false;
+  if (switched) sheet.body.scrollTop = 0;
   if (backing) {
     // A close's history.back() is still in flight; re-push once its popstate settles.
     reopened = true;

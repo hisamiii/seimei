@@ -33,13 +33,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
+
+// Consume upward bottom-overscroll and post-fling velocity before it reaches ModalBottomSheet.
+// Otherwise M3 settles the Expanded anchor with an underdamped spring, stretching and bouncing the sheet.
+internal fun sheetBottomScrollGuard(): NestedScrollConnection = object : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+        if (available.y < 0f) Offset(0f, available.y) else Offset.Zero
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
+        if (available.y < 0f) Velocity(0f, available.y) else Velocity.Zero
+}
 
 /** The web's sheet: 28 corners, a 32 x 4 handle, 20 padding, the title at 22, a 14 gap, at most 88% tall. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -50,7 +65,8 @@ fun Sheet(onDismiss: () -> Unit, title: String, content: @Composable ColumnScope
     ModalBottomSheet(onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = cs.surfaceContainer,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         dragHandle = { Box(Modifier.padding(top = 16.dp, bottom = 8.dp).size(32.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(cs.outline)) }) {
-        Column(Modifier.heightIn(max = tall).verticalScroll(rememberScrollState()).navigationBarsPadding()
+        Column(Modifier.fillMaxWidth().heightIn(max = tall).nestedScroll(remember { sheetBottomScrollGuard() })
+            .verticalScroll(rememberScrollState()).navigationBarsPadding()
             .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Text(title, fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Medium)
             content()

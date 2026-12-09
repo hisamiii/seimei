@@ -52,6 +52,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -172,6 +173,7 @@ fun LocalFileSheet(vm: Seimei, preview: Seimei.LocalPreview, onDismiss: () -> Un
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 460.dp)
+                        .nestedScroll(remember { sheetBottomScrollGuard() })
                         .clip(RoundedCornerShape(12.dp))
                         .background(cs.surfaceContainerLowest)
                         .padding(vertical = 8.dp),
