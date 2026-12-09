@@ -32,6 +32,8 @@ The workspace has five parts:
 
 `crates/core/data/tools.json` holds seimei's own MCP tools as agents see them. Their descriptions are prompt text.
 
+On Linux, the binary uses single-arena `jemalloc` with immediate page decay, no thread cache, no transparent huge pages, and active purging while idle. Release builds in `contrib/release.sh` link statically against `musl` with vendored OpenSSL and `minisign` signatures.
+
 ## Sessions
 
 seimei tracks three kinds of session: the dispatcher, the shikigami and the user's own terminal agent sessions. The user chats with the dispatcher, and the dispatcher delegates heavy work to shikigami.
