@@ -1,19 +1,20 @@
-//! The dispatcher's session on an ACP agent or `codex app-server`: one prompt at a time, the system prompt in a new session's first one (Codex: its developer instructions), and the agent's updates as [`Ev`]s.
+//! A session on an ACP agent or `codex app-server`: one prompt at a time, the system prompt in a new session's first prompt (or Codex developer instructions), and the agent's updates as [`Ev`]s.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use seimei_proto::acp::{self, Event, Update};
 use seimei_proto::{BoxFuture, Permission, PermissionRequest, codex};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use super::{Ev, Fut, Harness, Spec};
-use crate::dispatcher::Seimei;
-use crate::workers::{Mode, acp_mode, acp_servers, shaped};
+use super::{Callbacks, Ev, Fut, Harness, Role, Spec, TurnEnd};
+use crate::util::sh_quote;
+use crate::workers::{THREAD_TOOLS, first_line};
 
 pub struct Session {
     client: acp::Client,
+    label: String,
     queue: VecDeque<Ev>,
     /// seimei's system prompt, until a new session's first prompt carries it.
     prompt: Option<String>,
@@ -41,13 +42,23 @@ pub struct Session {
 }
 
 impl Session {
-    /// Load the session it had, or start a new one when there is none or the agent cannot load it.
+    /// Load the session it had, or start a new one when fresh (or when `fallback_fresh` permits).
     pub async fn connect(spec: Spec) -> Result<Session, String> {
         let a = spec.agent.clone().expect("an ACP agent");
-        let mut http = spec.mcp_servers.clone();
-        http.insert("seimei".into(), Value::Object(spec.own_server.clone()));
-        let mut stdio = spec.mcp_stdio_servers.clone();
-        stdio.insert("seimei".into(), Value::Object(spec.own_stdio_server.clone()));
+        let is_dispatcher = matches!(spec.role, Role::Dispatcher { .. });
+        let own_name = match spec.role {
+            Role::Dispatcher { .. } => Some("seimei"),
+            Role::Worker => Some("shikigami"),
+            Role::Thread => None,
+        };
+        let mut http = Map::new();
+        let mut stdio = Map::new();
+        if let Some(own) = own_name {
+            http.insert(own.into(), Value::Object(spec.own_server.clone()));
+            stdio.insert(own.into(), Value::Object(spec.own_stdio_server.clone()));
+        }
+        http.extend(spec.mcp_servers.clone());
+        stdio.extend(spec.mcp_stdio_servers.clone());
         let mut env = spec.env.clone();
         env.extend(a.env);
         let model = match (spec.explicit_model.as_ref(), a.model.as_ref()) {
@@ -72,19 +83,23 @@ impl Session {
             mcp_http_servers: acp_servers(http),
             load: (!spec.fresh).then(|| spec.session.clone()),
             model: model.clone(),
-            // Codex takes the system prompt as the thread's developer instructions, on a resumed thread too.
-            instructions: (a.protocol == "codex").then(|| spec.prompt.clone()),
+            // Codex takes the dispatcher's system prompt as developer instructions, on a resumed thread too.
+            instructions: (a.protocol == "codex" && is_dispatcher).then(|| spec.prompt.clone()),
         };
-        let side = || -> Arc<dyn acp::Handler> { Arc::new(Side { seimei: spec.handler.clone(), own: own(&spec) }) };
+        let mut own = spec.allowed_tools.clone();
+        if let Some(name) = own_name {
+            own.insert(0, format!("mcp__{name}"));
+        }
+        let side = || -> Arc<dyn acp::Handler> { Arc::new(AcpSide { cb: spec.handler.clone(), own: own.clone() }) };
         let open = async |opts: &acp::Options| match a.protocol.as_str() {
             "codex" => codex::connect(opts.clone(), side()).await,
             _ => spec.acp.connect(opts.clone(), side()).await,
         };
         let mut client = match open(&opts).await {
             Ok(c) => c,
-            // Only an agent that refuses the session starts a new one; a timeout or a crash keeps it for the retry.
-            Err(e @ (acp::Error::Refused(_) | acp::Error::Unsupported(_))) if opts.load.is_some() => {
-                eprintln!("seimei: dispatcher: session {} did not load ({e}); starting a new one", spec.session);
+            // Only the dispatcher starts a new session when the agent refuses to load; a timeout or crash keeps it for retry.
+            Err(e @ (acp::Error::Refused(_) | acp::Error::Unsupported(_))) if is_dispatcher && opts.load.is_some() => {
+                eprintln!("seimei: {}: session {} did not load ({e}); starting a new one", spec.label, spec.session);
                 opts.load = None;
                 open(&opts).await.map_err(|e| e.to_string())?
             }
@@ -106,6 +121,7 @@ impl Session {
         };
         Ok(Session {
             client,
+            label: spec.label,
             queue: VecDeque::new(),
             prompt,
             turn: false,
@@ -130,7 +146,7 @@ impl Session {
 
     /// A new turn (or a mid-turn steer) on a message: its text, and its images as blocks where the agent takes them.
     fn start(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
-        let mut text = match self.prompt.take() {
+        let mut text = match self.prompt.as_deref() {
             Some(p) => format!("{p}\n\n{text}"),
             None => text.to_string(),
         };
@@ -146,6 +162,7 @@ impl Session {
             self.client.prompt_text(&text)
         };
         sent.map_err(|e| e.to_string())?;
+        self.prompt = None;
         self.stopping = false;
         if self.turn {
             // The running prompt still answers and may still be saying something: the step waits for that answer.
@@ -214,13 +231,19 @@ impl Session {
                 self.said();
                 self.flush_thought();
                 let (name, input) = shaped(&t);
-                self.queue.push_back(Ev::Tool { id: t.id, name, input, agent: None });
+                let display = Some(tool_line(&t));
+                self.queue.push_back(Ev::Tool { id: t.id, name, input, display, agent: None });
             }
             Event::Update(Update::ToolCallUpdate(t)) if matches!(t.status.as_str(), "completed" | "failed") => {
                 self.said();
                 self.flush_thought();
                 let error = t.status == "failed";
                 self.queue.push_back(Ev::Result { id: t.id, text: t.content.join("\n"), error });
+            }
+            Event::Update(Update::Plan(entries)) => {
+                self.said();
+                self.flush_thought();
+                self.queue.push_back(Ev::Plan(entries));
             }
             Event::Update(Update::Compacted) => {
                 self.said();
@@ -232,7 +255,7 @@ impl Session {
             Event::Update(_) => {}
             Event::Superseded(end) => {
                 if let Err(e) = &end {
-                    eprintln!("seimei: dispatcher: a superseded prompt failed: {e}");
+                    eprintln!("seimei: {}: a superseded prompt failed: {e}", self.label);
                 }
                 // A boundary no steer waits for is stale: it must not step the turn.
                 if self.steers == 0 {
@@ -267,28 +290,33 @@ impl Session {
                     }
                 }
                 self.push_usage().await;
-                let failed = match end {
-                    Ok(r) if r == "end_turn" => None,
-                    Ok(r) | Err(r) => Some(r),
-                };
-                self.queue.push_back(Ev::End(failed));
-                if cancelled {
-                    self.waiting.clear();
-                } else if !self.waiting.is_empty() {
-                    // What came during the turn goes on as the next one.
+                if !cancelled && succeeded && !self.waiting.is_empty() {
+                    // What came during the turn goes on as the next one; `continuing` tells workers not to report done yet.
                     let waiting = std::mem::take(&mut self.waiting);
                     let waiting_n = waiting.len();
                     let text = waiting.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n\n");
                     let images: Vec<(String, String)> = waiting.into_iter().flat_map(|(_, i)| i).collect();
+                    self.queue.push_back(Ev::End(TurnEnd { continuing: true, ..TurnEnd::default() }));
                     if let Err(e) = self.start(&text, &images) {
                         let what = if waiting_n == 1 { "message" } else { "messages" };
-                        self.queue
-                            .push_back(Ev::End(Some(format!("the {what} sent during the turn did not go ({e})"))));
+                        self.queue.push_back(Ev::End(TurnEnd {
+                            error: Some(format!("the {what} sent during the turn did not go ({e})")),
+                            dropped: waiting_n,
+                            ..TurnEnd::default()
+                        }));
                     }
+                } else {
+                    let dropped = self.waiting.len();
+                    self.waiting.clear();
+                    let error = match end {
+                        Ok(r) if r == "end_turn" => None,
+                        Ok(r) | Err(r) => Some(r),
+                    };
+                    self.queue.push_back(Ev::End(TurnEnd { error, dropped, ..TurnEnd::default() }));
                 }
             }
             Event::Unreadable(line) => {
-                eprintln!("seimei: dispatcher: unreadable line: {}", crate::util::chars(&line, 200))
+                eprintln!("seimei: {}: unreadable line: {}", self.label, crate::util::chars(&line, 200))
             }
         }
     }
@@ -355,10 +383,35 @@ impl Harness for Session {
         })
     }
 
+    fn set_model(&mut self, model: &str) -> Fut<'_, Result<(), String>> {
+        let model = model.to_string();
+        Box::pin(async move {
+            self.client.set_model(&model).await.map_err(|e| e.to_string())?;
+            self.model = model;
+            Ok(())
+        })
+    }
+
+    fn clear_queued(&mut self) -> usize {
+        let n = self.waiting.len();
+        self.waiting.clear();
+        n
+    }
+
     fn close(&mut self) -> Fut<'_, ()> {
         Box::pin(async move {
             self.client.close().await;
         })
+    }
+}
+
+/// Human-readable message for ACP non-normal stop reasons.
+pub(crate) fn stop_reason(reason: &str) -> Option<&'static str> {
+    match reason {
+        "max_tokens" => Some("Ran out of tokens"),
+        "max_turn_requests" => Some("Hit its limit of model requests for a turn"),
+        "refusal" => Some("Refused"),
+        _ => None,
     }
 }
 
@@ -395,29 +448,197 @@ fn windows(snap: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// The tools that never ask: seimei's own and the plugins'.
-fn own(spec: &Spec) -> Vec<String> {
-    [vec!["mcp__seimei".into()], spec.allowed_tools.clone()].concat()
+/// The granted plugins as an ACP agent takes them: stdio or Streamable HTTP servers.
+fn acp_servers(servers: Map<String, Value>) -> Vec<acp::McpServer> {
+    let strs = |v: &Value| -> Vec<String> {
+        v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+    };
+    let pairs = |v: &Value| -> Vec<(String, String)> {
+        (v.as_object().into_iter().flatten())
+            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+            .collect()
+    };
+    (servers.into_iter())
+        .filter_map(|(name, e)| {
+            if let Some(url) = e["url"].as_str() {
+                return Some(acp::McpServer::Http { name, url: url.to_string(), headers: pairs(&e["headers"]) });
+            }
+            let command = e["command"].as_str()?.to_string();
+            Some(acp::McpServer::Stdio { name, command, args: strs(&e["args"]), env: pairs(&e["env"]) })
+        })
+        .collect()
 }
 
-/// What the agent asks of seimei: permission, through the dispatcher's mode and then a card.
+/// Single-underscore MCP tool names (`mcp_<server>_<tool>`, or a display title `Run mcp_<server>_<tool>`) normalized to `mcp__<server>__<tool>`.
+fn mcp_name(raw: &str) -> Option<String> {
+    let n = raw.trim().strip_prefix("Run ").unwrap_or(raw.trim());
+    if n.starts_with("mcp__") {
+        return Some(n.to_string());
+    }
+    let rest = n.strip_prefix("mcp_")?;
+    let (server, tool) = rest.split_once('_')?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some(format!("mcp__{server}__{tool}"))
+}
+
+/// An ACP tool call in the shape the cards and the audit log know: a command is Bash, a file edit Write, a read Read, a fetch WebFetch.
+/// An agent that calls everything kind other (dsh) is read by its tool's name; what has no such shape keeps its name and raw input.
+pub fn shaped(t: &acp::ToolCall) -> (String, Value) {
+    let raw = t.input.clone().unwrap_or(json!({}));
+    if let Some(mcp) = mcp_name(&t.name).or_else(|| mcp_name(&t.title)) {
+        return (mcp, raw);
+    }
+    let named = matches!(t.kind.as_str(), "other" | "");
+    let label = if !t.name.is_empty() { t.name.as_str() } else { t.title.as_str() };
+    let kind = match label.to_lowercase().as_str() {
+        "bash" | "shell" | "run_command" if named => "execute",
+        "write" | "edit" | "str_replace_editor" | "edit_file" | "write_file" if named => "edit",
+        "read" | "read_image" | "read_file" if named => "read",
+        "web_fetch" if named => "fetch",
+        "grep" | "grep_search" if named => return ("Grep".into(), raw),
+        "glob" | "find_by_name" if named => return ("Glob".into(), raw),
+        "web_search" | "search_web" if named => return ("WebSearch".into(), raw),
+        _ if named && !label.is_empty() => return (label.to_string(), raw),
+        _ => t.kind.as_str(),
+    };
+    let s = |k: &str| raw[k].as_str().filter(|v| !v.is_empty()).map(String::from);
+    let path = ["file_path", "path", "abs_path", "Path", "TargetFile", "AbsolutePath"].iter().find_map(|k| s(k));
+    let cmd = raw.get("command").filter(|v| !v.is_null()).or_else(|| raw.get("CommandLine"));
+    let command = match cmd {
+        Some(Value::String(c)) => Some(c.clone()),
+        // Codex sends argv; a shell's -c script is the command itself.
+        Some(Value::Array(a)) => {
+            let argv: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            let shell = |p: &str| ["sh", "bash", "zsh", "dash"].contains(&p.rsplit('/').next().unwrap_or(p));
+            match argv.as_slice() {
+                [sh, flag, script] if shell(sh) && ["-c", "-lc"].contains(flag) => Some(script.to_string()),
+                _ if argv.len() == a.len() && !a.is_empty() => {
+                    Some(argv.iter().map(|w| sh_quote(w)).collect::<Vec<_>>().join(" "))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    // A command run in another folder (dsh's workdir) is that cd first.
+    let command = match (command, s("workdir")) {
+        (Some(c), Some(wd)) => Some(format!("cd {} && {c}", sh_quote(&wd))),
+        (c, _) => c,
+    };
+    let url = s("url").or_else(|| s("Url"));
+    let query = s("query").or_else(|| s("Query"));
+    match (kind, command, path) {
+        ("execute", Some(c), _) => ("Bash".into(), json!({"command": c})),
+        ("edit" | "delete" | "move", _, Some(p)) => ("Write".into(), json!({"file_path": p})),
+        ("read" | "search", _, Some(p)) => ("Read".into(), json!({"file_path": p})),
+        ("search", _, None) if query.is_some() => ("WebSearch".into(), raw),
+        ("fetch", _, _) if url.is_some() => ("WebFetch".into(), json!({"url": url})),
+        (kind, _, _) => (if kind.is_empty() { "tool".into() } else { kind.into() }, raw),
+    }
+}
+
+/// A tool call as a shikigami's log shows it: its kind and title, or for kind other, its shaped tool and target.
+fn tool_line(t: &acp::ToolCall) -> (String, String) {
+    if !matches!(t.kind.as_str(), "other" | "") {
+        return (t.kind.clone(), t.title.clone());
+    }
+    let (name, input) = shaped(t);
+    let on = ["command", "file_path", "url", "pattern", "query"].iter().find_map(|k| input[k].as_str());
+    let name = if name.is_empty() { "tool".into() } else { name };
+    (name, on.map_or_else(|| t.title.clone(), |v| first_line(v, 160)))
+}
+
+/// What a session's permission mode makes of an ACP request.
+#[derive(Debug, PartialEq)]
+pub enum Mode {
+    Allow,
+    Deny(String),
+    Card,
+}
+
+/// An ACP agent's request under a session's mode: own tools and reads go on, bypass allows the rest, acceptEdits file edits, and what is left is a card (dontAsk and plan refuse it).
+/// A command or file call without its command or path is a card even in bypass; own holds tool prefixes that never ask.
+pub fn acp_mode(mode: &str, tool: &str, own: &[String]) -> Mode {
+    if own.iter().any(|p| tool.strip_prefix(p.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))) {
+        return Mode::Allow;
+    }
+    // dsh's job tools only read or stop a command that was asked for.
+    if matches!(tool, "Read" | "Grep" | "Glob" | "job_output" | "job_kill") {
+        return Mode::Allow;
+    }
+    if matches!(tool, "execute" | "edit" | "delete" | "move" | "read" | "search" | "fetch" | "tool") {
+        return Mode::Card;
+    }
+    match mode {
+        "bypassPermissions" => Mode::Allow,
+        "acceptEdits" if tool == "Write" => Mode::Allow,
+        "dontAsk" => Mode::Deny("the mode is dontAsk, so only allowed tools run".into()),
+        "plan" => Mode::Deny("the mode is plan: only reads until the plan is approved".into()),
+        _ => Mode::Card,
+    }
+}
+
+/// Whether an ACP tool call's input targets any path in `[approvals] deny_paths`.
+fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
+    if denied.is_empty() {
+        return false;
+    }
+    const KEYS: [&str; 9] = [
+        "file_path",
+        "path",
+        "abs_path",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "SearchPath",
+        "SearchDirectory",
+        "DirectoryPath",
+    ];
+    for key in KEYS {
+        let Some(raw) = input[key].as_str().filter(|s| !s.is_empty()) else { continue };
+        let expanded = PathBuf::from(crate::paths::expand(raw));
+        let full = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
+        if crate::permissions::path_denied(&full, denied) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Side-thread permission check for ACP agents: look-up tools only, denied paths blocked, never a card.
+pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String]) -> Mode {
+    if !THREAD_TOOLS.contains(&tool) {
+        return Mode::Deny("side threads are read-only".into());
+    }
+    if path_denied(input, cwd, denied) {
+        return Mode::Deny("that path is denied".into());
+    }
+    Mode::Allow
+}
+
+/// Bridges an ACP or Codex agent's requests onto seimei's [`Callbacks`]: permissions, process registration, and questions.
 /// Only the once options are ever picked: an agent's always rules would be rules seimei cannot see.
-struct Side {
-    seimei: Arc<Seimei>,
+struct AcpSide {
+    cb: Arc<dyn Callbacks>,
     own: Vec<String>,
 }
 
-impl acp::Handler for Side {
+impl acp::Handler for AcpSide {
     fn permission(&self, req: acp::PermissionRequest) -> BoxFuture<acp::Outcome> {
-        let (seimei, own) = (self.seimei.clone(), self.own.clone());
+        let (cb, own) = (self.cb.clone(), self.own.clone());
         Box::pin(async move {
             let pick = |kind: &str| req.options.iter().find(|o| o.kind == kind).map(|o| o.id.clone());
             let reject = pick("reject_once").map_or(acp::Outcome::Cancelled, acp::Outcome::Selected);
             let Some(allow) = pick("allow_once") else { return reject };
             let (tool, input) = shaped(&req.tool);
-            match acp_mode(seimei.mode(), &tool, &own) {
+            match cb.check_acp(&tool, &input, &own) {
                 Mode::Allow => return acp::Outcome::Selected(allow),
-                Mode::Deny(_) => return reject,
+                Mode::Deny(why) => {
+                    cb.denied_acp(&tool, &why);
+                    return reject;
+                }
                 Mode::Card => {}
             }
             let ask = PermissionRequest {
@@ -427,21 +648,21 @@ impl acp::Handler for Side {
                 description: Some(req.tool.title.clone()).filter(|t| !t.is_empty()),
                 ..PermissionRequest::default()
             };
-            match seimei.card(&ask).await {
+            match cb.acp_card(ask).await {
                 Permission::Allow { .. } => acp::Outcome::Selected(allow),
                 Permission::Deny { .. } => reject,
             }
         })
     }
 
-    /// Before the session opens: Codex starts its MCP servers then, and seimei's own checks the process.
+    /// Before the session opens: stdio MCP servers start then, and seimei's own checks the process.
     fn spawned(&self, pid: u32) {
-        self.seimei.spawned(pid);
+        self.cb.spawned(pid);
     }
 
     /// Codex's questions as the question cards AskUserQuestion raises; a skipped one gets no answer.
     fn questions(&self, qs: Vec<acp::Question>) -> BoxFuture<HashMap<String, Vec<String>>> {
-        let seimei = self.seimei.clone();
+        let cb = self.cb.clone();
         Box::pin(async move {
             if qs.is_empty() {
                 return HashMap::new();
@@ -453,8 +674,7 @@ impl acp::Handler for Side {
                     json!({"question": q.question, "header": q.header, "options": options})
                 })
                 .collect();
-            let Permission::Allow { updated_input: Some(got), .. } = seimei.ask(&json!({"questions": asked})).await
-            else {
+            let Permission::Allow { updated_input: Some(got), .. } = cb.ask(json!({"questions": asked})).await else {
                 return HashMap::new();
             };
             (qs.into_iter())
@@ -486,6 +706,7 @@ mod tests {
         let client = acp::Client::connect(opts, Arc::new(DummyHandler)).await.unwrap();
         let sess = Session {
             client,
+            label: "test".into(),
             queue: VecDeque::new(),
             prompt: None,
             turn: false,
@@ -512,7 +733,7 @@ mod tests {
                 Ev::Text(t) => format!("text:{t}"),
                 Ev::Reply(t) => format!("reply:{t}"),
                 Ev::Usage(_, u) => format!("usage:{}", u.unwrap_or_default()["fake"]["inputTokens"]),
-                Ev::End(why) => format!("end:{}", why.unwrap_or_default()),
+                Ev::End(e) => format!("end:{}", e.error.unwrap_or_default()),
                 Ev::Compacted => "compacted".into(),
                 _ => "other".into(),
             })
@@ -544,8 +765,9 @@ mod tests {
         sess.waiting.push(("late message".into(), vec![]));
         let mut ended = false;
         while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(5), sess.recv()).await.unwrap() {
-            if let Ev::End(why) = ev {
-                assert_eq!(why.as_deref(), Some("cancelled"));
+            if let Ev::End(e) = ev {
+                assert_eq!(e.error.as_deref(), Some("cancelled"));
+                assert_eq!(e.dropped, 1);
                 ended = true;
                 break;
             }
@@ -633,7 +855,7 @@ mod tests {
         sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
         assert!(!sess.compacting);
         assert!(!sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
-        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(Some(r)) if r == "cancelled")));
+        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("cancelled"))));
         sess.queue.clear();
 
         // Errored compact turn with no new checkpoint must not emit Ev::Compacted.
@@ -642,7 +864,7 @@ mod tests {
         sess.read(Event::TurnEnd(Err("backend error".into()))).await;
         assert!(!sess.compacting);
         assert!(!sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
-        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(Some(r)) if r == "backend error")));
+        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("backend error"))));
         sess.queue.clear();
 
         // Successful compact turn emits Ev::Compacted.
@@ -651,9 +873,77 @@ mod tests {
         sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
         assert!(!sess.compacting);
         assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
-        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(None))));
+        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.is_none())));
 
         sess.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_underscore_mcp_and_pascal_case_inputs_shape_cleanly() {
+        let own = vec!["mcp__seimei".into(), "mcp__desktop".into()];
+        let mcp = acp::ToolCall {
+            id: "c1".into(),
+            name: "mcp_seimei_summon".into(),
+            title: "Run mcp_seimei_summon".into(),
+            kind: "other".into(),
+            input: Some(json!({"name": "w"})),
+            ..acp::ToolCall::default()
+        };
+        let (name, _) = shaped(&mcp);
+        assert_eq!(name, "mcp__seimei__summon");
+        assert_eq!(acp_mode("default", &name, &own), Mode::Allow);
+
+        let cmd = acp::ToolCall {
+            id: "c2".into(),
+            name: "run_command".into(),
+            title: "echo hi".into(),
+            kind: "execute".into(),
+            input: Some(json!({"CommandLine": "echo hi"})),
+            ..acp::ToolCall::default()
+        };
+        assert_eq!(shaped(&cmd), ("Bash".into(), json!({"command": "echo hi"})));
+        assert_eq!(acp_mode("bypassPermissions", "Bash", &own), Mode::Allow);
+
+        let edit = acp::ToolCall {
+            id: "c3".into(),
+            name: "edit_file".into(),
+            title: "edit".into(),
+            kind: "other".into(),
+            input: Some(json!({"Path": "/tmp/a.rs"})),
+            ..acp::ToolCall::default()
+        };
+        assert_eq!(shaped(&edit), ("Write".into(), json!({"file_path": "/tmp/a.rs"})));
+        assert_eq!(acp_mode("acceptEdits", "Write", &own), Mode::Allow);
+
+        let search = acp::ToolCall {
+            id: "c4".into(),
+            name: "search_web".into(),
+            title: "Search".into(),
+            kind: "search".into(),
+            input: Some(json!({"query": "rust async"})),
+            ..acp::ToolCall::default()
+        };
+        assert_eq!(shaped(&search), ("WebSearch".into(), json!({"query": "rust async"})));
+    }
+
+    #[test]
+    fn acp_thread_mode_allows_lookups_and_blocks_writes_and_denied_paths() {
+        let denied = vec!["/srv/auth.json".to_string(), "/srv/signing/".to_string()];
+        let cwd = Path::new("/srv");
+        assert_eq!(acp_thread_mode("Read", &json!({"file_path": "/etc/hostname"}), cwd, &denied), Mode::Allow);
+        assert_eq!(acp_thread_mode("WebSearch", &json!({"query": "rust"}), cwd, &denied), Mode::Allow);
+        assert_eq!(acp_thread_mode("WebFetch", &json!({"url": "https://example.com"}), cwd, &denied), Mode::Allow);
+        assert!(matches!(acp_thread_mode("Bash", &json!({"command": "ls"}), cwd, &denied), Mode::Deny(_)));
+        assert!(matches!(acp_thread_mode("Write", &json!({"file_path": "/tmp/x"}), cwd, &denied), Mode::Deny(_)));
+        assert!(matches!(
+            acp_thread_mode("Read", &json!({"file_path": "/srv/auth.json"}), cwd, &denied),
+            Mode::Deny(_)
+        ));
+        assert!(matches!(acp_thread_mode("Read", &json!({"file_path": "auth.json"}), cwd, &denied), Mode::Deny(_)));
+        assert!(matches!(
+            acp_thread_mode("Grep", &json!({"SearchPath": "/srv/sub/../signing/key.pem"}), cwd, &denied),
+            Mode::Deny(_)
+        ));
     }
 }

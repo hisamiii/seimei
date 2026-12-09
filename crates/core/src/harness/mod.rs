@@ -1,4 +1,4 @@
-//! A dispatcher session on any harness: what the turn loop reads from it ([`Ev`]) and what it asks of it ([`Harness`]).
+//! An agent session on any harness: what the turn loop reads from it ([`Ev`]) and what it asks of it ([`Harness`]).
 //! The default harness has one implementation, and ACP agents (Codex among them) the other.
 
 pub mod acp;
@@ -9,12 +9,32 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use seimei_proto::{Permission, PermissionRequest};
 use serde_json::{Map, Value};
 
-use crate::dispatcher::Seimei;
 use crate::workers::Agent;
 
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Which kind of session starts: decides prompt delivery, tool scope, hooks, and resume fallback.
+pub enum Role {
+    Dispatcher { name: String, checklist: PathBuf, compact_window: i64 },
+    Worker,
+    Thread,
+}
+
+/// How a turn ended.
+#[derive(Debug, Default)]
+pub struct TurnEnd {
+    /// Some(why) when the turn failed or was cancelled.
+    pub error: Option<String>,
+    /// Another queued mid-turn message starts right away on a non-steerable agent.
+    pub continuing: bool,
+    /// Queued mid-turn messages dropped because the turn failed or was cancelled.
+    pub dropped: usize,
+    /// Final result text carried by the harness's turn-end message, if any.
+    pub result: Option<String>,
+}
 
 /// What the turn loop reads, the same from every harness.
 pub enum Ev {
@@ -32,12 +52,26 @@ pub enum Ev {
         id: String,
         name: String,
         input: Value,
+        /// Display `(name, summary)` when the harness formats the tool line apart from `(name, summarize(&input))`.
+        display: Option<(String, String)>,
         agent: Option<String>,
     },
     Result {
         id: String,
         text: String,
         error: bool,
+    },
+    /// An ACP agent's full plan step list, mirrored onto a shikigami's board task.
+    Plan(Vec<seimei_proto::acp::PlanEntry>),
+    /// A background subagent or shell started inside the harness.
+    TaskStarted {
+        id: String,
+        shell: bool,
+        description: String,
+    },
+    /// A background subagent or shell ended inside the harness.
+    TaskEnded {
+        id: String,
     },
     /// The harness's own input, named for the chat: a background task ending, a peer's message.
     Own(String),
@@ -46,53 +80,71 @@ pub enum Ev {
     /// A turn's token use: the session and its usage per model.
     Usage(String, Option<Value>),
     RateLimit(Value),
-    /// The turn ended; Some(why) when it failed.
-    End(Option<String>),
+    /// The turn ended.
+    End(TurnEnd),
 }
 
-/// What a dispatcher session starts from.
+/// What a harness session asks of seimei: permissions, hooks, in-process MCP, questions, and process registration.
+pub trait Callbacks: seimei_proto::Handler {
+    /// Current permission mode for ACP requests.
+    fn mode(&self) -> String;
+    /// Decide an ACP tool call before raising a card.
+    fn check_acp(&self, tool: &str, _input: &Value, own: &[String]) -> acp::Mode {
+        acp::acp_mode(&self.mode(), tool, own)
+    }
+    /// Called when an ACP call is refused without a card.
+    fn denied_acp(&self, _tool: &str, _why: &str) {}
+    /// Raise a permission card for an ACP call that passed mode checks.
+    fn acp_card(&self, req: PermissionRequest) -> Fut<'_, Permission>;
+    /// Called as soon as the agent subprocess spawns, before session initialization finishes.
+    fn spawned(&self, _pid: u32) {}
+    /// Raise question cards (e.g. Codex requestUserInput); default declines.
+    fn ask(&self, _input: Value) -> Fut<'_, Permission> {
+        Box::pin(async { Permission::Deny { message: String::new(), interrupt: false } })
+    }
+}
+
+/// What a session starts from (dispatcher, shikigami, or side thread).
 pub struct Spec {
-    /// A fixed name, which peers address.
-    pub name: String,
+    pub role: Role,
+    /// Display/log label for stderr warnings (e.g. "dispatcher" or worker name).
+    pub label: String,
     pub cwd: PathBuf,
     pub model: String,
-    /// Set only when config or CLI named a model explicitly; ACP agents use it over their own default.
+    /// Explicit model id for ACP/Codex agents; overrides the agent's default when allowed.
     pub explicit_model: Option<String>,
     /// None leaves it to the harness's own settings.
     pub effort: Option<String>,
     pub mode: String,
-    /// seimei's system prompt, on top of the harness's own.
+    /// seimei's system prompt.
     pub prompt: String,
     pub env: Vec<(String, String)>,
     /// The session to resume, or the id a new one takes.
     pub session: String,
-    /// The id was just made: there is no session to resume.
+    /// True when no session exists to resume yet.
     pub fresh: bool,
     /// The ACP agent to run on; None for the default harness.
     pub agent: Option<Agent>,
-    /// Shared ACP process pool, shared with the shikigami pool.
+    /// Shared ACP process pool, shared across the dispatcher, shikigami and side threads.
     pub acp: Arc<seimei_proto::acp::Pool>,
-    /// The plugins' MCP servers, their config file and the tools allowed without a card.
+    /// The plugins' MCP servers (Streamable HTTP or stdio).
     pub mcp_servers: Map<String, Value>,
     /// The plugins' stdio MCP servers (fallback for ACP agents without HTTP MCP).
     pub mcp_stdio_servers: Map<String, Value>,
-    pub mcp_config_file: PathBuf,
-    /// seimei's own tools as an MCP server, for a harness that cannot serve them in-process.
+    pub mcp_config_file: Option<PathBuf>,
+    /// seimei's own tools as an HTTP MCP server, for a harness that cannot serve them in-process.
     pub own_server: Map<String, Value>,
     /// seimei's own tools as a stdio MCP server (fallback for ACP agents without HTTP MCP).
     pub own_stdio_server: Map<String, Value>,
+    /// Plugin tool prefixes allowed without a card (excluding the built-in server prefix, added by role).
     pub allowed_tools: Vec<String>,
     /// Paths no agent may read or edit.
     pub deny: Vec<String>,
-    /// Where the compaction checklist is written.
-    pub checklist: PathBuf,
-    /// Tokens at which the context compacts.
-    pub compact_window: i64,
     /// seimei's side: permission cards, hooks and its own tools.
-    pub handler: Arc<Seimei>,
+    pub handler: Arc<dyn Callbacks>,
 }
 
-/// A connected dispatcher session.
+/// A connected agent session.
 pub trait Harness: Send {
     /// The agent's process, whose descendants may use the plugins' session token.
     fn pid(&self) -> Option<u32>;
@@ -111,9 +163,25 @@ pub trait Harness: Send {
     /// The tokens of context in use.
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>>;
     fn close(&mut self) -> Fut<'_, ()>;
+    /// Switch the model on a live session.
+    fn set_model(&mut self, _model: &str) -> Fut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Switch the permission mode on a live session.
+    fn set_mode(&mut self, _mode: &str) -> Fut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Apply an effort change while idle (default harness only).
+    fn set_effort(&mut self, _effort: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Drop any messages queued behind a running turn and return how many were dropped.
+    fn clear_queued(&mut self) -> usize {
+        0
+    }
 }
 
-/// Start the dispatcher's session.
+/// Start a session on the configured harness.
 pub async fn connect(spec: Spec) -> Result<Box<dyn Harness>, String> {
     match spec.agent {
         Some(_) => Ok(Box::new(acp::Session::connect(spec).await?)),

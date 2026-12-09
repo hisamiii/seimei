@@ -17,7 +17,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::approvals::Approvals;
 use crate::audit::{Audit, Call};
 use crate::events::EventLog;
-use crate::harness::{self, Ev, Harness, Spec};
+use crate::harness::{self, Callbacks, Ev, Fut, Harness, Role, Spec};
 use crate::paths::expand;
 use crate::tools::Tools;
 use crate::usage::Usage;
@@ -200,7 +200,10 @@ mod tests {
         }
         fn interrupt(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
             self.interrupted += 1;
-            let _ = self.tx.send(super::Ev::End(Some("cancelled".into())));
+            let _ = self.tx.send(super::Ev::End(crate::harness::TurnEnd {
+                error: Some("cancelled".into()),
+                ..crate::harness::TurnEnd::default()
+            }));
             Box::pin(async { Ok(()) })
         }
         fn compact(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
@@ -264,7 +267,11 @@ mod tests {
         let mut t = super::Turns::new(d.clone());
 
         // Offline: a queued message sets busy, and Interrupt drops pending and clears busy.
-        t.offline(super::Cmd::Deliver { text: "queued offline".into(), images: vec![], src: Some(super::Source::User(1)) });
+        t.offline(super::Cmd::Deliver {
+            text: "queued offline".into(),
+            images: vec![],
+            src: Some(super::Source::User(1)),
+        });
         assert!(t.busy && !t.pending.is_empty());
         t.offline(super::Cmd::Interrupt);
         assert!(!t.busy && t.pending.is_empty() && t.inputs.is_empty());
@@ -275,7 +282,9 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         t.set(Some(true), Some(false));
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
-        cmd_tx.send(super::Cmd::Deliver { text: "run".into(), images: vec![], src: Some(super::Source::User(2)) }).unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "run".into(), images: vec![], src: Some(super::Source::User(2)) })
+            .unwrap();
         cmd_tx.send(super::Cmd::Interrupt).unwrap();
         let handle = tokio::spawn(async move {
             let _ = t.session(&mut h, &mut cmd_rx).await;
@@ -884,7 +893,12 @@ impl Dispatcher {
         let session = saved.unwrap_or_else(crate::util::uuid4);
         let plugins = &self.tools.pool.plugins;
         Ok(Spec {
-            name: self.cfg.name.clone(),
+            role: Role::Dispatcher {
+                name: self.cfg.name.clone(),
+                checklist: self.state.join("compact-checklist.md"),
+                compact_window: self.cfg.compact_window,
+            },
+            label: "dispatcher".into(),
             cwd: self.cfg.cwd.clone(),
             model: self.cfg.model.clone(),
             explicit_model: self.cfg.explicit_model.clone(),
@@ -898,13 +912,11 @@ impl Dispatcher {
             acp: self.tools.pool.acp.clone(),
             mcp_servers: plugins.servers("seimei", None, None),
             mcp_stdio_servers: plugins.stdio_servers("seimei", None, None),
-            mcp_config_file: plugins.config_file("seimei"),
+            mcp_config_file: Some(plugins.config_file("seimei")),
             own_server: plugins.own_server("seimei", None),
             own_stdio_server: plugins.own_stdio_server("seimei", None),
             allowed_tools: plugins.allowed(None),
             deny: self.tools.pool.denied(),
-            checklist: self.state.join("compact-checklist.md"),
-            compact_window: self.cfg.compact_window,
             handler,
         })
     }
@@ -999,25 +1011,26 @@ pub struct Seimei {
     calls: Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl Seimei {
-    /// The permission mode it runs in.
-    pub fn mode(&self) -> &str {
-        &self.mode
+impl Callbacks for Seimei {
+    fn mode(&self) -> String {
+        self.mode.clone()
     }
 
-    /// Question cards for AskUserQuestion's input: the answers, as AskUserQuestion's own.
-    pub async fn ask(&self, input: &Value) -> Permission {
-        crate::permissions::ask(&self.approvals, "seimei", input).await.permission
+    fn acp_card(&self, req: PermissionRequest) -> Fut<'_, Permission> {
+        // acp_mode already applied the session's mode; what is left is a card ("default").
+        Box::pin(async move {
+            crate::permissions::can_use(&self.approvals, "seimei", None, &req, &self.mode, "default", None)
+                .await
+                .permission
+        })
     }
 
-    /// A card for a call the mode left open, as for an ACP shikigami: the mode was applied already.
-    pub async fn card(&self, req: &PermissionRequest) -> Permission {
-        crate::permissions::can_use(&self.approvals, "seimei", None, req, &self.mode, "default", None).await.permission
-    }
-
-    /// Its agent's process started: its plugins run under it, so their session token is good from there on.
-    pub fn spawned(&self, pid: u32) {
+    fn spawned(&self, pid: u32) {
         self.tools.pool.plugins.root("seimei", None, Some(pid));
+    }
+
+    fn ask(&self, input: Value) -> Fut<'_, Permission> {
+        Box::pin(async move { crate::permissions::ask(&self.approvals, "seimei", &input).await.permission })
     }
 }
 
@@ -1463,7 +1476,7 @@ impl Turns {
 
     async fn handle(&mut self, ev: Ev) -> After {
         // Anything but more text (or the account's usage) ends the reply that streams.
-        if !matches!(ev, Ev::Text(_) | Ev::Usage(..) | Ev::RateLimit(_)) {
+        if !matches!(ev, Ev::Text(_) | Ev::Usage(..) | Ev::RateLimit(_) | Ev::TaskStarted { .. } | Ev::Plan(_)) {
             self.end_text();
         }
         match ev {
@@ -1488,7 +1501,7 @@ impl Turns {
                 }
                 self.reply(&text)
             }
-            Ev::Tool { id, name, input, agent } => {
+            Ev::Tool { id, name, input, agent, .. } => {
                 let call = Call {
                     who: "seimei",
                     worker: None,
@@ -1512,6 +1525,8 @@ impl Turns {
             Ev::Result { id, text, error } => {
                 self.events.add(json!({"type": "tool_result", "tool_id": id, "error": error, "text": text}));
             }
+            Ev::Plan(_) | Ev::TaskStarted { .. } => {}
+            Ev::TaskEnded { .. } => self.own = Some("a background task ended".into()),
             Ev::Own(what) => self.own = Some(what),
             Ev::Compacted => {
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
@@ -1533,10 +1548,10 @@ impl Turns {
                 let session = self.session.clone();
                 self.rate_limit(&info, &self.d.harness_key(), "seimei", &session)
             }
-            Ev::End(failed) => {
+            Ev::End(end) => {
                 self.d.usage.nudge();
                 self.handed_off();
-                return self.end(failed);
+                return self.end(end.error);
             }
         }
         After::Nothing

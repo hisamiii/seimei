@@ -96,35 +96,6 @@ pub fn split_title(text: &str) -> (Option<String>, String) {
 }
 
 impl Worker {
-    /// A thread's command line: look-up tools, no MCP servers, nothing that asks.
-    pub(super) fn thread_options(&self) -> Options {
-        let r = self.rec();
-        let sid = r.session_id.clone();
-        let (resume, session_id) = if r.started { (Some(sid), None) } else { (None, Some(sid)) };
-        Options {
-            cwd: Some(PathBuf::from(&r.cwd)),
-            model: Some(crate::plan::get().model_id(&r.model)),
-            // Only the allowed tools run; anything else is denied without a card.
-            permission_mode: Some("dontAsk".into()),
-            allowed_tools: THREAD_TOOLS.map(String::from).to_vec(),
-            setting_sources: Some(harness::SETTING_SOURCES.map(String::from).to_vec()),
-            system_prompt: SystemPrompt::Custom(self.prompt()),
-            skills: Some(vec![]),
-            env: harness::worker_env(&crate::plan::get().quick, None),
-            effort: r.effort.clone().filter(|e| !e.is_empty()),
-            extra_args: vec![
-                ("name".into(), Some(format!("side thread {}", r.name))),
-                ("tools".into(), Some(THREAD_TOOLS.join(","))),
-                ("strict-mcp-config".into(), None),
-            ],
-            hooks: harness::hooks(&["done", "style"]),
-            settings: Some(harness::settings(&self.pool().denied(), None)),
-            resume,
-            session_id,
-            ..Options::default()
-        }
-    }
-
     /// A reply as its log shows it: a thread's leading title line goes, and its first title names the thread.
     pub(super) fn titled(&self, text: &str) -> String {
         if !self.is_thread() {
@@ -149,18 +120,7 @@ impl Worker {
 }
 
 impl Session {
-    /// A thread's turn ended: it is idle again, and its answer goes to the user, or to seimei when seimei wrote last.
-    pub(super) fn thread_end(&mut self, msg: &ResultMessage) {
-        let said = split_title(msg.result.as_deref().unwrap_or("")).1.trim().to_string();
-        let text = if said.is_empty() { self.last_text.trim().to_string() } else { said };
-        let stopped = std::mem::take(&mut self.stopping);
-        let error = msg
-            .is_error
-            .then(|| crate::util::turn_error(if text.is_empty() { &msg.subtype } else { &text }, Some(harness::KIND)));
-        self.thread_finish(text, error, stopped);
-    }
-
-    /// Settles a side thread's turn from either the default harness or an ACP agent.
+    /// Settles a side thread's turn from any harness.
     pub(super) fn thread_finish(&mut self, text: String, error: Option<String>, stopped: bool) {
         self.turn_text = false;
         let failed = error.is_some();
@@ -188,49 +148,18 @@ impl Session {
             return;
         }
         self.idle = None;
-        let was_connected = self.client.is_some() || self.acp.is_some();
-        if let Err(e) = self.connect().await {
-            let _ = done.send(Err(e));
-            return;
-        }
-        let text = crate::style::with(text, &crate::style::text(self.pool.state()));
-        if self.acp.is_some() {
-            self.thought.clear();
-            self.last_text.clear();
-            self.message.clear();
-            self.stopping = false;
-            self.stop_due = None;
-            let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text.clone() };
-            let sent = match self.acp.as_ref().expect("a session").prompt_text(&prompt) {
-                Ok(()) => Ok(()),
-                Err(_) if was_connected && !self.turn => {
-                    self.close().await;
-                    if let Err(e) = self.connect().await {
-                        let _ = done.send(Err(e));
-                        return;
-                    }
-                    let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text };
-                    self.acp.as_ref().expect("a session").prompt_text(&prompt)
-                }
-                Err(e) => Err(e),
-            };
-            match sent {
-                Ok(()) => {
-                    self.fresh = false;
-                    self.turn = true;
-                    self.aside = Some(done);
-                }
-                Err(e) => {
-                    let _ = done.send(Err(e.to_string()));
-                    self.go_idle();
-                }
+        let styled = crate::style::with(text, &crate::style::text(self.pool.state()));
+        match self.write_prompt(&styled).await {
+            Ok(()) => {
+                self.stopping = false;
+                self.stop_due = None;
+                self.last_text.clear();
+                self.message.clear();
+                self.turn = true;
+                self.aside = Some(done);
             }
-            return;
-        }
-        match self.client.as_ref().expect("a session").query(&text) {
-            Ok(()) => self.aside = Some(done),
             Err(e) => {
-                let _ = done.send(Err(e.to_string()));
+                let _ = done.send(Err(e));
                 self.go_idle();
             }
         }

@@ -1,5 +1,5 @@
 //! The Claude Code adapter: its config dir and file layout, its CLI's flags, environment and hooks, and its tool names.
-//! Generic code reaches it as `workers::harness`; ACP and Codex agents go through acp_session.rs instead.
+//! Generic code reaches it as `workers::harness`; ACP and Codex agents go through `harness/acp.rs` instead.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

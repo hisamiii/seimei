@@ -1,37 +1,49 @@
-//! The dispatcher's session on Claude Code: its stream-json client, its options, and its messages as [`Ev`]s.
+//! A session on Claude Code: its stream-json client, its options, and its messages as [`Ev`]s.
 
 use std::collections::VecDeque;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
-use seimei_proto::{Client, ContentBlock, Message, Options, SystemPrompt, UserContent};
+use seimei_proto::{Client, ContentBlock, Handler, Message, Options, ResultMessage, SystemPrompt, UserContent};
 use serde_json::{Value, json};
 
-use super::{Ev, Fut, Harness, Spec};
+use super::{Ev, Fut, Harness, Role, Spec, TurnEnd};
 use crate::dispatcher::result_text;
-use crate::workers::harness;
+use crate::util::as_text;
+use crate::workers::{THREAD_TOOLS, harness};
+
+/// The only skills a shikigami sees (the rest only fill its context).
+const WORKER_SKILLS: [&str; 2] = ["code-review", "simplify"];
 
 pub struct Session {
     client: Client,
     session: String,
+    label: String,
     /// The events one message became, handed out one at a time.
     queue: VecDeque<Ev>,
     /// A turn this side started runs.
     turn: bool,
     /// A message cut into the running turn: that turn's end is not the turn's end.
     cut: bool,
+    /// Local /effort commands whose synthetic reply and zero-turn result are not a turn of the task.
+    quiet: u32,
 }
 
 impl Session {
     pub async fn connect(spec: Spec) -> Result<Session, String> {
-        let (handler, session) = (spec.handler.clone(), spec.session.clone());
+        let handler: Arc<dyn Handler> = spec.handler.clone();
+        let (session, label) = (spec.session.clone(), spec.label.clone());
         let client = Client::connect(options(spec), handler).await.map_err(|e| e.to_string())?;
-        Ok(Session { client, session, queue: VecDeque::new(), turn: false, cut: false })
+        Ok(Session { client, session, label, queue: VecDeque::new(), turn: false, cut: false, quiet: 0 })
     }
 
     /// One message as the events the turn loop reads.
     fn read(&mut self, msg: Message) {
         if let Message::Result(r) = &msg {
+            if self.quiet > 0 && local_result(r) {
+                self.quiet -= 1;
+                return;
+            }
             let cut = std::mem::take(&mut self.cut) && r.aborted();
             self.turn = cut;
             if cut {
@@ -44,7 +56,10 @@ impl Session {
             Message::StreamEvent(e) if e.parent_tool_use_id.is_none() => {
                 let ev = &e.event;
                 match ev["type"].as_str().unwrap_or("") {
-                    "message_start" => q.push_back(Ev::Step),
+                    "message_start" => {
+                        self.turn = true;
+                        q.push_back(Ev::Step);
+                    }
                     "content_block_delta" if ev["delta"]["type"] == "text_delta" => {
                         q.push_back(Ev::Text(ev["delta"]["text"].as_str().unwrap_or("").to_string()))
                     }
@@ -54,10 +69,23 @@ impl Session {
             }
             Message::Assistant(a) => {
                 let agent = a.parent_tool_use_id;
+                if agent.is_none() && self.quiet > 0 {
+                    let is_effort = a.message.model == "<synthetic>"
+                        || a.message
+                            .content
+                            .iter()
+                            .any(|b| matches!(b, ContentBlock::Text { text } if effort_set(text)));
+                    if is_effort {
+                        return;
+                    }
+                }
+                if agent.is_none() {
+                    self.turn = true;
+                }
                 for b in a.message.content {
                     match b {
                         ContentBlock::ToolUse { id, name, input } => {
-                            q.push_back(Ev::Tool { id, name, input, agent: agent.clone() })
+                            q.push_back(Ev::Tool { id, name, input, display: None, agent: agent.clone() })
                         }
                         ContentBlock::Text { text } if agent.is_none() && !text.trim().is_empty() => {
                             q.push_back(Ev::Reply(text))
@@ -86,17 +114,32 @@ impl Session {
                     }
                 }
             }
+            Message::System(s) if s.subtype == "task_started" => {
+                let kind = s.data["task_type"].as_str().unwrap_or("");
+                let shell = kind.contains("bash") || kind.contains("shell");
+                let description = s.data["description"].as_str().filter(|d| !d.is_empty()).unwrap_or("a subagent");
+                q.push_back(Ev::TaskStarted {
+                    id: as_text(&s.data["task_id"]),
+                    shell,
+                    description: description.into(),
+                });
+            }
             Message::System(s) if s.subtype == "task_notification" => {
-                q.push_back(Ev::Own("a background task ended".into()))
+                q.push_back(Ev::TaskEnded { id: as_text(&s.data["task_id"]) });
             }
             Message::System(s) if s.subtype == "compact_boundary" => q.push_back(Ev::Compacted),
             Message::Result(r) => {
                 q.push_back(Ev::Usage(r.session_id.clone(), r.model_usage.clone()));
-                let failed = r.is_error.then(|| r.result.filter(|t| !t.is_empty()).unwrap_or(r.subtype));
-                q.push_back(Ev::End(failed));
+                let error = r.is_error.then(|| r.result.clone().filter(|t| !t.is_empty()).unwrap_or(r.subtype));
+                q.push_back(Ev::End(TurnEnd {
+                    error,
+                    continuing: false,
+                    dropped: 0,
+                    result: Some(r.result.unwrap_or_default()),
+                }));
             }
             Message::RateLimit(info) => q.push_back(Ev::RateLimit(info)),
-            Message::Unreadable { error, .. } => eprintln!("seimei: dispatcher: unreadable line: {error}"),
+            Message::Unreadable { error, .. } => eprintln!("seimei: {}: unreadable line: {error}", self.label),
             _ => {}
         }
     }
@@ -128,10 +171,12 @@ impl Harness for Session {
             Value::Array(blocks)
         };
         // A running turn takes the message at once, as the terminal's "send now", not at its next step.
-        let now = std::mem::replace(&mut self.turn, true);
-        self.cut |= now;
+        let now = self.turn;
         let sent = if now { self.client.steer(content) } else { self.client.query_content(content) };
-        sent.map_err(|e| e.to_string())
+        sent.map_err(|e| e.to_string())?;
+        self.turn = true;
+        self.cut |= now;
+        Ok(())
     }
 
     fn recv(&mut self) -> Fut<'_, Option<Ev>> {
@@ -163,6 +208,25 @@ impl Harness for Session {
         })
     }
 
+    fn set_model(&mut self, model: &str) -> Fut<'_, Result<(), String>> {
+        let id = crate::plan::get().model_id(model);
+        Box::pin(async move { self.client.set_model(Some(&id)).await.map_err(|e| e.to_string()) })
+    }
+
+    fn set_mode(&mut self, mode: &str) -> Fut<'_, Result<(), String>> {
+        let mode = mode.to_string();
+        Box::pin(async move { self.client.set_permission_mode(&mode).await.map_err(|e| e.to_string()) })
+    }
+
+    fn set_effort(&mut self, effort: &str) -> Result<(), String> {
+        self.quiet += 1;
+        if let Err(e) = self.client.query(&harness::effort_command(effort)) {
+            self.quiet -= 1;
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
     fn close(&mut self) -> Fut<'_, ()> {
         Box::pin(async move {
             self.client.close().await;
@@ -170,44 +234,84 @@ impl Harness for Session {
     }
 }
 
-/// The CLI's options for the dispatcher.
+/// The CLI's options from a [`Spec`].
 fn options(spec: Spec) -> Options {
-    // The transcript only exists after the first message: until then the session starts fresh under its id.
-    let cwd = spec.cwd.display().to_string();
-    let (resume, session_id) = if harness::transcript(&spec.session, &cwd).is_some() {
-        (Some(spec.session), None)
-    } else {
-        (None, Some(spec.session))
-    };
     let mut env = spec.env;
-    env.extend(harness::dispatcher_env(spec.compact_window));
-    Options {
+    let cwd = spec.cwd.display().to_string();
+    let (resume, session_id) = match &spec.role {
+        // The dispatcher's transcript only exists after the first message: until then start fresh under its id.
+        Role::Dispatcher { .. } if harness::transcript(&spec.session, &cwd).is_none() => (None, Some(spec.session)),
+        Role::Dispatcher { .. } => (Some(spec.session), None),
+        _ if spec.fresh => (None, Some(spec.session)),
+        _ => (Some(spec.session), None),
+    };
+    let mut opts = Options {
         cwd: Some(spec.cwd),
         model: Some(spec.model),
         effort: spec.effort,
-        permission_mode: Some(spec.mode),
-        // Whatever the agent would ask in a terminal becomes a card, which a chat message also settles.
-        can_use_tool: true,
-        // seimei's tools and its plugins carry their own cards; external MCP servers ask like the rest.
-        allowed_tools: [vec!["mcp__seimei".into()], spec.allowed_tools].concat(),
-        include_partial_messages: true,
         setting_sources: Some(harness::SETTING_SOURCES.map(String::from).to_vec()),
-        system_prompt: SystemPrompt::Preset { append: Some(spec.prompt) },
-        env,
-        disallowed_tools: harness::OFF_TOOLS.iter().chain(&harness::DISPATCHER_OFF).map(|t| t.to_string()).collect(),
-        skills: Some(vec![]),
-        sdk_mcp_servers: vec!["seimei".into()],
         mcp_servers: spec.mcp_servers,
-        mcp_config_file: Some(spec.mcp_config_file),
-        hooks: harness::hooks(&["style"]),
-        // Only the dispatcher's compactions get the checklist.
-        settings: Some(crate::recall::settings(&spec.checklist, &spec.deny)),
-        // A fixed name is a fixed address: peers reply to it across restarts.
-        extra_args: vec![("name".into(), Some(spec.name))],
+        mcp_config_file: spec.mcp_config_file,
         resume,
         session_id,
         ..Options::default()
+    };
+    match spec.role {
+        Role::Dispatcher { name, checklist, compact_window } => {
+            env.extend(harness::dispatcher_env(compact_window));
+            opts.permission_mode = Some(spec.mode);
+            opts.can_use_tool = true;
+            opts.allowed_tools = [vec!["mcp__seimei".into()], spec.allowed_tools].concat();
+            opts.include_partial_messages = true;
+            opts.system_prompt = SystemPrompt::Preset { append: Some(spec.prompt) };
+            opts.disallowed_tools =
+                harness::OFF_TOOLS.iter().chain(&harness::DISPATCHER_OFF).map(|t| t.to_string()).collect();
+            opts.skills = Some(vec![]);
+            opts.sdk_mcp_servers = vec!["seimei".into()];
+            opts.hooks = harness::hooks(&["style"]);
+            opts.settings = Some(crate::recall::settings(&checklist, &spec.deny));
+            opts.extra_args = vec![("name".into(), Some(name))];
+        }
+        Role::Worker => {
+            opts.permission_mode = Some(spec.mode);
+            opts.can_use_tool = true;
+            opts.allowed_tools = [vec!["mcp__shikigami".into()], spec.allowed_tools].concat();
+            opts.system_prompt = SystemPrompt::Preset { append: Some(spec.prompt) };
+            opts.disallowed_tools =
+                harness::OFF_TOOLS.iter().chain(&harness::WORKER_OFF).map(|t| t.to_string()).collect();
+            opts.skills = Some(WORKER_SKILLS.map(String::from).to_vec());
+            opts.sdk_mcp_servers = vec!["shikigami".into()];
+            opts.hooks = harness::hooks(&["done", "nudge", "style"]);
+            opts.settings = Some(harness::settings(&spec.deny, None));
+            opts.extra_args = vec![("name".into(), Some(format!("shikigami {}", spec.label)))];
+        }
+        Role::Thread => {
+            // Only the allowed look-up tools run; anything else is denied without a card.
+            opts.permission_mode = Some("dontAsk".into());
+            opts.allowed_tools = THREAD_TOOLS.map(String::from).to_vec();
+            opts.system_prompt = SystemPrompt::Custom(spec.prompt);
+            opts.skills = Some(vec![]);
+            opts.hooks = harness::hooks(&["done", "style"]);
+            opts.settings = Some(harness::settings(&spec.deny, None));
+            opts.extra_args = vec![
+                ("name".into(), Some(format!("side thread {}", spec.label))),
+                ("tools".into(), Some(THREAD_TOOLS.join(","))),
+                ("strict-mcp-config".into(), None),
+            ];
+        }
     }
+    opts.env = env;
+    opts
+}
+
+/// The CLI's answer to /effort: words that may change, and no model turn.
+fn effort_set(text: &str) -> bool {
+    harness::EFFORT_SET.iter().any(|e| text.starts_with(e))
+}
+
+/// The result of a local command, which ran no model turn.
+fn local_result(r: &ResultMessage) -> bool {
+    r.num_turns == 0 || r.result.as_deref().is_some_and(effort_set)
 }
 
 /// What the harness put in a turn by itself, named for the chat's mention of what started it.
@@ -229,7 +333,7 @@ fn own_input(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::own_input;
+    use super::*;
 
     #[test]
     fn the_harness_inputs_are_named() {
@@ -242,5 +346,17 @@ mod tests {
         assert_eq!(own_input(unnamed).as_deref(), Some("a message from uds:/tmp/1.sock"));
         assert_eq!(own_input("[Cross-session delivery notice] held").as_deref(), Some("a delivery notice"));
         assert_eq!(own_input("just text"), None);
+    }
+
+    #[test]
+    fn an_effort_result_is_quiet_whatever_it_says() {
+        let r = |turns: u64, text: &str| {
+            let v = json!({"subtype": "success", "is_error": false, "num_turns": turns, "result": text});
+            local_result(&serde_json::from_value(v).unwrap())
+        };
+        // As the CLI answers /effort high: no model turn.
+        assert!(r(0, "Effort set to high"));
+        assert!(r(1, "Set effort level to high"));
+        assert!(!r(1, "Effort set to high"));
     }
 }
