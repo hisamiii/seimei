@@ -1,11 +1,9 @@
 package com.hisamiowo.seimei
 
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -69,8 +67,6 @@ import kotlin.math.roundToInt
 private const val STALE_SEC = 15.0 * 60.0
 private const val SESSION_LIMIT = 5
 
-private fun <T> expressiveFastSpatial(): SpringSpec<T> = spring(dampingRatio = 0.6f, stiffness = 800f)
-
 /** Accessible warning text on neutral containers in both dark and light themes. */
 @Composable
 private fun warnTextColor(): Color = LocalTokens.current.let { mix(it.warn, it.onWarnContainer, 0.40f) }
@@ -126,7 +122,7 @@ private fun SegmentedItem(
     content: @Composable () -> Unit,
 ) {
     val still = reducedMotion()
-    val spec = if (still) snap<Dp>() else expressiveFastSpatial()
+    val spec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
     val isOpen = index == expandedIndex
     val topTarget = if (index == 0 || isOpen || (expandedIndex >= 0 && index == expandedIndex + 1)) 20.dp else 4.dp
     val bottomTarget = if (index == count - 1 || isOpen || (expandedIndex >= 0 && index == expandedIndex - 1)) 20.dp else 4.dp
@@ -144,7 +140,7 @@ private fun SegmentedItem(
             .padding(top = topGap, bottom = bottomGap)
             .clip(RoundedCornerShape(topStart = topCorner, topEnd = topCorner, bottomEnd = bottomCorner, bottomStart = bottomCorner))
             .background(containerColor)
-            .animateContentSize(if (still) snap() else expressiveFastSpatial()),
+            .animateContentSize(if (still) snap() else ExpressiveMotion.fastSpatial()),
     ) {
         content()
     }
@@ -152,7 +148,7 @@ private fun SegmentedItem(
 
 @Composable
 private fun ExpandChevron(open: Boolean, tint: Color = LocalExtra.current.text3) {
-    val deg by animateFloatAsState(if (open) 180f else 0f, if (reducedMotion()) snap() else expressiveFastSpatial(), label = "chev")
+    val deg by animateFloatAsState(if (open) 180f else 0f, if (reducedMotion()) snap() else ExpressiveMotion.fastSpatial(), label = "chev")
     Icon(Icons.expand, null, Modifier.size(20.dp).rotate(deg), tint = tint)
 }
 
@@ -199,9 +195,10 @@ fun UsageTab(vm: Seimei) {
         QuotaSection(
             hUsage = hUsage,
             loaded = u != null,
+            refreshing = vm.costRefreshing,
             openPoolIdx = openPoolIdx,
             onTogglePool = { idx -> openPoolIdx = if (openPoolIdx == idx) -1 else idx },
-            onRefresh = { vm.refreshCost() },
+            onRefresh = { vm.refreshCost(force = true) },
         )
 
         SessionsSection(
@@ -247,7 +244,7 @@ fun UsageTab(vm: Seimei) {
 @Composable
 private fun HarnessPicker(list: List<Pair<String, String>>, pick: String, onPick: (String) -> Unit) {
     val cs = MaterialTheme.colorScheme
-    val spec = if (reducedMotion()) snap<Dp>() else expressiveFastSpatial()
+    val spec = if (reducedMotion()) snap<Dp>() else ExpressiveMotion.fastSpatial()
     Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         for ((i, h) in list.withIndex()) {
             val on = h.first == pick
@@ -281,7 +278,7 @@ private fun HarnessPicker(list: List<Pair<String, String>>, pick: String, onPick
 @Composable
 private fun ScopeToggle(scope: String, weekLabel: String, onScope: (String) -> Unit) {
     val tk = LocalTokens.current
-    val spec = if (reducedMotion()) snap<Dp>() else expressiveFastSpatial()
+    val spec = if (reducedMotion()) snap<Dp>() else ExpressiveMotion.fastSpatial()
     val items = listOf("day" to "Today", "week" to weekLabel)
     Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         for ((i, item) in items.withIndex()) {
@@ -321,10 +318,12 @@ private fun ScopeToggle(scope: String, weekLabel: String, onScope: (String) -> U
 
 // ---------- 1. Quota ----------
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QuotaSection(
     hUsage: JSONObject?,
     loaded: Boolean,
+    refreshing: Boolean,
     openPoolIdx: Int,
     onTogglePool: (Int) -> Unit,
     onRefresh: () -> Unit,
@@ -342,8 +341,7 @@ private fun QuotaSection(
         if (primaryLabel.isNotEmpty()) {
             Text(
                 primaryLabel,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
+                style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Medium,
                 color = tk.text3,
                 modifier = Modifier.padding(horizontal = 16.dp),
@@ -352,7 +350,7 @@ private fun QuotaSection(
 
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             if (totalItems == 0) {
-                EmptySeg(if (loaded) "No quota readings for this harness yet" else "Loading quota...")
+                EmptySeg(if (loaded) "No quota readings for this harness yet" else "Loading quota…")
             } else {
                 primary.forEachIndexed { idx, w ->
                     val bg = when (w.str("tone")) {
@@ -380,16 +378,14 @@ private fun QuotaSection(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(pool.str("name"), fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = tk.text2)
+                                    Text(pool.str("name"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = tk.text2)
                                     if (!isOpen) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             for (wv in pWindows) {
                                                 Text(
                                                     "${pct(wv.optDouble("utilization", 0.0))} ${wv.str("label").lowercase(Locale.US)}",
-                                                    fontSize = 12.sp,
-                                                    lineHeight = 16.sp,
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                                     color = tk.text3,
-                                                    style = TNUM,
                                                 )
                                             }
                                         }
@@ -421,34 +417,39 @@ private fun QuotaSection(
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (updated > 0.0) {
-                Text(
-                    if (stale) "Updated ${clock(updated)} (stale)" else "Updated ${clock(updated)}",
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    fontWeight = if (stale) FontWeight.Medium else FontWeight.Normal,
-                    color = if (stale) warnTextColor() else tk.text3,
-                    style = TNUM,
-                )
-            } else {
-                Spacer(Modifier.width(1.dp))
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (updated > 0.0) {
+                    Text(
+                        if (stale) "Updated ${clock(updated)} (stale)" else "Updated ${clock(updated)}",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = if (stale) FontWeight.Medium else FontWeight.Normal,
+                        color = if (stale) warnTextColor() else tk.text3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 if (updated > 0.0 && hUsage?.isNull("source") == true) {
-                    Text("From session turns", fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
+                    Text("From session turns", style = MaterialTheme.typography.labelSmall, color = tk.text3)
                 }
-                Box(
-                    Modifier
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .clickable(onClick = onRefresh)
-                        .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("Refresh", fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, color = tk.primary)
-                }
+            }
+            Row(
+                Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .clickable(enabled = !refreshing, onClick = onRefresh)
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (refreshing) Loader(16.dp, contained = false, color = tk.primary)
+                Text(
+                    if (refreshing) "Refreshing…" else "Refresh",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = tk.primary,
+                )
             }
         }
     }
@@ -512,12 +513,13 @@ private fun QuotaCardBody(w: JSONObject, compact: Boolean) {
             trackColor = barTrack,
             strokeCap = StrokeCap.Round,
             gapSize = 4.dp,
-            drawStopIndicator = {},
             modifier = Modifier.fillMaxWidth().height(10.dp),
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(leftFoot, fontSize = 12.sp, lineHeight = 16.sp, color = subFg, style = TNUM)
-            if (rightFoot.isNotEmpty()) Text(rightFoot, fontSize = 12.sp, lineHeight = 16.sp, color = subFg, style = TNUM)
+            Text(leftFoot, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                color = subFg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (rightFoot.isNotEmpty()) Text(rightFoot, Modifier.padding(start = 8.dp),
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = subFg)
         }
     }
 }
@@ -586,7 +588,7 @@ private fun SessionsSection(
         }
 
         if (today == null) {
-            EmptySeg("Adding up...")
+            EmptySeg("Calculating usage…")
             return@Column
         }
         if (rows.isEmpty()) {
@@ -718,7 +720,7 @@ private fun SessionRowContent(vm: Seimei, s: JSONObject, isOpen: Boolean, onTogg
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(cBg)
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -833,9 +835,9 @@ private fun ApiEquivalentSection(
     if (cost == null) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                Text("API-equivalent", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = tk.text2)
+                Text("API-equivalent", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = tk.text2)
             }
-            EmptySeg("Adding up...")
+            EmptySeg("Calculating usage…")
         }
         return
     }
@@ -890,25 +892,28 @@ private fun ApiEquivalentSection(
                             .padding(start = 20.dp, end = 16.dp, top = 18.dp, bottom = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.SpaceBetween) {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(weekLabel, fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
-                                Text(usd(wk.optDouble("usd", 0.0)), fontSize = 36.sp, lineHeight = 44.sp, fontWeight = FontWeight.SemiBold, color = tk.text, style = TNUM)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(weekLabel, style = MaterialTheme.typography.labelMedium, color = tk.text3)
+                                Text(usd(wk.optDouble("usd", 0.0)), style = MaterialTheme.typography.displaySmall.copy(fontFeatureSettings = "tnum"),
+                                    fontWeight = FontWeight.SemiBold, color = tk.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     when {
                                         wkUtil == null -> {
-                                            Text("Volume", fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
-                                            Text("${fmtTok(wk.optLong("total_tokens"))} tok", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.text3, style = TNUM)
+                                            Text("Volume", style = MaterialTheme.typography.labelMedium, color = tk.text3)
+                                            Text("${fmtTok(wk.optLong("total_tokens"))} tok", style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                                                fontWeight = FontWeight.Medium, color = tk.text3)
                                         }
                                         canProj -> {
-                                            Text("At 100%", fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
-                                            Text("~${usd(y.optDouble("at_100_pct"))}", fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold, color = tk.primary, style = TNUM)
+                                            Text("At 100%", style = MaterialTheme.typography.labelMedium, color = tk.text3)
+                                            Text("~${usd(y.optDouble("at_100_pct"))}", style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
+                                                fontWeight = FontWeight.SemiBold, color = tk.primary)
                                         }
                                         else -> {
-                                            Text("Full-week estimate", fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
-                                            Text("After 5% used", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.text3)
+                                            Text("Full-week estimate", style = MaterialTheme.typography.labelMedium, color = tk.text3)
+                                            Text("After 5% used", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = tk.text3)
                                         }
                                     }
                                 }
@@ -917,10 +922,12 @@ private fun ApiEquivalentSection(
                         }
                         HorizontalDivider(color = tk.outline.copy(alpha = 0.22f))
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(footLeft, fontSize = 14.sp, lineHeight = 20.sp, color = tk.text2, style = TNUM, maxLines = 1)
+                            Text(footLeft, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                                color = tk.text2, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (modelSplit.isNotEmpty()) {
                                 Spacer(Modifier.width(12.dp))
-                                Text(modelSplit, fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3, style = TNUM, textAlign = TextAlign.End, modifier = Modifier.weight(1f, fill = false))
+                                Text(modelSplit, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = tk.text3,
+                                    textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -936,11 +943,11 @@ private fun ApiEquivalentSection(
             }
         }
 
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val left = if (hCost.optBoolean("estimated")) "Estimated at published API rates"
-            else "Prices of ${hCost.str("prices_checked").ifEmpty { cost.str("prices_checked") }}"
-            Text(left, fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
-            Text("This server only", fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
+            else "Prices as of ${hCost.str("prices_checked").ifEmpty { cost.str("prices_checked") }}"
+            Text(left, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = tk.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("This server only", style = MaterialTheme.typography.labelMedium, color = tk.text3)
         }
     }
 }
@@ -1158,21 +1165,21 @@ private fun CacheSection(
                         ) {
                             Text(
                                 "${flagged.size} low-cache ${if (flagged.size == 1) "session" else "sessions"}",
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp,
+                                style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = worstColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
                             if (!isOpen) {
                                 Text(
                                     "${flagged[0].str("name")} ${flagged[0].str("cache_pct")}",
-                                    fontSize = 12.sp,
-                                    lineHeight = 16.sp,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                     color = tk.text3,
-                                    style = TNUM,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
                             }
                             ExpandChevron(isOpen)
@@ -1223,7 +1230,7 @@ fun metricFacts(m: JSONObject, brand: String = DEFAULT_BRAND): List<Pair<String,
         by.optInt("user").takeIf { it > 0 }?.let { "$it from you" },
     )
     val rounds = listOfNotNull(
-        if (follow > 0) "${if (follow == 1) "Once" else "$follow times"} (${from.joinToString(", ")})" else "Never",
+        if (follow > 0) "${if (follow == 1) "Once" else "$follow times"} (${from.joinToString(", ")})" else if (asks == 0) "Never" else null,
         asks.takeIf { it > 0 }?.let { "$it ${if (it == 1) "question" else "questions"}" },
     ).joinToString(", ")
     val tokParts = listOfNotNull(

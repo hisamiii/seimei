@@ -34,7 +34,22 @@ class Tokens(m: Map<String, Color>, val tints: List<Color>) {
     val okContainer = this.m.getValue("ok-container"); val onOkContainer = this.m.getValue("on-ok-container")
     val errorContainer = this.m.getValue("error-container"); val onErrorContainer = this.m.getValue("on-error-container")
     val onWarn = this.m.getValue("on-warn")
+    val onError = m["on-error"] ?: onTone(error)
+    val onOk = m["on-ok"] ?: onTone(ok)
 }
+
+private fun srgbLin(c: Float): Double = if (c <= 0.04045f) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+
+/** Contrasting foreground color for a solid semantic fill (error, ok, secondary). */
+fun onTone(c: Color): Color {
+    val lum = 0.2126 * srgbLin(c.red) + 0.7152 * srgbLin(c.green) + 0.0722 * srgbLin(c.blue)
+    return if (lum > 0.179) mix(c, Color.Black, 0.14f) else Color.White
+}
+
+/** Display name from the bundled theme JSON, falling back to a readable label. */
+fun themeDisplayName(ctx: Context, name: String): String =
+    runCatching { themeFile(ctx, name).optString("name").ifEmpty { null } }.getOrNull()
+        ?: name.replace('-', ' ').replaceFirstChar { it.uppercase() }
 
 fun hex(s: String): Color = Color(("FF" + s.removePrefix("#")).toLong(16))
 fun hexOf(c: Color): String = "#%06x".format(c.toArgb() and 0xFFFFFF)

@@ -24,10 +24,10 @@ class KeyGuardTest {
         assertEquals(KeyGuard.entries.size, KeyGuard.entries.map { it.pref }.toSet().size)
     }
 
-    @Test fun onlyAFingerprintKeyTalksOfFingerprints() {
+    @Test fun onlyAFingerprintKeyTalksOfBiometrics() {
         assertEquals("Use fingerprint", KeyGuard.Fingerprint.button)
         assertEquals("Use screen lock", KeyGuard.ScreenLock.button)
-        assertTrue("fingerprint" in KeyGuard.Fingerprint.invalidated)
+        assertTrue("biometrics" in KeyGuard.Fingerprint.invalidated.lowercase())
         for (g in listOf(KeyGuard.ScreenLock, KeyGuard.Open)) {
             assertFalse("fingerprint" in g.button.lowercase())
             assertFalse("fingerprint" in g.invalidated.lowercase())

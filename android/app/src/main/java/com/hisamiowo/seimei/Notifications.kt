@@ -55,7 +55,6 @@ data class Route(val title: String, val text: String, val ok: Boolean)
 private val bell = icon("M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5a2 2 0 0 0 4 0", stroke = 1.8f)
 private val link = icon("M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1", stroke = 1.8f)
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NotificationsSheet(vm: Seimei, done: () -> Unit) {
     val ctx = LocalContext.current
@@ -65,12 +64,8 @@ fun NotificationsSheet(vm: Seimei, done: () -> Unit) {
     var seen by remember { mutableIntStateOf(0) }
     val route = remember(seen) { Delivery.route(ctx, vm.prefs) }
     val apps = remember(seen) { Delivery.pushApps(ctx) }
-    ModalBottomSheet(done, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = cs.surfaceContainer) {
-        Column(Modifier.fillMaxWidth().nestedScroll(remember { sheetBottomScrollGuard() }).verticalScroll(rememberScrollState())
-            .navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Notifications", fontSize = 22.sp)
-            Spacer(Modifier.height(8.dp))
+    Sheet(done, "Notifications") {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(cs.surfaceContainerHigh).padding(16.dp)) {
                 val tone = if (route.ok) x.ok else x.warn
                 Box(Modifier.size(40.dp).clip(CircleShape).background(tone.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
@@ -78,15 +73,15 @@ fun NotificationsSheet(vm: Seimei, done: () -> Unit) {
                 }
                 Spacer(Modifier.width(14.dp))
                 Column {
-                    Text(route.title, fontSize = 16.sp)
-                    if (route.text.isNotEmpty()) Text(route.text, fontSize = 13.sp, color = x.text2)
+                    Text(route.title, style = MaterialTheme.typography.bodyLarge)
+                    if (route.text.isNotEmpty()) Text(route.text, style = MaterialTheme.typography.bodySmall, color = x.text2)
                 }
             }
             Spacer(Modifier.height(4.dp))
             if (apps.isNotEmpty()) {
                 var picking by remember { mutableStateOf(false) }
                 Box {
-                    val more = if (apps.size > 1) " (${apps.size} on this phone)" else ""
+                    val more = if (apps.size > 1) " (${apps.size} on this device)" else ""
                     SheetRow(link, "Push app", Delivery.label(ctx, Delivery.current(ctx)) + more, chevron = apps.size > 1) { picking = apps.size > 1 }
                     DropdownMenu(picking, { picking = false }) {
                         for (a in apps) DropdownMenuItem(text = { Text(Delivery.label(ctx, a)) }, onClick = {
@@ -100,7 +95,7 @@ fun NotificationsSheet(vm: Seimei, done: () -> Unit) {
                 }
             } else if (Delivery.FOSS) {
                 Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Background connection", Modifier.weight(1f), fontSize = 16.sp)
+                    Text("Background connection", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
                     Spacer(Modifier.width(12.dp))
                     Switch(vm.prefs.listen, {
                         vm.prefs.listen = it
@@ -131,7 +126,7 @@ fun NotificationsSheet(vm: Seimei, done: () -> Unit) {
             FilledTonalButton({ vm.testPush() }, Modifier.fillMaxWidth().height(48.dp), enabled = vm.pushTest != "Sending…") {
                 Text("Send a test notification")
             }
-            vm.pushTest?.let { Text(it, Modifier.fillMaxWidth().padding(top = 4.dp), fontSize = 13.sp, color = x.text2, textAlign = TextAlign.Center) }
+            vm.pushTest?.let { Text(it, Modifier.fillMaxWidth().padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = x.text2, textAlign = TextAlign.Center) }
         }
     }
 }
@@ -143,8 +138,8 @@ private fun SheetRow(icon: ImageVector, title: String, sub: String, chevron: Boo
         Icon(icon, null, Modifier.size(22.dp), tint = LocalExtra.current.text2)
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 16.sp)
-            Text(sub, fontSize = 13.sp, color = LocalExtra.current.text2)
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(sub, style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text2)
         }
         if (chevron) Icon(Icons.chev, null, Modifier.size(20.dp), tint = LocalExtra.current.text2)
     }

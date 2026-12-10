@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +32,7 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -50,9 +52,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -146,13 +148,15 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
     fun Ico(v: ImageVector) = Icon(v, null, Modifier.size(22.dp))
 
     @Composable
-    fun Head(label: String, run: () -> Unit) = Row(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp).heightIn(min = 48.dp).clip(RoundedCornerShape(24.dp)).clickable { pick(run) }
+    fun Head(label: String, on: Boolean = false, run: () -> Unit) = Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp).heightIn(min = 48.dp).clip(RoundedCornerShape(24.dp))
+            .background(if (on) cs.primaryContainer else cs.surfaceContainer).clickable { pick(run) }
             .padding(start = 16.dp, end = 12.dp).semantics { heading() },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = x.text2)
-        Icon(Icons.chev, null, Modifier.size(18.dp), tint = x.text3)
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+            color = if (on) cs.onPrimaryContainer else x.text2)
+        Icon(Icons.chev, null, Modifier.size(18.dp), tint = if (on) cs.onPrimaryContainer else x.text3)
     }
 
     @Composable
@@ -169,12 +173,14 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             }
             Item("Search", { Ico(Icons.search) }, on = tab == "search") { vm.show("search") }
             Rule()
-            Head("Side threads") { vm.show("threads") }
+            Head("Side threads", on = tab == "threads") { vm.show("threads") }
             for (t in vm.threads.take(RECENT_THREADS)) {
+                val tid = t.str("id")
                 val u = t.optInt("unread")
                 Item(t.str("name"), { Ico(Icons.thread) },
+                    on = vm.page?.kind == "thread" && vm.page?.id == tid,
                     trail = if (u > 0) ({ Text(if (u > 99) "99+" else "$u", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
-                    vm.openThread(t.str("id"))
+                    vm.openThread(tid)
                 }
             }
             if (vm.threadsArchived > 0) Item("Archived", { Ico(Icons.shelf) }) {
@@ -183,11 +189,12 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                 vm.loadThreads()
             }
             Rule()
-            Head("Agents") { vm.show("agents") }
+            Head("Agents", on = tab == "agents") { vm.show("agents") }
             for (a in recentAgents(vm)) {
                 Item(
                     a.name,
                     { MiniTile(a) },
+                    on = vm.page?.kind == a.kind && vm.page?.id == a.id,
                     sub = if (a.project.isNotEmpty() && a.project != a.name) a.project else "",
                     trail = { Text(if (a.state == "done") whenText(a.since) else short(a.since), style = numStyle, color = x.text3) },
                 ) {
@@ -195,7 +202,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                 }
             }
             Rule()
-            Head("Watches") { vm.show("watches") }
+            Head("Watches", on = tab == "watches") { vm.show("watches") }
             for (w in vm.watches.take(RECENT_WATCHES)) {
                 Item(w.str("title"), { Ico(Icons.watch[w.str("group")] ?: Icons.watch.getValue("ping")) },
                     trail = if (w.str("group") == "time") ({ Text(due(w.optDouble("at")), style = numStyle, color = x.text3) }) else null) { vm.show("watches") }
@@ -272,7 +279,7 @@ fun WatchesTab(vm: Seimei) {
     var menu by remember { mutableStateOf<JSONObject?>(null) }
     val scroll = rememberScrollState()
     LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
-    if (vm.watches.isEmpty()) return Empty("No watches", "Timers and what ${vm.brand} waits for show here")
+    if (vm.watches.isEmpty()) return Empty("No watches", "Timers and active triggers appear here.")
     Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
         for ((g, title) in WATCH_GROUPS) {
             val rows = vm.watches.filter { it.str("group") == g }
@@ -290,8 +297,8 @@ fun WatchesTab(vm: Seimei) {
                 Icon(Icons.trash, null, Modifier.size(22.dp), tint = LocalExtra.current.text2)
                 Spacer(Modifier.width(16.dp))
                 Column {
-                    Text("Remove", fontSize = 16.sp)
-                    Text("${vm.brand} hears that you removed it", fontSize = 13.sp, color = LocalExtra.current.text3)
+                    Text("Remove", style = MaterialTheme.typography.bodyLarge)
+                    Text("${vm.brand} will be notified.", style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
                 }
             }
         }
@@ -353,8 +360,12 @@ fun FilesTab(vm: Seimei) {
     var zoom by remember { mutableStateOf<String?>(null) }
     val list = rememberLazyListState()
     LaunchedEffect(list) { snapshotFlow { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 }.collect { vm.lifted = it } }
-    val items = vm.gallery ?: return
-    if (items.isEmpty()) return Empty("No files yet", "Pictures and files from the chat show here")
+    val items = vm.gallery
+    if (items == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Loader(40.dp) }
+        return
+    }
+    if (items.isEmpty()) return Empty("No files yet", "Images and files shared in chat appear here.")
     val rows = remember(items) {
         buildList {
             for ((dayKey, day) in items.groupBy { dayOf(it.optDouble("t")) }) {
@@ -424,30 +435,71 @@ fun SettingsTab(vm: Seimei) {
     if (secrets) SecretsSheet(vm) { secrets = false }
     var serverConfig by remember { mutableStateOf(false) }
     if (serverConfig) ServerConfigSheet(vm) { serverConfig = false }
+    var confirmLogout by remember { mutableStateOf(false) }
     val x = LocalTokens.current
     val cs = MaterialTheme.colorScheme
-    val rows = buildList<Triple<String, ImageVector, () -> Unit>> {
-        val r = vm.release
-        add(Triple(if (r != null) "Update to ${r.version}" else "About ${vm.brand}", Icons.info) { vm.about = true; vm.checkUpdate() })
-        if (Delivery.available) add(Triple("Notifications", Icons.bell) { vm.pushTest = null; notifications = true })
-        add(Triple("Theme", Icons.palette) { themes = true })
-        add(Triple("Server config", Icons.server) { serverConfig = true })
-        add(Triple("Activity log", Icons.shield) { audit = true })
-        add(Triple("Secrets", Icons.key) { secrets = true })
-        add(Triple("Log out", Icons.logout) { vm.logOut() })
-    }
-    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 24.dp)) {
-        for ((i, row) in rows.withIndex()) {
-            val (label, icon, run) = row
-            val update = i == 0 && vm.release != null
-            Row(Modifier.fillMaxWidth().padding(bottom = 2.dp).heightIn(min = 56.dp).clip(segment(i, rows.size)).background(cs.surfaceContainer)
-                .clickable(onClick = run).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(icon, null, Modifier.size(22.dp), tint = if (update) cs.primary else x.text3)
-                Spacer(Modifier.width(16.dp))
-                Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = if (update) cs.primary else x.text)
-                if (update) Text("Update available", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, color = cs.primary)
+    data class SettingItem(val label: String, val icon: ImageVector, val badge: String? = null, val danger: Boolean = false, val run: () -> Unit)
+    val r = vm.release
+    val sections = listOf(
+        "Appearance" to listOf(
+            SettingItem("Theme", Icons.palette) { themes = true },
+        ),
+        "Server" to listOf(
+            SettingItem("Server config", Icons.server) { serverConfig = true },
+            SettingItem("Activity log", Icons.shield) { audit = true },
+        ),
+        "Device" to buildList {
+            if (Delivery.available) add(SettingItem("Notifications", Icons.bell) { vm.pushTest = null; notifications = true })
+            add(SettingItem(if (r != null) "Update to ${r.version}" else "About ${vm.brand}", Icons.info, badge = if (r != null) "Update available" else null) {
+                vm.about = true; vm.checkUpdate()
+            })
+        },
+        "Security" to listOf(
+            SettingItem("Secrets", Icons.key) { secrets = true },
+        ),
+    )
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
+        for ((title, rows) in sections) {
+            GroupTitle(title, x.text3)
+            for ((i, row) in rows.withIndex()) {
+                val accent = row.badge != null
+                Row(Modifier.fillMaxWidth().padding(bottom = 2.dp).heightIn(min = 56.dp).clip(segment(i, rows.size)).background(cs.surfaceContainer)
+                    .clickable(onClick = row.run).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(row.icon, null, Modifier.size(22.dp), tint = if (accent) cs.primary else x.text3)
+                    Spacer(Modifier.width(16.dp))
+                    Text(row.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = if (accent) cs.primary else x.text)
+                    if (row.badge != null) {
+                        Text(row.badge, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, color = cs.primary)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Icon(Icons.chev, null, Modifier.size(18.dp), tint = x.text3)
+                }
             }
         }
+        Spacer(Modifier.height(20.dp))
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(20.dp)).background(cs.surfaceContainer)
+                .clickable { confirmLogout = true }.padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.logout, null, Modifier.size(22.dp), tint = cs.error)
+            Spacer(Modifier.width(16.dp))
+            Text("Log out", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = cs.error)
+        }
+    }
+    if (confirmLogout) {
+        AlertDialog(
+            onDismissRequest = { confirmLogout = false },
+            title = { Text("Log out?") },
+            text = { Text("Locks this session on this device. You can sign back in with your device key or password.") },
+            confirmButton = {
+                TextButton({
+                    confirmLogout = false
+                    vm.logOut()
+                }) { Text("Log out", color = cs.error) }
+            },
+            dismissButton = { TextButton({ confirmLogout = false }) { Text("Cancel") } },
+        )
     }
 }
 
@@ -455,7 +507,7 @@ fun SettingsTab(vm: Seimei) {
 
 /** Where the drawer is: 0 shut, 1 open, in between while it follows a finger or settles. */
 @Stable
-class SideDrawer(private val scope: CoroutineScope) {
+class SideDrawer(private val scope: CoroutineScope, private val spec: AnimationSpec<Float>) {
     var progress by mutableFloatStateOf(0f)
         private set
     /** Open, or on its way there. */
@@ -473,7 +525,7 @@ class SideDrawer(private val scope: CoroutineScope) {
         isOpen = open
         settling?.cancel()
         settling = scope.launch {
-            animate(progress, if (open) 1f else 0f, velocity, spring(dampingRatio = 1f, stiffness = Spring.StiffnessMediumLow)) { v, _ -> progress = v }
+            animate(progress, if (open) 1f else 0f, velocity, spec) { v, _ -> progress = v }
         }
     }
 
@@ -493,7 +545,8 @@ class SideDrawer(private val scope: CoroutineScope) {
 @Composable
 fun rememberSideDrawer(): SideDrawer {
     val scope = rememberCoroutineScope()
-    return remember { SideDrawer(scope) }
+    val spec = if (reducedMotion()) snap<Float>() else ExpressiveMotion.defaultSpatial()
+    return remember(spec) { SideDrawer(scope, spec) }
 }
 
 internal class Taker(val takes: (rightward: Boolean) -> Boolean) {
@@ -536,7 +589,7 @@ fun SwipeDrawer(state: SideDrawer, sheet: @Composable () -> Unit, content: @Comp
                 val scrim = DrawerDefaults.scrimColor
                 Box(Modifier.fillMaxSize().graphicsLayer { alpha = state.progress }.background(scrim)
                     .pointerInput(state) { detectTapGestures { state.close() } }
-                    .semantics { contentDescription = "Close the menu"; onClick { state.close(); true } })
+                    .semantics { contentDescription = "Close menu"; onClick { state.close(); true } })
                 Box(Modifier.width(width).fillMaxHeight().graphicsLayer { translationX = (state.progress - 1f) * px }
                     .semantics { paneTitle = "Menu" }) { sheet() }
             }

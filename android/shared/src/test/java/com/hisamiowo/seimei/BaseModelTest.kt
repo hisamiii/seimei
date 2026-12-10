@@ -31,8 +31,8 @@ class BaseModelTest {
 
     @Test fun errorOfExtractsServerMessageOrFallsBack() {
         assertEquals("bad token", errorOf(HttpError(401, """{"error":"bad token"}""")))
-        assertEquals("The server said no (502)", errorOf(HttpError(502, "gateway")))
-        assertEquals("The server didn't answer", errorOf(IOException("timeout")))
+        assertEquals("Request failed (HTTP 502).", errorOf(HttpError(502, "gateway")))
+        assertEquals("Can't reach server.", errorOf(IOException("timeout")))
     }
 
     @Test fun pageRepairsOutOfOrderWorkerEvents() {

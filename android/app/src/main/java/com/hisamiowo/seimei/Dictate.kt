@@ -243,7 +243,7 @@ private fun RecordingRow(d: Dictation) {
     val cs = MaterialTheme.colorScheme
     val x = LocalTokens.current
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(d::drop, Modifier.size(48.dp)) { Icon(Icons.close, "Drop the recording", Modifier.size(18.dp), tint = x.text3) }
+        IconButton(d::drop, Modifier.size(48.dp)) { Icon(Icons.close, "Discard recording", Modifier.size(18.dp), tint = x.text3) }
         Canvas(Modifier.weight(1f).height(32.dp)) {
             val ls = d.levels
             if (ls.isEmpty()) return@Canvas

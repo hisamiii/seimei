@@ -65,7 +65,7 @@ fun SearchTab(vm: Seimei) {
             TextField(vm.searchQuery, { vm.searchQuery = it }, Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp), singleLine = true,
                 placeholder = { Text("Search") },
                 leadingIcon = { Icon(Icons.search, null, Modifier.size(20.dp)) },
-                trailingIcon = { if (vm.searchQuery.isNotEmpty()) IconButton({ vm.searchQuery = "" }) { Icon(Icons.close, "Clear the search", Modifier.size(18.dp)) } },
+                trailingIcon = { if (vm.searchQuery.isNotEmpty()) IconButton({ vm.searchQuery = "" }) { Icon(Icons.close, "Clear search", Modifier.size(18.dp)) } },
                 shape = RoundedCornerShape(24.dp), colors = fieldColors())
         }
         for ((day, hits) in days) {
@@ -78,11 +78,16 @@ fun SearchTab(vm: Seimei) {
             }
         }
         if (vm.searchHits.isEmpty()) item("none") {
-            val first = vm.searched.isEmpty()
+            val pending = vm.searching || vm.searchQuery.trim() != vm.searched
+            val first = vm.searched.isEmpty() && vm.searchQuery.trim().isEmpty()
             Column(Modifier.fillMaxWidth().padding(start = 32.dp, end = 32.dp, top = 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(if (first) "Search your history" else "No matches", fontWeight = FontWeight.Medium, fontSize = 16.sp)
-                Text(if (first) "What you, ${vm.brand}, the side threads and the shikigami said" else "Every word has to be in the message",
-                    Modifier.padding(top = 6.dp), fontSize = 14.sp, color = x.text3, textAlign = TextAlign.Center)
+                if (pending) {
+                    Loader(36.dp, contained = false)
+                } else {
+                    Text(if (first) "Search your history" else "No matches", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                    Text(if (first) "Search messages, side threads, and agents" else "All search terms must appear in the same message.",
+                        Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium, color = x.text3, textAlign = TextAlign.Center)
+                }
             }
         }
     }
@@ -105,19 +110,21 @@ private fun HitRow(h: JSONObject, i: Int, n: Int, brand: String, onClick: () -> 
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (where == "chat") brand else h.str("name"), Modifier.weight(1f, fill = false), fontSize = 16.sp, lineHeight = 24.sp,
-                    fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val tag = when (where) {
-                    "thread" -> "Side thread"
-                    "worker" -> "Shikigami"
-                    else -> if (h.str("lane") == "t") "Trajectory" else ""
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (where == "chat") brand else h.str("name"), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val tag = when (where) {
+                        "thread" -> "Side thread"
+                        "worker" -> "Shikigami"
+                        else -> if (h.str("lane") == "t") "Trajectory" else ""
+                    }
+                    if (tag.isNotEmpty()) Text(tag, Modifier.padding(start = 8.dp).clip(CircleShape).background(cs.surfaceContainerHigh)
+                        .padding(horizontal = 7.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall, color = x.text2)
                 }
-                if (tag.isNotEmpty()) Text(tag, Modifier.padding(start = 8.dp).clip(CircleShape).background(cs.surfaceContainerHigh)
-                    .padding(horizontal = 7.dp, vertical = 1.dp), fontSize = 11.sp, color = x.text2)
-                Spacer(Modifier.weight(1f))
-                Text(clock(h.optDouble("t")), Modifier.padding(start = 8.dp), fontSize = 12.sp, color = x.text3)
+                Text(clock(h.optDouble("t")), Modifier.padding(start = 8.dp),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = x.text3)
             }
-            Text(snippet(h, cs.primary, cs.onSurface, x.text2), fontSize = 14.sp, lineHeight = 20.sp, color = x.text3, maxLines = 3,
+            Text(snippet(h, cs.primary, cs.onSurface, x.text2), style = MaterialTheme.typography.bodyMedium, color = x.text3, maxLines = 3,
                 overflow = TextOverflow.Ellipsis)
         }
     }

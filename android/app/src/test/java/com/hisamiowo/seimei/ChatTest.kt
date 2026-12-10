@@ -439,7 +439,7 @@ class MarkdownTest {
     @Test fun pluginToolsPhraseLikeBefore() {
         // #61: the built-in plugins' tools have their own servers; old events keep the old names.
         assertEquals(phrase("mcp__seimei__browser_tabs", 1), phrase("mcp__browser__browser_tabs", 1))
-        assertEquals("used screenshot", phrase("mcp__desktop__screenshot", 1))
+        assertEquals("took a screenshot", phrase("mcp__desktop__screenshot", 1))
         assertEquals("used watch add", phrase("mcp__watch__watch_add", 1))
         assertEquals("used x tool", phrase("mcp__mytool__x_tool", 1))
         assertEquals("checked the shikigami", phrase("mcp__seimei__workers", 1))

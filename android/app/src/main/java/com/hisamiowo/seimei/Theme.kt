@@ -28,6 +28,7 @@ fun materialTokens(ctx: Context, cs: ColorScheme, dark: Boolean): Tokens {
         "warn-container" to box(warn), "on-warn-container" to on(warn), "ok-container" to box(ok), "on-ok-container" to on(ok),
         "error-container" to cs.errorContainer, "on-error-container" to cs.onErrorContainer,
         "on-warn" to if (dark) mix(warn, Color.Black, .22f) else Color.White,
+        "on-error" to cs.onError,
     )
     val t = side.getJSONArray("tints")
     return Tokens(m, List(t.length()) { hex(t.getString(it)) })
@@ -41,12 +42,13 @@ fun appAvailableThemes(custom: JSONObject?): List<String> =
 
 /** True-black OLED surfaces in dark mode (and pure white in light) paired with [base]'s accent and status colors. */
 fun oledTokens(base: Tokens, dark: Boolean): Tokens {
-    val surface = if (dark) Color.Black else Color.White
+    val lowest = if (dark) Color.Black else Color.White
+    val surface = if (dark) Color(0xFF08080C) else Color(0xFFFAFAFC)
     val m = if (dark) mapOf(
-        "surface" to surface, "surface-low" to surface, "surface-lowest" to Color(0xFF0D0D12),
-        "container" to Color(0xFF14141A), "container-high" to Color(0xFF1D1D25), "container-highest" to Color(0xFF272732),
+        "surface" to surface, "surface-low" to Color(0xFF050508), "surface-lowest" to lowest,
+        "container" to Color(0xFF121218), "container-high" to Color(0xFF1B1B24), "container-highest" to Color(0xFF262632),
         "primary" to base.primary, "on-primary" to base.onPrimary,
-        "primary-container" to mix(base.primaryContainer, surface, .75f), "on-primary-container" to base.onPrimaryContainer,
+        "primary-container" to mix(base.primaryContainer, lowest, .75f), "on-primary-container" to base.onPrimaryContainer,
         "inverse-primary" to base.inversePrimary, "tint" to mix(base.primary, surface, .08f),
         "tonal" to Color(0xFF20202B), "on-tonal" to Color(0xFFE4E6F5),
         "ok" to base.ok, "warn" to base.warn, "error" to base.error,
@@ -54,10 +56,10 @@ fun oledTokens(base: Tokens, dark: Boolean): Tokens {
         "warn-container" to mix(base.warn, surface, .18f), "on-warn-container" to base.onWarnContainer,
         "ok-container" to mix(base.ok, surface, .18f), "on-ok-container" to base.onOkContainer,
         "error-container" to mix(base.error, surface, .20f), "on-error-container" to base.onErrorContainer,
-        "on-warn" to base.onWarn,
+        "on-warn" to base.onWarn, "on-error" to base.onError, "on-ok" to base.onOk,
     ) else mapOf(
-        "surface" to surface, "surface-low" to Color(0xFFF6F6FA), "surface-lowest" to Color(0xFFEEEEF4),
-        "container" to Color(0xFFF2F2F7), "container-high" to Color(0xFFE8E8F0), "container-highest" to Color(0xFFDCDCE6),
+        "surface" to surface, "surface-low" to Color(0xFFF4F4F8), "surface-lowest" to lowest,
+        "container" to Color(0xFFEEEEF4), "container-high" to Color(0xFFE6E6EE), "container-highest" to Color(0xFFDCDCE6),
         "primary" to base.primary, "on-primary" to base.onPrimary,
         "primary-container" to base.primaryContainer, "on-primary-container" to base.onPrimaryContainer,
         "inverse-primary" to base.inversePrimary, "tint" to mix(base.primary, surface, .07f),
@@ -67,7 +69,7 @@ fun oledTokens(base: Tokens, dark: Boolean): Tokens {
         "warn-container" to base.warnContainer, "on-warn-container" to base.onWarnContainer,
         "ok-container" to base.okContainer, "on-ok-container" to base.onOkContainer,
         "error-container" to base.errorContainer, "on-error-container" to base.onErrorContainer,
-        "on-warn" to base.onWarn,
+        "on-warn" to base.onWarn, "on-error" to base.onError, "on-ok" to base.onOk,
     )
     return Tokens(m, base.tints)
 }
@@ -100,17 +102,18 @@ fun wallpaperSeed(ctx: Context): String? =
 
 fun schemeOf(t: Tokens, dark: Boolean): ColorScheme {
     val base = if (dark) darkColorScheme() else lightColorScheme()
+    val secondary = mix(t.primary, t.text2, 0.45f)
     return base.copy(
         primary = t.primary, onPrimary = t.onPrimary, primaryContainer = t.primaryContainer, onPrimaryContainer = t.onPrimaryContainer,
         inversePrimary = t.inversePrimary,
-        secondary = t.primary, onSecondary = t.onPrimary, secondaryContainer = t.tonal, onSecondaryContainer = t.onTonal,
+        secondary = secondary, onSecondary = onTone(secondary), secondaryContainer = t.tonal, onSecondaryContainer = t.onTonal,
         tertiary = t.warn, onTertiary = t.onWarn,
-        background = t.surface, onBackground = t.text, surface = t.surface, onSurface = t.text, onSurfaceVariant = t.text3,
+        background = t.surface, onBackground = t.text, surface = t.surface, onSurface = t.text, onSurfaceVariant = t.text2,
         surfaceVariant = t.containerHigh,
         surfaceContainerLowest = t.surfaceLowest, surfaceContainerLow = t.surfaceLow, surfaceContainer = t.container,
         surfaceContainerHigh = t.containerHigh, surfaceContainerHighest = t.containerHighest,
         inverseSurface = t.text, inverseOnSurface = t.surface,
         outline = t.outline, outlineVariant = t.containerHighest,
-        error = t.error, errorContainer = t.errorContainer, onErrorContainer = t.onErrorContainer,
+        error = t.error, onError = t.onError, errorContainer = t.errorContainer, onErrorContainer = t.onErrorContainer,
     )
 }

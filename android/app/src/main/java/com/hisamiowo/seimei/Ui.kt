@@ -12,9 +12,8 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.draw.alpha
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutLinearInEasing
-import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.slideOutHorizontally
@@ -126,7 +125,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.material3.ButtonDefaults
@@ -173,6 +171,15 @@ val TNUM: TextStyle
 @Composable
 fun isDark(mode: String) = when (mode) { "dark" -> true; "light" -> false; else -> androidx.compose.foundation.isSystemInDarkTheme() }
 
+/** Material 3 Expressive spring physics shared across transitions, drawers, sheets, and shape morphs. */
+object ExpressiveMotion {
+    fun <T> fastSpatial(): FiniteAnimationSpec<T> = spring(dampingRatio = 0.6f, stiffness = 800f)
+    fun <T> defaultSpatial(): FiniteAnimationSpec<T> = spring(dampingRatio = 0.8f, stiffness = 380f)
+    fun <T> slowSpatial(): FiniteAnimationSpec<T> = spring(dampingRatio = 0.8f, stiffness = 200f)
+    fun <T> fastEffects(): FiniteAnimationSpec<T> = spring(dampingRatio = 1f, stiffness = 3800f)
+    fun <T> defaultEffects(): FiniteAnimationSpec<T> = spring(dampingRatio = 1f, stiffness = 1600f)
+}
+
 @Composable
 fun SeimeiTheme(theme: String, mode: String, accent: String?, custom: org.json.JSONObject? = null, content: @Composable () -> Unit) {
     val ctx = LocalContext.current
@@ -194,11 +201,12 @@ fun ConnectedButtonGroup(
 ) {
     val cs = MaterialTheme.colorScheme
     val still = reducedMotion()
+    val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
     Row(modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         for ((i, opt) in options.withIndex()) {
             val (value, label) = opt
             val on = value == selected
-            val inner by animateDpAsState(if (on) 24.dp else 8.dp, if (still) snap() else spring(), label = "corner")
+            val inner by animateDpAsState(if (on) 24.dp else 8.dp, cornerSpec, label = "corner")
             val start = if (i == 0) 24.dp else inner
             val end = if (i == options.lastIndex) 24.dp else inner
             Box(
@@ -308,7 +316,7 @@ fun Glyph(size: Dp) {
 @Composable
 fun Mark(size: Int = 72) {
     Box(
-        Modifier.size(size.dp).clip(RoundedCornerShape((size * 0.28f).dp)).background(MaterialTheme.colorScheme.primaryContainer),
+        Modifier.size(size.dp).clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.primaryContainer),
         contentAlignment = Alignment.Center,
     ) {
         Glyph((size * 0.6f).dp)
@@ -327,7 +335,7 @@ fun FirstRun(title: String, line: String, content: @Composable ColumnScope.() ->
         Spacer(Modifier.height(20.dp))
         Text(title, style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(8.dp))
-        Text(line, color = LocalExtra.current.text3, textAlign = TextAlign.Center, fontSize = 14.sp)
+        Text(line, color = LocalExtra.current.text3, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
         Spacer(Modifier.height(28.dp))
         content()
         Spacer(Modifier.height(24.dp))
@@ -347,7 +355,7 @@ fun BusyLabel(text: String, busy: Boolean, fontSize: TextUnit = TextUnit.Unspeci
 @Composable
 fun ServerScreen(vm: Seimei) {
     var typed by remember { mutableStateOf(vm.lastServer.removePrefix("https://")) }
-    FirstRun("Server address", "The ${vm.brand} page shows it under Phone app") {
+    FirstRun("Server address", "Find this in web settings under Phone app.") {
         OutlinedTextField(
             typed,
             { typed = it.trim(); vm.serverError = null },
@@ -376,9 +384,9 @@ fun PairScreen(vm: Seimei, activity: Activity) {
     var password by remember { mutableStateOf("") }
     var withPassword by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf(Build.MODEL ?: "phone") }
-    val line = if (withPassword) "The password isn't stored"
-        else "On the ${vm.brand} page: Settings, Phone app, Pair a phone"
-    FirstRun("Pair this phone", line) {
+    val line = if (withPassword) "Your password is never saved on this device."
+        else "In web settings: Phone app, then Pair a device."
+    FirstRun("Pair this device", line) {
         ServerChip(vm)
         Spacer(Modifier.height(20.dp))
         if (withPassword) {
@@ -405,10 +413,10 @@ fun PairScreen(vm: Seimei, activity: Activity) {
             )
         }
         Spacer(Modifier.height(12.dp))
-        OutlinedTextField(name, { name = it.take(60) }, label = { Text("Name for this phone") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(name, { name = it.take(60) }, label = { Text("Device name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         vm.authError?.let {
             Spacer(Modifier.height(16.dp))
-            Text(it, color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center, fontSize = 14.sp)
+            Text(it, color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
         }
         Spacer(Modifier.height(24.dp))
         Button(
@@ -420,7 +428,7 @@ fun PairScreen(vm: Seimei, activity: Activity) {
             withPassword = !withPassword
             password = ""
             vm.authError = null
-        }) { Text(if (withPassword) "Use a code instead" else "Use the password instead") }
+        }) { Text(if (withPassword) "Use code" else "Use password") }
     }
 }
 
@@ -477,14 +485,14 @@ fun LockScreen(vm: Seimei, activity: Activity) {
         Button({ vm.unlock(activity) }, enabled = !vm.authBusy, modifier = Modifier.fillMaxWidth().height(56.dp), shape = CircleShape) {
             Icon(if (guard == KeyGuard.Fingerprint) Icons.fingerprint else Icons.lock, null, Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
-            Text(guard.button, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(guard.button, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         }
-        Text("or", fontSize = 12.sp, lineHeight = 16.sp, color = x.text3)
+        Text("or", style = MaterialTheme.typography.labelMedium, color = x.text3)
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             BasicTextField(
                 password, { password = it; vm.authError = null },
                 singleLine = true,
-                textStyle = TextStyle(fontSize = 16.sp, color = x.text),
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = x.text),
                 cursorBrush = SolidColor(cs.primary),
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Go),
@@ -492,16 +500,16 @@ fun LockScreen(vm: Seimei, activity: Activity) {
                 modifier = Modifier.fillMaxWidth().height(56.dp).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer()
                     .semantics { contentDescription = "Password" },
                 decorationBox = { field ->
-                    Box(Modifier.clip(RoundedCornerShape(18.dp)).background(cs.surfaceContainerHigh).padding(horizontal = 20.dp),
+                    Box(Modifier.clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainerHigh).padding(horizontal = 20.dp),
                         contentAlignment = Alignment.CenterStart) {
-                        if (password.isEmpty()) Text("Password", fontSize = 16.sp, color = x.text3)
+                        if (password.isEmpty()) Text("Password", style = MaterialTheme.typography.bodyLarge, color = x.text3)
                         field()
                     }
                 },
             )
             Button(login, enabled = !vm.authBusy, modifier = Modifier.fillMaxWidth().height(56.dp), shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(containerColor = x.tonal, contentColor = x.onTonal)) {
-                Text("Log in", fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                Text("Log in", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
             }
         }
         vm.authError?.let { Text(it, color = cs.error, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium) }
@@ -614,10 +622,10 @@ fun AppScreen(vm: Seimei) {
         // The page sheet: surface-low under the header, 28 corners on top
         androidx.compose.runtime.CompositionLocalProvider(LocalTabVisible provides (vm.page == null)) {
         Box(Modifier.weight(1f).clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)) {
-            // Top level between nav destinations: the old one fades out, then the new one fades in
+            // Top level between nav destinations: expressive effects fade.
             AnimatedContent(vm.tab, transitionSpec = {
                 if (still) EnterTransition.None togetherWith ExitTransition.None
-                else fadeIn(tween(200, delayMillis = 100, easing = LinearOutSlowInEasing)) togetherWith fadeOut(tween(100, easing = FastOutLinearInEasing))
+                else fadeIn(ExpressiveMotion.defaultEffects()) togetherWith fadeOut(ExpressiveMotion.fastEffects())
             }, label = "tab") { tab ->
                 when (tab) {
                     "chat" -> Lanes(vm, still)
@@ -632,31 +640,31 @@ fun AppScreen(vm: Seimei) {
             }
         }
         }
-        // The bottom container: the chat's composer on surface-container, 24 corners on top (the sheet shows in its corners)
+        // The bottom container: the chat's composer on surface-container, 28 corners on top (optically wraps inner pill).
         // A voice call's bar takes the composer's place, and stays on every tab while the call runs.
         val call = CallService.call
         val composing = vm.tab == "chat" && vm.lane != "k" || call != null
         Column(Modifier.onSizeChanged { vm.barPx = it.height }.background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .then(if (composing) Modifier.clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(MaterialTheme.colorScheme.surfaceContainer) else Modifier)) {
+            .then(if (composing) Modifier.clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(MaterialTheme.colorScheme.surfaceContainer) else Modifier)) {
             if (call != null) CallBar(vm, call)
             else if (composing) Composer(vm)
             if (!WindowInsets.isImeVisible) Spacer(Modifier.navigationBarsPadding())
         }
     }
-    // Forward and backward: a page comes in from the right and goes back out to it.
-    // Predictive back has already taken the page away when it commits, so that exit only finishes it.
+    // Forward and backward: a page comes in from the right and goes back out to it on expressive motion specs.
     AnimatedContent(vm.page, transitionSpec = {
         if (still) fadeIn(tween(150)) togetherWith fadeOut(tween(150))
-        else if (targetState != null) (slideInHorizontally(tween(300, easing = EMPHASIZED_DECEL)) { it / 8 } + fadeIn(tween(300))) togetherWith
-            fadeOut(tween(90))
-        else EnterTransition.None togetherWith (slideOutHorizontally(tween(200, easing = EMPHASIZED_ACCEL)) { it / 8 } + fadeOut(tween(200)))
+        else if (targetState != null) (slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it / 8 } + fadeIn(ExpressiveMotion.defaultEffects())) togetherWith
+            fadeOut(ExpressiveMotion.fastEffects())
+        else EnterTransition.None togetherWith (slideOutHorizontally(ExpressiveMotion.fastSpatial()) { it / 8 } + fadeOut(ExpressiveMotion.fastEffects()))
     }, contentKey = { it?.let { p -> p.kind + p.id } }, label = "page") { p -> if (p != null) AgentPage(vm, p) }
     // The one polite live region TalkBack reads: a card that arrives, a reply, a card that settles
     Text(vm.said, Modifier.size(1.dp).alpha(0f).semantics { liveRegion = LiveRegionMode.Polite })
-    // Above whatever holds the bottom edge, measured: never over the field (44 over a composer, 32 over the bar)
-    val composer = vm.page != null || (vm.tab == "chat" && vm.lane != "k") || CallService.call != null
-    val above = with(LocalDensity.current) { (if (vm.page != null) vm.pageBarPx else vm.barPx).toDp() } + if (composer) 44.dp else 32.dp
-    SnackbarHost(snacks, Modifier.align(Alignment.BottomCenter).then(if (vm.page != null) Modifier.navigationBarsPadding() else Modifier)
+    // Above whatever holds the bottom edge without double-applying nav bar insets.
+    val barDp = with(LocalDensity.current) { (if (vm.page != null) vm.pageBarPx else vm.barPx).toDp() }
+    val above = barDp + 12.dp
+    SnackbarHost(snacks, Modifier.align(Alignment.BottomCenter)
+        .then(if (vm.page != null && !ime) Modifier.navigationBarsPadding() else Modifier)
         .imePadding().padding(bottom = above)) { d ->
         // The web's snackbar: as wide as its text, 344 at the least, 8 corners, the action at 14 semibold
         val cs = MaterialTheme.colorScheme
@@ -691,7 +699,7 @@ fun AppScreen(vm: Seimei) {
     vm.openArtifact?.let { ArtifactSheet(vm, it) { vm.openArtifact = null } }
 }
 
-/** Chat, Trajectory and Tasks: Lateral, the incoming lane slides in from the side of its tab (emphasized decelerate). */
+/** Chat, Trajectory and Tasks: lateral expressive spatial slide between lanes. */
 @Composable
 private fun Lanes(vm: Seimei, still: Boolean) {
     val order = "ctk"
@@ -700,14 +708,14 @@ private fun Lanes(vm: Seimei, still: Boolean) {
     AnimatedContent(vm.lane, transitionSpec = {
         val dir = if (order.indexOf(targetState) > order.indexOf(initialState)) 1 else -1
         if (still) fadeIn(tween(150)) togetherWith fadeOut(tween(150))
-        else slideInHorizontally(tween(300, easing = EMPHASIZED_DECEL)) { it * dir } togetherWith
-            slideOutHorizontally(tween(300, easing = EMPHASIZED_DECEL)) { -it * dir }
+        else slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it * dir } togetherWith
+            slideOutHorizontally(ExpressiveMotion.defaultSpatial()) { -it * dir }
     }, label = "lane") { l -> if (l == "k") TasksTab(vm) else ChatTab(vm, l) }
     }
 }
 
 /** Predictive back for a screen: during the gesture it shrinks toward 90% and leans to the swipe edge (8dp margin, rounded corners).
- * On commit it leaves on emphasized accelerate and onBack runs; on cancel it comes back. */
+ * On commit it leaves quickly and onBack runs; on cancel it springs back. */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun predictiveBack(enabled: Boolean = true, onBack: () -> Unit): Modifier {
@@ -715,16 +723,17 @@ fun predictiveBack(enabled: Boolean = true, onBack: () -> Unit): Modifier {
     var edge by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
     val ime = WindowInsets.isImeVisible
+    val still = reducedMotion()
     PredictiveBackHandler(enabled && !ime) { events ->
         try {
             events.collect { e ->
                 edge = e.swipeEdge
                 back.snapTo(e.progress)
             }
-            back.animateTo(1f, tween(150, easing = EMPHASIZED_ACCEL))
+            if (still) back.snapTo(1f) else back.animateTo(1f, ExpressiveMotion.fastEffects())
             onBack()
         } catch (e: kotlin.coroutines.cancellation.CancellationException) {
-            scope.launch { back.animateTo(0f, tween(200, easing = EMPHASIZED_DECEL)) }
+            scope.launch { if (still) back.snapTo(0f) else back.animateTo(0f, ExpressiveMotion.fastSpatial()) }
             throw e
         }
     }
@@ -740,14 +749,12 @@ fun predictiveBack(enabled: Boolean = true, onBack: () -> Unit): Modifier {
     }
 }
 
-val EMPHASIZED_DECEL = CubicBezierEasing(.05f, .7f, .1f, 1f)
-val EMPHASIZED_ACCEL = CubicBezierEasing(.3f, 0f, .8f, .15f)
-
 /** The top bar's fill: the background at rest, surface-container once the screen has moved off it. */
 @Composable
 fun barColor(vm: Seimei): Color {
     val cs = MaterialTheme.colorScheme
-    return animateColorAsState(if (vm.lifted && vm.page == null) cs.surfaceContainer else cs.surface, tween(225), label = "bar").value
+    val spec = if (reducedMotion()) snap<Color>() else ExpressiveMotion.defaultEffects()
+    return animateColorAsState(if (vm.lifted && vm.page == null) cs.surfaceContainer else cs.surface, spec, label = "bar").value
 }
 
 /** The header's note on what the dispatcher runs on, whenever the server reports a harness. */
@@ -767,19 +774,24 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
     // Idle and working go without saying in the chat (its working line shows a turn); only problems and asks show.
     val showStatus = text.isNotEmpty() && !(vm.tab == "chat" && (dot == "idle" || dot == "working"))
     val cs = MaterialTheme.colorScheme
+    val tk = LocalTokens.current
     Row(Modifier.background(barColor(vm)).statusBarsPadding().fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         val count = drawerNewsCount(vm)
+        val asking = agentCounts(vm).second > 0
         val hasUpdate = vm.release != null
         val menuDesc = when {
-            count > 0 -> "Open the menu, $count waiting"
-            hasUpdate -> "Open the menu, update available"
-            else -> "Open the menu"
+            count > 0 -> "Open menu, $count waiting"
+            hasUpdate -> "Open menu, update available"
+            else -> "Open menu"
         }
         IconButton(openDrawer, Modifier.size(48.dp)) {
             if (count > 0) {
                 BadgedBox(badge = {
-                    Badge(containerColor = cs.primary, contentColor = cs.onPrimary) {
+                    Badge(
+                        containerColor = if (asking) tk.warn else cs.primary,
+                        contentColor = if (asking) tk.onWarn else cs.onPrimary,
+                    ) {
                         Text(if (count > 99) "99+" else "$count", style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"))
                     }
                 }) {
@@ -791,20 +803,22 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
         }
         Spacer(Modifier.width(4.dp))
         Column(Modifier.weight(1f)) {
-            Row {
-                Text(if (vm.tab == "chat") vm.brand else TITLES[vm.tab]!!, style = MaterialTheme.typography.titleLarge, modifier = Modifier.alignByBaseline())
-                harnessLabel(vm.harness)?.takeIf { vm.tab == "chat" }?.let {
-                    Spacer(Modifier.width(8.dp))
-                    Text(it, style = MaterialTheme.typography.labelMedium, color = LocalExtra.current.text3, modifier = Modifier.alignByBaseline())
-                }
-            }
+            Text(
+                if (vm.tab == "chat") vm.brand else TITLES[vm.tab]!!,
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (showStatus) Text(
                 text,
                 style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.Medium,
                 color = dotColor(dot),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
+        if (vm.tab == "chat" && vm.voiceOn && CallService.call == null) HeaderTalkButton(vm)
         if (vm.tab == "chat" || vm.tab == "threads") IconButton({ vm.openDraft() }, Modifier.size(48.dp)) {
             Icon(Icons.compose, "New side thread", Modifier.size(22.dp))
         }

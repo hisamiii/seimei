@@ -63,10 +63,10 @@ val LocalTabVisible = compositionLocalOf { true }
 fun Loader(size: Dp = 48.dp, contained: Boolean = true, color: Color = MaterialTheme.colorScheme.primary, modifier: Modifier = Modifier) {
     val reduced = reducedMotion()
     val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
-    val active = started && LocalTabVisible.current
+    val active = started && LocalTabVisible.current && !reduced
     val t = if (active) {
         rememberInfiniteTransition("loader").animateFloat(
-            0f, 1f, infiniteRepeatable(tween(if (reduced) 6000 else 4900, easing = LinearEasing), RepeatMode.Restart), "t",
+            0f, 1f, infiniteRepeatable(tween(4900, easing = LinearEasing), RepeatMode.Restart), "t",
         )
     } else null
     val path = remember { Path() }
@@ -74,7 +74,7 @@ fun Loader(size: Dp = 48.dp, contained: Boolean = true, color: Color = MaterialT
         modifier.size(size).then(if (contained) Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(size * (38f / 48f)).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer { rotationZ = 720f * (t?.value ?: 0f) }) {
+        Canvas(Modifier.size(size * (38f / 48f)).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer { rotationZ = if (active) 720f * (t?.value ?: 0f) else 0f }) {
             val tv = t?.value ?: 0f
             if (reduced || !active) {
                 val shape = LOADER_SHAPES[1]
