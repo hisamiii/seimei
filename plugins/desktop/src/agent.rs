@@ -749,7 +749,7 @@ impl Desktop {
     pub(super) async fn clipboard(self: &Arc<Self>, inner: Option<Up>, session: &dyn Session) -> Value {
         if inner.is_none() {
             let card = json!({"action": "desktop", "target": "read your clipboard",
-                              "detail": "seimei reads what you copied last, once. It may be a password: deny if so."});
+                              "detail": "Reads your current clipboard once. Deny if it contains a password or secret."});
             match session.card(card).await {
                 Ok(o) if o == "approved" => {}
                 Ok(o) => return text(&format!("The user {o} it; the clipboard was not read."), true),

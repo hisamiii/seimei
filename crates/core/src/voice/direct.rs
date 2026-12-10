@@ -276,7 +276,7 @@ fn contexts(v: &Voice) -> (Context, String) {
 
 pub(crate) async fn call(s: CallSession, mut up: mpsc::Receiver<Up>) {
     let Some(asr) = s.v.asr.clone().filter(|a| a.enabled()) else {
-        s.error("voice needs dictation's OpenRouter key");
+        s.error("Voice requires an OpenRouter API key in server settings.");
         return;
     };
     let (done, mut done_rx) = mpsc::unbounded_channel();

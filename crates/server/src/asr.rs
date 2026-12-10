@@ -96,15 +96,15 @@ fn hint(headers: &HeaderMap) -> Value {
 
 async fn run(app: Arc<App>, req: Request, client: &str) -> Response {
     let Some(asr) = app.asr.clone().filter(|a| a.enabled()) else {
-        return text(StatusCode::SERVICE_UNAVAILABLE, "dictation is off: no OpenRouter key ([asr] key_file)");
+        return text(StatusCode::SERVICE_UNAVAILABLE, "Dictation is disabled: no OpenRouter API key configured.");
     };
     let h = hint(req.headers());
     let client = h["client"].as_str().unwrap_or(client).to_string();
     let Ok(wav) = axum::body::to_bytes(req.into_body(), ASR_BODY).await else {
-        return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+        return text(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large.");
     };
     if wav.len() < 44 || &wav[..4] != b"RIFF" {
-        return text(StatusCode::BAD_REQUEST, "a WAV, please");
+        return text(StatusCode::BAD_REQUEST, "Expected a WAV audio file.");
     }
     let ctx = tokio::task::spawn_blocking({
         let (app, h, client) = (app.clone(), h.clone(), client.clone());
@@ -130,9 +130,11 @@ pub async fn status(State(app): Shared) -> Response {
 /// {dictated, sent}: the words the user changed before sending are logged as candidates for fixes.
 pub async fn edited(State(app): Shared, req: Request) -> Response {
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 64 << 10).await else {
-        return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+        return text(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large.");
     };
-    let Ok(b) = serde_json::from_slice::<Value>(&bytes) else { return text(StatusCode::BAD_REQUEST, "JSON, please") };
+    let Ok(b) = serde_json::from_slice::<Value>(&bytes) else {
+        return text(StatusCode::BAD_REQUEST, "Invalid JSON request.");
+    };
     if let Some(asr) = &app.asr {
         asr.edited(b["dictated"].as_str().unwrap_or(""), b["sent"].as_str().unwrap_or(""));
     }
@@ -143,10 +145,14 @@ pub async fn edited(State(app): Shared, req: Request) -> Response {
 /// For the eval and for checking what goes out; nothing is sent anywhere.
 async fn local_context(State(app): Shared, req: Request) -> Response {
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 1 << 20).await else {
-        return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+        return text(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large.");
     };
-    let Ok(b) = serde_json::from_slice::<Value>(&bytes) else { return text(StatusCode::BAD_REQUEST, "JSON, please") };
-    let Some(asr) = app.asr.clone() else { return text(StatusCode::SERVICE_UNAVAILABLE, "dictation is off") };
+    let Ok(b) = serde_json::from_slice::<Value>(&bytes) else {
+        return text(StatusCode::BAD_REQUEST, "Invalid JSON request.");
+    };
+    let Some(asr) = app.asr.clone() else {
+        return text(StatusCode::SERVICE_UNAVAILABLE, "Dictation is disabled.");
+    };
     let hint = b["hint"].clone();
     let app2 = app.clone();
     let ctx = tokio::task::spawn_blocking(move || context(&app2, &hint, "dictate")).await.unwrap_or_default();

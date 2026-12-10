@@ -270,7 +270,7 @@ impl Adopter {
             ));
         }
         let held = tokio::task::spawn_blocking(move || jobs(proc)).await.unwrap_or_default();
-        let moment = if when == "now" { "Now, interrupting it if it works" } else { "When it next goes idle" };
+        let moment = if when == "now" { "Now (interrupt if active)" } else { "When it next goes idle" };
         let ends = if bg {
             format!(
                 "its background job ({}) is stopped with {}, which keeps the conversation,",
@@ -278,9 +278,15 @@ impl Adopter {
                 harness::STOP_CMD
             )
         } else {
-            format!("its {} (pid {proc}) ends", app(&s))
+            format!("its {} session ends", app(&s))
         };
-        let under = on.as_ref().map(|(h, _)| format!(" on {h}")).unwrap_or_default();
+        let under = on
+            .as_ref()
+            .map(|(h, _)| {
+                let key = h.strip_prefix("acp:").unwrap_or(h);
+                format!(" ({})", crate::usage::harness_title(key))
+            })
+            .unwrap_or_default();
         let held_text = if held.is_empty() {
             "Background processes it started end with it. ".to_string()
         } else {
@@ -389,18 +395,16 @@ impl Adopter {
         if !w.rec().started {
             return Ok(format!("{name} has no session yet; nothing to hand over."));
         }
-        let argv = self.pool.resume_argv(w)?;
+        let _ = self.pool.resume_argv(w)?;
         if card {
-            let shown = argv[..argv.len() - 1].join(" ");
             let first =
-                if matches!(state.as_str(), "running" | "asking") { "It is stopped first, then i" } else { "I" };
+                if matches!(state.as_str(), "running" | "asking") { "Stops the active turn, then opens" } else { "Opens" };
             let detail = format!(
-                "{first}t opens in a terminal window on the server ({shown}, in {}) as your session named {name}. It \
-                 stops reporting to seimei and is never resumed by it; tap Hand off on its session page to give \
-                 it back.",
+                "{first} in a terminal window on the server (in {}) as your session named {name}. It \
+                 stops reporting here; tap Hand off on its session page to return it.",
                 w.rec().cwd
             );
-            let what = json!({"action": "command", "target": format!("give shikigami {name} to you as your own session"),
+            let what = json!({"action": "command", "target": format!("hand {name} over to your terminal"),
                 "detail": detail});
             let outcome = self.approvals.hold(what, "seimei", None).await;
             if outcome != "approved" {
@@ -410,7 +414,7 @@ impl Adopter {
         let win = w.release().await?;
         self.pool
             .events
-            .add(json!({"type": "system", "text": format!("You took over {name}")}));
+            .add(json!({"type": "system", "text": format!("You took over {name}.")}));
         let place =
             if win.is_some() { " in a terminal window on the server" } else { " in the window it was already open in" };
         Ok(format!(

@@ -80,7 +80,7 @@ async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {
 
     // A compaction item: the next message carries the After compaction block once.
     let evs = turn(&first, "!compact").await;
-    assert!(evs.iter().any(|e| e["type"] == "system" && e["text"] == "Older context was compacted"), "{evs:?}");
+    assert!(evs.iter().any(|e| e["type"] == "system" && e["text"] == "Context compacted."), "{evs:?}");
     turn(&first, "after the compaction").await;
     assert!(last_turn(&fake).starts_with("[seimei] After compaction"));
     turn(&first, "and once more").await;

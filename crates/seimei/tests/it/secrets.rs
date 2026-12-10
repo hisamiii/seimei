@@ -167,7 +167,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     let outcome = after(&app, from).into_iter().find(|e| e["type"] == "approval_done").unwrap();
     assert_eq!(outcome["outcome"], "approved");
     let note = after(&app, from).into_iter().find(|e| e["type"] == "system").unwrap();
-    assert_eq!(note["text"], "Secret ha_token saved, given from Firefox on Linux.");
+    assert_eq!(note["text"], "Saved secret ha_token via Firefox on Linux.");
 
     // Nowhere else: the event log, the history, the events stream, the audit log, Settings' list.
     let read = |name: &str| std::fs::read_to_string(state.join(name)).unwrap();
@@ -176,7 +176,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     assert!(history.status == 200 && history.body.contains("ask you for a secret"), "{}", history.body);
     assert!(!history.body.contains(VALUE));
     let streamed = stream(port, cookie.clone()).await;
-    assert!(streamed.contains("Secret ha_token saved") && !streamed.contains(VALUE), "{streamed}");
+    assert!(streamed.contains("Saved secret ha_token") && !streamed.contains(VALUE), "{streamed}");
     let audit = read("audit.jsonl");
     let line = audit.lines().find(|l| l.contains("mcp__seimei__secret")).expect("the call is audited");
     assert!(line.contains("ha_token") && line.contains("Home Assistant token"), "{line}");
@@ -266,7 +266,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     assert_eq!(http(port, "POST", del.clone(), with(&[]), "{}".into()).await.status, 200);
     assert!(!file.exists());
     let note = after(&app, from).into_iter().find(|e| e["type"] == "system").unwrap();
-    assert_eq!(note["text"], "Secret ha_token deleted from Firefox on Linux.");
+    assert_eq!(note["text"], "Deleted secret ha_token via Firefox on Linux.");
     assert_eq!(http(port, "POST", del, with(&[]), "{}".into()).await.status, 404);
     let listed = http(port, "GET", "/api/secrets".into(), with(&[]), String::new()).await;
     assert!(!listed.body.contains("ha_token"), "{}", listed.body);

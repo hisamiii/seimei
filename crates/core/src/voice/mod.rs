@@ -705,9 +705,12 @@ impl Call {
     }
 
     async fn connect(&self) -> Result<Socket, String> {
-        let key = std::fs::read_to_string(&self.s.v.cfg.key_file).map_err(|_| "no Phonic key".to_string())?;
+        let key = std::fs::read_to_string(&self.s.v.cfg.key_file)
+            .map_err(|_| "Voice is not configured (missing API key).".to_string())?;
         let mut req = self.s.v.cfg.url.as_str().into_client_request().map_err(|e| format!("voice url: {e}"))?;
-        let auth = format!("Bearer {}", key.trim()).parse().map_err(|_| "a bad Phonic key".to_string())?;
+        let auth = format!("Bearer {}", key.trim())
+            .parse()
+            .map_err(|_| "Voice API key was rejected.".to_string())?;
         req.headers_mut().insert("authorization", auth);
         let (sock, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| format!("Phonic: {e}"))?;
         Ok(sock)
@@ -872,7 +875,7 @@ impl Call {
             "input_text" => self.heard("user", s("text"), false),
             "tool_call" => self.tool_call(ev, done),
             "error" => {
-                let text = chars(ev["error"]["message"].as_str().unwrap_or("Phonic reported an error"), 300);
+                let text = chars(ev["error"]["message"].as_str().unwrap_or("Voice service reported an error."), 300);
                 // Which parameter it rejected, e.g. {"tools.1.tool_schema.function.name": "This tool name is reserved"}.
                 let why =
                     ev.get("param_errors").map(|p| format!(": {}", chars(&p.to_string(), 300))).unwrap_or_default();

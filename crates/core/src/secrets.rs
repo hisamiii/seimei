@@ -200,8 +200,9 @@ impl Secrets {
         let saved = write_file(&path, value.as_bytes()).map_err(|e| format!("{}: {e}", path.display()));
         o.given = Some(saved.clone());
         if let Err(e) = saved {
+            eprintln!("seimei: could not save secret {}: {e}", o.name);
             // The card already ends as given, so the chat says it was not saved.
-            self.events.add(json!({"type": "system", "text": format!("Secret {} could not be saved: {e}", o.name)}));
+            self.events.add(json!({"type": "system", "text": format!("Could not save secret {}.", o.name)}));
             return Err(Refused::Failed(e));
         }
         let mut rec = json!({"label": o.label, "t": now()});
@@ -209,8 +210,8 @@ impl Secrets {
             rec["by"] = json!(by);
         }
         self.edit(|index| _ = index.insert(o.name.clone(), rec));
-        let from = if by.is_empty() { String::new() } else { format!(", given from {by}") };
-        self.events.add(json!({"type": "system", "text": format!("Secret {} saved{from}.", o.name)}));
+        let from = if by.is_empty() { String::new() } else { format!(" via {by}") };
+        self.events.add(json!({"type": "system", "text": format!("Saved secret {}{from}.", o.name)}));
         Ok(())
     }
 
@@ -252,8 +253,8 @@ impl Secrets {
         let mut had = false;
         self.edit(|index| had = index.remove(name).is_some());
         if gone || had {
-            let from = if by.is_empty() { String::new() } else { format!(" from {by}") };
-            self.events.add(json!({"type": "system", "text": format!("Secret {name} deleted{from}.")}));
+            let from = if by.is_empty() { String::new() } else { format!(" via {by}") };
+            self.events.add(json!({"type": "system", "text": format!("Deleted secret {name}{from}.")}));
         }
         Ok(gone || had)
     }

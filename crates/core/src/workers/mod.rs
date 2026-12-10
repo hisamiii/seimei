@@ -638,8 +638,7 @@ impl Worker {
     ) -> Result<(), String> {
         if self.state() == "released" {
             return Err(format!(
-                "{} is the user's own session now; it becomes a shikigami again only when adopted (the user taps Hand \
-                 to seimei, or you adopt it with their OK)",
+                "{} is now your own session. Message it there, or tap Hand off to return it.",
                 self.name()
             ));
         }
@@ -751,12 +750,12 @@ impl Worker {
         let window = win.as_ref().map_or_else(|| r.server_window.clone(), |w| w["id"].clone());
         let at = path.as_ref().map(|p| p.display().to_string());
         self.set("released", |r| {
-            r.summary = "You took it over".into();
+            r.summary = "You took it over.".into();
             r.question = None;
             r.server_window = window;
             r.released = Some(Released { at: now(), path: at, offset });
         });
-        self.add(json!({"type": "system", "text": "You took it over"}));
+        self.add(json!({"type": "system", "text": "You took it over."}));
         let pool = self.pool();
         pool.plugins.forget(&self.name(), Some(&self.id));
         let mut board = pool.board.lock().unwrap();
@@ -810,7 +809,7 @@ impl Worker {
         by: &str,
     ) -> Result<Vec<String>, String> {
         if self.state() == "released" {
-            return Err(format!("{} is the user's own session now", self.name()));
+            return Err(format!("{} is now your own session.", self.name()));
         }
         if effort.is_some() || model.is_some() {
             if let Some(agent_name) = self.agent() {
@@ -1733,7 +1732,7 @@ impl Callbacks for Side {
     }
 
     fn denied_acp(&self, tool: &str, why: &str) {
-        self.w.add(json!({"type": "system", "text": format!("Refused {tool} without a card: {why}.")}));
+        self.w.add(json!({"type": "system", "text": format!("Blocked {tool}: {why}.")}));
     }
 
     fn acp_card(&self, req: PermissionRequest) -> Fut<'_, Permission> {

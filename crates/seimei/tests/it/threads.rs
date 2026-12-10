@@ -237,7 +237,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     // Commands are denied without a card; reads are allowed except on denied paths.
     pool.thread_say(&w, "!tool ls", None, vec![], false, Map::new()).await.unwrap();
     assert!(idle(&w).await);
-    assert!(log(&w).iter().any(|e| e["type"] == "system" && e["text"].as_str().unwrap_or("").contains("Refused Bash")));
+    assert!(log(&w).iter().any(|e| e["type"] == "system" && e["text"].as_str().unwrap_or("").contains("Blocked Bash")));
     assert!(first.events.after(0).iter().all(|e| e["type"] != "approval"));
 
     pool.thread_say(&w, "!dshcall read_file {\"Path\": \"/etc/hostname\"}", None, vec![], false, Map::new())

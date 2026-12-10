@@ -595,11 +595,17 @@ impl Watches {
             let any = |what: &str| if target == "*" { format!("any {what}") } else { target.clone() };
             let brand = self.push.brand();
             let (group, head, sub, at) = match trigger.as_str() {
-                "time" => ("time", or(&note, or(&title, format!("at {target}"))), or(&by, brand.into()), &r["due"]),
+                "time" => {
+                    let is_dur = target.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        && !target.contains(':')
+                        && matches!(target.chars().last(), Some('s' | 'm' | 'h' | 'd'));
+                    let fallback = if is_dur { format!("in {target}") } else { format!("at {target}") };
+                    ("time", or(&note, or(&title, fallback)), or(&by, brand.into()), &r["due"])
+                }
                 "command_exits" => ("exits", crate::workers::first_line(&target, 120), note.clone(), &r["started"]),
                 "after_reboot" => {
                     let session = format!("resume {}", as_text(&r["session"]["name"]));
-                    let head = or(&note, if r["session"].is_object() { session } else { "after a reboot".into() });
+                    let head = or(&note, if r["session"].is_object() { session } else { "After reboot".into() });
                     (
                         "reboot",
                         head,
@@ -608,11 +614,11 @@ impl Watches {
                     )
                 }
                 "after_restart" => {
-                    let head = or(&note, or(&title, "after a restart".into()));
+                    let head = or(&note, or(&title, "After restart".into()));
                     (
                         "reboot",
                         head,
-                        if by.is_empty() { "after restart".into() } else { format!("after restart · {by}") },
+                        if by.is_empty() { "After restart".into() } else { format!("After restart · {by}") },
                         &r["created"],
                     )
                 }
@@ -622,9 +628,16 @@ impl Watches {
                         "shikigami_failed" => format!("when {} fails", any("shikigami")),
                         "shikigami_asks" => format!("when {} asks", any("shikigami")),
                         "shikigami_ends" => format!("when {} ends", any("shikigami")),
-                        "shikigami_all_done" => format!("when {} have all ended", target.replace(',', ", ")),
+                        "shikigami_all_done" => {
+                            if target.contains(',') {
+                                format!("when {} all finish", target.replace(',', ", "))
+                            } else {
+                                format!("when {target} finishes")
+                            }
+                        }
                         "session_asks" => format!("when {} asks", any("session")),
                         "session_idle" => format!("when {} goes idle", any("session")),
+                        _ if target == "*" || target.is_empty() => t.replace('_', " "),
                         _ => format!("{} {target}", t.replace('_', " ")),
                     };
                     // The title is the notification's template: the page says when it pings.

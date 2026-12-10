@@ -834,20 +834,21 @@ fn approval_note(a: &Value, brand: &str) -> Value {
         // Answered in the app, where the options are: no Allow or Deny in the shade
         let q = a["detail"].as_str().unwrap_or("");
         return json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
-                      "title": format!("{who} asks you"), "body": chars(q, 300), "plain": 1});
+                      "title": format!("{who} asked a question"), "body": chars(q, 300), "plain": 1});
     }
     if a["action"] == "secret" {
         // No aid, so no actions: a secret is typed in the open app, never in the shade, on a lock screen or the watch.
         let label = a["secret"]["label"].as_str().unwrap_or("");
         return json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
-                      "title": format!("{who} asks for a secret"), "body": chars(label, 120), "plain": 1});
+                      "title": format!("{who} requested a secret"), "body": chars(label, 120), "plain": 1});
     }
     let target = a["target"].as_str().unwrap_or("");
     let detail = a["detail"].as_str().unwrap_or("");
     let whole = format!("{who} wants to {target}");
-    let (title, lead) = match target.split_once(' ') {
-        Some((verb, rest)) if whole.chars().count() > 28 => (format!("{who} wants to {verb}"), rest.to_string()),
-        _ => (whole, String::new()),
+    let (title, lead) = if whole.chars().count() > 40 {
+        (format!("{}…", chars(&whole, 39).trim_end()), target.to_string())
+    } else {
+        (whole, String::new())
     };
     // "run a command": the command in the body says it, "a command" adds nothing
     let lead = if lead.starts_with("a ") || lead.starts_with("an ") { String::new() } else { lead };
@@ -963,10 +964,10 @@ mod tests {
             "secret": {"name": "ha_token", "label": "Home Assistant token", "reason": "for the plugin"}});
         let note = approval_note(&card, crate::brand::DEFAULT);
         let shown = (note["title"].as_str(), note["body"].as_str(), note["plain"].as_i64());
-        assert_eq!(shown, (Some("seimei asks for a secret"), Some("Home Assistant token"), Some(1)));
+        assert_eq!(shown, (Some("seimei requested a secret"), Some("Home Assistant token"), Some(1)));
         assert!(note.get("aid").is_none() && note.get("perm").is_none(), "{note}");
         let custom = approval_note(&card, "kuro");
-        assert_eq!(custom["title"].as_str(), Some("kuro asks for a secret"));
+        assert_eq!(custom["title"].as_str(), Some("kuro requested a secret"));
     }
 
     #[test]

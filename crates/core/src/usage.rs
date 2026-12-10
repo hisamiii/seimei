@@ -556,7 +556,7 @@ impl Usage {
         if !new.is_empty() {
             at.extend(new.iter().map(|l| json!(l)));
             let when = resets.map_or_else(|| "later".into(), |r| local_time(r, "%H:%M"));
-            let text = format!("{label} {}% used, resets {when}", pct(used));
+            let text = format!("{label} {:.0}% used, resets {when}.", used * 100.0);
             let clock = resets.map_or_else(|| json!([]), |r| json!([[r, when]]));
             if let Some(ev) = &self.events {
                 ev.add(json!({"type": "system", "level": "warn", "text": text, "clock": clock}));
@@ -1059,7 +1059,7 @@ fn external_session_name(sid: &str, title: Option<&str>, cwd: Option<&str>, fall
         cwd.and_then(|c| Path::new(c).file_name().map(|n| n.to_string_lossy().into_owned())).filter(|f| !f.is_empty());
     match folder {
         Some(f) => format!("{f} ({short})"),
-        None if fallback_q => format!("? ({short})"),
+        None if fallback_q => format!("Unnamed ({short})"),
         None => short,
     }
 }
@@ -1604,14 +1604,16 @@ fn reopened_text(who: &str, followups: usize, by_seimei: usize, by_user: usize, 
         .filter(|(n, _)| *n > 0)
         .map(|(n, who)| format!("{n} {who}"))
         .collect();
-    let mut parts = vec![if followups > 0 {
+    let mut parts = vec![];
+    if followups > 0 {
         let count = if followups == 1 { "Once".into() } else { format!("{followups} times") };
-        if from.is_empty() { count } else { format!("{count} ({})", from.join(", ")) }
-    } else {
-        "Never".into()
-    }];
+        parts.push(if from.is_empty() { count } else { format!("{count} ({})", from.join(", ")) });
+    }
     if asks > 0 {
         parts.push(format!("{asks} {}", if asks == 1 { "question" } else { "questions" }));
+    }
+    if parts.is_empty() {
+        return "Never".into();
     }
     parts.join(", ")
 }
@@ -1680,7 +1682,7 @@ fn ttl_display_json(c: &Value) -> Value {
         }
         (None, Some(h)) => format!("Survived up to {}", fmt_dur(h)),
         (Some(m), None) => format!("Missed after {}", fmt_dur(m)),
-        (None, None) => "Not enough gaps yet".into(),
+        (None, None) => "Not enough data yet".into(),
     };
     json!({"label": "TTL (LRU)", "val": val, "note": note})
 }
@@ -2034,7 +2036,7 @@ mod tests {
         std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
 
         let notices = u.check_agy_cache(Some(&root), sid);
-        assert_eq!(notices, vec!["cache invalidated: 84k -> 0 cached (85k uncached, 7 min gap, idle expiry)"]);
+        assert_eq!(notices, vec!["Prompt cache reset: 84k to 0 cached (85k uncached, 7 min gap, idle expiry)."]);
         // Re-scanning without new steps never double-emits.
         assert!(u.check_agy_cache(Some(&root), sid).is_empty());
 
@@ -2047,8 +2049,8 @@ mod tests {
         assert_eq!(
             after_restart,
             vec![
-                "cache invalidated: 85k -> 0 cached (86k uncached, 50 s gap, model gemini-4-neon-high -> \
-                 gemini-4-hydrogen-medium)"
+                "Prompt cache reset: 85k to 0 cached (86k uncached, 50 s gap, model gemini-4-neon-high -> \
+                 gemini-4-hydrogen-medium)."
             ]
         );
 
@@ -2060,7 +2062,7 @@ mod tests {
         let transient = u2.check_agy_cache(Some(&root), sid);
         assert_eq!(
             transient,
-            vec!["cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (1-step upstream miss, rebuilt)"]
+            vec!["Prompt cache reset: 88k to 0 cached (90k uncached, 10 s gap, temporary upstream miss)."]
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2231,7 +2233,7 @@ mod tests {
         assert_eq!(fmt_rate_pct(0.0), "0%");
         assert_eq!(fmt_rate_pct(87.34), "87.3%");
         assert_eq!(fmt_rate_pct(100.0), "100%");
-        assert_eq!(reopened_text("shikigami", 0, 0, 0, 1), "Never, 1 question");
+        assert_eq!(reopened_text("shikigami", 0, 0, 0, 1), "1 question");
         assert_eq!(reopened_text("shikigami", 2, 1, 1, 0), "2 times (1 seimei, 1 you)");
         assert_eq!(reopened_text("yours", 1, 1, 0, 0), "");
 

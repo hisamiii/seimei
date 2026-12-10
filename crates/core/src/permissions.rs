@@ -32,7 +32,7 @@ pub fn label(mode: &str) -> &'static str {
         "acceptEdits" => "Allow edits",
         "plan" => "Plan first",
         "auto" => "Auto",
-        "dontAsk" => "Only what's allowed",
+        "dontAsk" => "Allowed only",
         "bypassPermissions" => "Bypass",
         _ => "",
     }
@@ -261,7 +261,20 @@ pub fn describe(tool: &str, inp: &Value, reason: Option<&str>) -> Value {
     let path = ["file_path", "notebook_path", "path"].iter().map(|k| s(k)).find(|p| !p.is_empty()).unwrap_or_default();
     let card =
         |action: &str, target: &str, detail: String| json!({"action": action, "target": target, "detail": detail});
-    let pretty = || serde_json::to_string_pretty(inp).unwrap_or_default();
+    let pretty = || match inp.as_object() {
+        Some(obj) if !obj.is_empty() => obj
+            .iter()
+            .map(|(k, v)| {
+                let val = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                format!("{k}: {val}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => serde_json::to_string_pretty(inp).unwrap_or_default(),
+    };
     match tool {
         "Bash" => card("command", "run a command", s("command")),
         "Write" => card("edit", "write a file", format!("{path}\n\n{}", s("content"))),
@@ -286,7 +299,13 @@ pub fn describe(tool: &str, inp: &Value, reason: Option<&str>) -> Value {
         _ => match tool.strip_prefix("mcp__") {
             Some(rest) => {
                 let (server, name) = rest.split_once("__").unwrap_or((rest, ""));
-                card("tool", format!("use {server} {name}").trim(), pretty())
+                let clean_name = name.replace('_', " ");
+                let target = if clean_name.is_empty() {
+                    format!("use {server}")
+                } else {
+                    format!("use {server}: {clean_name}")
+                };
+                card("tool", &target, pretty())
             }
             None => card("tool", &format!("use {tool}"), pretty()),
         },

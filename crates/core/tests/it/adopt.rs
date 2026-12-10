@@ -132,7 +132,7 @@ async fn adopt_agy_sessions() {
 
     // No agent for agy in config: refused before any card, and the session runs on.
     let said = adopter.request(&key.to_string(), "now", Wish::default()).await.unwrap();
-    assert!(said.contains("no ACP agent in config [agents] runs agy"), "{said}");
+    assert!(said.contains("Antigravity is not configured"), "{said}");
     assert!(cards.lock().unwrap().is_empty());
     assert!(user.try_wait().unwrap().is_none());
 
@@ -163,9 +163,9 @@ async fn adopt_agy_sessions() {
     assert!(said.starts_with(&format!("adopted session \"{}\" as shikigami", r["name"].as_str().unwrap())), "{said}");
     assert!(said.contains(" on acp:agy") && said.contains(&format!("its Antigravity (pid {holder}) ended")), "{said}");
     let card = cards.lock().unwrap()[0].clone();
-    let detail = card["detail"].as_str().unwrap_or_default().to_string() + &card.to_string();
-    assert!(detail.contains(&format!("pid {holder}")) && !detail.contains(&key.to_string()), "{card}");
-    assert!(detail.contains("on acp:agy"), "{card}");
+    let detail = card["detail"].as_str().unwrap_or_default().to_string();
+    assert!(detail.contains("its Antigravity session ends") && !detail.contains(&key.to_string()), "{card}");
+    assert!(detail.contains("(Antigravity)"), "{card}");
     assert_eq!(ended(&mut user).await, Some(libc::SIGTERM), "the holder got SIGTERM");
     let loads = lines(&fake.join("loads.jsonl"));
     assert_eq!(loads, [json!({"sid": sid, "cwd": work, "held": false})], "loaded once, after the user's agy let go");

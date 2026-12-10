@@ -219,7 +219,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
 
     // /compact: the boundary is noted, and the next message carries the After compaction block once.
     let evs = turn(&first, "/compact").await;
-    assert!(evs.iter().any(|e| e["type"] == "system" && e["text"] == "Older context was compacted"), "{evs:?}");
+    assert!(evs.iter().any(|e| e["type"] == "system" && e["text"] == "Context compacted."), "{evs:?}");
     assert!(state.join("compacted").exists());
     turn(&first, "after the compaction").await;
     let got = heard(&log);

@@ -307,7 +307,7 @@ impl Desktop {
                 };
                 if went {
                     self.ours.lock().unwrap().clear();
-                    let text = format!("The desktop went down ({label} is not running).");
+                    let text = format!("Desktop disconnected ({label} is not running).");
                     let note = format!(
                         "The desktop went down: {label} is not running, so desktop tools fail until it is back."
                     );
@@ -334,7 +334,7 @@ impl Desktop {
                 if seen.up == Some(false) {
                     let label = self.b.meta().label;
                     self.system(
-                        json!({"type": "system", "text": "The desktop is back."}),
+                        json!({"type": "system", "text": "Desktop reconnected."}),
                         Some(&format!("The desktop is back: {label} is running again.")),
                     );
                 }

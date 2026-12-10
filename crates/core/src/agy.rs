@@ -1303,7 +1303,7 @@ fn row(h: &Held) -> Option<Live> {
     let made = [mtime(&path), mtime(&db), mtime(&wal_path(&db))].into_iter().fold(0.0_f64, f64::max);
     let made = if made > 0.0 { made } else { now() };
     let active = cached.last_t.map_or(made, |t| t.max(made));
-    let st = fault.as_ref().map_or(cached.status, |e| format!("unreadable: {e}"));
+    let st = fault.as_ref().map_or(cached.status, |_| "Unavailable".to_string());
     let name = annotation_title(&h.root, &h.sid).unwrap_or_else(|| format!("agy {}", chars(&h.sid, 8)));
     let mut rec = cached.brief;
     let scr = crate::terminal::screen_of(h.pid);
@@ -1577,7 +1577,7 @@ impl SessionSource for Source {
 
     fn agent(&self, agents: &BTreeMap<String, Agent>) -> Result<String, String> {
         agent_name(agents)
-            .ok_or_else(|| "no ACP agent in config [agents] runs agy, so it cannot go on as a shikigami".into())
+            .ok_or_else(|| "Antigravity is not configured in server settings".into())
     }
 }
 
@@ -1652,10 +1652,10 @@ fn window_order(win: &str) -> u8 {
     }
 }
 
-fn window_title(win: &str, fallback: &str) -> String {
+fn window_title(win: &str, fallback: &str, prefixed: bool) -> String {
     match win {
         "5h" => "5-hour".into(),
-        "weekly" => "Weekly".into(),
+        "weekly" => if prefixed { "weekly" } else { "Weekly" }.into(),
         _ if !fallback.is_empty() => fallback.into(),
         _ => win.into(),
     }
@@ -1701,7 +1701,7 @@ pub fn parse_quota(raw: &Value, primary_model: &str) -> Option<(Map<String, Valu
                 _ if !id.is_empty() => id.to_string(),
                 _ => format!("{short}-{win}"),
             };
-            let wtitle = window_title(win, b["name"].as_str().unwrap_or(""));
+            let wtitle = window_title(win, b["name"].as_str().unwrap_or(""), !short.is_empty());
             let label = if short.is_empty() { wtitle } else { format!("{short} {wtitle}") };
             let resets_at = b["reset_time"].as_str().and_then(parse_rfc3339).filter(|&t| t > 0.0);
             rejected |= is_primary && remaining <= 0.0;
@@ -2082,9 +2082,11 @@ pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option
             let same_model = cur.model.is_empty() || n.model.is_empty() || cur.model == n.model;
             same_model && n.cache_read_tokens >= prev_total.saturating_sub(2049)
         });
-    let suffix = if upstream_miss { " (1-step upstream miss, rebuilt)" } else { "" };
+    if upstream_miss {
+        details.push("temporary upstream miss".into());
+    }
     Some(format!(
-        "cache invalidated: {} -> {} cached ({}){suffix}",
+        "Prompt cache reset: {} to {} cached ({}).",
         crate::usage::k(prev_total as f64),
         crate::usage::k(cur.cache_read_tokens as f64),
         details.join(", ")
@@ -2114,7 +2116,7 @@ mod tests {
             ..Agent::default()
         };
         let mut agents = BTreeMap::from([("codex".to_string(), agent("codex", "codex"))]);
-        assert!(SOURCE.agent(&agents).is_err_and(|e| e.contains("no ACP agent in config [agents] runs agy")));
+        assert!(SOURCE.agent(&agents).is_err_and(|e| e.contains("Antigravity is not configured")));
         agents.insert("gem".into(), agent("/home/u/.local/bin/agy", "acp"));
         assert_eq!(SOURCE.agent(&agents), Ok("gem".into()));
         let argv = resume_argv(&agents["gem"], "c0ffee").unwrap();
@@ -2227,7 +2229,7 @@ mod tests {
         assert_eq!(windows["five_hour"]["label"], "Gemini 5-hour");
         assert!((windows["five_hour"]["utilization"].as_f64().unwrap() - 0.056390106678009).abs() < 1e-12);
         assert!(windows["five_hour"]["resets_at"].as_f64().unwrap() > 1.7e9);
-        assert_eq!(windows["seven_day"]["label"], "Gemini Weekly");
+        assert_eq!(windows["seven_day"]["label"], "Gemini weekly");
         assert!((windows["seven_day"]["utilization"].as_f64().unwrap() - 0.0155317187309265).abs() < 1e-12);
         assert_eq!(windows["3p-5h"]["label"], "Third-party & GPT 5-hour");
         assert_eq!(windows["3p-5h"]["utilization"], 0.0);
@@ -2315,7 +2317,7 @@ mod tests {
         let c = step(5, 110_000, 0, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, None).as_deref(),
-            Some("cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap, idle expiry)")
+            Some("Prompt cache reset: 110k to 0 cached (110k uncached, 7 min gap, idle expiry).")
         );
 
         // Partial bust (a 78k prompt -> 54k cached, 45 s gap).
@@ -2323,7 +2325,7 @@ mod tests {
         let c = step(6, 25_000, 54_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, None).as_deref(),
-            Some("cache invalidated: 78k -> 54k cached (25k uncached, 45 s gap)")
+            Some("Prompt cache reset: 78k to 54k cached (25k uncached, 45 s gap).")
         );
 
         // Model switch (an 81k prompt -> 0 cached, 12 s gap), not marked transient even if next step caches.
@@ -2333,8 +2335,8 @@ mod tests {
         assert_eq!(
             cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
             Some(
-                "cache invalidated: 81k -> 0 cached (82k uncached, 12 s gap, model gemini-4-neon-high -> \
-                 gemini-4-hydrogen-medium)"
+                "Prompt cache reset: 81k to 0 cached (82k uncached, 12 s gap, model gemini-4-neon-high -> \
+                 gemini-4-hydrogen-medium)."
             )
         );
 
@@ -2343,7 +2345,7 @@ mod tests {
         let c = step(9, 294_000, 120_000, "gemini-4-neon-high", "2026-11-28T12:13:00Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, None).as_deref(),
-            Some("cache invalidated: 387k -> 120k cached (294k uncached, 3 min gap)")
+            Some("Prompt cache reset: 387k to 120k cached (294k uncached, 3 min gap).")
         );
 
         // A step with nothing cached before: its whole prompt still.
@@ -2351,7 +2353,7 @@ mod tests {
         let c = step(10, 41_000, 0, "gemini-4-neon-high", "2026-11-28T12:13:30Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, None).as_deref(),
-            Some("cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)")
+            Some("Prompt cache reset: 40k to 0 cached (41k uncached, 30 s gap).")
         );
 
         // Short-gap 1-step upstream miss: next step immediately rebounds after cur rebuilds the cache.
@@ -2360,17 +2362,14 @@ mod tests {
         let n = step(12, 2_000, 108_500, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
-            Some(
-                "cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap) \
-                 (1-step upstream miss, rebuilt)"
-            )
+            Some("Prompt cache reset: 110k to 0 cached (111k uncached, 10 s gap, temporary upstream miss).")
         );
 
         // Next step stays uncached: genuine invalidation, not a 1-step miss.
         let n_miss = step(12, 113_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, Some(&n_miss)).as_deref(),
-            Some("cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap)")
+            Some("Prompt cache reset: 110k to 0 cached (111k uncached, 10 s gap).")
         );
     }
 
@@ -2389,40 +2388,40 @@ mod tests {
         let c_boundary = step(2, 458_000, 0, "gemini-4-neon-high", "2026-11-28T12:05:00Z");
         let n = step(3, 1_500, 458_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z");
         let msg = cache_invalidation_notice(&p, &c_boundary, Some(&n)).unwrap();
-        assert_eq!(msg, "cache invalidated: 453k -> 0 cached (458k uncached, 5 min gap, idle expiry)");
-        assert!(!msg.contains("1-step upstream miss"));
+        assert_eq!(msg, "Prompt cache reset: 453k to 0 cached (458k uncached, 5 min gap, idle expiry).");
+        assert!(!msg.contains("temporary upstream miss"));
 
         // Overnight gap with static system prompt still cached is also `idle expiry`.
         let c_long = step(2, 444_000, 9_400, "gemini-4-neon-high", "2026-11-28T21:25:00Z");
         let n_long = step(3, 1_500, 453_400, "gemini-4-neon-high", "2026-11-28T21:25:15Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c_long, Some(&n_long)).as_deref(),
-            Some("cache invalidated: 453k -> 9k cached (444k uncached, 9 h 25 min gap, idle expiry)")
+            Some("Prompt cache reset: 453k to 9k cached (444k uncached, 9 h 25 min gap, idle expiry).")
         );
 
-        // < 300s (299 s) partial stale-replica miss that rebuilds on the next step is labeled `(1-step upstream miss, rebuilt)`.
+        // < 300s (299 s) partial stale-replica miss that rebuilds on the next step is labeled `temporary upstream miss`.
         let p_short = step(10, 2_000, 108_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c_short = step(11, 101_000, 49_000, "gemini-4-neon-high", "2026-11-28T12:04:59Z");
         let n_short = step(12, 1_000, 150_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z");
         assert_eq!(
             cache_invalidation_notice(&p_short, &c_short, Some(&n_short)).as_deref(),
-            Some("cache invalidated: 110k -> 49k cached (101k uncached, 4 min gap) (1-step upstream miss, rebuilt)")
+            Some("Prompt cache reset: 110k to 49k cached (101k uncached, 4 min gap, temporary upstream miss).")
         );
 
-        // Non-compaction prompt shrink (`cur_total + 2049 < prev_total`) is labeled `prefix shrank` and never `1-step upstream miss`.
+        // Non-compaction prompt shrink (`cur_total + 2049 < prev_total`) is labeled `prefix shrank` and never `temporary upstream miss`.
         let p_shrink = step(20, 1_273, 48_000, "gemini-4-neon-high", "2026-11-28T07:52:20Z");
         let c_shrink = step(21, 33_136, 0, "gemini-4-neon-high", "2026-11-28T07:57:14Z");
         let n_shrink = step(22, 2_000, 31_087, "gemini-4-neon-high", "2026-11-28T07:57:30Z");
         assert_eq!(
             cache_invalidation_notice(&p_shrink, &c_shrink, Some(&n_shrink)).as_deref(),
-            Some("cache invalidated: 49k -> 0 cached (33k uncached, 4 min gap, prefix shrank)")
+            Some("Prompt cache reset: 49k to 0 cached (33k uncached, 4 min gap, prefix shrank).")
         );
 
         // Shrink after a >= 300s gap still reports `prefix shrank` rather than hiding under `idle expiry`.
         let c_shrink_idle = step(21, 33_136, 0, "gemini-4-neon-high", "2026-11-28T08:02:20Z");
         assert_eq!(
             cache_invalidation_notice(&p_shrink, &c_shrink_idle, Some(&n_shrink)).as_deref(),
-            Some("cache invalidated: 49k -> 0 cached (33k uncached, 10 min gap, prefix shrank)")
+            Some("Prompt cache reset: 49k to 0 cached (33k uncached, 10 min gap, prefix shrank).")
         );
 
         // Boundary: `cur_total + 2049 == prev_total` is within block rounding and not flagged as `prefix shrank`.
@@ -2430,7 +2429,7 @@ mod tests {
         let c_edge = step(31, 47_951, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
         assert_eq!(
             cache_invalidation_notice(&p_edge, &c_edge, None).as_deref(),
-            Some("cache invalidated: 50k -> 0 cached (48k uncached, 30 s gap)")
+            Some("Prompt cache reset: 50k to 0 cached (48k uncached, 30 s gap).")
         );
     }
 

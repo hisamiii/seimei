@@ -66,7 +66,7 @@ fn conflict(e: impl std::fmt::Display) -> Response {
 }
 
 fn bad_request() -> Response {
-    text(StatusCode::BAD_REQUEST, "400: Bad Request")
+    text(StatusCode::BAD_REQUEST, "Bad request.")
 }
 
 /// Request body caps: before login, for a message with pictures, and for the rest.
@@ -812,7 +812,7 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         && !public
         && !auth.session(req.headers())
     {
-        return text(StatusCode::UNAUTHORIZED, "log in first");
+        return text(StatusCode::UNAUTHORIZED, "Sign in required.");
     }
     let wants_gzip = accepts_gzip(req.headers());
     let mutating = matches!(method, Method::POST | Method::PUT);
@@ -1065,7 +1065,7 @@ async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiRe
     App::alarm(
         &app.events,
         &app.push,
-        "Fingerprint login was added",
+        "Passkey added",
         &format!(
             "{}. If it was not you, run `seimei lockdown` on the server.",
             if name.is_empty() { "Unnamed" } else { &name }
@@ -2475,11 +2475,11 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
                 Ok(ok(json!({"ok": true, "via": "seimei", "held": true, "note": harness::held_note(&sess.rec)})))
             }
             Ok(Delivery::Refused(why)) => Err(conflict(why)),
-            Err(e) => Err(conflict(format!("Its inbox did not take the message: {e}"))),
+            Err(e) => Err(conflict(format!("Could not deliver message to inbox: {e}"))),
         };
     }
     if !typed && let Some(e) = job_err {
-        return Err(conflict(format!("The background job did not take the message: {e}")));
+        return Err(conflict(format!("Could not deliver message to background job: {e}")));
     }
     terminal::type_message(pid, said.trim(), elsewhere.then_some(name.as_str())).await.map_err(conflict)?;
     app.watcher.nudge();
@@ -2519,7 +2519,7 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
         let lines = attachment_lines(&app, &b["files"])?;
         let said = format!("{}{lines}", as_text(&b["text"]).trim());
         if said.trim().is_empty() {
-            return Err(text(StatusCode::BAD_REQUEST, "text"));
+            return Err(text(StatusCode::BAD_REQUEST, "Message text is required."));
         }
         let other = ask["other"].as_i64().filter(|&o| o != 0).unwrap_or(options.len() as i64 + 1);
         terminal::answer_text(sess.screen_pid(), &question, other, said.trim()).await
@@ -2531,7 +2531,7 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
             _ => None,
         };
         let Some(n) = n.filter(|&n| n >= 1 && n <= options.len() as i64) else {
-            return Err(text(StatusCode::BAD_REQUEST, "option"));
+            return Err(text(StatusCode::BAD_REQUEST, "Option is required."));
         };
         terminal::answer(sess.screen_pid(), &question, n, &options[n as usize - 1]).await
     };
