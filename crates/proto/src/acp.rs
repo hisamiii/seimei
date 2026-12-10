@@ -975,6 +975,11 @@ impl Client {
         self.codex.is_none() && self.init["agentCapabilities"]["promptCapabilities"]["image"] == json!(true)
     }
 
+    /// Whether the agent accepts inline audio blocks in `session/prompt` (`promptCapabilities.audio: true`).
+    pub fn takes_audio(&self) -> bool {
+        self.codex.is_none() && self.init["agentCapabilities"]["promptCapabilities"]["audio"] == json!(true)
+    }
+
     /// Whether the ACP agent accepts a new `session/prompt` mid-turn to steer the active turn.
     pub fn supports_steer(&self) -> bool {
         self.codex.is_none() && self.init["agentInfo"]["name"] == json!("Antigravity ACP Server")

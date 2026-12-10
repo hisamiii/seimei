@@ -144,21 +144,32 @@ impl Session {
         self.is_agy || self.client.supports_steer()
     }
 
-    /// A new turn (or a mid-turn steer) on a message: its text, and its images as blocks where the agent takes them.
+    /// A new turn (or a mid-turn steer) on a message: its text, plus image and audio blocks where the agent takes them.
     fn start(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         let mut text = match self.prompt.as_deref() {
             Some(p) => format!("{p}\n\n{text}"),
             None => text.to_string(),
         };
-        let sent = if self.client.takes_images() {
-            let mut blocks: Vec<Value> =
-                images.iter().map(|(kind, data)| json!({"type": "image", "mimeType": kind, "data": data})).collect();
+        let mut blocks: Vec<Value> = vec![];
+        let mut missed_images = 0usize;
+        for (kind, data) in images {
+            if kind.starts_with("audio/") {
+                if self.client.takes_audio() {
+                    blocks.push(json!({"type": "audio", "mimeType": kind, "data": data}));
+                }
+            } else if self.client.takes_images() {
+                blocks.push(json!({"type": "image", "mimeType": kind, "data": data}));
+            } else {
+                missed_images += 1;
+            }
+        }
+        if missed_images > 0 {
+            text = format!("[The user attached {missed_images} photo(s), which this agent cannot see.]\n{text}");
+        }
+        let sent = if !blocks.is_empty() {
             blocks.push(json!({"type": "text", "text": text}));
             self.client.prompt(blocks)
         } else {
-            if !images.is_empty() {
-                text = format!("[The user attached {} photo(s), which this agent cannot see.]\n{text}", images.len());
-            }
             self.client.prompt_text(&text)
         };
         sent.map_err(|e| e.to_string())?;
@@ -333,6 +344,10 @@ impl Harness for Session {
 
     fn resumes(&self) -> bool {
         self.client.resumes()
+    }
+
+    fn takes_audio(&self) -> bool {
+        self.client.takes_audio()
     }
 
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {

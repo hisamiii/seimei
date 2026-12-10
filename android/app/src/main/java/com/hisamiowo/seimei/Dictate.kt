@@ -230,7 +230,7 @@ fun RecordingBar(d: Dictation, draft: String, modifier: Modifier) {
     val cs = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(26.dp)
     Column(modifier.clip(shape).background(cs.surfaceContainerHigh).border(2.dp, cs.primary, shape)) {
-        if (draft.isNotEmpty() || d.results.isNotEmpty() || d.waiting) LiveText(d, draft)
+        if (draft.isNotEmpty() || d.results.isNotEmpty() || d.partial.isNotEmpty() || d.waiting) LiveText(d, draft)
         RecordingRow(d)
     }
 }
@@ -272,6 +272,10 @@ private fun LiveText(d: Dictation, draft: String) {
             if (draft.isNotEmpty() && !draft.last().isWhitespace()) append(" ")
             texts.dropLast(1).forEach { append(it); append(" ") }
             withStyle(SpanStyle(background = cs.primary.copy(alpha = .22f))) { append(texts.last()) }
+        }
+        if (d.partial.isNotEmpty()) {
+            if ((draft.isNotEmpty() && !draft.last().isWhitespace()) || texts.isNotEmpty()) append(" ")
+            withStyle(SpanStyle(background = cs.primary.copy(alpha = .14f))) { append(d.partial) }
         }
         if (d.waiting) {
             append(" ")

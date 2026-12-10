@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,15 +20,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
  * Dictation in the composer (docs/asr.md): tap the mic, talk, tap the square; the text lands in the draft at the cursor, and nothing is sent on its own.
- * Each phrase goes to the server as soon as a pause ends it ([Phrases]), so only the last one is left to wait for at the square.
- * The texts come back in the order they were said; while recording, the bar shows them under the draft, and they go into the field at the square.
+ * Streams live 16 kHz PCM16 over `/api/asr/ws` when available so words appear while talking, falling back to phrase-chunk `POST /api/asr` ([Phrases]) otherwise.
  * One recording at a time, for whichever composer started it ([target]: "chat", or the page's "w:<id>" / "s:<pid>").
  */
 class Dictation(val host: Host) {
@@ -35,6 +40,8 @@ class Dictation(val host: Host) {
     interface Host {
         val scope: CoroutineScope
         val api: Api
+        val voiceNoteMode: Boolean get() = false
+        fun onVoiceNote(target: String, wav: ByteArray) {}
         fun tell(text: String, retry: (() -> Unit)?)
     }
 
@@ -51,6 +58,9 @@ class Dictation(val host: Host) {
         private set
     /** Texts for [target]'s field to insert in this order, then clear; while recording, the bar shows them. */
     val results = mutableStateListOf<String>()
+    /** Live interim transcript while streaming over `/api/asr/ws`. */
+    var partial by mutableStateOf("")
+        private set
     /** A phrase is on its way to the server. */
     var waiting by mutableStateOf(false)
         private set
@@ -70,7 +80,7 @@ class Dictation(val host: Host) {
         var failed = false
     }
 
-    /** One dictation: its phrases by number, the next one the draft is waiting for. */
+    /** One dictation: live streaming state or fallback phrases by number. */
     private inner class Run(val target: String, val hint: JSONObject) {
         val slots = HashMap<Int, Slot>()
         var next = 0
@@ -83,6 +93,13 @@ class Dictation(val host: Host) {
         var said = hint.optString("draft")
         /** What this dictation added, for [dictated] once it is done. */
         var added = ""
+        var ws: WebSocket? = null
+        var wsReady = false
+        var wsFailed = false
+        val preFrames = ArrayList<ShortArray>()
+        val streamDone = CompletableDeferred<Unit>()
+        @Volatile
+        var lastHeardMs = System.currentTimeMillis()
     }
 
     private fun recount(r: Run) {
@@ -92,6 +109,12 @@ class Dictation(val host: Host) {
 
     private var run: Run? = null
 
+    private fun pcmBytes(samples: ShortArray): ByteArray {
+        val b = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (x in samples) b.putShort(x)
+        return b.array()
+    }
+
     @SuppressLint("MissingPermission") // the mic button asks for it first
     fun start(target: String, hint: JSONObject) {
         if (state != State.IDLE) return
@@ -100,15 +123,102 @@ class Dictation(val host: Host) {
         seconds = 0
         levels = List(BARS) { 0f }
         results.clear()
+        partial = ""
         waiting = false
         val r = Run(target, hint)
         run = r
+        val voiceNote = host.voiceNoteMode
+        val voiceBuf = if (voiceNote) ByteArrayOutputStream() else null
         val cut = Phrases(
             send = { seq, frames -> host.scope.launch { send(r, seq, frames) } },
             cancel = { seq ->
                 synchronized(r) { r.slots[seq]?.takeIf { !it.shown }?.let { it.cancelled = true; true } ?: false }.also { recount(r) }
             },
         )
+        fun switchToFallback() {
+            synchronized(r) {
+                if (r.wsFailed || r.wsReady) return
+                r.wsFailed = true
+                val old = r.ws
+                r.ws = null
+                old?.close(1000, null)
+                if (!r.dropped) {
+                    for (f in r.preFrames) cut.push(f)
+                }
+                r.preFrames.clear()
+            }
+        }
+        r.ws = if (voiceNote) {
+            r.wsFailed = true
+            null
+        } else try {
+            host.api.socket("api/asr/ws", object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val start = JSONObject(hint.toString()).put("type", "start").put("client", "phone")
+                    webSocket.send(start.toString())
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val m = try { JSONObject(text) } catch (e: Exception) { return }
+                    when (m.optString("type")) {
+                        "ready" -> {
+                            synchronized(r) {
+                                if (r.dropped || r.wsFailed || r.ws !== webSocket) return
+                                r.wsReady = true
+                                for (f in r.preFrames) webSocket.send(pcmBytes(f).toByteString())
+                                r.preFrames.clear()
+                            }
+                        }
+                        "partial" -> {
+                            val t = m.optString("text").trim()
+                            r.lastHeardMs = System.currentTimeMillis()
+                            host.scope.launch {
+                                if (run === r && !r.dropped) partial = t
+                            }
+                        }
+                        "final" -> {
+                            val t = m.optString("text").trim()
+                            r.lastHeardMs = System.currentTimeMillis()
+                            host.scope.launch {
+                                if (run === r && !r.dropped) {
+                                    partial = ""
+                                    if (t.isNotEmpty()) {
+                                        r.added = (r.added + " " + t).trim()
+                                        r.said = (r.said + " " + t).trim()
+                                        results.add(t)
+                                    }
+                                }
+                            }
+                        }
+                        "done" -> r.streamDone.complete(Unit)
+                        "error" -> {
+                            val err = m.optString("text")
+                            if (!r.wsReady) {
+                                switchToFallback()
+                            } else {
+                                host.scope.launch {
+                                    if (run === r && !r.dropped) host.tell(err.ifEmpty { "Couldn't transcribe" }, null)
+                                }
+                                r.streamDone.complete(Unit)
+                            }
+                        }
+                    }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!r.wsReady) switchToFallback()
+                    else r.streamDone.complete(Unit)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (!r.wsReady) switchToFallback()
+                    else r.streamDone.complete(Unit)
+                }
+            })
+        } catch (e: Exception) {
+            r.wsFailed = true
+            null
+        }
         job = host.scope.launch {
             val ok = withContext(Dispatchers.IO) {
                 val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -133,11 +243,44 @@ class Dictation(val host: Host) {
                         }
                         if (got < FRAME) break
                         frames++
-                        synchronized(r) { cut.push(buf) }
-                        if (cut.speaking) heard = frames
+                        val db = frameDb(buf)
+                        if (voiceNote) {
+                            voiceBuf?.write(pcmBytes(buf))
+                            heard = frames
+                        } else {
+                            val streaming = synchronized(r) {
+                                when {
+                                    r.wsReady && r.ws != null -> {
+                                        r.ws?.send(pcmBytes(buf).toByteString())
+                                        true
+                                    }
+                                    !r.wsFailed && r.ws != null -> {
+                                        if (r.preFrames.size < PRE_FRAMES_MAX) {
+                                            r.preFrames.add(buf)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    else -> {
+                                        cut.push(buf)
+                                        false
+                                    }
+                                }
+                            }
+                            if (!streaming && !r.wsFailed && !r.wsReady && r.ws != null) {
+                                switchToFallback()
+                                synchronized(r) { cut.push(buf) }
+                            }
+                            if (streaming) {
+                                if (db > -50.0 || System.currentTimeMillis() - r.lastHeardMs < 2000) heard = frames
+                            } else if (cut.speaking) {
+                                heard = frames
+                            }
+                        }
                         // -60 dBFS is silence, -10 is loud speech; the waveform moves every other frame
                         if (frames % 2 == 0) {
-                            val level = ((frameDb(buf) + 60) / 50).coerceIn(0.0, 1.0).toFloat()
+                            val level = ((db + 60) / 50).coerceIn(0.0, 1.0).toFloat()
                             levels = levels.drop(1) + level
                         }
                         seconds = frames / 50
@@ -149,16 +292,51 @@ class Dictation(val host: Host) {
                 true
             }
             if (!ok) {
+                synchronized(r) { r.ws?.close(1000, null); r.ws = null }
                 state = State.IDLE
                 run = null
                 host.tell("Couldn't open the microphone", null)
                 return@launch
             }
-            // Dropped with x: nothing goes in. Stopped (the square, the caps): what is left of a phrase goes too.
-            if (r.dropped) return@launch
+            // Dropped with x: nothing goes in. Stopped (the square, the caps): attach voice note, flush stream, or send last phrase.
+            if (r.dropped) {
+                synchronized(r) { r.ws?.close(1000, null); r.ws = null }
+                return@launch
+            }
+            if (voiceNote) {
+                val pcm = voiceBuf?.toByteArray() ?: ByteArray(0)
+                if (run === r) run = null
+                waiting = false
+                state = State.IDLE
+                if (pcm.size >= RATE * 2 / 5) host.onVoiceNote(r.target, wav(pcm))
+                return@launch
+            }
             state = State.TRANSCRIBING
-            synchronized(r) {
+            val useStream = synchronized(r) {
                 r.recording = false
+                r.wsReady && r.ws != null
+            }
+            if (useStream) {
+                r.ws?.send(JSONObject().put("type", "end").toString())
+                withTimeoutOrNull(3000L) { r.streamDone.await() }
+                synchronized(r) { r.ws?.close(1000, null); r.ws = null }
+                if (!r.dropped) {
+                    val left = partial.trim()
+                    partial = ""
+                    if (left.isNotEmpty()) {
+                        r.added = (r.added + " " + left).trim()
+                        r.said = (r.said + " " + left).trim()
+                        results.add(left)
+                    }
+                    if (r.added.isNotEmpty()) dictated[r.target] = ((dictated[r.target] ?: "") + " " + r.added).trim()
+                    if (run === r) run = null
+                    waiting = false
+                    state = State.IDLE
+                }
+                return@launch
+            }
+            switchToFallback()
+            synchronized(r) {
                 cut.end()
                 r.total = cut.seq
             }
@@ -174,9 +352,14 @@ class Dictation(val host: Host) {
     /** x: drop the recording, the texts shown so far and the phrases on their way. */
     fun drop() {
         if (state != State.RECORDING) return
-        run?.dropped = true
+        val cur = run
+        cur?.dropped = true
+        cur?.ws?.send(JSONObject().put("type", "drop").toString())
+        cur?.ws?.close(1000, null)
+        cur?.ws = null
         run = null
         results.clear()
+        partial = ""
         waiting = false
         state = State.IDLE
         job?.cancel()
@@ -297,6 +480,7 @@ class Dictation(val host: Host) {
         const val IDLE_S = 60
         const val SLOW_MS = 6000L
         const val BARS = 24
+        const val PRE_FRAMES_MAX = 150
 
         /** 16 kHz mono s16 PCM in a WAV header. */
         fun wav(pcm: ByteArray): ByteArray {

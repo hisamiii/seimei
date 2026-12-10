@@ -1969,6 +1969,7 @@ async function addFiles(list) {
   }
   renderAttachments();
 }
+window.addEventListener('seimei:voice-note', (e) => { if (e.detail) addFiles([e.detail]); });
 
 function renderAttachments() {
   const box = $('attachments');

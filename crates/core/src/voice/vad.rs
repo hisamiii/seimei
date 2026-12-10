@@ -15,10 +15,6 @@ const SMOOTH_MS: u32 = 100;
 const END_MS: u32 = 2500;
 /// Speech this long goes to recognition as a clause even without a pause.
 const MAX_CLAUSE_MS: u32 = 15_000;
-/// A clause still going after FIRST_WINDOW_MS goes to recognition as a window, for pre-think only, and again each time it grows WINDOW_MS.
-/// The first comes early, so pre-think's lookups can finish before the turn ends: most turns are short.
-const FIRST_WINDOW_MS: u32 = 1200;
-const WINDOW_MS: u32 = 2000;
 /// A turn with less voice is dropped: a cough comes back as "Thank you."
 const MIN_VOICE_MS: u32 = 300;
 const PREROLL_MS: u32 = 500;
@@ -94,8 +90,6 @@ pub enum Cut {
     Start,
     /// A clause: its audio, with the pause that ended it, and its speech's level in dBFS.
     Clause(Vec<i16>, f64),
-    /// The clause so far, while it goes on: its text is only a guess for pre-think.
-    Window(Vec<i16>),
     /// A pause of PAUSE_MS after enough voice: the turn ends here if its words sound finished.
     Pause,
     /// Speech went on after a Pause, in the same turn.
@@ -130,6 +124,11 @@ impl Cutter {
     /// Whether the user is in a turn: speech started and the turn has not ended.
     pub fn in_turn(&self) -> bool {
         self.speaking
+    }
+
+    /// The buffered pre-roll / current clause samples, used when a live stream starts on `Cut::Start`.
+    pub fn clause_pcm(&self) -> Vec<i16> {
+        self.clause.concat()
     }
 
     /// The silence that ends this turn, in ms: the call sets it from the words heard so far.
@@ -206,13 +205,6 @@ impl Cutter {
         }
         let enough = self.voiced >= frames(MIN_VOICE_MS);
         let long = self.clause.len() >= frames(MAX_CLAUSE_MS);
-        let n = self.clause.len();
-        if v && !self.sent
-            && n >= frames(FIRST_WINDOW_MS)
-            && (n - frames(FIRST_WINDOW_MS)).is_multiple_of(frames(WINDOW_MS))
-        {
-            out.push(Cut::Window(self.clause.concat()));
-        }
         if !self.sent && ((self.quiet == frames(CLAUSE_MS) && enough) || long) {
             out.push(Cut::Clause(self.clause.concat(), self.level()));
             self.sent = true;
@@ -298,7 +290,6 @@ mod tests {
                 out.push(match cut {
                     Cut::Start => "start".to_string(),
                     Cut::Clause(p, _) => format!("clause {}", p.len() / 16),
-                    Cut::Window(p) => format!("window {}", p.len() / 16),
                     Cut::Pause => "pause".to_string(),
                     Cut::Resume => "resume".to_string(),
                     Cut::End => "end".to_string(),
@@ -325,8 +316,7 @@ mod tests {
     fn a_pause_then_more_speech_is_one_turn() {
         let mut c = Cutter::default();
         let got = run(&mut c, &[(1000, 0.002), (800, 0.3), (1500, 0.002), (600, 0.3), (1500, 0.002)]);
-        let marks: Vec<&str> =
-            got.iter().map(String::as_str).filter(|s| !s.starts_with("clause") && !s.starts_with("window")).collect();
+        let marks: Vec<&str> = got.iter().map(String::as_str).filter(|s| !s.starts_with("clause")).collect();
         assert_eq!(marks, ["start", "pause", "resume", "pause"], "{got:?}");
         assert!(c.in_turn());
         let got = run(&mut c, &[(1100, 0.002)]);
@@ -343,15 +333,6 @@ mod tests {
         assert!((560..=700).contains(&c.quiet_ms()), "{}", c.quiet_ms());
         c.set_end(400);
         assert_eq!(run(&mut c, &[(20, 0.002)]), ["end"]);
-    }
-
-    #[test]
-    fn long_speech_gets_windows() {
-        let mut c = Cutter::default();
-        let got = run(&mut c, &[(1000, 0.002), (4600, 0.3), (2600, 0.002)]);
-        let windows: Vec<&String> = got.iter().filter(|s| s.starts_with("window")).collect();
-        assert_eq!(windows.len(), 2, "{got:?}");
-        assert_eq!(got.last().unwrap(), "end");
     }
 
     /// Below the gate, a far voice opens no turn; the user's own level does, and its clause says how loud it was.
