@@ -45,7 +45,7 @@ body {
   font-optical-sizing: auto; margin: 0; background: var(--surface); color: var(--text); font: 14px/20px var(--sans); display: grid;
   grid-template-rows: auto auto 1fr auto; grid-template-columns: minmax(0, 1fr); height: 100dvh; -webkit-tap-highlight-color: transparent;
 }
-.log, .page, .sheet-body.scroll, .stl, .dscroll, .msg.assistant pre, .msg.assistant .table, .field textarea, textarea.sfield, .cmd-full, .out, .wcard.approval .body.cmd, .wcard.approval .body.plan, .field .live {
+.log, .page, .sheet-body.scroll, .stl, .dscroll, .msg.assistant pre, .msg.assistant .table, .field textarea, textarea.sfield, .cmd-full, .out, .wcard.approval .body.cmd, .wcard.approval .body.plan, .field .live, .slash-menu {
   scrollbar-width: thin; scrollbar-color: var(--container-highest) transparent;
 }
 button { font: inherit; color: inherit; cursor: pointer; }
@@ -184,6 +184,35 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .away { max-width: 340px; margin: 40px auto 0; padding: 0 12px; display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; animation: rise .45s var(--ease); }
 .away h2 { margin: 0; font-size: 22px; font-weight: 500; letter-spacing: -.01em; }
 body.offline .thread { opacity: .45; transition: opacity .4s; }
+.slash-menu {
+  position: absolute; left: max(12px, calc(50% - 360px)); bottom: calc(100% + 8px); z-index: 10;
+  width: min(520px, calc(100% - 24px)); max-height: min(360px, 45dvh);
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  padding: 6px; display: flex; flex-direction: column; gap: 2px;
+  background: var(--container-high); border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-lg);
+  box-shadow: 0 8px 24px rgb(0 0 0 / .28), 0 2px 6px rgb(0 0 0 / .16);
+}
+.slash-item {
+  flex: 0 0 auto; width: 100%; min-height: 36px; border: 0; border-radius: 10px; padding: 8px 12px;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer;
+  display: grid; grid-template-columns: minmax(140px, auto) minmax(0, 1fr); align-items: center; gap: 12px;
+  font: 14px/20px var(--sans);
+}
+.slash-item:hover, .slash-item.on { background: var(--container-highest); }
+.slash-head { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; }
+.slash-name { font: 600 13px/20px var(--mono); color: var(--primary); }
+.slash-args { font: 500 12px/20px var(--mono); color: var(--text-3); }
+.slash-summary {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font: 400 13px/20px var(--sans); color: var(--text-2); text-align: left;
+}
+.slash-item:hover .slash-summary, .slash-item.on .slash-summary { color: var(--text); }
+@media (max-width: 520px) {
+  .slash-menu { max-height: min(260px, 40dvh); }
+  .slash-item { grid-template-columns: minmax(0, 1fr); min-height: 40px; gap: 2px; padding: 8px 12px; }
+  .slash-summary { width: 100%; }
+}
 .composer-inner { max-width: 720px; margin: 0 auto; display: flex; align-items: flex-end; gap: 8px; }
 .field { flex: 1; min-width: 0; display: flex; background: var(--container-high); border-radius: 28px; min-height: 52px; }
 .field textarea {
@@ -424,10 +453,11 @@ body[data-lane="t"] #fp-card, body[data-lane="k"] .composer, body[data-lane="k"]
 .page > .older { width: auto; margin-top: 14px; }
 body > main.page { grid-row: 3 / 5; }
 .bottom { position: relative; z-index: 1; margin-top: -24px; background: var(--container); border-radius: 24px 24px 0 0; padding-bottom: env(safe-area-inset-bottom); }
+.bottom:has(.slash-menu:not([hidden])) { z-index: 6; }
 body:not([data-tab="chat"]) .bottom:not(:has(#callbar:not([hidden]))), body[data-lane="k"] .bottom:not(:has(#callbar:not([hidden]))) { display: none; }
 body:not([data-tab="chat"]) .bottom { margin-top: 0; background: none; padding: 0; }
 body:not([data-tab="chat"]) .composer { display: none; }
-.composer { padding: 10px 12px 2px; padding-bottom: 12px; }
+.composer { position: relative; padding: 10px 12px 12px; }
 .nbadge {
   position: absolute; left: 34px; top: -1px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--primary); color: var(--on-primary);
   font: 600 11px/18px var(--sans); font-style: normal; text-align: center; font-variant-numeric: tabular-nums;

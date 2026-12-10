@@ -1189,7 +1189,7 @@ export class Renderer {
       }
       return;
     }
-    this.activity = null;
+    if (!ev.command) this.activity = null;
     // A voice call flows into the chat like typed messages, with a voice mark: no card, no summary.
     if (ev.type === 'voice_end' || ev.type === 'voice_summary') return;
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
@@ -1470,7 +1470,7 @@ export function addEvent(ev) {
     p.remove();
     pending.delete(ev.cid);
   }
-  if (ev.type === 'assistant') clearLive();
+  if (ev.type === 'assistant' && !ev.command) clearLive();
   route(ev);
   if (live) live.parentNode.append(live);
   hello();
@@ -1742,6 +1742,8 @@ $('composer').addEventListener('submit', async (e) => {
     return;
   }
   sentDictated(text);
+  closeSlashMenu();
+  slashDismissed = null;
   input.value = '';
   autosize();
   renderAttachments();
@@ -1819,8 +1821,134 @@ async function deliver(text, sending, reply = null) {
   }
 }
 
-input.addEventListener('input', () => { autosize(); updateComposer(); saveDraft(); });
+// ---------- slash commands ----------
+
+const slashMenu = $('slash-menu');
+let slashCommands = [];
+let slashItems = [];
+let slashActive = 0;
+let slashDismissed = null;
+
+export function setCommands(list) {
+  slashCommands = Array.isArray(list)
+    ? list.filter((c) => c && typeof c.name === 'string' && c.name.trim())
+    : [];
+  updateSlashMenu();
+}
+
+function closeSlashMenu() {
+  if (!slashMenu) return;
+  slashMenu.hidden = true;
+  slashMenu.replaceChildren();
+  slashItems = [];
+  slashActive = 0;
+}
+
+function renderSlashMenu() {
+  if (!slashMenu) return;
+  if (!slashItems.length) return closeSlashMenu();
+  slashMenu.replaceChildren();
+  slashItems.forEach((cmd, idx) => {
+    const row = el('button', `slash-item sl${idx === slashActive ? ' on' : ''}`);
+    row.type = 'button';
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', idx === slashActive ? 'true' : 'false');
+    const head = el('span', 'slash-head');
+    head.append(el('span', 'slash-name', `/${cmd.name}`));
+    if (cmd.args) head.append(el('span', 'slash-args', cmd.args));
+    row.append(head);
+    if (cmd.summary) row.append(el('span', 'slash-summary', cmd.summary));
+    row.addEventListener('mousedown', (e) => e.preventDefault());
+    row.addEventListener('mouseenter', () => {
+      if (slashActive === idx) return;
+      slashActive = idx;
+      for (let i = 0; i < slashMenu.children.length; i++) {
+        slashMenu.children[i].classList.toggle('on', i === slashActive);
+        slashMenu.children[i].setAttribute('aria-selected', i === slashActive ? 'true' : 'false');
+      }
+    });
+    row.addEventListener('click', () => pickSlashCommand(cmd, true));
+    slashMenu.append(row);
+  });
+  slashMenu.hidden = false;
+  slashMenu.children[slashActive]?.scrollIntoView?.({ block: 'nearest' });
+}
+
+function updateSlashMenu() {
+  if (!slashMenu || !slashCommands.length) return closeSlashMenu();
+  const val = input.value;
+  if (slashDismissed != null && val !== slashDismissed) slashDismissed = null;
+  if (slashDismissed != null || !/^\/[^\s]*$/.test(val)) return closeSlashMenu();
+  const prefix = val.slice(1).toLowerCase();
+  const prevName = slashItems[slashActive]?.name;
+  slashItems = slashCommands.filter((c) => c.name.toLowerCase().startsWith(prefix));
+  if (!slashItems.length) return closeSlashMenu();
+  const kept = prevName ? slashItems.findIndex((c) => c.name === prevName) : -1;
+  slashActive = kept >= 0 ? kept : 0;
+  renderSlashMenu();
+}
+
+function pickSlashCommand(cmd, runIfNoArgs) {
+  closeSlashMenu();
+  slashDismissed = null;
+  if (!cmd.args && runIfNoArgs) {
+    input.value = `/${cmd.name}`;
+    autosize();
+    updateComposer();
+    saveDraft();
+    $('composer').requestSubmit();
+    return;
+  }
+  input.value = `/${cmd.name}${cmd.args ? ' ' : ''}`;
+  autosize();
+  updateComposer();
+  saveDraft();
+  input.focus();
+  input.setSelectionRange?.(input.value.length, input.value.length);
+}
+
+input.addEventListener('input', () => { autosize(); updateComposer(); saveDraft(); updateSlashMenu(); });
+input.addEventListener('blur', () => { closeSlashMenu(); });
 input.addEventListener('keydown', (e) => {
+  if (slashMenu && !slashMenu.hidden && slashItems.length && !e.isComposing) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      slashActive = (slashActive + 1) % slashItems.length;
+      renderSlashMenu();
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      slashActive = (slashActive - 1 + slashItems.length) % slashItems.length;
+      renderSlashMenu();
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      slashDismissed = input.value;
+      closeSlashMenu();
+      return;
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      pickSlashCommand(slashItems[slashActive], false);
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      const active = slashItems[slashActive];
+      const exact = input.value.toLowerCase() === `/${active.name.toLowerCase()}`;
+      if (!exact || (active.args || '').startsWith('<')) {
+        e.preventDefault();
+        pickSlashCommand(active, true);
+        return;
+      }
+      closeSlashMenu();
+      e.preventDefault();
+      $('composer').requestSubmit();
+      return;
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && finePointer) {
     e.preventDefault();
     $('composer').requestSubmit();
