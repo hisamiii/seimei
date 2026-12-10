@@ -16,11 +16,15 @@ const GROUPS = [['time', 'Timers'], ['exits', 'When it exits'], ['reboot', 'Afte
 
 S.watches = [];
 let watchFetch = 0;
+let watchesLoaded = false;
 export async function loadWatches(force = false) {
   if (!force && Date.now() - watchFetch < 3000) return S.watches;
   watchFetch = Date.now();
   const r = await getJSON('api/watches');
-  if (r) S.watches = r.watches;
+  if (r) {
+    S.watches = r.watches;
+    watchesLoaded = true;
+  }
   if (S.tab === 'watches') renderWatches();
   hooks.drawer?.();
   return S.watches;
@@ -71,7 +75,7 @@ function watchMenu(w) {
   const b = el('button', 'mopt sl');
   b.type = 'button';
   const t = el('span', null, 'Remove');
-  t.append(el('small', null, `${brand()} hears that you removed it`));
+  t.append(el('small', null, `${brand()} will be notified.`));
   b.append(svg('M5 7h14M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3', 22), t);
   b.addEventListener('click', async () => {
     closeSheet();
@@ -88,6 +92,14 @@ function watchMenu(w) {
 
 function renderWatches() {
   const page = $('watches');
+  if (!watchesLoaded && !S.watches.length) {
+    const empty = el('div', 'empty');
+    const spin = el('span', 'loader');
+    spin.append(el('i'));
+    empty.append(spin, el('span', null, 'Loading watches…'));
+    page.replaceChildren(empty);
+    return;
+  }
   const parts = [];
   for (const [g, title] of GROUPS) {
     const rows = S.watches.filter((w) => w.group === g);
@@ -98,7 +110,7 @@ function renderWatches() {
   }
   if (!parts.length) {
     const empty = el('div', 'empty');
-    empty.append(el('b', null, 'No watches'), el('span', null, `Timers and what ${brand()} waits for show here`));
+    empty.append(el('b', null, 'No watches'), el('span', null, 'Timers and active triggers appear here.'));
     parts.push(empty);
   }
   page.replaceChildren(...parts);
@@ -153,7 +165,7 @@ function renderFiles() {
   }
   if (!parts.length) {
     const empty = el('div', 'empty');
-    empty.append(el('b', null, 'No files yet'), el('span', null, 'Pictures and files from the chat show here'));
+    empty.append(el('b', null, 'No files yet'), el('span', null, 'Images and files shared in chat appear here.'));
     parts.push(empty);
   }
   page.replaceChildren(...parts);

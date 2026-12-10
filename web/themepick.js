@@ -33,7 +33,8 @@ async function tile(name, p) {
     return b;
   }
   const ph = phoneSeed();
-  sub.textContent = ph ? `From ${ph.from || 'the phone'}'s wallpaper` : 'Custom seed';
+  const from = ph?.from && !/^(sdk_|emulator|generic)/i.test(ph.from) ? ph.from : 'your phone';
+  sub.textContent = ph ? `From ${from}'s wallpaper` : 'Custom seed';
   return b;
 }
 

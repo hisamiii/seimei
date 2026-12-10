@@ -120,8 +120,8 @@ function draw() {
   }
   if (!hits.length) {
     const empty = el('div', 'empty');
-    if (query) empty.append(el('b', null, 'No matches'), el('span', null, 'Every word has to be in the message'));
-    else empty.append(el('b', null, 'Search your history'), el('span', null, `What you, ${brand()}, the side threads and the shikigami said`));
+    if (query) empty.append(el('b', null, 'No matches'), el('span', null, 'All search terms must appear in the same message.'));
+    else empty.append(el('b', null, 'Search your history'), el('span', null, 'Search messages, side threads, and agents'));
     parts.push(empty);
   }
   list.replaceChildren(...parts);

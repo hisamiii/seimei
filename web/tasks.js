@@ -191,7 +191,7 @@ function now(ts) {
       ...(moreMine ? yours : yours.slice(0, 1)).map((t) => row(t, 'you', ['your task'])),
     ];
     if (yours.length > 1 && !moreMine) {
-      const more = el('button', 'tmore sl', `${yours.length - 1} more of yours`);
+      const more = el('button', 'tmore sl', `Show ${yours.length - 1} more`);
       more.type = 'button';
       more.addEventListener('click', () => { moreMine = true; renderTasks(); });
       rows.push(more);

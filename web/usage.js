@@ -306,7 +306,7 @@ function renderQuota(hkey) {
 
   const grp = el('div', 'ugrp');
   if (!primary.length) {
-    grp.append(h('div', 'useg uempty', el('span', null, usage ? 'No quota readings for this harness yet' : 'Loading quota...')));
+    grp.append(h('div', 'useg uempty', el('span', null, usage ? 'No quota readings for this harness yet' : 'Loading quota…')));
   } else {
     primary.forEach((w, idx) => grp.append(quotaRowEl(w, idx > 0, true)));
     for (const pool of extras) {
@@ -329,7 +329,7 @@ function renderQuota(hkey) {
     : el('span');
   const right = el('span', null, info?.updated && !info.source ? 'From session turns' : '');
   right.hidden = !right.textContent;
-  const btn = el('button', 'urefresh sl', refreshing ? 'Refreshing...' : 'Refresh');
+  const btn = el('button', 'urefresh sl', refreshing ? 'Refreshing…' : 'Refresh');
   btn.type = 'button';
   btn.disabled = refreshing;
   btn.addEventListener('click', refreshAll);
@@ -460,7 +460,7 @@ function renderSessions(hkey) {
 
   const grp = el('div', 'ugrp');
   if (!todayData || !rows.length) {
-    const msg = !todayData ? 'Adding up...' : ui.scope === 'day' ? 'No sessions today' : `No sessions in ${weekLabel.toLowerCase()}`;
+    const msg = !todayData ? 'Calculating usage…' : ui.scope === 'day' ? 'No sessions today' : `No sessions in ${weekLabel.toLowerCase()}`;
     grp.append(el('div', 'useg uempty', msg));
     secs.sessions.replaceChildren(bar, grp);
     return;
@@ -555,7 +555,7 @@ function renderApi(hkey) {
   const hc = getCostFor(hkey);
   if (!costData) {
     secs.api.hidden = false;
-    secs.api.replaceChildren(h('div', 'usec-head', el('h2', null, 'API-equivalent')), h('div', 'ugrp', el('div', 'useg uempty', 'Adding up...')));
+    secs.api.replaceChildren(h('div', 'usec-head', el('h2', null, 'API-equivalent')), h('div', 'ugrp', el('div', 'useg uempty', 'Calculating usage…')));
     return;
   }
   if (!hc || !hc.all?.messages) {
@@ -565,7 +565,7 @@ function renderApi(hkey) {
   secs.api.hidden = false;
   const weekLabel = hc.week_label || (hc.has_weekly_quota ? 'Quota week' : '7 days');
   const since = hc.has_weekly_quota ? sinceDayLabel(hc.week_start) : sinceDateLabel(hc.week_start);
-  const left = hc.estimated ? 'Estimated at published API rates' : `Prices of ${hc.prices_checked || costData.prices_checked}`;
+  const left = hc.estimated ? 'Estimated at published API rates' : `Prices as of ${hc.prices_checked || costData.prices_checked}`;
   secs.api.replaceChildren(
     h('div', 'usec-head', el('h2', null, 'API-equivalent'), el('span', 'umeta', since)),
     h('div', 'ugrp',

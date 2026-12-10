@@ -81,7 +81,10 @@ function extras(t, isDark) {
   const box = (c) => isDark ? mix(c, s, .18) : mix(c, s, .14);
   return {
     'warn-container': box(t.warn), 'on-warn-container': on(t.warn), 'ok-container': box(t.ok), 'on-ok-container': on(t.ok),
-    'error-container': box(t.error), 'on-error-container': on(t.error), 'on-warn': isDark ? mix(t.warn, '#000000', .22) : '#ffffff',
+    'error-container': box(t.error), 'on-error-container': on(t.error),
+    'on-warn': isDark ? mix(t.warn, '#000000', .22) : '#ffffff',
+    'on-error': isDark ? mix(t.error, '#000000', .18) : '#ffffff',
+    'on-ok': isDark ? mix(t.ok, '#000000', .18) : '#ffffff',
   };
 }
 
@@ -104,6 +107,7 @@ async function material(f, isDark, seed) {
   Object.assign(t, extras(t, isDark));
   t['error-container'] = c('errorContainer');
   t['on-error-container'] = c('onErrorContainer');
+  t['on-error'] = c('onError');
   t.tints = side.tints;
   return t;
 }
@@ -116,6 +120,8 @@ export async function tokens(name, isDark, p = prefs()) {
   const t = { ...f[side] };
   const acc = f.accents && (p.accent || f.accent);
   if (acc && f.accents[side][acc]) Object.assign(t, f.accents[side][acc]);
+  if (!t['on-error']) t['on-error'] = isDark ? mix(t.error, '#000000', .18) : '#ffffff';
+  if (!t['on-ok']) t['on-ok'] = isDark ? mix(t.ok, '#000000', .18) : '#ffffff';
   return t;
 }
 

@@ -84,7 +84,7 @@ function renderThreads() {
   if (S.threadsArchived) parts.push(arch.row(`${S.threadsArchived} thread${S.threadsArchived === 1 ? '' : 's'}`));
   if (!parts.length) {
     const empty = el('div', 'empty');
-    empty.append(el('b', null, 'No side threads yet'), el('span', null, `Start one with the pen above, or hold a message of ${brand()}'s`));
+    empty.append(el('b', null, 'No side threads yet'), el('span', null, 'Start one with the compose button, or open a reply\'s menu.'));
     parts.push(empty);
   }
   page.replaceChildren(...parts);
@@ -199,7 +199,7 @@ export async function sendSheet(r) {
   box.disabled = false;
   box.placeholder = `What ${brand()} should know`;
   if (res.ok) box.value = res.text || '';
-  else fail(`${res.error}. Write it yourself.`);
+  else fail(`Couldn't generate summary (${res.error}). Enter one below.`);
   ok.disabled = !box.value.trim();
   box.focus();
 }
