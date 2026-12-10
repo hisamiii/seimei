@@ -1,9 +1,10 @@
 //! Dictation (docs/asr.md): audio in, text out.
-//! Per request seimei builds the word list the recognizer is biased with, from what it knows (pins, the open chat, running agents, the board, the focused window, the nightly auto list), sends terms only, calls OpenRouter (MAI-Transcribe-2 with Azure's phraseList, voxtral-mini as the fallback), and puts the answer through the fixes table and a fixer that may only insert listed terms.
+//! Per request seimei builds the word list the recognizer is biased with, from what it knows (pins, the open chat, running agents, the board, the focused window, the nightly auto list), sends terms only, calls direct Google Gemini Live (`gemini-transcribe-live-1`) when configured or falls back to OpenRouter (MAI-Transcribe-2 with Azure's phraseList, voxtral-mini as the fallback), and puts the answer through the fixes table and a fixer that may only insert listed terms.
 //! Every request's terms go to sent.jsonl.
 //! Files live in `<state>/asr/`.
 
 pub mod fix;
+pub mod google;
 pub mod vocab;
 
 use std::collections::HashMap;
@@ -26,10 +27,14 @@ const SENT_MAX: u64 = 10 << 20;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub key_file: PathBuf,
-    /// OpenRouter's API, which voice calls' speech and pre-think use too.
+    /// OpenRouter's API, which voice calls' speech fallback uses too.
     pub url: String,
     pub model: String,
     pub fallback: String,
+    /// Direct Google Gemini API key file (e.g. ~/.config/seimei/google.key); when set, Gemini Live streams first.
+    pub google_key_file: Option<PathBuf>,
+    pub google_model: String,
+    pub google_url: String,
     pub language: String,
     pub vocab_max: usize,
     /// Only providers that keep no data (OpenRouter's provider.zdr).
@@ -57,14 +62,21 @@ impl Config {
         let s = |k: &str, d: &str| t.and_then(|t| t.get(k)).and_then(|v| v.as_str()).unwrap_or(d).to_string();
         let src = t.and_then(|t| t.get("sources"));
         let on = |k: &str| src.and_then(|s| s.get(k)).and_then(|v| v.as_bool()).unwrap_or(true);
+        let google_key = s("google_key_file", "");
         Config {
             key_file: expand(&s("key_file", "~/.config/seimei/openrouter-key")).into(),
             url: s("url", "https://openrouter.ai/api/v1").trim_end_matches('/').to_string(),
             model: s("model", "microsoft/mai-transcribe-2"),
             fallback: s("fallback", "mistralai/voxtral-mini-transcribe-3-0"),
+            google_key_file: (!google_key.trim().is_empty()).then(|| expand(&google_key).into()),
+            google_model: s("google_model", google::DEFAULT_MODEL),
+            google_url: s("google_url", google::DEFAULT_URL),
             language: s("language", "en"),
-            vocab_max: t.and_then(|t| t.get("vocab_max")).and_then(|v| v.as_integer()).unwrap_or(100).clamp(0, 400)
-                as usize,
+            vocab_max: t
+                .and_then(|t| t.get("vocab_max"))
+                .and_then(|v| v.as_integer())
+                .unwrap_or(100)
+                .clamp(0, google::MAX_VOCAB as i64) as usize,
             zdr: t.and_then(|t| t.get("zdr")).and_then(|v| v.as_bool()).unwrap_or(false),
             deny: t
                 .and_then(|t| t.get("deny"))
@@ -138,9 +150,55 @@ impl Asr {
         &self.dir
     }
 
-    /// A key to call OpenRouter with: without one there is no dictation (and the clients show no mic).
-    pub fn enabled(&self) -> bool {
+    /// Reads the Google Gemini API key if `[asr] google_key_file` is configured and non-empty.
+    pub fn google_key(&self) -> Option<String> {
+        let path = self.cfg.google_key_file.as_ref()?;
+        let key = std::fs::read_to_string(path).ok()?;
+        let trimmed = key.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    pub fn google_enabled(&self) -> bool {
+        self.google_key().is_some()
+    }
+
+    pub fn openrouter_enabled(&self) -> bool {
         std::fs::read_to_string(&self.cfg.key_file).is_ok_and(|k| !k.trim().is_empty())
+    }
+
+    /// A key to transcribe with (Google or OpenRouter): without one there is no dictation (and the clients show no mic).
+    pub fn enabled(&self) -> bool {
+        self.google_enabled() || self.openrouter_enabled()
+    }
+
+    /// Opens a live streaming Gemini transcription session biased with this request's ranked vocabulary.
+    pub async fn live_session(
+        &self,
+        ctx: &Context,
+        languages: &[String],
+    ) -> Result<(google::LiveSession, Vec<String>, Tagged), String> {
+        let api_key = self.google_key().ok_or_else(|| "no Google API key ([asr] google_key_file)".to_string())?;
+        let (list, _) = self.list(ctx);
+        let terms: Vec<String> = list.iter().map(|(w, _)| w.clone()).collect();
+        let langs = if languages.is_empty() {
+            let l = ctx.language.as_deref().unwrap_or(&self.cfg.language);
+            if l.is_empty() || l == "auto" { vec![] } else { vec![l.to_string()] }
+        } else {
+            languages.to_vec()
+        };
+        let cfg = google::LiveConfig {
+            url: self.cfg.google_url.clone(),
+            model: if self.cfg.google_model.is_empty() {
+                google::DEFAULT_MODEL.into()
+            } else {
+                self.cfg.google_model.clone()
+            },
+            api_key,
+            languages: langs,
+            terms: terms.clone(),
+        };
+        let session = google::LiveSession::connect(&cfg).await?;
+        Ok((session, terms, list))
     }
 
     /// Loads the dictionary on demand so idle boots do not hold ~70k word strings in RAM.
@@ -213,6 +271,16 @@ impl Asr {
         (list, desc.replace(',', " "))
     }
 
+    /// Whether this OpenRouter model accepts top-level `keyterms` (up to 1,000 terms).
+    fn uses_keyterms(model: &str) -> bool {
+        model.starts_with("google/gemini-") || model.starts_with("microsoft/mai-transcribe-2.5")
+    }
+
+    /// Whether this OpenRouter model takes no vocabulary biasing (e.g. `google/chirp-3`).
+    fn no_bias(model: &str) -> bool {
+        model.starts_with("google/chirp")
+    }
+
     async fn post(
         &self,
         model: &str,
@@ -222,12 +290,22 @@ impl Asr {
     ) -> Result<Value, String> {
         let key = std::fs::read_to_string(&self.cfg.key_file).map_err(|e| format!("key: {e}"))?;
         let mut body = json!({"model": model, "language": language, "input_audio": {"data": audio, "format": "wav"}});
+        if Self::no_bias(model) {
+            body["response_format"] = json!("json");
+        }
         let mut provider = serde_json::Map::new();
-        if let Some((w, desc)) = words {
-            if model.starts_with("microsoft/") {
-                provider.insert("options".into(), json!({"azure": {"phraseList": {"phrases": w}}}));
+        if let Some((w, desc)) = words
+            && !Self::no_bias(model)
+        {
+            if Self::uses_keyterms(model) {
+                let cap: Vec<&str> = w.iter().map(String::as_str).take(google::MAX_VOCAB).collect();
+                body["keyterms"] = json!(cap);
+            } else if model.starts_with("microsoft/") {
+                let cap: Vec<&str> = w.iter().map(String::as_str).take(400).collect();
+                provider.insert("options".into(), json!({"azure": {"phraseList": {"phrases": cap}}}));
             } else if model.starts_with("mistralai/") {
-                let bias = std::iter::once(desc).chain(w.iter().map(String::as_str)).collect::<Vec<_>>().join(",");
+                let cap: Vec<&str> = w.iter().map(String::as_str).take(400).collect();
+                let bias = std::iter::once(desc).chain(cap).collect::<Vec<_>>().join(",");
                 let opts: serde_json::Map<String, Value> = ["mistral", "mistral/zdr", "mistral/us", "mistral/eu"]
                     .iter()
                     .map(|t| (t.to_string(), json!({"context_bias": bias})))
@@ -257,52 +335,105 @@ impl Asr {
         serde_json::from_str(&text).map_err(|e| format!("reply: {e}"))
     }
 
-    /// Transcribe a 16 kHz mono s16 WAV. The reply: {text, raw, fixed, model, ms, cost, terms}.
+    /// Transcribe a 16 kHz mono s16 WAV. Tries direct Google Gemini Live when configured, falling back to OpenRouter.
+    /// The reply: {text, raw, fixed, model, ms, cost, terms}.
     pub async fn transcribe(&self, wav: &[u8], ctx: &Context) -> Result<Value, String> {
         let t0 = Instant::now();
         let secs = wav.len().saturating_sub(44) as f64 / 32000.0;
         let (list, desc) = self.list(ctx);
         let terms: Vec<String> = list.iter().map(|(w, _)| w.clone()).collect();
-        let audio = base64::engine::general_purpose::STANDARD.encode(wav);
         let mut errors = vec![];
-        let mut got = None;
-        'models: for model in [&self.cfg.model, &self.cfg.fallback] {
-            if model.is_empty() {
-                continue;
+        let mut got: Option<(String, String, Value, bool)> = None;
+
+        if let Some(api_key) = self.google_key() {
+            let model = if self.cfg.google_model.is_empty() {
+                google::DEFAULT_MODEL.to_string()
+            } else {
+                self.cfg.google_model.clone()
+            };
+            let lang = ctx.language.as_deref().unwrap_or(&self.cfg.language);
+            let languages = if lang.is_empty() || lang == "auto" { vec![] } else { vec![lang.to_string()] };
+            let cfg = google::LiveConfig {
+                url: self.cfg.google_url.clone(),
+                model: model.clone(),
+                api_key,
+                languages,
+                terms: terms.clone(),
+            };
+            match google::transcribe_wav(&cfg, wav).await {
+                Ok(raw) => {
+                    got = Some((model, raw, Value::Null, !terms.is_empty()));
+                }
+                Err(e) => {
+                    errors.push(format!("{model}: {e}"));
+                    eprintln!("seimei: asr: google live failed: {e}");
+                }
             }
-            let tries: Vec<Option<(&[String], &str)>> =
-                if terms.is_empty() { vec![None] } else { vec![Some((&terms, &desc)), None] };
-            for w in tries {
-                match self.post(model, &audio, w, ctx.language.as_deref().unwrap_or(&self.cfg.language)).await {
-                    Ok(v) => {
-                        got = Some((model.clone(), v, w.is_some()));
-                        break 'models;
-                    }
-                    Err(e) => {
-                        let refused = e.starts_with("HTTP 400");
-                        errors.push(format!("{model}{}: {e}", if w.is_some() { " with the list" } else { "" }));
-                        // A list the provider refuses: once more without it; anything else: the next model.
-                        if w.is_some() && !refused {
-                            break;
+        }
+
+        if got.is_none() && self.openrouter_enabled() {
+            let audio = base64::engine::general_purpose::STANDARD.encode(wav);
+            'models: for model in [&self.cfg.model, &self.cfg.fallback] {
+                if model.is_empty() {
+                    continue;
+                }
+                let tries: Vec<Option<(&[String], &str)>> = if terms.is_empty() || Self::no_bias(model) {
+                    vec![None]
+                } else {
+                    vec![Some((&terms, &desc)), None]
+                };
+                for w in tries {
+                    match self.post(model, &audio, w, ctx.language.as_deref().unwrap_or(&self.cfg.language)).await {
+                        Ok(v) => {
+                            let raw = v["text"].as_str().unwrap_or("").trim().to_string();
+                            got = Some((model.clone(), raw, v["usage"]["cost"].clone(), w.is_some()));
+                            break 'models;
+                        }
+                        Err(e) => {
+                            let refused = e.starts_with("HTTP 400");
+                            errors.push(format!("{model}{}: {e}", if w.is_some() { " with the list" } else { "" }));
+                            // A list the provider refuses: once more without it; anything else: the next model.
+                            if w.is_some() && !refused {
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
-        let Some((model, v, with_list)) = got else { return Err(errors.join("; ")) };
-        let mut raw = v["text"].as_str().unwrap_or("").trim().to_string();
+        let Some((model, raw, cost, with_list)) = got else {
+            return Err(if errors.is_empty() { "no ASR key configured".into() } else { errors.join("; ") });
+        };
+        let ms = t0.elapsed().as_millis() as u64;
+        Ok(self.finalize_text(&raw, &terms, &list, &desc, ctx, &model, secs, ms, cost, with_list))
+    }
+
+    /// Runs a raw transcript through noise filtering, the fixes table and constrained fixer, logs misses and sent terms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_text(
+        &self,
+        raw: &str,
+        terms: &[String],
+        list: &Tagged,
+        desc: &str,
+        ctx: &Context,
+        model: &str,
+        secs: f64,
+        ms: u64,
+        cost: Value,
+        with_list: bool,
+    ) -> Value {
+        let mut raw = raw.trim().to_string();
         if secs < 2.0 && JUNK.contains(&raw.to_lowercase().as_str()) {
             raw.clear();
         }
-        let f = self.clean(&raw, &terms);
+        let f = self.clean(&raw, terms);
         // The eval's clips are not misses.
         if ctx.client != "eval" && (!f.fixed.is_empty() || !f.suspects.is_empty()) {
             let mut found: Vec<String> = f.fixed.iter().map(|(a, b)| format!("{a} -> {b} (fixed)")).collect();
             found.extend(f.suspects.iter().cloned());
             self.miss(&raw, &found);
         }
-        let ms = t0.elapsed().as_millis() as u64;
-        let cost = v["usage"]["cost"].clone();
         self.log_sent(json!({
             "t": (crate::util::now() * 10.0).round() / 10.0,
             "client": ctx.client,
@@ -314,7 +445,7 @@ impl Asr {
             "cost": cost,
             "fixed": f.fixed.len(),
         }));
-        Ok(json!({
+        json!({
             "text": f.text,
             "raw": raw,
             "fixed": f.fixed,
@@ -322,7 +453,7 @@ impl Asr {
             "ms": ms,
             "cost": cost,
             "terms": terms.len(),
-        }))
+        })
     }
 
     /// After the model: the fixes table, then the fixer with this request's terms.
@@ -471,5 +602,109 @@ mod tests {
         assert_eq!(list.iter().find(|(w, _)| w == "loom").unwrap().1, "auto");
         assert!(!desc.contains(','));
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    fn test_wav() -> Vec<u8> {
+        let samples = vec![400i16; 3200];
+        let data = (samples.len() * 2) as u32;
+        let mut w = Vec::with_capacity(44 + data as usize);
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        w.extend_from_slice(&16_000u32.to_le_bytes());
+        w.extend_from_slice(&32_000u32.to_le_bytes());
+        w.extend_from_slice(b"\x02\0\x10\0data");
+        w.extend_from_slice(&data.to_le_bytes());
+        w.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        w
+    }
+
+    #[tokio::test]
+    async fn openrouter_model_biasing_rules() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("seimei-asr-or-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("asr")).unwrap();
+        let key_path = dir.join("or.key");
+        std::fs::write(&key_path, "sk-or-test\n").unwrap();
+        std::fs::write(dir.join("asr/words.txt"), "seimei\nshikigami\n").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut clen = None;
+                let mut head_end = None;
+                loop {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if head_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        head_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                clen = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (head_end, clen)
+                        && buf.len() >= he + cl
+                    {
+                        let body: Value = serde_json::from_slice(&buf[he..he + cl]).unwrap_or_default();
+                        seen2.lock().unwrap().push(body);
+                        break;
+                    }
+                }
+                let reply = r#"{"text":"check seimei"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let wav = test_wav();
+        let ctx = Context { client: "test".into(), ..Default::default() };
+
+        for (model, expect_keyterms, expect_json_fmt) in [
+            ("google/gemini-3.5-transcribe", true, false),
+            ("microsoft/mai-transcribe-2.5", true, false),
+            ("google/chirp-3", false, true),
+        ] {
+            let mut cfg = Config::from_toml(None);
+            cfg.key_file = key_path.clone();
+            cfg.url = format!("http://127.0.0.1:{port}/api/v1");
+            cfg.model = model.into();
+            cfg.fallback = String::new();
+            let asr = Asr::new(cfg, &dir);
+            let res = asr.transcribe(&wav, &ctx).await.unwrap();
+            assert_eq!(res["text"], "check seimei");
+            let body = seen.lock().unwrap().last().unwrap().clone();
+            if expect_keyterms {
+                assert_eq!(body["keyterms"], json!(["seimei", "shikigami"]), "{model}: {body}");
+                assert!(body.get("provider").is_none(), "{model} should not set provider options: {body}");
+            } else {
+                assert!(body.get("keyterms").is_none(), "{model} should not set keyterms: {body}");
+                assert!(body.get("provider").is_none(), "{model} should not set provider options: {body}");
+            }
+            if expect_json_fmt {
+                assert_eq!(body["response_format"], "json", "{model}: {body}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

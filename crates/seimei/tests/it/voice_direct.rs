@@ -1,6 +1,5 @@
 //! A direct voice call through /api/voice/ws (docs/voice-direct.md), with the fake agent CLI as the dispatcher.
-//! A fake OpenRouter does speech recognition, pre-think and speech, and a fake HeyGen speaks with the account's voice until its credit runs out.
-//! It covers pre-think's lookups, the message to the dispatcher, its reply spoken back as the first sound, a barge, a mute and a hang up, and the thread's events.
+//! Covers both the OpenRouter + HeyGen fallback path and direct Google Gemini Live (`gemini-transcribe-live-1`) + Gemini 3.8 TTS, plus streaming dictation (`/api/asr/ws`), `POST /api/asr` and `asr.sock`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,7 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::dispatcher::{after, app_full, until};
 
-const WORDS: &str = "Is the lantern benchmark done?";
+const WORDS: &str = "Is the lantern benchmark done? Also tell me what the board says about the kiln run, the open tasks, the release notes, the recent test runs, and whether any shikigami left a summary waiting in the thread before we wrap up today.";
 /// What a short clause is heard as: words that trail off, so the turn waits for more.
 const HALF: &str = "and the kiln, like";
 /// What a 3 to 4 s clause is heard as: the user asks for quiet, and the dispatcher mutes their mic.
@@ -44,7 +43,7 @@ fn a_direct_voice_call_on_the_fakes() {
 /// What the fake OpenRouter was asked, by path.
 type Asked = Arc<Mutex<Vec<(String, Value)>>>;
 
-/// OpenRouter's three endpoints and HeyGen's speech: recognition hears WORDS, pre-think asks for lookups, speech is 200 ms of tone per piece.
+/// OpenRouter's endpoints and HeyGen's speech: recognition hears WORDS, speech is 200 ms of tone per piece.
 /// HeyGen speaks the first piece, then answers 402 as an account out of credit does.
 async fn fake_openrouter(asked: Asked) -> u16 {
     let route = |path: &'static str, asked: Asked| {
@@ -68,10 +67,6 @@ async fn fake_openrouter(asked: Asked) -> u16 {
                             .collect();
                         ([("content-type", "audio/pcm;rate=16000;channels=1")], pcm).into_response()
                     }
-                    "think" => {
-                        let guess = json!({"lookups": [{"tool": "board", "query": "lantern"}]});
-                        axum::Json(json!({"choices": [{"message": {"content": guess.to_string()}}]})).into_response()
-                    }
                     _ => {
                         // A clause of under 1.8 s, pre-roll and pause included, is the half sentence.
                         let wav = body.0["input_audio"]["data"].as_str().map_or(0, str::len) * 3 / 4;
@@ -91,7 +86,6 @@ async fn fake_openrouter(asked: Asked) -> u16 {
     use axum::response::IntoResponse;
     let app = axum::Router::new()
         .route("/api/v1/audio/transcriptions", route("asr", asked.clone()))
-        .route("/api/v1/chat/completions", route("think", asked.clone()))
         .route("/api/v1/audio/speech", route("speech", asked.clone()))
         .route("/v3/models/audio/tts/stream", route("heygen", asked.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -187,12 +181,10 @@ async fn run(base: PathBuf) {
     assert!(until(10, || got.lock().unwrap().1 >= want).await, "each piece's 200 ms of audio went down");
     assert!(msgs().iter().any(|m| m["type"] == "said" && m["who"] == "user" && m["text"] == WORDS));
 
-    // The dispatcher got the words and the board lookup's answer.
+    // The dispatcher got the words straight from transcription (no pre-think lookups).
     let heard = std::fs::read_to_string(base.join("heard.jsonl")).unwrap_or_default();
     assert!(heard.contains(&format!("[voice call] {WORDS}")), "{heard}");
-    assert!(heard.contains("lantern benchmark") && !heard.contains("already said"), "{heard}");
-    let asked_paths: Vec<String> = asked.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
-    assert!(asked_paths.iter().any(|p| p == "think"), "{asked_paths:?}");
+    assert!(!heard.contains("looked up while the user talked"), "{heard}");
     let speech: Vec<String> = (asked.lock().unwrap().iter())
         .filter(|(p, _)| p == "speech")
         .map(|(_, b)| b["input"].as_str().unwrap_or("").to_string())
@@ -304,4 +296,268 @@ async fn run(base: PathBuf) {
     let first = words[0]["id"].as_i64().unwrap();
     assert!(evs.iter().any(|e| e["type"] == "assistant" && e["re"] == first));
     assert!(until(10, || after(&app, from).iter().any(|e| e["type"] == "voice_end")).await);
+}
+
+/// Mock Google Gemini Live WebSocket (`gemini-transcribe-live-1`) and Gemini 3.8 TTS HTTP server.
+async fn fake_google(seen_setup: Arc<Mutex<Vec<Value>>>, seen_tts: Arc<Mutex<Vec<Value>>>) -> u16 {
+    use axum::extract::ws::{Message as WsMsg, WebSocketUpgrade};
+    use axum::response::IntoResponse;
+
+    let ws_handler = {
+        let seen_setup = seen_setup.clone();
+        move |ws: WebSocketUpgrade| {
+            let seen_setup = seen_setup.clone();
+            async move {
+                ws.on_upgrade(move |mut sock| async move {
+                    let Some(Ok(WsMsg::Text(first))) = sock.recv().await else { return };
+                    let setup: Value = serde_json::from_str(&first).unwrap_or_default();
+                    seen_setup.lock().unwrap().push(setup);
+                    let _ = sock.send(WsMsg::Text(json!({"setupComplete": {}}).to_string().into())).await;
+                    let mut chunks = 0usize;
+                    while let Some(Ok(WsMsg::Text(t))) = sock.recv().await {
+                        let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                        if v["realtimeInput"]["audio"].is_object() {
+                            chunks += 1;
+                            if chunks == 1 {
+                                let _ = sock
+                                    .send(WsMsg::Text(
+                                        json!({"serverContent": {"interimInputTranscription": {"text": "Is the lantern"}}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                            }
+                        } else if v["realtimeInput"]["audioStreamEnd"] == true {
+                            let _ = sock
+                                .send(WsMsg::Text(
+                                    json!({
+                                        "serverContent": {
+                                            "inputTranscription": {
+                                                "text": WORDS,
+                                                "finished": true
+                                            },
+                                            "turnComplete": true
+                                        }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            break;
+                        }
+                    }
+                })
+            }
+        }
+    };
+
+    let tts_handler = {
+        let seen_tts = seen_tts.clone();
+        move |body: axum::Json<Value>| {
+            let seen_tts = seen_tts.clone();
+            async move {
+                seen_tts.lock().unwrap().push(body.0);
+                // 200 ms at 24 kHz = 4800 samples -> resampled to 3200 samples (6400 bytes) at 16 kHz.
+                let pcm24: Vec<u8> = (0..4800i32)
+                    .flat_map(|i| (((f64::from(i) * 0.15).sin() * 8000.0) as i16).to_le_bytes())
+                    .collect();
+                let b64 = openssl::base64::encode_block(&pcm24);
+                axum::Json(json!({
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "inlineData": {
+                                    "mimeType": "audio/L16;codec=pcm;rate=24000",
+                                    "data": b64
+                                }
+                            }]
+                        }
+                    }]
+                }))
+                .into_response()
+            }
+        }
+    };
+
+    let app = axum::Router::new()
+        .route("/ws", axum::routing::get(ws_handler))
+        .route("/v1beta/models/gemini-3.8-flash-lite-tts:generateContent", axum::routing::post(tts_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+#[test]
+fn google_live_call_and_streaming_dictation() {
+    let base = std::env::temp_dir().join(format!("seimei-google-voice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for d in ["state", "work", "agent", "cfg/seimei", "run", "data", "keys"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut env = crate::env::Env::lock();
+    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
+    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
+    env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    env.set("XDG_DATA_HOME", base.join("data"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_google(base.canonicalize().unwrap()));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_google(base: PathBuf) {
+    let seen_setup: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen_tts: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let gport = fake_google(seen_setup.clone(), seen_tts.clone()).await;
+
+    std::fs::write(base.join("keys/google.key"), "gm-fake-key\n").unwrap();
+    std::fs::create_dir_all(base.join("state/asr")).unwrap();
+    std::fs::write(base.join("state/asr/words.txt"), "seimei\nshikigami\n").unwrap();
+
+    let asr_tbl: toml::Table = format!(
+        "google_key_file = \"{}/keys/google.key\"\ngoogle_url = \"ws://127.0.0.1:{gport}/ws\"\nkey_file = \"{}/keys/missing\"\n",
+        base.display(),
+        base.display(),
+    )
+    .parse()
+    .unwrap();
+    let asr = seimei_core::asr::Asr::new(
+        seimei_core::asr::Config::from_toml(Some(&toml::Value::Table(asr_tbl))),
+        &base.join("state"),
+    );
+    let voice_tbl: toml::Table = format!(
+        "on = true\nengine = \"direct\"\ngoogle_tts_url = \"http://127.0.0.1:{gport}\"\ngoogle_tts_voice = \"Zephyr\"\n"
+    )
+    .parse()
+    .unwrap();
+    let mut app = app_full(
+        &base.join("state"),
+        &base.join("work"),
+        "",
+        seimei_core::voice::Config::from_toml(Some(&toml::Value::Table(voice_tbl))),
+        Some(asr),
+    );
+    app.origins.insert("http://localhost:8417".into());
+    let app = Arc::new(app);
+    tokio::spawn(app.dispatcher.clone().run());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap().port();
+    let router = seimei_server::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let state_dir = base.join("state");
+    let app_sock = app.clone();
+    tokio::spawn(async move { seimei_server::asr::serve_socket(app_sock, &state_dir).await });
+
+    // 1. GET /api/asr reports enabled=true and streaming=true even without an OpenRouter key.
+    let status: Value = reqwest::get(format!("http://127.0.0.1:{server}/api/asr")).await.unwrap().json().await.unwrap();
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["streaming"], true);
+
+    // 2. Streaming dictation over GET /api/asr/ws emits ready, partial, final, done.
+    let (sock, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{server}/api/asr/ws")).await.unwrap();
+    let (mut tx, mut rx) = sock.split();
+    tx.send(Message::text(json!({"type": "start", "client": "web", "chat": "seimei"}).to_string()))
+        .await
+        .unwrap();
+    let ready: Value = serde_json::from_str(rx.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["model"], "gemini-transcribe-live-1");
+    for f in frames(200, true) {
+        tx.send(Message::Binary(f.into())).await.unwrap();
+    }
+    tx.send(Message::text(json!({"type": "end"}).to_string())).await.unwrap();
+    let mut asr_msgs = vec![];
+    while let Some(Ok(Message::Text(t))) = rx.next().await {
+        let m: Value = serde_json::from_str(&t).unwrap();
+        let done = m["type"] == "done";
+        asr_msgs.push(m);
+        if done {
+            break;
+        }
+    }
+    assert!(asr_msgs.iter().any(|m| m["type"] == "partial" && m["text"] == "Is the lantern"), "{asr_msgs:?}");
+    assert!(asr_msgs.iter().any(|m| m["type"] == "final" && m["text"] == WORDS), "{asr_msgs:?}");
+
+    // 3. One-shot POST /api/asr works through gemini-transcribe-live-1.
+    let wav_samples = vec![400i16; 3200];
+    let data = (wav_samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&32_000u32.to_le_bytes());
+    wav.extend_from_slice(b"\x02\0\x10\0data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    wav.extend(wav_samples.iter().flat_map(|s| s.to_le_bytes()));
+    let post_res: Value = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{server}/api/asr"))
+        .header("content-type", "audio/wav")
+        .header("origin", "http://localhost:8417")
+        .body(wav.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_res["text"], WORDS);
+    assert_eq!(post_res["model"], "gemini-transcribe-live-1");
+
+    // 4. Local Unix socket (<state>/asr.sock) still serves one-shot WAV transcription.
+    let sock_path = base.join("state/asr.sock");
+    assert!(until(5, || sock_path.exists()).await, "asr.sock did not appear");
+    let mut us = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!(
+        "POST /asr HTTP/1.1\r\nhost: localhost\r\ncontent-type: audio/wav\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        wav.len()
+    );
+    us.write_all(req.as_bytes()).await.unwrap();
+    us.write_all(&wav).await.unwrap();
+    let mut resp = Vec::new();
+    us.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.contains(WORDS), "{resp_str}");
+
+    // 5. Direct voice call over /api/voice/ws streams live to gemini-transcribe-live-1 and speaks via direct Gemini TTS.
+    let (vsock, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{server}/api/voice/ws")).await.unwrap();
+    let (mut vtx, mut vrx) = vsock.split();
+    let got: Arc<Mutex<(Vec<Value>, usize)>> = Arc::default();
+    let reader = {
+        let got = got.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = vrx.next().await {
+                match msg {
+                    Message::Binary(b) => got.lock().unwrap().1 += b.len(),
+                    Message::Text(t) => got.lock().unwrap().0.push(serde_json::from_str(&t).unwrap()),
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        })
+    };
+    let mut talk = frames(1000, false);
+    talk.extend(frames(1000, true));
+    talk.extend(frames(2700, false));
+    for f in talk {
+        vtx.send(Message::Binary(f.into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let msgs = || got.lock().unwrap().0.clone();
+    assert!(
+        until(20, || msgs().iter().any(|m| m["type"] == "said" && m["who"] == "partner")).await,
+        "no partner reply: {:?}",
+        msgs()
+    );
+    assert!(msgs().iter().any(|m| m["type"] == "said" && m["who"] == "user" && m["text"] == WORDS));
+    assert!(until(10, || got.lock().unwrap().1 >= 6400).await, "no resampled TTS audio received");
+    assert!(seen_tts.lock().unwrap().iter().any(|b| b["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Zephyr"));
+    assert!(seen_setup.lock().unwrap().iter().any(|s| s["setup"]["inputAudioTranscription"]["customVocabulary"].as_array().is_some_and(|a| a.iter().any(|v| v == "seimei"))));
+    let _ = vtx.send(Message::text(json!({"type": "end"}).to_string())).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), reader).await;
 }

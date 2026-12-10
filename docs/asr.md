@@ -1,6 +1,6 @@
 # Dictation
 
-The mic in the composer of the app and the page turns speech into text with a speech model on OpenRouter. The text lands in the composer for you to edit, and nothing is sent until you send it.
+The mic in the composer turns speech into text through direct Google Gemini Live (`gemini-transcribe-live-1`) or OpenRouter. The text lands in the composer for you to edit, and nothing is sent until you send it.
 
 The model is biased toward the words of what you work on: the open chat, the agents and the board. The keys are in [config.md](config.md), under `[asr]`.
 
@@ -10,11 +10,13 @@ seimei builds a word list from live context, sends it with the audio, and then f
 
 ### Input
 
-Two routes take a 16 kHz mono WAV of up to 2 minutes. `POST /api/asr` serves the app and the page with the usual login, and `~/.local/share/seimei/asr.sock` serves a local dictation tool.
+Three routes serve dictation: `GET /api/asr/ws`, `POST /api/asr`, and `~/.local/share/seimei/asr.sock`. The socket has mode 600 and needs no login.
 
-The socket has mode 600 and needs no login.
+- `GET /api/asr/ws` streams 16 kHz mono PCM16 frames from the app and the page to `gemini-transcribe-live-1`. It sends back live partial and final transcript events.
+- `POST /api/asr` takes a 16 kHz mono WAV of up to 2 minutes with the usual login.
+- `~/.local/share/seimei/asr.sock` takes the same WAV from a local dictation tool.
 
-The `X-Seimei-Asr` header carries a hint as JSON, and every field is optional:
+The `X-Seimei-Asr` header on `POST /api/asr` carries a hint as JSON, as does the initial `start` frame on `/api/asr/ws`. Every field is optional:
 
 - `chat`: `seimei`, `w:<worker id>` or `s:<session pid>`.
 - `window`: `{app_id, title, cwd}`, the focused window on the server.
@@ -23,7 +25,7 @@ The `X-Seimei-Asr` header carries a hint as JSON, and every field is optional:
 
 ### The word list
 
-seimei ranks the words for each request and caps the list at `vocab_max`, 100 by default. The sources come in this order:
+seimei ranks the words for each request and caps the list at `vocab_max`, 100 by default (up to 1,000 for Google and `keyterms` models). The sources come in this order:
 
 1. Pins in `asr/words.txt`, spelled as they should come out.
 2. Rare words from the open chat's last 20 messages, and its agent's name and project.
@@ -36,9 +38,11 @@ A word is rare when it is not English, has 3 to 30 characters, and is not a hash
 
 ### Transcription
 
-The audio goes to `microsoft/mai-transcribe-2`, with the list as Azure's `phraseList`. On failure it goes to `mistralai/voxtral-mini-transcribe-3-0`, with the list as `context_bias` and one short description.
+When `[asr] google_key_file` is set, audio streams directly to Google's `gemini-transcribe-live-1` over `BidiGenerateContent` WebSocket with the ranked list as `customVocabulary` (up to 1,000 terms). One-shot WAV requests on `POST /api/asr` and `asr.sock` stream through `gemini-transcribe-live-1` too.
 
-The description reads "Dictation to seimei about <project> with <agent names>". A 400 is tried again without the list. "Thank you." and the like on a clip under 2 s are dropped as noise.
+Without `google_key_file`, or if Google fails, one-shot requests fall back to OpenRouter. `google/gemini-3.5-transcribe` and `microsoft/mai-transcribe-2.5` receive top-level `keyterms` (up to 1,000 terms). `microsoft/mai-transcribe-2` receives Azure's `phraseList`, `mistralai/voxtral-mini-transcribe-3-0` receives `context_bias` with one short description, and `google/chirp-3` is called with `response_format: "json"` and no vocabulary biasing.
+
+The description for Voxtral reads "Dictation to seimei about <project> with <agent names>". A 400 is tried again without the list. "Thank you." and the like on a clip under 2 s are dropped as noise.
 
 ### The fixer
 
@@ -71,7 +75,9 @@ Only terms go out, never chat text. Terms can still name people and clients, so 
 
 Tap the mic to record, the square to stop, and x to drop the recording. The text lands at the cursor and is marked for 2 s.
 
-The clients send the speech phrase by phrase, as a local dictate tool does. A pause ends a phrase, and that phrase goes to `/api/asr` while you go on talking. At the square only the last phrase is left to wait for.
+When `[asr] google_key_file` is set, the page and the app stream 16 kHz PCM16 frames to `/api/asr/ws`. Live partial and finalized words appear in the composer as you talk.
+
+When `/api/asr/ws` is unavailable, the clients fall back to sending speech phrase by phrase to `POST /api/asr`. A pause ends a phrase, and that phrase goes to `/api/asr` while you go on talking. At the square only the last phrase is left to wait for.
 
 - A phrase ends at a 400 ms pause or after 15 seconds. It goes out 250 ms into the pause, and is dropped if you go on talking.
 - Voice is the level over 100 ms, 8 dB above the room's noise floor (the 5th percentile of the last 10 s). A phrase keeps 500 ms from before it starts, and one with under 300 ms of voice is dropped.

@@ -1,15 +1,20 @@
 //! Dictation routes (docs/asr.md): `POST /api/asr` takes a 16 kHz mono WAV and the client's hint in `X-Seimei-Asr`, adds the context seimei knows and returns the text.
+//! `GET /api/asr/ws` streams 16 kHz mono PCM16 frames to `gemini-transcribe-live-1` and sends back live partial and final transcript events.
 //! A local client posts the same to `<state>/asr.sock` (mode 600 in the 700 state dir: this user only, no login), which also takes `/edit`.
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Router;
+use axum::extract::ws::{Message, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use seimei_core::asr::google::LiveEvent;
 use seimei_core::asr::{Context, Window};
+use seimei_core::auth::Auth;
 use serde_json::{Value, json};
 
 use crate::{App, json_status, ok, text};
@@ -96,7 +101,10 @@ fn hint(headers: &HeaderMap) -> Value {
 
 async fn run(app: Arc<App>, req: Request, client: &str) -> Response {
     let Some(asr) = app.asr.clone().filter(|a| a.enabled()) else {
-        return text(StatusCode::SERVICE_UNAVAILABLE, "dictation is off: no OpenRouter key ([asr] key_file)");
+        return text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dictation is off: no Google or OpenRouter key ([asr] google_key_file or key_file)",
+        );
     };
     let h = hint(req.headers());
     let client = h["client"].as_str().unwrap_or(client).to_string();
@@ -122,9 +130,232 @@ pub async fn transcribe(State(app): Shared, req: Request) -> Response {
     run(app, req, "phone").await
 }
 
-/// Whether to show the mic.
+/// Whether to show the mic and whether live streaming dictation over `/api/asr/ws` is available.
 pub async fn status(State(app): Shared) -> Response {
-    ok(json!({"enabled": app.asr.as_ref().is_some_and(|a| a.enabled())}))
+    let enabled = app.asr.as_ref().is_some_and(|a| a.enabled());
+    let streaming = app.asr.as_ref().is_some_and(|a| a.google_enabled());
+    ok(json!({"enabled": enabled, "streaming": streaming}))
+}
+
+/// Live streaming dictation over WebSocket: initial JSON hint frame (`start`), continuous 16 kHz mono PCM16 binary frames, and `end`/`drop` control frames.
+/// Streams back `ready`, `partial`, `final`, `done` and `error`.
+pub async fn ws(
+    State(app): Shared,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let Some(asr) = app.asr.clone().filter(|a| a.google_enabled()) else {
+        return text(StatusCode::SERVICE_UNAVAILABLE, "streaming dictation requires [asr] google_key_file");
+    };
+    // A browser sends the login cookie with a WebSocket from any site: only the page's own origins may open one.
+    let origin = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if app.auth.is_some() && Auth::bearer(&headers).is_none() && !app.origins.contains(origin) {
+        return text(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(e) => return e.into_response(),
+    };
+    ws.on_upgrade(move |mut sock| async move {
+        let mut shut = app.shutdown_rx();
+        let mut first_pcm: Option<Vec<u8>> = None;
+        let first_msg = tokio::select! {
+            _ = crate::wait_shutdown(&mut shut) => return,
+            m = tokio::time::timeout(Duration::from_secs(5), sock.recv()) => m,
+        };
+        let hint = match first_msg {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or_else(|_| json!({}));
+                if v["type"].as_str() == Some("drop") {
+                    return;
+                }
+                v
+            }
+            Ok(Some(Ok(Message::Binary(b)))) => {
+                first_pcm = Some(b.to_vec());
+                json!({})
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return,
+            _ => json!({}),
+        };
+        let client = hint["client"].as_str().unwrap_or("phone").to_string();
+        let ctx = tokio::task::spawn_blocking({
+            let (app, hint, client) = (app.clone(), hint.clone(), client.clone());
+            move || context(&app, &hint, &client)
+        })
+        .await
+        .unwrap_or_default();
+        let model = if asr.cfg.google_model.is_empty() {
+            seimei_core::asr::google::DEFAULT_MODEL.to_string()
+        } else {
+            asr.cfg.google_model.clone()
+        };
+        let (mut live, terms, list) = match asr.live_session(&ctx, &[]).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = sock.send(Message::Text(json!({"type": "error", "text": e}).to_string().into())).await;
+                let _ = sock.send(Message::Close(None)).await;
+                return;
+            }
+        };
+        if sock
+            .send(Message::Text(json!({"type": "ready", "model": model, "terms": terms.len()}).to_string().into()))
+            .await
+            .is_err()
+        {
+            live.close().await;
+            return;
+        }
+        let mut audio_bytes: usize = 0;
+        let mut seg_started = Instant::now();
+        if let Some(pcm) = first_pcm {
+            audio_bytes += pcm.len();
+            if let Err(e) = live.send_pcm(&pcm).await {
+                let _ = sock.send(Message::Text(json!({"type": "error", "text": e}).to_string().into())).await;
+                live.close().await;
+                return;
+            }
+        }
+        let mut ended = false;
+        let mut last_partial = String::new();
+        let mut flush_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let flush_wait = async {
+                match flush_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = crate::wait_shutdown(&mut shut) => {
+                    let _ = sock.send(Message::Close(None)).await;
+                    break;
+                }
+                _ = flush_wait => {
+                    if !last_partial.is_empty() {
+                        let raw = std::mem::take(&mut last_partial);
+                        let secs = audio_bytes as f64 / 32_000.0;
+                        let ms = seg_started.elapsed().as_millis() as u64;
+                        let out = asr.finalize_text(&raw, &terms, &list, "", &ctx, &model, secs, ms, Value::Null, !terms.is_empty());
+                        let _ = sock.send(Message::Text(json!({
+                            "type": "final",
+                            "text": out["text"],
+                            "raw": out["raw"],
+                            "fixed": out["fixed"],
+                            "model": out["model"],
+                        }).to_string().into())).await;
+                    }
+                    let _ = sock.send(Message::Text(json!({"type": "done"}).to_string().into())).await;
+                    let _ = sock.send(Message::Close(None)).await;
+                    break;
+                }
+                msg = sock.recv() => match msg {
+                    Some(Ok(Message::Binary(pcm))) => {
+                        if !ended {
+                            audio_bytes += pcm.len();
+                            if let Err(e) = live.send_pcm(&pcm).await {
+                                let _ = sock.send(Message::Text(json!({"type": "error", "text": e}).to_string().into())).await;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Text(t))) => {
+                        let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                        match v["type"].as_str() {
+                            Some("end") if !ended => {
+                                ended = true;
+                                flush_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                                if let Err(e) = live.end_audio().await {
+                                    let _ = sock.send(Message::Text(json!({"type": "error", "text": e}).to_string().into())).await;
+                                    break;
+                                }
+                            }
+                            Some("drop") => break,
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                },
+                ev = live.recv() => match ev {
+                    Some(LiveEvent::Partial(raw)) => {
+                        last_partial = raw.clone();
+                        let cleaned = asr.clean(&raw, &terms);
+                        if sock.send(Message::Text(json!({
+                            "type": "partial",
+                            "text": cleaned.text,
+                            "raw": raw,
+                        }).to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(LiveEvent::Final(raw)) => {
+                        last_partial.clear();
+                        let secs = audio_bytes as f64 / 32_000.0;
+                        let ms = seg_started.elapsed().as_millis() as u64;
+                        audio_bytes = 0;
+                        seg_started = Instant::now();
+                        let out = asr.finalize_text(&raw, &terms, &list, "", &ctx, &model, secs, ms, Value::Null, !terms.is_empty());
+                        if sock.send(Message::Text(json!({
+                            "type": "final",
+                            "text": out["text"],
+                            "raw": out["raw"],
+                            "fixed": out["fixed"],
+                            "model": out["model"],
+                        }).to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(LiveEvent::TurnComplete) => {
+                        if ended {
+                            if !last_partial.is_empty() {
+                                let raw = std::mem::take(&mut last_partial);
+                                let secs = audio_bytes as f64 / 32_000.0;
+                                let ms = seg_started.elapsed().as_millis() as u64;
+                                let out = asr.finalize_text(&raw, &terms, &list, "", &ctx, &model, secs, ms, Value::Null, !terms.is_empty());
+                                let _ = sock.send(Message::Text(json!({
+                                    "type": "final",
+                                    "text": out["text"],
+                                    "raw": out["raw"],
+                                    "fixed": out["fixed"],
+                                    "model": out["model"],
+                                }).to_string().into())).await;
+                            }
+                            let _ = sock.send(Message::Text(json!({"type": "done"}).to_string().into())).await;
+                            let _ = sock.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
+                    Some(LiveEvent::Error(e)) => {
+                        let _ = sock.send(Message::Text(json!({"type": "error", "text": e}).to_string().into())).await;
+                        let _ = sock.send(Message::Close(None)).await;
+                        break;
+                    }
+                    None => {
+                        if !last_partial.is_empty() {
+                            let raw = std::mem::take(&mut last_partial);
+                            let secs = audio_bytes as f64 / 32_000.0;
+                            let ms = seg_started.elapsed().as_millis() as u64;
+                            let out = asr.finalize_text(&raw, &terms, &list, "", &ctx, &model, secs, ms, Value::Null, !terms.is_empty());
+                            let _ = sock.send(Message::Text(json!({
+                                "type": "final",
+                                "text": out["text"],
+                                "raw": out["raw"],
+                                "fixed": out["fixed"],
+                                "model": out["model"],
+                            }).to_string().into())).await;
+                        }
+                        if ended {
+                            let _ = sock.send(Message::Text(json!({"type": "done"}).to_string().into())).await;
+                        }
+                        let _ = sock.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+        }
+        live.close().await;
+    })
 }
 
 /// {dictated, sent}: the words the user changed before sending are logged as candidates for fixes.

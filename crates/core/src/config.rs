@@ -314,6 +314,8 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
         "url": asr.url,
         "model": asr.model,
         "fallback": asr.fallback,
+        "google_model": asr.google_model,
+        "google_url": asr.google_url,
         "language": asr.language,
         "vocab_max": asr.vocab_max,
         "zdr": asr.zdr,
@@ -351,6 +353,11 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
     voice_map.insert("search_model".into(), json!(voice.search_model));
     voice_map.insert("tts_model".into(), json!(voice.tts_model));
     voice_map.insert("tts_voice".into(), json!(voice.tts_voice));
+    voice_map.insert("tts_instructions".into(), json!(voice.tts_instructions));
+    voice_map.insert("google_tts_model".into(), json!(voice.google_tts_model));
+    voice_map.insert("google_tts_voice".into(), json!(voice.google_tts_voice));
+    voice_map.insert("google_tts_instructions".into(), json!(voice.google_tts_instructions));
+    voice_map.insert("google_tts_url".into(), json!(voice.google_tts_url));
     voice_map.insert("heygen_voice".into(), json!(voice.heygen_voice));
     voice_map.insert("heygen_model".into(), json!(voice.heygen_model));
     voice_map.insert("heygen_url".into(), json!(voice.heygen_url));
@@ -359,7 +366,6 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
     voice_map.insert("end_trailing_ms".into(), json!(voice.end_trailing_ms));
     voice_map.insert("near_db".into(), json!(voice.near_db));
     voice_map.insert("floor_db".into(), json!(voice.floor_db));
-    voice_map.insert("think_model".into(), json!(voice.think_model));
 
     let mut root = Map::new();
     root.insert(
@@ -729,22 +735,24 @@ fn validate_theme_side(side: &str, sub: &toml::Table, errors: &mut Vec<String>) 
 }
 
 fn validate_asr(t: &toml::Table, errors: &mut Vec<String>) {
-    for key in ["url", "model", "fallback", "language"] {
+    for key in ["url", "model", "fallback", "google_model", "google_url", "language"] {
         if let Some(v) = t.get(key)
             && !v.is_str()
         {
             errors.push(format!("[asr] {key} must be a string"));
         }
     }
-    if let Some(v) = t.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
-        && url::Url::parse(v).is_err()
-    {
-        errors.push(format!("[asr] url {v:?} is not a valid URL"));
+    for key in ["url", "google_url"] {
+        if let Some(v) = t.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            && url::Url::parse(v).is_err()
+        {
+            errors.push(format!("[asr] {key} {v:?} is not a valid URL"));
+        }
     }
     if let Some(v) = t.get("vocab_max") {
         match v.as_integer() {
-            Some(n) if (0..=400).contains(&n) => {}
-            _ => errors.push("[asr] vocab_max must be an integer between 0 and 400".into()),
+            Some(n) if (0..=1000).contains(&n) => {}
+            _ => errors.push("[asr] vocab_max must be an integer between 0 and 1000".into()),
         }
     }
     if let Some(v) = t.get("zdr")
@@ -1187,7 +1195,7 @@ fn is_clearable_empty(sec: &str, key: &str, v: &Value) -> bool {
             | ("dispatcher", "model" | "effort" | "name" | "harness")
             | ("workers", "harness")
             | ("theme", "accent" | "primary" | "seed" | "name")
-            | ("voice", "voice" | "memory" | "heygen_voice")
+            | ("voice", "voice" | "memory" | "heygen_voice" | "tts_instructions" | "google_tts_instructions")
     )
 }
 
@@ -1983,7 +1991,7 @@ password_hash = "argon2-secret"
             "[dispatcher]\neffort = \"turbo\"\n",
             "[dispatcher]\nharness = \"acp:missing\"\n",
             "[approvals]\ndispatcher = \"yolo\"\n",
-            "[asr]\nvocab_max = 999\n",
+            "[asr]\nvocab_max = 1500\n",
             "[voice]\naudio_speed = 9.0\n",
             "[agents.bad]\nargs = [\"--x\"]\n",
         ];

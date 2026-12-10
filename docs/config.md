@@ -44,29 +44,37 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `protocol` | `acp` | `codex` for `codex app-server` |
 | | `model` | none | default ACP model id set on session open |
 | | `models` | `[]` | ACP model ids summon and tune may pick |
-| `[asr]` | `key_file` | `~/.config/seimei/openrouter-key` | the OpenRouter key for dictation |
+| `[asr]` | `google_key_file` | none | direct Gemini API key for live streaming (`gemini-transcribe-live-1`) |
+| | `google_model` | `gemini-transcribe-live-1` | direct Google live transcription model |
+| | `google_url` | Gemini Live WebSocket | direct Google `BidiGenerateContent` WebSocket endpoint |
+| | `key_file` | `~/.config/seimei/openrouter-key` | the OpenRouter key for dictation |
 | | `url` | `https://openrouter.ai/api/v1` | OpenRouter's API, for dictation and direct voice calls |
-| | `model` | `microsoft/mai-transcribe-2` | the transcription model |
+| | `model` | `microsoft/mai-transcribe-2` | the OpenRouter transcription model |
 | | `fallback` | `mistralai/voxtral-mini-transcribe-3-0` | the model that gets the call when the first fails |
 | | `language` | `en` | the spoken language |
-| | `vocab_max` | 100 | the most terms sent with a clip |
+| | `vocab_max` | 100 | the most terms sent with a clip (up to 1000) |
 | | `zdr` | `false` | use only providers that keep no data |
 | | `deny` | `[]` | words and globs never sent |
 | `[asr.sources]` | `chat`, `names`, `board`, `window`, `draft`, `auto` | all `true` | one switch per source of the word list |
 | `[voice]` | `on` | `false` | voice mode, see [voice.md](voice.md) |
 | | `engine` | `phonic` | `direct`: the dispatcher answers, see [voice-direct.md](voice-direct.md) |
+| | `google_tts_model` | `gemini-3.8-flash-lite-tts` | direct Gemini TTS model |
+| | `google_tts_voice` | `Zephyr` | direct Gemini TTS voice name |
+| | `google_tts_instructions` | empty | optional style instructions for direct Gemini TTS |
+| | `google_tts_url` | `https://generativelanguage.googleapis.com` | direct Gemini TTS API base |
+| | `google_key_file` | none | optional Google key override for TTS (defaults to `[asr] google_key_file`) |
 | | `tts_model` | `heygen/heygen-voice-1-turbo` | direct mode's speech model on OpenRouter |
 | | `tts_voice` | `bram` | its voice |
-| | `heygen_voice` | empty | a HeyGen account's voice; empty for OpenRouter only |
+| | `tts_instructions` | empty | optional style instructions for OpenRouter TTS |
+| | `heygen_voice` | empty | a HeyGen account's voice; empty to skip HeyGen |
 | | `heygen_model` | `heygen-voice-1-turbo` | HeyGen's speech model |
 | | `heygen_key_file` | `~/.config/heygen/api_key` | the HeyGen API key |
 | | `heygen_url` | `https://api.heygen.com` | HeyGen's API |
-| | `tts_fallback` | `true` | `tts_voice` on OpenRouter speaks when HeyGen fails |
+| | `tts_fallback` | `true` | fall back to HeyGen or OpenRouter when primary TTS fails |
 | | `end_finished_ms` | 400 | the silence that ends a turn whose words sound finished |
 | | `end_trailing_ms` | 2500 | the silence that ends a turn whose words trail off |
 | | `near_db` | 15 | how far under the user's level speech is someone else's |
 | | `floor_db` | -60 | the least level of the user's voice, in dBFS |
-| | `think_model` | `mistralai/mistral-small-3.2-24b-instruct` | direct mode's pre-think model |
 | | `key_file` | `~/.config/phonic/api_key` | the Phonic API key |
 | | `url` | `wss://api.phonic.ai/v1/sts/ws` | Phonic's conversation socket |
 | | `model` | `phonic-1` | the speech-to-speech model |
@@ -108,7 +116,7 @@ Notes on the keys:
 - `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes).
 - `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. seimei's own secrets, which [security.md](security.md) lists, are always denied, and the list adds to them. Claude Code sessions get them all as Read and Edit deny rules.
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
-- Without the OpenRouter key in `key_file` the mic is not shown, see [asr.md](asr.md). `vocab_max` stays at 100 because MAI got worse with 150.
+- Without a key in `[asr] google_key_file` or `[asr] key_file` the mic is not shown, see [asr.md](asr.md). `vocab_max` defaults to 100 and accepts up to 1,000 for Google and `keyterms` models.
 - `zdr` sets OpenRouter's `provider.zdr`. Both default models have such a provider.
 - With every `[asr.sources]` switch off, only the pins in `asr/words.txt` are sent.
 - `[voice] roots` takes absolute paths or paths under `~`. The memory folder and seimei's `notes.md` are readable besides them. Without roots or memory there are no file tools.

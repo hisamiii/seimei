@@ -1,9 +1,9 @@
 // Dictation in the composer (docs/asr.md): tap the mic, talk, tap the square; the text lands at the cursor.
 // seimei transcribes it with the open chat's words; nothing is sent on its own.
-// Each phrase goes to the server as soon as a pause ends it (phrases.js), so only the last one is left to wait for at the square.
-// The texts come in as they will, and go into the draft in the order they were said; while recording, the draft shows above the bar.
+// When /api/asr/ws is available, audio streams live and words appear as you talk; otherwise phrases.js falls back to POST /api/asr.
 import { $, post, snack, say, toLogin } from './util.js';
 import { Phrases } from './phrases.js';
+import { Down, FRAME, toPcm16 } from './pcm.js';
 
 const input = $('input'), field = input.closest('.field'), mic = $('mic'), drop = $('mic-drop');
 const level = $('mic-level'), time = $('mic-time'), live = $('mic-live');
@@ -12,7 +12,9 @@ const BARS = 24;
 const MAX_MS = 600000, IDLE_MS = 60000;
 // A phrase not back by then goes again, and the first answer wins: one call in about 25 takes seconds upstream.
 const SLOW_MS = 6000;
-let rec = null, busy = false, starting = false, dictated = '';
+// Cap early frames kept while waiting for /api/asr/ws ready, in case dictation falls back to POST /api/asr.
+const PRE_FRAMES_MAX = 250;
+let rec = null, busy = false, starting = false, dictated = '', canStream = false;
 
 for (let i = 0; i < BARS; i++) level.append(document.createElement('i'));
 
@@ -31,19 +33,134 @@ function show(mode) {
   if (!recording) input.dispatchEvent(new Event('input'));
 }
 
-// The draft as it will be, with the newest phrase tinted and dots while a phrase is on its way.
+// The draft as it will be, with the newest phrase (or live partial) tinted and dots while audio is in flight.
 function paint(s) {
-  const v = input.value, waiting = [...s.slots].some(([seq, slot]) => seq >= s.next && !slot.cancelled);
+  const v = input.value;
+  const waiting = [...s.slots].some(([seq, slot]) => seq >= s.next && !slot.cancelled) || (!!s.ws && !s.wsReady);
   const mark = document.createElement('span');
   mark.className = 'wait';
   if (waiting) mark.append(...[0, 1, 2].map(() => document.createElement('i')));
   const fresh = document.createElement('span');
   fresh.className = 'new';
   fresh.textContent = v.slice(s.fresh, s.at);
-  live.replaceChildren(v.slice(0, s.fresh), fresh, mark, v.slice(s.at));
-  live.hidden = !v && !waiting;
+  const parts = [v.slice(0, s.fresh), fresh];
+  if (s.partial) {
+    const before = v.slice(0, s.at);
+    const lead = before && !/\s$/.test(before) ? ' ' : '';
+    const partial = document.createElement('span');
+    partial.className = 'new';
+    partial.textContent = lead + s.partial;
+    parts.push(partial);
+  }
+  parts.push(mark, v.slice(s.at));
+  live.replaceChildren(...parts);
+  live.hidden = !v && !s.partial && !waiting;
   // Keep where the text goes in view.
   live.scrollTop = Math.max(0, mark.offsetTop + mark.offsetHeight + 8 - live.clientHeight);
+}
+
+function openStream(s) {
+  const url = new URL('api/asr/ws', location.href);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  s.ws = ws;
+  ws.onopen = () => {
+    if (s.dropped || s.ws !== ws) return;
+    const draft = input.value.slice(0, s.at).slice(-2000);
+    ws.send(JSON.stringify({ type: 'start', client: 'web', chat: 'seimei', screen: 'chat', draft }));
+  };
+  ws.onmessage = (e) => {
+    if (s.dropped || s.ws !== ws || typeof e.data !== 'string') return;
+    let m;
+    try { m = JSON.parse(e.data); } catch { return; }
+    if (m.type === 'ready') {
+      s.wsReady = true;
+      s.rawFrames = [];
+      for (const b of s.wsBuf) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(b);
+      }
+      s.wsBuf = [];
+      if (s.ending && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'end' }));
+      if (s.recording) paint(s);
+    } else if (m.type === 'partial') {
+      s.partial = (m.text || '').trim();
+      s.heard = performance.now();
+      if (s.recording) paint(s);
+    } else if (m.type === 'final') {
+      s.partial = '';
+      s.heard = performance.now();
+      const text = (m.text || '').trim();
+      if (text) insert(text, s);
+      if (s.recording) paint(s);
+    } else if (m.type === 'done') {
+      finishStream(s);
+    } else if (m.type === 'error') {
+      if (!s.wsReady) fallbackToPhrases(s);
+      else {
+        snack(m.text || "Couldn't transcribe");
+        finishStream(s);
+      }
+    }
+  };
+  ws.onerror = () => {
+    if (s.dropped || s.ws !== ws) return;
+    if (!s.wsReady) fallbackToPhrases(s);
+  };
+  ws.onclose = (e) => {
+    if (s.dropped || s.ws !== ws) return;
+    if (!s.wsReady) {
+      if (e.code === 1006) {
+        fetch('api/asr').then((r) => { if (r.status === 401) toLogin(); }).catch(() => {});
+      }
+      fallbackToPhrases(s);
+    } else if (s.ending) {
+      finishStream(s);
+    }
+  };
+}
+
+function fallbackToPhrases(s) {
+  if (!s.ws) return;
+  const ws = s.ws;
+  s.ws = null;
+  s.wsReady = false;
+  s.wsBuf = [];
+  try { ws.close(); } catch {}
+  if (s.dropped) return;
+  s.cut = new Phrases({ send: (seq, frames) => send(s, seq, frames), cancel: (seq) => cancel(s, seq) });
+  for (const f of s.rawFrames) s.cut.push(f);
+  s.rawFrames = [];
+  if (s.ending) {
+    s.ending = false;
+    clearTimeout(s.endTimer);
+    s.cut.end();
+    flush(s);
+  } else if (s.recording) {
+    paint(s);
+  }
+}
+
+function finishStream(s) {
+  if (s.streamFinished || s.dropped) return;
+  s.streamFinished = true;
+  clearTimeout(s.endTimer);
+  if (s.ws) {
+    try { s.ws.close(); } catch {}
+    s.ws = null;
+  }
+  if (s.partial) {
+    const t = s.partial;
+    s.partial = '';
+    insert(t, s);
+  }
+  dictated = `${dictated} ${s.said}`.trim();
+  busy = false;
+  show('idle');
+  if (s.said && document.activeElement !== input) {
+    input.focus();
+    input.setSelectionRange(s.at, s.at);
+  }
 }
 
 async function start() {
@@ -64,21 +181,27 @@ async function start() {
     const an = ctx.createAnalyser();
     an.fftSize = 1024;
     src.connect(an);
-    // The raw samples, in 20 ms frames for the phrase cutter; it runs only while connected, and writes silence.
+    // The raw samples, in 20 ms frames for streaming or the phrase cutter; it runs only while connected, and writes silence.
     const proc = ctx.createScriptProcessor(2048, 1, 1);
     src.connect(proc);
     proc.connect(ctx.destination);
     const s = {
       stream, ctx, an, anBuf: new Float32Array(an.fftSize), proc, t0: performance.now(), heard: performance.now(), levels: Array(BARS).fill(0), lastSec: -1,
       rate: ctx.sampleRate, per: Math.round(ctx.sampleRate / 50), carry: new Float32Array(0),
-      recording: true, slots: new Map(), next: 0, failed: [],
+      down: new Down(ctx.sampleRate), pcmCarry: new Float32Array(0),
+      ws: null, wsReady: false, wsBuf: [], rawFrames: [], partial: '', ending: false, streamFinished: false, endTimer: 0,
+      recording: true, slots: new Map(), next: 0, failed: [], cut: null,
       // Where the text goes: the cursor when the mic was tapped, then after each phrase.
       at: input.selectionEnd ?? input.value.length,
       // The draft before, for x; and where the newest phrase starts.
       draft: input.value, said: '',
     };
     s.fresh = s.at;
-    s.cut = new Phrases({ send: (seq, frames) => send(s, seq, frames), cancel: (seq) => cancel(s, seq) });
+    if (canStream) {
+      openStream(s);
+    } else {
+      s.cut = new Phrases({ send: (seq, frames) => send(s, seq, frames), cancel: (seq) => cancel(s, seq) });
+    }
     proc.onaudioprocess = (e) => frames(s, e.inputBuffer.getChannelData(0));
     rec = s;
     s.cap = setTimeout(() => finish(true), MAX_MS);
@@ -95,6 +218,36 @@ async function start() {
 
 function frames(s, x) {
   if (rec !== s) return;
+  if (s.ws) {
+    // Keep 20 ms native frames until wsReady so fallbackToPhrases can replay them without losing speech.
+    if (!s.wsReady) {
+      const buf = new Float32Array(s.carry.length + x.length);
+      buf.set(s.carry);
+      buf.set(x, s.carry.length);
+      let i = 0;
+      for (; i + s.per <= buf.length; i += s.per) {
+        if (s.rawFrames.length < PRE_FRAMES_MAX) s.rawFrames.push(buf.slice(i, i + s.per));
+      }
+      s.carry = buf.slice(i);
+    }
+    const down = s.down.push(x);
+    const pbuf = new Float32Array(s.pcmCarry.length + down.length);
+    pbuf.set(s.pcmCarry);
+    pbuf.set(down, s.pcmCarry.length);
+    let j = 0;
+    for (; j + FRAME <= pbuf.length; j += FRAME) {
+      const chunk = toPcm16(pbuf.subarray(j, j + FRAME)).buffer;
+      if (s.wsReady && s.ws.readyState === WebSocket.OPEN) {
+        s.ws.send(chunk);
+      } else if (s.wsBuf.length < PRE_FRAMES_MAX) {
+        s.wsBuf.push(chunk);
+      }
+    }
+    s.pcmCarry = pbuf.slice(j);
+    const now = performance.now();
+    if (now - s.heard > IDLE_MS) finish(true);
+    return;
+  }
   const buf = new Float32Array(s.carry.length + x.length);
   buf.set(s.carry);
   buf.set(x, s.carry.length);
@@ -131,7 +284,7 @@ function tick() {
   setTimeout(tick, 80);
 }
 
-// The square (keep) or x: the recording ends; with keep, the last phrase goes and the texts land as they come.
+// The square (keep) or x: the recording ends; with keep, the stream flushes or the last phrase goes and the texts land as they come.
 async function finish(keep) {
   const s = rec;
   if (!s) return;
@@ -145,13 +298,28 @@ async function finish(keep) {
   if (!keep) {
     // x: what this recording put in the draft goes too, unless the draft changed since.
     s.dropped = true;
+    clearTimeout(s.endTimer);
+    if (s.ws) {
+      if (s.ws.readyState === WebSocket.OPEN) s.ws.send(JSON.stringify({ type: 'drop' }));
+      try { s.ws.close(); } catch {}
+      s.ws = null;
+    }
     s.slots.clear();
     s.failed = [];
+    s.partial = '';
     if (input.value === s.value) input.value = s.draft;
     return show('idle');
   }
   busy = true;
   show('busy');
+  if (s.ws) {
+    s.ending = true;
+    if (s.wsReady && s.ws.readyState === WebSocket.OPEN) {
+      s.ws.send(JSON.stringify({ type: 'end' }));
+    }
+    s.endTimer = setTimeout(() => finishStream(s), 3000);
+    return;
+  }
   s.cut.end();
   flush(s);
 }
@@ -316,5 +484,8 @@ drop.addEventListener('click', () => finish(false));
 
 // The mic shows when the server has a key and the browser can record (https or localhost).
 if (window.isSecureContext && navigator.mediaDevices?.getUserMedia && window.AudioContext) {
-  fetch('api/asr').then((r) => (r.ok ? r.json() : {})).then((j) => { mic.hidden = !j.enabled; }).catch(() => {});
+  fetch('api/asr').then((r) => (r.ok ? r.json() : {})).then((j) => {
+    mic.hidden = !j.enabled;
+    canStream = !!j.streaming;
+  }).catch(() => {});
 }

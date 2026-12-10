@@ -1,6 +1,6 @@
 //! A direct voice call (docs/voice-direct.md): the user talks with the dispatcher itself.
-//! The server cuts the microphone at pauses, transcribes each clause, and pre-think runs the lookups the words so far call for.
-//! At the end of the turn the words go to the dispatcher as a [voice call] message, and its reply streams back as speech: its first sound is the real reply.
+//! The server streams the user's microphone to `gemini-transcribe-live-1` in real time (or falls back to OpenRouter when no Google key is set).
+//! At the end of the turn the words go straight to the dispatcher as a [voice call] message, and its reply streams back as speech: its first sound is the real reply.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -12,11 +12,11 @@ use tokio::sync::mpsc;
 use super::speech::{By, RATE, Splitter};
 use super::vad::{Cut, Cutter};
 use super::{CallSession, Up, Voice, ev_str, is_chat_lane};
+use crate::asr::google::{LiveEvent, LiveSession};
+use crate::asr::vocab::Tagged;
 use crate::asr::{Asr, Context};
 use crate::util::chars;
 
-/// Pre-think runs at most this often while the user talks.
-const THINK_EVERY: Duration = Duration::from_secs(2);
 /// After seimei's audio ends on the client, its echo may still come in.
 const TAIL: Duration = Duration::from_millis(300);
 /// Audio goes to the client this far ahead of what it plays, no more: a barge then has little to cut.
@@ -25,21 +25,42 @@ const AHEAD: Duration = Duration::from_millis(500);
 const RENDERING: usize = 2;
 /// The user's level is the quietest of this many of their last turns.
 const USER_TURNS: usize = 5;
-/// A lookup's answer in the message, at most.
-const LOOKUP_MAX: usize = 2000;
 /// After the words before a call tool played on the client: its jitter buffer and the network still hold this much.
 const HANG_TAIL: Duration = Duration::from_millis(400);
+/// How long to wait for Gemini Live to finish flushing after `audioStreamEnd`.
+const LIVE_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Cap fallback PCM buffer per turn (2 minutes of 16 kHz mono s16le = 3.84 MB).
+const FALLBACK_MAX: usize = 120 * RATE as usize;
 /// 20 ms of PCM16 at RATE.
 const CHUNK: usize = (RATE as usize / 50) * 2;
+
+/// Commands sent from `Direct` to a turn's live transcription task.
+enum LiveCmd {
+    Pcm(Vec<u8>),
+    End,
+}
+
+/// A pre-connected standby Gemini Live session ready for the next turn.
+struct Standby {
+    session: LiveSession,
+    terms: Vec<String>,
+    list: Tagged,
+    model: String,
+    connected_at: Instant,
+}
 
 /// What the call's tasks hand back.
 enum Done {
     Text { turn: u64, idx: usize, text: String, ms: u64 },
-    Window { turn: u64, idx: usize, text: String },
-    Guess { turn: u64, guess: super::think::Guess, ms: u64 },
-    Lookup { turn: u64, key: String, out: String },
+    Standby(Box<Standby>),
+    StandbyFailed(String),
+    LiveReady { turn: u64, tx: mpsc::UnboundedSender<LiveCmd>, terms: Vec<String>, list: Tagged, model: String },
+    LivePartial { turn: u64, text: String },
+    LiveFinal { turn: u64, text: String },
+    LiveEnd { turn: u64 },
+    LiveError { turn: u64, err: String },
     Audio { epoch: u64, seq: u64, text: String, pcm: Vec<u8>, by: By, ms: u64 },
-    Contexts { asr: Context, think: String },
+    Context(Context),
 }
 
 /// One message's timings, from the end of the user's speech: one line in the server log at its first sound.
@@ -50,34 +71,102 @@ struct Timing {
     sent: Option<Instant>,
     delta: Option<Instant>,
     stt: Vec<u64>,
-    think: Vec<u64>,
 }
 
 impl Timing {
     fn new(end: Instant, text: Option<Instant>) -> Timing {
-        Timing { end, words: String::new(), text, sent: None, delta: None, stt: vec![], think: vec![] }
+        Timing { end, words: String::new(), text, sent: None, delta: None, stt: vec![] }
     }
 }
 
-/// Per-turn state for speech recognition and pre-think, reset on each new turn.
+/// Live streaming state for one turn when Google Gemini Live is active.
+struct LiveTurn {
+    tx: Option<mpsc::UnboundedSender<LiveCmd>>,
+    /// Audio buffered while a non-standby live session is still connecting.
+    buf: Vec<u8>,
+    finals: Vec<String>,
+    partial: String,
+    terms: Vec<String>,
+    list: Tagged,
+    model: String,
+    started: Instant,
+    audio_bytes: usize,
+    flushed_at: Option<Instant>,
+    done: bool,
+    failed: bool,
+    /// Full PCM of the turn for OpenRouter fallback if Google fails mid-turn.
+    fallback_pcm: Vec<i16>,
+    fallback_sent: bool,
+}
+
+impl LiveTurn {
+    fn new() -> LiveTurn {
+        LiveTurn {
+            tx: None,
+            buf: vec![],
+            finals: vec![],
+            partial: String::new(),
+            terms: vec![],
+            list: vec![],
+            model: String::new(),
+            started: Instant::now(),
+            audio_bytes: 0,
+            flushed_at: None,
+            done: false,
+            failed: false,
+            fallback_pcm: vec![],
+            fallback_sent: false,
+        }
+    }
+
+    fn raw_words(&self) -> String {
+        let mut parts: Vec<&str> = self.finals.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        let p = self.partial.trim();
+        if !p.is_empty() {
+            parts.push(p);
+        }
+        parts.join(" ")
+    }
+
+    fn send_pcm(&mut self, samples: &[i16]) {
+        if self.fallback_pcm.len() + samples.len() <= FALLBACK_MAX {
+            self.fallback_pcm.extend_from_slice(samples);
+        }
+        if self.failed || self.flushed_at.is_some() {
+            return;
+        }
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        self.audio_bytes += bytes.len();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(LiveCmd::Pcm(bytes));
+        } else {
+            self.buf.extend_from_slice(&bytes);
+        }
+    }
+
+    fn finish_audio(&mut self) {
+        if self.flushed_at.is_some() || self.failed {
+            return;
+        }
+        self.flushed_at = Some(Instant::now());
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(LiveCmd::End);
+        }
+    }
+}
+
+/// Per-turn state for speech recognition, reset on each new turn.
 #[derive(Default)]
 struct Turn {
     id: u64,
     clauses: Vec<Option<String>>,
+    live: Option<LiveTurn>,
+    /// Set when a clause in live mode was quieter than the user's near-field gate.
+    far_only: bool,
     ended: bool,
     /// The user paused, and has not spoken since: the turn ends once the pause is as long as its words call for.
     paused: bool,
-    thinking: bool,
-    thought: Option<Instant>,
-    /// The words the last pre-think had.
-    thought_words: String,
-    /// The newest window's text, and the clause it is a guess of; one window in flight at a time.
-    window: Option<(usize, String)>,
-    windowing: bool,
-    asked: HashSet<String>,
-    lookups: Vec<(String, String)>,
     stt_ms: Vec<u64>,
-    think_ms: Vec<u64>,
     timing: Option<Timing>,
     db: Option<f64>,
 }
@@ -118,7 +207,11 @@ struct Direct {
     user_levels: VecDeque<f64>,
     cutter: Cutter,
     asr_ctx: Context,
-    think_ctx: String,
+    /// Pre-warmed Gemini Live session waiting for the next turn.
+    standby: Option<Standby>,
+    standby_connecting: bool,
+    /// Temporarily skip Google Live after a connect failure, falling back to OpenRouter.
+    google_rest_until: Option<Instant>,
     turn: Turn,
     /// This call's messages to the dispatcher, by event id, and their timings until the first sound.
     mine: HashSet<i64>,
@@ -244,8 +337,8 @@ fn secs(a: Instant, b: Option<Instant>) -> String {
     b.map(|b| format!("{:.2} s", b.saturating_duration_since(a).as_secs_f64())).unwrap_or_else(|| "-".into())
 }
 
-/// What speech recognition and pre-think know of seimei now. Blocking: it reads the board and the agents.
-fn contexts(v: &Voice) -> (Context, String) {
+/// What speech recognition knows of seimei now. Blocking: it reads the board and the agents.
+fn asr_context(v: &Voice) -> Context {
     let src = v.sources();
     let chat: Vec<String> = (src.chat.iter().rev())
         .filter(|e| matches!(e["type"].as_str(), Some("user" | "assistant")) && is_chat_lane(e))
@@ -256,27 +349,74 @@ fn contexts(v: &Voice) -> (Context, String) {
         .rev()
         .collect();
     let board: Vec<String> = src.board.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-    let asr = Context {
+    Context {
         client: "voice".into(),
-        chat: chat.clone(),
+        chat,
         agent: vec!["seimei".into()],
         names: v.keywords(&src),
         board,
         ..Default::default()
-    };
-    let think = format!(
-        "Board:\n{}\n\nShikigami:\n{}\n\nSessions:\n{}\n\nThe chat, newest last:\n{}",
-        chars(&src.board, 3000),
-        chars(&src.workers, 2000),
-        chars(&src.sessions, 1500),
-        chat.join("\n")
-    );
-    (asr, think)
+    }
+}
+
+/// Spawns the pump task that forwards PCM frames to a connected Gemini Live session and relays events back.
+fn spawn_live_pump(
+    mut session: LiveSession,
+    mut cmd_rx: mpsc::UnboundedReceiver<LiveCmd>,
+    done: mpsc::UnboundedSender<Done>,
+    turn: u64,
+) {
+    tokio::spawn(async move {
+        let mut ended = false;
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv(), if !ended => match cmd {
+                    Some(LiveCmd::Pcm(pcm)) => {
+                        if let Err(e) = session.send_pcm(&pcm).await {
+                            let _ = done.send(Done::LiveError { turn, err: e });
+                            break;
+                        }
+                    }
+                    Some(LiveCmd::End) => {
+                        ended = true;
+                        if let Err(e) = session.end_audio().await {
+                            let _ = done.send(Done::LiveError { turn, err: e });
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                ev = session.recv() => match ev {
+                    Some(LiveEvent::Partial(text)) => {
+                        let _ = done.send(Done::LivePartial { turn, text });
+                    }
+                    Some(LiveEvent::Final(text)) => {
+                        let _ = done.send(Done::LiveFinal { turn, text });
+                    }
+                    Some(LiveEvent::TurnComplete) => {
+                        let _ = done.send(Done::LiveEnd { turn });
+                        if ended {
+                            break;
+                        }
+                    }
+                    Some(LiveEvent::Error(err)) => {
+                        let _ = done.send(Done::LiveError { turn, err });
+                        break;
+                    }
+                    None => {
+                        let _ = done.send(Done::LiveEnd { turn });
+                        break;
+                    }
+                }
+            }
+        }
+        session.close().await;
+    });
 }
 
 pub(crate) async fn call(s: CallSession, mut up: mpsc::Receiver<Up>) {
     let Some(asr) = s.v.asr.clone().filter(|a| a.enabled()) else {
-        s.error("voice needs dictation's OpenRouter key");
+        s.error("voice needs a Google or OpenRouter key ([asr] google_key_file or key_file)");
         return;
     };
     let (done, mut done_rx) = mpsc::unbounded_channel();
@@ -292,7 +432,9 @@ pub(crate) async fn call(s: CallSession, mut up: mpsc::Receiver<Up>) {
         user_levels: VecDeque::new(),
         cutter: Cutter::default(),
         asr_ctx: Context::default(),
-        think_ctx: String::new(),
+        standby: None,
+        standby_connecting: false,
+        google_rest_until: None,
         turn: Turn::default(),
         mine: HashSet::new(),
         timings: vec![],
@@ -322,6 +464,7 @@ pub(crate) async fn call(s: CallSession, mut up: mpsc::Receiver<Up>) {
             },
             d = done_rx.recv() => if let Some(d) = d { c.finished(d) },
             _ = tick.tick() => {
+                c.check_live_flush();
                 c.send_audio();
                 if c.act() {
                     break;
@@ -329,9 +472,30 @@ pub(crate) async fn call(s: CallSession, mut up: mpsc::Receiver<Up>) {
             }
         }
     }
+    if let Some(sb) = c.standby.take() {
+        sb.session.close().await;
+    }
 }
 
 impl Direct {
+    /// Whether this call should stream turns live to Google Gemini instead of chopping clauses for OpenRouter.
+    fn use_google_live(&self) -> bool {
+        self.asr.google_enabled() && !self.google_rest_until.is_some_and(|u| Instant::now() < u)
+    }
+
+    fn call_languages(&self) -> Vec<String> {
+        let mut langs = vec![];
+        if !self.s.v.cfg.default_language.is_empty() {
+            langs.push(self.s.v.cfg.default_language.clone());
+        }
+        for l in &self.s.v.cfg.additional_languages {
+            if !l.is_empty() && !langs.contains(l) {
+                langs.push(l.clone());
+            }
+        }
+        langs
+    }
+
     /// seimei's audio still plays on the client, or its echo may still come back.
     /// Audio held back while the user talks does not count: the microphone must still hear them finish.
     fn speaking(&self) -> bool {
@@ -341,10 +505,79 @@ impl Direct {
     fn refresh(&self) {
         let (v, done) = (self.s.v.clone(), self.done.clone());
         tokio::spawn(async move {
-            if let Ok((asr, think)) = tokio::task::spawn_blocking(move || contexts(&v)).await {
-                let _ = done.send(Done::Contexts { asr, think });
+            if let Ok(asr) = tokio::task::spawn_blocking(move || asr_context(&v)).await {
+                let _ = done.send(Done::Context(asr));
             }
         });
+    }
+
+    fn warm_standby(&mut self) {
+        if !self.use_google_live() || self.standby_connecting || self.standby.is_some() {
+            return;
+        }
+        self.standby_connecting = true;
+        let (asr, ctx, langs, done) =
+            (self.asr.clone(), self.asr_ctx.clone(), self.call_languages(), self.done.clone());
+        let model = if asr.cfg.google_model.is_empty() {
+            crate::asr::google::DEFAULT_MODEL.to_string()
+        } else {
+            asr.cfg.google_model.clone()
+        };
+        tokio::spawn(async move {
+            match asr.live_session(&ctx, &langs).await {
+                Ok((session, terms, list)) => {
+                    let _ = done.send(Done::Standby(Box::new(Standby {
+                        session,
+                        terms,
+                        list,
+                        model,
+                        connected_at: Instant::now(),
+                    })));
+                }
+                Err(e) => {
+                    let _ = done.send(Done::StandbyFailed(e));
+                }
+            }
+        });
+    }
+
+    /// Starts streaming the current turn to Gemini Live (using the pre-warmed standby session when ready).
+    fn start_live_turn(&mut self, preroll: &[i16]) {
+        let mut live = LiveTurn::new();
+        // Drop a stale standby session older than 5 minutes before reusing.
+        let standby = self.standby.take().filter(|s| s.connected_at.elapsed() < Duration::from_secs(300));
+        if let Some(sb) = standby {
+            let (tx, rx) = mpsc::unbounded_channel();
+            spawn_live_pump(sb.session, rx, self.done.clone(), self.turn.id);
+            live.tx = Some(tx);
+            live.terms = sb.terms;
+            live.list = sb.list;
+            live.model = sb.model;
+        } else {
+            let (asr, ctx, langs, done, turn) =
+                (self.asr.clone(), self.asr_ctx.clone(), self.call_languages(), self.done.clone(), self.turn.id);
+            let model = if asr.cfg.google_model.is_empty() {
+                crate::asr::google::DEFAULT_MODEL.to_string()
+            } else {
+                asr.cfg.google_model.clone()
+            };
+            tokio::spawn(async move {
+                match asr.live_session(&ctx, &langs).await {
+                    Ok((session, terms, list)) => {
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        spawn_live_pump(session, rx, done.clone(), turn);
+                        let _ = done.send(Done::LiveReady { turn, tx, terms, list, model });
+                    }
+                    Err(e) => {
+                        let _ = done.send(Done::LiveError { turn, err: e });
+                    }
+                }
+            });
+        }
+        if !preroll.is_empty() {
+            live.send_pcm(preroll);
+        }
+        self.turn.live = Some(live);
     }
 
     fn mic(&mut self, pcm: &[u8]) {
@@ -358,12 +591,28 @@ impl Direct {
             self.cutter.hold(&samples);
             return;
         }
-        for cut in self.cutter.push(&samples) {
+        let was_in_turn = self.cutter.in_turn();
+        let cuts = self.cutter.push(&samples);
+        let mut started_now = false;
+        for cut in cuts {
+            if matches!(cut, Cut::Start) {
+                started_now = true;
+            }
             self.cut(cut);
+        }
+        if self.cutter.in_turn()
+            && !started_now
+            && let Some(live) = &mut self.turn.live
+        {
+            live.send_pcm(&samples);
+        }
+        // A brief cough (< MIN_VOICE_MS) closes the cutter without Cut::End: clean up any live session opened for it.
+        if was_in_turn && !self.cutter.in_turn() && !self.turn.ended && self.turn.live.is_some() {
+            self.new_turn();
         }
     }
 
-    fn transcribe(&self, pcm: Vec<i16>, idx: usize, window: bool) {
+    fn transcribe_fallback(&self, pcm: Vec<i16>, idx: usize) {
         let mut ctx = self.asr_ctx.clone();
         ctx.language = Some(self.language.clone());
         let (asr, done, turn) = (self.asr.clone(), self.done.clone(), self.turn.id);
@@ -372,18 +621,11 @@ impl Direct {
             let text = match asr.transcribe(&wav(&pcm), &ctx).await {
                 Ok(v) => ev_str(&v, "text").to_string(),
                 Err(e) => {
-                    if !window {
-                        eprintln!("seimei: voice: speech recognition: {e}");
-                    }
+                    eprintln!("seimei: voice: speech recognition: {e}");
                     String::new()
                 }
             };
-            let msg = if window {
-                Done::Window { turn, idx, text }
-            } else {
-                Done::Text { turn, idx, text, ms: t0.elapsed().as_millis() as u64 }
-            };
-            let _ = done.send(msg);
+            let _ = done.send(Done::Text { turn, idx, text, ms: t0.elapsed().as_millis() as u64 });
         });
     }
 
@@ -397,6 +639,10 @@ impl Direct {
                     self.turn.ended = false;
                 }
                 self.turn.paused = false;
+                if self.use_google_live() && self.turn.live.is_none() {
+                    let preroll = self.cutter.clause_pcm();
+                    self.start_live_turn(&preroll);
+                }
             }
             Cut::Pause => {
                 self.turn.paused = true;
@@ -410,25 +656,30 @@ impl Direct {
                 self.turn.timing = None;
             }
             Cut::Clause(pcm, db) => {
-                let idx = self.turn.clauses.len();
-                self.turn.clauses.push(None);
                 // Far quieter than the user: someone else in the room, or a TV.
                 if let Some(user) = self.user_db
                     && db < user - self.s.v.cfg.near_db
                 {
                     eprintln!("seimei: voice: a clause at {db:.0} dB, the user at {user:.0} dB: not theirs, dropped");
-                    self.turn.clauses[idx] = Some(String::new());
+                    if self.turn.live.is_some() {
+                        if self.turn.db.is_none() {
+                            self.turn.far_only = true;
+                        }
+                    } else {
+                        let idx = self.turn.clauses.len();
+                        self.turn.clauses.push(Some(String::new()));
+                        let _ = idx;
+                    }
                     self.check_end();
                     self.maybe_send();
                     return;
                 }
+                self.turn.far_only = false;
                 self.turn.db = Some(self.turn.db.map_or(db, |cur| cur.max(db)));
-                self.transcribe(pcm, idx, false);
-            }
-            Cut::Window(pcm) => {
-                if !self.turn.windowing {
-                    self.turn.windowing = true;
-                    self.transcribe(pcm, self.turn.clauses.len(), true);
+                if self.turn.live.is_none() {
+                    let idx = self.turn.clauses.len();
+                    self.turn.clauses.push(None);
+                    self.transcribe_fallback(pcm, idx);
                 }
             }
             Cut::End => {
@@ -436,25 +687,79 @@ impl Direct {
                 self.turn.paused = false;
                 let heard = self.all_heard();
                 let t = self.turn.timing.get_or_insert_with(|| Timing::new(Instant::now(), None));
-                if heard {
+                if self.turn.live.is_none() && heard {
                     t.text.get_or_insert_with(Instant::now);
+                }
+                if let Some(live) = &mut self.turn.live {
+                    if live.failed {
+                        self.trigger_live_fallback();
+                    } else {
+                        live.finish_audio();
+                    }
                 }
                 self.maybe_send();
             }
         }
     }
 
-    /// The user paused and every clause has its text: words that sound finished end the turn after a short pause, words that trail off after a long one.
+    /// If Google Live failed mid-turn and OpenRouter is available, transcribe the turn's captured PCM via OpenRouter.
+    fn trigger_live_fallback(&mut self) {
+        let Some(live) = &mut self.turn.live else { return };
+        if live.fallback_sent {
+            return;
+        }
+        live.fallback_sent = true;
+        if self.asr.openrouter_enabled() && !live.fallback_pcm.is_empty() {
+            let pcm = std::mem::take(&mut live.fallback_pcm);
+            let idx = self.turn.clauses.len();
+            self.turn.clauses.push(None);
+            self.turn.live = None;
+            self.transcribe_fallback(pcm, idx);
+        } else {
+            live.done = true;
+        }
+    }
+
+    /// Ensures a live flush never hangs if upstream closes slowly after `audioStreamEnd`.
+    fn check_live_flush(&mut self) {
+        if let Some(live) = &mut self.turn.live
+            && !live.done
+            && live.flushed_at.is_some_and(|t| t.elapsed() >= LIVE_FLUSH_TIMEOUT)
+        {
+            live.done = true;
+            if let Some(t) = &mut self.turn.timing {
+                t.text.get_or_insert_with(Instant::now);
+            }
+            self.maybe_send();
+        }
+    }
+
+    /// The user paused and words are ready: words that sound finished end the turn after a short pause, words that trail off after a long one.
     fn check_end(&mut self) {
-        if !self.turn.paused || self.turn.ended || !self.all_heard() {
+        if !self.turn.paused || self.turn.ended {
             return;
         }
         let cfg = &self.s.v.cfg;
-        let ms = if finished(&self.words()) { cfg.end_finished_ms } else { cfg.end_trailing_ms };
+        let words = if let Some(live) = &self.turn.live {
+            live.raw_words()
+        } else {
+            if !self.all_heard() {
+                return;
+            }
+            self.words()
+        };
+        let ms = if !words.is_empty() && finished(&words) { cfg.end_finished_ms } else { cfg.end_trailing_ms };
         if self.cutter.quiet_ms() >= ms {
             self.cutter.close();
             self.turn.paused = false;
             self.turn.ended = true;
+            if let Some(live) = &mut self.turn.live {
+                if live.failed {
+                    self.trigger_live_fallback();
+                } else {
+                    live.finish_audio();
+                }
+            }
             self.maybe_send();
         } else {
             self.cutter.set_end(ms);
@@ -503,52 +808,43 @@ impl Direct {
         self.refresh();
     }
 
-    /// The turn's words so far, the clauses that have their text.
+    /// The turn's words so far, in OpenRouter clause mode.
     fn words(&self) -> String {
         self.turn.clauses.iter().flatten().map(String::as_str).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")
     }
 
     fn all_heard(&self) -> bool {
-        self.turn.clauses.iter().all(Option::is_some)
+        if let Some(live) = &self.turn.live { live.done } else { self.turn.clauses.iter().all(Option::is_some) }
     }
 
-    /// Pre-think on the words so far, when there are new ones and it is not too soon.
-    /// The words are the clauses heard so far, then the window of the clause after them.
-    fn maybe_think(&mut self) {
-        if self.turn.ended || self.turn.thinking || self.turn.thought.is_some_and(|t| t.elapsed() < THINK_EVERY) {
-            return;
-        }
-        let upto = self.turn.clauses.iter().take_while(|c| c.is_some()).count();
-        let mut parts: Vec<String> = self.turn.clauses[..upto].iter().flatten().cloned().collect();
-        if let Some((idx, text)) = &self.turn.window
-            && *idx == upto
-        {
-            parts.push(text.clone());
-        }
-        let words = parts.join(" ").trim().to_string();
-        if words.is_empty() || words == self.turn.thought_words {
-            return;
-        }
-        self.turn.thought_words = words.clone();
-        self.turn.thinking = true;
-        self.turn.thought = Some(Instant::now());
-        let (v, done, turn, ctx) = (self.s.v.clone(), self.done.clone(), self.turn.id, self.think_ctx.clone());
-        tokio::spawn(async move {
-            let t0 = Instant::now();
-            let guess = v.think().guess(&ctx, &words).await.unwrap_or_else(|e| {
-                eprintln!("seimei: voice: pre-think: {e}");
-                Default::default()
-            });
-            let _ = done.send(Done::Guess { turn, guess, ms: t0.elapsed().as_millis() as u64 });
-        });
-    }
-
-    /// The turn ended and every clause has its text: the words go to the dispatcher.
+    /// The turn ended and every word is in: run through the fixer and send to the dispatcher.
     fn maybe_send(&mut self) {
         if !self.turn.ended || !self.all_heard() {
             return;
         }
-        let words = self.words();
+        let words = if self.turn.far_only {
+            String::new()
+        } else if let Some(live) = self.turn.live.take() {
+            let raw = live.raw_words();
+            let secs = live.audio_bytes as f64 / 32_000.0;
+            let ms = live.started.elapsed().as_millis() as u64;
+            let out = self.asr.finalize_text(
+                &raw,
+                &live.terms,
+                &live.list,
+                "",
+                &self.asr_ctx,
+                &live.model,
+                secs,
+                ms,
+                Value::Null,
+                !live.terms.is_empty(),
+            );
+            self.turn.stt_ms.push(ms);
+            ev_str(&out, "text").to_string()
+        } else {
+            self.words()
+        };
         let t = self.turn.timing.take();
         if words.is_empty() || fillers_only(&words) {
             if !words.is_empty() {
@@ -595,12 +891,6 @@ impl Direct {
         if let Some(cut) = self.play.cut.take() {
             extra.push(format!("[voice call: the user cut your last reply off after \"{}\"]", chars(&cut, 300)));
         }
-        if !self.turn.lookups.is_empty() {
-            extra.push("[looked up while the user talked; check anything that matters]".into());
-            for (key, out) in &self.turn.lookups {
-                extra.push(format!("{key}:\n{}", chars(out, LOOKUP_MAX)));
-            }
-        }
         let id = self.s.v.dispatcher.send_spoken(&words, &extra.join("\n"));
         self.mine.insert(id);
         self.answering = Some(id);
@@ -608,7 +898,6 @@ impl Direct {
         self.s.said("user", &words);
         if let Some(mut t) = t {
             t.stt = std::mem::take(&mut self.turn.stt_ms);
-            t.think = std::mem::take(&mut self.turn.think_ms);
             t.words = chars(&words, 80);
             t.sent = Some(Instant::now());
             self.timings.push((id, t));
@@ -618,9 +907,89 @@ impl Direct {
 
     fn finished(&mut self, d: Done) {
         match d {
-            Done::Contexts { asr, think } => {
+            Done::Context(asr) => {
                 self.asr_ctx = asr;
-                self.think_ctx = think;
+                self.warm_standby();
+            }
+            Done::Standby(sb) => {
+                self.standby_connecting = false;
+                self.standby = Some(*sb);
+            }
+            Done::StandbyFailed(e) => {
+                self.standby_connecting = false;
+                eprintln!("seimei: voice: google live standby failed: {e}");
+                self.google_rest_until = Some(Instant::now() + Duration::from_secs(30));
+            }
+            Done::LiveReady { turn, tx, terms, list, model } => {
+                if turn != self.turn.id {
+                    return;
+                }
+                if let Some(live) = &mut self.turn.live {
+                    let buf = std::mem::take(&mut live.buf);
+                    if !buf.is_empty() {
+                        let _ = tx.send(LiveCmd::Pcm(buf));
+                    }
+                    if live.flushed_at.is_some() {
+                        let _ = tx.send(LiveCmd::End);
+                    }
+                    live.tx = Some(tx);
+                    live.terms = terms;
+                    live.list = list;
+                    live.model = model;
+                }
+            }
+            Done::LivePartial { turn, text } => {
+                if turn != self.turn.id {
+                    return;
+                }
+                if self.answering.is_some() && !text.is_empty() && !fillers_only(&text) {
+                    self.fold();
+                }
+                if let Some(live) = &mut self.turn.live {
+                    live.partial = text;
+                }
+                self.check_end();
+            }
+            Done::LiveFinal { turn, text } => {
+                if turn != self.turn.id {
+                    return;
+                }
+                if self.answering.is_some() && !text.is_empty() && !fillers_only(&text) {
+                    self.fold();
+                }
+                if let Some(live) = &mut self.turn.live {
+                    live.partial.clear();
+                    if !text.is_empty() {
+                        live.finals.push(text);
+                    }
+                }
+                self.check_end();
+            }
+            Done::LiveEnd { turn } => {
+                if turn != self.turn.id {
+                    return;
+                }
+                if let Some(live) = &mut self.turn.live {
+                    live.done = true;
+                }
+                if let Some(t) = &mut self.turn.timing {
+                    t.text.get_or_insert_with(Instant::now);
+                }
+                self.maybe_send();
+            }
+            Done::LiveError { turn, err } => {
+                if turn != self.turn.id {
+                    return;
+                }
+                eprintln!("seimei: voice: google live error: {err}");
+                self.google_rest_until = Some(Instant::now() + Duration::from_secs(30));
+                if let Some(live) = &mut self.turn.live {
+                    live.failed = true;
+                }
+                if self.turn.ended {
+                    self.trigger_live_fallback();
+                    self.maybe_send();
+                }
             }
             Done::Text { turn, idx, text, ms } => {
                 if turn != self.turn.id || idx >= self.turn.clauses.len() {
@@ -638,47 +1007,8 @@ impl Direct {
                 {
                     t.text = Some(Instant::now());
                 }
-                self.maybe_think();
                 self.check_end();
                 self.maybe_send();
-            }
-            Done::Window { turn, idx, text } => {
-                self.turn.windowing = false;
-                if turn == self.turn.id && !text.is_empty() {
-                    self.turn.window = Some((idx, text));
-                    self.maybe_think();
-                }
-            }
-            Done::Guess { turn, guess, ms } => {
-                if turn != self.turn.id {
-                    return;
-                }
-                self.turn.thinking = false;
-                self.turn.think_ms.push(ms);
-                for (name, params) in guess.lookups {
-                    let arg = params.as_object().and_then(|o| o.values().next()).and_then(Value::as_str).unwrap_or("");
-                    let key = format!("{name}({arg})");
-                    if !self.turn.asked.insert(key.clone()) {
-                        continue;
-                    }
-                    let (v, done, turn) = (self.s.v.clone(), self.done.clone(), self.turn.id);
-                    tokio::spawn(async move {
-                        let input = json!({"tool": name, "input": params});
-                        let out = tokio::task::spawn_blocking(move || {
-                            v.audit("", "", "voice_lookup", &input);
-                            v.lookup(input["tool"].as_str().unwrap_or(""), &input["input"])
-                        })
-                        .await
-                        .unwrap_or_default();
-                        let _ = done.send(Done::Lookup { turn, key, out });
-                    });
-                }
-                self.maybe_think();
-            }
-            Done::Lookup { turn, key, out } => {
-                if turn == self.turn.id {
-                    self.turn.lookups.push((key, out));
-                }
             }
             Done::Audio { epoch, seq, text, pcm, by, ms } => {
                 if epoch != self.play.epoch {
@@ -958,14 +1288,13 @@ impl Direct {
         let (_, t) = self.timings.remove(i);
         let ms = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         eprintln!(
-            "seimei: voice: direct turn: from the end of speech: text {}, sent {}, first delta {}, first reply sound {} by {}; stt ms [{}], pre-think ms [{}], after {:?}",
+            "seimei: voice: direct turn: from the end of speech: text {}, sent {}, first delta {}, first reply sound {} by {}; stt ms [{}], after {:?}",
             secs(t.end, t.text),
             secs(t.end, t.sent),
             secs(t.end, t.delta),
             secs(t.end, Some(Instant::now())),
             by.name(),
             ms(&t.stt),
-            ms(&t.think),
             t.words,
         );
     }

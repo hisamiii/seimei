@@ -6,7 +6,6 @@ pub mod direct;
 pub mod lookups;
 pub mod pack;
 pub mod speech;
-pub mod think;
 pub mod vad;
 pub mod web;
 
@@ -88,12 +87,21 @@ pub struct Config {
     pub engine: String,
     pub tts_model: String,
     pub tts_voice: String,
-    /// A voice in the user's HeyGen account, spoken on HeyGen's own API; empty leaves speech to tts_model and tts_voice.
+    /// Optional style instructions for OpenRouter TTS models that support them (e.g. google/gemini-3.8-flash-lite-tts).
+    pub tts_instructions: String,
+    /// Direct Google Gemini TTS model, voice, optional style instructions and API base.
+    pub google_tts_model: String,
+    pub google_tts_voice: String,
+    pub google_tts_instructions: String,
+    pub google_tts_url: String,
+    /// Optional Google API key override for TTS; defaults to `[asr] google_key_file`.
+    pub google_key_file: Option<PathBuf>,
+    /// A voice in the user's HeyGen account, spoken on HeyGen's own API; empty leaves speech to Google or OpenRouter.
     pub heygen_voice: String,
     pub heygen_model: String,
     pub heygen_key_file: PathBuf,
     pub heygen_url: String,
-    /// tts_voice on OpenRouter speaks when HeyGen fails.
+    /// HeyGen / OpenRouter speaks when the primary TTS fails.
     pub tts_fallback: bool,
     /// The silence that ends a direct call's turn, in ms: after words that sound finished, and after words that trail off.
     pub end_finished_ms: u32,
@@ -101,7 +109,6 @@ pub struct Config {
     /// Speech this many dB under the user's own level, the quietest of their last turns in the call, is someone else's; none below floor_db (dBFS) counts.
     pub near_db: f64,
     pub floor_db: f64,
-    pub think_model: String,
 }
 
 impl Config {
@@ -161,6 +168,15 @@ impl Config {
             engine: s("engine", "phonic"),
             tts_model: s("tts_model", "heygen/heygen-voice-1-turbo"),
             tts_voice: s("tts_voice", "bram"),
+            tts_instructions: s("tts_instructions", ""),
+            google_tts_model: s("google_tts_model", speech::GOOGLE_TTS_MODEL),
+            google_tts_voice: s("google_tts_voice", speech::GOOGLE_TTS_VOICE),
+            google_tts_instructions: s("google_tts_instructions", ""),
+            google_tts_url: s("google_tts_url", speech::GOOGLE_TTS_URL).trim_end_matches('/').to_string(),
+            google_key_file: {
+                let k = s("google_key_file", "");
+                (!k.trim().is_empty()).then(|| expand(&k).into())
+            },
             heygen_voice: s("heygen_voice", ""),
             heygen_model: s("heygen_model", "heygen-voice-1-turbo"),
             heygen_key_file: expand(&s("heygen_key_file", "~/.config/heygen/api_key")).into(),
@@ -170,7 +186,6 @@ impl Config {
             end_trailing_ms: int("end_trailing_ms", 2500).clamp(300, 10_000) as u32,
             near_db: num("near_db", 15.0).clamp(3.0, 40.0),
             floor_db: num("floor_db", -60.0).clamp(-90.0, -10.0),
-            think_model: s("think_model", "mistralai/mistral-small-3.2-24b-instruct"),
         }
     }
 }
@@ -323,9 +338,9 @@ pub struct Voice {
     state: PathBuf,
     about: String,
     web: web::Web,
-    /// Dictation, which a direct call's speech recognition and its OpenRouter key come from.
+    /// Dictation, which a direct call's speech recognition and API keys come from.
     pub asr: Option<Arc<crate::asr::Asr>>,
-    speech: Option<(speech::Tts, think::Think)>,
+    tts: Option<speech::Tts>,
 }
 
 /// The partner's next words as they join what it said: Phonic sends the sentences around a tool call with no space between them.
@@ -362,9 +377,38 @@ impl Voice {
         line: Arc<Line>,
     ) -> Arc<Voice> {
         let web = web::Web::new(&cfg.search_url, cfg.search_key_file.clone(), &cfg.search_model);
-        let speech = asr.as_ref().map(|a| {
+        let tts = asr.as_ref().map(|a| {
             let (key, zdr, api) = (a.cfg.key_file.clone(), a.cfg.zdr, a.cfg.url.as_str());
-            let mut tts = speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key.clone(), zdr);
+            let or_instructions = if cfg.tts_instructions.is_empty() {
+                cfg.google_tts_instructions.as_str()
+            } else {
+                cfg.tts_instructions.as_str()
+            };
+            let mut tts = speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key, zdr)
+                .with_instructions(or_instructions);
+            if let Some(google_key) = cfg.google_key_file.clone().or_else(|| a.cfg.google_key_file.clone()) {
+                let g_instructions = if cfg.google_tts_instructions.is_empty() {
+                    cfg.tts_instructions.clone()
+                } else {
+                    cfg.google_tts_instructions.clone()
+                };
+                let google = speech::GoogleTts {
+                    model: if cfg.google_tts_model.is_empty() {
+                        speech::GOOGLE_TTS_MODEL.into()
+                    } else {
+                        cfg.google_tts_model.clone()
+                    },
+                    voice: if cfg.google_tts_voice.is_empty() {
+                        speech::GOOGLE_TTS_VOICE.into()
+                    } else {
+                        cfg.google_tts_voice.clone()
+                    },
+                    instructions: g_instructions,
+                    url: cfg.google_tts_url.clone(),
+                    key_file: google_key,
+                };
+                tts = tts.with_google(google, cfg.tts_fallback);
+            }
             if !cfg.heygen_voice.is_empty() {
                 let heygen = speech::HeyGen {
                     voice: cfg.heygen_voice.clone(),
@@ -374,19 +418,15 @@ impl Voice {
                 };
                 tts = tts.with_heygen(heygen, cfg.tts_fallback);
             }
-            (tts, think::Think::new(&cfg.think_model, api, key, zdr))
+            tts
         });
         let (state, about) = (state.into(), about.into());
-        Arc::new(Voice { cfg, line, events, dispatcher, audit, read, denied, state, about, web, asr, speech })
+        Arc::new(Voice { cfg, line, events, dispatcher, audit, read, denied, state, about, web, asr, tts })
     }
 
     /// A direct call's voice. Only called once `direct::call` checked that dictation is on.
     pub fn tts(&self) -> &speech::Tts {
-        &self.speech.as_ref().expect("dictation is on").0
-    }
-
-    pub fn think(&self) -> &think::Think {
-        &self.speech.as_ref().expect("dictation is on").1
+        self.tts.as_ref().expect("dictation is on")
     }
 
     /// The call is over: voice_end logs its length, and the dispatcher reads the transcript to write the summary.
@@ -414,8 +454,17 @@ impl Voice {
     /// The paths never sent: config's denied paths and every key file voice knows.
     pub fn deny(&self) -> Vec<String> {
         let mut d = (self.denied)();
-        for k in [&self.cfg.key_file, &self.cfg.search_key_file] {
+        for k in [&self.cfg.key_file, &self.cfg.search_key_file, &self.cfg.heygen_key_file] {
             d.push(k.display().to_string());
+        }
+        if let Some(k) = &self.cfg.google_key_file {
+            d.push(k.display().to_string());
+        }
+        if let Some(a) = &self.asr {
+            d.push(a.cfg.key_file.display().to_string());
+            if let Some(k) = &a.cfg.google_key_file {
+                d.push(k.display().to_string());
+            }
         }
         d
     }

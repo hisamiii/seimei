@@ -6,79 +6,41 @@ It replaces the Phonic partner of [voice.md](voice.md). Phonic is the default; s
 
 ## The pipeline
 
-Times count from the moment the user stops talking. They were measured through OpenRouter in November 2026.
+The call streams microphone audio straight to speech recognition, sends the finished turn to the dispatcher, and renders the reply sentence by sentence as speech.
 
 ```
-mic --PCM 16 kHz over /api/voice/ws--> server VAD --clause--> MAI-Transcribe-2 --text--> pre-think (lookups)
-                                            |                                                   |
-                                            +--end of turn--> [voice call] message --> dispatcher --> deltas
-                                                                                                      |
-client <--PCM-- HeyGen Voice Turbo, one sentence a request <-- sentence splitter <-------------------+
-                (HeyGen's own API, or OpenRouter)
+mic --PCM 16 kHz over /api/voice/ws--> server VAD + gemini-transcribe-live-1 (or OpenRouter fallback)
+                                             |
+                                             +--end of turn--> [voice call] message --> dispatcher --> deltas
+                                                                                                         |
+client <--PCM-- Gemini 3.8 TTS / HeyGen / OpenRouter, one sentence a request <-- sentence splitter <----+
 ```
 
-| stage | what | measured |
-|---|---|---|
-| end of turn | 400 ms of silence, 2.5 s when words trail off | 0.4 s |
-| final text | MAI-Transcribe-2 on the last clause | 0.42 to 0.82 s |
-| dispatcher | the first text of its reply | 2 to 4 s, live |
-| first sound | HeyGen Voice Turbo on the first sentence | 1.3 to 1.7 s more |
+- **The first sound is the answer.** No filler plays before the dispatcher's reply.
+- **Speech is rendered in parallel pieces.** The first piece is a sentence, or a clause of 6 words, rendered whole before it plays.
+- **The server logs each turn** as `voice: direct turn:` with the recognition, dispatch and first-sound timings.
 
-- **The first sound is the answer.** It comes at about 4 to 6 s with the live dispatcher, which sets most of it.
-- **On the QA server** the fake dispatcher answers at once. There the first reply sound came 1.76 to 2.32 s after the end of speech, in 4 turns.
-- **Speech is the next biggest stage.** The first piece is a sentence, or a clause of 6 words, rendered whole before it plays.
-- **The server logs each turn** as `voice: direct turn:` with these stages, the recognition times and the pre-think times.
+## Speech to text: live Gemini or OpenRouter fallback
 
-## Speech to text: pseudo-streaming MAI
+When `[asr] google_key_file` is set, the call pre-warms a `gemini-transcribe-live-1` WebSocket session with seimei's live word list as `customVocabulary`. Microphone frames stream in real time while the user speaks, and finalized text runs through `asr/fix.rs` and `misses.log`.
 
-The dictation path stays: MAI-Transcribe-2 through `/api/asr`'s code, with the same word list and fixer. It is made pseudo-streaming by cutting at pauses.
+Without `google_key_file`, or if Google fails, the call falls back to chopping clauses at pauses and posting WAVs to OpenRouter. It supports `google/gemini-3.5-transcribe` and `microsoft/mai-transcribe-2.5` with `keyterms`, `microsoft/mai-transcribe-2` with `phraseList`, `mistralai/voxtral-mini-transcribe-3-0`, and `google/chirp-3`.
 
-- **VAD on the server.** The client streams the microphone nonstop over the voice socket, so one cutter serves every client. It is `web/phrases.js` ported to Rust in `voice/vad.rs`.
-- **A pause is a stable point.** A clause ends at about 240 ms of silence, and its audio goes to MAI at once. A cut in silence splits no word, so the partials join end to end.
-- **The end of the turn** waits for the words. At 300 ms of silence the cutter marks a pause. Once the last clause's text is in, about 0.5 s after the user stops, the call decides how long the pause must be:
+- **VAD on the server.** The client streams the microphone nonstop over the voice socket, so one VAD serves every client in `voice/vad.rs`.
+- **The end of the turn** waits for the words. At 300 ms of silence the cutter marks a pause and checks the words heard so far:
   - **finished words** end the turn after `end_finished_ms`, 400 ms. They end in `.`, `?` or `!`, and their last word does not lead on;
-  - **words that trail off** wait up to `end_trailing_ms`, 2.5 s. They end on a comma, an ellipsis or no stop. Or their last word is one such as "and", "but", "so", "like" or "um", or one of their Russian peers;
+  - **words that trail off** wait up to `end_trailing_ms`, 2.5 s. They end on a comma, an ellipsis or no stop. They also trail off on words such as "and", "but", "so", "like", "um", or their Russian peers;
   - **speech in the pause** goes on in the same turn. A filler such as "um" is speech, so it starts the wait again, and its words trail off.
-- **Far voices** open no turn. The call learns the user's level from the turns it sends. A turn's level is the 80th percentile of its voice frames, and the user's is the quietest of their last 5 turns. So a watch at rest, 10 to 15 dB quieter than the phone, still counts once it spoke.
-- **The gate.** Voice must reach the user's level less `near_db`, 15 dB, and never less than `floor_db`, -60 dBFS. A clause quieter than that is dropped unheard, and the log says so.
+- **Far voices** open no turn. The call learns the user's level from the turns it sends. A turn's level is the 80th percentile of its voice frames, and the user's is the quietest of their last 5 turns.
+- **The gate.** Voice must reach the user's level less `near_db`, 15 dB, and never less than `floor_db`, -60 dBFS.
 - **Fillers alone** make no turn: "Mm. Um." goes nowhere.
-- **A clause without a pause** goes to MAI at 1.2 s, then every 2 s. A window feeds pre-think only, so lookups start early.
-- **While seimei speaks**, the server keeps only the last 500 ms of the microphone, since it may be seimei's echo. A `barge` from the client turns that pre-roll into the start of a turn.
-
-A minute of speech makes 15 to 30 clause requests, plus the windows. MAI costs $0.11 per hour of audio, so about $0.17 per hour of speech with pre-roll and windows.
-
-## Pre-think
-
-On each new clause or window, a fast model reads the words so far (at most every 2 s). It returns the lookups to run as JSON.
-
-```json
-{"lookups": [{"tool": "board", "query": "voice"}]}
-```
-
-- **The lookups** are the read-only ones of `voice/lookups.rs`. Their answers ride with the message, so the dispatcher seldom needs a tool call of its own.
-- **The message never waits for them.** Lookups that finish after the turn ends are dropped.
-- **The prompt** holds the open board, the shikigami, the sessions and the last 20 chat lines: about 2.4k tokens.
-
-The model is `mistralai/mistral-small-3.2-24b-instruct` on OpenRouter, with the dictation's key. One provider serves it, and its time varies by the hour.
-
-| when | median | range |
-|---|---|---|
-| morning, warm connection | 0.93 s | 0.75 to 1.15 s |
-| evening, warm connection | 3.45 s | 2.58 to 3.87 s |
-
-- **Why not haiku.** Through a warm, stripped Claude Code process it took 1.36 s to the first token, against 0.59 s for Mistral then.
-- **OpenRouter can refuse US models by region** with a 403 for the provider's terms: Anthropic, OpenAI and Google alike.
-- **The cost** is about $0.001 a turn.
-
-### No opener
-
-An earlier build spoke a guessed opener or a canned acknowledgement as the turn ended. It was dropped: the first sound is the real reply.
+- **While seimei speaks**, the server keeps only the last 500 ms of the microphone, since it may be seimei's echo. A `barge` from the client turns that pre-roll into the start of a turn and streams it immediately.
 
 ## How a turn reaches the dispatcher and comes back
 
 The dispatcher runs as one long agent session, and `Turns::delta` already flashes its reply as `delta` events while it is written.
 
-- **The message.** At the end of the turn the call sends `[voice call] <the words>` through `Dispatcher::send_spoken`. Notes follow the words: where the user cut seimei off, and the lookups' answers.
+- **The message.** At the end of the turn the call sends `[voice call] <the words>` through `Dispatcher::send_spoken`. Notes follow if the user cut seimei off or continued a previous message.
 - **The thread.** The user's words are a `user` event with `voice` and `spoken` set. The reply is the usual `assistant` event answering it. The chat shows both as plain messages with a small wave mark, and the call's end writes no summary.
 - **The reply back.** Delta events carry `re`, the id of the message they answer. The call speaks the chat-lane deltas whose `re` is one of its own messages.
 - **Sentence by sentence.** The splitter in `voice/speech.rs` cuts after a full stop, or after a clause of 6 words for the first piece. Two pieces render at a time, and they play in order.
@@ -88,14 +50,23 @@ The dispatcher runs as one long agent session, and `Turns::delta` already flashe
 
 ### Why the turn starts only at the end
 
-Starting the dispatcher's turn at the first pause, with later speech folded in, would save little.
+Starting the dispatcher's turn at the first pause, with later speech folded in, would save little. A message sent mid-turn folds in only after a tool call, so a text-only turn finishes first.
 
-- **A message sent mid-turn folds in at the next model step only**, after a tool call. A turn that answers the partial with text alone ends first.
-- **Pre-think already does the lookups** that an early turn would run.
+## Text to speech: direct Gemini TTS, HeyGen or OpenRouter
 
-## Text to speech: HeyGen Voice Turbo on OpenRouter
+Direct mode checks TTS providers in order: direct Google Gemini TTS, HeyGen, then OpenRouter. All output is resampled to 16 kHz mono PCM16 on the server.
 
-HeyGen Voice Turbo through OpenRouter's `/audio/speech` is the pick: casual voices, clean Russian, and the dictation's key. It returns its PCM whole at 44.1 kHz, so each request is one piece, resampled to 16 kHz on the server.
+### Direct Google Gemini TTS
+
+When `[voice] google_key_file` or `[asr] google_key_file` is set, each piece calls Gemini's `:generateContent` endpoint with `responseModalities: ["AUDIO"]`.
+
+- **Models.** `gemini-3.8-flash-lite-tts` is the default for low latency; `gemini-3.8-flash-tts` trades speed for higher expressiveness.
+- **Voice and style.** `google_tts_voice` defaults to `Zephyr`. `google_tts_instructions` sets `speechMetadata.style` on each piece without putting directions in the spoken text.
+- **Fallback.** When Google fails, it rests and falls back to HeyGen or OpenRouter unless `tts_fallback = false`. It rests 10 minutes on refusal, `Retry-After` on 429, and 30 s on 5xx or timeout.
+
+### OpenRouter TTS
+
+OpenRouter's `/audio/speech` supports `google/gemini-3.8-flash-lite-tts`, `google/gemini-3.8-flash-tts`, and HeyGen (`heygen/heygen-voice-1-turbo`, voice `bram`). When `tts_instructions` is set, it is passed as `instructions` on `/audio/speech`.
 
 | model | 2 words | 16 words | per hour of speech |
 |---|---|---|---|
@@ -106,7 +77,7 @@ HeyGen Voice Turbo through OpenRouter's `/audio/speech` is the pick: casual voic
 | MAI-Voice-2.1 Flash | 1.18 s | n/a | about $0.80 |
 
 - **How it was measured.** Each figure is a median over a warm connection. Russian was checked by running MAI-Transcribe-2 on the audio.
-- **The voice** is `[voice] tts_voice`, `bram` by default. Any HeyGen library voice id works, and `tts_model` takes any OpenRouter speech model.
+- **The voice** is `[voice] tts_voice`, `bram` by default. Any supported voice id works, and `tts_model` takes any OpenRouter speech model.
 - **HeyGen's free variant** allows 50 requests a day, and a 10 minute call needs about 100.
 - An hour of speech is about 54,000 characters.
 
@@ -174,34 +145,35 @@ These keys under `[voice]` set direct mode.
 | key | default | what |
 |---|---|---|
 | `engine` | `"phonic"` | `"direct"` for this mode |
+| `google_tts_model` | `"gemini-3.8-flash-lite-tts"` | direct Gemini TTS model |
+| `google_tts_voice` | `"Zephyr"` | direct Gemini voice name |
+| `google_tts_instructions` | `""` | optional style instructions for direct Gemini TTS |
+| `google_key_file` | `""` | optional Google key file override for TTS |
 | `tts_model` | `"heygen/heygen-voice-1-turbo"` | the speech model on OpenRouter |
 | `tts_voice` | `"bram"` | its voice |
-| `think_model` | `"mistralai/mistral-small-3.2-24b-instruct"` | the pre-think model, for the lookups |
+| `tts_instructions` | `""` | optional style instructions for OpenRouter TTS |
 | `heygen_voice` | `""` | a voice in the user's HeyGen account |
 | `heygen_model` | `"heygen-voice-1-turbo"` | HeyGen's speech model |
 | `heygen_key_file` | `"~/.config/heygen/api_key"` | the HeyGen API key |
-| `tts_fallback` | `true` | `tts_voice` on OpenRouter speaks when HeyGen fails |
+| `tts_fallback` | `true` | fall back to HeyGen or OpenRouter when primary TTS fails |
 | `end_finished_ms` | `400` | the silence that ends a turn whose words sound finished |
 | `end_trailing_ms` | `2500` | the silence that ends a turn whose words trail off |
 | `near_db` | `15` | how far under the user's level speech is someone else's |
 | `floor_db` | `-60` | the least level of the user's voice, in dBFS |
 
-The key and `zdr` come from `[asr]`, so direct mode needs dictation set up.
+Keys and `zdr` come from `[asr]`, so direct mode needs either `[asr] google_key_file` or `[asr] key_file` set up.
 
 ## Risks
 
 Most risks are about speed and about services outside seimei.
 
-- **Speech recognition sets the stops.** MAI may end a fragment with a full stop, ending the turn at 400 ms. Later speech continues that message, keeping one answer.
+- **Speech recognition sets the stops.** The recognizer may end a fragment with a full stop, ending the turn at 400 ms. Later speech continues that message, keeping one answer.
 - **The dispatcher may be busy.** A voice message during another turn folds into it, and the answer waits for that turn's next step.
 - **The dispatcher's speed is the floor.** Its 2 to 4 s to the first word set the answer's time.
-- **OpenRouter's routing.** Pre-think needs Mistral and speech needs HeyGen on OpenRouter, or HeyGen's own API. If either goes, voice goes with it.
 - **Echo.** The server holds the microphone while seimei speaks, so it relies on the client's barge to hear the user over it.
 
 ## What leaves the machine
 
-Each call sends audio and text to three providers through OpenRouter. `[asr] zdr` asks for providers that keep no data, for all three.
+With `google_key_file` set, audio and spoken reply pieces go directly to Google's Gemini API (`generativelanguage.googleapis.com`). Without it, audio and spoken pieces go through OpenRouter, where `[asr] zdr` asks for providers that keep no data.
 
-- **The audio** of each clause and window goes to Microsoft, with the word list.
-- **The words so far**, the board, the shikigami and the last chat lines go to Mistral.
-- **Every spoken piece** goes to HeyGen. With `heygen_voice` set it goes straight to HeyGen's API, where `zdr` does not apply.
+With `heygen_voice` set, spoken pieces go straight to HeyGen's API.
