@@ -155,13 +155,15 @@ impl LiveTurn {
     }
 }
 
-/// Per-turn state for speech recognition, reset on each new turn.
+/// Per-turn state for speech recognition or native-audio capture, reset on each new turn.
 #[derive(Default)]
 struct Turn {
     id: u64,
     clauses: Vec<Option<String>>,
     live: Option<LiveTurn>,
-    /// Set when a clause in live mode was quieter than the user's near-field gate.
+    /// 16 kHz mono PCM16 collected for the turn in native-audio (zero-ASR) mode.
+    native_pcm: Vec<i16>,
+    /// Set when a clause in live or native mode was quieter than the user's near-field gate.
     far_only: bool,
     ended: bool,
     /// The user paused, and has not spoken since: the turn ends once the pause is as long as its words call for.
@@ -194,7 +196,9 @@ struct Play {
 
 struct Direct {
     s: CallSession,
-    asr: Arc<Asr>,
+    asr: Option<Arc<Asr>>,
+    /// Send recorded turn audio straight to the dispatcher with zero ASR.
+    native_audio: bool,
     done: mpsc::UnboundedSender<Done>,
     /// Speech recognition's language hint: the language of the user's last turn.
     language: String,
@@ -415,15 +419,18 @@ fn spawn_live_pump(
 }
 
 pub(crate) async fn call(s: CallSession, mut up: mpsc::Receiver<Up>) {
-    let Some(asr) = s.v.asr.clone().filter(|a| a.enabled()) else {
-        s.error("voice needs a Google or OpenRouter key ([asr] google_key_file or key_file)");
+    let asr = s.v.asr.clone().filter(|a| a.enabled());
+    let native_audio = s.v.cfg.native_audio || asr.is_none();
+    if !s.v.has_tts() {
+        s.error("voice needs a TTS key ([voice] google_key_file, heygen_key_file, or [asr] key_file)");
         return;
-    };
+    }
     let (done, mut done_rx) = mpsc::unbounded_channel();
-    let language = asr.cfg.language.clone();
+    let language = asr.as_ref().map(|a| a.cfg.language.clone()).unwrap_or_else(|| s.v.cfg.default_language.clone());
     let mut c = Direct {
         s,
         asr,
+        native_audio,
         done,
         language,
         answering: None,
@@ -480,7 +487,9 @@ pub(crate) async fn call(s: CallSession, mut up: mpsc::Receiver<Up>) {
 impl Direct {
     /// Whether this call should stream turns live to Google Gemini instead of chopping clauses for OpenRouter.
     fn use_google_live(&self) -> bool {
-        self.asr.google_enabled() && !self.google_rest_until.is_some_and(|u| Instant::now() < u)
+        !self.native_audio
+            && self.asr.as_ref().is_some_and(|a| a.google_enabled())
+            && !self.google_rest_until.is_some_and(|u| Instant::now() < u)
     }
 
     fn call_languages(&self) -> Vec<String> {
@@ -503,6 +512,9 @@ impl Direct {
     }
 
     fn refresh(&self) {
+        if self.native_audio {
+            return;
+        }
         let (v, done) = (self.s.v.clone(), self.done.clone());
         tokio::spawn(async move {
             if let Ok(asr) = tokio::task::spawn_blocking(move || asr_context(&v)).await {
@@ -515,9 +527,9 @@ impl Direct {
         if !self.use_google_live() || self.standby_connecting || self.standby.is_some() {
             return;
         }
+        let Some(asr) = self.asr.clone() else { return };
         self.standby_connecting = true;
-        let (asr, ctx, langs, done) =
-            (self.asr.clone(), self.asr_ctx.clone(), self.call_languages(), self.done.clone());
+        let (ctx, langs, done) = (self.asr_ctx.clone(), self.call_languages(), self.done.clone());
         let model = if asr.cfg.google_model.is_empty() {
             crate::asr::google::DEFAULT_MODEL.to_string()
         } else {
@@ -554,8 +566,9 @@ impl Direct {
             live.list = sb.list;
             live.model = sb.model;
         } else {
-            let (asr, ctx, langs, done, turn) =
-                (self.asr.clone(), self.asr_ctx.clone(), self.call_languages(), self.done.clone(), self.turn.id);
+            let Some(asr) = self.asr.clone() else { return };
+            let (ctx, langs, done, turn) =
+                (self.asr_ctx.clone(), self.call_languages(), self.done.clone(), self.turn.id);
             let model = if asr.cfg.google_model.is_empty() {
                 crate::asr::google::DEFAULT_MODEL.to_string()
             } else {
@@ -600,22 +613,30 @@ impl Direct {
             }
             self.cut(cut);
         }
-        if self.cutter.in_turn()
-            && !started_now
-            && let Some(live) = &mut self.turn.live
-        {
-            live.send_pcm(&samples);
+        if self.cutter.in_turn() && !started_now {
+            if self.native_audio {
+                if self.turn.native_pcm.len() + samples.len() <= FALLBACK_MAX {
+                    self.turn.native_pcm.extend_from_slice(&samples);
+                }
+            } else if let Some(live) = &mut self.turn.live {
+                live.send_pcm(&samples);
+            }
         }
-        // A brief cough (< MIN_VOICE_MS) closes the cutter without Cut::End: clean up any live session opened for it.
-        if was_in_turn && !self.cutter.in_turn() && !self.turn.ended && self.turn.live.is_some() {
+        // A brief cough (< MIN_VOICE_MS) closes the cutter without Cut::End: clean up any turn buffer or live session.
+        if was_in_turn
+            && !self.cutter.in_turn()
+            && !self.turn.ended
+            && (self.turn.live.is_some() || !self.turn.native_pcm.is_empty())
+        {
             self.new_turn();
         }
     }
 
     fn transcribe_fallback(&self, pcm: Vec<i16>, idx: usize) {
+        let Some(asr) = self.asr.clone() else { return };
         let mut ctx = self.asr_ctx.clone();
         ctx.language = Some(self.language.clone());
-        let (asr, done, turn) = (self.asr.clone(), self.done.clone(), self.turn.id);
+        let (done, turn) = (self.done.clone(), self.turn.id);
         tokio::spawn(async move {
             let t0 = Instant::now();
             let text = match asr.transcribe(&wav(&pcm), &ctx).await {
@@ -639,7 +660,11 @@ impl Direct {
                     self.turn.ended = false;
                 }
                 self.turn.paused = false;
-                if self.use_google_live() && self.turn.live.is_none() {
+                if self.native_audio {
+                    if self.turn.native_pcm.is_empty() {
+                        self.turn.native_pcm = self.cutter.clause_pcm();
+                    }
+                } else if self.use_google_live() && self.turn.live.is_none() {
                     let preroll = self.cutter.clause_pcm();
                     self.start_live_turn(&preroll);
                 }
@@ -661,14 +686,12 @@ impl Direct {
                     && db < user - self.s.v.cfg.near_db
                 {
                     eprintln!("seimei: voice: a clause at {db:.0} dB, the user at {user:.0} dB: not theirs, dropped");
-                    if self.turn.live.is_some() {
+                    if self.native_audio || self.turn.live.is_some() {
                         if self.turn.db.is_none() {
                             self.turn.far_only = true;
                         }
                     } else {
-                        let idx = self.turn.clauses.len();
                         self.turn.clauses.push(Some(String::new()));
-                        let _ = idx;
                     }
                     self.check_end();
                     self.maybe_send();
@@ -676,7 +699,11 @@ impl Direct {
                 }
                 self.turn.far_only = false;
                 self.turn.db = Some(self.turn.db.map_or(db, |cur| cur.max(db)));
-                if self.turn.live.is_none() {
+                if self.native_audio {
+                    if self.answering.is_some() {
+                        self.fold();
+                    }
+                } else if self.turn.live.is_none() {
                     let idx = self.turn.clauses.len();
                     self.turn.clauses.push(None);
                     self.transcribe_fallback(pcm, idx);
@@ -709,7 +736,7 @@ impl Direct {
             return;
         }
         live.fallback_sent = true;
-        if self.asr.openrouter_enabled() && !live.fallback_pcm.is_empty() {
+        if self.asr.as_ref().is_some_and(|a| a.openrouter_enabled()) && !live.fallback_pcm.is_empty() {
             let pcm = std::mem::take(&mut live.fallback_pcm);
             let idx = self.turn.clauses.len();
             self.turn.clauses.push(None);
@@ -740,15 +767,19 @@ impl Direct {
             return;
         }
         let cfg = &self.s.v.cfg;
-        let words = if let Some(live) = &self.turn.live {
-            live.raw_words()
+        let ms = if self.native_audio {
+            cfg.end_native_ms
         } else {
-            if !self.all_heard() {
-                return;
-            }
-            self.words()
+            let words = if let Some(live) = &self.turn.live {
+                live.raw_words()
+            } else {
+                if !self.all_heard() {
+                    return;
+                }
+                self.words()
+            };
+            if !words.is_empty() && finished(&words) { cfg.end_finished_ms } else { cfg.end_trailing_ms }
         };
-        let ms = if !words.is_empty() && finished(&words) { cfg.end_finished_ms } else { cfg.end_trailing_ms };
         if self.cutter.quiet_ms() >= ms {
             self.cutter.close();
             self.turn.paused = false;
@@ -814,12 +845,68 @@ impl Direct {
     }
 
     fn all_heard(&self) -> bool {
-        if let Some(live) = &self.turn.live { live.done } else { self.turn.clauses.iter().all(Option::is_some) }
+        if self.native_audio {
+            true
+        } else if let Some(live) = &self.turn.live {
+            live.done
+        } else {
+            self.turn.clauses.iter().all(Option::is_some)
+        }
     }
 
-    /// The turn ended and every word is in: run through the fixer and send to the dispatcher.
+    /// The turn ended and every word (or native audio) is in: send to the dispatcher.
     fn maybe_send(&mut self) {
         if !self.turn.ended || !self.all_heard() {
+            return;
+        }
+        if self.native_audio {
+            let pcm = std::mem::take(&mut self.turn.native_pcm);
+            let t = self.turn.timing.take();
+            if self.turn.far_only || pcm.is_empty() {
+                if let Some(heard) = self.folded.take().filter(|h| !h.is_empty()) {
+                    self.play.cut = Some(heard);
+                }
+                self.new_turn();
+                return;
+            }
+            if let Some(db) = self.turn.db {
+                self.user_levels.push_back(db);
+                if self.user_levels.len() > USER_TURNS {
+                    self.user_levels.pop_front();
+                }
+                let user = self.user_levels.iter().copied().fold(f64::INFINITY, f64::min);
+                self.user_db = Some(user);
+                let gate = self.s.v.cfg.floor_db.max(user - self.s.v.cfg.near_db);
+                self.cutter.set_gate(Some(gate));
+                eprintln!("seimei: voice: turn at {db:.0} dB, the user at {user:.0} dB, voice opens at {gate:.0} dB");
+            }
+            let mut extra = vec![];
+            if let Some(heard) = self.folded.take() {
+                let heard = if heard.is_empty() {
+                    "They heard none of your reply to it.".to_string()
+                } else {
+                    format!("They heard your reply to it up to \"{}\" and no further.", chars(&heard, 300))
+                };
+                extra.push(format!(
+                    "[voice call: the user goes on from their last message, which they had not finished: answer both as one request. {heard}]"
+                ));
+                self.play.cut = None;
+            }
+            if let Some(cut) = self.play.cut.take() {
+                extra.push(format!("[voice call: the user cut your last reply off after \"{}\"]", chars(&cut, 300)));
+            }
+            let audio = wav(&pcm);
+            let id = self.s.v.dispatcher.send_spoken_audio(&audio, &extra.join("\n"));
+            self.mine.insert(id);
+            self.answering = Some(id);
+            self.s.lines.push("user: [voice message]".into());
+            self.s.said("user", "[voice message]");
+            if let Some(mut t) = t {
+                t.words = format!("[voice message, {:.1} s]", pcm.len() as f64 / f64::from(RATE));
+                t.sent = Some(Instant::now());
+                self.timings.push((id, t));
+            }
+            self.new_turn();
             return;
         }
         let words = if self.turn.far_only {
@@ -828,7 +915,7 @@ impl Direct {
             let raw = live.raw_words();
             let secs = live.audio_bytes as f64 / 32_000.0;
             let ms = live.started.elapsed().as_millis() as u64;
-            let out = self.asr.finalize_text(
+            let out = self.asr.as_ref().expect("asr enabled").finalize_text(
                 &raw,
                 &live.terms,
                 &live.list,

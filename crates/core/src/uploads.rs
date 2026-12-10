@@ -117,6 +117,14 @@ impl Uploads {
         Ok(Incoming { id, path, file: Some(file), size: 0 })
     }
 
+    /// Writes an in-memory buffer as a mode-600 upload (for native-audio voice call clips).
+    pub fn save_bytes(&self, name: &str, bytes: &[u8]) -> Result<Value, String> {
+        let mut inc = self.receive(name).map_err(|e| e.to_string())?;
+        inc.write(bytes).map_err(|_| format!("files are limited to {} MB", MAX_BYTES >> 20))?;
+        let id = inc.finish();
+        self.info(&id).ok_or_else(|| "upload failed".into())
+    }
+
     /// A copy of a server file for the user to download.
     pub fn add(&self, src: &Path, name: Option<&str>) -> Result<Value, String> {
         let meta = std::fs::metadata(src).map_err(|_| "not a file")?;

@@ -159,11 +159,12 @@ impl Harness for Session {
     }
 
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
-        let content = if images.is_empty() {
+        let imgs: Vec<&(String, String)> = images.iter().filter(|(k, _)| !k.starts_with("audio/")).collect();
+        let content = if imgs.is_empty() {
             // Plain text, so a slash command such as /compact stays one.
             json!(text)
         } else {
-            let mut blocks: Vec<Value> = images
+            let mut blocks: Vec<Value> = imgs
                 .iter()
                 .map(|(kind, data)| json!({"type": "image", "source": {"type": "base64", "media_type": kind, "data": data}}))
                 .collect();

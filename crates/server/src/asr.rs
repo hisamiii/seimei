@@ -130,11 +130,15 @@ pub async fn transcribe(State(app): Shared, req: Request) -> Response {
     run(app, req, "phone").await
 }
 
-/// Whether to show the mic and whether live streaming dictation over `/api/asr/ws` is available.
+/// Whether to show the mic, whether live streaming over `/api/asr/ws` is available, and the composer mic mode (`transcribe` or `voice_note`).
 pub async fn status(State(app): Shared) -> Response {
-    let enabled = app.asr.as_ref().is_some_and(|a| a.enabled());
-    let streaming = app.asr.as_ref().is_some_and(|a| a.google_enabled());
-    ok(json!({"enabled": enabled, "streaming": streaming}))
+    let asr_enabled = app.asr.as_ref().is_some_and(|a| a.enabled());
+    let voice_note = app.asr.as_ref().is_some_and(|a| a.voice_note())
+        || (!asr_enabled && app.voice.as_ref().is_some_and(|v| v.cfg.native_audio));
+    let enabled = voice_note || asr_enabled;
+    let streaming = !voice_note && app.asr.as_ref().is_some_and(|a| a.google_enabled());
+    let mode = if voice_note { "voice_note" } else { "transcribe" };
+    ok(json!({"enabled": enabled, "streaming": streaming, "mode": mode}))
 }
 
 /// Live streaming dictation over WebSocket: initial JSON hint frame (`start`), continuous 16 kHz mono PCM16 binary frames, and `end`/`drop` control frames.

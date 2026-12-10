@@ -128,6 +128,14 @@ impl Tts {
         self
     }
 
+    /// Whether at least one configured TTS provider has a readable, non-empty API key.
+    pub fn ready(&self) -> bool {
+        let has = |p: &PathBuf| std::fs::read_to_string(p).is_ok_and(|k| !k.trim().is_empty());
+        self.google.as_ref().is_some_and(|g| has(&g.key_file))
+            || self.heygen.as_ref().is_some_and(|h| has(&h.key_file))
+            || has(&self.key_file)
+    }
+
     /// Opens the connections ahead of the first reply, so its speech skips the TLS handshake. Any answer will do.
     pub fn warm(&self) {
         let mut urls = vec![];

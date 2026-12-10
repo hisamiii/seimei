@@ -85,6 +85,10 @@ pub struct Config {
     pub search_model: String,
     /// phonic: the Phonic partner; direct: the dispatcher itself answers (docs/voice-direct.md).
     pub engine: String,
+    /// Send recorded turn audio straight to the dispatcher (zero ASR).
+    pub native_audio: bool,
+    /// Silence in ms that ends a turn in native-audio mode.
+    pub end_native_ms: u32,
     pub tts_model: String,
     pub tts_voice: String,
     /// Optional style instructions for OpenRouter TTS models that support them (e.g. google/gemini-3.8-flash-lite-tts).
@@ -166,6 +170,8 @@ impl Config {
             search_key_file: expand(&s("search_key_file", "~/.config/seimei/openrouter-key")).into(),
             search_model: s("search_model", "openai/gpt-4.1-mini"),
             engine: s("engine", "phonic"),
+            native_audio: flag("native_audio", false),
+            end_native_ms: int("end_native_ms", 650).clamp(300, 10_000) as u32,
             tts_model: s("tts_model", "heygen/heygen-voice-1-turbo"),
             tts_voice: s("tts_voice", "bram"),
             tts_instructions: s("tts_instructions", ""),
@@ -377,8 +383,11 @@ impl Voice {
         line: Arc<Line>,
     ) -> Arc<Voice> {
         let web = web::Web::new(&cfg.search_url, cfg.search_key_file.clone(), &cfg.search_model);
-        let tts = asr.as_ref().map(|a| {
-            let (key, zdr, api) = (a.cfg.key_file.clone(), a.cfg.zdr, a.cfg.url.as_str());
+        let tts = {
+            let (key, zdr, api) = match asr.as_ref() {
+                Some(a) => (a.cfg.key_file.clone(), a.cfg.zdr, a.cfg.url.as_str()),
+                None => (expand("~/.config/seimei/openrouter-key").into(), false, "https://openrouter.ai/api/v1"),
+            };
             let or_instructions = if cfg.tts_instructions.is_empty() {
                 cfg.google_tts_instructions.as_str()
             } else {
@@ -386,7 +395,9 @@ impl Voice {
             };
             let mut tts = speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key, zdr)
                 .with_instructions(or_instructions);
-            if let Some(google_key) = cfg.google_key_file.clone().or_else(|| a.cfg.google_key_file.clone()) {
+            if let Some(google_key) =
+                cfg.google_key_file.clone().or_else(|| asr.as_ref().and_then(|a| a.cfg.google_key_file.clone()))
+            {
                 let g_instructions = if cfg.google_tts_instructions.is_empty() {
                     cfg.tts_instructions.clone()
                 } else {
@@ -418,15 +429,20 @@ impl Voice {
                 };
                 tts = tts.with_heygen(heygen, cfg.tts_fallback);
             }
-            tts
-        });
+            Some(tts)
+        };
         let (state, about) = (state.into(), about.into());
         Arc::new(Voice { cfg, line, events, dispatcher, audit, read, denied, state, about, web, asr, tts })
     }
 
-    /// A direct call's voice. Only called once `direct::call` checked that dictation is on.
+    /// A direct call's voice.
     pub fn tts(&self) -> &speech::Tts {
-        self.tts.as_ref().expect("dictation is on")
+        self.tts.as_ref().expect("tts configured")
+    }
+
+    /// Whether a direct call has at least one configured TTS provider key.
+    pub fn has_tts(&self) -> bool {
+        self.tts.as_ref().is_some_and(speech::Tts::ready)
     }
 
     /// The call is over: voice_end logs its length, and the dispatcher reads the transcript to write the summary.

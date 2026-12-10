@@ -25,6 +25,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -39,6 +40,8 @@ class Dictation(val host: Host) {
     interface Host {
         val scope: CoroutineScope
         val api: Api
+        val voiceNoteMode: Boolean get() = false
+        fun onVoiceNote(target: String, wav: ByteArray) {}
         fun tell(text: String, retry: (() -> Unit)?)
     }
 
@@ -124,6 +127,8 @@ class Dictation(val host: Host) {
         waiting = false
         val r = Run(target, hint)
         run = r
+        val voiceNote = host.voiceNoteMode
+        val voiceBuf = if (voiceNote) ByteArrayOutputStream() else null
         val cut = Phrases(
             send = { seq, frames -> host.scope.launch { send(r, seq, frames) } },
             cancel = { seq ->
@@ -143,7 +148,10 @@ class Dictation(val host: Host) {
                 r.preFrames.clear()
             }
         }
-        r.ws = try {
+        r.ws = if (voiceNote) {
+            r.wsFailed = true
+            null
+        } else try {
             host.api.socket("api/asr/ws", object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     val start = JSONObject(hint.toString()).put("type", "start").put("client", "phone")
@@ -236,34 +244,39 @@ class Dictation(val host: Host) {
                         if (got < FRAME) break
                         frames++
                         val db = frameDb(buf)
-                        val streaming = synchronized(r) {
-                            when {
-                                r.wsReady && r.ws != null -> {
-                                    r.ws?.send(pcmBytes(buf).toByteString())
-                                    true
-                                }
-                                !r.wsFailed && r.ws != null -> {
-                                    if (r.preFrames.size < PRE_FRAMES_MAX) {
-                                        r.preFrames.add(buf)
+                        if (voiceNote) {
+                            voiceBuf?.write(pcmBytes(buf))
+                            heard = frames
+                        } else {
+                            val streaming = synchronized(r) {
+                                when {
+                                    r.wsReady && r.ws != null -> {
+                                        r.ws?.send(pcmBytes(buf).toByteString())
                                         true
-                                    } else {
+                                    }
+                                    !r.wsFailed && r.ws != null -> {
+                                        if (r.preFrames.size < PRE_FRAMES_MAX) {
+                                            r.preFrames.add(buf)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    else -> {
+                                        cut.push(buf)
                                         false
                                     }
                                 }
-                                else -> {
-                                    cut.push(buf)
-                                    false
-                                }
                             }
-                        }
-                        if (!streaming && !r.wsFailed && !r.wsReady && r.ws != null) {
-                            switchToFallback()
-                            synchronized(r) { cut.push(buf) }
-                        }
-                        if (streaming) {
-                            if (db > -50.0 || System.currentTimeMillis() - r.lastHeardMs < 2000) heard = frames
-                        } else if (cut.speaking) {
-                            heard = frames
+                            if (!streaming && !r.wsFailed && !r.wsReady && r.ws != null) {
+                                switchToFallback()
+                                synchronized(r) { cut.push(buf) }
+                            }
+                            if (streaming) {
+                                if (db > -50.0 || System.currentTimeMillis() - r.lastHeardMs < 2000) heard = frames
+                            } else if (cut.speaking) {
+                                heard = frames
+                            }
                         }
                         // -60 dBFS is silence, -10 is loud speech; the waveform moves every other frame
                         if (frames % 2 == 0) {
@@ -285,9 +298,17 @@ class Dictation(val host: Host) {
                 host.tell("Couldn't open the microphone", null)
                 return@launch
             }
-            // Dropped with x: nothing goes in. Stopped (the square, the caps): flush stream or send last phrase.
+            // Dropped with x: nothing goes in. Stopped (the square, the caps): attach voice note, flush stream, or send last phrase.
             if (r.dropped) {
                 synchronized(r) { r.ws?.close(1000, null); r.ws = null }
+                return@launch
+            }
+            if (voiceNote) {
+                val pcm = voiceBuf?.toByteArray() ?: ByteArray(0)
+                if (run === r) run = null
+                waiting = false
+                state = State.IDLE
+                if (pcm.size >= RATE * 2 / 5) host.onVoiceNote(r.target, wav(pcm))
                 return@launch
             }
             state = State.TRANSCRIBING

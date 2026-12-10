@@ -26,6 +26,8 @@ const SENT_MAX: u64 = 10 << 20;
 /// `[asr]` in config.toml.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// "transcribe" (dictation to text) or "voice_note" (attach recorded WAV directly, zero ASR).
+    pub mode: String,
     pub key_file: PathBuf,
     /// OpenRouter's API, which voice calls' speech fallback uses too.
     pub url: String,
@@ -64,6 +66,7 @@ impl Config {
         let on = |k: &str| src.and_then(|s| s.get(k)).and_then(|v| v.as_bool()).unwrap_or(true);
         let google_key = s("google_key_file", "");
         Config {
+            mode: s("mode", "transcribe"),
             key_file: expand(&s("key_file", "~/.config/seimei/openrouter-key")).into(),
             url: s("url", "https://openrouter.ai/api/v1").trim_end_matches('/').to_string(),
             model: s("model", "microsoft/mai-transcribe-2"),
@@ -164,6 +167,11 @@ impl Asr {
 
     pub fn openrouter_enabled(&self) -> bool {
         std::fs::read_to_string(&self.cfg.key_file).is_ok_and(|k| !k.trim().is_empty())
+    }
+
+    /// Whether the composer mic records native voice notes instead of transcribing to text.
+    pub fn voice_note(&self) -> bool {
+        self.cfg.mode == "voice_note"
     }
 
     /// A key to transcribe with (Google or OpenRouter): without one there is no dictation (and the clients show no mic).

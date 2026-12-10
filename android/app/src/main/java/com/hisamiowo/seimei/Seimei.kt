@@ -912,6 +912,42 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         d.job?.cancel()
     }
 
+    /** Attaches a recorded voice note WAV to the active chat or agent page composer (zero ASR). */
+    override fun onVoiceNote(target: String, wav: ByteArray) {
+        val name = "voice-note.wav"
+        if (target == "chat") {
+            if (attachments.count { it is Attachment.Doc } >= MAX_FILES) return
+            val doc = Attachment.Doc(name)
+            attachments = attachments + doc
+            doc.job = viewModelScope.launch {
+                try {
+                    doc.id = api.upload(name) { wav.inputStream() }.str("id")
+                } catch (e: IOException) {
+                    attachments = attachments - doc
+                    chat.local("Couldn't upload $name: ${errorOf(e)}")
+                    publish()
+                } finally {
+                    doc.uploading = false
+                }
+            }
+            return
+        }
+        val pg = page?.takeIf { it.chatKey == target } ?: return
+        if (pg.files.size >= MAX_FILES) return
+        val doc = Attachment.Doc(name)
+        pg.files = pg.files + doc
+        doc.job = viewModelScope.launch {
+            try {
+                doc.id = api.upload(name) { wav.inputStream() }.str("id")
+            } catch (e: IOException) {
+                pg.files = pg.files - doc
+                pg.note = "Couldn't upload $name: ${errorOf(e)}"
+            } finally {
+                doc.uploading = false
+            }
+        }
+    }
+
     /** Hides a finished shikigami or an idle session from the list, or brings it back; nothing is stopped. */
     fun setArchived(a: Agent, on: Boolean, offerUndo: Boolean = true) {
         val path = "api/${a.kind}s/${a.id}/archive"

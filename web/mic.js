@@ -14,7 +14,7 @@ const MAX_MS = 600000, IDLE_MS = 60000;
 const SLOW_MS = 6000;
 // Cap early frames kept while waiting for /api/asr/ws ready, in case dictation falls back to POST /api/asr.
 const PRE_FRAMES_MAX = 250;
-let rec = null, busy = false, starting = false, dictated = '', canStream = false;
+let rec = null, busy = false, starting = false, dictated = '', canStream = false, asrMode = 'transcribe';
 
 for (let i = 0; i < BARS; i++) level.append(document.createElement('i'));
 
@@ -189,6 +189,7 @@ async function start() {
       stream, ctx, an, anBuf: new Float32Array(an.fftSize), proc, t0: performance.now(), heard: performance.now(), levels: Array(BARS).fill(0), lastSec: -1,
       rate: ctx.sampleRate, per: Math.round(ctx.sampleRate / 50), carry: new Float32Array(0),
       down: new Down(ctx.sampleRate), pcmCarry: new Float32Array(0),
+      voiceNote: asrMode === 'voice_note', chunks: [],
       ws: null, wsReady: false, wsBuf: [], rawFrames: [], partial: '', ending: false, streamFinished: false, endTimer: 0,
       recording: true, slots: new Map(), next: 0, failed: [], cut: null,
       // Where the text goes: the cursor when the mic was tapped, then after each phrase.
@@ -197,7 +198,9 @@ async function start() {
       draft: input.value, said: '',
     };
     s.fresh = s.at;
-    if (canStream) {
+    if (s.voiceNote) {
+      // Voice-note mode records raw audio locally and uploads a WAV attachment on stop (zero ASR).
+    } else if (canStream) {
       openStream(s);
     } else {
       s.cut = new Phrases({ send: (seq, frames) => send(s, seq, frames), cancel: (seq) => cancel(s, seq) });
@@ -218,6 +221,10 @@ async function start() {
 
 function frames(s, x) {
   if (rec !== s) return;
+  if (s.voiceNote) {
+    s.chunks.push(new Float32Array(x));
+    return;
+  }
   if (s.ws) {
     // Keep 20 ms native frames until wsReady so fallbackToPhrases can replay them without losing speech.
     if (!s.wsReady) {
@@ -304,11 +311,37 @@ async function finish(keep) {
       try { s.ws.close(); } catch {}
       s.ws = null;
     }
+    s.chunks = [];
     s.slots.clear();
     s.failed = [];
     s.partial = '';
     if (input.value === s.value) input.value = s.draft;
     return show('idle');
+  }
+  if (s.voiceNote) {
+    const chunks = s.chunks;
+    s.chunks = [];
+    const total = chunks.reduce((n, c) => n + c.length, 0);
+    if (total < Math.round(s.rate * 0.2)) return show('idle');
+    busy = true;
+    show('busy');
+    try {
+      const pcm = new Float32Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        pcm.set(c, off);
+        off += c.length;
+      }
+      const wav = await toWav(pcm, s.rate);
+      const file = new File([wav], 'voice-note.wav', { type: 'audio/wav' });
+      window.dispatchEvent(new CustomEvent('seimei:voice-note', { detail: file }));
+    } catch {
+      snack("Couldn't encode the voice note");
+    } finally {
+      busy = false;
+      show('idle');
+    }
+    return;
   }
   busy = true;
   show('busy');
@@ -487,5 +520,6 @@ if (window.isSecureContext && navigator.mediaDevices?.getUserMedia && window.Aud
   fetch('api/asr').then((r) => (r.ok ? r.json() : {})).then((j) => {
     mic.hidden = !j.enabled;
     canStream = !!j.streaming;
+    asrMode = j.mode || 'transcribe';
   }).catch(() => {});
 }

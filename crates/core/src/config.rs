@@ -46,6 +46,7 @@ pub const RESTART_SECTIONS: [&str; 11] = [
 ];
 
 pub const BUILTIN_PLUGINS: [&str; 5] = ["desktop", "browser", "music", "queue", "watch"];
+pub const ASR_MODES: [&str; 2] = ["transcribe", "voice_note"];
 pub const VOICE_ENGINES: [&str; 2] = ["phonic", "direct"];
 pub const VOICE_TURN_TAKING: [&str; 2] = ["eager", "patient"];
 pub const VOICE_INTELLIGENCE: [&str; 2] = ["standard", "high"];
@@ -311,6 +312,7 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
     let asr_tbl = cfg.asr.as_ref().and_then(|v| v.as_table());
     let asr_raw_roots = str_vec(asr_tbl, "roots");
     let asr_json = json!({
+        "mode": asr.mode,
         "url": asr.url,
         "model": asr.model,
         "fallback": asr.fallback,
@@ -334,6 +336,8 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
     let mut voice_map = Map::new();
     voice_map.insert("on".into(), json!(voice.on));
     voice_map.insert("engine".into(), json!(voice.engine));
+    voice_map.insert("native_audio".into(), json!(voice.native_audio));
+    voice_map.insert("end_native_ms".into(), json!(voice.end_native_ms));
     voice_map.insert("url".into(), json!(voice.url));
     voice_map.insert("model".into(), json!(voice.model));
     voice_map.insert("voice".into(), json!(voice.voice));
@@ -735,6 +739,12 @@ fn validate_theme_side(side: &str, sub: &toml::Table, errors: &mut Vec<String>) 
 }
 
 fn validate_asr(t: &toml::Table, errors: &mut Vec<String>) {
+    if let Some(v) = t.get("mode") {
+        match v.as_str() {
+            Some(m) if ASR_MODES.contains(&m) => {}
+            _ => errors.push(format!("[asr] mode must be one of {}", ASR_MODES.join(", "))),
+        }
+    }
     for key in ["url", "model", "fallback", "google_model", "google_url", "language"] {
         if let Some(v) = t.get(key)
             && !v.is_str()
@@ -784,7 +794,7 @@ fn validate_asr(t: &toml::Table, errors: &mut Vec<String>) {
 }
 
 fn validate_voice(t: &toml::Table, errors: &mut Vec<String>) {
-    for key in ["on", "tts_fallback"] {
+    for key in ["on", "native_audio", "tts_fallback"] {
         if let Some(v) = t.get(key)
             && !v.is_bool()
         {
@@ -833,7 +843,7 @@ fn validate_voice(t: &toml::Table, errors: &mut Vec<String>) {
             _ => errors.push("[voice] idle must be between 10 and 3600 seconds".into()),
         }
     }
-    for key in ["end_finished_ms", "end_trailing_ms"] {
+    for key in ["end_finished_ms", "end_trailing_ms", "end_native_ms"] {
         if let Some(v) = t.get(key) {
             match v.as_integer() {
                 Some(n) if (300..=10_000).contains(&n) => {}
@@ -903,6 +913,7 @@ pub fn metadata(path: &Path, exists: bool, redacted: &[String]) -> Value {
             "builtin_plugins": BUILTIN_PLUGINS,
             "agent_protocols": AGENT_PROTOCOLS,
             "default_harness": harness::KIND,
+            "asr_modes": ASR_MODES,
             "voice_engines": VOICE_ENGINES,
             "voice_turn_taking": VOICE_TURN_TAKING,
             "voice_intelligence": VOICE_INTELLIGENCE,

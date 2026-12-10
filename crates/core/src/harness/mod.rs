@@ -152,7 +152,11 @@ pub trait Harness: Send {
     fn session_id(&self) -> String;
     /// A restart can open this session again; when not, a planned one asks for a handoff first.
     fn resumes(&self) -> bool;
-    /// A message; one sent mid-turn joins the running turn. images: (media type, base64 data).
+    /// Whether this harness accepts inline `audio/*` prompt blocks directly.
+    fn takes_audio(&self) -> bool {
+        false
+    }
+    /// A message; one sent mid-turn joins the running turn. media: (media type, base64 data) for images or audio.
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String>;
     /// The next event; None when the agent is gone.
     fn recv(&mut self) -> Fut<'_, Option<Ev>>;

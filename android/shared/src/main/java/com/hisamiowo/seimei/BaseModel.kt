@@ -268,6 +268,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var snack by mutableStateOf<String?>(null)
     val dictation = Dictation(this)
     var asrOn by mutableStateOf(false); protected set
+    var asrMode by mutableStateOf("transcribe"); protected set
+    override val voiceNoteMode get() = asrMode == "voice_note"
     var voiceOn by mutableStateOf(false); protected set
     var voiceSpeed by mutableStateOf(prefs.voiceSpeed); protected set
 
@@ -606,7 +608,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             presence()
             refreshPage()
             val now = System.currentTimeMillis()
-            if (now - asrCheckedAt > policy.capsRefreshMs) checkFlag("api/asr", { asrOn = it }, { asrCheckedAt = it })
+            if (now - asrCheckedAt > policy.capsRefreshMs) checkAsr()
             if (now - voiceCheckedAt > policy.capsRefreshMs) checkFlag("api/voice", { voiceOn = it }, { voiceCheckedAt = it })
             onStreamOpen()
             return false
@@ -970,6 +972,20 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         draftSave?.cancel()
         draftSave = null
         prefs.draft = draft
+    }
+
+    private fun checkAsr() {
+        viewModelScope.launch {
+            try {
+                val r = api.get("api/asr")
+                asrOn = r.optBoolean("enabled")
+                asrMode = r.optString("mode", "transcribe")
+                asrCheckedAt = System.currentTimeMillis()
+            } catch (_: IOException) {
+            } catch (_: JSONException) {
+                asrOn = false
+            }
+        }
     }
 
     private fun checkFlag(path: String, set: (Boolean) -> Unit, stamp: (Long) -> Unit) {

@@ -20,9 +20,13 @@ client <--PCM-- Gemini 3.8 TTS / HeyGen / OpenRouter, one sentence a request <--
 - **Speech is rendered in parallel pieces.** The first piece is a sentence, or a clause of 6 words, rendered whole before it plays.
 - **The server logs each turn** as `voice: direct turn:` with the recognition, dispatch and first-sound timings.
 
-## Speech to text: live Gemini or OpenRouter fallback
+## Speech to text or native audio
 
-When `[asr] google_key_file` is set, the call pre-warms a `gemini-transcribe-live-1` WebSocket session with seimei's live word list as `customVocabulary`. Microphone frames stream in real time while the user speaks, and finalized text runs through `asr/fix.rs` and `misses.log`.
+Direct mode supports zero-ASR native audio (`native_audio = true`, or automatic when no ASR key is set) as well as live Gemini or OpenRouter transcription.
+
+In native-audio mode, the server VAD records 16 kHz PCM16 until `end_native_ms` (650 ms) of silence. It saves a WAV upload and sends it straight to the dispatcher. ACP agents that advertise `promptCapabilities.audio` receive the WAV inline in zero tool calls; other harnesses receive its file path for `read_file`.
+
+When `native_audio = false` and `[asr] google_key_file` is set, the call pre-warms a `gemini-transcribe-live-1` WebSocket session with seimei's live word list as `customVocabulary`. Microphone frames stream in real time while the user speaks, and finalized text runs through `asr/fix.rs` and `misses.log`.
 
 Without `google_key_file`, or if Google fails, the call falls back to chopping clauses at pauses and posting WAVs to OpenRouter. It supports `google/gemini-3.5-transcribe` and `microsoft/mai-transcribe-2.5` with `keyterms`, `microsoft/mai-transcribe-2` with `phraseList`, `mistralai/voxtral-mini-transcribe-3-0`, and `google/chirp-3`.
 
@@ -61,7 +65,7 @@ Direct mode checks TTS providers in order: direct Google Gemini TTS, HeyGen, the
 When `[voice] google_key_file` or `[asr] google_key_file` is set, each piece calls Gemini's `:generateContent` endpoint with `responseModalities: ["AUDIO"]`.
 
 - **Models.** `gemini-3.8-flash-lite-tts` is the default for low latency; `gemini-3.8-flash-tts` trades speed for higher expressiveness.
-- **Voice and style.** `google_tts_voice` defaults to `Zephyr`. `google_tts_instructions` sets `speechMetadata.style` on each piece without putting directions in the spoken text.
+- **Voice and style.** `google_tts_voice` defaults to `Zephyr` and also accepts custom Voice Design IDs (`voice_...`). `google_tts_instructions` sets `speechMetadata.style` on each piece without putting directions in the spoken text.
 - **Fallback.** When Google fails, it rests and falls back to HeyGen or OpenRouter unless `tts_fallback = false`. It rests 10 minutes on refusal, `Retry-After` on 429, and 30 s on 5xx or timeout.
 
 ### OpenRouter TTS
@@ -145,8 +149,10 @@ These keys under `[voice]` set direct mode.
 | key | default | what |
 |---|---|---|
 | `engine` | `"phonic"` | `"direct"` for this mode |
+| `native_audio` | `false` | send turn WAV straight to the dispatcher (zero ASR) |
+| `end_native_ms` | `650` | silence in ms that ends a turn in native-audio mode |
 | `google_tts_model` | `"gemini-3.8-flash-lite-tts"` | direct Gemini TTS model |
-| `google_tts_voice` | `"Zephyr"` | direct Gemini voice name |
+| `google_tts_voice` | `"Zephyr"` | direct Gemini prebuilt or designed voice id |
 | `google_tts_instructions` | `""` | optional style instructions for direct Gemini TTS |
 | `google_key_file` | `""` | optional Google key file override for TTS |
 | `tts_model` | `"heygen/heygen-voice-1-turbo"` | the speech model on OpenRouter |

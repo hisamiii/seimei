@@ -1,6 +1,6 @@
 # Dictation
 
-The mic in the composer turns speech into text through direct Google Gemini Live (`gemini-transcribe-live-1`) or OpenRouter. The text lands in the composer for you to edit, and nothing is sent until you send it.
+The composer mic either transcribes speech to text or records a native WAV voice note (`[asr] mode = "voice_note"`). Nothing is sent until you send it.
 
 The model is biased toward the words of what you work on: the open chat, the agents and the board. The keys are in [config.md](config.md), under `[asr]`.
 
@@ -75,7 +75,9 @@ Only terms go out, never chat text. Terms can still name people and clients, so 
 
 Tap the mic to record, the square to stop, and x to drop the recording. The text lands at the cursor and is marked for 2 s.
 
-When `[asr] google_key_file` is set, the page and the app stream 16 kHz PCM16 frames to `/api/asr/ws`. Live partial and finalized words appear in the composer as you talk.
+In `voice_note` mode (`[asr] mode = "voice_note"`), stopping uploads a 16 kHz WAV via `/api/upload` and attaches it to the composer with zero ASR. Agents that advertise `promptCapabilities.audio` receive the audio inline; others read the uploaded file path.
+
+When `[asr] google_key_file` is set in `transcribe` mode, the page and the app stream 16 kHz PCM16 frames to `/api/asr/ws`. Live partial and finalized words appear in the composer as you talk.
 
 When `/api/asr/ws` is unavailable, the clients fall back to sending speech phrase by phrase to `POST /api/asr`. A pause ends a phrase, and that phrase goes to `/api/asr` while you go on talking. At the square only the last phrase is left to wait for.
 

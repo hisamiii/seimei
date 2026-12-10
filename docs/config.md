@@ -44,7 +44,8 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `protocol` | `acp` | `codex` for `codex app-server` |
 | | `model` | none | default ACP model id set on session open |
 | | `models` | `[]` | ACP model ids summon and tune may pick |
-| `[asr]` | `google_key_file` | none | direct Gemini API key for live streaming (`gemini-transcribe-live-1`) |
+| `[asr]` | `mode` | `transcribe` | `transcribe` for text, or `voice_note` for native WAV |
+| | `google_key_file` | none | direct Gemini API key for live streaming (`gemini-transcribe-live-1`) |
 | | `google_model` | `gemini-transcribe-live-1` | direct Google live transcription model |
 | | `google_url` | Gemini Live WebSocket | direct Google `BidiGenerateContent` WebSocket endpoint |
 | | `key_file` | `~/.config/seimei/openrouter-key` | the OpenRouter key for dictation |
@@ -58,8 +59,10 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | `[asr.sources]` | `chat`, `names`, `board`, `window`, `draft`, `auto` | all `true` | one switch per source of the word list |
 | `[voice]` | `on` | `false` | voice mode, see [voice.md](voice.md) |
 | | `engine` | `phonic` | `direct`: the dispatcher answers, see [voice-direct.md](voice-direct.md) |
+| | `native_audio` | `false` | send turn WAV straight to the dispatcher (zero ASR) |
+| | `end_native_ms` | `650` | silence in ms that ends a turn in native-audio mode |
 | | `google_tts_model` | `gemini-3.8-flash-lite-tts` | direct Gemini TTS model |
-| | `google_tts_voice` | `Zephyr` | direct Gemini TTS voice name |
+| | `google_tts_voice` | `Zephyr` | direct Gemini prebuilt or designed voice id |
 | | `google_tts_instructions` | empty | optional style instructions for direct Gemini TTS |
 | | `google_tts_url` | `https://generativelanguage.googleapis.com` | direct Gemini TTS API base |
 | | `google_key_file` | none | optional Google key override for TTS (defaults to `[asr] google_key_file`) |

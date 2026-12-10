@@ -277,6 +277,10 @@ def prompt(i, p: dict):
         send({"id": i, "error": {"code": -32602, "message": f"unknown session {sid}"}})
         return
     text = "".join(b.get("text", "") for b in p["prompt"] if b.get("type") == "text")
+    audio = [b for b in p["prompt"] if b.get("type") == "audio"]
+    if audio:
+        a = audio[0]
+        text = f"audio({a.get('mimeType', '')}, {len(a.get('data', ''))}) {text}".strip()
     sessions[sid]["history"].append(["user_message_chunk", text])
     prev = steerable.pop(sid, None)
     if prev is not None:
@@ -310,7 +314,10 @@ def handle(msg: dict):
             q.put(msg)
         return
     if method == "initialize":
-        caps = {"loadSession": not os.environ.get("FAKE_ACP_NO_LOAD"), "promptCapabilities": {"image": True},
+        pcaps = {"image": True}
+        if os.environ.get("FAKE_ACP_AUDIO"):
+            pcaps["audio"] = True
+        caps = {"loadSession": not os.environ.get("FAKE_ACP_NO_LOAD"), "promptCapabilities": pcaps,
                 "mcpCapabilities": {"http": False, "sse": False}}
         scaps = {}
         if os.environ.get("FAKE_ACP_RESUME"):

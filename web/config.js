@@ -103,6 +103,7 @@ function makeDraft(cfg) {
     pluginsEnabled: new Set(enabled.filter((p) => BUILTIN_PLUGINS.includes(p))),
     extraPlugins: enabled.filter((p) => !BUILTIN_PLUGINS.includes(p)).join(', '),
     asr: {
+      mode: asr.mode || 'transcribe',
       google_model: asr.google_model || '',
       model: asr.model || '',
       fallback: asr.fallback || '',
@@ -121,6 +122,7 @@ function makeDraft(cfg) {
     voice: {
       on: !!voice.on,
       engine: voice.engine || 'phonic',
+      native_audio: !!voice.native_audio,
       voice: voice.voice || '',
       turn_taking: voice.turn_taking || 'eager',
       intelligence_level: voice.intelligence_level || 'standard',
@@ -200,6 +202,7 @@ function draftToPayload(d) {
       agents,
       plugins: { enabled },
       asr: {
+        mode: d.asr.mode,
         google_model: d.asr.google_model.trim(),
         model: d.asr.model.trim(),
         fallback: d.asr.fallback.trim(),
@@ -211,6 +214,7 @@ function draftToPayload(d) {
       voice: {
         on: !!d.voice.on,
         engine: d.voice.engine,
+        native_audio: !!d.voice.native_audio,
         voice: d.voice.voice.trim(),
         turn_taking: d.voice.turn_taking,
         intelligence_level: d.voice.intelligence_level,
@@ -460,6 +464,7 @@ export async function openServerConfig() {
       nodes.push(sectionBox('ASR & Voice', 'asr_voice', state.openSecs, (b) => {
         b.append(
           el('h3', 'cfg-subh', 'Dictation ([asr])'),
+          fieldSelect('Mic mode', d.asr.mode, ['transcribe', 'voice_note'], (v) => { d.asr.mode = v; }),
           fieldInput('Google live model', d.asr.google_model, (v) => { d.asr.google_model = v; }),
           fieldInput('Transcription model', d.asr.model, (v) => { d.asr.model = v; }),
           fieldInput('Fallback model', d.asr.fallback, (v) => { d.asr.fallback = v; }),
@@ -475,6 +480,7 @@ export async function openServerConfig() {
           el('h3', 'cfg-subh', 'Voice calls ([voice])'),
           fieldToggle('Enable voice mode', d.voice.on, (v) => { d.voice.on = v; }),
           fieldSelect('Engine', d.voice.engine, VOICE_ENGINES, (v) => { d.voice.engine = v; }),
+          fieldToggle('Native audio (zero ASR)', d.voice.native_audio, (v) => { d.voice.native_audio = v; }),
           fieldInput('Voice id', d.voice.voice, (v) => { d.voice.voice = v; }),
           fieldSelect('Turn taking', d.voice.turn_taking, TURN_TAKING, (v) => { d.voice.turn_taking = v; }),
           fieldSelect('Intelligence', d.voice.intelligence_level, INTELLIGENCE, (v) => { d.voice.intelligence_level = v; }),
