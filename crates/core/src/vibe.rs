@@ -316,7 +316,7 @@ fn row(h: &Held) -> Option<Live> {
     let ms = |v: &Value| v.as_f64().map(|t| t / 1000.0);
     let made = Some(crate::util::mtime(&h.dir)).filter(|t| *t > 0.0).unwrap_or_else(crate::util::now);
     let active = ms(&s["updatedAt"]).unwrap_or(made);
-    let st = fault.as_ref().map_or_else(|| status(&state), |e| format!("unreadable: {e}"));
+    let st = fault.as_ref().map_or_else(|| status(&state), |_| "Unavailable".into());
     let at_work = st == "busy" || st.starts_with("waiting");
     let since = ms(&state["latestTurn"][if at_work { "startedAt" } else { "completedAt" }]);
     let title = [&s["title"], &meta["title"]].into_iter().find_map(|t| t.as_str().filter(|t| !t.trim().is_empty()));

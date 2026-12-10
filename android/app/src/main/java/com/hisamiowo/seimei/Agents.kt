@@ -65,10 +65,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.ui.draw.shadow
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -244,14 +245,14 @@ fun SwipeToArchive(a: Agent, vm: Seimei, shape: Shape = RoundedCornerShape(20.dp
 }
 
 @Composable
-fun ArchivedRow(n: Int, sub: String = "$n shikigami and session${if (n == 1) "" else "s"}", onClick: () -> Unit) {
+fun ArchivedRow(n: Int, sub: String = "$n archived ${if (n == 1) "agent" else "agents"}", onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth().padding(top = 12.dp).heightIn(min = 64.dp).clip(RoundedCornerShape(20.dp))
             .background(cs.surfaceContainer).clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(42.dp).clip(RoundedCornerShape(8.dp)).background(cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
             Icon(Icons.shelf, null, Modifier.size(20.dp), tint = LocalExtra.current.text3)
         }
         Spacer(Modifier.width(14.dp))
@@ -287,7 +288,7 @@ fun ArchiveList(vm: Seimei, now: Long) {
             TextField(vm.archQuery, { vm.archQuery = it }, Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp), singleLine = true,
                 placeholder = { Text("Search") },
                 leadingIcon = { Icon(Icons.search, null, Modifier.size(20.dp)) },
-                trailingIcon = { if (vm.archQuery.isNotEmpty()) IconButton({ vm.archQuery = "" }) { Icon(Icons.close, "Clear the search", Modifier.size(18.dp)) } },
+                trailingIcon = { if (vm.archQuery.isNotEmpty()) IconButton({ vm.archQuery = "" }) { Icon(Icons.close, "Clear search", Modifier.size(18.dp)) } },
                 shape = RoundedCornerShape(24.dp), colors = fieldColors())
         }
         if (hits.isEmpty()) item("none") {
@@ -509,7 +510,26 @@ fun AgentPage(vm: Seimei, pg: Page) {
     }
     var zoom by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
+    var confirmHandoff by remember { mutableStateOf(false) }
     if (sending) SendSheet(vm, pg) { sending = false }
+    if (confirmHandoff) {
+        val isWorker = pg.kind == "worker"
+        AlertDialog(
+            onDismissRequest = { confirmHandoff = false },
+            title = { Text(if (isWorker) "Take over ${a.name}?" else "Hand off ${a.name}?") },
+            text = {
+                Text(if (isWorker) "Moves ${a.name} to your own terminal session and closes this page."
+                    else "Creates an approval card in Chat to hand ${a.name} off to ${vm.brand}.")
+            },
+            confirmButton = {
+                Button({
+                    confirmHandoff = false
+                    vm.handoff(pg)
+                }) { Text(if (isWorker) "Take over" else "Hand off") }
+            },
+            dismissButton = { TextButton({ confirmHandoff = false }) { Text("Cancel") } },
+        )
+    }
     Surface(Modifier.fillMaxSize().then(gesture), color = cs.surface) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
             Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(start = 4.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -537,7 +557,15 @@ fun AgentPage(vm: Seimei, pg: Page) {
                             color = if (a.state == "work") cs.primary else LocalExtra.current.text3)
                     } else Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (a.project.isNotEmpty() && a.project != a.name) {
-                            Text(a.project, style = MaterialTheme.typography.labelMedium, color = LocalExtra.current.text2, fontWeight = FontWeight.Medium)
+                            Text(
+                                a.project,
+                                Modifier.weight(1f, fill = false),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = LocalExtra.current.text2,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             Text(" · ", style = MaterialTheme.typography.labelMedium, color = LocalExtra.current.text3)
                         }
                         val word = when (a.state) {
@@ -550,22 +578,23 @@ fun AgentPage(vm: Seimei, pg: Page) {
                         val base = if (a.state == "done" || ago == "now") word else "$word · $ago"
                         Text(if (a.quiet) "$base · quiet" else base,
                             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            color = when (a.state) { "ask" -> PEACH; "work" -> cs.primary; else -> LocalExtra.current.text3 }, maxLines = 1)
+                            color = when (a.state) { "ask" -> PEACH; "work" -> cs.primary; else -> LocalExtra.current.text3 },
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                // One tap each way between seimei and the user.
+                // Confirmed handoff between seimei and the user.
                 val canHand = if (pg.kind == "worker") pg.row.optBoolean("started", true) && pg.row.str("state") !in setOf("released", "starting")
                     else pg.row.opt("adoptable") as? Boolean ?: (pg.row.str("kind") in setOf("interactive", "background"))
-                // A thread's Send: once it has said something, while it is not a shikigami
+                // A thread's Share: once it has said something, while it is not a shikigami
                 if (thread && !draft && pg.row.str("shikigami").isEmpty() && pg.items.any { it is Item.Msg && it.role == "assistant" })
-                    FilledTonalButton({ sending = true }, Modifier.height(40.dp).semantics { contentDescription = "Send to ${vm.brand}" },
+                    FilledTonalButton({ sending = true }, Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Send to ${vm.brand}" },
                         contentPadding = PaddingValues(horizontal = 16.dp)) {
-                        Text("Send", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Text("Share", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, maxLines = 1)
                     }
-                if (!thread && canHand) FilledTonalButton({ vm.handoff(pg) }, Modifier.height(40.dp)
+                if (!thread && canHand) FilledTonalButton({ confirmHandoff = true }, Modifier.heightIn(min = 48.dp)
                     .semantics { contentDescription = if (pg.kind == "worker") "Take over ${a.name}" else "Hand ${a.name} off to ${vm.brand}" },
                     contentPadding = PaddingValues(horizontal = 16.dp)) {
-                    Text(if (pg.kind == "worker") "Take over" else "Hand off", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                    Text(if (pg.kind == "worker") "Take over" else "Hand off", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, maxLines = 1)
                 }
                 Spacer(Modifier.width(8.dp))
                 if (!draft) ContextRing(a.context) { pg.details = true }
@@ -592,6 +621,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
             }
             // Rows added below keep the first visible row in place, so follow is judged only while the list scrolls.
             val list = rememberLazyListState()
+            val scope = rememberCoroutineScope()
             var follow by remember { mutableStateOf(true) }
             LaunchedEffect(list) {
                 snapshotFlow { Triple(list.isScrollInProgress, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset) }
@@ -604,18 +634,40 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     follow = true
                 }
             }
-            LazyColumn(
-                Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true,
-                // A short thread sits on the composer, as a chat does
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
-            ) {
-                pg.ask?.let { ask -> item("ask-${ask.str("tool_id")}") { QuestionCard(vm, pg, ask) } }
-                if (pg.kind == "worker" && pg.row.str("state") == "asking" && pg.row.str("question").isNotEmpty()) item("wask") {
-                    QuestionCard(vm, pg, JSONObject().put("text", pg.row.str("question")))
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    Modifier.fillMaxSize(), state = list, reverseLayout = true,
+                    // A short thread sits on the composer, as a chat does
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
+                ) {
+                    pg.ask?.let { ask -> item("ask-${ask.str("tool_id")}") { QuestionCard(vm, pg, ask) } }
+                    if (pg.kind == "worker" && pg.row.str("state") == "asking" && pg.row.str("question").isNotEmpty()) item("wask") {
+                        QuestionCard(vm, pg, JSONObject().put("text", pg.row.str("question")))
+                    }
+                    items(pg.sent.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
+                    items(rows, key = { it.key }, contentType = { it::class }) { Row(it, vm, pg.live) { f -> zoom = f } }
+                    if (rows.isEmpty() && pg.sent.isEmpty() && !draft) item("empty") { NotePill("Nothing yet", "") }
                 }
-                items(pg.sent.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
-                items(rows, key = { it.key }, contentType = { it::class }) { Row(it, vm, pg.live) { f -> zoom = f } }
-                if (rows.isEmpty() && pg.sent.isEmpty() && !draft) item("empty") { NotePill("Nothing yet", "") }
+                if (!follow) {
+                    Row(
+                        Modifier.align(Alignment.BottomEnd).padding(16.dp).height(48.dp)
+                            .shadow(3.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp))
+                            .background(cs.secondaryContainer)
+                            .clickable {
+                                scope.launch {
+                                    list.animateScrollToItem(0)
+                                    follow = true
+                                }
+                            }
+                            .semantics(mergeDescendants = true) { contentDescription = "Jump to latest" }
+                            .padding(start = 14.dp, end = 18.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.down, null, Modifier.size(20.dp), tint = cs.onSecondaryContainer)
+                        Text("Latest", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = cs.onSecondaryContainer)
+                    }
+                }
             }
             PageComposer(vm, pg, a)
         }
@@ -658,7 +710,7 @@ fun QuestionCard(vm: Seimei, pg: Page, ask: JSONObject) {
             val opts = q.optJSONArray("options").objects()
             for ((i, o) in opts.withIndex()) {
                 val n = i + 1
-                val sh = segment(i, opts.size, 20.dp, 4.dp)
+                val sh = segment(i, opts.size, 12.dp, 4.dp)
                 Column(
                     Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(sh)
                         .background(tk.warn.copy(alpha = .10f).compositeOver(tk.warnContainer))
@@ -708,20 +760,20 @@ fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
                 if (preview != null) Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
                     Image(preview, d.name, Modifier.fillMaxSize().alpha(if (d.uploading) .55f else 1f),
                         contentScale = ContentScale.Crop)
-                    if (d.uploading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
+                    if (d.uploading) Loader(20.dp, contained = false)
                     if (d.gif) GifBadge(Modifier.align(Alignment.BottomStart).padding(4.dp))
                 } else Row(
                     Modifier.height(64.dp).widthIn(max = 200.dp).background(cs.surfaceContainerHigh)
                         .padding(start = 12.dp, end = 30.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (d.uploading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    if (d.uploading) Loader(20.dp, contained = false)
                     else Icon(Icons.doc, null, Modifier.size(20.dp), tint = LocalExtra.current.text2)
                     Spacer(Modifier.width(8.dp))
-                    Text(d.name, fontSize = 13.sp, color = LocalExtra.current.text2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(d.name, style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text2, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
-                // A 44dp touch area in the corner around the small visible circle.
-                Box(Modifier.align(Alignment.TopEnd).size(44.dp).clip(RoundedCornerShape(topEnd = 12.dp, bottomStart = 12.dp))
+                // A 48dp touch area in the corner around the small visible circle.
+                Box(Modifier.align(Alignment.TopEnd).size(48.dp).clip(RoundedCornerShape(topEnd = 12.dp, bottomStart = 12.dp))
                     .clickable { vm.pageDetach(d) }, contentAlignment = Alignment.TopEnd) {
                     Box(Modifier.padding(2.dp).size(22.dp).clip(CircleShape).background(Color.Black.copy(alpha = .6f)), contentAlignment = Alignment.Center) {
                         Icon(Icons.close, "Remove ${d.name}", Modifier.size(12.dp), tint = Color.White)
@@ -829,7 +881,7 @@ fun TuneFact(key: String, value: String, shape: Shape = RoundedCornerShape(14.dp
 val EFFORTS = listOf("low", "medium", "high", "xhigh", "max")
 val MODELS = listOf("opus", "sonnet", "haiku")
 val MODE_LABEL = mapOf("plan" to "Plan first", "default" to "Ask first", "acceptEdits" to "Allow edits", "auto" to "Auto",
-    "dontAsk" to "Only what's allowed", "bypassPermissions" to "Bypass")
+    "dontAsk" to "Allowed only", "bypassPermissions" to "Bypass")
 val MODE_NOTE = mapOf("acceptEdits" to "Commands still ask", "auto" to "Agent decides", "dontAsk" to "Never asks",
     "bypassPermissions" to "Deny rules still apply")
 
@@ -1097,7 +1149,7 @@ fun Details(vm: Seimei, pg: Page) {
             }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !sending) {
                 Icon(Icons.laptop, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(if (armed) "Stop it and open in a terminal" else "Open in a terminal")
+                Text(if (armed) "Stop and open in terminal" else "Open in terminal")
             }
             error?.let { Text("Couldn't open ${r.str("name")} on the server: $it", style = MaterialTheme.typography.bodySmall, color = cs.error) }
         }
@@ -1123,8 +1175,8 @@ fun Details(vm: Seimei, pg: Page) {
             Text(if (agent.archived) "Unarchive" else "Archive")
         }
         if (pg.kind == "worker" && r.str("task").isNotEmpty()) TaskRow(r.str("task"), r.optJSONObject("now"))
-        if (pg.kind == "session") Text(if (pg.via == "seimei") "${vm.brand} passes messages on with SendMessage: this terminal can't be typed into."
-            else if (pg.via == "job") "Messages go to its background job as your replies, as in the agent view."
+        if (pg.kind == "session") Text(if (pg.via == "seimei") "Relayed via ${vm.brand} (terminal is read-only)."
+            else if (pg.via == "job") "Messages go to its background job as your replies."
             else pg.reach ?: "Typed into its terminal on the server",
             style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
     }
@@ -1141,7 +1193,7 @@ fun TaskRow(text: String, now: JSONObject? = null) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainerHigh)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { open = !open }.padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(32.dp).clip(RoundedCornerShape(10.dp)).background(cs.secondaryContainer), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(cs.secondaryContainer), contentAlignment = Alignment.Center) {
                 Icon(Icons.list, null, Modifier.size(18.dp), tint = cs.onSecondaryContainer)
             }
             Spacer(Modifier.width(12.dp))

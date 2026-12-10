@@ -24,8 +24,8 @@ $('passkey').addEventListener('click', async () => {
   $('passkey').disabled = false;
   if (r.ok) return location.reload();
   if (r.cancelled) return;
-  say(r.status === 409 ? 'No fingerprint login here yet. Use the password.'
-    : "That didn't work");
+  say(r.status === 409 ? 'No passkey registered. Sign in with your password.'
+    : 'Passkey sign-in failed. Try again or use your password.');
 });
 
 $('pwform').addEventListener('submit', async (e) => {
@@ -36,5 +36,5 @@ $('pwform').addEventListener('submit', async (e) => {
   $('pwbtn').disabled = false;
   if (r.ok) return location.reload();
   $('pw').select();
-  say(r.data.wait ? `Too many wrong tries. Try again in ${r.data.wait} s.` : r.status === 401 ? 'Wrong password' : "Couldn't reach the server");
+  say(r.data.wait ? `Too many attempts. Try again in ${r.data.wait}s.` : r.status === 401 ? 'Wrong password' : "Couldn't reach the server");
 });

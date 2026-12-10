@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -335,13 +336,244 @@ private fun buildPayload(d: ConfigDraft): Result<JSONObject> {
     return Result.success(JSONObject().put("config", root))
 }
 
+private fun tomlStr(s: String): String =
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+
+private fun draftToToml(d: ConfigDraft): String = buildString {
+    appendLine("[server]")
+    appendLine("port = ${d.serverPort.trim().ifEmpty { "8417" }}")
+    if (d.serverOrigin.isNotBlank()) appendLine("origin = ${tomlStr(d.serverOrigin.trim())}")
+    if (d.serverName.isNotBlank()) appendLine("name = ${tomlStr(d.serverName.trim())}")
+    appendLine("web = ${d.serverWeb}")
+    appendLine("adb = ${d.serverAdb.trim().ifEmpty { "0" }}")
+    appendLine()
+    appendLine("[host]")
+    appendLine("about = ${tomlStr(d.hostAbout.trim())}")
+    if (d.sessionsTerminal.isNotBlank()) {
+        appendLine()
+        appendLine("[sessions]")
+        appendLine("terminal = ${tomlStr(d.sessionsTerminal.trim())}")
+    }
+    appendLine()
+    appendLine("[theme]")
+    appendLine("preset = ${tomlStr(d.themePreset)}")
+    appendLine("mode = ${tomlStr(d.themeMode)}")
+    if (d.themeAccent.isNotBlank()) appendLine("accent = ${tomlStr(d.themeAccent.trim())}")
+    if (d.themePrimary.isNotBlank()) appendLine("primary = ${tomlStr(d.themePrimary.trim())}")
+    if (d.themeSeed.isNotBlank()) appendLine("seed = ${tomlStr(d.themeSeed.trim())}")
+    if (d.themeName.isNotBlank()) appendLine("name = ${tomlStr(d.themeName.trim())}")
+    appendLine()
+    appendLine("[dispatcher]")
+    if (d.dispHarness.isNotBlank()) appendLine("harness = ${tomlStr(d.dispHarness.trim())}")
+    if (d.dispModel.isNotBlank()) appendLine("model = ${tomlStr(d.dispModel.trim())}")
+    if (d.dispEffort.isNotBlank()) appendLine("effort = ${tomlStr(d.dispEffort)}")
+    appendLine("cwd = ${tomlStr(d.dispCwd.trim().ifEmpty { "~" })}")
+    appendLine("compact_window = ${d.dispCompactWindow.trim().ifEmpty { "400000" }}")
+    appendLine()
+    appendLine("[models]")
+    appendLine("work = ${tomlStr(d.modelWork)}")
+    appendLine("routine = ${tomlStr(d.modelRoutine)}")
+    appendLine("quick = ${tomlStr(d.modelQuick)}")
+    appendLine("context = ${tomlStr(d.modelContext)}")
+    appendLine()
+    appendLine("[approvals]")
+    appendLine("dispatcher = ${tomlStr(d.approvalDispatcher)}")
+    appendLine("shikigami = ${tomlStr(d.approvalShikigami)}")
+    if (d.workerHarness.isNotBlank()) {
+        appendLine()
+        appendLine("[workers]")
+        appendLine("harness = ${tomlStr(d.workerHarness.trim())}")
+    }
+    for (a in d.agents) {
+        val name = a.name.trim()
+        if (name.isEmpty()) continue
+        appendLine()
+        appendLine("[agents.$name]")
+        appendLine("command = ${tomlStr(a.command.trim())}")
+        val args = a.args.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        appendLine("args = [${args.joinToString(", ") { tomlStr(it) }}]")
+        appendLine("protocol = ${tomlStr(a.protocol.trim().ifEmpty { "acp" })}")
+        if (a.model.isNotBlank()) appendLine("model = ${tomlStr(a.model.trim())}")
+        val ms = a.models.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        if (ms.isNotEmpty()) appendLine("models = [${ms.joinToString(", ") { tomlStr(it) }}]")
+    }
+    val enabled = buildList {
+        for (p in BUILTIN_PLUGINS) if (p in d.pluginsEnabled) add(p)
+        for (extra in d.extraPlugins.split(",").map { it.trim() }.filter { it.isNotEmpty() }) if (extra !in this) add(extra)
+    }
+    appendLine()
+    appendLine("[plugins]")
+    appendLine("enabled = [${enabled.joinToString(", ") { tomlStr(it) }}]")
+    appendLine()
+    appendLine("[asr]")
+    if (d.asrModel.isNotBlank()) appendLine("model = ${tomlStr(d.asrModel.trim())}")
+    if (d.asrFallback.isNotBlank()) appendLine("fallback = ${tomlStr(d.asrFallback.trim())}")
+    appendLine("language = ${tomlStr(d.asrLanguage.trim())}")
+    appendLine("vocab_max = ${d.asrVocabMax.trim().ifEmpty { "100" }}")
+    appendLine("zdr = ${d.asrZdr}")
+    appendLine()
+    appendLine("[asr.sources]")
+    appendLine("chat = ${d.asrSrcChat}")
+    appendLine("names = ${d.asrSrcNames}")
+    appendLine("board = ${d.asrSrcBoard}")
+    appendLine("window = ${d.asrSrcWindow}")
+    appendLine("draft = ${d.asrSrcDraft}")
+    appendLine("auto = ${d.asrSrcAuto}")
+    appendLine()
+    appendLine("[voice]")
+    appendLine("on = ${d.voiceOn}")
+    appendLine("engine = ${tomlStr(d.voiceEngine)}")
+    if (d.voiceId.isNotBlank()) appendLine("voice = ${tomlStr(d.voiceId.trim())}")
+    appendLine("turn_taking = ${tomlStr(d.voiceTurnTaking)}")
+    appendLine("intelligence_level = ${tomlStr(d.voiceIntelligence)}")
+    appendLine("audio_speed = ${d.voiceSpeed.trim().ifEmpty { "1.0" }}")
+    appendLine("default_language = ${tomlStr(d.voiceLanguage.trim())}")
+    appendLine("idle = ${d.voiceIdle.trim().ifEmpty { "300" }}")
+    if (d.voiceTtsModel.isNotBlank()) appendLine("tts_model = ${tomlStr(d.voiceTtsModel.trim())}")
+    if (d.voiceTtsVoice.isNotBlank()) appendLine("tts_voice = ${tomlStr(d.voiceTtsVoice.trim())}")
+    if (d.voiceHeygenVoice.isNotBlank()) appendLine("heygen_voice = ${tomlStr(d.voiceHeygenVoice.trim())}")
+    appendLine("tts_fallback = ${d.voiceTtsFallback}")
+}
+
+private fun unquoteToml(v: String): String {
+    val s = v.trim()
+    if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+        return s.substring(1, s.length - 1).replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) return s.substring(1, s.length - 1)
+    return s
+}
+
+private fun parseTomlStringList(v: String): List<String> {
+    val inner = v.trim().removePrefix("[").removeSuffix("]").trim()
+    if (inner.isEmpty()) return emptyList()
+    return inner.split(",").map { unquoteToml(it) }.filter { it.isNotEmpty() }
+}
+
+/** Applies edited Raw TOML key-value pairs back onto [base] so switching to Form preserves edits. */
+private fun applyTomlToDraft(toml: String, base: ConfigDraft): ConfigDraft {
+    var d = base
+    var sec = ""
+    val agentMap = linkedMapOf<String, AgentEntry>()
+    for (a in base.agents) if (a.name.isNotBlank()) agentMap[a.name] = a
+    var sawAgentSection = false
+    for (raw in toml.lines()) {
+        val line = raw.substringBefore('#').trim()
+        if (line.isEmpty()) continue
+        if (line.startsWith("[") && line.endsWith("]")) {
+            sec = line.substring(1, line.length - 1).trim()
+            if (sec.startsWith("agents.")) {
+                if (!sawAgentSection) {
+                    agentMap.clear()
+                    sawAgentSection = true
+                }
+                val name = sec.removePrefix("agents.").trim()
+                if (name.isNotEmpty() && name !in agentMap) agentMap[name] = AgentEntry(name, "", "", "acp", "", "")
+            }
+            continue
+        }
+        val eq = line.indexOf('=')
+        if (eq <= 0) continue
+        val k = line.substring(0, eq).trim()
+        val v = line.substring(eq + 1).trim()
+        val s = unquoteToml(v)
+        val b = v.equals("true", ignoreCase = true)
+        when (sec) {
+            "server" -> when (k) {
+                "name" -> d = d.copy(serverName = s)
+                "port" -> d = d.copy(serverPort = s)
+                "origin" -> d = d.copy(serverOrigin = s)
+                "adb" -> d = d.copy(serverAdb = s)
+                "web" -> d = d.copy(serverWeb = b)
+            }
+            "host" -> if (k == "about") d = d.copy(hostAbout = s)
+            "sessions" -> if (k == "terminal") d = d.copy(sessionsTerminal = s)
+            "theme" -> when (k) {
+                "preset" -> d = d.copy(themePreset = s)
+                "mode" -> d = d.copy(themeMode = s)
+                "accent" -> d = d.copy(themeAccent = s)
+                "primary" -> d = d.copy(themePrimary = s)
+                "seed" -> d = d.copy(themeSeed = s)
+                "name" -> d = d.copy(themeName = s)
+            }
+            "dispatcher" -> when (k) {
+                "harness" -> d = d.copy(dispHarness = s)
+                "model" -> d = d.copy(dispModel = s)
+                "effort" -> d = d.copy(dispEffort = s)
+                "cwd" -> d = d.copy(dispCwd = s)
+                "compact_window" -> d = d.copy(dispCompactWindow = s)
+            }
+            "models" -> when (k) {
+                "work" -> d = d.copy(modelWork = s)
+                "routine" -> d = d.copy(modelRoutine = s)
+                "quick" -> d = d.copy(modelQuick = s)
+                "context" -> d = d.copy(modelContext = s)
+            }
+            "approvals" -> when (k) {
+                "dispatcher" -> d = d.copy(approvalDispatcher = s)
+                "shikigami" -> d = d.copy(approvalShikigami = s)
+            }
+            "workers" -> if (k == "harness") d = d.copy(workerHarness = s)
+            "plugins" -> if (k == "enabled") {
+                val all = parseTomlStringList(v)
+                d = d.copy(pluginsEnabled = all.filter { it in BUILTIN_PLUGINS }.toSet(),
+                    extraPlugins = all.filter { it !in BUILTIN_PLUGINS }.joinToString(", "))
+            }
+            "asr" -> when (k) {
+                "model" -> d = d.copy(asrModel = s)
+                "fallback" -> d = d.copy(asrFallback = s)
+                "language" -> d = d.copy(asrLanguage = s)
+                "vocab_max" -> d = d.copy(asrVocabMax = s)
+                "zdr" -> d = d.copy(asrZdr = b)
+            }
+            "asr.sources" -> when (k) {
+                "chat" -> d = d.copy(asrSrcChat = b)
+                "names" -> d = d.copy(asrSrcNames = b)
+                "board" -> d = d.copy(asrSrcBoard = b)
+                "window" -> d = d.copy(asrSrcWindow = b)
+                "draft" -> d = d.copy(asrSrcDraft = b)
+                "auto" -> d = d.copy(asrSrcAuto = b)
+            }
+            "voice" -> when (k) {
+                "on" -> d = d.copy(voiceOn = b)
+                "engine" -> d = d.copy(voiceEngine = s)
+                "voice" -> d = d.copy(voiceId = s)
+                "turn_taking" -> d = d.copy(voiceTurnTaking = s)
+                "intelligence_level" -> d = d.copy(voiceIntelligence = s)
+                "audio_speed" -> d = d.copy(voiceSpeed = s)
+                "default_language" -> d = d.copy(voiceLanguage = s)
+                "idle" -> d = d.copy(voiceIdle = s)
+                "tts_model" -> d = d.copy(voiceTtsModel = s)
+                "tts_voice" -> d = d.copy(voiceTtsVoice = s)
+                "heygen_voice" -> d = d.copy(voiceHeygenVoice = s)
+                "tts_fallback" -> d = d.copy(voiceTtsFallback = b)
+            }
+            else -> if (sec.startsWith("agents.")) {
+                val name = sec.removePrefix("agents.").trim()
+                val cur = agentMap[name]
+                if (cur != null) {
+                    agentMap[name] = when (k) {
+                        "command" -> cur.copy(command = s)
+                        "args" -> cur.copy(args = parseTomlStringList(v).joinToString(" "))
+                        "protocol" -> cur.copy(protocol = s)
+                        "model" -> cur.copy(model = s)
+                        "models" -> cur.copy(models = parseTomlStringList(v).joinToString(", "))
+                        else -> cur
+                    }
+                }
+            }
+        }
+    }
+    return if (sawAgentSection) d.copy(agents = agentMap.values.toList()) else d
+}
+
 private fun serverError(e: Throwable): String {
     if (e is HttpError) {
         val msg = runCatching { JSONObject(e.body).optString("error") }.getOrNull()
         if (!msg.isNullOrBlank()) return msg
-        return "HTTP ${e.code}"
+        return "Request failed (HTTP ${e.code})."
     }
-    return e.message ?: "Request failed"
+    return e.message ?: "Request failed."
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -361,18 +593,30 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
 
     var mode by remember { mutableStateOf("form") }
     var draft by remember { mutableStateOf(ConfigDraft()) }
+    var loadedDraft by remember { mutableStateOf(ConfigDraft()) }
     var rawToml by remember { mutableStateOf("") }
+    var loadedToml by remember { mutableStateOf("") }
     var configPath by remember { mutableStateOf("") }
     var redactedCount by remember { mutableIntStateOf(0) }
     var openSection by remember { mutableStateOf("server") }
+    var confirmDiscard by remember { mutableStateOf(false) }
+
+    val dirty = !loading && loadError == null && (if (mode == "toml") rawToml != loadedToml else draft != loadedDraft)
+    val requestDismiss = {
+        if (dirty) confirmDiscard = true else done()
+    }
 
     LaunchedEffect(reloadRound) {
         loading = true
         loadError = null
         try {
             val res = vm.api.get("api/config")
-            draft = parseDraft(res.optJSONObject("config") ?: JSONObject())
-            rawToml = res.optString("toml", "")
+            val parsed = parseDraft(res.optJSONObject("config") ?: JSONObject())
+            val toml = res.optString("toml", "")
+            draft = parsed
+            loadedDraft = parsed
+            rawToml = toml
+            loadedToml = toml
             val meta = res.optJSONObject("meta") ?: JSONObject()
             configPath = meta.optString("config_path", "")
             redactedCount = meta.optJSONArray("redacted")?.length() ?: 0
@@ -400,8 +644,12 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
             saving = true
             try {
                 val res = vm.api.put("api/config", body)
-                draft = parseDraft(res.optJSONObject("config") ?: JSONObject())
-                rawToml = res.optString("toml", "")
+                val parsed = parseDraft(res.optJSONObject("config") ?: JSONObject())
+                val toml = res.optString("toml", "")
+                draft = parsed
+                loadedDraft = parsed
+                rawToml = toml
+                loadedToml = toml
                 val meta = res.optJSONObject("meta") ?: JSONObject()
                 configPath = meta.optString("config_path", configPath)
                 redactedCount = meta.optJSONArray("redacted")?.length() ?: redactedCount
@@ -424,29 +672,30 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
         }
     }
 
-    Sheet(done, "Server config") {
+    Sheet(requestDismiss, "Server config") {
         if (configPath.isNotEmpty()) {
-            Text(configPath, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp, color = tk.text3)
+            Text(configPath, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace), color = tk.text3)
         }
         val secretNote = if (redactedCount > 0) {
-            "$redactedCount secret field(s) stay on disk and are never sent or overwritten here."
+            if (redactedCount == 1) "1 secret field stays on disk and is never sent or overwritten here."
+            else "$redactedCount secret fields stay on disk and are never sent or overwritten here."
         } else {
             "Secret files and keys are never shown or modified here."
         }
-        Text(secretNote, fontSize = 13.sp, lineHeight = 18.sp, color = tk.text3)
+        Text(secretNote, style = MaterialTheme.typography.bodySmall, color = tk.text3)
 
         if (restartRequired) {
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(tk.warnContainer).padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text("Restart required", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = tk.onWarnContainer)
+                Text("Restart required", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = tk.onWarnContainer)
                 val detail = if (changedKeys.isEmpty()) {
-                    "Saved to config.toml. Restart the server to apply changes."
+                    "Saved. Restart the server to apply changes."
                 } else {
                     "Saved (${changedKeys.joinToString(", ")}). Restart the server to apply changes."
                 }
-                Text(detail, fontSize = 13.sp, lineHeight = 18.sp, color = tk.onWarnContainer)
+                Text(detail, style = MaterialTheme.typography.bodySmall, color = tk.onWarnContainer)
             }
         } else if (savedLive) {
             Column(
@@ -455,7 +704,7 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
             ) {
                 Text(
                     if (changedKeys.isEmpty()) "No changes to save" else "Saved and applied live",
-                    fontSize = 14.sp,
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = tk.onOkContainer,
                 )
@@ -466,23 +715,32 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(tk.errorContainer).padding(14.dp),
             ) {
-                Text(err, fontSize = 13.sp, lineHeight = 18.sp, color = tk.onErrorContainer)
+                Text(err, style = MaterialTheme.typography.bodySmall, color = tk.onErrorContainer)
             }
         }
 
         if (loading) {
-            Text("Loading…", fontSize = 14.sp, color = tk.text3)
+            androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth().padding(vertical = 20.dp), contentAlignment = Alignment.Center) {
+                Loader(36.dp, contained = false)
+            }
         } else if (loadError != null) {
-            Text(loadError ?: "Could not load config", fontSize = 14.sp, color = tk.error)
+            Text(loadError ?: "Could not load config", style = MaterialTheme.typography.bodyMedium, color = tk.error)
             OutlinedButton({ reloadRound++ }) { Text("Retry") }
         } else {
-            ConnectedButtonGroup(listOf("form" to "Form", "toml" to "Raw TOML"), mode, { mode = it })
+            ConnectedButtonGroup(listOf("form" to "Form", "toml" to "Raw TOML"), mode, { next ->
+                if (next == mode) return@ConnectedButtonGroup
+                if (next == "toml" && draft != loadedDraft) {
+                    rawToml = draftToToml(draft)
+                } else if (next == "form" && rawToml != loadedToml) {
+                    draft = applyTomlToDraft(rawToml, draft)
+                }
+                mode = next
+            })
 
             if (mode == "toml") {
                 Text(
                     "Non-secret sections only. Comments and secret fields on disk are preserved.",
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
+                    style = MaterialTheme.typography.bodySmall,
                     color = tk.text3,
                 )
                 OutlinedTextField(
@@ -490,15 +748,15 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
                     onValueChange = { rawToml = it },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp),
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    label = { Text("config.toml (sanitized)") },
+                    label = { Text("Configuration (TOML)") },
                 )
             } else {
                 ConfigSection("Server & branding", openSection == "server", { openSection = if (openSection == "server") "" else "server" }) {
                     Field("Brand name", draft.serverName, { draft = draft.copy(serverName = it) }, "seimei")
                     Field("Port", draft.serverPort, { draft = draft.copy(serverPort = it) }, "8417")
                     Field("Origin", draft.serverOrigin, { draft = draft.copy(serverOrigin = it) }, "https://...")
-                    Field("Watch adb port (0 = off)", draft.serverAdb, { draft = draft.copy(serverAdb = it) }, "5590")
-                    Field("Host description ([host] about)", draft.hostAbout, { draft = draft.copy(hostAbout = it) }, "computer")
+                    Field("Watch ADB port (0 to disable)", draft.serverAdb, { draft = draft.copy(serverAdb = it) }, "5590")
+                    Field("Host description", draft.hostAbout, { draft = draft.copy(hostAbout = it) }, "computer")
                     Field("Session terminal command", draft.sessionsTerminal, { draft = draft.copy(sessionsTerminal = it) }, "auto")
                     ToggleRow("Serve web & phone API", draft.serverWeb) { draft = draft.copy(serverWeb = it) }
                 }
@@ -514,30 +772,34 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
 
                 ConfigSection("Dispatcher & models", openSection == "dispatcher", { openSection = if (openSection == "dispatcher") "" else "dispatcher" }) {
                     Field("Dispatcher harness", draft.dispHarness, { draft = draft.copy(dispHarness = it) }, "default or acp:<name>")
-                    Field("Dispatcher model", draft.dispModel, { draft = draft.copy(dispModel = it) }, "uses [models] work")
-                    ChipRow("Reasoning effort", CONFIG_EFFORTS, draft.dispEffort, labelOf = { it.ifEmpty { "default" } }) {
+                    Field("Dispatcher model", draft.dispModel, { draft = draft.copy(dispModel = it) }, "Uses work model")
+                    ChipRow("Reasoning effort", CONFIG_EFFORTS, draft.dispEffort, labelOf = { it.ifEmpty { "Default" } }) {
                         draft = draft.copy(dispEffort = it)
                     }
-                    Field("Working directory (cwd)", draft.dispCwd, { draft = draft.copy(dispCwd = it) }, "~")
+                    Field("Working directory", draft.dispCwd, { draft = draft.copy(dispCwd = it) }, "~")
                     Field("Compact window (tokens)", draft.dispCompactWindow, { draft = draft.copy(dispCompactWindow = it) }, "400000")
                     ChipRow("Work model", MODEL_TIERS, draft.modelWork) { draft = draft.copy(modelWork = it) }
                     ChipRow("Routine model", MODEL_TIERS, draft.modelRoutine) { draft = draft.copy(modelRoutine = it) }
                     ChipRow("Quick model", MODEL_TIERS, draft.modelQuick) { draft = draft.copy(modelQuick = it) }
                     ChipRow("Max context", CONTEXT_SIZES, draft.modelContext) { draft = draft.copy(modelContext = it) }
-                    ChipRow("Dispatcher approvals", PERM_MODES, draft.approvalDispatcher) { draft = draft.copy(approvalDispatcher = it) }
-                    ChipRow("Shikigami ceiling", PERM_MODES, draft.approvalShikigami) { draft = draft.copy(approvalShikigami = it) }
+                    ChipRow("Dispatcher approvals", PERM_MODES, draft.approvalDispatcher, labelOf = { MODE_LABEL[it] ?: it }) {
+                        draft = draft.copy(approvalDispatcher = it)
+                    }
+                    ChipRow("Shikigami ceiling", PERM_MODES, draft.approvalShikigami, labelOf = { MODE_LABEL[it] ?: it }) {
+                        draft = draft.copy(approvalShikigami = it)
+                    }
                 }
 
                 ConfigSection("Agents & workers", openSection == "agents", { openSection = if (openSection == "agents") "" else "agents" }) {
                     Field("Default worker harness", draft.workerHarness, { draft = draft.copy(workerHarness = it) }, "default or acp:<name>")
                     for ((idx, agent) in draft.agents.withIndex()) {
                         Column(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(tk.container)
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(tk.container)
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text("[agents.${agent.name.ifEmpty { "new" }}]", Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                Text(agent.name.ifEmpty { "New agent" }, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
                                 TextButton({
                                     draft = draft.copy(agents = draft.agents.filterIndexed { i, _ -> i != idx })
                                 }) { Text("Remove") }
@@ -548,7 +810,7 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
                             Field("Command", agent.command, { v ->
                                 draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(command = v) else a })
                             }, "dsh")
-                            Field("Args (space-separated)", agent.args, { v ->
+                            Field("Arguments (space-separated)", agent.args, { v ->
                                 draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(args = v) else a })
                             }, "--profile acp")
                             ChipRow("Protocol", listOf("acp", "codex"), agent.protocol) { v ->
@@ -584,13 +846,13 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
                     Field("Extra external plugins (comma-separated)", draft.extraPlugins, { draft = draft.copy(extraPlugins = it) }, "")
                 }
 
-                ConfigSection("ASR & Voice", openSection == "asr_voice", { openSection = if (openSection == "asr_voice") "" else "asr_voice" }) {
-                    Text("Dictation ([asr])", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = tk.text2)
+                ConfigSection("Dictation & voice", openSection == "asr_voice", { openSection = if (openSection == "asr_voice") "" else "asr_voice" }) {
+                    Text("Dictation", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = tk.text2)
                     Field("Transcription model", draft.asrModel, { draft = draft.copy(asrModel = it) }, "microsoft/mai-transcribe-2")
                     Field("Fallback model", draft.asrFallback, { draft = draft.copy(asrFallback = it) }, "")
                     Field("Language", draft.asrLanguage, { draft = draft.copy(asrLanguage = it) }, "en")
-                    Field("Vocab max (0-400)", draft.asrVocabMax, { draft = draft.copy(asrVocabMax = it) }, "100")
-                    ToggleRow("Zero-data-retention providers (zdr)", draft.asrZdr) { draft = draft.copy(asrZdr = it) }
+                    Field("Max vocabulary (0-400)", draft.asrVocabMax, { draft = draft.copy(asrVocabMax = it) }, "100")
+                    ToggleRow("Zero-data-retention providers only", draft.asrZdr) { draft = draft.copy(asrZdr = it) }
                     ToggleRow("Context: chat", draft.asrSrcChat) { draft = draft.copy(asrSrcChat = it) }
                     ToggleRow("Context: names", draft.asrSrcNames) { draft = draft.copy(asrSrcNames = it) }
                     ToggleRow("Context: board", draft.asrSrcBoard) { draft = draft.copy(asrSrcBoard = it) }
@@ -598,10 +860,10 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
                     ToggleRow("Context: draft", draft.asrSrcDraft) { draft = draft.copy(asrSrcDraft = it) }
                     ToggleRow("Context: auto", draft.asrSrcAuto) { draft = draft.copy(asrSrcAuto = it) }
 
-                    Text("Voice calls ([voice])", Modifier.padding(top = 6.dp), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = tk.text2)
+                    Text("Voice calls", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = tk.text2)
                     ToggleRow("Enable voice mode", draft.voiceOn) { draft = draft.copy(voiceOn = it) }
                     ChipRow("Engine", listOf("phonic", "direct"), draft.voiceEngine) { draft = draft.copy(voiceEngine = it) }
-                    Field("Voice id", draft.voiceId, { draft = draft.copy(voiceId = it) }, "")
+                    Field("Voice ID", draft.voiceId, { draft = draft.copy(voiceId = it) }, "")
                     ChipRow("Turn taking", listOf("eager", "patient"), draft.voiceTurnTaking) { draft = draft.copy(voiceTurnTaking = it) }
                     ChipRow("Intelligence", listOf("standard", "high"), draft.voiceIntelligence) { draft = draft.copy(voiceIntelligence = it) }
                     Field("Audio speed (0.5-1.5)", draft.voiceSpeed, { draft = draft.copy(voiceSpeed = it) }, "1.0")
@@ -627,20 +889,34 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
             }
         }
     }
+    if (confirmDiscard) {
+        AlertDialog(
+            onDismissRequest = { confirmDiscard = false },
+            title = { Text("Discard unsaved changes?") },
+            text = { Text("You have unsaved configuration changes.") },
+            confirmButton = {
+                TextButton({
+                    confirmDiscard = false
+                    done()
+                }) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton({ confirmDiscard = false }) { Text("Keep editing") } },
+        )
+    }
 }
 
 @Composable
 private fun ConfigSection(title: String, expanded: Boolean, toggle: () -> Unit, content: @Composable () -> Unit) {
     val tk = LocalTokens.current
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(tk.containerHigh),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(tk.containerHigh),
     ) {
         Row(
-            Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 16.dp, vertical = 14.dp),
+            Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(onClick = toggle).padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(title, Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = tk.text)
-            Text(if (expanded) "Hide" else "Edit", fontSize = 13.sp, color = tk.primary)
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium, color = tk.text)
+            Text(if (expanded) "Hide" else "Edit", style = MaterialTheme.typography.labelLarge, color = tk.primary)
         }
         if (expanded) {
             Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

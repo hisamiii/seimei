@@ -1,8 +1,9 @@
 // Voice calls (docs/voice.md): the voice button in an empty composer starts a hands-free call with the voice partner over /api/voice/ws.
 // The microphone goes up as 16 kHz PCM16 without pause, silence included; the partner's audio comes down and plays at once.
 // The page cuts the partner off itself when the user talks over it, well before the partner's own detection does.
-import { $, S, snack, say, toLogin } from './util.js';
+import { $, S, brand, el, snack, say, toLogin } from './util.js';
 import { render } from './chat.js';
+import { sheetForm, closeSheet } from './sheet.js';
 import { Down, Barge, BARGE, RATE, FRAME, toPcm16, fromPcm16, level } from './pcm.js';
 import { frameDb } from './phrases.js';
 import { Stream, streamable } from './stream.js';
@@ -513,17 +514,29 @@ function beep(path) {
   }
 }
 
-$('talk').addEventListener('click', start);
+function confirmCall() {
+  if (call) return;
+  sheetForm({
+    view: 'call-confirm',
+    title: 'Start voice call?',
+    parts: [el('p', 'usage-note', `Connects your microphone for a live voice conversation with ${brand()}.`)],
+    okLabel: 'Start call',
+    onOk: async () => {
+      closeSheet();
+      start();
+    },
+  });
+}
+
+$('talk').addEventListener('click', confirmCall);
 function panel(open) {
   debug.hidden = !open;
-  try { localStorage.setItem(DEBUG_KEY, open ? '1' : ''); } catch {}
   if (open) shown();
 }
-pill.addEventListener('click', () => panel(debug.hidden));
 $('call-debug-x').addEventListener('click', () => panel(false));
 for (const b of debug.querySelectorAll('[data-beep]')) b.addEventListener('click', () => beep(b.dataset.beep));
-// #voicedebug in the address opens it too, before any call.
-try { if (localStorage.getItem(DEBUG_KEY) || location.hash === '#voicedebug') panel(true); } catch {}
+// #voicedebug in the address opens diagnostics explicitly; never auto-open in production.
+if (location.hash === '#voicedebug') panel(true);
 end.addEventListener('click', () => hangUp(''));
 // The device's speed, or null for the server's default.
 function speed() {

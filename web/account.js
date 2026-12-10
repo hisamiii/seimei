@@ -26,7 +26,7 @@ export async function account() {
 }
 
 // Adding a passkey or a phone needs a login from the last 10 minutes.
-const FRESH = 'Log out and in again first';
+const FRESH = 'Sign in again to continue';
 
 const ICONS = {
   passkey: 'M7 20c.6-1.6 1-3.6 1-6.5a4 4 0 0 1 8 0c0 1.2-.1 2.4-.3 3.5M11.2 21c.5-2 .8-4.5.8-7.5M4.5 16.5c.3-1 .5-2 .5-3a7 7 0 0 1 12-4.9M19 11c.2.8.2 1.7.1 2.6M15 20.5c.3-.8.5-1.6.6-2.5',
@@ -62,18 +62,26 @@ function renderSettings() {
     return sec;
   };
   const auth = !!me?.auth;
-  const general = [
-    row('theme', 'Theme', openThemes, { chev: true }),
-    row('server', 'Server config', openServerConfig, { chev: true }),
+  const parts = [
+    group('Appearance', [row('theme', 'Theme', openThemes, { chev: true })]),
+    group('Server', [
+      row('server', 'Server config', openServerConfig, { chev: true }),
+      row('audit', 'Activity log', openAudit, { chev: true }),
+    ]),
   ];
-  if (auth) general.push(row('phone', 'Phone app', openPhones, { chev: true }));
-  if (auth && canPush()) general.push(row('notify', 'Notifications', openNotifications, { chev: true }));
-  general.push(row('audit', 'Activity log', openAudit, { chev: true }));
-  const parts = [group('Appearance & device', general)];
+  const device = [];
+  if (auth) device.push(row('phone', 'Phone app', openPhones, { chev: true }));
+  if (auth && canPush()) device.push(row('notify', 'Notifications', openNotifications, { chev: true }));
+  if (device.length) parts.push(group('Device', device));
   const security = [row('secrets', 'Secrets', openSecrets, { chev: true })];
-  if (auth && supported()) security.unshift(row('passkey', 'Add fingerprint login', addPasskey));
+  if (auth && supported()) security.unshift(row('passkey', 'Add passkey', addPasskey));
   parts.push(group('Security', security));
-  if (auth) parts.push(group(null, [row('logout', 'Log out', () => post('api/auth/logout', {}).finally(toLogin), { danger: true })]));
+  if (auth) {
+    parts.push(group(null, [row('logout', 'Log out', async () => {
+      if (!await ask({ headline: 'Log out?', body: 'You will need your password or passkey to sign back in.', confirm: 'Log out', danger: true })) return;
+      post('api/auth/logout', {}).finally(toLogin);
+    }, { danger: true })]));
+  }
   $('settings').replaceChildren(...parts);
 }
 
@@ -81,13 +89,16 @@ async function addPasskey() {
   const r = await register(deviceName()).catch(() => ({ ok: false }));
   if (r.status === 401) return toLogin();
   if (r.ok) card.hidden = true;
-  const text = r.ok ? 'Fingerprint login is on'
+  const text = r.ok ? 'Passkey added'
     : r.status === 403 ? FRESH
-    : r.exists ? 'Fingerprint login is already on for this device'
-    : r.cancelled ? null : "Couldn't set up the fingerprint login";
+    : r.exists ? 'A passkey is already set up on this device'
+    : r.cancelled ? null : "Couldn't set up passkey";
   if (text) {
-    main.add({ type: 'system', level: r.ok || r.exists ? '' : 'error', text });
-    toBottom();
+    snack(text);
+    if (S.tab === 'chat') {
+      main.add({ type: 'system', level: r.ok || r.exists ? '' : 'error', text });
+      toBottom();
+    }
   }
 }
 
@@ -113,8 +124,8 @@ async function openNotifications() {
   const body = [el('h2', 'list', 'Notifications')];
   const block = el('div', 'pblock');
   block.append(el('p', 'usage-note', info.on
-    ? `This browser gets a notification when a card waits or ${brand()} needs you, while this page is closed or hidden`
-    : `Get a notification in this browser when a card waits or ${brand()} needs you, while this page is closed or hidden`));
+    ? 'This browser notifies you when an approval or reply needs your attention while this tab is hidden.'
+    : 'Notify this browser when an approval or reply needs your attention while this tab is hidden.'));
   const ios = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone;
   if (Notification.permission === 'denied') {
     block.append(el('p', 'usage-note', "Notifications are blocked for this site in the browser's settings"));
@@ -207,8 +218,8 @@ async function openSecrets() {
     const del = el('button', 'btn text', 'Delete');
     del.type = 'button';
     del.addEventListener('click', async () => {
-      const body = `The file is removed. A plugin that read it keeps it until ${brand()} restarts; revoke it at its service if it may have leaked`;
-      if (!await ask({ headline: `Delete ${s.name}?`, body, confirm: 'Delete' })) return;
+      const body = `Deletes the secret file. Running plugins keep cached values until ${brand()} restarts. Revoke it with the provider if compromised.`;
+      if (!await ask({ headline: `Delete ${s.name}?`, body, confirm: 'Delete', danger: true })) return;
       const ok = await post(`api/secrets/${encodeURIComponent(s.name)}/delete`, {}).then(() => true, () => false);
       if (!ok) snack("Couldn't delete it");
       openSecrets();
@@ -216,7 +227,7 @@ async function openSecrets() {
     row.append(text, del);
     list.append(row);
   }
-  const note = 'An agent asks for a token, password or key on a card; the value goes to a file your agents use by path, never to the chat';
+  const note = 'Secrets requested by agents are stored in private files on the server and never posted to chat.';
   sheet.body.replaceChildren(el('h2', 'list', 'Secrets'), el('p', 'usage-note', note),
     r.secrets.length ? list : el('p', 'usage-note', 'None yet'));
   showSheet('secrets');
@@ -246,7 +257,7 @@ async function openPhones() {
     a.setAttribute('download', 'seimei.apk');
     acts.append(a);
   } else {
-    block.append(el('p', 'usage-note', 'Not built yet'));
+    block.append(el('p', 'usage-note', 'Android APK not available on this server.'));
   }
 
   const pairBtn = el('button', 'btn filled sl', 'Pair a phone');
@@ -278,7 +289,7 @@ async function openPhones() {
         pairBtn.hidden = false;
         return;
       }
-      left.textContent = `Works once, for ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+      left.textContent = `Single-use, expires in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
     };
     tick();
     pairTimer = setInterval(tick, 1000);
@@ -299,7 +310,7 @@ async function openPhones() {
     const un = el('button', 'btn text danger sl', 'Unpair');
     un.type = 'button';
     un.addEventListener('click', async () => {
-      if (!await ask({ headline: `Unpair ${d.name}?`, body: 'It needs a new pairing code to come back', confirm: 'Unpair' })) return;
+      if (!await ask({ headline: `Unpair ${d.name}?`, body: 'You will need a new pairing code to reconnect it.', confirm: 'Unpair', danger: true })) return;
       await post(`api/devices/${encodeURIComponent(d.id)}/revoke`, {}).catch(() => null);
       openPhones();
     });

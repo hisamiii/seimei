@@ -14,16 +14,19 @@ class ThemeTest {
         assertEquals(MOCHA.surfaceLow, cs.surfaceContainerLow)
     }
 
-    @Test fun oledThemeUsesTrueBlackSurfacesAndElevatedContainers() {
+    @Test fun oledThemeUsesTrueBlackBaseAndMonotonicElevation() {
         assertTrue("oled" in APP_THEMES)
         val t = oledTokens(MOCHA, dark = true)
         val cs = schemeOf(t, dark = true)
-        assertEquals(Color.Black, cs.background)
-        assertEquals(Color.Black, cs.surface)
-        assertEquals(Color.Black, cs.surfaceContainerLow)
-        assertNotEquals(Color.Black, cs.surfaceContainerLowest)
+        assertEquals(Color.Black, cs.surfaceContainerLowest)
         assertNotEquals(Color.Black, cs.surfaceContainer)
         assertNotEquals(Color.Black, cs.surfaceContainerHigh)
+        assertTrue(cs.surfaceContainerLowest.red <= cs.surfaceContainerLow.red)
+        assertTrue(cs.surfaceContainerLow.red <= cs.surface.red)
+        assertTrue(cs.surface.red < cs.surfaceContainer.red)
+        assertTrue(cs.surfaceContainer.red < cs.surfaceContainerHigh.red)
+        assertTrue(cs.surfaceContainerHigh.red < cs.surfaceContainerHighest.red)
         assertEquals(MOCHA.primary, cs.primary)
+        assertEquals(t.onError, cs.onError)
     }
 }

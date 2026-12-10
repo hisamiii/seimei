@@ -378,15 +378,17 @@ impl Auth {
             }
         }
         if !what.is_empty() {
+            let total = forged_sessions.len() + forged_devices.len() + forged_passkeys.len();
+            let pron = if total == 1 { "it" } else { "them" };
             g.data.sessions.retain(|k, _| !forged_sessions.contains(k));
             g.data.devices.retain(|x| !forged_devices.contains(&x.id));
             g.data.passkeys.retain(|x| !forged_passkeys.contains(&x.id));
             self.save(g);
             g.alarm(
-                "Login data was forged",
+                "Unauthorized login data detected",
                 &format!(
-                    "Something on the server wrote {} into auth.json without logging in. {} refused them. If it was \
-                     not you, run `seimei lockdown` and check what your agents ran.",
+                    "Something on the server modified login data ({}) without signing in. {} rejected {pron}. If \
+                     this was not you, run seimei lockdown and review recent agent activity.",
                     what.join(", "),
                     self.brand
                 ),
@@ -394,8 +396,8 @@ impl Auth {
         }
         if !now_ids.pairing.is_subset(&known.pairing) {
             g.alarm(
-                "A pairing code was made on the server",
-                "If you did not run `seimei pair`, run `seimei lockdown`.",
+                "Pairing code created on the server",
+                "If you did not run seimei pair, run seimei lockdown.",
             );
         }
         if now_ids.password != known.password {
@@ -1140,7 +1142,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         std::fs::write(&p, d.to_string()).unwrap();
         assert!(!a.session(&headers("forged")));
-        assert_eq!(*rung.lock().unwrap(), ["Login data was forged"]);
+        assert_eq!(*rung.lock().unwrap(), ["Unauthorized login data detected"]);
         assert!(a.session(&headers(&token)));
         a.lockdown();
         assert!(!a.session(&headers(&token)));

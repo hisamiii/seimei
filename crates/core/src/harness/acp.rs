@@ -589,8 +589,8 @@ pub fn acp_mode(mode: &str, tool: &str, own: &[String]) -> Mode {
     match mode {
         "bypassPermissions" => Mode::Allow,
         "acceptEdits" if tool == "Write" => Mode::Allow,
-        "dontAsk" => Mode::Deny("the mode is dontAsk, so only allowed tools run".into()),
-        "plan" => Mode::Deny("the mode is plan: only reads until the plan is approved".into()),
+        "dontAsk" => Mode::Deny("allowed-only mode permits pre-approved tools only".into()),
+        "plan" => Mode::Deny("plan mode permits read-only tools until the plan is approved".into()),
         _ => Mode::Card,
     }
 }

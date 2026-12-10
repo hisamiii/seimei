@@ -65,11 +65,11 @@ class AdbRelay : Service() {
     override fun onCreate() {
         super.onCreate()
         getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(NotificationChannel("adb", "adb relay", NotificationManager.IMPORTANCE_MIN))
+            .createNotificationChannel(NotificationChannel("adb", "ADB relay", NotificationManager.IMPORTANCE_MIN))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val n = NotificationCompat.Builder(this, "adb").setSmallIcon(R.drawable.ic_notify).setContentTitle("adb relay").setOngoing(true).build()
+        val n = NotificationCompat.Builder(this, "adb").setSmallIcon(R.drawable.ic_notify).setContentTitle("ADB relay").setOngoing(true).build()
         startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         val id = intent?.getStringExtra("id")
         if (id == null) {

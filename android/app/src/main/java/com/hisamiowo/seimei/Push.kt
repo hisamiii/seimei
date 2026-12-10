@@ -39,12 +39,12 @@ object Push {
     fun brand(ctx: Context): String = Prefs(ctx).brand
 
     fun about(brand: String): Map<String, String> = mapOf(
-        "approval" to "What a session wants to run, edit, or do",
-        "quiet" to "Pings without sound",
-        "ping" to "What $brand tells you",
-        "urgent" to "Emergencies",
-        "listen" to "While $brand keeps its own connection open",
-        "call" to "While a voice call runs, with mute and hang up",
+        "approval" to "Tool and action approval requests",
+        "quiet" to "Silent notifications",
+        "ping" to "Messages from $brand",
+        "urgent" to "Urgent alerts",
+        "listen" to "Active while $brand maintains a background connection",
+        "call" to "Active during voice calls, with mute and hang up controls",
     )
 
     private fun publicTitle(kind: String, brand: String): String = when (kind) {

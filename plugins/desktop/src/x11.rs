@@ -220,7 +220,7 @@ impl Backend for X11 {
             Some(t) if digits(t) => self.close_hit(t.parse().ok(), ours),
             Some(t) if t.starts_with("0x") => self.close_hit(i64::from_str_radix(&t[2..], 16).ok(), ours),
             None => self.close_hit(None, ours),
-            Some(_) => Some("close windows (xdotool, a window stack)".into()),
+            Some(_) => Some("close matching desktop windows".into()),
         }
     }
 

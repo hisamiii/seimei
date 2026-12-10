@@ -13,6 +13,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -70,7 +71,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.animateFloat
@@ -194,8 +194,15 @@ fun TasksTab(vm: Seimei) {
     Column(Modifier.fillMaxSize()) {
         if (b == null || (b.tasks.isEmpty() && b.archived == 0)) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(if (b == null) "Loading the board…" else "No tasks",
-                    Modifier.padding(horizontal = 48.dp), fontSize = 14.sp, color = LocalExtra.current.text3, textAlign = TextAlign.Center)
+                if (b == null) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Loader(40.dp)
+                        Text("Loading tasks…", style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3)
+                    }
+                } else {
+                    Text("No tasks", Modifier.padding(horizontal = 48.dp),
+                        style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3, textAlign = TextAlign.Center)
+                }
             }
             return@Column
         }
@@ -247,7 +254,7 @@ private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, more: 
             n.asks.forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "ask", listOf(t.owner, "question"), warm = true) }) }
             n.review.forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "review", listOf(t.owner, "review"), warm = true) }) }
             mine.forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "you", listOf("your task"), warm = true) }) }
-            if (n.mine.size > mine.size) add("more" to { s -> More("${n.mine.size - mine.size} more of yours", s, more) })
+            if (n.mine.size > mine.size) add("more" to { s -> More("Show ${n.mine.size - mine.size} more", s, more) })
         }
         // Needs you, the hero: its own corner set against the routine groups
         group("n", rows, 28.dp, 8.dp)
@@ -352,7 +359,7 @@ private fun TaskArchive(vm: Seimei, b: Board?) {
             TextField(vm.taskArchQuery, { vm.taskArchQuery = it }, Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp), singleLine = true,
                 placeholder = { Text("Search") },
                 leadingIcon = { Icon(Icons.search, null, Modifier.size(20.dp)) },
-                trailingIcon = { if (vm.taskArchQuery.isNotEmpty()) IconButton({ vm.taskArchQuery = "" }) { Icon(Icons.close, "Clear the search", Modifier.size(18.dp)) } },
+                trailingIcon = { if (vm.taskArchQuery.isNotEmpty()) IconButton({ vm.taskArchQuery = "" }) { Icon(Icons.close, "Clear search", Modifier.size(18.dp)) } },
                 shape = RoundedCornerShape(24.dp), colors = fieldColors())
         }
         if (hits.isEmpty()) item("none") {
@@ -545,7 +552,7 @@ private fun ProjectRow(p: Project, open: Boolean, shape: Shape, sub: String? = n
     Row(
         Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(shape).background(if (open && sub == null) cs.surfaceContainerHigh else cs.surfaceContainer)
             .clickable(onClick = onClick)
-            .semantics(mergeDescendants = true) { role = Role.Button; stateDescription = if (open) "Open" else "Shut" }
+            .semantics(mergeDescendants = true) { role = Role.Button; stateDescription = if (open) "Expanded" else "Collapsed" }
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -594,15 +601,16 @@ private fun Fold(text: String, shape: Shape, onClick: () -> Unit) {
 private fun AllClear(vm: Seimei) {
     val tk = LocalTokens.current
     val reduced = reducedMotion()
+    val slowSpec = ExpressiveMotion.slowSpatial<Float>()
     val since = remember(vm.board) { vm.board?.let(::board)?.tasks?.maxOfOrNull { it.doneAt }?.takeIf { it > 0 } ?: (System.currentTimeMillis() / 1000.0) }
     Row(Modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 68.dp).clip(RoundedCornerShape(28.dp)).background(tk.okContainer)
         .padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        // The very sunny tile arrives on the slow spring and then stays still at idle.
+        // The very sunny tile arrives on the slow expressive spring and then stays still at idle.
         val arrive = remember { Animatable(if (reduced) 1f else .4f) }
-        LaunchedEffect(Unit) { if (!reduced) arrive.animateTo(1f, spring(dampingRatio = .9f, stiffness = 200f)) }
+        LaunchedEffect(Unit) { if (!reduced) arrive.animateTo(1f, slowSpec) }
         Box(Modifier.size(40.dp).graphicsLayer { scaleX = arrive.value; scaleY = arrive.value }
             .clip(shape("very-sunny")).background(tk.ok), contentAlignment = Alignment.Center) {
-            Icon(Icons.check, null, Modifier.size(24.dp), tint = tk.okContainer)
+            Icon(Icons.check, null, Modifier.size(24.dp), tint = tk.onOk)
         }
         Spacer(Modifier.width(16.dp))
         Column {

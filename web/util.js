@@ -4,16 +4,16 @@ export const $ = (id) => document.getElementById(id);
 export const finePointer = matchMedia('(pointer: fine)').matches;
 const lessMotion = matchMedia('(prefers-reduced-motion: reduce)');
 export const reduced = () => lessMotion.matches;
-// Screen transitions use M3's emphasized easings, not springs; reduced motion gets a short fade
-const EASE_IN = 'cubic-bezier(.05, .7, .1, 1)';
-const EASE_OUT = 'cubic-bezier(.3, 0, .8, .15)';
-export function enter(node, from, ms = 300) {
+// Screen transitions use M3E spatial spring and effects easings; reduced motion gets a short fade.
+const EASE_IN = 'linear(0, .103, .3, .506, .684, .817, .907, .962, .994, 1.009, 1.014, 1.014, 1.012, 1.008, 1.006, 1.003, 1)';
+const EASE_OUT = 'linear(0, .269, .585, .788, .897, .951, .978, .99, .995, .998, 1)';
+export function enter(node, from, ms = 370) {
   // A leave holds its end state (fill forwards) until the node is hidden: drop it, or it covers this enter
   node._leave?.cancel();
   if (reduced()) return node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150 });
   return node.animate([{ transform: from }, { transform: 'none' }], { duration: ms, easing: EASE_IN });
 }
-export function leave(node, to, ms = 200) {
+export function leave(node, to, ms = 180) {
   node._leave = reduced() ? node.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 100, fill: 'forwards' })
     : node.animate([{ transform: 'none' }, { transform: to }], { duration: ms, easing: EASE_OUT, fill: 'forwards' });
   return node._leave;
@@ -28,7 +28,7 @@ export function say(text) {
 }
 
 // An M3 dialog for what can't be undone: a headline that asks, a body, Cancel and a verb
-export function ask({ headline, body, confirm }) {
+export function ask({ headline, body, confirm, danger = false }) {
   return new Promise((done) => {
     const d = el('dialog', 'dlg');
     d.setAttribute('aria-labelledby', 'dlg-h');
@@ -36,7 +36,7 @@ export function ask({ headline, body, confirm }) {
     h.id = 'dlg-h';
     const acts = el('div', 'acts');
     const no = el('button', 'btn text sl', 'Cancel');
-    const yes = el('button', 'btn text sl', confirm);
+    const yes = el('button', `btn text sl${danger ? ' danger' : ''}`, confirm);
     no.type = yes.type = 'button';
     acts.append(no, yes);
     d.append(h, el('p', null, body), acts);

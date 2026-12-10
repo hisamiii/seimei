@@ -422,7 +422,7 @@ pub(crate) async fn call(s: CallSession, mut up: mpsc::Receiver<Up>) {
     let asr = s.v.asr.clone().filter(|a| a.enabled());
     let native_audio = s.v.cfg.native_audio || asr.is_none();
     if !s.v.has_tts() {
-        s.error("voice needs a TTS key ([voice] google_key_file, heygen_key_file, or [asr] key_file)");
+        s.error("Voice requires a TTS API key in server settings (Google, HeyGen, or OpenRouter).");
         return;
     }
     let (done, mut done_rx) = mpsc::unbounded_channel();

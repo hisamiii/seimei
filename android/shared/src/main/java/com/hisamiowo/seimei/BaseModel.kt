@@ -90,7 +90,7 @@ fun JSONObject.merged(o: JSONObject): JSONObject = JSONObject(toString()).apply 
 
 fun errorOf(e: IOException): String = (e as? HttpError)?.let {
     try { JSONObject(it.body).str("error") } catch (_: JSONException) { "" }
-}.orEmpty().ifEmpty { if (e is HttpError) "The server said no (${e.code})" else "The server didn't answer" }
+}.orEmpty().ifEmpty { if (e is HttpError) "Request failed (HTTP ${e.code})." else "Can't reach server." }
 
 sealed interface Attachment {
     class Photo(val data: String, val preview: ImageBitmap, val gif: Boolean = false) : Attachment
@@ -261,6 +261,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var lastCwd by mutableStateOf(""); protected set
     var usage by mutableStateOf<JSONObject?>(null); protected set
     var cost by mutableStateOf<JSONObject?>(null); protected set
+    var costRefreshing by mutableStateOf(false); protected set
     var watches by mutableStateOf<List<JSONObject>>(emptyList()); protected set
     var gallery by mutableStateOf<List<JSONObject>?>(null); protected set
     var page by mutableStateOf<Page?>(null); protected set
@@ -333,11 +334,15 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         }
     }
 
-    protected fun throttledCost(block: suspend () -> Unit) {
+    protected fun throttledCost(force: Boolean = false, block: suspend () -> Unit) {
         val now = System.currentTimeMillis()
-        if (now - costFetched < 15_000) return
+        if (!force && now - costFetched < 15_000) return
+        if (costRefreshing) return
         costFetched = now
-        launchIo(block)
+        costRefreshing = true
+        viewModelScope.launch {
+            try { block() } catch (_: IOException) {} finally { costRefreshing = false }
+        }
     }
 
     protected fun applyBrand(raw: String?) {
@@ -758,12 +763,12 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                 }
                 if (kind == "thread") onThreadViewed(pg)
             } catch (e: HttpError) {
-                if (immediate != null) immediate.note = if (e.code == 404) "Gone from the server" else "The server said no (${e.code})"
-                else if (cached == null) snack = "Couldn't reach the server"
-                else if (e.code == 404) cached.note = "Gone from the server: this is the last copy"
+                if (immediate != null) immediate.note = if (e.code == 404) "Removed from server." else "Request failed (HTTP ${e.code})."
+                else if (cached == null) snack = "Can't reach server."
+                else if (e.code == 404) cached.note = "Removed from server. Showing cached copy."
             } catch (_: IOException) {
-                if (immediate != null) immediate.note = "Couldn't reach the server"
-                else snack = if (cached == null) "Couldn't reach the server" else "Offline: this is the last copy"
+                if (immediate != null) immediate.note = "Can't reach server."
+                else snack = if (cached == null) "Can't reach server." else "Offline. Showing cached copy."
             } finally {
                 // Start session polling only after the initial fetch settles, so the two cannot race.
                 if (activeTransport && kind == "session" && token == opening && activePg != null && page === activePg && activePg.poll?.isActive != true) {
@@ -892,8 +897,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     }
                     else -> {
                         val r = api.post("api/sessions/${pg.id}/send", body)
-                        if (r.optBoolean("held")) snack = r.str("note").ifEmpty { "It waits for your OK in the session" }
-                        else if (r.str("via") == "seimei") snack = "$brand passes it on"
+                        if (r.optBoolean("held")) snack = r.str("note").ifEmpty { "Waiting for confirmation in session." }
+                        else if (r.str("via") == "seimei") snack = "Relayed via $brand."
                         viewModelScope.launch { delay(500); if (page === pg) pg.poke.trySend(Unit) }
                     }
                 }
@@ -1018,11 +1023,15 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected fun sendChat(sending: List<Attachment> = emptyList(), reply: ReplyTo? = null, beforeSend: () -> Unit = {}) {
         val text = draft.trim()
         if (text.isEmpty() && sending.isEmpty()) return
-        if (!online) { snack = "Offline. Your message stays here."; return }
+        if (!online) { snack = "You're offline. Draft saved."; return }
         dictation.sent("chat", text)
         edit("")
         beforeSend()
         deliver(Pending(UUID.randomUUID().toString().take(12), text, sending, reply))
+    }
+
+    fun dropPending(p: Pending) {
+        pending.remove(p)
     }
 
     fun retry(p: Pending) {

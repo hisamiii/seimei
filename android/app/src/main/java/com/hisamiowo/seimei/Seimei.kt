@@ -136,7 +136,14 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     private fun spoken(ev: JSONObject): String? = when (ev.str("type")) {
         "assistant" -> "$brand replied"
-        "approval" -> "${ev.str("who").let { if (it.isEmpty() || it == "seimei") brand else it }} wants to ${ev.str("target").ifEmpty { ev.str("action") }}"
+        "approval" -> {
+            val who = ev.str("who").let { if (it.isEmpty() || it == "seimei") brand else it }
+            when (ev.str("action")) {
+                "question" -> "$who asked a question"
+                "secret" -> "$who requested a secret"
+                else -> "$who wants to ${ev.str("target").ifEmpty { ev.str("action") }}"
+            }
+        }
         "approval_done" -> when (ev.str("outcome")) { "approved" -> "Allowed"; "denied" -> "Denied"; else -> "Canceled" }
         "worker" -> when (ev.str("event")) {
             "asking" -> "${ev.str("name")} asks: ${firstSentence(ev.str("text"))}"
@@ -242,7 +249,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
         authBusy = true
         viewModelScope.launch {
-            val notSeimei = "${a.shown} answers, but it isn't $brand"
+            val notSeimei = "${a.shown} is not a $brand server."
             try {
                 val hello = Api(a.url).get("api/hello")
                 if (hello.has("seimei")) {
@@ -254,11 +261,11 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 } else serverError = notSeimei
             } catch (e: HttpError) {
                 // 421: seimei, but its config names another address; a browser login would fail the same way.
-                serverError = if (e.code == 421) "${a.shown} is $brand, but its config.toml gives another address as origin. Use that one." else notSeimei
+                serverError = if (e.code == 421) "Address mismatch. Use the server's configured origin URL." else notSeimei
             } catch (e: JSONException) {
                 serverError = notSeimei
             } catch (e: IOException) {
-                serverError = "Couldn't reach ${a.shown}"
+                serverError = "Can't reach ${a.shown}."
             } finally {
                 authBusy = false
             }
@@ -292,7 +299,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                     } catch (e: HttpError) {
                         if (e.code != 401) throw e
                         val wait = runCatching { JSONObject(e.body).optInt("wait") }.getOrDefault(0)
-                        authError = if (wait > 0) "Too many wrong tries. Try again in $wait s." else "Wrong password"
+                        authError = if (wait > 0) "Too many attempts. Try again in ${wait}s." else "Incorrect password."
                         return@launch
                     }
                     api.postAsPage("api/devices/pair").getString("code")
@@ -309,23 +316,23 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             } catch (e: HttpError) {
                 DeviceKey.delete()
                 authError = when (e.code) {
-                    401 -> "Wrong or expired code"
+                    401 -> "Invalid or expired code."
                     // The Origin check: the address typed is not the one in the server's config.
-                    403 -> "The server refused this address. Use the one its config.toml gives as origin."
-                    else -> "The server said: ${e.message}"
+                    403 -> "Address mismatch. Use the server's configured origin URL."
+                    else -> "Request failed (HTTP ${e.code})."
                 }
             } catch (e: JSONException) {
                 DeviceKey.delete()
-                authError = "The server's answer made no sense. Is this $brand?"
+                authError = "Unexpected response from server."
             } catch (e: IOException) {
                 DeviceKey.delete()
-                authError = "Couldn't reach ${server.substringAfter("://")}"
+                authError = "Can't reach ${server.substringAfter("://")}."
             } catch (e: GeneralSecurityException) {
                 DeviceKey.delete()
-                authError = "This phone's keystore couldn't make the key (${e.message})"
+                authError = "Couldn't create device key."
             } catch (e: ProviderException) {
                 DeviceKey.delete()
-                authError = "This phone's keystore couldn't make the key (${e.message})"
+                authError = "Couldn't create device key."
             } finally {
                 withContext(NonCancellable) { api.endPageSession() }
                 authBusy = false
@@ -381,11 +388,11 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 checkUpdate()
                 pendingShare?.let { pendingShare = null; applyShare(it) }
             } catch (e: HttpError) {
-                authError = "Login failed (${e.code})"
+                authError = "Sign-in failed (HTTP ${e.code})."
             } catch (e: IOException) {
-                authError = "Couldn't reach the server"
+                authError = "Can't reach server."
             } catch (e: GeneralSecurityException) {
-                authError = "The key of this phone didn't sign (${e.message})"
+                authError = "Couldn't sign in with device key."
             } finally {
                 authBusy = false
             }
@@ -412,10 +419,10 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             } catch (e: HttpError) {
                 val wait = runCatching { JSONObject(e.body).optInt("wait") }.getOrDefault(0)
                 authError = when {
-                    e.code == 401 && wait > 0 -> "Too many wrong tries. Try again in $wait s."
-                    e.code == 401 -> "Wrong password"
-                    e.code == 403 -> "The server refused this address. Use the one its config.toml gives as origin."
-                    else -> "Login failed (${e.code})"
+                    e.code == 401 && wait > 0 -> "Too many attempts. Try again in ${wait}s."
+                    e.code == 401 -> "Incorrect password."
+                    e.code == 403 -> "Address mismatch. Use the server's configured origin URL."
+                    else -> "Sign-in failed (HTTP ${e.code})."
                 }
             } catch (e: IOException) {
                 authError = "Couldn't reach the server"
@@ -813,6 +820,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         private set
     var searchMore by mutableStateOf(false)
         private set
+    var searching by mutableStateOf(false)
+        private set
     private var searchRun = 0
 
     /** Searches the history for `q` afresh, or with `more` for the matches before the last hit. */
@@ -822,10 +831,12 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             searched = ""
             searchHits = emptyList()
             searchMore = false
+            searching = false
             return
         }
         // The exact time, so the next page starts right after the last hit.
         val before = if (more) searchHits.lastOrNull()?.let { java.math.BigDecimal.valueOf(it.optDouble("t")).toPlainString() } else null
+        searching = true
         viewModelScope.launch {
             try {
                 val r = api.get("api/search?q=" + java.net.URLEncoder.encode(q, "UTF-8") + (before?.let { "&before=$it" } ?: ""))
@@ -836,6 +847,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 searched = q
             } catch (e: IOException) {
                 if (run == searchRun) snack = errorOf(e)
+            } finally {
+                if (run == searchRun) searching = false
             }
         }
     }
@@ -909,7 +922,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                     doc.id = id
                 } catch (e: SecurityException) {
                     pg.files = pg.files - doc
-                    pg.note = "$brand may not read ${doc.name}."
+                    pg.note = "Can't read ${doc.name}."
                 } catch (e: IOException) {
                     pg.files = pg.files - doc
                     pg.note = "Couldn't upload ${doc.name}: ${errorOf(e)}"
@@ -1023,9 +1036,9 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     } catch (e: HttpError) {
         // The server says why as {"error": ...}; the page shows that line too.
         runCatching { JSONObject(e.body).optString("error") }.getOrNull()?.ifEmpty { null }
-            ?: e.body.trim().take(200).ifEmpty { "The server said no (${e.code})" }
+            ?: e.body.trim().take(200).ifEmpty { "Request failed (HTTP ${e.code})." }
     } catch (_: IOException) {
-        "The server didn't answer"
+        "Can't reach server."
     }
 
     /** Opens the shikigami in a terminal on the server; null when it worked, else why not. */
@@ -1044,8 +1057,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 api.post(if (worker) "api/workers/${pg.id}/release" else "api/sessions/${pg.id}/adopt")
                 if (worker) {
                     closePage()
-                    snack = "${pg.row.str("name")} is yours, on the server"
-                } else snack = "Allow it in Chat to hand it off"
+                    snack = "Moved ${pg.row.str("name")} to your terminal."
+                } else snack = "Approve the handoff card in Chat."
             } catch (e: IOException) {
                 snack = errorOf(e)
             }
@@ -1054,7 +1067,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     // ---------- usage ----------
 
-    fun refreshCost() = throttledCost {
+    fun refreshCost(force: Boolean = false) = throttledCost(force = force) {
         coroutineScope {
             val uJob = async { runCatching { api.get("api/usage") }.getOrNull() }
             val cJob = async { runCatching { api.get("api/cost") }.getOrNull() }
@@ -1076,6 +1089,18 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         attachments = emptyList()
         replyTo = null
         if (lane != "c") lane = "c"
+    }
+
+    /** Moves a failed pending message back into the composer so the user can edit or resend it. */
+    fun editPending(p: Pending) {
+        pending.remove(p)
+        if (p.text.isNotEmpty()) {
+            edit(if (draft.isBlank()) p.text else "$draft\n${p.text}")
+        }
+        val keep = p.sending.filter { it !is Attachment.Doc || it.id != null }
+        if (keep.isNotEmpty()) attachments = attachments + keep
+        if (replyTo == null && p.reply != null) replyTo = p.reply
+        focusComposer = true
     }
 
     fun interrupt(onFail: () -> Unit = {}) {
@@ -1218,7 +1243,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                     doc.id = api.upload(name) { cr.openInputStream(uri) ?: throw IOException("cannot read $name") }.str("id")
                 } catch (e: SecurityException) {
                     attachments = attachments - doc
-                    chat.local("$brand may not read $name. Share it again from the app it is in.")
+                    chat.local("Can't read $name. Share it again from the source app.")
                     publish()
                 } catch (e: IOException) {
                     attachments = attachments - doc

@@ -91,7 +91,7 @@ object Updater {
             }
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            state = Updating.Failed(if (e is HttpError) "The server has no app to give (${e.code})" else "Couldn't download the update")
+            state = Updating.Failed(if (e is HttpError) "Update package unavailable (HTTP ${e.code})." else "Couldn't download update.")
         } finally {
             if (state !is Updating.Confirming) apk.delete()
         }
@@ -119,43 +119,38 @@ class InstallResult : BroadcastReceiver() {
 
 fun sizeMb(n: Long) = "%.1f MB".format(n / 1048576.0)
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutSheet(vm: Seimei, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val r = vm.release
     val st = Updater.state
-    ModalBottomSheet(onClose, containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-        Column(Modifier.fillMaxWidth().nestedScroll(remember { sheetBottomScrollGuard() }).verticalScroll(rememberScrollState())
-            .navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("${vm.brand} for Android", fontSize = 20.sp)
-            Text("Version ${BuildConfig.VERSION_NAME}", fontSize = 14.sp, color = LocalExtra.current.text3)
-            Spacer(Modifier.height(10.dp))
+    Sheet(onClose, "${vm.brand} for Android") {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Version ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3)
+            Spacer(Modifier.height(6.dp))
             when {
-                !Updater.enabled -> Text("Debug builds don't update themselves", fontSize = 14.sp, color = LocalExtra.current.text2)
+                !Updater.enabled -> Text("In-app updates are disabled in debug builds.", style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text2)
                 r == null -> {
-                    Text(if (vm.checking) "Checking for updates…" else "Up to date", fontSize = 15.sp)
+                    Text(if (vm.checking) "Checking for updates…" else "Up to date", style = MaterialTheme.typography.bodyLarge)
                     TextButton(vm::checkUpdate, enabled = !vm.checking) { Text("Check again") }
                 }
                 else -> {
-                    Text("Update available: ${r.version}", fontSize = 16.sp, color = MaterialTheme.colorScheme.primary)
-                    Text(sizeMb(r.size),
-                        fontSize = 13.sp, color = LocalExtra.current.text3)
+                    Text("Update available: ${r.version}", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                    Text(sizeMb(r.size), style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
                     Spacer(Modifier.height(8.dp))
                     when (st) {
                         is Updating.Downloading -> {
                             LinearProgressIndicator({ if (st.total > 0) st.done.toFloat() / st.total else 0f }, Modifier.fillMaxWidth())
-                            Text("Downloading…", fontSize = 13.sp, color = LocalExtra.current.text3)
+                            Text("Downloading…", style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
                         }
-                        Updating.Confirming -> Text("Waiting for you to confirm the install", fontSize = 14.sp)
+                        Updating.Confirming -> Text("Confirm installation in the system prompt.", style = MaterialTheme.typography.bodyMedium)
                         else -> {
-                            if (st is Updating.Failed) Text(st.why, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+                            if (st is Updating.Failed) Text(st.why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                             if (vm.installAllowed) {
                                 Button(vm::installUpdate, Modifier.fillMaxWidth()) { Text("Download and install") }
                             } else {
-                                Text("Allow ${vm.brand} to install updates first",
-                                    fontSize = 13.sp, color = LocalExtra.current.text2)
+                                Text("Allow ${vm.brand} to install updates first.",
+                                    style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text2)
                                 Button({ Updater.allowInstalls(ctx) }, Modifier.fillMaxWidth()) { Text("Allow updates from ${vm.brand}") }
                             }
                         }
@@ -166,9 +161,9 @@ fun AboutSheet(vm: Seimei, onClose: () -> Unit) {
             var license by remember { mutableStateOf<String?>(null) }
             TextButton({ license = if (license == null) ctx.assets.open("licenses/OFL-GoogleSansFlex.txt").bufferedReader().use { it.readText() } else null },
                 Modifier.heightIn(min = 48.dp)) {
-                Text(if (license == null) "Font: Google Sans Flex, SIL Open Font License" else "Hide the font license", fontSize = 13.sp)
+                Text(if (license == null) "Font: Google Sans Flex (SIL Open Font License)" else "Hide font license", style = MaterialTheme.typography.labelLarge)
             }
-            license?.let { Text(it, fontSize = 11.sp, lineHeight = 15.sp, color = LocalExtra.current.text3, fontFamily = FontFamily.Monospace) }
+            license?.let { Text(it, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace), color = LocalExtra.current.text3) }
         }
     }
 }

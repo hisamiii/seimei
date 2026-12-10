@@ -69,11 +69,11 @@ val b64url: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
 /** What unlocks the device key: the strongest way the phone has when it pairs. */
 enum class KeyGuard(val pref: String, val button: String, val invalidated: String) {
     /** A fresh strong biometric for each signature: a stolen unlocked phone still cannot open seimei. */
-    Fingerprint("fingerprint", "Use fingerprint", "A fingerprint was added or removed on this phone, so it needs pairing again"),
+    Fingerprint("fingerprint", "Use fingerprint", "Biometrics changed. Pair this device again."),
     /** The screen lock's PIN, pattern or password, entered at most SCREEN_LOCK_SECONDS before the signature. */
-    ScreenLock("screen", "Use screen lock", "The screen lock of this phone was removed, so it needs pairing again"),
+    ScreenLock("screen", "Use screen lock", "Screen lock was removed. Pair this device again."),
     /** Nothing: without a screen lock, whoever holds the device can use it anyway. The key still never leaves the keystore. */
-    Open("open", "Unlock", "The key of this phone is gone, so it needs pairing again");
+    Open("open", "Unlock", "Device key is missing. Pair this device again.");
 
     companion object {
         fun pick(strongBiometric: Boolean, screenLock: Boolean) = when {
@@ -178,7 +178,7 @@ suspend fun fingerprint(activity: Activity, signer: Signature, brand: String = D
         object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 val s = result.cryptoObject?.signature
-                finish(if (s != null) Unlock.Ok(s) else Unlock.Failed("The fingerprint didn't unlock the key"))
+                finish(if (s != null) Unlock.Ok(s) else Unlock.Failed("Biometric authentication didn't unlock the key."))
             }
 
             override fun onAuthenticationError(code: Int, msg: CharSequence) {
@@ -210,7 +210,7 @@ suspend fun screenLock(activity: Activity, brand: String = DEFAULT_BRAND): Unloc
                 finish(try {
                     Unlock.Ok(DeviceKey.signer())
                 } catch (e: GeneralSecurityException) {
-                    Unlock.Failed("The screen lock didn't unlock the key")
+                    Unlock.Failed("Screen lock didn't unlock the key.")
                 })
             }
 

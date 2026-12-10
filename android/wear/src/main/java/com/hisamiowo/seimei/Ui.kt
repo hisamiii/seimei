@@ -18,10 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,10 +32,6 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onPlaced
-import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
@@ -54,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.foundation.AmbientMode
 import androidx.wear.compose.foundation.LocalAmbientModeManager
+import androidx.wear.compose.foundation.lazy.TransformingLazyColumnItemScope
 import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
 import androidx.wear.compose.foundation.rotary.rotaryScrollable
 import androidx.wear.compose.material3.ColorScheme
@@ -61,10 +55,9 @@ import androidx.wear.compose.material3.Icon
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.Typography
+import androidx.wear.compose.material3.lazy.TransformationSpec
+import androidx.wear.compose.material3.lazy.transformedHeight
 import com.hisamiowo.seimei.shared.R
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.sqrt
 
 // Wear M3 type scale aligned to clean integer tokens (backed by WearTypography).
 val BODY = 14.sp
@@ -95,12 +88,37 @@ fun WearTheme(name: String, custom: org.json.JSONObject? = null, content: @Compo
         else fixedTokens(ctx, if (name in THEMES && name != "material-you") name else "catppuccin", true, null)
     }
     val cs = remember(t) {
+        val secondary = mix(t.primary, t.text2, 0.45f)
         ColorScheme(
-            primary = t.primary, primaryDim = t.primary, primaryContainer = t.primaryContainer, onPrimary = t.onPrimary,
-            onPrimaryContainer = t.onPrimaryContainer, secondary = t.primary, secondaryContainer = t.tonal, onSecondaryContainer = t.onTonal,
-            tertiary = t.warn, onTertiary = t.onWarn, surfaceContainerLow = t.surfaceLow, surfaceContainer = t.container,
-            surfaceContainerHigh = t.containerHigh, onSurface = t.text, onSurfaceVariant = t.text2, outline = t.outline,
-            outlineVariant = t.containerHighest, background = t.surface, onBackground = t.text, error = t.error,
+            primary = t.primary,
+            primaryDim = mix(t.primary, t.surface, 0.80f),
+            primaryContainer = t.primaryContainer,
+            onPrimary = t.onPrimary,
+            onPrimaryContainer = t.onPrimaryContainer,
+            secondary = secondary,
+            secondaryDim = mix(secondary, t.surface, 0.80f),
+            secondaryContainer = t.tonal,
+            onSecondary = onTone(secondary),
+            onSecondaryContainer = t.onTonal,
+            tertiary = t.warn,
+            tertiaryDim = mix(t.warn, t.surface, 0.80f),
+            tertiaryContainer = t.warnContainer,
+            onTertiary = t.onWarn,
+            onTertiaryContainer = t.onWarnContainer,
+            surfaceContainerLow = t.surfaceLow,
+            surfaceContainer = t.container,
+            surfaceContainerHigh = t.containerHigh,
+            onSurface = t.text,
+            onSurfaceVariant = t.text2,
+            outline = t.outline,
+            outlineVariant = t.containerHighest,
+            background = t.surface,
+            onBackground = t.text,
+            error = t.error,
+            errorDim = mix(t.error, t.surface, 0.80f),
+            errorContainer = t.errorContainer,
+            onError = t.onError,
+            onErrorContainer = t.onErrorContainer,
         )
     }
     MaterialTheme(colorScheme = cs, typography = WearTypography) {
@@ -112,47 +130,47 @@ fun WearTheme(name: String, custom: org.json.JSONObject? = null, content: @Compo
 @Composable
 fun ambient() = LocalAmbientModeManager.current?.currentAmbientMode is AmbientMode.Ambient
 
-/** A line of text in the watch's scale. */
+/** Maps the legacy size token to the closest Wear M3E typography role. */
+@Composable
+private fun wearTypeFor(size: TextUnit): TextStyle = when {
+    size >= TITLE -> MaterialTheme.typography.titleMedium
+    size >= BODY1 -> MaterialTheme.typography.bodyLarge
+    size >= BODY -> MaterialTheme.typography.bodyMedium
+    size >= SMALL1 -> MaterialTheme.typography.bodySmall
+    size >= SMALL -> MaterialTheme.typography.labelMedium
+    else -> MaterialTheme.typography.labelSmall
+}
+
+/** A line of text backed by Wear M3E MaterialTheme.typography. */
 @Composable
 fun T(
     text: String, modifier: Modifier = Modifier, size: TextUnit = BODY, color: Color = LocalT.current.text, weight: FontWeight = FontWeight.Normal,
     lines: Int = Int.MAX_VALUE, lineHeight: TextUnit = TextUnit.Unspecified, mono: Boolean = false, align: TextAlign? = null, tnum: Boolean = false,
-) = Text(text, modifier, color = color, fontSize = size, fontWeight = weight, maxLines = lines, overflow = TextOverflow.Ellipsis, textAlign = align,
-    lineHeight = if (lineHeight == TextUnit.Unspecified) size * 1.25f else lineHeight,
-    style = TextStyle(fontFamily = if (mono) FontFamily.Monospace else Sans, fontFeatureSettings = if (tnum) "tnum" else null))
+) {
+    val base = wearTypeFor(size)
+    Text(
+        text,
+        modifier,
+        color = color,
+        maxLines = lines,
+        overflow = TextOverflow.Ellipsis,
+        textAlign = align,
+        style = base.copy(
+            fontWeight = weight,
+            lineHeight = if (lineHeight == TextUnit.Unspecified) base.lineHeight else lineHeight,
+            fontFamily = if (mono) FontFamily.Monospace else base.fontFamily,
+            fontFeatureSettings = if (tnum) "tnum" else base.fontFeatureSettings,
+        ),
+    )
+}
 
 @Composable
 fun Ico(v: ImageVector, size: Dp = 16.dp, tint: Color = LocalT.current.text2, desc: String? = null) =
     Icon(v, desc, Modifier.size(size), tint = tint)
 
 /** A row's corners in a segmented group: big outer ones on the group's ends, small ones between the rows. */
-fun segment(i: Int, n: Int, outer: Dp = 12.dp, inner: Dp = 3.dp): Shape =
+fun segment(i: Int, n: Int, outer: Dp = 16.dp, inner: Dp = 4.dp): Shape =
     RoundedCornerShape(if (i == 0) outer else inner, if (i == 0) outer else inner, if (i == n - 1) outer else inner, if (i == n - 1) outer else inner)
-
-/**
- * Narrows a full-width row to what the round screen leaves at its height, as rows near the top and bottom edges of a circle must be.
- * The row's height stays; only its width follows its place on the screen (one frame behind while scrolling).
- */
-@Composable
-fun CircleRow(modifier: Modifier = Modifier, inset: Dp = 2.dp, widest: Dp = 166.dp, content: @Composable () -> Unit) {
-    val conf = LocalConfiguration.current
-    val screen = conf.screenHeightDp.dp
-    var top by remember { mutableFloatStateOf(-1f) }
-    Box(modifier.fillMaxWidth().onPlaced { top = it.positionInRoot().y }, contentAlignment = Alignment.Center) {
-        Box(Modifier.layout { m, c ->
-            val r = screen.toPx() / 2
-            val y0 = top
-            val y1 = top + m.minIntrinsicHeight(c.maxWidth).toFloat()
-            // The edge of the row farther from the middle sets the width; the safe circle is 92% of the screen's.
-            val dy = if (y0 < 0) 0f else max(abs(y0 - r), abs(y1 - r))
-            val safe = r * 0.92f
-            val half = sqrt(max(0f, safe * safe - dy * dy)) - inset.toPx()
-            val w = minOf(c.maxWidth, widest.roundToPx(), max(0f, 2 * half).toInt()).coerceAtLeast(minOf(c.maxWidth, 96.dp.roundToPx()))
-            val p = m.measure(c.copy(minWidth = w, maxWidth = w))
-            layout(p.width, p.height) { p.place(0, 0) }
-        }) { content() }
-    }
-}
 
 /** Fades the top [top] and bottom [bottom] of a scrolling list into the background. */
 fun Modifier.fadeEdges(top: Dp, bottom: Dp = 0.dp) = this
@@ -186,17 +204,32 @@ fun Modifier.crown(state: ScrollableState, reverse: Boolean = false, active: Boo
 fun Label(text: String, color: Color, modifier: Modifier = Modifier) =
     T(text, modifier.fillMaxWidth().padding(top = 6.dp, bottom = 3.dp), LABEL, color, FontWeight.SemiBold, 1, align = TextAlign.Center)
 
-/** One row of a list on a round screen: a lead, the name, a trailing note. */
+/** Applies Wear M3E TransformingLazyColumn scroll scaling and edge morphing to an item. */
 @Composable
-fun ListRow(
-    name: String, modifier: Modifier = Modifier, height: Dp = 48.dp, bg: Color = LocalT.current.container, shape: Shape = RoundedCornerShape(24.dp),
-    lead: (@Composable () -> Unit)? = null, trail: (@Composable RowScope.() -> Unit)? = null, weight: FontWeight = FontWeight.Medium,
-    color: Color = LocalT.current.text, onClick: (() -> Unit)? = null,
-) = CircleRow(modifier.padding(vertical = 1.dp)) {
+fun TransformingLazyColumnItemScope.transformMod(spec: TransformationSpec): Modifier =
+    Modifier.transformedHeight(this, spec).graphicsLayer { with(spec) { applyContainerTransformation(scrollProgress) } }
+
+/** One row inside a Wear M3E TransformingLazyColumn: full width with native curved scroll scaling. */
+@Composable
+fun TransformingLazyColumnItemScope.ListRow(
+    name: String,
+    spec: TransformationSpec,
+    modifier: Modifier = Modifier,
+    height: Dp = 48.dp,
+    bg: Color = LocalT.current.container,
+    shape: Shape = RoundedCornerShape(24.dp),
+    lead: (@Composable () -> Unit)? = null,
+    trail: (@Composable RowScope.() -> Unit)? = null,
+    weight: FontWeight = FontWeight.Medium,
+    color: Color = LocalT.current.text,
+    onClick: (() -> Unit)? = null,
+) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = height).clip(shape).background(bg).let { if (onClick != null) it.clickable(onClick = onClick) else it }
+        modifier.then(transformMod(spec)).fillMaxWidth().heightIn(min = height).clip(shape).background(bg)
+            .let { if (onClick != null) it.clickable(onClick = onClick) else it }
             .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (lead != null) Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { lead() }
         T(name, Modifier.weight(1f), BODY, color, weight, 1)

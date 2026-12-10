@@ -76,8 +76,8 @@ fun ThreadsTab(vm: Seimei) {
     }
     if (open.isEmpty() && vm.threadsArchived == 0) {
         Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("No side threads yet", fontWeight = FontWeight.Medium, fontSize = 16.sp)
-            Text("Start one with the pen above, or hold a message of ${vm.brand}'s", Modifier.padding(top = 6.dp), fontSize = 14.sp,
+            Text("No side threads yet", fontWeight = FontWeight.Medium, style = MaterialTheme.typography.titleMedium)
+            Text("Start one with the compose button, or hold a message.", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium,
                 color = LocalExtra.current.text3, textAlign = TextAlign.Center)
         }
         return
@@ -127,7 +127,7 @@ private fun ThreadArchive(vm: Seimei, now: Long) {
             TextField(vm.threadArchQuery, { vm.threadArchQuery = it }, Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp), singleLine = true,
                 placeholder = { Text("Search") },
                 leadingIcon = { Icon(Icons.search, null, Modifier.size(20.dp)) },
-                trailingIcon = { if (vm.threadArchQuery.isNotEmpty()) IconButton({ vm.threadArchQuery = "" }) { Icon(Icons.close, "Clear the search", Modifier.size(18.dp)) } },
+                trailingIcon = { if (vm.threadArchQuery.isNotEmpty()) IconButton({ vm.threadArchQuery = "" }) { Icon(Icons.close, "Clear search", Modifier.size(18.dp)) } },
                 shape = RoundedCornerShape(24.dp), colors = fieldColors())
         }
         if (hits.isEmpty()) item("none") {
@@ -172,7 +172,7 @@ fun SendSheet(vm: Seimei, pg: Page, done: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(pg.id) {
-        vm.threadSummary(pg.id).onSuccess { text = it }.onFailure { error = "${it.message}. Write it yourself." }
+        vm.threadSummary(pg.id).onSuccess { text = it }.onFailure { error = "Couldn't generate summary (${it.message}). Enter one below." }
         ready = true
     }
     Sheet(done, "Send to ${vm.brand}") {

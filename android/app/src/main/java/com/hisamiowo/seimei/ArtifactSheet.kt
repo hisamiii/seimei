@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -145,7 +145,8 @@ fun ArtifactSheet(vm: Seimei, artifact: ArtifactRef, onDismiss: () -> Unit) {
         },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = cs.surfaceContainer,
-        dragHandle = null,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = { BottomSheetDefaults.DragHandle(color = cs.outline) },
     ) {
         Column(
             Modifier
@@ -173,10 +174,10 @@ fun ArtifactSheet(vm: Seimei, artifact: ArtifactRef, onDismiss: () -> Unit) {
                 Text(
                     if (artifact.kind == "svg") "SVG" else "HTML",
                     color = cs.onSecondaryContainer,
-                    fontSize = 10.sp,
+                    style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(cs.secondaryContainer)
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
@@ -211,8 +212,8 @@ fun ArtifactSheet(vm: Seimei, artifact: ArtifactRef, onDismiss: () -> Unit) {
                 val err = error
                 val body = content
                 when {
-                    err != null -> Text(err, color = cs.error, fontSize = 14.sp, modifier = Modifier.padding(16.dp))
-                    body == null -> CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                    err != null -> Text(err, color = cs.error, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
+                    body == null -> Loader(36.dp, contained = false)
                     !stopped -> {
                         val isHtml = artifact.kind == "html"
                         val mime = if (isHtml) "text/html" else "image/svg+xml"

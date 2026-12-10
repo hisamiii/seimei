@@ -1,7 +1,7 @@
 // One bottom sheet, filled with a details view, a picker, or a menu.
 import { $, el, reduced } from './util.js';
 
-export const sheet = { wrap: $('sheet-wrap'), body: $('sheet-body'), view: null };
+export const sheet = { wrap: $('sheet-wrap'), body: $('sheet-body'), view: null, beforeClose: null };
 const panel = $('sheet');
 const CLOSE_FALLBACK_MS = 220;
 let closeTimer = null;
@@ -33,6 +33,7 @@ export function showSheet(view) {
   const wasOpen = sheetOpen();
   const switched = !wasOpen || sheet.view !== view;
   cancelClose();
+  if (switched) sheet.beforeClose = null;
   sheet.view = view;
   sheet.body.classList.add('scroll');
   sheet.wrap.hidden = false;
@@ -47,6 +48,17 @@ export function showSheet(view) {
 
 export function closeSheet(fromHistory = false) {
   if (!sheetOpen()) return;
+  if (!fromHistory && sheet.beforeClose) {
+    const guard = sheet.beforeClose;
+    Promise.resolve(guard()).then((ok) => {
+      if (ok) {
+        sheet.beforeClose = null;
+        closeSheet(false);
+      }
+    });
+    return;
+  }
+  sheet.beforeClose = null;
   sheet.view = null;
   reopened = false;
   if (!fromHistory && !backing && history.state?.sheet) {
@@ -78,6 +90,34 @@ export function sheetPop() {
 }
 
 $('scrim').addEventListener('click', () => closeSheet());
+
+// Mobile swipe-down to dismiss when scrolled to top of sheet body.
+let dragY = null;
+let dragging = false;
+panel.addEventListener('touchstart', (e) => {
+  if (matchMedia('(min-width: 720px)').matches) return;
+  if (sheet.body.scrollTop > 0) return;
+  dragY = e.touches[0].clientY;
+  dragging = false;
+}, { passive: true });
+panel.addEventListener('touchmove', (e) => {
+  if (dragY == null) return;
+  const dy = e.touches[0].clientY - dragY;
+  if (dy > 8 && sheet.body.scrollTop <= 0) {
+    dragging = true;
+    panel.style.transform = `translateY(${Math.min(dy, 260)}px)`;
+    panel.style.transition = 'none';
+  }
+}, { passive: true });
+panel.addEventListener('touchend', (e) => {
+  if (dragY == null) return;
+  const dy = (e.changedTouches[0]?.clientY ?? dragY) - dragY;
+  dragY = null;
+  panel.style.transform = '';
+  panel.style.transition = '';
+  if (dragging && dy > 72) closeSheet();
+  dragging = false;
+}, { passive: true });
 
 export function sheetSeg(values, pick, set, labelOf) {
   const box = el('div', 'seg');

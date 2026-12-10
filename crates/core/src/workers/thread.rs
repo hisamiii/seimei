@@ -353,7 +353,7 @@ impl Pool {
     pub fn rename_thread(&self, w: &Worker, name: &str) -> Result<(), String> {
         let name = chars(name.trim(), 60);
         if name.is_empty() {
-            return Err("a name, please".into());
+            return Err("Name is required.".into());
         }
         w.edit(|r| {
             r.name = name;
@@ -386,7 +386,7 @@ impl Pool {
             return Err("it is answering now".into());
         }
         if s.task.trim().is_empty() {
-            return Err("a task, please".into());
+            return Err("Task is required.".into());
         }
         s.task = format!(
             "{}\n\nThis task grew out of a side thread the user had with a read-only assistant, \"{}\". The thread:\n\n{}",

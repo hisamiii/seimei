@@ -1,6 +1,6 @@
 // The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, side threads, agents, watches, files; usage and settings at its foot.
 import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren } from './util.js';
-import { fromWorker, fromSession, tile, pageOpen } from './agents.js';
+import { fromWorker, fromSession, tile, pageOpen, activePage } from './agents.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
 import { tone } from './usage.js';
@@ -147,12 +147,14 @@ export function renderDrawer() {
   if (!drawerOpen() && !isRail()) return;
   const d = ensureUI();
   const tab = S.tab;
+  const open = activePage();
   const parts = [];
   const b = brand();
   if (d.seimeiLbl && d.seimeiLbl.textContent !== b) d.seimeiLbl.textContent = b;
-  setOn(d.seimei, tab === 'chat');
+  setOn(d.seimei, tab === 'chat' && !open);
   setBadge(d.seimei, S.unread || 0);
-  setOn(d.search, tab === 'search');
+  setOn(d.search, tab === 'search' && !open);
+  setOn(d.hdThreads, tab === 'threads' && !open);
   parts.push(d.seimei, d.search, d.hrs[0], d.hdThreads);
 
   const liveThreads = new Set();
@@ -165,11 +167,13 @@ export function renderDrawer() {
       threadNodes.set(t.id, rec);
     }
     if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
+    setOn(rec.el, open?.kind === 'thread' && open.id === t.id);
     setBadge(rec.el, t.unread || 0);
     parts.push(rec.el);
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
   if (S.threadsArchived) parts.push(d.darch);
+  setOn(d.hdAgents, tab === 'agents' && !open);
   parts.push(d.hrs[1], d.hdAgents);
 
   const liveAgents = new Set();
@@ -179,18 +183,21 @@ export function renderDrawer() {
     const tileKey = `${x.state}:${!!x.bad}:${x.end || ''}:${x.name}:${x.project || ''}`;
     const projText = x.project && x.project !== x.name ? x.project : '';
     const timeText = x.state === 'done' ? when(x.since) : short(x.since);
+    const isActive = open?.kind === x.kind && String(open.id) === String(x.id);
     let rec = agentNodes.get(key);
     if (!rec) {
       const nameEl = el('b', null, x.name);
       const projEl = el('small', null, projText);
       const timeEl = el('time', null, timeText);
       const tEl = miniTile(x);
-      const node = item(tEl, [nameEl, projEl], { cls: `ag ${x.state}`, run: () => nav.agent(x.kind, x.id), trail: timeEl });
+      const node = item(tEl, [nameEl, projEl], { cls: `ag ${x.state}`, on: isActive, run: () => nav.agent(x.kind, x.id), trail: timeEl });
       rec = { el: node, tile: tEl, tileKey, nameEl, projEl, timeEl };
       agentNodes.set(key, rec);
     } else {
-      const cls = `ditem sl ag ${x.state}`;
+      const cls = `ditem sl ag ${x.state}${isActive ? ' on' : ''}`;
       if (rec.el.className !== cls) rec.el.className = cls;
+      if (isActive) rec.el.setAttribute('aria-current', 'page');
+      else rec.el.removeAttribute('aria-current');
       if (rec.nameEl.textContent !== x.name) rec.nameEl.textContent = x.name;
       if (rec.projEl.textContent !== projText) rec.projEl.textContent = projText;
       if (rec.timeEl.textContent !== timeText) rec.timeEl.textContent = timeText;
@@ -204,6 +211,7 @@ export function renderDrawer() {
     parts.push(rec.el);
   }
   for (const k of [...agentNodes.keys()]) if (!liveAgents.has(k)) agentNodes.delete(k);
+  setOn(d.hdWatches, tab === 'watches' && !open);
   parts.push(d.hrs[2], d.hdWatches);
 
   const liveWatches = new Set();
@@ -226,16 +234,17 @@ export function renderDrawer() {
   }
   for (const k of [...watchNodes.keys()]) if (!liveWatches.has(k)) watchNodes.delete(k);
   parts.push(d.hrs[3]);
-  setOn(d.files, tab === 'files');
+  setOn(d.files, tab === 'files' && !open);
   parts.push(d.files);
   syncChildren(list, parts);
+  syncDrawerFade();
 
   const w = S.usage?.windows?.five_hour;
   const pct = w ? Math.min(Math.max(Number(w.utilization || 0) * 100, 0), 100) : 0;
   const pctText = w ? fmtPct(w.utilization) : '';
   const label = w?.label || '5-hour window';
   const t = !w ? '' : S.usage.status === 'rejected' ? 'bad' : tone(w.utilization);
-  setOn(d.usage, tab === 'usage');
+  setOn(d.usage, tab === 'usage' && !open);
   d.usage.classList.toggle('warn', t === 'warn');
   d.usage.classList.toggle('bad', t === 'bad');
   d.usage.dataset.tone = t;
@@ -245,8 +254,15 @@ export function renderDrawer() {
   if (w && d.uTime.textContent !== pctText) d.uTime.textContent = pctText;
   if (w) d.usage.setAttribute('aria-label', `Usage, ${label} ${pctText} used`);
   else d.usage.removeAttribute('aria-label');
-  setOn(d.settings, tab === 'settings');
+  setOn(d.settings, tab === 'settings' && !open);
 }
+
+function syncDrawerFade() {
+  const more = list.scrollHeight - list.scrollTop - list.clientHeight > 6;
+  list.classList.toggle('has-more', more);
+}
+list.addEventListener('scroll', syncDrawerFade, { passive: true });
+addEventListener('resize', syncDrawerFade);
 hooks.drawer = renderDrawer;
 
 // ---------- open and close ----------
@@ -278,7 +294,8 @@ function openDrawer() {
     wrap.hidden = false;
     renderDrawer();
     loadWatches();
-    list.querySelector('.ditem.on, .ditem')?.focus({ preventScroll: true });
+    panel.setAttribute('tabindex', '-1');
+    panel.focus({ preventScroll: true });
     return;
   }
   if (drawerOpen()) return;
@@ -288,7 +305,8 @@ function openDrawer() {
   if (!history.state?.drawer) history.pushState({ drawer: true }, '');
   renderDrawer();
   loadWatches();
-  list.querySelector('.ditem.on, .ditem')?.focus({ preventScroll: true });
+  panel.setAttribute('tabindex', '-1');
+  panel.focus({ preventScroll: true });
 }
 
 function pick(run) {

@@ -216,14 +216,14 @@ fn account(auth: &Auth, a: &Args, state: &std::path::Path) {
                 println!("Password set. Logged-in devices stay logged in; `logout-all` ends them.");
             } else {
                 auth.end_all_sessions();
-                println!("Password set, and every device is logged out (phones and passkeys log back in).");
+                println!("Password set. All devices signed out (paired devices and passkeys can sign back in).");
             }
         }
         "lockdown" => {
             auth.lockdown();
             println!(
-                "Locked down: every session ended, every passkey removed, every phone unpaired.\nIf the password may \
-                 have leaked, run `seimei passwd` too. Then log in and pair again."
+                "Locked down: all sessions ended, passkeys removed, and devices unpaired.\nIf the password may \
+                 have leaked, run `seimei passwd` too, then sign in and pair again."
             );
         }
         "logout-all" => {
@@ -247,7 +247,7 @@ fn account(auth: &Auth, a: &Args, state: &std::path::Path) {
         "pair" => {
             let (code, exp) = auth.pair_code();
             let t = date(Some(exp), true);
-            println!("Pairing code: {code} (type it into the seimei app before {})", &t[11..]);
+            println!("Pairing code: {code} (enter in the app before {})", &t[11..]);
         }
         "devices" => {
             if let Some(id) = &a.revoke {
@@ -264,7 +264,7 @@ fn account(auth: &Auth, a: &Args, state: &std::path::Path) {
                 );
             }
             if list.is_empty() {
-                println!("No paired phones.");
+                println!("No paired devices.");
             }
         }
         "screen-password" => {
@@ -276,7 +276,10 @@ fn account(auth: &Auth, a: &Args, state: &std::path::Path) {
                 return;
             }
             let pw = secret("Your login (screen lock) password: ");
-            if pw.is_empty() || secret("Again: ") != pw {
+            if pw.is_empty() {
+                die("password cannot be empty");
+            }
+            if secret("Again: ") != pw {
                 die("the two entries differ");
             }
             if !pw.chars().all(|c| c.is_ascii_graphic() || c == ' ') {

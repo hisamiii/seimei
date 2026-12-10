@@ -318,7 +318,7 @@ async fn acp_shikigami() {
     w.set_mode("dontAsk").await.unwrap();
     let (from, _) = turn(&w, "!dsh echo quiet", "done").await;
     assert_eq!((said(&w, from), n()), (vec!["Did not run it (reject-once).".to_string()], before + 3));
-    let refused = log(&w)[from..].iter().any(|e| e["text"] == "Refused Bash without a card: the mode is dontAsk, so only allowed tools run.");
+    let refused = log(&w)[from..].iter().any(|e| e["text"] == "Blocked Bash: allowed-only mode permits pre-approved tools only.");
     assert!(refused, "{:?}", &log(&w)[from..]);
     w.set_mode("default").await.unwrap();
 

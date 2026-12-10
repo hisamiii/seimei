@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -17,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
@@ -56,7 +58,7 @@ internal fun sheetBottomScrollGuard(): NestedScrollConnection = object : NestedS
         if (available.y < 0f) Velocity(0f, available.y) else Velocity.Zero
 }
 
-/** The web's sheet: 28 corners, a 32 x 4 handle, 20 padding, the title at 22, a 14 gap, at most 88% tall. */
+/** The web's sheet: 28 corners, drag handle, 20 padding, headline title, a 14 gap, at most 88% tall with IME insets. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Sheet(onDismiss: () -> Unit, title: String, content: @Composable ColumnScope.() -> Unit) {
@@ -64,11 +66,11 @@ fun Sheet(onDismiss: () -> Unit, title: String, content: @Composable ColumnScope
     val tall = LocalConfiguration.current.screenHeightDp.dp * .844f - 28.dp
     ModalBottomSheet(onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = cs.surfaceContainer,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        dragHandle = { Box(Modifier.padding(top = 16.dp, bottom = 8.dp).size(32.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(cs.outline)) }) {
+        dragHandle = { BottomSheetDefaults.DragHandle(color = cs.outline) }) {
         Column(Modifier.fillMaxWidth().heightIn(max = tall).nestedScroll(remember { sheetBottomScrollGuard() })
-            .verticalScroll(rememberScrollState()).navigationBarsPadding()
-            .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(title, fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Medium)
+            .imePadding().navigationBarsPadding().verticalScroll(rememberScrollState())
+            .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Medium)
             content()
         }
     }
@@ -82,21 +84,21 @@ fun SecretsSheet(vm: Seimei, done: () -> Unit) {
     var asking by remember { mutableStateOf<String?>(null) }
     val tk = LocalTokens.current
     Sheet(done, "Secrets") {
-        Text("An agent asks for a token, password or key on a card; the value goes to a file your agents use by path, never to the chat",
-            fontSize = 14.sp, lineHeight = 20.sp, color = tk.text3)
+        Text("Secrets requested by agents are stored in private files on the server and never posted to chat.",
+            style = MaterialTheme.typography.bodyMedium, color = tk.text3)
         val all = r?.optJSONArray("secrets").objects()
-        if (r == null) Text("Loading…", fontSize = 14.sp, color = tk.text3)
-        else if (all.isEmpty()) Text("None yet", fontSize = 14.sp, color = tk.text3)
+        if (r == null) Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) { Loader(36.dp, contained = false) }
+        else if (all.isEmpty()) Text("None yet", style = MaterialTheme.typography.bodyMedium, color = tk.text3)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             for ((i, s) in all.withIndex()) {
                 Row(Modifier.fillMaxWidth().clip(segment(i, all.size)).background(tk.containerHigh).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         val name = s.str("name")
-                        Text(s.str("label").let { if (it.isEmpty()) name else "$it ($name)" }, fontSize = 15.sp, lineHeight = 20.sp,
+                        Text(s.str("label").let { if (it.isEmpty()) name else "$it ($name)" }, style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.Medium, color = tk.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         val from = s.str("by").let { if (it.isEmpty()) "" else " from $it" }
-                        Text("Given ${whenText(s.optDouble("t"))}$from", fontSize = 13.sp, lineHeight = 18.sp, color = tk.text3)
+                        Text("Given ${whenText(s.optDouble("t"))}$from", style = MaterialTheme.typography.bodySmall, color = tk.text3)
                     }
                     TextButton({ asking = s.str("name") }) { Text("Delete") }
                 }
@@ -107,12 +109,12 @@ fun SecretsSheet(vm: Seimei, done: () -> Unit) {
         AlertDialog(
             onDismissRequest = { asking = null },
             title = { Text("Delete $name?") },
-            text = { Text("The file is removed. A plugin that read it keeps it until ${vm.brand} restarts; revoke it at its service if it may have leaked") },
+            text = { Text("Deletes the secret file. Running plugins keep cached values until ${vm.brand} restarts. Revoke it with the provider if compromised.") },
             confirmButton = {
                 TextButton({
                     asking = null
                     vm.deleteSecret(name) { round++ }
-                }) { Text("Delete") }
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton({ asking = null }) { Text("Cancel") } },
         )
@@ -156,22 +158,22 @@ fun ActivitySheet(vm: Seimei, done: () -> Unit) {
     val tk = LocalTokens.current
     Sheet(done, "Activity log") {
         val days = grouped
-        if (days == null) Text("Loading…", fontSize = 14.sp, color = tk.text3)
-        else if (days.isEmpty()) Text("Nothing yet", fontSize = 14.sp, color = tk.text3)
+        if (days == null) Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) { Loader(36.dp, contained = false) }
+        else if (days.isEmpty()) Text("Nothing yet", style = MaterialTheme.typography.bodyMedium, color = tk.text3)
         else for ((label, rows) in days) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(label, Modifier.padding(top = 12.dp, bottom = 4.dp), fontSize = 14.sp, lineHeight = 22.sp,
+                Text(label, Modifier.padding(top = 12.dp, bottom = 4.dp), style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold, color = tk.text2)
                 for ((i, c) in rows.withIndex()) {
                     Column(Modifier.fillMaxWidth().clip(segment(i, rows.size)).background(tk.containerHigh)
                         .padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                            Text(c.time, fontSize = 12.sp, lineHeight = 20.sp, color = tk.text3, style = TNUM)
-                            Text(c.who, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.text)
-                            Text(c.tool, fontSize = 14.sp, lineHeight = 20.sp, color = tk.text2)
-                            if (c.failed) Text("Failed", fontSize = 12.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = tk.error)
+                            Text(c.time, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = tk.text3)
+                            Text(c.who, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = tk.text)
+                            Text(c.tool, style = MaterialTheme.typography.bodyMedium, color = tk.text2)
+                            if (c.failed) Text("Failed", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, color = tk.error)
                         }
-                        if (c.what.isNotEmpty()) Text(c.what, fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp, color = tk.text3,
+                        if (c.what.isNotEmpty()) Text(c.what, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace), color = tk.text3,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }

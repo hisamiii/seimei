@@ -1,5 +1,6 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.ui.graphics.toArgb
 import androidx.concurrent.futures.CallbackToFutureAdapter
 import androidx.wear.protolayout.ActionBuilders
 import androidx.wear.protolayout.ColorBuilders.argb
@@ -25,23 +26,29 @@ class CaffeineTile : TileService() {
             if (Caffeine.on) Caffeine.stop(this) else Caffeine.start(this, Caffeine.minutes(this))
         }
         val on = Caffeine.on
+        val tk = runCatching {
+            val prefs = Prefs(this)
+            val custom = prefs.customTheme
+            if (prefs.theme == CUSTOM_THEME && custom != null) customTokens(custom, true) ?: fixedTokens(this, "catppuccin", true, null)
+            else fixedTokens(this, prefs.theme.takeIf { it in THEMES && it != "material-you" } ?: "catppuccin", true, null)
+        }.getOrElse { MOCHA }
         val button = LayoutElementBuilders.Box.Builder()
             .setWidth(dp(96f)).setHeight(dp(96f))
             .setModifiers(ModifiersBuilders.Modifiers.Builder()
                 .setBackground(ModifiersBuilders.Background.Builder()
-                    .setColor(argb(if (on) 0xFFFFB74D.toInt() else 0xFF303030.toInt()))
+                    .setColor(argb(if (on) tk.warn.toArgb() else tk.containerHigh.toArgb()))
                     .setCorner(ModifiersBuilders.Corner.Builder().setRadius(dp(48f)).build()).build())
                 .setClickable(ModifiersBuilders.Clickable.Builder().setId(TOGGLE)
                     .setOnClick(ActionBuilders.LoadAction.Builder().build()).build())
                 .build())
-            .addContent(text(if (on) "${Caffeine.minutesLeft()} min" else "off", 20f, if (on) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()))
+            .addContent(text(if (on) "${Caffeine.minutesLeft()} min" else "Off", 20f, if (on) tk.onWarn.toArgb() else tk.text.toArgb()))
             .build()
         val layout = LayoutElementBuilders.Column.Builder()
-            .addContent(text("caffeine", 16f, 0xFFB0B0B0.toInt()))
+            .addContent(text("Caffeine", 16f, tk.text2.toArgb()))
             .addContent(LayoutElementBuilders.Spacer.Builder().setHeight(dp(8f)).build())
             .addContent(button)
             .addContent(LayoutElementBuilders.Spacer.Builder().setHeight(dp(8f)).build())
-            .addContent(text(if (on) "tap to turn off" else "tap for ${Caffeine.minutes(this)} min", 13f, 0xFFB0B0B0.toInt()))
+            .addContent(text(if (on) "Tap to turn off" else "Tap for ${Caffeine.minutes(this)} min", 13f, tk.text2.toArgb()))
             .build()
         val tile = TileBuilders.Tile.Builder()
             .setResourcesVersion(RESOURCES)

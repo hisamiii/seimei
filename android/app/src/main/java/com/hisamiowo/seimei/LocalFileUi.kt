@@ -28,7 +28,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -37,6 +37,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -94,17 +95,22 @@ fun LocalInlineImage(path: String, alt: String) {
                 .clickable { vm?.localImageViewer = path },
             contentScale = ContentScale.Fit,
         )
-        failed -> Text(
-            alt.ifBlank { path.substringAfterLast('/') },
-            fontFamily = FontFamily.Monospace,
-            fontSize = 13.sp,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                .clickable { vm?.openLocalFile("file://$path") }
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        )
+        failed -> Box(
+            Modifier
+                .heightIn(min = 48.dp)
+                .clickable { vm?.openLocalFile("file://$path") },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text(
+                alt.ifBlank { path.substringAfterLast('/') },
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        }
         else -> Box(
             Modifier
                 .size(120.dp, 80.dp)
@@ -112,7 +118,7 @@ fun LocalInlineImage(path: String, alt: String) {
                 .background(MaterialTheme.colorScheme.surfaceContainerLowest),
             contentAlignment = Alignment.Center,
         ) {
-            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            Loader(24.dp, contained = false)
         }
     }
 }
@@ -135,10 +141,13 @@ fun LocalFileSheet(vm: Seimei, preview: Seimei.LocalPreview, onDismiss: () -> Un
         }
     }
 
+    val maxCodeHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.55f).coerceAtLeast(220.dp)
     ModalBottomSheet(
         onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = cs.surfaceContainer,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = { BottomSheetDefaults.DragHandle(color = cs.outline) },
     ) {
         Column(
             Modifier
@@ -172,7 +181,7 @@ fun LocalFileSheet(vm: Seimei, preview: Seimei.LocalPreview, onDismiss: () -> Un
                     state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 460.dp)
+                        .heightIn(max = maxCodeHeight)
                         .nestedScroll(remember { sheetBottomScrollGuard() })
                         .clip(RoundedCornerShape(12.dp))
                         .background(cs.surfaceContainerLowest)
@@ -256,7 +265,7 @@ fun LocalLightbox(vm: Seimei, path: String, close: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             val b = bmp
-            if (b == null) CircularProgressIndicator(color = Color.White)
+            if (b == null) Loader(40.dp, contained = false, color = Color.White)
             else Image(b, null, Modifier.fillMaxSize().graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -269,7 +278,7 @@ fun LocalLightbox(vm: Seimei, path: String, close: () -> Unit) {
                 val saved = key in vm.picturesSaved
                 FilledTonalIconButton({ vm.saveLocalPicture(path) }, enabled = !saving && !saved) {
                     when {
-                        saving -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        saving -> Loader(20.dp, contained = false, color = MaterialTheme.colorScheme.onSecondaryContainer)
                         saved -> Icon(Icons.check, "Saved to Pictures/seimei", Modifier.size(20.dp))
                         else -> Icon(Icons.download, "Save to Pictures", Modifier.size(20.dp))
                     }

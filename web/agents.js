@@ -1,5 +1,5 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
 import { Renderer, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { current as themeNow } from './theme.js';
@@ -386,7 +386,7 @@ function renderAgents() {
     }
   }
   const archCount = archived().length;
-  if (archCount) parts.push(arch.row(`${archCount} shikigami and session${archCount === 1 ? '' : 's'}`));
+  if (archCount) parts.push(arch.row(`${archCount} archived agent${archCount === 1 ? '' : 's'}`));
   if (!parts.length) {
     const empty = el('div', 'empty');
     empty.append(el('b', null, 'No shikigami or sessions yet'));
@@ -496,8 +496,8 @@ function threadHead() {
   const word = draft ? 'New' : x.state === 'work' ? 'Working' : r.shikigami ? 'Shikigami' : 'Idle';
   P.sub.replaceChildren(el('span', x.state, [r.model && humanModel(r.model), word].filter(Boolean).join(', ')));
   syncRing(draft ? null : x.context, () => !draft && P && threadDetails(P.row, threadChanged), draft);
-  P.hand.textContent = 'Send';
-  P.hand.setAttribute('aria-label', `Send to ${brand()}`);
+  P.hand.textContent = `Send to ${brand()}`;
+  P.hand.setAttribute('aria-label', `Send summary to ${brand()}`);
   P.hand.hidden = draft || !!r.shikigami || !P.renderer.target.querySelector('.msg.assistant');
   const news = hooks.seimeiNewsCount?.() || 0;
   P.badge.hidden = !news;
@@ -538,14 +538,23 @@ async function handoff() {
   if (!P) return;
   if (P.kind === 'thread') return sendSheet(P.row);
   const { kind, id, row } = P;
+  const isWorker = kind === 'worker';
+  const ok = await ask({
+    headline: isWorker ? `Take over ${row.name}?` : `Hand off ${row.name}?`,
+    body: isWorker
+      ? `Moves ${row.name} to your terminal. It stops reporting to ${brand()} until handed back.`
+      : `Sends an approval card to Chat to adopt ${row.name} as a shikigami.`,
+    confirm: isWorker ? 'Take over' : 'Hand off',
+  });
+  if (!ok || !P || P.kind !== kind || P.id !== id) return;
   P.hand.disabled = true;
-  const r = await postJSON(kind === 'worker' ? `api/workers/${encodeURIComponent(id)}/release` : `api/sessions/${id}/adopt`, {});
+  const r = await postJSON(isWorker ? `api/workers/${encodeURIComponent(id)}/release` : `api/sessions/${id}/adopt`, {});
   if (P) P.hand.disabled = false;
   if (!r.ok) return snack(r.error);
-  if (kind === 'worker') {
-    snack(`${row.name} is yours, on the server`);
+  if (isWorker) {
+    snack(`Moved ${row.name} to your terminal.`);
     history.back();
-  } else snack('Allow it in Chat to hand it off');
+  } else snack('Approve the handoff card in Chat.');
 }
 
 // The question card at the end of the timeline: options to tap when the server can be reached.
@@ -616,7 +625,7 @@ export async function postJSON(path, body) {
   const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
   if (r?.status === 401) toLogin();
   const j = await r?.json().catch(() => null);
-  return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `The server said no (${r.status})` : "The server didn't answer") };
+  return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
 }
 
 function note(text, cls = 'error') {
@@ -823,7 +832,7 @@ async function submit(e) {
   files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   if (P !== p) return;
   // The session held a relayed message for the user's OK: say where to give it.
-  note(r.held ? r.note || 'It waits for your OK in the session.' : null, 'held');
+  note(r.held ? r.note || 'Waiting for confirmation in session.' : null, 'held');
   // The draft is a thread now: its log so far, and the stream's events for it from here.
   if (r.thread && !P.id) {
     P.id = r.thread.id;
@@ -836,7 +845,7 @@ async function submit(e) {
     if (!S.online) refreshPage();
     else if (sent) setTimeout(() => { if (P === p && P.pending.includes(sent)) refreshPage(); }, 800);
   }
-  if (r.via === 'seimei') snack(r.held ? 'Held until you allow it in its terminal' : 'In its inbox');
+  if (r.via === 'seimei') snack(r.held ? 'Waiting for confirmation in terminal' : 'Queued in inbox');
   composerState();
   stick(true);
   if (P.kind === 'session') poll(true);
@@ -1145,7 +1154,7 @@ function details() {
   const models = harnessModels(r);
   const efforts = harnessEfforts(r);
   const effort = r.effort || r.effort_now;
-  const effortText = r.effort_next ? `${humanEffort(effort)} -> ${humanEffort(r.effort_next)} next turn`
+  const effortText = r.effort_next ? `${humanEffort(effort)} → ${humanEffort(r.effort_next)} (next turn)`
     : effort ? `${humanEffort(effort)}${r.effort || P.kind !== 'worker' ? '' : ' (default)'}` : 'Default';
   if (tunable) {
     const tunes = el('div', 'tunes m3x-seg');
@@ -1221,13 +1230,13 @@ function details() {
   }
   if (actions.childElementCount) body.push(actions);
   if (P.kind === 'worker' && r.task) body.push(taskRow(r.task, r.now));
-  if (P.kind === 'session') body.push(el('p', 'usage-note', r.via === 'seimei' ? `${brand()} writes messages to its agent inbox: this terminal can't be typed into` : r.via === 'job' ? 'Messages go to its background job as your replies, as in the agent view' : r.reach || 'Typed into its terminal on the server'));
+  if (P.kind === 'session') body.push(el('p', 'usage-note', r.via === 'seimei' ? `Relayed via ${brand()} (terminal is read-only).` : r.via === 'job' ? 'Messages go to its background job as your replies, as in the agent view' : r.reach || 'Typed into its terminal on the server'));
   sheet.body.replaceChildren(...body);
   showSheet('details');
 }
 
 const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z';
-const MODE_LABEL = { plan: 'Plan', default: 'Default', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: "Only what's allowed", bypassPermissions: 'Bypass' };
+const MODE_LABEL = { plan: 'Plan first', default: 'Ask first', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: 'Allowed only', bypassPermissions: 'Bypass' };
 const MODE_NOTE = { plan: 'Propose a plan first', default: 'Ask before edits and commands', acceptEdits: 'Commands still ask', auto: 'Agent decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
 
 // One sheet for effort, model and permissions: only the user changes these here (seimei's tune tool does effort and model).
@@ -1315,7 +1324,7 @@ function laptopButton(w) {
     // A running worker gets stopped first, so ask for a second tap.
     if (ACTIVE.has(cur.state) && !armed) {
       armed = true;
-      label.textContent = 'Stop it and open in a terminal';
+      label.textContent = 'Stop and open in terminal';
       return;
     }
     b.disabled = true;
@@ -1501,7 +1510,7 @@ export async function openPage(kind, id) {
     if (r) r.reset = true;
   }
   if (kept && P !== p) return;
-  if (!r && kept && gone) return note('Gone from the server: this is the last copy');
+  if (!r && kept && gone) return note('Removed from server. Showing cached copy.');
   if (!r) {
     // The copy, or the page being drawn again, keeps polling; the stream's reconnect refreshes a worker's page.
     if (kind === 'session' && P?.kind === kind && P.id === id && !document.hidden) pollTimer = setTimeout(poll, POLL_BUSY_MS);
@@ -1554,7 +1563,10 @@ function shown(reopen) {
   sp.hidden = false;
   document.body.classList.add('spage-open');
   syncAgentsTimer();
-  if (!reopen && !history.state?.spage) history.pushState({ spage: true }, '');
+  const pageHash = P?.id ? (P.kind === 'thread' ? `#thread=${encodeURIComponent(P.id)}` : `#${P.kind}/${encodeURIComponent(P.id)}`) : '';
+  if (!reopen && !history.state?.spage) history.pushState({ spage: true }, '', pageHash || location.href);
+  else if (pageHash && location.hash !== pageHash) history.replaceState(history.state, '', pageHash);
+  hooks.chrome();
   requestAnimationFrame(() => stick(true));
 }
 
@@ -1592,6 +1604,7 @@ export function openDraft(quote = null) {
   requestAnimationFrame(() => P?.input.focus());
 }
 export const pageOpen = () => P !== null;
+export const activePage = () => (P ? { kind: P.kind, id: P.id } : null);
 
 export function closePage() {
   openGen++;
@@ -1608,6 +1621,7 @@ export function closePage() {
   }
   P?.grow?.disconnect();
   P = null;
+  hooks.chrome();
   syncLiveTick();
   const done = () => {
     closing = null;

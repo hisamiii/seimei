@@ -308,7 +308,7 @@ fn rows(s: &Server, own: &Own) -> Vec<Live> {
             name: title.map_or_else(|| format!("dsh {}", chars(sid.trim_start_matches("session-"), 8)), String::from),
             pid: key(sid),
             session_id: sid.clone(),
-            status: fault.as_ref().map_or_else(|| status(&state, &recent), |e| format!("unreadable: {e}")),
+            status: fault.as_ref().map_or_else(|| status(&state, &recent), |_| "Unavailable".into()),
             since: ended.filter(|_| idle).map_or(active, |t| t / 1000.0),
             active,
             cwd: item["cwd"].as_str().map_or_else(|| as_text(&values["workingDirectory"]), String::from),
@@ -455,7 +455,7 @@ pub fn send(row: &Live, text: &str) -> Result<String, String> {
     call(&s, "session/prompt", json!({"request": req}))?;
     let pending = state["pendingInput"].as_array().is_some_and(|p| !p.is_empty());
     Ok(match (mode, pending) {
-        (_, true) => "queued: it waits for the user in dsh web, and takes the message once that is answered".into(),
+        (_, true) => "Queued until you answer the prompt in dsh web.".into(),
         ("steer", _) => "into its running turn, at its next step".into(),
         _ => "as a new turn".into(),
     })

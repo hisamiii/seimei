@@ -3,5 +3,5 @@
     <style name="Seimei" parent="android:Theme.DeviceDefault">
         <item name="android:windowBackground">@color/surface</item>
     </style>
-    <color name="surface">#1E1E2E</color>
+    <color name="surface">#000000</color>
 </resources>

@@ -1708,7 +1708,7 @@ impl Turns {
             Ev::Own(what) => self.own = Some(what),
             Ev::Compacted => {
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
-                self.events.add(json!({"type": "system", "text": "Older context was compacted"}));
+                self.events.add(json!({"type": "system", "text": "Context compacted."}));
             }
             Ev::Usage(session, usage) => {
                 let (u, key) = (self.d.usage.clone(), self.d.harness_key());

@@ -41,10 +41,10 @@ function show(tab) {
   for (const t of TABS) pages[t].hidden = t !== tab;
   document.body.dataset.tab = tab;
   // Top level: the new destination fades in; no slide between nav destinations
-  if (was && was !== tab && !reduced()) pages[tab].animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: 'cubic-bezier(.2, 0, 0, 1)' });
+  if (was && was !== tab && !reduced()) pages[tab].animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: 'linear(0, .241, .548, .757, .876, .938, .97, .986, .993, .997, 1)' });
   if (tab === 'chat') {
     // Back at the bottom only if the reader was following when they left
-    if (was !== 'chat' && following()) requestAnimationFrame(toBottom);
+    if (was !== 'chat' && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
     if (S.lane === 't') showLane('t');
     else if (S.lane === 'k') ensureTasks();
   } else SHOW[tab]?.();
@@ -115,6 +115,25 @@ nav.chatEvent = (lane, id) => {
 hooks.home = () => (pageOpen() ? thenGo(() => go('chat')) : go('chat'));
 $('new-thread').addEventListener('click', () => openDraft());
 
+function openFromHash(hash) {
+  const th = hash.match(/^#thread=(.+)$/)?.[1];
+  if (th) {
+    openThread(decodeURIComponent(th));
+    return true;
+  }
+  const wk = hash.match(/^#worker\/(.+)$/)?.[1];
+  if (wk) {
+    openPage('worker', decodeURIComponent(wk));
+    return true;
+  }
+  const ss = hash.match(/^#session\/(.+)$/)?.[1];
+  if (ss) {
+    openPage('session', decodeURIComponent(ss));
+    return true;
+  }
+  return false;
+}
+
 window.addEventListener('popstate', () => {
   const run = afterPop;
   afterPop = null;
@@ -126,13 +145,15 @@ window.addEventListener('popstate', () => {
   // Closing a sheet over the page goes back to the page's own entry: the page stays.
   else if (pageOpen() && !history.state?.spage) {
     closePage();
-    const tab = location.hash.slice(1) || 'chat';
-    if (TABS.includes(tab) && tab !== S.tab) show(tab);
+    if (!openFromHash(location.hash)) {
+      const tab = location.hash.slice(1) || 'chat';
+      if (TABS.includes(tab) && tab !== S.tab) show(tab);
+    }
   } else if (pageOpen()) {}
   else if (archOpen() && !history.state?.arch) closeArch();
   else if (tasksArchOpen() && !history.state?.tarch) closeTasksArch();
   else if (threadsArchOpen() && !history.state?.tarchive) closeThreadsArch();
-  else show(location.hash.slice(1) || 'chat');
+  else if (!openFromHash(location.hash)) show(location.hash.slice(1) || 'chat');
   chrome();
   run?.();
 });
@@ -164,10 +185,10 @@ function chrome() {
   }
   if (chatInView()) S.unread = 0;
   $('title').textContent = titleFor(S.tab);
-  // Show the active harness on the chat tab whenever the server reports one.
-  const harness = (S.session.harness || '').replace(/^acp:/, '').trim();
-  $('harness').hidden = S.tab !== 'chat' || !harness;
-  $('harness').textContent = harness ? `on ${harness}` : '';
+  // Keep internal harness slugs out of the main header.
+  $('harness').hidden = true;
+  $('harness').textContent = '';
+  $('talk').hidden = !(S.voice && !S.onCall && S.tab === 'chat');
   $('status').dataset.s = s;
   $('status-text').textContent = text;
   // Idle and working go without saying in the chat (its working line shows a turn); only problems and asks show.
@@ -181,7 +202,7 @@ function chrome() {
   badge.hidden = !newsCount;
   badge.textContent = newsCount > 99 ? '99+' : String(newsCount);
   badge.classList.toggle('attn', asks > 0);
-  $('drawer-btn').setAttribute('aria-label', newsCount ? `Open the menu, ${newsCount} new` : 'Open the menu');
+  $('drawer-btn').setAttribute('aria-label', newsCount ? `Open menu, ${newsCount} new` : 'Open menu');
   renderDrawer();
 }
 hooks.chrome = chrome;
@@ -502,11 +523,11 @@ async function start() {
     if (r.threads) setThreads(r.threads);
   }
   autosize();
-  // A thread's notification opens its page (sw.js).
-  const thread = location.hash.match(/^#thread=(.+)$/)?.[1];
-  if (thread) history.replaceState(null, '', location.pathname);
-  if (!kept?.length || thread) show(thread ? 'chat' : location.hash.slice(1) || 'chat');
-  if (thread) openThread(decodeURIComponent(thread));
+  // Deep links (#thread=, #worker/, #session/) open their page cleanly.
+  const hash = location.hash;
+  const isDeep = /^#(thread=|worker\/|session\/)/.test(hash);
+  if (!kept?.length || isDeep) show(isDeep ? 'chat' : hash.slice(1) || 'chat');
+  if (isDeep) openFromHash(hash);
   render();
   ready = true;
   connect();

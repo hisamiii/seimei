@@ -367,10 +367,10 @@ impl Browser {
         }
         let title = if truthy(&t["title"]) { as_text(&t["title"]) } else { as_text(&t["url"]) };
         let card = json!({
-            "action": "desktop",
+            "action": "browser",
             "target": format!("{doing} in your tab \"{title}\""),
-            "detail": format!("{}\nseimei can click, type and submit in this tab until it leaves {site}. \
-                               Passwords, card numbers and files stay yours to fill.", as_text(&t["url"])),
+            "detail": format!("{}\nAllows clicking, typing, and submitting in this tab until it leaves {site}. \
+                               Passwords, payment fields, and file inputs are never filled automatically.", as_text(&t["url"])),
         });
         match session.card(card).await {
             Ok(o) if o == "approved" => {
@@ -395,7 +395,7 @@ impl Browser {
         if ["fill", "select", "press"].contains(&action.as_str()) && a["text"].is_null() {
             return Err(format!("{action} needs text"));
         }
-        if let Some(no) = self.may_act(tab, "act", session).await? {
+        if let Some(no) = self.may_act(tab, "interact", session).await? {
             return Ok(no);
         }
         let mut args = json!({"tab": tab, "action": action});
@@ -538,7 +538,7 @@ impl Browser {
                     format!("{title}\n{}", as_text(&t["url"]))
                 })
                 .collect();
-            let card = json!({"action": "desktop", "target": target, "detail": detail.join("\n")});
+            let card = json!({"action": "browser", "target": target, "detail": detail.join("\n")});
             match session.card(card).await? {
                 o if o == "approved" => {}
                 o => return Ok(text(&format!("The user {o} it; no tabs closed."), true)),
