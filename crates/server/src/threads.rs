@@ -28,7 +28,7 @@ pub async fn list(State(app): Shared) -> Response {
 /// A new thread on the user's first message, from the top bar or from a message in the chat (quote: its event id).
 pub async fn start(State(app): Shared, bytes: Bytes) -> ApiResult {
     let b = body(&bytes)?;
-    let (said, shown, files) = said(&app, &b)?;
+    let (said, shown, files) = said(&app, &b).await?;
     if said.is_empty() {
         return Err(text(StatusCode::BAD_REQUEST, "a thread starts with a message"));
     }
@@ -75,7 +75,7 @@ pub async fn history(
 pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
     let w = thread_of(&app, &id)?;
     let b = body(&bytes)?;
-    let (said, shown, files) = said(&app, &b)?;
+    let (said, shown, files) = said(&app, &b).await?;
     if said.is_empty() {
         return Err(text(StatusCode::BAD_REQUEST, "400: Bad Request"));
     }

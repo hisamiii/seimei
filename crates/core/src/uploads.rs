@@ -192,6 +192,47 @@ impl Uploads {
         let size = std::fs::metadata(&p).ok()?.len();
         Some(json!({"id": id, "name": name, "size": size, "kind": kind(&name), "path": p.to_string_lossy()}))
     }
+
+    /// Pre-converts an uploaded animated GIF into a sibling `video/` folder; static files are left untouched.
+    pub fn prepare_media(&self, id: &str) -> Option<PathBuf> {
+        let src = self.path(id)?;
+        if !crate::files::is_animated_gif_file(&src) {
+            return None;
+        }
+        let out = video_out_path(&src)?;
+        crate::files::gif_to_mp4(&src, &out).ok()
+    }
+
+    /// Upload metadata enriched with a converted MP4 path when the file is an animated GIF.
+    pub fn model_info(&self, id: &str) -> Option<Value> {
+        self.model_info_with(id, "ffmpeg")
+    }
+
+    pub fn model_info_with(&self, id: &str, bin: &str) -> Option<Value> {
+        let mut info = self.info(id)?;
+        let src = self.path(id)?;
+        if !crate::files::is_animated_gif_file(&src) {
+            return Some(info);
+        }
+        let Some(out) = video_out_path(&src) else { return Some(info) };
+        if let Ok(mp4) = crate::files::gif_to_mp4_with(bin, &src, &out, std::time::Duration::from_secs(15))
+            && let Ok(meta) = std::fs::metadata(&mp4)
+        {
+            info["model_path"] = json!(mp4.to_string_lossy());
+            info["model_size"] = json!(meta.len());
+            info["model_kind"] = json!("video");
+            let name = info["name"].as_str().unwrap_or("");
+            info["model_note"] = json!(format!("converted from animated GIF {name}"));
+        }
+        Some(info)
+    }
+}
+
+/// Destination for a converted MP4 inside `<uploads>/<id>/video/`, keeping `Uploads::path` unambiguous.
+fn video_out_path(src: &Path) -> Option<PathBuf> {
+    let parent = src.parent()?;
+    let stem = src.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("video");
+    Some(parent.join("video").join(format!("{stem}.mp4")))
 }
 
 #[cfg(test)]
@@ -243,5 +284,52 @@ mod tests {
         assert_eq!(u.prune(Some(now() + 32.0 * 86400.0)), 1);
         assert!(u.path("../x").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn animated_gif_upload_prepares_mp4_and_preserves_static_files() {
+        let dir = std::env::temp_dir().join(format!("seimei-uploads-gif-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = Uploads::new(&dir);
+
+        // Static 1-frame GIF is never converted.
+        let single = crate::files::tests::make_test_gif(1, 16, 16);
+        let mut inc = u.receive("still.gif").unwrap();
+        inc.write(&single).unwrap();
+        let still_id = inc.finish();
+        let still_info = u.model_info(&still_id).unwrap();
+        assert!(still_info.get("model_path").is_none());
+        assert_eq!(still_info["kind"], "image");
+
+        // Animated GIF falls back cleanly when ffmpeg is missing.
+        let anim = crate::files::tests::make_test_gif(2, 17, 15);
+        let mut inc = u.receive("dance.gif").unwrap();
+        inc.write(&anim).unwrap();
+        let anim_id = inc.finish();
+        let fallback = u.model_info_with(&anim_id, "seimei-nonexistent-ffmpeg-bin").unwrap();
+        assert!(fallback.get("model_path").is_none());
+        assert!(fallback["path"].as_str().unwrap().ends_with("dance.gif"));
+
+        // With ffmpeg present, animated GIF gets a cached MP4 while the original GIF remains downloadable.
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+        {
+            let info = u.model_info(&anim_id).unwrap();
+            assert_eq!(info["name"], "dance.gif");
+            assert_eq!(info["kind"], "image");
+            assert_eq!(info["model_kind"], "video");
+            let mp4 = PathBuf::from(info["model_path"].as_str().unwrap());
+            assert!(mp4.is_file() && mp4.extension().and_then(|e| e.to_str()) == Some("mp4"));
+            // Original upload path stays unambiguous for downloads.
+            assert!(u.path(&anim_id).unwrap().ends_with("dance.gif"));
+        }
+
+        assert_eq!(u.prune(Some(now() + 32.0 * 86400.0)), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

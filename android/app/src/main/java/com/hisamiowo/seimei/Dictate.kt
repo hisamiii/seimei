@@ -2,12 +2,19 @@ package com.hisamiowo.seimei
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -45,6 +52,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.OutputTransformation
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,13 +76,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.OffsetMapping
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.input.TransformedText
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -80,49 +87,60 @@ import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
-/** Highlights [range] (the text just dictated) in the primary container color. */
-private class Tint(val range: TextRange?, val color: Color) : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText {
-        val r = range ?: return TransformedText(text, OffsetMapping.Identity)
-        val start = r.start.coerceIn(0, text.length)
-        val end = r.end.coerceIn(start, text.length)
-        val b = AnnotatedString.Builder(text)
-        b.addStyle(SpanStyle(background = color), start, end)
-        return TransformedText(b.toAnnotatedString(), OffsetMapping.Identity)
-    }
-
-    override fun equals(other: Any?) = other is Tint && other.range == range && other.color == color
-    override fun hashCode() = range.hashCode() * 31 + color.hashCode()
-}
-
 /**
  * The composer's text field: [text] and [onChange], plus [target]'s dictated text inserted at the cursor and tinted for 2 s.
+ * When [onReceiveContent] is set, accepts keyboard GIFs, stickers and pasted images via Compose's contentReceiver.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DraftField(
     text: String, onChange: (String) -> Unit, hint: String, target: String, d: Dictation, modifier: Modifier,
     maxLines: Int, enabled: Boolean = true, focus: FocusRequester? = null,
+    onReceiveContent: ((List<Uri>, String?, Any?) -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val x = LocalTokens.current
-    var local by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
-    // A draft changed from outside (sent, shared in, a reply) puts the cursor at its end.
-    val value = if (local.text == text) local else TextFieldValue(text, TextRange(text.length))
+    val state = rememberTextFieldState(text)
+    var lastSynced by remember { mutableStateOf(text) }
     var tint by remember { mutableStateOf<TextRange?>(null) }
+    val currentOnChange by rememberUpdatedState(onChange)
+    val currentOnReceive by rememberUpdatedState(onReceiveContent)
+    // A draft changed from outside (sent, shared in, a reply) puts the cursor at its end.
+    LaunchedEffect(text) {
+        if (state.text.toString() != text) {
+            lastSynced = text
+            state.setTextAndPlaceCursorAtEnd(text)
+        }
+    }
+    LaunchedEffect(state) {
+        snapshotFlow { state.text.toString() }.collect { next ->
+            if (next != lastSynced) {
+                lastSynced = next
+                tint = null
+                currentOnChange(next)
+            }
+        }
+    }
     LaunchedEffect(d.results.size, d.target) {
         if (d.target != target || d.results.isEmpty()) return@LaunchedEffect
         // Phrases that came in together go in as one run, in their order.
         val t = d.results.joinToString(" ")
         d.results.clear()
-        val at = value.selection.max.coerceIn(0, value.text.length)
-        val before = value.text.substring(0, at)
-        val after = value.text.substring(at)
+        val cur = state.text.toString()
+        val at = state.selection.max.coerceIn(0, cur.length)
+        val before = cur.substring(0, at)
+        val after = cur.substring(at)
         val lead = if (before.isNotEmpty() && !before.last().isWhitespace()) " " else ""
         val trail = if (after.isNotEmpty() && !after.first().isWhitespace()) " " else ""
-        val next = before + lead + t + trail + after
+        val inserted = lead + t + trail
         val end = at + lead.length + t.length
-        local = TextFieldValue(next, TextRange(end))
-        onChange(next)
+        state.edit {
+            replace(at, at, inserted)
+            selection = TextRange(end)
+        }
+        val next = state.text.toString()
+        lastSynced = next
+        currentOnChange(next)
         tint = TextRange(at + lead.length, end)
     }
     LaunchedEffect(tint) {
@@ -131,25 +149,51 @@ fun DraftField(
             tint = null
         }
     }
-    BasicTextField(
-        value = value,
-        onValueChange = {
-            local = it
-            if (it.text != text) {
-                tint = null
-                onChange(it.text)
+    val tintColor = cs.primary.copy(alpha = .22f)
+    val output = remember(tint, tintColor) {
+        val r = tint
+        if (r == null) null
+        else OutputTransformation {
+            val start = r.start.coerceIn(0, length)
+            val end = r.end.coerceIn(start, length)
+            if (end > start) addStyle(SpanStyle(background = tintColor), start, end)
+        }
+    }
+    val receiver = remember {
+        ReceiveContentListener { content ->
+            val handler = currentOnReceive ?: return@ReceiveContentListener content
+            val desc = content.clipMetadata.clipDescription
+            val hasImage = content.hasMediaType(MediaType.Image) ||
+                (0 until desc.mimeTypeCount).any { desc.getMimeType(it).startsWith("image/") }
+            if (!hasImage) return@ReceiveContentListener content
+            val mime = (0 until desc.mimeTypeCount).map { desc.getMimeType(it) }
+                .firstOrNull { it.startsWith("image/") && it != "image/*" }
+            val uris = mutableListOf<Uri>()
+            val remaining = content.consume { item ->
+                val uri = item.uri
+                if (uri != null) {
+                    uris += uri
+                    true
+                } else false
             }
-        },
+            if (uris.isNotEmpty()) handler(uris, mime, content.platformTransferableContent)
+            remaining
+        }
+    }
+    BasicTextField(
+        state = state,
         enabled = enabled,
-        maxLines = maxLines,
+        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = maxLines),
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = x.text),
         cursorBrush = SolidColor(cs.primary),
-        visualTransformation = Tint(tint, cs.primary.copy(alpha = .22f)),
+        outputTransformation = output,
         modifier = modifier.preferredFrameRate(FrameRateCategory.Normal).graphicsLayer()
-            .then(if (focus != null) Modifier.focusRequester(focus) else Modifier).semantics { contentDescription = hint },
-        decorationBox = { field ->
+            .then(if (focus != null) Modifier.focusRequester(focus) else Modifier)
+            .then(if (onReceiveContent != null) Modifier.contentReceiver(receiver) else Modifier)
+            .semantics { contentDescription = hint },
+        decorator = { field ->
             Box {
-                if (text.isEmpty()) Text(hint, style = MaterialTheme.typography.bodyLarge, color = x.text3, maxLines = 1)
+                if (state.text.isEmpty()) Text(hint, style = MaterialTheme.typography.bodyLarge, color = x.text3, maxLines = 1)
                 field()
             }
         },

@@ -665,7 +665,7 @@ function addFiles(list) {
       note(`${f.name} is larger than 50 MB.`);
       continue;
     }
-    const a = { name: f.name || 'file', id: null, url: f.type.startsWith('image/') ? URL.createObjectURL(f) : null };
+    const a = { name: f.name || 'file', id: null, url: (f.type.startsWith('image/') || /\.gif$/i.test(f.name || '')) ? URL.createObjectURL(f) : null };
     a.upload = fetch(`api/upload?name=${encodeURIComponent(a.name)}`, {
       method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f,
     }).then(async (r) => {

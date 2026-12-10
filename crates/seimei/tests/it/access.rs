@@ -263,6 +263,69 @@ fn an_upload_is_stored_and_served() {
     assert_eq!((back.status, back.body.len()), (200, 300_000));
 }
 
+/// An animated GIF keeps its original bytes for chat/downloads and pre-converts an MP4 copy for the model.
+#[test]
+fn animated_gif_upload_and_send_keep_original_and_prepare_mp4() {
+    let srv = start("gif");
+    let p = srv.port;
+    let cookie = login(p);
+    let origin = format!("Origin: http://localhost:{p}");
+    let h = [cookie.as_str(), origin.as_str(), "Content-Type: application/octet-stream"];
+
+    // Minimal valid 2-frame 1x1 GIF89a.
+    let anim_gif: Vec<u8> = vec![
+        b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x80, 0, 0, 0xff, 0, 0, 0, 0, 0xff,
+        0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
+        0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x4c, 0x01, 0x00,
+        0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
+        0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x44, 0x01, 0x00,
+        0x3b,
+    ];
+    let has_ffmpeg = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok();
+
+    // 1. Upload path: original GIF comes back verbatim on download, and video/clip.mp4 is created.
+    let r = call(p, "POST", "/api/upload?name=clip.gif", &h, &anim_gif);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let up: Value = serde_json::from_str(&r.body).unwrap();
+    let uid = up["id"].as_str().unwrap();
+    assert_eq!(up["name"].as_str(), Some("clip.gif"));
+    let back = call(p, "GET", &format!("/api/uploads/{uid}"), &[cookie.as_str()], b"");
+    assert_eq!(back.status, 200);
+    assert!(back.body.starts_with("GIF89a"));
+    let stored = srv.home.join(format!("data/seimei/dev/uploads/{uid}/clip.gif"));
+    assert_eq!(std::fs::read(&stored).unwrap(), anim_gif);
+    if has_ffmpeg {
+        let mp4 = srv.home.join(format!("data/seimei/dev/uploads/{uid}/video/clip.mp4"));
+        assert!(mp4.is_file(), "expected pre-converted MP4 at {}", mp4.display());
+    }
+
+    // 2. Photo send path: original GIF is kept in files/ and served as thumb, and files/video/<stem>.mp4 is created.
+    let b64 = seimei_core::util::b64(&anim_gif);
+    let body = serde_json::json!({"text": "", "images": [{"data": b64}]}).to_string();
+    let r = post_json(p, "/api/send", &[cookie.as_str()], &body);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let files_dir = srv.home.join("data/seimei/dev/files");
+    let gif_name = std::fs::read_dir(&files_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.ends_with(".gif"))
+        .expect("saved animated gif");
+    let thumb = call(p, "GET", &format!("/api/files/{gif_name}?w=thumb"), &[cookie.as_str()], b"");
+    assert_eq!(thumb.status, 200);
+    assert!(thumb.body.as_bytes().starts_with(b"GIF89a"));
+    if has_ffmpeg {
+        let stem = gif_name.strip_suffix(".gif").unwrap();
+        let mp4 = files_dir.join(format!("video/{stem}.mp4"));
+        assert!(mp4.is_file(), "expected converted MP4 at {}", mp4.display());
+    }
+}
+
 /// `/api/local` serves host text previews, images, and downloads behind auth while blocking `[approvals] deny_paths`.
 #[test]
 fn local_file_preview_and_deny_paths() {

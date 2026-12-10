@@ -300,6 +300,104 @@ mod tests {
         assert!(events.after(0).iter().any(|e| e["type"] == "system" && e["text"] == "Stopped"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn post_hides_converted_photo_gif_chip_and_delivers_model_path() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("seimei-disp-gif-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: Arc::new(crate::cost::Cost::new(&dir)),
+            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            push,
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
+        let mut rx = d.rx.lock().unwrap().take().unwrap();
+
+        // Photo-path animated GIF: shown in ev["images"], converted MP4 hidden from ev["files"] but passed to model.
+        let hidden_mp4 = json!({
+            "hidden": true,
+            "path": "/tmp/files/video/abc.mp4",
+            "size": 2048,
+            "kind": "video",
+            "model_note": "converted from animated GIF",
+        });
+        d.send("", &["abc.gif".into()], vec![], &[hidden_mp4], None, None);
+        let evs = events.after(0);
+        assert_eq!(evs[0]["images"], json!(["abc.gif"]));
+        assert!(evs[0].get("files").is_none());
+        match rx.recv().await.unwrap() {
+            super::Cmd::Deliver { text, images, .. } => {
+                assert!(images.is_empty());
+                assert!(text.contains("/tmp/files/video/abc.mp4"), "{text}");
+                assert!(text.contains("converted from animated GIF"), "{text}");
+            }
+            _ => panic!("expected Deliver"),
+        }
+
+        // Upload-path animated GIF: original GIF chip stays in ev["files"], model gets model_path.
+        let upload_gif = json!({
+            "id": "0123456789abcdef0123456789abcdef",
+            "name": "cat.gif",
+            "size": 4096,
+            "kind": "image",
+            "path": "/tmp/uploads/id/cat.gif",
+            "model_path": "/tmp/uploads/id/video/cat.mp4",
+            "model_size": 1024,
+            "model_kind": "video",
+            "model_note": "converted from animated GIF cat.gif",
+        });
+        d.send("watch this", &[], vec![], &[upload_gif], None, None);
+        let evs = events.after(1);
+        assert_eq!(evs[0]["files"][0]["name"], "cat.gif");
+        assert_eq!(evs[0]["files"][0]["kind"], "image");
+        match rx.recv().await.unwrap() {
+            super::Cmd::Deliver { text, .. } => {
+                assert!(text.contains("/tmp/uploads/id/video/cat.mp4"), "{text}");
+                assert!(text.contains("converted from animated GIF cat.gif"), "{text}");
+            }
+            _ => panic!("expected Deliver"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Lowercase, one space between words.
@@ -749,9 +847,12 @@ impl Dispatcher {
         if !files.is_empty() {
             let shown: Vec<Value> = files
                 .iter()
+                .filter(|f| !f["hidden"].as_bool().unwrap_or(false))
                 .map(|f| json!({"id": f["id"], "name": f["name"], "size": f["size"], "kind": f["kind"]}))
                 .collect();
-            ev["files"] = json!(shown);
+            if !shown.is_empty() {
+                ev["files"] = json!(shown);
+            }
         }
         let ev = self.events.add(ev);
         let mut text = match voice {
@@ -775,12 +876,14 @@ impl Dispatcher {
             let lines: Vec<String> = files
                 .iter()
                 .map(|f| {
-                    format!(
-                        "- {} ({}, {})",
-                        f["path"].as_str().unwrap_or(""),
-                        human(f["size"].as_u64().unwrap_or(0)),
-                        f["kind"].as_str().unwrap_or("")
-                    )
+                    let path = f["model_path"].as_str().or_else(|| f["path"].as_str()).unwrap_or("");
+                    let size = f["model_size"].as_u64().or_else(|| f["size"].as_u64()).unwrap_or(0);
+                    let kind = f["model_kind"].as_str().or_else(|| f["kind"].as_str()).unwrap_or("");
+                    if let Some(note) = f["model_note"].as_str().filter(|s| !s.is_empty()) {
+                        format!("- {path} ({}, {kind}, {note})", human(size))
+                    } else {
+                        format!("- {path} ({}, {kind})", human(size))
+                    }
                 })
                 .collect();
             text += &lines.join("\n");

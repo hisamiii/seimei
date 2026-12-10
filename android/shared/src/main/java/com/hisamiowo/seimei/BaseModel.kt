@@ -93,10 +93,13 @@ fun errorOf(e: IOException): String = (e as? HttpError)?.let {
 }.orEmpty().ifEmpty { if (e is HttpError) "The server said no (${e.code})" else "The server didn't answer" }
 
 sealed interface Attachment {
-    class Photo(val data: String, val preview: ImageBitmap) : Attachment
+    class Photo(val data: String, val preview: ImageBitmap, val gif: Boolean = false) : Attachment
 
     /** Any other file: it goes up to the server as soon as it is picked, and the message names it by id. */
-    class Doc(val name: String, val preview: ImageBitmap? = null) : Attachment {
+    class Doc(name: String, preview: ImageBitmap? = null, gif: Boolean = false) : Attachment {
+        var name by mutableStateOf(name)
+        var preview by mutableStateOf(preview)
+        var gif by mutableStateOf(gif)
         var id by mutableStateOf<String?>(null)
         var uploading by mutableStateOf(true)
         var job: Job? = null

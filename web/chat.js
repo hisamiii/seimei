@@ -1859,6 +1859,46 @@ const toBase64 = (blob) => new Promise((resolve, reject) => {
   r.readAsDataURL(blob);
 });
 
+const MAX_MODEL_BYTES = 5 << 20;
+
+// Returns true when bytes are a GIF87a/GIF89a stream with more than one image frame.
+function isAnimatedGif(bytes) {
+  if (bytes.length < 14 || bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46
+      || bytes[3] !== 0x38 || (bytes[4] !== 0x37 && bytes[4] !== 0x39) || bytes[5] !== 0x61) return false;
+  const packed = bytes[10];
+  let i = 13 + ((packed & 0x80) ? 3 * (1 << ((packed & 0x07) + 1)) : 0);
+  let frames = 0;
+  while (i < bytes.length) {
+    const b = bytes[i];
+    if (b === 0x3b) return false;
+    if (b === 0x00) { i++; continue; }
+    if (b === 0x2c) {
+      if (++frames > 1) return true;
+      if (i + 10 > bytes.length) return false;
+      const lp = bytes[i + 9];
+      i += 10 + ((lp & 0x80) ? 3 * (1 << ((lp & 0x07) + 1)) : 0);
+      if (i >= bytes.length) return false;
+      i++; // LZW minimum code size
+      while (i < bytes.length) {
+        const len = bytes[i++];
+        if (len === 0) break;
+        i += len;
+      }
+    } else if (b === 0x21) {
+      if (i + 2 >= bytes.length) return false;
+      i += 2;
+      while (i < bytes.length) {
+        const len = bytes[i++];
+        if (len === 0) break;
+        i += len;
+      }
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
 async function prepare(file) {
   const bmp = await createImageBitmap(file);
   const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
@@ -1880,10 +1920,12 @@ async function prepare(file) {
 
 const MAX_FILE = 50 << 20;
 const PICTURE = /^image\/(jpeg|png|webp|gif)$/;
+const isGifFile = (f) => f.type === 'image/gif' || /\.gif$/i.test(f.name || '');
 
 // Any other file goes up to the server right away; the message then names it by id.
 function uploadFile(f) {
-  const a = { kind: 'file', name: f.name || 'file', size: f.size, id: null };
+  const isImg = f.type.startsWith('image/') || isGifFile(f);
+  const a = { kind: 'file', name: f.name || 'file', size: f.size, id: null, url: isImg ? URL.createObjectURL(f) : null };
   a.upload = fetch(`api/upload?name=${encodeURIComponent(a.name)}`, {
     method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f,
   }).then(async (r) => {
@@ -1892,6 +1934,7 @@ function uploadFile(f) {
     if (!r.ok || !body?.id) throw new Error(body?.error || 'upload failed');
     Object.assign(a, { id: body.id, kind: 'file', fkind: body.kind });
   }).catch((e) => {
+    if (a.url) URL.revokeObjectURL(a.url);
     attachments.splice(attachments.indexOf(a) >>> 0, attachments.includes(a) ? 1 : 0);
     main.add({ type: 'system', level: 'error', text: `Couldn't upload ${a.name}: ${e.message}` });
   }).finally(() => { a.upload = null; renderAttachments(); });
@@ -1903,9 +1946,23 @@ async function addFiles(list) {
     const pics = attachments.filter((a) => a.kind === 'image').length;
     const files = attachments.length - pics;
     try {
-      if (PICTURE.test(f.type) && pics < 6) attachments.push(await prepare(f));
-      else if (f.size > MAX_FILE) main.add({ type: 'system', level: 'error', text: `${f.name} is larger than 50 MB.` });
-      else if (files < 10) attachments.push(uploadFile(f));
+      const gif = isGifFile(f);
+      if (gif && isAnimatedGif(new Uint8Array(await f.arrayBuffer()))) {
+        // Animated GIFs are never flattened through canvas: keep small ones inline and upload larger ones.
+        if (f.size <= MAX_MODEL_BYTES && pics < 6) {
+          attachments.push({ kind: 'image', data: await toBase64(f), url: URL.createObjectURL(f) });
+        } else if (f.size > MAX_FILE) {
+          main.add({ type: 'system', level: 'error', text: `${f.name} is larger than 50 MB.` });
+        } else if (files < 10) {
+          attachments.push(uploadFile(f));
+        }
+      } else if ((PICTURE.test(f.type) || gif) && pics < 6) {
+        attachments.push(await prepare(f));
+      } else if (f.size > MAX_FILE) {
+        main.add({ type: 'system', level: 'error', text: `${f.name} is larger than 50 MB.` });
+      } else if (files < 10) {
+        attachments.push(uploadFile(f));
+      }
     } catch {
       main.add({ type: 'system', level: 'error', text: `Couldn't read ${f.name || 'that file'}` });
     }
@@ -1917,14 +1974,15 @@ function renderAttachments() {
   const box = $('attachments');
   box.replaceChildren();
   attachments.forEach((a, i) => {
-    const item = el('div', `att${a.kind === 'file' ? ' file' : ''}${a.upload ? ' busy' : ''}`);
-    if (a.kind === 'file') {
-      item.append(svg(fileIcon(a.fkind), 20), el('span', 'fname', a.name));
-    } else {
+    const hasImg = !!a.url;
+    const item = el('div', `att${hasImg ? '' : ' file'}${a.upload ? ' busy' : ''}`);
+    if (hasImg) {
       const img = el('img');
       img.src = a.url;
-      img.alt = '';
+      img.alt = a.name || '';
       item.append(img);
+    } else {
+      item.append(svg(fileIcon(a.fkind), 20), el('span', 'fname', a.name));
     }
     const x = el('button', 'remove sl');
     x.type = 'button';
@@ -1950,7 +2008,7 @@ $('file').addEventListener('change', (e) => {
   e.target.value = '';
 });
 input.addEventListener('paste', (e) => {
-  const imgs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+  const imgs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/') || isGifFile(f));
   if (imgs.length) {
     e.preventDefault();
     addFiles(imgs);

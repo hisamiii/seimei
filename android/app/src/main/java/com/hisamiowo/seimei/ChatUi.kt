@@ -536,15 +536,22 @@ fun PendingMsg(p: Pending, vm: Seimei) {
             horizontalAlignment = Alignment.End,
         ) {
             p.reply?.let { AnchorChip(Anchor(anchorText(it.text), "e${it.id}", it.lane), vm, onUser = true) }
-            val photos = p.sending.filterIsInstance<Attachment.Photo>()
-            if (photos.isNotEmpty()) {
+            val thumbs = p.sending.mapNotNull {
+                when (it) {
+                    is Attachment.Photo -> it.preview to it.gif
+                    is Attachment.Doc -> it.preview?.let { pv -> pv to it.gif }
+                }
+            }
+            if (thumbs.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (ph in photos.take(3)) Image(ph.preview, null,
-                        Modifier.size(if (photos.size == 1) 200.dp else 88.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
+                    for ((pv, isGif) in thumbs.take(3)) Box(Modifier.size(if (thumbs.size == 1) 200.dp else 88.dp).clip(RoundedCornerShape(12.dp))) {
+                        Image(pv, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        if (isGif) GifBadge(Modifier.align(Alignment.BottomStart).padding(6.dp))
+                    }
                 }
                 if (p.text.isNotEmpty()) Spacer(Modifier.size(8.dp))
             }
-            for (d in p.sending.filterIsInstance<Attachment.Doc>()) {
+            for (d in p.sending.filterIsInstance<Attachment.Doc>().filter { it.preview == null }) {
                 Text(d.name, fontSize = 13.sp, color = cs.onPrimaryContainer, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.size(6.dp))
             }
@@ -1476,12 +1483,27 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
 // ---------- pictures ----------
 
 @Composable
+fun GifBadge(modifier: Modifier = Modifier) {
+    Text(
+        "GIF",
+        color = Color.White,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = modifier.clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha = .65f))
+            .padding(horizontal = 5.dp, vertical = 1.dp),
+    )
+}
+
+@Composable
 fun Picture(vm: Seimei, name: String, modifier: Modifier, crop: Boolean = false, ratio: Float? = null) {
     val bmp by produceState<ImageBitmap?>(null, name) { value = vm.image(name) }
     val b = bmp
+    val gif = name.endsWith(".gif", ignoreCase = true)
     if (b == null) Box(modifier.then(if (crop) Modifier else Modifier.aspectRatio(ratio ?: (4f / 3))).background(MaterialTheme.colorScheme.surfaceContainerHigh))
-    else Image(b, "Picture, tap to open", modifier.then(if (crop) Modifier else Modifier.aspectRatio(b.width.toFloat() / b.height)),
-        contentScale = if (crop) ContentScale.Crop else ContentScale.Fit)
+    else Box(modifier.then(if (crop) Modifier else Modifier.aspectRatio(b.width.toFloat() / b.height))) {
+        Image(b, "Picture, tap to open", Modifier.fillMaxSize(), contentScale = if (crop) ContentScale.Crop else ContentScale.Fit)
+        if (gif) GifBadge(Modifier.align(Alignment.BottomStart).padding(6.dp))
+    }
 }
 
 /** A picture full screen: the thumbnail at once, the original once loaded; Save puts the original in Pictures/seimei.
@@ -1580,16 +1602,26 @@ fun Composer(vm: Seimei) {
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for (a in vm.attachments) Box(Modifier.clip(RoundedCornerShape(12.dp))) {
                 when (a) {
-                    is Attachment.Photo -> Image(a.preview, null, Modifier.size(64.dp), contentScale = ContentScale.Crop)
-                    is Attachment.Doc -> Row(
-                        Modifier.height(64.dp).widthIn(max = 200.dp).background(cs.surfaceContainerHigh)
-                            .padding(start = 12.dp, end = 30.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (a.uploading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Icon(Icons.doc, null, Modifier.size(20.dp), tint = LocalExtra.current.text2)
-                        Spacer(Modifier.width(8.dp))
-                        Text(a.name, fontSize = 13.sp, color = LocalExtra.current.text2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    is Attachment.Photo -> Box(Modifier.size(64.dp)) {
+                        Image(a.preview, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        if (a.gif) GifBadge(Modifier.align(Alignment.BottomStart).padding(4.dp))
+                    }
+                    is Attachment.Doc -> {
+                        val preview = a.preview
+                        if (preview != null) Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+                            Image(preview, a.name, Modifier.fillMaxSize().alpha(if (a.uploading) .55f else 1f), contentScale = ContentScale.Crop)
+                            if (a.uploading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
+                            if (a.gif) GifBadge(Modifier.align(Alignment.BottomStart).padding(4.dp))
+                        } else Row(
+                            Modifier.height(64.dp).widthIn(max = 200.dp).background(cs.surfaceContainerHigh)
+                                .padding(start = 12.dp, end = 30.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (a.uploading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            else Icon(Icons.doc, null, Modifier.size(20.dp), tint = LocalExtra.current.text2)
+                            Spacer(Modifier.width(8.dp))
+                            Text(a.name, fontSize = 13.sp, color = LocalExtra.current.text2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
                 // A 44dp touch area in the corner around the small visible circle.
@@ -1622,7 +1654,8 @@ fun Composer(vm: Seimei) {
                     }
                 }
                 DraftField(vm.draft, vm::edit, "Message ${vm.brand}", "chat", d,
-                    Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp), maxLines = 7, focus = focus)
+                    Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp),
+                    maxLines = 7, focus = focus, onReceiveContent = vm::attachFromKeyboard)
                 if (vm.asrOn) MicSlot(d, "chat", enabled = true) { vm.asrHint("seimei", vm.draft) }
             }
             Spacer(Modifier.width(8.dp))

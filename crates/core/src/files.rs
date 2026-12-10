@@ -2,8 +2,12 @@
 //! chats show a thumbnail (WebP, THUMB px on the long side) made once and cached, and the full-screen viewer and Save load the original.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::util::{hex, random_bytes};
 
@@ -14,6 +18,8 @@ const THUMB: u32 = 1280;
 /// An original this small is its own thumbnail.
 const THUMB_MIN_BYTES: u64 = 300 << 10;
 const MAX_PIXELS: u64 = 100_000_000;
+const VIDEO_MAX_SIDE: u32 = 1280;
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The real type from the first bytes. Names and claims are never trusted; SVG is never accepted.
 pub fn sniff(data: &[u8]) -> Option<&'static str> {
@@ -48,6 +54,7 @@ fn valid_name(name: &str) -> bool {
 pub struct Files {
     dir: PathBuf,
     thumbs: PathBuf,
+    videos: PathBuf,
     sizes: Mutex<HashMap<String, Option<[u32; 2]>>>,
 }
 
@@ -55,8 +62,9 @@ impl Files {
     pub fn new(state: &Path) -> Files {
         let dir = state.join("files");
         let thumbs = dir.join("thumbs");
+        let videos = dir.join("video");
         let _ = std::fs::create_dir_all(&thumbs);
-        Files { dir, thumbs, sizes: Mutex::new(HashMap::new()) }
+        Files { dir, thumbs, videos, sizes: Mutex::new(HashMap::new()) }
     }
 
     /// Whether the bytes are an image it stores; its media type.
@@ -101,6 +109,14 @@ impl Files {
         let mut sizes = self.sizes.lock().unwrap();
         sizes.clear();
         sizes.shrink_to_fit();
+    }
+
+    /// A cached MP4 copy of an animated GIF so video-capable models can inspect every frame.
+    pub fn video(&self, name: &str) -> Result<PathBuf, String> {
+        let src = self.path(name).ok_or_else(|| "unknown image".to_string())?;
+        let stem = name.split('.').next().unwrap_or("");
+        let out = self.videos.join(format!("{stem}.mp4"));
+        gif_to_mp4(&src, &out)
     }
 
     /// The chat-sized picture: a cached WebP, or the original when it is small already or animated.
@@ -162,19 +178,151 @@ fn make_thumb(src: &Path, out: &Path, is_webp: bool) -> Option<()> {
     Some(())
 }
 
+/// Whether `data` is a GIF with more than one frame.
+pub fn is_animated_gif(data: &[u8]) -> bool {
+    if !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        return false;
+    }
+    let Ok(d) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data)) else { return false };
+    use image::AnimationDecoder;
+    d.into_frames().take(2).filter(Result::is_ok).count() > 1
+}
+
+/// Whether the file at `path` is a GIF with more than one frame, without loading non-GIF files.
+pub fn is_animated_gif_file(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut head = [0u8; 6];
+    if f.read_exact(&mut head).is_err() || (&head != b"GIF87a" && &head != b"GIF89a") {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let Ok(d) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)) else { return false };
+    use image::AnimationDecoder;
+    d.into_frames().take(2).filter(Result::is_ok).count() > 1
+}
+
 /// A GIF with more than one frame, or a WebP with the animation flag.
 fn animated(data: &[u8]) -> bool {
     if data.starts_with(b"GIF8") {
-        let Ok(d) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data)) else { return false };
-        use image::AnimationDecoder;
-        return d.into_frames().take(2).count() > 1;
+        return is_animated_gif(data);
     }
     // VP8X header: the animation bit of its flags byte.
     data.len() > 20 && &data[12..16] == b"VP8X" && data[20] & 0x02 != 0
 }
 
+/// Convert an animated GIF to a lightweight yuv420p MP4 at `out`, reusing a cached copy if present.
+pub fn gif_to_mp4(src: &Path, out: &Path) -> Result<PathBuf, String> {
+    gif_to_mp4_with("ffmpeg", src, out, FFMPEG_TIMEOUT)
+}
+
+/// Convert an animated GIF to MP4 using `bin`, trying H.264 encoders before falling back to MPEG-4.
+pub fn gif_to_mp4_with(bin: &str, src: &Path, out: &Path, timeout: Duration) -> Result<PathBuf, String> {
+    if out.is_file() {
+        return Ok(out.to_path_buf());
+    }
+    if let Some(parent) = out.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| e.to_string())?;
+    }
+    // Even dimensions are required by yuv420p encoders; cap long side to keep uploads small.
+    let vf = format!(
+        "scale=if(gt(iw\\,{VIDEO_MAX_SIDE})\\,{VIDEO_MAX_SIDE}\\,iw):if(gt(ih\\,{VIDEO_MAX_SIDE})\\,{VIDEO_MAX_SIDE}\\,ih):force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    );
+    let codecs: &[&[&str]] = &[
+        &["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"],
+        &["-c:v", "libopenh264"],
+        &["-c:v", "mpeg4", "-q:v", "5"],
+    ];
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::from("ffmpeg conversion failed");
+    for codec in codecs {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("ffmpeg timed out".into());
+        };
+        if rem.is_zero() {
+            return Err("ffmpeg timed out".into());
+        }
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+        let tmp = out.with_file_name(format!("{stem}.tmp.{}.{n}.mp4", std::process::id()));
+        match run_ffmpeg(bin, src, &tmp, &vf, codec, rem) {
+            Ok(()) => {
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                if std::fs::rename(&tmp, out).is_ok() {
+                    return Ok(out.to_path_buf());
+                }
+                let _ = std::fs::remove_file(&tmp);
+                return Err("could not finalize converted video".into());
+            }
+            Err(FfmpegErr::NotFound) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("{bin} not found"));
+            }
+            Err(FfmpegErr::Timeout) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("ffmpeg timed out".into());
+            }
+            Err(FfmpegErr::Failed(e)) => {
+                let _ = std::fs::remove_file(&tmp);
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+enum FfmpegErr {
+    NotFound,
+    Timeout,
+    Failed(String),
+}
+
+fn run_ffmpeg(bin: &str, src: &Path, out: &Path, vf: &str, codec: &[&str], timeout: Duration) -> Result<(), FfmpegErr> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+        .arg(src)
+        .args(["-an", "-vf", vf])
+        .args(codec)
+        .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(FfmpegErr::NotFound),
+        Err(e) => return Err(FfmpegErr::Failed(e.to_string())),
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() && std::fs::metadata(out).map(|m| m.len() > 0).unwrap_or(false) {
+                    return Ok(());
+                }
+                return Err(FfmpegErr::Failed(format!("ffmpeg exited with {status}")));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(FfmpegErr::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(FfmpegErr::Failed(e.to_string()));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -233,6 +381,104 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(crate) fn make_test_gif(frames: usize, w: u32, h: u32) -> Vec<u8> {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        let mut out = vec![];
+        {
+            let mut enc = GifEncoder::new(&mut out);
+            for i in 0..frames {
+                let color = if i % 2 == 0 { Rgba([220, 40, 40, 255]) } else { Rgba([40, 80, 220, 255]) };
+                let img = RgbaImage::from_pixel(w, h, color);
+                enc.encode_frame(Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(100, 1))).unwrap();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn animated_gif_detection_and_static_preservation() {
+        let dir = std::env::temp_dir().join(format!("seimei-gif-detect-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = Files::new(&dir);
+
+        let anim = make_test_gif(2, 17, 15);
+        let single = make_test_gif(1, 17, 15);
+        let mut png = vec![];
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        assert!(is_animated_gif(&anim));
+        assert!(!is_animated_gif(&single));
+        assert!(!is_animated_gif(&png));
+        assert!(!is_animated_gif(b"not a gif"));
+
+        let (anim_name, anim_kind) = f.save(&anim).unwrap();
+        let (single_name, single_kind) = f.save(&single).unwrap();
+        let (png_name, png_kind) = f.save(&png).unwrap();
+        assert_eq!(anim_kind, "image/gif");
+        assert_eq!(single_kind, "image/gif");
+        assert_eq!(png_kind, "image/png");
+
+        assert!(is_animated_gif_file(&f.path(&anim_name).unwrap()));
+        assert!(!is_animated_gif_file(&f.path(&single_name).unwrap()));
+        assert!(!is_animated_gif_file(&f.path(&png_name).unwrap()));
+
+        // Animated GIFs keep their original file as thumbnail, never flattened to WebP.
+        assert_eq!(f.thumb(&anim_name).unwrap(), f.path(&anim_name).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animated_gif_converts_to_mp4_and_falls_back_gracefully() {
+        let dir = std::env::temp_dir().join(format!("seimei-gif-mp4-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = Files::new(&dir);
+
+        // Odd dimensions verify the even-dimension pad filter.
+        let anim = make_test_gif(3, 19, 15);
+        let (name, _) = f.save(&anim).unwrap();
+        let src = f.path(&name).unwrap();
+
+        // Missing or failing ffmpeg returns Err without leaving temp files behind.
+        let miss_out = dir.join("miss/out.mp4");
+        assert!(gif_to_mp4_with("seimei-nonexistent-ffmpeg-bin", &src, &miss_out, Duration::from_secs(2)).is_err());
+        assert!(!miss_out.exists());
+
+        let fail_out = dir.join("fail/out.mp4");
+        assert!(gif_to_mp4_with("/bin/false", &src, &fail_out, Duration::from_secs(2)).is_err());
+        assert!(!fail_out.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join("fail"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // Timeout kills a hung encoder promptly.
+        let slow_bin = dir.join("slow.sh");
+        std::fs::write(&slow_bin, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slow_out = dir.join("slow/out.mp4");
+        let t0 = Instant::now();
+        let err = gif_to_mp4_with(slow_bin.to_str().unwrap(), &src, &slow_out, Duration::from_millis(80)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(!slow_out.exists());
+
+        // Real ffmpeg conversion when installed.
+        if Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
+            let mp4 = f.video(&name).unwrap();
+            let bytes = std::fs::read(&mp4).unwrap();
+            assert!(bytes.len() > 16 && &bytes[4..8] == b"ftyp", "expected MP4 header");
+            assert_eq!(f.video(&name).unwrap(), mp4, "second call uses cached MP4");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

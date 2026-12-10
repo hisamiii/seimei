@@ -705,9 +705,12 @@ fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for (d in pg.files) Box(Modifier.clip(RoundedCornerShape(12.dp))) {
                 val preview = d.preview
-                if (preview != null) Image(preview, d.name, Modifier.size(64.dp).alpha(if (d.uploading) .55f else 1f),
-                    contentScale = ContentScale.Crop)
-                else Row(
+                if (preview != null) Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+                    Image(preview, d.name, Modifier.fillMaxSize().alpha(if (d.uploading) .55f else 1f),
+                        contentScale = ContentScale.Crop)
+                    if (d.uploading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
+                    if (d.gif) GifBadge(Modifier.align(Alignment.BottomStart).padding(4.dp))
+                } else Row(
                     Modifier.height(64.dp).widthIn(max = 200.dp).background(cs.surfaceContainerHigh)
                         .padding(start = 12.dp, end = 30.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -758,7 +761,8 @@ fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
                 }
                 DraftField(pg.draft, { pg.draft = it }, hint, pg.chatKey, d,
                     Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp),
-                    maxLines = 6, enabled = why == null)
+                    maxLines = 6, enabled = why == null,
+                    onReceiveContent = { uris, mime, hold -> vm.pageAttach(uris, mime, hold) })
                 if (vm.asrOn) MicSlot(d, pg.chatKey, enabled = why == null) { vm.asrHint(pg.chatKey, pg.draft) }
             }
             Spacer(Modifier.width(8.dp))

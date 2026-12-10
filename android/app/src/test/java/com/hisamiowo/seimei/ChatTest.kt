@@ -467,4 +467,27 @@ class MarkdownTest {
         assertEquals(emptyList<String>(), harnessEfforts(JSONObject().put("harness", "acp:plain"), parsed.map, parsed.default))
         assertEquals(emptyList<String>(), harnessModels(JSONObject(), parsed.map, parsed.thread))
     }
+
+    @Test fun animatedGifDetectionAndExtHelper() {
+        val header = byteArrayOf(
+            'G'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), '8'.code.toByte(), '9'.code.toByte(), 'a'.code.toByte(),
+            1, 0, 1, 0, 0x00, 0, 0, // 1x1, no GCT
+        )
+        val gce = byteArrayOf(0x21, 0xF9.toByte(), 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00)
+        val frame = byteArrayOf(0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00)
+        val trailer = byteArrayOf(0x3B)
+
+        val single = header + gce + frame + trailer
+        val animated = header + gce + frame + gce + frame + trailer
+
+        assertTrue(Seimei.isGifBytes(single))
+        assertTrue(!Seimei.isAnimatedGif(single))
+        assertTrue(Seimei.isAnimatedGif(animated))
+        assertTrue(!Seimei.isAnimatedGif(byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte())))
+        assertTrue(!Seimei.isAnimatedGif(byteArrayOf()))
+
+        assertEquals("file.gif", Seimei.nameWithExt("file", "image/gif"))
+        assertEquals("clip.gif", Seimei.nameWithExt("clip.gif", "image/gif"))
+        assertEquals("sticker.webp", Seimei.nameWithExt("sticker", "image/webp"))
+    }
 }
