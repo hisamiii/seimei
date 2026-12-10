@@ -423,7 +423,11 @@ impl Voice {
     pub fn reach(&self) -> Reach {
         let mut roots = self.cfg.roots.clone();
         roots.extend(self.cfg.memory.clone().filter(|_| self.on("memory")));
-        let files = if self.on("notes") { vec![self.state.join("notes.md")] } else { vec![] };
+        let files = if self.on("notes") {
+            vec![self.state.join("notes.md"), self.state.join("rules.md"), self.state.join("state.md")]
+        } else {
+            vec![]
+        };
         Reach { roots, files, deny: self.deny(), own: vec![self.state.clone(), crate::util::data_dir()] }
     }
 
@@ -437,7 +441,15 @@ impl Voice {
     }
 
     fn notes(&self) -> String {
-        std::fs::read_to_string(self.state.join("notes.md")).unwrap_or_default()
+        let mut parts = vec![];
+        for name in ["rules.md", "state.md", "notes.md"] {
+            let text = std::fs::read_to_string(self.state.join(name)).unwrap_or_default();
+            let text = text.trim();
+            if !text.is_empty() && !parts.iter().any(|p| p == text) {
+                parts.push(text.to_string());
+            }
+        }
+        parts.join("\n\n")
     }
 
     /// The pack's sources as they are now. Blocking: it reads files and the board.

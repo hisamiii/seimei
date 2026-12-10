@@ -104,6 +104,19 @@
      "quiet": {
       "type": "boolean",
       "description": "when true, its reports and questions do not wake you (its cards and board state still update)"
+     },
+     "ephemeral": {
+      "type": "boolean",
+      "description": "when true, no board item is filed for this shikigami and it never triggers board drift (for one-shot lookups or scouting); its log, peek and watch work as usual"
+     },
+     "timeout_mins": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "optional wall-clock budget in minutes; when reached while still running, seimei sends a wrap-up nudge and stops the shikigami after a 60s grace period"
+     },
+     "handoff_from": {
+      "type": "string",
+      "description": "optional prior shikigami id or name; prepends its concise final summary and deduplicated list of edited/written files to the new task"
      }
     },
     "required": [
@@ -422,6 +435,76 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
+   "description": "Spawn a new interactive agent session in a terminal window, detached outside seimei's cgroup when permitted so a seimei restart will not kill it. cwd is required; harness (default harness or configured acp:<name>), model, effort, title and prompt are optional.",
+   "inputSchema": {
+    "properties": {
+     "cwd": {
+      "type": "string",
+      "description": "working directory for the new session"
+     },
+     "harness": {
+      "type": "string",
+      "description": "optional harness name (default harness or configured acp:<name>)"
+     },
+     "model": {
+      "type": "string",
+      "description": "optional model id or alias"
+     },
+     "effort": {
+      "type": "string",
+      "enum": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "description": "optional reasoning effort for the default harness"
+     },
+     "title": {
+      "type": "string",
+      "description": "optional terminal title and session name"
+     },
+     "prompt": {
+      "type": "string",
+      "description": "optional initial prompt"
+     }
+    },
+    "required": [
+     "cwd"
+    ],
+    "type": "object"
+   },
+   "name": "session_spawn"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Cleanly close an interactive session by name, pid, session id or alias by terminating its session process directly (SIGTERM, then SIGKILL after grace) so terminal confirm-close prompts do not hang. Only close a user's session when they asked for it.",
+   "inputSchema": {
+    "properties": {
+     "session": {
+      "type": "string",
+      "description": "the session's name, pid, session id or alias"
+     },
+     "force": {
+      "type": "boolean",
+      "default": false,
+      "description": "use a shorter grace window before SIGKILL"
+     }
+    },
+    "required": [
+     "session"
+    ],
+    "type": "object"
+   },
+   "name": "session_close"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
    "description": "Your own name for a session (like dev or asr) that holds when it is renamed: sessions, session_peek and adopt take it, and sessions shows its SendMessage address. session: its current name, pid or alias; leave alias empty to remove it. Without arguments: the list.",
    "inputSchema": {
     "properties": {
@@ -653,7 +736,8 @@
       "enum": [
        "add",
        "list",
-       "remove"
+       "remove",
+       "after_restart"
       ]
      },
      "trigger": {
@@ -712,6 +796,11 @@
       "type": "string",
       "description": "command_exits, time, after_reboot, after_restart, shikigami_all_done: what you want to hear when it fires, like what to do next"
      },
+     "bundle": {
+      "type": "boolean",
+      "default": false,
+      "description": "shikigami_all_done: inline each watched shikigami's concise final report in the single wake-up and suppress their intermediate end wake-ups while this rule is active (pairs cleanly with quiet: true on summon)"
+     },
      "every": {
       "type": "string",
       "description": "time: repeat this often, like 30m, 6h or 1d"
@@ -740,7 +829,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "The user's task board (the Tasks tab next to Chat | Trajectory), yours to keep current. summon and adopt file a task for each new shikigami by themselves (or link the one you name), and a linked task follows its shikigami: running while it works, asks while it waits on a question, review once it reports (finished or failed), paused when stopped or interrupted. A shikigami moves along its own queue itself: it starts an item (running; its previous one goes back to open unless shipped) and ships it (review, and it stays there). You mark it done after checking the report; the shikigami's own todo list shows live as the task's steps. The user's own to-dos are owner 'you' (they tick those off themselves). Each owner's items form a queue: the first open one shows as next. action: list | add | update | done | remove | order | project | archive. list: live work per project, what was done today, and a count of the archive (done items leave the board a day after they are done). add: title, project, owner (a shikigami's name, 'seimei' or 'you'), optional state (open, running, asks, review, paused, done; default open), worker (a shikigami id: tapping the task opens its page; its state then follows it) and numbered (default true: the next #NN; false for the user's to-dos and small items); it goes to the end of its owner's queue. update: id plus any of title, project, owner, state, worker. done: id. remove: id (drops an item that will not be done; an empty project goes too). order: ids, put first in their owners' queues in that order. project: name plus paused (true shuts it on the board) and/or color (#rrggbb, empty for the default tint). archive: optional q, searches the archived items (id, title, project, owner), newest first; an update on an archived id brings it back to the board (an update with just the id also marks a paused item as still wanted).",
+   "description": "The user's task board (the Tasks tab next to Chat | Trajectory), yours to keep current. summon and adopt file a task for each new shikigami by themselves (or link the one you name), and a linked task follows its shikigami: running while it works, asks while it waits on a question, review once it reports (finished or failed), paused when stopped or interrupted. A shikigami moves along its own queue itself: it starts an item (running; its previous one goes back to open unless shipped) and ships it (review, and it stays there). You mark it done after checking the report; the shikigami's own todo list shows live as the task's steps. The user's own to-dos are owner 'you' (they tick those off themselves). Each owner's items form a queue: the first open one shows as next. action: list | add | update | done | remove | order | project | archive. list: live work per project, what was done today, and a count of the archive (done items leave the board a day after they are done). add: title, project, owner (a shikigami's name, 'seimei' or 'you'), optional state (open, running, asks, review, paused, done; default open), worker (a shikigami id: tapping the task opens its page; its state then follows it), numbered (default true: the next #NN; false for the user's to-dos and small items) and note (a crisp 1-line resume state or parked reason); it goes to the end of its owner's queue. update: id plus any of title, project, owner, state, worker, note (empty string clears note). done: id or ids. remove: id or ids (drops items that will not be done; empty projects go too). order: ids, put first in their owners' queues in that order. project: name plus paused (true shuts it on the board) and/or color (#rrggbb, empty for the default tint). archive: optional q, searches the archived items (id, title, project, owner, note), newest first; an update on an archived id brings it back to the board (an update with just the id also marks a paused item as still wanted).",
    "inputSchema": {
     "properties": {
      "action": {
@@ -765,7 +854,7 @@
       "items": {
        "type": "string"
       },
-      "description": "order: the new front of the queue"
+      "description": "order: the new front of the queue; done, remove: multiple task ids to update or remove at once"
      },
      "title": {
       "type": "string"
@@ -789,6 +878,10 @@
      },
      "worker": {
       "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "description": "add, update: crisp 1-line resume state or parked reason (empty string clears it)"
      },
      "numbered": {
       "type": "boolean"

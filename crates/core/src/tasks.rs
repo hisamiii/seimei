@@ -38,6 +38,10 @@ const FOLLOW: [(&str, &str); 9] = [
 const LIVE: [&str; 4] = ["starting", "running", "asking", "laptop"];
 /// A review item older than this shows up in the drift line.
 const REVIEW_STALE: f64 = 2.0 * 3600.0;
+/// How long before an already-reported drift item is reminded again unless a new item crosses the threshold.
+pub const DRIFT_REMIND: f64 = 12.0 * 3600.0;
+/// Maximum characters kept in a task's one-line resume note.
+const NOTE_MAX: usize = 160;
 const STEP_STATES: [&str; 3] = ["pending", "in_progress", "completed"];
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*#(\d+)\b").unwrap());
 
@@ -100,6 +104,15 @@ pub struct Task {
     /// When seimei asked whether this paused item is dead, or the user kept it (an update with just the id): it is not asked about again until it moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<f64>,
+    /// Crisp 1-line resume state or parked reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// True when `note` was set explicitly via add or update so automatic worker notes do not overwrite it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub note_manual: bool,
+    /// When a review-drift reminder was last emitted for this task; cleared when its state changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_reminded: Option<f64>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -154,6 +167,8 @@ pub struct Board {
     data: Data,
     /// Count of done tasks stored on disk in tasks-archive.json; the archive itself is loaded on demand.
     archived_count: usize,
+    /// Last emitted unlinked-worker drift per worker id as (state, timestamp) to avoid repeating every turn.
+    worker_drift: std::collections::HashMap<String, (String, f64)>,
 }
 
 fn norm(tid: &str) -> String {
@@ -194,7 +209,7 @@ impl Board {
             .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
             .unwrap_or_else(seed);
         let archived_count = Board::count_archive_at(&path.with_file_name("tasks-archive.json"));
-        let mut b = Board { path: path.into(), events, data, archived_count };
+        let mut b = Board { path: path.into(), events, data, archived_count, worker_drift: Default::default() };
         if !path.exists() || b.sweep(now()) {
             b.save();
         }
@@ -277,7 +292,9 @@ impl Board {
             .into_iter()
             .rev()
             .filter(|t| {
-                q.is_empty() || [&t.id, &t.title, &t.project, &t.owner].iter().any(|f| f.to_lowercase().contains(&q))
+                q.is_empty()
+                    || [&t.id, &t.title, &t.project, &t.owner].iter().any(|f| f.to_lowercase().contains(&q))
+                    || t.note.as_deref().is_some_and(|n| n.to_lowercase().contains(&q))
             })
             .take(limit)
             .collect()
@@ -337,7 +354,7 @@ impl Board {
 
     /// Adds an item: with `tid` it keeps that #NN, else it takes the next #NN (numbered) or tNN. Fails on a taken id or an unknown state.
     pub fn add(&mut self, new: NewTask) -> Result<Task> {
-        let NewTask { title, project, owner, state, worker, numbered, tid } = new;
+        let NewTask { title, project, owner, state, worker, numbered, tid, note } = new;
         valid(state)?;
         let id = if let Some(tid) = tid {
             // seimei's own number for it (a summon whose task starts with #NN): the count goes on after it.
@@ -359,6 +376,8 @@ impl Board {
         };
         let at = now();
         self.project(project);
+        let note = note.and_then(clean_note);
+        let note_manual = note.is_some();
         let t = Task {
             id,
             title: title.into(),
@@ -376,6 +395,9 @@ impl Board {
             updated: at,
             shipped: false,
             asked: None,
+            note,
+            note_manual,
+            drift_reminded: None,
             other: Map::new(),
         };
         self.data.tasks.push(t.clone());
@@ -416,6 +438,10 @@ impl Board {
         if let Some(s) = &fields.state {
             set_state(t, s);
         }
+        if let Some(raw) = &fields.note {
+            t.note = clean_note(raw);
+            t.note_manual = t.note.is_some();
+        }
         t.updated = now();
         let t = t.clone();
         if fields.project.as_deref().is_some_and(|p| !p.is_empty()) {
@@ -448,6 +474,71 @@ impl Board {
         self.trim(&t.project);
         self.changed();
         Ok(t)
+    }
+
+    /// Marks multiple tasks done in one save; returns updated tasks and ids not found.
+    pub fn done_many(&mut self, ids: &[String], note: Option<&str>) -> Result<(Vec<Task>, Vec<String>)> {
+        let mut updated = vec![];
+        let mut missing_ids = vec![];
+        let mut touched_projects = vec![];
+        let at = now();
+        for raw in ids {
+            match self.live(raw) {
+                Ok(i) => {
+                    let t = &mut self.data.tasks[i];
+                    set_state(t, "done");
+                    if let Some(n) = note {
+                        t.note = clean_note(n);
+                        t.note_manual = t.note.is_some();
+                    }
+                    t.updated = at;
+                    if !touched_projects.contains(&t.project) {
+                        touched_projects.push(t.project.clone());
+                    }
+                    updated.push(t.clone());
+                }
+                Err(_) => missing_ids.push(raw.clone()),
+            }
+        }
+        if updated.is_empty() {
+            return Err(missing(missing_ids.first().map_or("", String::as_str)));
+        }
+        for p in &touched_projects {
+            self.trim(p);
+        }
+        self.changed();
+        Ok((updated, missing_ids))
+    }
+
+    /// Removes multiple tasks in one save; returns removed tasks, emptied projects, and ids not found.
+    pub fn remove_many(&mut self, ids: &[String]) -> Result<(Vec<Task>, Vec<String>, Vec<String>)> {
+        let mut removed = vec![];
+        let mut missing_ids = vec![];
+        let mut touched_projects = vec![];
+        for raw in ids {
+            match self.live(raw) {
+                Ok(i) => {
+                    let t = self.data.tasks.remove(i);
+                    if !touched_projects.contains(&t.project) {
+                        touched_projects.push(t.project.clone());
+                    }
+                    removed.push(t);
+                }
+                Err(_) => missing_ids.push(raw.clone()),
+            }
+        }
+        if removed.is_empty() {
+            return Err(missing(missing_ids.first().map_or("", String::as_str)));
+        }
+        for p in &touched_projects {
+            self.trim(p);
+        }
+        let emptied: Vec<String> = touched_projects
+            .into_iter()
+            .filter(|p| !self.data.projects.iter().any(|proj| &proj.name == p))
+            .collect();
+        self.changed();
+        Ok((removed, emptied, missing_ids))
     }
 
     /// The user ticks one of their own items off on the phone, or back on.
@@ -558,16 +649,44 @@ impl Board {
 
     /// A shikigami changed state: its task follows (once per change, so seimei's own edits stand until the next).
     pub fn follow(&mut self, worker: &str, wstate: &str) {
+        self.follow_with_note(worker, wstate, None);
+    }
+
+    /// A shikigami changed state: its task follows, and non-manual notes reflect its latest summary or question.
+    pub fn follow_with_note(&mut self, worker: &str, wstate: &str, auto_note: Option<&str>) {
         let Some(i) = self.current_index(worker) else { return };
         let t = &mut self.data.tasks[i];
-        if t.wstate.as_deref() == Some(wstate) {
+        let state_same = t.wstate.as_deref() == Some(wstate);
+        let cleaned = auto_note.and_then(clean_note);
+        let next_state = follows(wstate);
+        let target = if t.shipped { t.state.as_str() } else { next_state.unwrap_or(t.state.as_str()) };
+        let note_change = !t.note_manual
+            && match target {
+                "review" | "asks" | "paused" => cleaned.is_some() && t.note != cleaned,
+                "running" => t.note.is_some(),
+                _ => false,
+            };
+        if state_same && !note_change {
             return;
         }
         t.wstate = Some(wstate.into());
         // A shipped item waits for seimei's check: whatever its shikigami does after, it stays in review.
-        if let Some(state) = follows(wstate).filter(|s| *s != t.state && !t.shipped) {
+        if let Some(state) = next_state.filter(|s| *s != t.state && !t.shipped) {
             set_state(t, state);
             t.updated = now();
+        }
+        if !t.note_manual {
+            match t.state.as_str() {
+                "review" | "asks" | "paused" => {
+                    if let Some(n) = cleaned {
+                        t.note = Some(n);
+                    }
+                }
+                "running" => {
+                    t.note = None;
+                }
+                _ => {}
+            }
         }
         self.changed();
     }
@@ -696,14 +815,25 @@ impl Board {
             .filter_map(|t| t.worker.as_deref())
             .collect();
         let mut out = vec![];
+        let mut live_drifting: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (wid, name, state) in workers {
             // One open on the server is the user's to drive: it needs no task.
             if LIVE.contains(&state.as_str()) && state != "laptop" && !active_workers.contains(wid.as_str()) {
-                let does = if state == "asking" { "asks" } else { "works" };
-                out.push(format!("shikigami {name} ({wid}) {does} with no open task"));
+                live_drifting.insert(wid.clone());
+                let due = match self.worker_drift.get(wid) {
+                    Some((prev, last)) => prev != state || at - *last >= DRIFT_REMIND,
+                    None => true,
+                };
+                if due {
+                    let does = if state == "asking" { "asks" } else { "works" };
+                    out.push(format!("shikigami {name} ({wid}) {does} with no open task"));
+                    self.worker_drift.insert(wid.clone(), (state.clone(), at));
+                }
             }
         }
+        self.worker_drift.retain(|wid, _| live_drifting.contains(wid));
         let mut moved = false;
+        let mut reminded = false;
         for t in &mut self.data.tasks {
             if let Some(w) = t.worker.clone().filter(|_| t.state == "running" || t.state == "asks") {
                 let why = match worker_map.get(w.as_str()) {
@@ -723,11 +853,19 @@ impl Board {
             }
             let since = t.since.unwrap_or(t.updated);
             if t.state == "review" && at - since > REVIEW_STALE {
-                out.push(format!("{} has waited for review {:.0} h", t.id, (at - since) / 3600.0));
+                let due = t.drift_reminded.is_none_or(|r| at - r >= DRIFT_REMIND);
+                if due {
+                    let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
+                    out.push(format!("{} has waited for review {:.0} h{note}", t.id, (at - since) / 3600.0));
+                    t.drift_reminded = Some(at);
+                    reminded = true;
+                }
             }
         }
         if moved {
             self.changed();
+        } else if reminded {
+            self.save();
         }
         if out.is_empty() {
             return None;
@@ -746,7 +884,8 @@ impl Board {
             if parked && at - touched(t) > PAUSED_STALE && t.asked.is_none() {
                 t.asked = Some(at);
                 let days = ((at - touched(t)) / 86400.0) as u64;
-                out.push(format!("{} {} ({}, {days} days)", t.id, t.title, t.project));
+                let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
+                out.push(format!("{} {} ({}, {days} days){note}", t.id, t.title, t.project));
             }
         }
         if out.is_empty() {
@@ -831,8 +970,9 @@ impl Board {
                 } else {
                     String::new()
                 };
+                let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
                 out.push(format!(
-                    "  {} {}{next}: {} ({} #{}{worker}{steps}{stale})",
+                    "  {} {}{next}: {} ({} #{}{worker}{steps}{stale}){note}",
                     t.id, t.state, t.title, t.owner, t.pos
                 ));
             }
@@ -866,27 +1006,75 @@ impl Board {
                     state: s("state").unwrap_or("open"),
                     worker: s("worker"),
                     numbered: a["numbered"].as_bool().unwrap_or(true),
+                    note: s("note"),
                     ..NewTask::new(title, project, owner)
                 })?;
                 Ok(format!("Added {} {} ({}, {}, {}).", t.id, t.title, t.project, t.owner, t.state))
             }
-            act @ ("update" | "done") => {
-                let Some(id) = s("id") else { return need(&format!("{act} needs an id.")) };
+            "update" => {
+                let Some(id) = s("id") else { return need("update needs an id.") };
                 let text = |k: &str| a[k].as_str().map(String::from);
-                let mut fields = Fields {
+                let fields = Fields {
                     title: text("title"),
                     project: text("project"),
                     owner: text("owner"),
                     worker: text("worker"),
                     state: text("state"),
+                    note: text("note"),
                 };
-                if act == "done" {
-                    fields.state = Some("done".into());
+                let t = self.update(id, &fields)?;
+                Ok(format!("{} {}: {} ({}, {}).", t.id, t.title, t.state, t.project, t.owner))
+            }
+            "done" => {
+                let text = |k: &str| a[k].as_str().map(String::from);
+                if a["ids"].is_array() {
+                    let ids = parse_ids(a);
+                    if ids.is_empty() {
+                        return need("done needs an id.");
+                    }
+                    let (done, missing_ids) = self.done_many(&ids, a["note"].as_str())?;
+                    let shown: Vec<String> = done.iter().map(|t| format!("{} {}", t.id, t.title)).collect();
+                    let miss = if missing_ids.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (not found: {})", missing_ids.join(", "))
+                    };
+                    let word = if done.len() == 1 { "task" } else { "tasks" };
+                    return Ok(format!("Done {} {word}: {}{miss}.", done.len(), shown.join(", ")));
                 }
+                let Some(id) = s("id") else { return need("done needs an id.") };
+                let fields = Fields {
+                    title: text("title"),
+                    project: text("project"),
+                    owner: text("owner"),
+                    worker: text("worker"),
+                    state: Some("done".into()),
+                    note: text("note"),
+                };
                 let t = self.update(id, &fields)?;
                 Ok(format!("{} {}: {} ({}, {}).", t.id, t.title, t.state, t.project, t.owner))
             }
             "remove" => {
+                if a["ids"].is_array() {
+                    let ids = parse_ids(a);
+                    if ids.is_empty() {
+                        return need("remove needs an id.");
+                    }
+                    let (removed, emptied, missing_ids) = self.remove_many(&ids)?;
+                    let shown: Vec<String> = removed.iter().map(|t| format!("{} {}", t.id, t.title)).collect();
+                    let gone = if emptied.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; emptied projects: {}", emptied.join(", "))
+                    };
+                    let miss = if missing_ids.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (not found: {})", missing_ids.join(", "))
+                    };
+                    let word = if removed.len() == 1 { "task" } else { "tasks" };
+                    return Ok(format!("Removed {} {word}: {}{gone}{miss}.", removed.len(), shown.join(", ")));
+                }
                 let Some(id) = s("id") else { return need("remove needs an id.") };
                 let t = self.remove(id)?;
                 let gone = if self.data.projects.iter().any(|p| p.name == t.project) {
@@ -970,11 +1158,12 @@ pub struct NewTask<'a> {
     pub worker: Option<&'a str>,
     pub numbered: bool,
     pub tid: Option<&'a str>,
+    pub note: Option<&'a str>,
 }
 
 impl<'a> NewTask<'a> {
     pub fn new(title: &'a str, project: &'a str, owner: &'a str) -> NewTask<'a> {
-        NewTask { title, project, owner, state: "open", worker: None, numbered: true, tid: None }
+        NewTask { title, project, owner, state: "open", worker: None, numbered: true, tid: None, note: None }
     }
 }
 
@@ -987,6 +1176,45 @@ pub struct Fields {
     /// "" unlinks the shikigami.
     pub worker: Option<String>,
     pub state: Option<String>,
+    /// "" clears the note.
+    pub note: Option<String>,
+}
+
+fn parse_ids(a: &Value) -> Vec<String> {
+    let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |raw: String| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = norm(trimmed);
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    };
+    if let Some(id) = a["id"].as_str() {
+        push(id.into());
+    }
+    for v in a["ids"].as_array().into_iter().flatten() {
+        push(v.as_str().map_or_else(|| v.to_string(), String::from));
+    }
+    out
+}
+
+/// Normalizes a resume note to one compact line, returning None when blank.
+pub fn clean_note(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let flat = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = flat.trim_start_matches(['#', '>', '*', '-', ' ']).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= NOTE_MAX {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{}…", crate::util::chars(trimmed, NOTE_MAX - 1)))
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1005,9 +1233,159 @@ fn set_state(t: &mut Task, state: &str) {
     t.done_at = (state == "done").then_some(at);
     t.state = state.into();
     t.since = Some(at);
-    // Moved on: when it is parked again, it may be asked about again.
+    // Moved on: when it is parked or in review again, reminders start fresh.
     t.asked = None;
+    t.drift_reminded = None;
     if state != "review" {
         t.shipped = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_board(name: &str) -> (Board, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("seimei-tasks-{name}-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tasks.json");
+        let b = Board::open(&path, None);
+        (b, path, dir)
+    }
+
+    #[test]
+    fn bulk_done_and_remove_handle_multiple_ids_and_missing() {
+        let (mut b, _path, dir) = temp_board("bulk");
+        b.add(NewTask::new("First", "alpha", "dev")).unwrap();
+        b.add(NewTask::new("Second", "alpha", "dev")).unwrap();
+        b.add(NewTask::new("Third", "beta", "dev")).unwrap();
+
+        let (text, err) = b.tool(&json!({"action": "done", "ids": ["#1", "2", "#1", "#99"], "note": "shipped"}));
+        assert!(!err, "{text}");
+        assert_eq!(text, "Done 2 tasks: #1 First, #2 Second (not found: #99).");
+        assert_eq!(b.find("#1").unwrap().state, "done");
+        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("shipped"));
+        assert_eq!(b.find("#2").unwrap().state, "done");
+
+        let (text, err) = b.tool(&json!({"action": "done", "ids": ["#99"]}));
+        assert!(err && text == "no task #99", "{text}");
+
+        let (text, err) = b.tool(&json!({"action": "remove", "ids": ["#2", "#3", "#404"]}));
+        assert!(!err, "{text}");
+        assert_eq!(text, "Removed 2 tasks: #2 Second, #3 Third; emptied projects: beta (not found: #404).");
+        assert!(b.find("#2").is_none() && b.find("#3").is_none());
+        assert!(!b.projects().iter().any(|p| p.name == "beta"));
+
+        let (text, err) = b.tool(&json!({"action": "remove", "ids": []}));
+        assert!(err && text == "remove needs an id.", "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_note_persists_auto_fills_and_respects_manual_note() {
+        let (_init, path, dir) = temp_board("note");
+        // Legacy tasks.json without note/note_manual/drift_reminded loads cleanly.
+        let legacy = json!({
+            "next": 2,
+            "other": 1,
+            "tasks": [{
+                "id": "#1",
+                "title": "Legacy task",
+                "project": "demo",
+                "owner": "w",
+                "state": "running",
+                "worker": "w1",
+                "created": 100.0,
+                "updated": 100.0,
+                "pos": 1
+            }],
+            "projects": [{"name": "demo", "color": null, "paused": false}]
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let mut b = Board::open(&path, None);
+        assert_eq!(b.find("#1").unwrap().note, None);
+        assert!(!b.find("#1").unwrap().note_manual);
+
+        // Worker finishing auto-populates 1-line note on review.
+        b.follow_with_note("w1", "done", Some("## Done: built binary\nDetails on line 2"));
+        assert_eq!(b.find("#1").unwrap().state, "review");
+        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("Done: built binary"));
+        assert!(!b.find("#1").unwrap().note_manual);
+        assert!(b.text(false).contains("[Done: built binary]"), "{}", b.text(false));
+
+        // Running again clears non-manual auto-note; asking sets question as note.
+        b.follow_with_note("w1", "running", None);
+        assert_eq!(b.find("#1").unwrap().note, None);
+        b.follow_with_note("w1", "asking", Some("Deploy APK now?"));
+        assert_eq!(b.find("#1").unwrap().state, "asks");
+        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("Deploy APK now?"));
+
+        // Manual note via tool is preserved across reload and never clobbered by auto-notes.
+        let (text, err) = b.tool(&json!({"action": "update", "id": "#1", "note": "waiting on user OK to deploy"}));
+        assert!(!err, "{text}");
+        b = Board::open(&path, None);
+        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("waiting on user OK to deploy"));
+        assert!(b.find("#1").unwrap().note_manual);
+
+        b.follow_with_note("w1", "stopped", Some("Stopped."));
+        assert_eq!(b.find("#1").unwrap().state, "paused");
+        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("waiting on user OK to deploy"));
+
+        // Empty note clears manual flag so auto-notes resume.
+        let (_, err) = b.tool(&json!({"action": "update", "id": "#1", "note": ""}));
+        assert!(!err);
+        assert_eq!(b.find("#1").unwrap().note, None);
+        assert!(!b.find("#1").unwrap().note_manual);
+        b.follow_with_note("w1", "done", Some("Ready for review"));
+        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("Ready for review"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drift_rate_limits_reviews_and_surfaces_notes() {
+        let (mut b, path, dir) = temp_board("drift-rate");
+        b.add(NewTask {
+            state: "review",
+            note: Some("waiting on APK install"),
+            ..NewTask::new("Ship app", "app", "dev")
+        })
+        .unwrap();
+        let t0 = b.find("#1").unwrap().since.unwrap();
+
+        // First call past 2h emits drift with the task's note.
+        let at1 = t0 + 3.0 * 3600.0;
+        let d1 = b.drift(&[], at1).expect("first drift reminder");
+        assert!(d1.contains("#1 has waited for review 3 h [waiting on APK install]"), "{d1}");
+
+        // Immediate repeat within 12h is suppressed, even after reloading from disk.
+        assert_eq!(b.drift(&[], at1 + 600.0), None);
+        b = Board::open(&path, None);
+        assert_eq!(b.drift(&[], at1 + 3600.0), None);
+
+        // A new item crossing 2h triggers drift immediately without repeating #1.
+        b.add(NewTask { state: "review", note: Some("needs check"), ..NewTask::new("Second", "app", "dev") }).unwrap();
+        let t2 = b.find("#2").unwrap().since.unwrap();
+        let at2 = t2 + 3.0 * 3600.0;
+        // Keep at2 within 12h of at1.
+        assert!(at2 - at1 < DRIFT_REMIND);
+        let d2 = b.drift(&[], at2).expect("new item triggers drift");
+        assert!(d2.contains("#2 has waited for review 3 h [needs check]"), "{d2}");
+        assert!(!d2.contains("#1"), "{d2}");
+
+        // After 12h, #1 reminds again.
+        let d3 = b.drift(&[], at1 + DRIFT_REMIND + 60.0).expect("12h re-reminder");
+        assert!(d3.contains("#1 has waited for review"), "{d3}");
+
+        // Unlinked live worker is also deduplicated until state changes or 12h elapse.
+        let ws = vec![("w1".into(), "scout".into(), "running".into())];
+        let w1 = b.drift(&ws, at1 + DRIFT_REMIND + 120.0).expect("first worker drift");
+        assert!(w1.contains("shikigami scout (w1) works"), "{w1}");
+        assert_eq!(b.drift(&ws, at1 + DRIFT_REMIND + 180.0), None);
+        let ws_ask = vec![("w1".into(), "scout".into(), "asking".into())];
+        let w2 = b.drift(&ws_ask, at1 + DRIFT_REMIND + 200.0).expect("state change re-fires");
+        assert!(w2.contains("shikigami scout (w1) asks"), "{w2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

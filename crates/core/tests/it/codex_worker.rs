@@ -89,6 +89,9 @@ async fn codex_shikigami() {
         harness: Some("acp:codex".into()),
         worktree: None,
         quiet: false,
+        ephemeral: false,
+        timeout_mins: None,
+        handoff_from: None,
     };
 
     // 1. Its task is its first turn, with the prompt; the thread id goes on the record.

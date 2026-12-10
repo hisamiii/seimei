@@ -91,6 +91,21 @@ const TRIVIAL: [&str; 2] = ["", "No response requested."];
 const SHELL_GRACE: Duration = Duration::from_secs(20);
 const SHELLS_DONE: &str = "seimei: your background commands have finished. Check their output, then finish the task \
      with your report.";
+/// Polite wrap-up prompt sent when a worker's `timeout_mins` wall-clock budget elapses.
+const TIMEOUT_NUDGE: &str = "seimei: time budget reached: stop exploring and report your verified findings now.";
+/// Grace period after `TIMEOUT_NUDGE` before stopping a worker that is still running.
+fn timeout_grace() -> Duration {
+    let s = std::env::var("SEIMEI_TIMEOUT_GRACE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0);
+    Duration::from_secs_f64(s.max(0.05))
+}
+fn timeout_unit_secs() -> f64 {
+    std::env::var("SEIMEI_TIMEOUT_UNIT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0).max(0.05)
+}
+fn deadline_instant(timeout_at: Option<f64>) -> Option<Instant> {
+    let at = timeout_at?;
+    let left = (at - now()).max(0.0);
+    Some(Instant::now() + Duration::from_secs_f64(left))
+}
 /// An ACP agent's text chunks are one event; this long without another, what came so far is said.
 const CHUNK_PAUSE: Duration = Duration::from_millis(500);
 /// A worker cut off by a restart is resumed with this; one resumed this often within the window stays interrupted instead (a crash loop would otherwise keep poking it).
@@ -289,6 +304,15 @@ pub struct Record {
     pub mode: Option<String>,
     /// When true, its events do not wake the dispatcher (still recorded as notes).
     pub quiet: bool,
+    /// When true, no board item is filed for it and it never triggers board drift.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
+    /// Optional wall-clock budget in minutes; when reached while running, nudge then stop after grace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_mins: Option<u32>,
+    /// Unix timestamp when the wall-clock timeout fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_at: Option<f64>,
     /// "acp:<agent>"; None for the default harness.
     pub harness: Option<String>,
     /// The plugin groups summon granted.
@@ -439,17 +463,24 @@ impl Worker {
 
     /// A new state, with what else f changes; its board task follows.
     fn set(&self, state: &str, f: impl FnOnce(&mut Record)) {
-        self.edit(|r| {
+        let auto_note = self.edit(|r| {
             r.state = state.into();
             r.updated = now();
             f(r);
+            match state {
+                "asking" => r.question.clone(),
+                "done" | "failed" | "stopped" | "interrupted" => {
+                    (!r.summary.trim().is_empty()).then(|| r.summary.clone())
+                }
+                _ => None,
+            }
         });
         let pool = self.pool();
         if self.is_thread() {
             pool.changed_threads();
         } else {
             pool.changed_workers();
-            pool.board.lock().unwrap().follow(&self.id, state);
+            pool.board.lock().unwrap().follow_with_note(&self.id, state, auto_note.as_deref());
         }
     }
 
@@ -478,7 +509,8 @@ impl Worker {
         let pool = self.pool();
         pool.changed();
         let state = if card.is_some() { "asking".to_string() } else { self.state() };
-        pool.board.lock().unwrap().follow(&self.id, &state);
+        let card_note = card.as_deref().map(|t| format!("permission card: {t}"));
+        pool.board.lock().unwrap().follow_with_note(&self.id, &state, card_note.as_deref());
         if let Some(t) = text {
             pool.tell(&self.id, &format!("waits on a permission card: {t}"), false, Some(&format!("perm:{}", self.id)));
         }
@@ -1000,6 +1032,10 @@ struct Session {
     steps: HashMap<String, String>,
     grace: Option<Instant>,
     idle: Option<Instant>,
+    /// Wall-clock deadline for `timeout_mins`, and whether the wrap-up nudge already went out.
+    timeout_due: Option<Instant>,
+    timeout_nudged: bool,
+    timed_out: bool,
     /// A side thread's quiet turn runs: its answer goes here, not to the log.
     aside: Option<oneshot::Sender<Result<String, String>>>,
 }
@@ -1014,6 +1050,7 @@ async fn next<T>(recv: Option<impl Future<Output = Option<T>>>) -> Option<T> {
 
 impl Session {
     fn new(w: Arc<Worker>) -> Session {
+        let timeout_due = deadline_instant(w.rec().timeout_at);
         Session {
             pool: w.pool(),
             w,
@@ -1034,13 +1071,17 @@ impl Session {
             steps: HashMap::new(),
             grace: None,
             idle: None,
+            timeout_due,
+            timeout_nudged: false,
+            timed_out: false,
             aside: None,
         }
     }
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         loop {
-            let (grace, idle, chunk, stop_due) = (self.grace, self.idle, self.chunk_until, self.stop_due);
+            let (grace, idle, chunk, stop_due, timeout_due) =
+                (self.grace, self.idle, self.chunk_until, self.stop_due, self.timeout_due);
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(c) => self.command(c).await,
@@ -1053,6 +1094,7 @@ impl Session {
                 _ = sleep_until(grace.unwrap_or_else(far)), if grace.is_some() => self.settle(),
                 _ = sleep_until(chunk.unwrap_or_else(far)), if chunk.is_some() => self.flush_chunk(),
                 _ = sleep_until(stop_due.unwrap_or_else(far)), if stop_due.is_some() => self.stop_timed_out().await,
+                _ = sleep_until(timeout_due.unwrap_or_else(far)), if timeout_due.is_some() => self.on_timeout().await,
                 _ = sleep_until(idle.unwrap_or_else(far)), if idle.is_some() => {
                     // Close an idle session's process; the next message resumes it.
                     self.idle = None;
@@ -1062,6 +1104,27 @@ impl Session {
                 }
             }
         }
+    }
+
+    async fn on_timeout(&mut self) {
+        self.timeout_due = None;
+        if self.w.is_thread() || !stoppable(&self.w.state()) {
+            return;
+        }
+        if !self.timeout_nudged {
+            self.timeout_nudged = true;
+            self.timeout_due = Some(Instant::now() + timeout_grace());
+            self.w.add(json!({"type": "system", "text": "Time budget reached; nudging to wrap up."}));
+            if let Some(h) = self.session.as_mut()
+                && let Err(e) = h.send(TIMEOUT_NUDGE, &[])
+            {
+                eprintln!("seimei: timeout nudge for {}: {e}", self.w.name());
+            }
+            return;
+        }
+        self.timed_out = true;
+        self.w.add(json!({"type": "system", "text": "Time budget exceeded after wrap-up grace; stopping."}));
+        self.stop().await;
     }
 
     async fn close(&mut self) {
@@ -1079,6 +1142,9 @@ impl Session {
         self.streamed = false;
         self.shells.clear();
         self.shell_wait = false;
+        self.timeout_due = None;
+        self.timeout_nudged = false;
+        self.timed_out = false;
     }
 
     /// Records a system note when queued mid-turn messages were dropped, returning the suffix for failure reports.
@@ -1205,6 +1271,11 @@ impl Session {
         if !was_turn {
             self.last_text.clear();
             self.message.clear();
+            if self.timeout_due.is_none() {
+                self.timeout_due = deadline_instant(self.w.rec().timeout_at);
+                self.timeout_nudged = false;
+                self.timed_out = false;
+            }
         }
         self.w.add(ev);
         self.w.set("running", |r| r.question = None);
@@ -1663,8 +1734,9 @@ impl Session {
             self.w.set("idle", |_| {});
             return;
         }
+        let summary = if self.timed_out { "Stopped (time budget reached)." } else { "Stopped." };
         self.w.set("stopped", |r| {
-            r.summary = "Stopped.".into();
+            r.summary = summary.into();
             r.question = None;
         });
         self.pool.report(&self.w, "stopped", "");
@@ -1683,6 +1755,12 @@ impl Session {
         self.turn = false;
         self.stopping = false;
         self.stop_due = None;
+        if !ACTIVE.contains(&self.w.state().as_str()) {
+            self.timeout_due = None;
+            self.timeout_nudged = false;
+            self.timed_out = false;
+            self.w.edit(|r| r.timeout_at = None);
+        }
         self.idle = Some(Instant::now() + IDLE_DISCONNECT);
     }
 }
@@ -1809,6 +1887,12 @@ pub struct Summon {
     pub worktree: Option<String>,
     /// When true, its events do not wake the dispatcher.
     pub quiet: bool,
+    /// When true, no board item is filed for it and it never triggers board drift.
+    pub ephemeral: bool,
+    /// Optional wall-clock budget in minutes; when reached while running, nudge then stop after grace.
+    pub timeout_mins: Option<u32>,
+    /// Optional worker id or name whose final summary and edited file list are prepended as a handoff section.
+    pub handoff_from: Option<String>,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -2150,6 +2234,11 @@ impl Pool {
         self.path.parent().unwrap_or(Path::new("."))
     }
 
+    /// Configured terminal command template (`{cwd}` and `{title}` placeholders).
+    pub fn terminal(&self) -> &str {
+        &self.terminal
+    }
+
     /// seimei stops: every shikigami's and thread's process closes as after an idle spell (its transcript complete); the records stay for the restart.
     pub async fn close_all(&self) {
         let all = self.all().into_iter().chain(self.threads());
@@ -2170,8 +2259,8 @@ impl Pool {
             "harness": r.harness.as_deref().unwrap_or(harness::KIND), "effort": r.effort,
             "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
-            "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "started": r.started,
-            "archived": self.archive.worker(r), "worktree": r.worktree});
+            "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "ephemeral": r.ephemeral,
+            "timeout_mins": r.timeout_mins, "started": r.started, "archived": self.archive.worker(r), "worktree": r.worktree});
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
             out["now"] = json!({"id": id, "title": title});
@@ -2182,6 +2271,16 @@ impl Pool {
     /// The board item a worker works on now: its id and title.
     pub fn current(&self, worker: &str) -> Option<(String, String)> {
         self.board.lock().unwrap().current(worker).map(|t| (t.id.clone(), t.title.clone()))
+    }
+
+    /// Workers included in board drift checks: archived and ephemeral workers stay out unless a task still links them.
+    pub fn drift_workers(&self, board: &Board) -> Vec<(String, String, String)> {
+        self.all()
+            .iter()
+            .map(|w| (w.id.clone(), w.rec()))
+            .filter(|(id, rec)| (!self.archive.worker(rec) && !rec.ephemeral) || board.current(id).is_some())
+            .map(|(id, rec)| (id, rec.name, rec.state))
+            .collect()
     }
 
     /// The Agents page's live list: active ones and those that ended in the last day, released ones aside.
@@ -2513,8 +2612,10 @@ impl Pool {
             "stopped" => "was stopped".into(),
             _ => "was interrupted by a restart".into(),
         };
-        // Everything but a stop the user asked for wakes the dispatcher, so it can follow up on its own.
-        self.tell(&w.id, &line, event != "stopped", Some(&format!("report:{}", w.id)));
+        let bundled = matches!(event, "done" | "failed" | "stopped" | "interrupted")
+            && self.watches.get().is_some_and(|ws| ws.bundles_worker(&w.id));
+        // Everything but a stop the user asked for (or an end covered by a bundled watch) wakes the dispatcher.
+        self.tell(&w.id, &line, event != "stopped" && !bundled, Some(&format!("report:{}", w.id)));
     }
 
     /// Its task on the board: the one seimei named, or a new one (project from its folder unless given).
@@ -2555,6 +2656,9 @@ impl Pool {
         if !contexts.contains(&s.context.as_str()) {
             return Err(format!("context is one of {}", contexts.join(", ")));
         }
+        if s.ephemeral && s.link.is_some() {
+            return Err("ephemeral shikigami cannot be linked to a task_id".into());
+        }
         if let Some(link) = &s.link
             && !self.board.lock().unwrap().knows(link)
         {
@@ -2585,7 +2689,34 @@ impl Pool {
         } else {
             None
         };
+        let board_title = title_of(&s.task, &name);
+        let task_prompt = match s.handoff_from.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            None => s.task.clone(),
+            Some(from_key) => {
+                let (from_name, from_id, log_path, fallback_summary) = if let Some(prev) = self.find(from_key) {
+                    let pr = prev.rec();
+                    let fb = if !pr.result.trim().is_empty() {
+                        Some(pr.result)
+                    } else if !pr.summary.trim().is_empty() {
+                        Some(pr.summary)
+                    } else {
+                        None
+                    };
+                    (pr.name, prev.id.clone(), prev.log.path().to_path_buf(), fb)
+                } else if let Some(path) = crate::tools::safe_worker_log(self.state(), from_key) {
+                    (from_key.to_string(), from_key.to_string(), path, None)
+                } else {
+                    return Err(format!("no shikigami \"{from_key}\" to hand off from"));
+                };
+                let summary = crate::tools::peek_log_last_assistant(&log_path).or(fallback_summary);
+                let (files, extra) = crate::tools::edited_files_from_log(&log_path, crate::tools::HANDOFF_FILES_MAX);
+                let block = crate::tools::format_handoff(&from_name, &from_id, summary.as_deref(), &files, extra);
+                format!("{block}\n\n---\n\n{}", s.task)
+            }
+        };
+        let timeout_mins = s.timeout_mins.filter(|&m| m >= 1);
         let at = now();
+        let timeout_at = timeout_mins.map(|m| at + f64::from(m) * timeout_unit_secs());
         let model = match (harness, agent) {
             (Some(h), Some(a)) if !a.models.is_empty() => {
                 if s.model.is_empty() {
@@ -2620,7 +2751,7 @@ impl Pool {
         let rec = Record {
             id,
             name: name.clone(),
-            task: s.task.clone(),
+            task: task_prompt.clone(),
             cwd: cwd.clone(),
             model,
             effort: s.effort.clone(),
@@ -2632,6 +2763,9 @@ impl Pool {
             updated: at,
             mode: s.mode.clone(),
             quiet: s.quiet,
+            ephemeral: s.ephemeral,
+            timeout_mins,
+            timeout_at,
             harness: harness.map(String::from),
             tools,
             worktree: tree.clone(),
@@ -2648,13 +2782,15 @@ impl Pool {
             Ok(w) => w,
             Err(e) => return undo(e).await,
         };
-        if let Err(e) = self.file(&w, &title_of(&s.task, &name), s.project.as_deref(), s.link.as_deref()) {
+        if !s.ephemeral
+            && let Err(e) = self.file(&w, &board_title, s.project.as_deref(), s.link.as_deref())
+        {
             self.workers.lock().unwrap().retain(|x| x.id != w.id);
             let _ = std::fs::remove_file(self.dir.join(format!("{}.jsonl", w.id)));
             return undo(e).await;
         }
-        self.summoned(&w, &s.task);
-        if let Err(e) = w.send(&s.task, None, vec![]).await {
+        self.summoned(&w, &task_prompt);
+        if let Err(e) = w.send(&task_prompt, None, vec![]).await {
             // Its card is in the chat already: it shows as failed, not as starting for good.
             self.plugins.forget(&w.name(), Some(&w.id));
             w.set("failed", |r| r.summary = first_line(&e, 160));
@@ -2979,6 +3115,10 @@ fn load_records(state: &Path, kind: &str, cold: impl Fn(&Record) -> bool) -> std
     Ok(out)
 }
 
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
 /// A card opened (Some) or settled (None) among a worker's open ones: what its record shows now, when that changed. The newest open card is shown.
 fn open_card(open: &mut BTreeMap<u64, String>, seq: u64, text: Option<String>) -> Option<Option<String>> {
     let before = open.last_key_value().map(|(_, t)| t.clone());
@@ -3263,6 +3403,82 @@ mod tests {
             .handle_http_mcp("shikigami", &tok2, json!({"jsonrpc":"2.0","id":3,"method":"ping"}), &approvals)
             .await;
         assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_watch_suppresses_intermediate_end_wakeups_not_questions() {
+        let dir = std::env::temp_dir().join(format!("seimei-bundled-suppress-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([
+            {
+                "id": "w1",
+                "name": "alpha",
+                "state": "running",
+                "task": "first",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s1",
+                "started": true,
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "w2",
+                "name": "beta",
+                "state": "running",
+                "task": "second",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s2",
+                "started": true,
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events,
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let watches = Arc::new(crate::watches::Watches::new(&dir.join("watches.json"), push, Box::new(|_| {})));
+        watches
+            .add(crate::watches::NewRule {
+                trigger: "shikigami_all_done".into(),
+                target: "alpha,beta".into(),
+                note: "combine".into(),
+                level: "normal".into(),
+                hours: 24.0,
+                shikigami: vec![("w1".into(), "alpha".into(), "running".into()), ("w2".into(), "beta".into(), "running".into())],
+                bundle: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = pool.watches.set(watches);
+
+        let w1 = pool.get("w1").unwrap();
+        for (ev, msg) in [("done", "alpha done"), ("failed", "alpha failed")] {
+            pool.batch.lock().unwrap().clear();
+            pool.report(&w1, ev, msg);
+            let outs = flushed(&pool.batch.lock().unwrap());
+            assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "expected note for {ev}: {outs:?}");
+        }
+        // Questions still wake immediately even under a bundled watch.
+        pool.batch.lock().unwrap().clear();
+        pool.report(&w1, "asking", "Need input?");
+        let outs = flushed(&pool.batch.lock().unwrap());
+        assert!(outs.iter().any(|o| matches!(o, Out::Wake(_))), "expected wake for asking: {outs:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

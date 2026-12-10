@@ -56,6 +56,7 @@ fn watch_cases() {
                 session: a["session"].clone(),
                 by: s("by"),
                 shikigami: vec![],
+                bundle: false,
             };
             match w.add(rule) {
                 Ok(r) => {
@@ -491,5 +492,82 @@ async fn watches_use_configured_brand_in_rows_and_restart_notes() {
     assert_eq!(w.fire_after_restart(started_at, ""), 1);
     let got = std::mem::take(&mut *told.lock().unwrap());
     assert!(got[0].contains("kuro restarted."), "{got:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bundled_all_done_inlines_reports_and_tracks_suppression() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _rt = rt.enter();
+    let dir = std::env::temp_dir().join(format!("seimei-watch-bundle-{}", seimei_core::util::uuid4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let t = told.clone();
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    let long_report = format!("Alpha finished: {}", "x".repeat(800));
+    let long_c = long_report.clone();
+    let _ = w.worker_report.set(Box::new(move |id| match id {
+        "w1" => Some(long_c.clone()),
+        "w2" => Some("Beta hit compile error in parser.rs".into()),
+        _ => None,
+    }));
+
+    let r = w
+        .add(NewRule {
+            trigger: "shikigami_all_done".into(),
+            target: "alpha,beta".into(),
+            note: "summarize both".into(),
+            level: "normal".into(),
+            hours: 24.0,
+            shikigami: vec![("w1".into(), "alpha".into(), "running".into()), ("w2".into(), "beta".into(), "running".into())],
+            bundle: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r["bundle"], json!(true));
+    assert!(w.listing().contains(", bundled"), "{}", w.listing());
+    assert!(w.bundles_worker("w1"));
+    assert!(w.bundles_worker("w2"));
+    assert!(!w.bundles_worker("w3"));
+
+    w.handle(&json!({"type": "workers", "list": [{"id": "w1", "name": "alpha", "state": "done"}]}));
+    assert!(told.lock().unwrap().is_empty());
+    assert!(w.bundles_worker("w2"));
+
+    w.handle(&json!({"type": "workers", "list": [{"id": "w2", "name": "beta", "state": "failed"}]}));
+    let got = std::mem::take(&mut *told.lock().unwrap());
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("Your note: summarize both"), "{}", got[0]);
+    assert!(got[0].contains("\nReports:\n- alpha (done): Alpha finished:"), "{}", got[0]);
+    assert!(got[0].contains("..."), "long report should be truncated: {}", got[0]);
+    assert!(got[0].contains("\n- beta (failed): Beta hit compile error in parser.rs"), "{}", got[0]);
+
+    // Just-fired grace window suppresses one trailing report per worker, then clears.
+    assert!(w.bundles_worker("w2"));
+    assert!(!w.bundles_worker("w2"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_shot_after_restart_file_saves_and_consumes_atomically() {
+    let dir = std::env::temp_dir().join(format!("seimei-after-restart-file-{}", seimei_core::util::uuid4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(seimei_core::watches::take_after_restart_note(&dir), None);
+
+    assert!(seimei_core::watches::save_after_restart_note(&dir, "  verify deploy & run smoke  ").unwrap());
+    assert!(dir.join("after_restart").exists());
+    assert_eq!(
+        seimei_core::watches::take_after_restart_note(&dir).as_deref(),
+        Some("verify deploy & run smoke")
+    );
+    assert!(!dir.join("after_restart").exists());
+    assert_eq!(seimei_core::watches::take_after_restart_note(&dir), None);
+
+    assert!(seimei_core::watches::save_after_restart_note(&dir, "temp").unwrap());
+    assert!(!seimei_core::watches::save_after_restart_note(&dir, "   ").unwrap());
+    assert!(!dir.join("after_restart").exists());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

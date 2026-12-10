@@ -49,6 +49,8 @@ fn orchestration_tools_on_the_fake_cli() {
     env.set("GIT_AUTHOR_EMAIL", "test@example.invalid");
     env.set("GIT_COMMITTER_NAME", "test");
     env.set("GIT_COMMITTER_EMAIL", "test@example.invalid");
+    env.set("SEIMEI_TIMEOUT_UNIT", "0.25");
+    env.set("SEIMEI_TIMEOUT_GRACE", "0.25");
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(run(state, work.canonicalize().unwrap()));
     drop(rt);
@@ -187,4 +189,144 @@ async fn run(state: PathBuf, work: PathBuf) {
     assert_eq!(g.rec().cwd, repo.display().to_string());
     let (said, error) = call(&app, "archive", json!({"worker": "reporter", "remove_worktree": true})).await;
     assert!(error && said.contains("reporter has no worktree of its own"), "{said}");
+
+    // ephemeral: true files no board card, never triggers board drift, and refuses task_id.
+    let mut bad_eph = summon("bad-eph", "!longreport", &work);
+    bad_eph["ephemeral"] = json!(true);
+    bad_eph["task_id"] = json!("#1");
+    let (said, error) = call(&app, "summon", bad_eph).await;
+    assert!(error && said.contains("ephemeral shikigami cannot be linked"), "{said}");
+
+    let before_tasks = app.board.lock().unwrap().tasks().len();
+    let mut eph = summon("scout", "!run", &work);
+    eph["ephemeral"] = json!(true);
+    let (said, error) = call(&app, "summon", eph).await;
+    assert!(!error && said.contains("Ephemeral (not on the board)."), "{said}");
+    let scout = app.pool.find("scout").unwrap();
+    let s2 = scout.clone();
+    assert!(until(20, || s2.state() == "running").await, "{}", scout.state());
+    assert_eq!(app.board.lock().unwrap().tasks().len(), before_tasks);
+    assert!(app.pool.current(&scout.id).is_none());
+    {
+        let mut board = app.board.lock().unwrap();
+        let ws = app.pool.drift_workers(&board);
+        assert!(!ws.iter().any(|(id, _, _)| id == &scout.id), "ephemeral worker must stay out of drift: {ws:?}");
+        let drift = board.drift(&ws, seimei_core::util::now());
+        assert!(drift.as_deref().is_none_or(|d| !d.contains("scout")), "{drift:?}");
+    }
+    let (list, _) = call(&app, "workers", json!({})).await;
+    assert!(list.contains("scout") && list.contains(", ephemeral"), "{list}");
+    call(&app, "stop", json!({"worker": "scout"})).await;
+    let s2 = scout.clone();
+    assert!(until(20, || s2.state() == "stopped").await, "{}", scout.state());
+
+    // peek local .jsonl fallback: orphaned worker log on disk and 404 stub recovery both work.
+    let orphan_log = state.join("workers/deadbeef.jsonl");
+    std::fs::write(
+        &orphan_log,
+        format!(
+            "{}\n{}\n",
+            json!({"id": 1, "type": "user", "text": "check status"}),
+            json!({"id": 2, "type": "assistant", "text": "Recovered full report from local jsonl."}),
+        ),
+    )
+    .unwrap();
+    let (got, error) = call(&app, "peek", json!({"worker": "deadbeef", "full": true})).await;
+    assert!(!error && got.contains("Recovered full report from local jsonl."), "{got}");
+    let (got, error) = call(&app, "peek", json!({"worker": "deadbeef"})).await;
+    assert!(!error && got.contains("[user] check status") && got.contains("[assistant] Recovered full report"), "{got}");
+
+    // If a known worker's latest assistant entry is an upstream 404 stub, peek(full=true) recovers the prior report.
+    w.log.add(json!({"type": "assistant", "text": "⚠ NOT_FOUND (code 404)"}));
+    let (got, error) = call(&app, "peek", json!({"worker": "reporter", "full": true})).await;
+    assert!(!error && got.contains(&report), "{got}");
+
+    // Auto-populated task note on reporter's board task, plus bundled watch with inlined reports.
+    {
+        let board = app.board.lock().unwrap();
+        let t = board.current(&w.id).expect("reporter task");
+        assert!(t.note.as_deref().is_some_and(|n| n.starts_with("Paragraph 0:")), "{:?}", t.note);
+    }
+    let (said, error) = call(
+        &app,
+        "watch",
+        json!({"action": "add", "trigger": "shikigami_all_done", "target": "reporter,scout", "note": "all in", "bundle": true}),
+    )
+    .await;
+    assert!(!error && said.ends_with("they have all ended already, so it fired now."), "{said}");
+
+    // One-shot after_restart note via watch tool persists and consumes atomically.
+    let (said, error) = call(&app, "watch", json!({"action": "after_restart", "note": "verify rollout"})).await;
+    assert!(!error && said.contains("Saved one-shot after_restart note"), "{said}");
+    assert_eq!(seimei_core::watches::take_after_restart_note(&state).as_deref(), Some("verify rollout"));
+    assert_eq!(seimei_core::watches::take_after_restart_note(&state), None);
+
+    // handoff_from prepends compact summary + edited files while keeping board title from the new task.
+    let handoff_src = state.join("workers/feedface.jsonl");
+    std::fs::write(
+        &handoff_src,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"id": 1, "type": "tool", "name": "Edit", "summary": "crates/core/src/tasks.rs"}),
+            json!({"id": 2, "type": "tool", "name": "Read", "summary": "README.md"}),
+            json!({"id": 3, "type": "assistant", "text": "Implemented step 1 and verified unit tests."}),
+        ),
+    )
+    .unwrap();
+    let mut bad_ho = summon("bad-ho", "continue", &work);
+    bad_ho["handoff_from"] = json!("missing-worker");
+    let (said, error) = call(&app, "summon", bad_ho).await;
+    assert!(error && said.contains("to hand off from"), "{said}");
+
+    // Seed cached quota >= 75% to verify non-blocking inline quota heads-up on summon.
+    let mut qwins = serde_json::Map::new();
+    qwins.insert(
+        "five_hour".into(),
+        json!({"label": "5-hour", "utilization": 0.84, "resets_at": seimei_core::util::now() + 3600.0}),
+    );
+    app.usage.set_windows(seimei_core::workers::harness::KIND, qwins, "allowed", "test");
+
+    let mut ho = summon("followup", "Finish integration checks.", &work);
+    ho["handoff_from"] = json!("feedface");
+    let (said, error) = call(&app, "summon", ho).await;
+    assert!(!error, "{said}");
+    assert!(said.contains("Quota heads-up: 5-hour window 84.00% used"), "{said}");
+    let fu = app.pool.find("followup").unwrap();
+    let fu_rec = fu.rec();
+    assert!(fu_rec.task.starts_with("## Handoff from feedface (feedface)\nFinal summary:\nImplemented step 1"), "{}", fu_rec.task);
+    assert!(fu_rec.task.contains("- crates/core/src/tasks.rs") && !fu_rec.task.contains("README.md"), "{}", fu_rec.task);
+    assert_eq!(app.pool.current(&fu.id).map(|(_, t)| t).as_deref(), Some("Finish integration checks"));
+    let fu2 = fu.clone();
+    assert!(until(20, || fu2.state() == "done").await, "{}", fu.state());
+
+    // timeout_mins validates >= 1, nudges on deadline, then stops after grace if still running.
+    let mut bad_to = summon("bad-to", "!run", &work);
+    bad_to["timeout_mins"] = json!(0);
+    let (said, error) = call(&app, "summon", bad_to).await;
+    assert!(error && said.contains("positive integer"), "{said}");
+
+    let mut timed = summon("timed", "!run", &work);
+    timed["timeout_mins"] = json!(1);
+    timed["ephemeral"] = json!(true);
+    let (said, error) = call(&app, "summon", timed).await;
+    assert!(!error && said.contains("Timeout 1 min."), "{said}");
+    let tw = app.pool.find("timed").unwrap();
+    let tw2 = tw.clone();
+    assert!(until(10, || tw2.state() == "stopped").await, "{}", tw.state());
+    assert_eq!(tw.rec().summary, "Stopped (time budget reached).");
+    assert!(
+        tw.log.after(0).iter().any(|e| e["type"] == "system" && e["text"] == "Time budget reached; nudging to wrap up."),
+        "{:?}",
+        tw.log.after(0)
+    );
+
+    // session_spawn / session_close validation stays hermetic (never spawns or kills real desktop sessions).
+    let (said, error) = call(&app, "session_spawn", json!({})).await;
+    assert!(error && said.contains("needs cwd"), "{said}");
+    let (said, error) = call(&app, "session_spawn", json!({"cwd": work.join("does-not-exist")})).await;
+    assert!(error && said.contains("No such folder"), "{said}");
+    let (said, error) = call(&app, "session_spawn", json!({"cwd": &work, "effort": "bogus"})).await;
+    assert!(error && said.contains("effort is one of"), "{said}");
+    let (said, error) = call(&app, "session_close", json!({"session": "no-such-session-xyz"})).await;
+    assert!(error && said.contains("No single running session matches"), "{said}");
 }

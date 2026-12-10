@@ -242,6 +242,20 @@ impl App {
         let _ = watches.plugins.set(pool.plugins.clone());
         let p = pool.clone();
         let _ = watches.worker_state.set(Box::new(move |id| p.get(id).map(|w| w.state())));
+        let p = pool.clone();
+        let _ = watches.worker_report.set(Box::new(move |id| {
+            let w = p.get(id)?;
+            let r = w.rec();
+            let text = if !r.result.trim().is_empty() {
+                r.result
+            } else if let Some(last) = seimei_core::tools::peek_log_last_assistant(w.log.path()) {
+                last
+            } else {
+                r.summary
+            };
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }));
         let line = Arc::new(seimei_core::voice::Line::default());
         let secrets = Arc::new(Secrets::new(state, events.clone(), approvals.clone()));
         let tools = Arc::new(Tools {
