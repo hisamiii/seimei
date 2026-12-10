@@ -232,7 +232,7 @@ Dictation, voice and plugins:
 
 The binary, the server and the clients:
 
-- `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, and `adb.rs` the watch's adb relay.
+- `crates/server/src/lib.rs`: every HTTP route. `commands.rs` holds the server-driven slash command registry and handlers, `threads.rs` has the handlers for side threads, watch rules and the files gallery, and `adb.rs` the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
 - `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer, `theme-boot.js`, `theme.js` and `themepick.js` for themes. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: `android/app` holds the Compose phone app, and `android/wear` holds the Wear OS watch app. `android/shared` holds the shared API, chat model, theme tokens, `Dictation.kt`, `Voice.kt`, and native WebRTC AEC3 echo canceller.
