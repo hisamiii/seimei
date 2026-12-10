@@ -67,6 +67,37 @@ const BUNDLE_ONE_MAX: usize = 600;
 const BUNDLE_TOTAL_MAX: usize = 4000;
 /// Grace window for suppressing the last worker's redundant end wake-up if `all_ended` fires first.
 const BUNDLE_GRACE: f64 = 30.0;
+/// One-shot restart handoff note file under seimei's data directory.
+pub const AFTER_RESTART_FILE: &str = "after_restart";
+
+/// Persists (or clears when blank) a one-shot `<state>/after_restart` note file atomically.
+pub fn save_after_restart_note(state: &Path, note: &str) -> std::io::Result<bool> {
+    let path = state.join(AFTER_RESTART_FILE);
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    let body = format!("{}\n", chars(trimmed, 2000));
+    crate::util::write_file(&path, body.as_bytes())?;
+    Ok(true)
+}
+
+/// Atomically consumes and deletes `<state>/after_restart`, returning its trimmed text if non-empty.
+pub fn take_after_restart_note(state: &Path) -> Option<String> {
+    static CLAIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = state.join(AFTER_RESTART_FILE);
+    let n = CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let claim = state.join(format!("{AFTER_RESTART_FILE}.taking.{}.{n}", std::process::id()));
+    std::fs::rename(&path, &claim).ok()?;
+    let text = std::fs::read_to_string(&claim).unwrap_or_default();
+    let _ = std::fs::remove_file(&claim);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
 
 /// "40s", "12 min", "3 h 5 min".
 pub fn mins(s: f64) -> String {

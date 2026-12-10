@@ -38,6 +38,10 @@ const MAX_RUNNING: usize = 5;
 const PEEK_MAX: usize = 6000;
 /// A full peek's last message, at most: a whole report, still bounded.
 pub const PEEK_FULL_MAX: usize = 32_000;
+/// Maximum characters kept for a handoff_from worker's final summary.
+pub const HANDOFF_SUMMARY_MAX: usize = 1500;
+/// Maximum unique edited/written file paths included in a handoff_from block.
+pub const HANDOFF_FILES_MAX: usize = 20;
 /// Required summon fields: sizing choices live in the tool schema.
 const SUMMON_PICKS: [&str; 4] = ["cwd", "model", "effort", "context"];
 
@@ -50,7 +54,7 @@ fn is_upstream_not_found(text: &str) -> bool {
     upper.contains("NOT_FOUND") && upper.contains("404")
 }
 
-fn safe_worker_log(state: &Path, key: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn safe_worker_log(state: &Path, key: &str) -> Option<std::path::PathBuf> {
     let id = key.trim();
     if id.is_empty()
         || id.len() > 64
@@ -60,6 +64,87 @@ fn safe_worker_log(state: &Path, key: &str) -> Option<std::path::PathBuf> {
     }
     let path = state.join("workers").join(format!("{id}.jsonl"));
     path.is_file().then_some(path)
+}
+
+fn is_edit_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "edit"
+            | "write"
+            | "write_file"
+            | "edit_file"
+            | "multiedit"
+            | "notebookedit"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_to_file"
+            | "create_file"
+            | "apply_patch"
+            | "patch"
+    )
+}
+
+/// Parses a worker `.jsonl` log for deduplicated file paths touched by edit/write tools, capped at `limit`.
+/// Returns `(kept_paths, overflow_count)`.
+pub fn edited_files_from_log(path: &Path, limit: usize) -> (Vec<String>, usize) {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = std::fs::File::open(path) else { return (vec![], 0) };
+    let mut reader = BufReader::with_capacity(32 * 1024, file);
+    let mut line = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = vec![];
+    let mut overflow = 0usize;
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut line) else { break };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() || !crate::util::has_bytes(trimmed, b"\"tool\"") {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_slice::<Value>(trimmed) else { continue };
+        if ev["type"] != "tool" {
+            continue;
+        }
+        let name = ev["name"].as_str().unwrap_or("");
+        if !is_edit_tool(name) {
+            continue;
+        }
+        let summary = ev["summary"].as_str().unwrap_or("").trim();
+        if summary.is_empty() || !seen.insert(summary.to_string()) {
+            continue;
+        }
+        if kept.len() < limit {
+            kept.push(summary.to_string());
+        } else {
+            overflow += 1;
+        }
+    }
+    (kept, overflow)
+}
+
+/// Builds a compact `## Handoff from <name> (<id>)` prefix from a prior worker's summary and edited file list.
+pub fn format_handoff(name: &str, id: &str, summary: Option<&str>, files: &[String], extra_files: usize) -> String {
+    let mut out = format!("## Handoff from {name} ({id})\nFinal summary:\n");
+    match summary.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if s.chars().count() > HANDOFF_SUMMARY_MAX => {
+            out.push_str(&format!("{}...", chars(s, HANDOFF_SUMMARY_MAX).trim_end()));
+        }
+        Some(s) => out.push_str(s),
+        None => out.push_str("(no summary recorded)"),
+    }
+    if !files.is_empty() {
+        out.push_str("\n\nFiles edited/written:\n");
+        for f in files {
+            out.push_str(&format!("- {f}\n"));
+        }
+        if extra_files > 0 {
+            out.push_str(&format!("- (+{extra_files} more)\n"));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 fn format_peek_event(ev: &Value) -> Option<String> {
@@ -767,6 +852,16 @@ impl Tools {
                 true,
             );
         }
+        let timeout_mins = match a.get("timeout_mins") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let parsed = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+                match parsed.and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1) {
+                    Some(n) => Some(n),
+                    None => return text("Could not summon: timeout_mins must be a positive integer (minutes).", true),
+                }
+            }
+        };
         let tools = (a["tools"].as_array().into_iter().flatten()).map(as_text).collect();
         let context =
             opt("context").unwrap_or_else(|| crate::plan::get().contexts().last().copied().unwrap_or("256k").into());
@@ -786,6 +881,8 @@ impl Tools {
             worktree: opt("worktree"),
             quiet: flag(&a["quiet"]),
             ephemeral: flag(&a["ephemeral"]),
+            timeout_mins,
+            handoff_from: opt("handoff_from"),
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -809,6 +906,9 @@ impl Tools {
         if r.ephemeral {
             said += " Ephemeral (not on the board).";
         }
+        if let Some(mins) = r.timeout_mins {
+            said += &format!(" Timeout {mins} min.");
+        }
         if let Some(t) = &r.worktree {
             said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);
         }
@@ -818,6 +918,10 @@ impl Tools {
         let (pool, w2) = (self.pool.clone(), w.clone());
         if let Ok(Some(crowd)) = tokio::task::spawn_blocking(move || writers(&pool, &w2)).await {
             said += &format!("\n\n{crowd}");
+        }
+        let hkey = self.pool.harness_key(r.harness.as_deref());
+        if let Some(quota) = self.usage.quota_heads_up(&hkey, &r.model) {
+            said += &format!("\n\n{quota}");
         }
         text(&said, false)
     }
@@ -1035,6 +1139,8 @@ impl Tools {
             "watch" => self.watch(a),
             "session_peek" => self.session_peek(a),
             "session_message" => self.session_message(a),
+            "session_spawn" => self.session_spawn(a),
+            "session_close" => self.session_close(a),
             _ => text(&format!("Tool '{name}' not found"), true),
         }
     }
@@ -1165,6 +1271,11 @@ impl Tools {
                 let said = if self.watches.remove(&id) { format!("Removed {id}.") } else { "No such rule.".into() };
                 text(&said, false)
             }
+            Some("after_restart") => match crate::watches::save_after_restart_note(self.pool.state(), &arg(a, "note")) {
+                Ok(true) => text("Saved one-shot after_restart note.", false),
+                Ok(false) => text("Cleared after_restart note.", false),
+                Err(e) => text(&format!("Could not save after_restart note: {e}"), true),
+            },
             Some("add") => {
                 let or =
                     |k: &str, d: &str| Some(arg(a, k)).filter(|v| truthy(&a[k]) && !v.is_empty()).unwrap_or(d.into());
@@ -1304,6 +1415,81 @@ impl Tools {
                 None => text(&format!("Typed into {}'s window and sent.", s.name), false),
             },
             Err(e) => text(&format!("Not sent to {}: {e}", s.name), true),
+        }
+    }
+
+    /// Spawns a new interactive session in its own terminal, detached outside seimei's cgroup when permitted.
+    fn session_spawn(&self, a: &Value) -> Value {
+        let opt = |k: &str| Some(arg(a, k)).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let raw_cwd = arg(a, "cwd");
+        if raw_cwd.trim().is_empty() {
+            return text("session_spawn needs cwd.", true);
+        }
+        let expanded = std::path::PathBuf::from(crate::paths::expand(raw_cwd.trim()));
+        let denied = self.pool.denied();
+        if crate::permissions::path_denied(&expanded, &denied) {
+            return text("Refused: that folder is denied.", true);
+        }
+        let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        if crate::permissions::path_denied(&canon, &denied) {
+            return text("Refused: that folder is denied.", true);
+        }
+        if !canon.is_dir() {
+            return text(&format!("No such folder: {}", canon.display()), true);
+        }
+        let cwd = canon.display().to_string();
+        let title = opt("title").unwrap_or_else(|| {
+            canon.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "session".into())
+        });
+        let spec = sessions::SpawnSpec {
+            cwd: cwd.clone(),
+            harness: opt("harness"),
+            model: opt("model"),
+            effort: opt("effort"),
+            title: Some(title.clone()),
+            prompt: opt("prompt"),
+        };
+        let empty = std::collections::BTreeMap::new();
+        let agents = self.pool.agents.get().unwrap_or(&empty);
+        let default_cli = seimei_proto::Options::default().cli_path().display().to_string();
+        let inner = match sessions::build_spawn_argv(&spec, &default_cli, agents) {
+            Ok(v) => v,
+            Err(e) => return text(&format!("Could not spawn session: {e}"), true),
+        };
+        let detach = crate::util::detach_argv("seimei-sessions");
+        let full = match sessions::build_terminal_cmd(self.pool.terminal(), &cwd, &title, &inner, &detach) {
+            Ok(v) => v,
+            Err(e) => return text(&format!("Could not spawn session: {e}"), true),
+        };
+        match sessions::spawn_detached_argv(&full, &cwd) {
+            Ok(pid) => {
+                let escaped = if detach.is_empty() { "" } else { ", outside seimei's cgroup" };
+                text(&format!("Spawned session \"{title}\" in {cwd} (pid {pid}{escaped})."), false)
+            }
+            Err(e) => text(&format!("Could not spawn session: {e}"), true),
+        }
+    }
+
+    /// Cleanly terminates a targeted interactive session by id, pid, name or alias without hanging on terminal close prompts.
+    fn session_close(&self, a: &Value) -> Value {
+        let key = arg(a, "session");
+        if key.trim().is_empty() {
+            return text("session_close needs session (id, pid, name or alias).", true);
+        }
+        let own = self.pool.own_sessions();
+        let Some(s) = sessions::find_any(&key, &own, Some(&self.pool.aliases)) else {
+            return text(&format!("No single running session matches \"{key}\"."), true);
+        };
+        if own.contains_key(&s.session_id) {
+            return text("Refused: cannot close seimei's own session with session_close.", true);
+        }
+        let pid = match sessions::close_target_pid(&s) {
+            Ok(p) => p,
+            Err(e) => return text(&format!("Could not close {}: {e}", s.name), true),
+        };
+        match sessions::terminate_session_pid(pid, flag(&a["force"])) {
+            Ok(how) => text(&format!("Closed session \"{}\" (pid {pid}): {how}.", s.name), false),
+            Err(e) => text(&format!("Could not close \"{}\" (pid {pid}): {e}", s.name), true),
         }
     }
 
@@ -1603,6 +1789,38 @@ mod tests {
         assert_eq!(safe_worker_log(&dir, "deadbeef"), Some(log));
         assert_eq!(safe_worker_log(&dir, "../deadbeef"), None);
         assert_eq!(safe_worker_log(&dir, "a/b"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_extracts_deduped_edited_files_and_compact_summary() {
+        let dir = std::env::temp_dir().join(format!("seimei-handoff-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("w1.jsonl");
+        let mut rows = vec![
+            json!({"id": 1, "type": "tool", "name": "Read", "summary": "src/ignored.rs"}).to_string(),
+            json!({"id": 2, "type": "tool", "name": "Edit", "summary": "src/a.rs"}).to_string(),
+            json!({"id": 3, "type": "tool", "name": "Write", "summary": "src/b.rs"}).to_string(),
+            json!({"id": 4, "type": "tool", "name": "edit_file", "summary": "src/a.rs"}).to_string(),
+        ];
+        for i in 0..25 {
+            rows.push(json!({"id": 10 + i, "type": "tool", "name": "Write", "summary": format!("src/f{i}.rs")}).to_string());
+        }
+        std::fs::write(&log, rows.join("\n") + "\n").unwrap();
+
+        let (files, overflow) = edited_files_from_log(&log, HANDOFF_FILES_MAX);
+        assert_eq!(files.len(), HANDOFF_FILES_MAX);
+        assert_eq!(files[0], "src/a.rs");
+        assert_eq!(files[1], "src/b.rs");
+        assert!(!files.iter().any(|f| f.contains("ignored")), "{files:?}");
+        assert_eq!(overflow, 7);
+
+        let block = format_handoff("scout", "w1", Some(&"R".repeat(HANDOFF_SUMMARY_MAX + 50)), &files, overflow);
+        assert!(block.starts_with("## Handoff from scout (w1)\nFinal summary:\n"), "{block}");
+        assert!(block.contains("..."), "{block}");
+        assert!(block.contains("- src/a.rs\n- src/b.rs"), "{block}");
+        assert!(block.contains("- (+7 more)"), "{block}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

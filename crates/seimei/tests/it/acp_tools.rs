@@ -91,6 +91,8 @@ async fn acp_own_tools() {
             worktree: None,
             quiet: false,
             ephemeral: false,
+            timeout_mins: None,
+            handoff_from: None,
         })
         .await
         .unwrap();

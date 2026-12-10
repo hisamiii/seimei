@@ -91,6 +91,21 @@ const TRIVIAL: [&str; 2] = ["", "No response requested."];
 const SHELL_GRACE: Duration = Duration::from_secs(20);
 const SHELLS_DONE: &str = "seimei: your background commands have finished. Check their output, then finish the task \
      with your report.";
+/// Polite wrap-up prompt sent when a worker's `timeout_mins` wall-clock budget elapses.
+const TIMEOUT_NUDGE: &str = "seimei: time budget reached: stop exploring and report your verified findings now.";
+/// Grace period after `TIMEOUT_NUDGE` before stopping a worker that is still running.
+fn timeout_grace() -> Duration {
+    let s = std::env::var("SEIMEI_TIMEOUT_GRACE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0);
+    Duration::from_secs_f64(s.max(0.05))
+}
+fn timeout_unit_secs() -> f64 {
+    std::env::var("SEIMEI_TIMEOUT_UNIT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0).max(0.05)
+}
+fn deadline_instant(timeout_at: Option<f64>) -> Option<Instant> {
+    let at = timeout_at?;
+    let left = (at - now()).max(0.0);
+    Some(Instant::now() + Duration::from_secs_f64(left))
+}
 /// An ACP agent's text chunks are one event; this long without another, what came so far is said.
 const CHUNK_PAUSE: Duration = Duration::from_millis(500);
 /// A worker cut off by a restart is resumed with this; one resumed this often within the window stays interrupted instead (a crash loop would otherwise keep poking it).
@@ -292,6 +307,12 @@ pub struct Record {
     /// When true, no board item is filed for it and it never triggers board drift.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ephemeral: bool,
+    /// Optional wall-clock budget in minutes; when reached while running, nudge then stop after grace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_mins: Option<u32>,
+    /// Unix timestamp when the wall-clock timeout fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_at: Option<f64>,
     /// "acp:<agent>"; None for the default harness.
     pub harness: Option<String>,
     /// The plugin groups summon granted.
@@ -1011,6 +1032,10 @@ struct Session {
     steps: HashMap<String, String>,
     grace: Option<Instant>,
     idle: Option<Instant>,
+    /// Wall-clock deadline for `timeout_mins`, and whether the wrap-up nudge already went out.
+    timeout_due: Option<Instant>,
+    timeout_nudged: bool,
+    timed_out: bool,
     /// A side thread's quiet turn runs: its answer goes here, not to the log.
     aside: Option<oneshot::Sender<Result<String, String>>>,
 }
@@ -1025,6 +1050,7 @@ async fn next<T>(recv: Option<impl Future<Output = Option<T>>>) -> Option<T> {
 
 impl Session {
     fn new(w: Arc<Worker>) -> Session {
+        let timeout_due = deadline_instant(w.rec().timeout_at);
         Session {
             pool: w.pool(),
             w,
@@ -1045,13 +1071,17 @@ impl Session {
             steps: HashMap::new(),
             grace: None,
             idle: None,
+            timeout_due,
+            timeout_nudged: false,
+            timed_out: false,
             aside: None,
         }
     }
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         loop {
-            let (grace, idle, chunk, stop_due) = (self.grace, self.idle, self.chunk_until, self.stop_due);
+            let (grace, idle, chunk, stop_due, timeout_due) =
+                (self.grace, self.idle, self.chunk_until, self.stop_due, self.timeout_due);
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(c) => self.command(c).await,
@@ -1064,6 +1094,7 @@ impl Session {
                 _ = sleep_until(grace.unwrap_or_else(far)), if grace.is_some() => self.settle(),
                 _ = sleep_until(chunk.unwrap_or_else(far)), if chunk.is_some() => self.flush_chunk(),
                 _ = sleep_until(stop_due.unwrap_or_else(far)), if stop_due.is_some() => self.stop_timed_out().await,
+                _ = sleep_until(timeout_due.unwrap_or_else(far)), if timeout_due.is_some() => self.on_timeout().await,
                 _ = sleep_until(idle.unwrap_or_else(far)), if idle.is_some() => {
                     // Close an idle session's process; the next message resumes it.
                     self.idle = None;
@@ -1073,6 +1104,27 @@ impl Session {
                 }
             }
         }
+    }
+
+    async fn on_timeout(&mut self) {
+        self.timeout_due = None;
+        if self.w.is_thread() || !stoppable(&self.w.state()) {
+            return;
+        }
+        if !self.timeout_nudged {
+            self.timeout_nudged = true;
+            self.timeout_due = Some(Instant::now() + timeout_grace());
+            self.w.add(json!({"type": "system", "text": "Time budget reached; nudging to wrap up."}));
+            if let Some(h) = self.session.as_mut()
+                && let Err(e) = h.send(TIMEOUT_NUDGE, &[])
+            {
+                eprintln!("seimei: timeout nudge for {}: {e}", self.w.name());
+            }
+            return;
+        }
+        self.timed_out = true;
+        self.w.add(json!({"type": "system", "text": "Time budget exceeded after wrap-up grace; stopping."}));
+        self.stop().await;
     }
 
     async fn close(&mut self) {
@@ -1090,6 +1142,9 @@ impl Session {
         self.streamed = false;
         self.shells.clear();
         self.shell_wait = false;
+        self.timeout_due = None;
+        self.timeout_nudged = false;
+        self.timed_out = false;
     }
 
     /// Records a system note when queued mid-turn messages were dropped, returning the suffix for failure reports.
@@ -1216,6 +1271,11 @@ impl Session {
         if !was_turn {
             self.last_text.clear();
             self.message.clear();
+            if self.timeout_due.is_none() {
+                self.timeout_due = deadline_instant(self.w.rec().timeout_at);
+                self.timeout_nudged = false;
+                self.timed_out = false;
+            }
         }
         self.w.add(ev);
         self.w.set("running", |r| r.question = None);
@@ -1674,8 +1734,9 @@ impl Session {
             self.w.set("idle", |_| {});
             return;
         }
+        let summary = if self.timed_out { "Stopped (time budget reached)." } else { "Stopped." };
         self.w.set("stopped", |r| {
-            r.summary = "Stopped.".into();
+            r.summary = summary.into();
             r.question = None;
         });
         self.pool.report(&self.w, "stopped", "");
@@ -1694,6 +1755,12 @@ impl Session {
         self.turn = false;
         self.stopping = false;
         self.stop_due = None;
+        if !ACTIVE.contains(&self.w.state().as_str()) {
+            self.timeout_due = None;
+            self.timeout_nudged = false;
+            self.timed_out = false;
+            self.w.edit(|r| r.timeout_at = None);
+        }
         self.idle = Some(Instant::now() + IDLE_DISCONNECT);
     }
 }
@@ -1822,6 +1889,10 @@ pub struct Summon {
     pub quiet: bool,
     /// When true, no board item is filed for it and it never triggers board drift.
     pub ephemeral: bool,
+    /// Optional wall-clock budget in minutes; when reached while running, nudge then stop after grace.
+    pub timeout_mins: Option<u32>,
+    /// Optional worker id or name whose final summary and edited file list are prepended as a handoff section.
+    pub handoff_from: Option<String>,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -2163,6 +2234,11 @@ impl Pool {
         self.path.parent().unwrap_or(Path::new("."))
     }
 
+    /// Configured terminal command template (`{cwd}` and `{title}` placeholders).
+    pub fn terminal(&self) -> &str {
+        &self.terminal
+    }
+
     /// seimei stops: every shikigami's and thread's process closes as after an idle spell (its transcript complete); the records stay for the restart.
     pub async fn close_all(&self) {
         let all = self.all().into_iter().chain(self.threads());
@@ -2184,7 +2260,7 @@ impl Pool {
             "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
             "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "ephemeral": r.ephemeral,
-            "started": r.started, "archived": self.archive.worker(r), "worktree": r.worktree});
+            "timeout_mins": r.timeout_mins, "started": r.started, "archived": self.archive.worker(r), "worktree": r.worktree});
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
             out["now"] = json!({"id": id, "title": title});
@@ -2613,7 +2689,34 @@ impl Pool {
         } else {
             None
         };
+        let board_title = title_of(&s.task, &name);
+        let task_prompt = match s.handoff_from.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            None => s.task.clone(),
+            Some(from_key) => {
+                let (from_name, from_id, log_path, fallback_summary) = if let Some(prev) = self.find(from_key) {
+                    let pr = prev.rec();
+                    let fb = if !pr.result.trim().is_empty() {
+                        Some(pr.result)
+                    } else if !pr.summary.trim().is_empty() {
+                        Some(pr.summary)
+                    } else {
+                        None
+                    };
+                    (pr.name, prev.id.clone(), prev.log.path().to_path_buf(), fb)
+                } else if let Some(path) = crate::tools::safe_worker_log(self.state(), from_key) {
+                    (from_key.to_string(), from_key.to_string(), path, None)
+                } else {
+                    return Err(format!("no shikigami \"{from_key}\" to hand off from"));
+                };
+                let summary = crate::tools::peek_log_last_assistant(&log_path).or(fallback_summary);
+                let (files, extra) = crate::tools::edited_files_from_log(&log_path, crate::tools::HANDOFF_FILES_MAX);
+                let block = crate::tools::format_handoff(&from_name, &from_id, summary.as_deref(), &files, extra);
+                format!("{block}\n\n---\n\n{}", s.task)
+            }
+        };
+        let timeout_mins = s.timeout_mins.filter(|&m| m >= 1);
         let at = now();
+        let timeout_at = timeout_mins.map(|m| at + f64::from(m) * timeout_unit_secs());
         let model = match (harness, agent) {
             (Some(h), Some(a)) if !a.models.is_empty() => {
                 if s.model.is_empty() {
@@ -2648,7 +2751,7 @@ impl Pool {
         let rec = Record {
             id,
             name: name.clone(),
-            task: s.task.clone(),
+            task: task_prompt.clone(),
             cwd: cwd.clone(),
             model,
             effort: s.effort.clone(),
@@ -2661,6 +2764,8 @@ impl Pool {
             mode: s.mode.clone(),
             quiet: s.quiet,
             ephemeral: s.ephemeral,
+            timeout_mins,
+            timeout_at,
             harness: harness.map(String::from),
             tools,
             worktree: tree.clone(),
@@ -2678,14 +2783,14 @@ impl Pool {
             Err(e) => return undo(e).await,
         };
         if !s.ephemeral
-            && let Err(e) = self.file(&w, &title_of(&s.task, &name), s.project.as_deref(), s.link.as_deref())
+            && let Err(e) = self.file(&w, &board_title, s.project.as_deref(), s.link.as_deref())
         {
             self.workers.lock().unwrap().retain(|x| x.id != w.id);
             let _ = std::fs::remove_file(self.dir.join(format!("{}.jsonl", w.id)));
             return undo(e).await;
         }
-        self.summoned(&w, &s.task);
-        if let Err(e) = w.send(&s.task, None, vec![]).await {
+        self.summoned(&w, &task_prompt);
+        if let Err(e) = w.send(&task_prompt, None, vec![]).await {
             // Its card is in the chat already: it shows as failed, not as starting for good.
             self.plugins.forget(&w.name(), Some(&w.id));
             w.set("failed", |r| r.summary = first_line(&e, 160));

@@ -153,22 +153,8 @@ fn args() -> Args {
 }
 
 /// What runs a watched command apart from seimei's service, so a restart of seimei does not end it.
-/// Under systemd a scope of its own; else a cgroup next to seimei's, since the OpenRC service empties seimei's cgroup on stop.
 fn detach() -> Vec<String> {
-    if seimei_core::util::systemd() {
-        return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"].map(String::from).to_vec();
-    }
-    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let own = own.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").trim_matches('/').to_string();
-    let own = std::path::PathBuf::from("/sys/fs/cgroup").join(own);
-    let Some(parent) = own.parent().filter(|p| p.starts_with("/sys/fs/cgroup/")) else { return vec![] };
-    let leaf = parent.join("seimei-watch");
-    if std::fs::create_dir_all(&leaf).is_err() {
-        return vec![];
-    }
-    // The shell moves itself there, then becomes the command: all it starts stays in that cgroup.
-    let procs = leaf.join("cgroup.procs").display().to_string();
-    vec!["sh".into(), "-c".into(), "{ echo $$ > \"$0\"; } 2>/dev/null; exec \"$@\"".into(), procs]
+    seimei_core::util::detach_argv("seimei-watch")
 }
 
 fn die(msg: &str) -> ! {
@@ -697,8 +683,13 @@ async fn deploy_note(
         })
         .map(|_| deploys::note(&state))
         .unwrap_or_default();
+    let file_note = seimei_core::watches::take_after_restart_note(&state);
+    if let Some(note) = &file_note {
+        let msg = if deploy.is_empty() { format!("After restart: {note}") } else { format!("After restart: {note}\n{deploy}") };
+        dispatcher.wake(&msg);
+    }
     let woken = watches.fire_after_restart(started_at, &deploy);
-    if woken == 0 && !deploy.is_empty() {
+    if woken == 0 && file_note.is_none() && !deploy.is_empty() {
         dispatcher.note(&deploy, Some("deploy"));
     }
 }

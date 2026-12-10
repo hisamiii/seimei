@@ -249,6 +249,32 @@ pub struct Usage {
     codex: Mutex<HarnessCache>,
 }
 
+/// Cached quota threshold above which `summon` appends an inline non-blocking heads-up.
+pub const QUOTA_HEADS_UP: f64 = 0.75;
+
+fn model_matches_window(model: &str, wkey: &str, w: &Value) -> bool {
+    let m = model.to_ascii_lowercase();
+    let tag = format!(
+        "{} {} {}",
+        wkey.to_ascii_lowercase(),
+        w["group"].as_str().unwrap_or("").to_ascii_lowercase(),
+        w["label"].as_str().unwrap_or("").to_ascii_lowercase()
+    );
+    if tag.contains("gemini") {
+        return m.contains("gemini") || (!m.contains("opus") && !m.contains("sonnet") && !m.contains("haiku") && !m.contains("fable") && !m.contains("gpt"));
+    }
+    if tag.contains("3p") {
+        return !m.contains("gemini");
+    }
+    if tag.contains("opus") {
+        return m.contains("opus") || m.contains("fable");
+    }
+    if tag.contains("sonnet") {
+        return m.contains("sonnet");
+    }
+    true
+}
+
 impl Usage {
     pub fn new(state: &Path, events: Option<Arc<EventLog>>) -> Usage {
         let path = state.join("usage.json");
@@ -461,6 +487,38 @@ impl Usage {
             return Some(0.0);
         }
         Some(util)
+    }
+
+    /// Non-blocking inline quota heads-up from already-cached windows when any matching active window is >= 75% used.
+    pub fn quota_heads_up(&self, harness_key: &str, model: &str) -> Option<String> {
+        self.quota_heads_up_at(harness_key, model, now())
+    }
+
+    /// Like `quota_heads_up`, with an explicit timestamp for deterministic tests.
+    pub fn quota_heads_up_at(&self, harness_key: &str, model: &str, at: f64) -> Option<String> {
+        let d = self.data.lock().unwrap();
+        let windows = d["by_harness"][harness_key]["windows"].as_object()?;
+        let mut hits = vec![];
+        for (wkey, w) in windows {
+            let Some(used) = w["utilization"].as_f64() else { continue };
+            if used < QUOTA_HEADS_UP {
+                continue;
+            }
+            let resets = w["resets_at"].as_f64().filter(|&r| r > 0.0);
+            if resets.is_some_and(|r| r <= at) {
+                continue;
+            }
+            if !model_matches_window(model, wkey, w) {
+                continue;
+            }
+            let label = window_label(wkey, w);
+            let reset_part = match resets {
+                Some(r) => format!(" (resets {})", local_time(r, "%a %H:%M")),
+                None => String::new(),
+            };
+            hits.push(format!("{label} window {}% used{reset_part}", pct(used)));
+        }
+        if hits.is_empty() { None } else { Some(format!("Quota heads-up: {}.", hits.join(", "))) }
     }
 
     /// All-time spend per session id across non-default harnesses (Antigravity and Codex).
@@ -2359,6 +2417,38 @@ mod tests {
         assert!(report.contains("Weekly (OAuth) window: 5.00% used"), "{report}");
         assert!(report.contains("Custom Window Key window: 2.00% used"), "{report}");
         assert!(!report.contains("seven_day_opus"), "{report}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_heads_up_reads_cached_windows_non_blocking_and_filters_by_model() {
+        let dir = std::env::temp_dir().join(format!("seimei-quota-hu-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = Usage::new(&dir, None);
+        let at = 1_800_000_000.0;
+
+        // No cached windows -> None.
+        assert_eq!(u.quota_heads_up_at(harness::KIND, "sonnet", at), None);
+
+        // Below 75% -> None; expired window past reset -> None; active Opus >= 75% warns Opus only.
+        let mut wins = Map::new();
+        wins.insert("five_hour".into(), json!({"label": "5-hour", "utilization": 0.60, "resets_at": at + 3600.0}));
+        wins.insert("seven_day".into(), json!({"label": "Weekly", "utilization": 0.90, "resets_at": at - 60.0}));
+        wins.insert("seven_day_opus".into(), json!({"label": "Weekly (Opus)", "utilization": 0.82, "resets_at": at + 86400.0}));
+        u.set_windows(harness::KIND, wins, "allowed", "test");
+
+        assert_eq!(u.quota_heads_up_at(harness::KIND, "sonnet", at), None);
+        let opus = u.quota_heads_up_at(harness::KIND, "opus", at).expect("opus heads-up");
+        assert!(opus.starts_with("Quota heads-up:") && opus.contains("Weekly (Opus) window 82.00% used"), "{opus}");
+
+        // Multi-pool harness filters Gemini vs 3P pools cleanly.
+        let mut agy_wins = Map::new();
+        agy_wins.insert("five_hour".into(), json!({"label": "Gemini 5-hour", "group": "Gemini", "utilization": 0.88, "resets_at": at + 3600.0}));
+        agy_wins.insert("3p-5h".into(), json!({"label": "3P 5-hour", "group": "3P", "utilization": 0.40, "resets_at": at + 3600.0}));
+        u.set_windows("agy", agy_wins, "allowed", "test");
+        assert!(u.quota_heads_up_at("agy", "gemini-pro", at).is_some());
+        assert_eq!(u.quota_heads_up_at("agy", "opus", at), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

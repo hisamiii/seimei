@@ -49,6 +49,8 @@ fn orchestration_tools_on_the_fake_cli() {
     env.set("GIT_AUTHOR_EMAIL", "test@example.invalid");
     env.set("GIT_COMMITTER_NAME", "test");
     env.set("GIT_COMMITTER_EMAIL", "test@example.invalid");
+    env.set("SEIMEI_TIMEOUT_UNIT", "0.25");
+    env.set("SEIMEI_TIMEOUT_GRACE", "0.25");
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(run(state, work.canonicalize().unwrap()));
     drop(rt);
@@ -252,4 +254,79 @@ async fn run(state: PathBuf, work: PathBuf) {
     )
     .await;
     assert!(!error && said.ends_with("they have all ended already, so it fired now."), "{said}");
+
+    // One-shot after_restart note via watch tool persists and consumes atomically.
+    let (said, error) = call(&app, "watch", json!({"action": "after_restart", "note": "verify rollout"})).await;
+    assert!(!error && said.contains("Saved one-shot after_restart note"), "{said}");
+    assert_eq!(seimei_core::watches::take_after_restart_note(&state).as_deref(), Some("verify rollout"));
+    assert_eq!(seimei_core::watches::take_after_restart_note(&state), None);
+
+    // handoff_from prepends compact summary + edited files while keeping board title from the new task.
+    let handoff_src = state.join("workers/feedface.jsonl");
+    std::fs::write(
+        &handoff_src,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"id": 1, "type": "tool", "name": "Edit", "summary": "crates/core/src/tasks.rs"}),
+            json!({"id": 2, "type": "tool", "name": "Read", "summary": "README.md"}),
+            json!({"id": 3, "type": "assistant", "text": "Implemented step 1 and verified unit tests."}),
+        ),
+    )
+    .unwrap();
+    let mut bad_ho = summon("bad-ho", "continue", &work);
+    bad_ho["handoff_from"] = json!("missing-worker");
+    let (said, error) = call(&app, "summon", bad_ho).await;
+    assert!(error && said.contains("to hand off from"), "{said}");
+
+    // Seed cached quota >= 75% to verify non-blocking inline quota heads-up on summon.
+    let mut qwins = serde_json::Map::new();
+    qwins.insert(
+        "five_hour".into(),
+        json!({"label": "5-hour", "utilization": 0.84, "resets_at": seimei_core::util::now() + 3600.0}),
+    );
+    app.usage.set_windows(seimei_core::workers::harness::KIND, qwins, "allowed", "test");
+
+    let mut ho = summon("followup", "Finish integration checks.", &work);
+    ho["handoff_from"] = json!("feedface");
+    let (said, error) = call(&app, "summon", ho).await;
+    assert!(!error, "{said}");
+    assert!(said.contains("Quota heads-up: 5-hour window 84.00% used"), "{said}");
+    let fu = app.pool.find("followup").unwrap();
+    let fu_rec = fu.rec();
+    assert!(fu_rec.task.starts_with("## Handoff from feedface (feedface)\nFinal summary:\nImplemented step 1"), "{}", fu_rec.task);
+    assert!(fu_rec.task.contains("- crates/core/src/tasks.rs") && !fu_rec.task.contains("README.md"), "{}", fu_rec.task);
+    assert_eq!(app.pool.current(&fu.id).map(|(_, t)| t).as_deref(), Some("Finish integration checks"));
+    let fu2 = fu.clone();
+    assert!(until(20, || fu2.state() == "done").await, "{}", fu.state());
+
+    // timeout_mins validates >= 1, nudges on deadline, then stops after grace if still running.
+    let mut bad_to = summon("bad-to", "!run", &work);
+    bad_to["timeout_mins"] = json!(0);
+    let (said, error) = call(&app, "summon", bad_to).await;
+    assert!(error && said.contains("positive integer"), "{said}");
+
+    let mut timed = summon("timed", "!run", &work);
+    timed["timeout_mins"] = json!(1);
+    timed["ephemeral"] = json!(true);
+    let (said, error) = call(&app, "summon", timed).await;
+    assert!(!error && said.contains("Timeout 1 min."), "{said}");
+    let tw = app.pool.find("timed").unwrap();
+    let tw2 = tw.clone();
+    assert!(until(10, || tw2.state() == "stopped").await, "{}", tw.state());
+    assert_eq!(tw.rec().summary, "Stopped (time budget reached).");
+    assert!(
+        tw.log.after(0).iter().any(|e| e["type"] == "system" && e["text"] == "Time budget reached; nudging to wrap up."),
+        "{:?}",
+        tw.log.after(0)
+    );
+
+    // session_spawn / session_close validation stays hermetic (never spawns or kills real desktop sessions).
+    let (said, error) = call(&app, "session_spawn", json!({})).await;
+    assert!(error && said.contains("needs cwd"), "{said}");
+    let (said, error) = call(&app, "session_spawn", json!({"cwd": work.join("does-not-exist")})).await;
+    assert!(error && said.contains("No such folder"), "{said}");
+    let (said, error) = call(&app, "session_spawn", json!({"cwd": &work, "effort": "bogus"})).await;
+    assert!(error && said.contains("effort is one of"), "{said}");
+    let (said, error) = call(&app, "session_close", json!({"session": "no-such-session-xyz"})).await;
+    assert!(error && said.contains("No single running session matches"), "{said}");
 }

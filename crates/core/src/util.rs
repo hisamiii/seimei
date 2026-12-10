@@ -34,6 +34,34 @@ pub fn systemd() -> bool {
     }
 }
 
+/// Command prefix escaping seimei's cgroup so restarts do not kill spawned children.
+/// Under systemd uses a user scope; elsewhere creates a sibling cgroup leaf and falls back to empty when not permitted.
+pub fn detach_argv_with(is_systemd: bool, cgroup_text: &str, cgroup_root: &Path, leaf_name: &str) -> Vec<String> {
+    if is_systemd {
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"].map(String::from).to_vec();
+    }
+    let own = cgroup_text.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").trim_matches('/');
+    if own.is_empty() {
+        return vec![];
+    }
+    let own_path = cgroup_root.join(own);
+    let Some(parent) = own_path.parent().filter(|p| p.starts_with(cgroup_root) && *p != cgroup_root) else {
+        return vec![];
+    };
+    let leaf = parent.join(leaf_name);
+    if std::fs::create_dir_all(&leaf).is_err() {
+        return vec![];
+    }
+    let procs = leaf.join("cgroup.procs").display().to_string();
+    vec!["sh".into(), "-c".into(), "{ echo $$ > \"$0\"; } 2>/dev/null; exec \"$@\"".into(), procs]
+}
+
+/// Command prefix escaping seimei's cgroup for `leaf_name`, falling back gracefully when not permitted.
+pub fn detach_argv(leaf_name: &str) -> Vec<String> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    detach_argv_with(systemd(), &text, Path::new("/sys/fs/cgroup"), leaf_name)
+}
+
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(var) {
         Some(v) if !v.is_empty() => PathBuf::from(v),
@@ -456,5 +484,27 @@ mod tests {
         assert!(c.len() == 8 && c.bytes().all(|b| b"23456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b)));
         assert_eq!(unhex(&hex(b"\x00\xffa")).unwrap(), b"\x00\xffa");
         assert_eq!(b64url_decode("YQ==").unwrap(), b"a");
+    }
+
+    #[test]
+    fn detach_argv_handles_systemd_sibling_cgroup_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("seimei-detach-{}", uuid4()));
+        let seimei_cg = dir.join("user.slice/seimei");
+        std::fs::create_dir_all(&seimei_cg).unwrap();
+
+        let sd = detach_argv_with(true, "0::/user.slice/seimei\n", &dir, "seimei-sessions");
+        assert_eq!(sd, vec!["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"]);
+
+        let openrc = detach_argv_with(false, "0::/user.slice/seimei\n", &dir, "seimei-sessions");
+        assert_eq!(openrc.len(), 4, "{openrc:?}");
+        assert_eq!(openrc[0], "sh");
+        assert!(openrc[3].ends_with("user.slice/seimei-sessions/cgroup.procs"), "{openrc:?}");
+        assert!(dir.join("user.slice/seimei-sessions").is_dir());
+
+        // Missing or root-only cgroup falls back gracefully to an empty prefix.
+        assert!(detach_argv_with(false, "", &dir, "seimei-sessions").is_empty());
+        assert!(detach_argv_with(false, "0::/\n", &dir, "seimei-sessions").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

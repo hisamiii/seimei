@@ -108,6 +108,15 @@
      "ephemeral": {
       "type": "boolean",
       "description": "when true, no board item is filed for this shikigami and it never triggers board drift (for one-shot lookups or scouting); its log, peek and watch work as usual"
+     },
+     "timeout_mins": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "optional wall-clock budget in minutes; when reached while still running, seimei sends a wrap-up nudge and stops the shikigami after a 60s grace period"
+     },
+     "handoff_from": {
+      "type": "string",
+      "description": "optional prior shikigami id or name; prepends its concise final summary and deduplicated list of edited/written files to the new task"
      }
     },
     "required": [
@@ -426,6 +435,76 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
+   "description": "Spawn a new interactive agent session in a terminal window, detached outside seimei's cgroup when permitted so a seimei restart will not kill it. cwd is required; harness (default harness or configured acp:<name>), model, effort, title and prompt are optional.",
+   "inputSchema": {
+    "properties": {
+     "cwd": {
+      "type": "string",
+      "description": "working directory for the new session"
+     },
+     "harness": {
+      "type": "string",
+      "description": "optional harness name (default harness or configured acp:<name>)"
+     },
+     "model": {
+      "type": "string",
+      "description": "optional model id or alias"
+     },
+     "effort": {
+      "type": "string",
+      "enum": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "description": "optional reasoning effort for the default harness"
+     },
+     "title": {
+      "type": "string",
+      "description": "optional terminal title and session name"
+     },
+     "prompt": {
+      "type": "string",
+      "description": "optional initial prompt"
+     }
+    },
+    "required": [
+     "cwd"
+    ],
+    "type": "object"
+   },
+   "name": "session_spawn"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Cleanly close an interactive session by name, pid, session id or alias by terminating its session process directly (SIGTERM, then SIGKILL after grace) so terminal confirm-close prompts do not hang. Only close a user's session when they asked for it.",
+   "inputSchema": {
+    "properties": {
+     "session": {
+      "type": "string",
+      "description": "the session's name, pid, session id or alias"
+     },
+     "force": {
+      "type": "boolean",
+      "default": false,
+      "description": "use a shorter grace window before SIGKILL"
+     }
+    },
+    "required": [
+     "session"
+    ],
+    "type": "object"
+   },
+   "name": "session_close"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
    "description": "Your own name for a session (like dev or asr) that holds when it is renamed: sessions, session_peek and adopt take it, and sessions shows its SendMessage address. session: its current name, pid or alias; leave alias empty to remove it. Without arguments: the list.",
    "inputSchema": {
     "properties": {
@@ -657,7 +736,8 @@
       "enum": [
        "add",
        "list",
-       "remove"
+       "remove",
+       "after_restart"
       ]
      },
      "trigger": {

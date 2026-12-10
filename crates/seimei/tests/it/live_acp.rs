@@ -119,6 +119,8 @@ async fn dsh_shikigami_live() {
             worktree: None,
             quiet: false,
             ephemeral: false,
+            timeout_mins: None,
+            handoff_from: None,
         })
         .await
         .unwrap();

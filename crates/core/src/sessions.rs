@@ -1359,6 +1359,165 @@ impl Watcher {
     }
 }
 
+/// Parameters for `session_spawn`: an interactive session launched outside seimei's cgroup.
+#[derive(Clone, Debug, Default)]
+pub struct SpawnSpec {
+    pub cwd: String,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub title: Option<String>,
+    pub prompt: Option<String>,
+}
+
+/// Builds the inner agent CLI argv for `session_spawn` without spawning anything.
+pub fn build_spawn_argv(
+    spec: &SpawnSpec,
+    default_cli: &str,
+    agents: &std::collections::BTreeMap<String, crate::workers::Agent>,
+) -> Result<Vec<String>, String> {
+    if let Some(e) = spec.effort.as_deref().filter(|e| !e.is_empty())
+        && !crate::workers::EFFORTS.contains(&e)
+    {
+        return Err(format!("effort is one of {}", crate::workers::EFFORTS.join(", ")));
+    }
+    let harness = spec.harness.as_deref().map(str::trim).filter(|h| !h.is_empty());
+    let def_kind = crate::workers::harness::KIND;
+    if harness.is_none() || harness == Some(def_kind) {
+        let mut argv = vec![default_cli.to_string()];
+        if let Some(m) = spec.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            argv.extend(["--model".into(), crate::plan::get().model_id(m)]);
+        }
+        if let Some(e) = spec.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            argv.extend(["--effort".into(), e.to_string()]);
+        }
+        if let Some(t) = spec.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            argv.extend(["--name".into(), t.to_string()]);
+        }
+        if let Some(p) = spec.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            argv.push(p.to_string());
+        }
+        return Ok(argv);
+    }
+    let raw = harness.unwrap_or("");
+    let key = raw.strip_prefix("acp:").unwrap_or(raw);
+    let Some(agent) = agents.get(key) else {
+        let mut known: Vec<String> = vec![def_kind.to_string()];
+        known.extend(agents.keys().map(|k| format!("acp:{k}")));
+        return Err(format!("unknown harness \"{raw}\"; one of {}", known.join(", ")));
+    };
+    let mut argv = vec![agent.command.clone()];
+    if let Some(m) = spec.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        if !agent.models.is_empty() && !agent.models.iter().any(|x| x == m) {
+            return Err(format!("model for acp:{key} is one of {}", agent.models.join(", ")));
+        }
+        argv.extend(["--model".into(), m.to_string()]);
+    }
+    if let Some(p) = spec.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        argv.push(p.to_string());
+    }
+    Ok(argv)
+}
+
+/// Wraps an inner agent argv in the configured terminal template and cgroup-escape `detach` prefix.
+pub fn build_terminal_cmd(
+    terminal_template: &str,
+    cwd: &str,
+    title: &str,
+    inner_argv: &[String],
+    detach: &[String],
+) -> Result<Vec<String>, String> {
+    if inner_argv.is_empty() {
+        return Err("empty agent command".into());
+    }
+    let mut argv = detach.to_vec();
+    let tpl = terminal_template.trim();
+    if !tpl.is_empty() {
+        let filled = tpl
+            .replace("{cwd}", &crate::util::sh_quote(cwd))
+            .replace("{title}", &crate::util::sh_quote(title));
+        let parsed = shlex::split(&filled).filter(|a| !a.is_empty()).ok_or("the terminal command does not parse")?;
+        argv.extend(parsed);
+    }
+    argv.extend(inner_argv.iter().cloned());
+    Ok(argv)
+}
+
+/// Spawns `argv` detached in its own session (`setsid`) with harness session env vars stripped, reaping on exit.
+pub fn spawn_detached_argv(argv: &[String], cwd: &str) -> Result<u32, String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let Some((prog, args)) = argv.split_first() else {
+        return Err("empty command".into());
+    };
+    let mut c = Command::new(prog);
+    c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    crate::workers::harness::strip_env(&mut c);
+    // SAFETY: setsid only moves the child into a session of its own between fork and exec.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = c.spawn().map_err(|e| format!("{prog}: {e}"))?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+/// Resolves the local OS pid to terminate for `session_close`, refusing invalid or self pids.
+pub fn close_target_pid(s: &Live) -> Result<i64, String> {
+    let pid = match source_for(s) {
+        Some(src) => src.holder_pid(s).filter(|&p| p > 0).or((s.pid > 0).then_some(s.pid)).ok_or_else(|| {
+            format!("{} ({}) has no local process pid to close", s.name, s.kind)
+        })?,
+        None if s.pid > 0 => s.pid,
+        None => return Err(format!("{} has no local process pid to close", s.name)),
+    };
+    if pid <= 1 || pid == std::process::id() as i64 {
+        return Err(format!("refusing to terminate unsafe pid {pid}"));
+    }
+    Ok(pid)
+}
+
+/// Terminates an interactive session process directly (SIGTERM, then SIGKILL after grace) so terminal close prompts never hang.
+pub fn terminate_session_pid(pid: i64, force: bool) -> Result<&'static str, String> {
+    if pid <= 1 || pid == std::process::id() as i64 {
+        return Err(format!("refusing to terminate unsafe pid {pid}"));
+    }
+    if !procfs::alive(pid) {
+        return Ok("already exited");
+    }
+    // SAFETY: kill only sends a POSIX signal to the validated pid.
+    let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok("already exited");
+        }
+        return Err(format!("could not signal pid {pid}: {err}"));
+    }
+    let steps = if force { 8 } else { 40 };
+    for _ in 0..steps {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if !procfs::alive(pid) {
+            return Ok("terminated cleanly (SIGTERM)");
+        }
+    }
+    // SAFETY: kill only sends SIGKILL after SIGTERM grace expired.
+    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if !procfs::alive(pid) {
+            return Ok("killed (SIGKILL)");
+        }
+    }
+    Ok("signaled (SIGKILL)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1706,5 +1865,69 @@ mod tests {
         assert_eq!(evs[1]["summary"], "echo hi");
         assert_eq!(evs[1]["command"], "echo hi\necho bye");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_spawn_argv_and_terminal_cmd_validate_and_quote() {
+        let mut agents = std::collections::BTreeMap::new();
+        agents.insert(
+            "agy".into(),
+            crate::workers::Agent {
+                command: "/usr/bin/agy".into(),
+                models: vec!["gemini-pro".into(), "gemini-flash".into()],
+                ..Default::default()
+            },
+        );
+        let spec = SpawnSpec {
+            cwd: "/tmp/my repo".into(),
+            harness: None,
+            model: Some("sonnet".into()),
+            effort: Some("high".into()),
+            title: Some("dev box".into()),
+            prompt: Some("check logs".into()),
+        };
+        let argv = build_spawn_argv(&spec, "/usr/bin/agent", &agents).unwrap();
+        assert_eq!(argv, vec!["/usr/bin/agent", "--model", "sonnet", "--effort", "high", "--name", "dev box", "check logs"]);
+
+        let acp_spec = SpawnSpec {
+            cwd: "/tmp".into(),
+            harness: Some("acp:agy".into()),
+            model: Some("gemini-pro".into()),
+            prompt: Some("hi".into()),
+            ..Default::default()
+        };
+        assert_eq!(build_spawn_argv(&acp_spec, "/usr/bin/agent", &agents).unwrap(), vec!["/usr/bin/agy", "--model", "gemini-pro", "hi"]);
+
+        let bad_effort = SpawnSpec { effort: Some("ultra".into()), ..Default::default() };
+        assert!(build_spawn_argv(&bad_effort, "/usr/bin/agent", &agents).is_err());
+        let bad_harness = SpawnSpec { harness: Some("acp:nope".into()), ..Default::default() };
+        assert!(build_spawn_argv(&bad_harness, "/usr/bin/agent", &agents).is_err());
+        let bad_model = SpawnSpec { harness: Some("acp:agy".into()), model: Some("wrong".into()), ..Default::default() };
+        assert!(build_spawn_argv(&bad_model, "/usr/bin/agent", &agents).is_err());
+
+        let detach = vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--".into()];
+        let full = build_terminal_cmd("term --dir {cwd} --title {title}", "/tmp/my repo", "dev box", &argv, &detach).unwrap();
+        assert_eq!(
+            full,
+            vec![
+                "systemd-run", "--user", "--scope", "--", "term", "--dir", "/tmp/my repo", "--title", "dev box",
+                "/usr/bin/agent", "--model", "sonnet", "--effort", "high", "--name", "dev box", "check logs"
+            ]
+        );
+    }
+
+    #[test]
+    fn session_close_refuses_unsafe_pids_and_terminates_child_cleanly() {
+        assert!(terminate_session_pid(0, false).is_err());
+        assert!(terminate_session_pid(1, false).is_err());
+        assert!(terminate_session_pid(std::process::id() as i64, false).is_err());
+
+        // Spawn a hermetic dummy child process and verify clean SIGTERM termination.
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i64;
+        let how = terminate_session_pid(pid, false).unwrap();
+        let _ = child.wait();
+        assert!(how.contains("SIGTERM") || how.contains("exited"), "{how}");
+        assert!(!procfs::alive(pid));
     }
 }

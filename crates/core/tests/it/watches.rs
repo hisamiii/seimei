@@ -549,3 +549,25 @@ fn bundled_all_done_inlines_reports_and_tracks_suppression() {
     assert!(!w.bundles_worker("w2"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn one_shot_after_restart_file_saves_and_consumes_atomically() {
+    let dir = std::env::temp_dir().join(format!("seimei-after-restart-file-{}", seimei_core::util::uuid4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(seimei_core::watches::take_after_restart_note(&dir), None);
+
+    assert!(seimei_core::watches::save_after_restart_note(&dir, "  verify deploy & run smoke  ").unwrap());
+    assert!(dir.join("after_restart").exists());
+    assert_eq!(
+        seimei_core::watches::take_after_restart_note(&dir).as_deref(),
+        Some("verify deploy & run smoke")
+    );
+    assert!(!dir.join("after_restart").exists());
+    assert_eq!(seimei_core::watches::take_after_restart_note(&dir), None);
+
+    assert!(seimei_core::watches::save_after_restart_note(&dir, "temp").unwrap());
+    assert!(!seimei_core::watches::save_after_restart_note(&dir, "   ").unwrap());
+    assert!(!dir.join("after_restart").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
