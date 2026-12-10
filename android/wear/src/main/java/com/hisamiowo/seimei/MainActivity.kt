@@ -7,11 +7,17 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -26,10 +32,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.wear.compose.foundation.BasicSwipeToDismissBox
-import androidx.wear.compose.foundation.rememberSwipeToDismissBoxState
 import androidx.wear.compose.foundation.CurvedTextStyle
 import androidx.wear.compose.foundation.LocalAmbientModeManager
 import androidx.wear.compose.foundation.rememberAmbientModeManager
+import androidx.wear.compose.foundation.rememberSwipeToDismissBoxState
+import androidx.wear.compose.material3.AppScaffold
 import androidx.wear.compose.material3.TimeText
 import androidx.wear.compose.material3.timeTextCurvedText
 import kotlinx.coroutines.delay
@@ -49,20 +56,29 @@ class MainActivity : ComponentActivity() {
         })
         take(intent)
         setContent {
-            // Watching ambient mode makes the app own its look there: it stays on screen, dimmed and without animations.
+            // Watching ambient mode makes the app own its look there: pure black OLED-safe minimal summary, no animations.
             CompositionLocalProvider(LocalAmbientModeManager provides rememberAmbientModeManager()) {
                 val amb = ambient()
                 LaunchedEffect(amb) { vm.onAmbient(amb) }
                 WearTheme(vm.theme, vm.customTheme) {
                     val t = LocalT.current
-                    Box(Modifier.fillMaxSize().background(if (amb) Color.Black else t.surface)) {
-                        if (vm.phase == Phase.Pair) PairScreen(vm) else Nav(vm)
-                        TimeText(contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 6.dp)) { time ->
-                            timeTextCurvedText(time, CurvedTextStyle(color = t.text2, fontSize = SMALL, fontWeight = FontWeight.Medium, fontFamily = Sans))
+                    if (amb) {
+                        AmbientScreen(vm)
+                    } else {
+                        AppScaffold(
+                            containerColor = t.surface,
+                            timeText = {
+                                TimeText(contentPadding = PaddingValues(top = 6.dp)) { time ->
+                                    timeTextCurvedText(time, CurvedTextStyle(color = t.text2, fontSize = SMALL, fontWeight = FontWeight.Medium, fontFamily = Sans))
+                                }
+                            },
+                        ) {
+                            Box(Modifier.fillMaxSize()) {
+                                if (vm.phase == Phase.Pair) PairScreen(vm) else Nav(vm)
+                                if (vm.phase == Phase.Ready) Rim(vm, usageArc = vm.stack.last() != Screen.Usage)
+                                Snack(vm)
+                            }
                         }
-                        if (vm.phase == Phase.Ready) Rim(vm, usageArc = vm.stack.last() != Screen.Usage)
-                        Snack(vm)
-                        if (amb) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)))
                     }
                 }
             }
@@ -93,6 +109,38 @@ class MainActivity : ComponentActivity() {
         vm.go(Screen.Home)
         vm.homePage = 0
         vm.dictateNow = true
+    }
+}
+
+/** OLED-safe ambient display: pure black background, low-OPR muted text, zero filled blocks or animations. */
+@Composable
+private fun AmbientScreen(vm: Model) {
+    val dim = Color(0xFF8C8C8C)
+    val waiting = vm.waiting + vm.agents().count { it.state == "ask" }
+    val status = when {
+        CallService.call != null -> "Voice call active"
+        waiting > 0 -> "$waiting waiting"
+        vm.busy -> "Working"
+        !vm.online -> "Offline"
+        else -> "Ready"
+    }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        TimeText(contentPadding = PaddingValues(top = 6.dp)) { time ->
+            timeTextCurvedText(time, CurvedTextStyle(color = dim, fontSize = SMALL, fontWeight = FontWeight.Normal, fontFamily = Sans))
+        }
+        Column(
+            Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            T(vm.brand, size = TITLE, color = dim, weight = FontWeight.Normal, lines = 1, align = TextAlign.Center)
+            Box(
+                Modifier.border(1.dp, dim.copy(alpha = 0.6f), CircleShape).padding(horizontal = 12.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                T(status, size = SMALL, color = dim, lines = 1, align = TextAlign.Center)
+            }
+        }
     }
 }
 
@@ -137,12 +185,16 @@ private fun Snack(vm: Model) {
         vm.snack = null
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-        Box(Modifier.padding(bottom = 52.dp).widthIn(max = 150.dp).clip(RoundedCornerShape(14.dp)).background(t.containerHighest)
-            .clickable {
-                vm.snack = null
-                vm.retry?.invoke()
-                vm.retry = null
-            }.padding(horizontal = 10.dp, vertical = 6.dp)) {
+        Box(
+            Modifier.padding(bottom = 52.dp).widthIn(max = 160.dp).heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(16.dp)).background(t.containerHighest)
+                .clickable {
+                    vm.snack = null
+                    vm.retry?.invoke()
+                    vm.retry = null
+                }.padding(horizontal = 12.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
             T(text + if (vm.retry != null) ". Tap to retry" else "", size = SMALL, color = t.text, lines = 3, align = TextAlign.Center)
         }
     }

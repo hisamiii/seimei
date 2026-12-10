@@ -78,10 +78,10 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
             if (usageArc && share != null) {
                 arc(157f, 46f, R, W * k, t.containerHigh, k)
                 if (share > 0f) arc(203f - share * 46f, share * 46f, R, W * k, if (share >= .9f) t.error else t.text3, k)
-                val r = (R - 12f) * k
+                val r = (R - 10f) * k
                 path.reset()
                 path.addArc(center.x - r, center.y - r, center.x + r, center.y + r, 212f - 90f, -64f)
-                paint.textSize = 17f * k
+                paint.textSize = 15f * k
                 paint.color = t.text3.toArgb()
                 paint.isFakeBoldText = false
                 paint.letterSpacing = .03f

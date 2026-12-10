@@ -10,7 +10,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -40,6 +42,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.Text
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -60,35 +63,36 @@ private fun Blocks(blocks: List<Block>, color: Color) {
     val t = LocalT.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (b in blocks) when (b) {
-            is Block.Para -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans)
-            is Block.Heading -> Text(b.text, color = color, fontSize = if (b.level <= 2) TITLE else BODY, lineHeight = BODY_LH,
-                fontWeight = FontWeight.SemiBold, fontFamily = Sans)
-            is Block.Code -> Text(b.text, color = color, fontSize = SMALL0, lineHeight = 14.sp, fontFamily = FontFamily.Monospace, softWrap = false,
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surfaceLowest)
+            is Block.Para -> Text(b.text, color = color, style = MaterialTheme.typography.bodyMedium)
+            is Block.Heading -> Text(b.text, color = color,
+                style = (if (b.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium).copy(fontWeight = FontWeight.SemiBold))
+            is Block.Code -> Text(b.text, color = color, style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), softWrap = false,
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(t.surfaceLowest)
                     .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
-            is Block.Math -> Text(renderInlineMath(b.tex), color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = FontFamily.Serif, softWrap = false,
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surfaceLowest)
+            is Block.Math -> Text(renderInlineMath(b.tex), color = color, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Serif), softWrap = false,
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(t.surfaceLowest)
                     .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
-            is Block.LocalImage -> Text(b.alt.ifBlank { b.path.substringAfterLast('/') }, color = t.primary, fontSize = SMALL, fontFamily = FontFamily.Monospace)
-            is Block.Quote -> Row {
-                Box(Modifier.width(2.dp).heightIn(min = 16.dp).background(t.outline))
+            is Block.LocalImage -> Text(b.alt.ifBlank { b.path.substringAfterLast('/') }, color = t.primary, style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace))
+            is Block.Quote -> Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                Box(Modifier.width(2.dp).fillMaxHeight().background(t.outline))
                 Box(Modifier.width(8.dp))
-                Blocks(b.blocks, t.text2)
+                Box(Modifier.weight(1f)) { Blocks(b.blocks, t.text2) }
             }
             is Block.Bullets -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 b.items.forEachIndexed { i, it ->
-                    Row {
-                        Text(if (b.ordered) "${b.start + i}." else "•", color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans,
+                    Row(Modifier.fillMaxWidth()) {
+                        Text(if (b.ordered) "${b.start + i}." else "•", color = color, style = MaterialTheme.typography.bodyMedium,
                             textAlign = TextAlign.End, modifier = Modifier.width(16.dp).padding(end = 4.dp))
-                        Blocks(it, color)
+                        Box(Modifier.weight(1f)) { Blocks(it, color) }
                     }
                 }
             }
             Block.Rule -> Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(1.dp).background(t.containerHigh))
             is Block.Table -> Column(Modifier.clip(RoundedCornerShape(8.dp)).background(t.container).horizontalScroll(rememberScrollState())) {
                 for ((i, r) in (listOf(b.head) + b.rows).withIndex()) Row {
-                    for (c in r) Text(c, color = if (i == 0) t.text2 else color, fontSize = SMALL, fontFamily = Sans,
-                        fontWeight = if (i == 0) FontWeight.SemiBold else null, modifier = Modifier.width(90.dp).padding(6.dp))
+                    for (c in r) Text(c, color = if (i == 0) t.text2 else color,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = if (i == 0) FontWeight.SemiBold else FontWeight.Normal),
+                        modifier = Modifier.width(90.dp).padding(6.dp))
                 }
             }
         }
@@ -102,8 +106,8 @@ private fun Blocks(blocks: List<Block>, color: Color) {
 fun Chip(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, bold: String = "", onClick: (() -> Unit)? = null) {
     val t = LocalT.current
     Row(
-        Modifier.heightIn(min = if (onClick != null) 44.dp else 32.dp)
-            .clip(RoundedCornerShape(if (onClick != null) 14.dp else 8.dp)).background(t.container)
+        Modifier.heightIn(min = if (onClick != null) 48.dp else 32.dp)
+            .clip(RoundedCornerShape(if (onClick != null) 16.dp else 8.dp)).background(t.container)
             .let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(start = 10.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -187,10 +191,10 @@ fun Bubble(text: String, dim: Boolean = false, failed: Boolean = false, onClick:
     val t = LocalT.current
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         Box(
-            Modifier.widthIn(max = 139.dp).alpha(if (dim) .6f else 1f)
-                .clip(RoundedCornerShape(12.dp, 12.dp, 3.dp, 12.dp)).background(if (failed) t.errorContainer else t.primaryContainer)
-                .let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(horizontal = 8.dp, vertical = 5.dp),
-        ) { T(text, size = BODY, color = if (failed) t.onErrorContainer else t.onPrimaryContainer, lineHeight = BODY_LH) }
+            Modifier.fillMaxWidth(0.88f).alpha(if (dim) .6f else 1f)
+                .clip(RoundedCornerShape(12.dp, 12.dp, 4.dp, 12.dp)).background(if (failed) t.errorContainer else t.primaryContainer)
+                .let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(horizontal = 8.dp, vertical = 6.dp),
+        ) { T(text, size = BODY, color = if (failed) t.onErrorContainer else t.onPrimaryContainer) }
     }
 }
 
@@ -203,19 +207,20 @@ fun ApprovalCard(a: Item.Approval, vm: Model) {
     val open = a.outcome == null && sent == null
     val secret = a.secret
     val who = a.who.let { if (it.isEmpty() || it == "seimei") vm.brand else it }
-    val title = if (secret != null) "$who asks for a secret: ${secret.label}"
+    val title = if (secret != null) "$who requested a secret: ${secret.label}"
+        else if (a.action == "question") "$who asked a question"
         else "$who wants to ${a.target.ifEmpty { a.action }}"
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(t.container)
             .let { if (open) it.border(1.5.dp, t.primary, RoundedCornerShape(16.dp)) else it }.padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        T(title, Modifier.padding(horizontal = 2.dp), BODY, if (open) t.text else t.text2, FontWeight.SemiBold, 4, BODY_LH)
-        if (a.detail.isNotEmpty() && secret == null) Text(a.detail.take(400), color = if (open) t.text else t.text2, fontSize = SMALL0, lineHeight = 14.sp,
-            fontFamily = FontFamily.Monospace, maxLines = 6,
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surface).padding(horizontal = 6.dp, vertical = 3.dp))
+        T(title, Modifier.padding(horizontal = 2.dp), BODY, if (open) t.text else t.text2, FontWeight.SemiBold, 4)
+        if (a.detail.isNotEmpty() && secret == null) Text(a.detail.take(400), color = if (open) t.text else t.text2,
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), maxLines = 6,
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(t.surface).padding(horizontal = 6.dp, vertical = 4.dp))
         if (open && secret != null) {
-            T("Give it on your phone or the web", Modifier.padding(horizontal = 2.dp), SMALL, t.text3, FontWeight.Medium, 2)
+            T("Enter this secret on your phone or web.", Modifier.padding(horizontal = 2.dp), SMALL, t.text3, FontWeight.Medium, 2)
         } else if (open) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Pill("Deny", t.tonal, t.onTonal, Modifier.weight(1f)) {
                 sent = false
@@ -250,7 +255,7 @@ fun Pill(
     fg: Color,
     modifier: Modifier = Modifier,
     icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
-    minHeight: Dp = 44.dp,
+    minHeight: Dp = 48.dp,
     onClick: () -> Unit,
 ) =
     Row(modifier.heightIn(min = minHeight).clip(RoundedCornerShape(minHeight / 2)).background(bg).clickable(onClick = onClick)
