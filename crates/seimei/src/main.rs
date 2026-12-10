@@ -654,12 +654,7 @@ fn wire(app: &Arc<seimei_server::App>) {
     let a = app.clone();
     let _ = app.dispatcher.drift.set(Box::new(move || {
         let mut board = a.board.lock().unwrap();
-        // Archived shikigami are out of the picture, unless a task still points at one.
-        let workers: Vec<(String, String, String)> = (a.pool.all().iter())
-            .map(|w| (w.id.clone(), w.rec()))
-            .filter(|(id, rec)| !a.pool.archive.worker(rec) || board.current(id).is_some())
-            .map(|(id, rec)| (id, rec.name, rec.state))
-            .collect();
+        let workers = a.pool.drift_workers(&board);
         let at = seimei_core::util::now();
         let lines: Vec<String> = [board.drift(&workers, at), board.stale_note(at)].into_iter().flatten().collect();
         (!lines.is_empty()).then(|| lines.join("\n"))

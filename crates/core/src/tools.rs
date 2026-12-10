@@ -41,6 +41,99 @@ pub const PEEK_FULL_MAX: usize = 32_000;
 /// Required summon fields: sizing choices live in the tool schema.
 const SUMMON_PICKS: [&str; 4] = ["cwd", "model", "effort", "context"];
 
+fn is_upstream_not_found(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 400 {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper.contains("NOT_FOUND") && upper.contains("404")
+}
+
+fn safe_worker_log(state: &Path, key: &str) -> Option<std::path::PathBuf> {
+    let id = key.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let path = state.join("workers").join(format!("{id}.jsonl"));
+    path.is_file().then_some(path)
+}
+
+fn format_peek_event(ev: &Value) -> Option<String> {
+    let t = |k: &str, n| chars(ev[k].as_str().unwrap_or(""), n);
+    match ev["type"].as_str().unwrap_or("") {
+        kind @ ("user" | "assistant") => Some(format!("[{kind}] {}", t("text", 1500))),
+        "tool" => Some(format!(
+            "[tool] {}: {}",
+            ev["name"].as_str().unwrap_or(""),
+            ev["summary"].as_str().unwrap_or("")
+        )),
+        "tool_result" if ev["error"] == true => Some(format!("[tool error] {}", t("text", 300))),
+        _ => None,
+    }
+}
+
+/// Scans a worker `.jsonl` log backwards from EOF for the last full assistant message.
+/// Skips short upstream `NOT_FOUND` 404 stubs when an earlier assistant message exists in the local log.
+pub fn peek_log_last_assistant(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let mut fallback_err: Option<String> = None;
+    let mut found: Option<String> = None;
+    let _ = crate::events::visit_lines_rev(&mut file, 0, len, |line| {
+        if !crate::util::has_bytes(line, b"\"assistant\"") {
+            return true;
+        }
+        let Ok(ev) = serde_json::from_slice::<Value>(line) else { return true };
+        if ev["type"] != "assistant" {
+            return true;
+        }
+        let text = as_text(&ev["text"]);
+        if text.trim().is_empty() {
+            return true;
+        }
+        if is_upstream_not_found(&text) {
+            if fallback_err.is_none() {
+                fallback_err = Some(text);
+            }
+            return true;
+        }
+        found = Some(text);
+        false
+    });
+    found.or(fallback_err)
+}
+
+/// Reads up to `count` recent events directly from a worker `.jsonl` log, formatted oldest first.
+pub fn peek_log_recent(path: &Path, count: usize) -> Vec<String> {
+    if count == 0 {
+        return vec![];
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return vec![] };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return vec![] };
+    if len == 0 {
+        return vec![];
+    }
+    let mut raw = vec![];
+    let _ = crate::events::visit_lines_rev(&mut file, 0, len, |line| {
+        if let Ok(ev) = serde_json::from_slice::<Value>(line) {
+            raw.push(ev);
+            if raw.len() >= count {
+                return false;
+            }
+        }
+        true
+    });
+    raw.reverse();
+    raw.iter().filter_map(format_peek_event).collect()
+}
+
 fn effort_guide(quick: Option<&str>) -> String {
     let lookups = match quick {
         Some(q) if !q.is_empty() => format!("low (or the {q} model) for lookups"),
@@ -692,6 +785,7 @@ impl Tools {
             harness: opt("harness"),
             worktree: opt("worktree"),
             quiet: flag(&a["quiet"]),
+            ephemeral: flag(&a["ephemeral"]),
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -711,6 +805,9 @@ impl Tools {
         );
         if r.quiet {
             said += " Wakeups muted.";
+        }
+        if r.ephemeral {
+            said += " Ephemeral (not on the board).";
         }
         if let Some(t) = &r.worktree {
             said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);
@@ -769,12 +866,27 @@ impl Tools {
         match name {
             "workers" => self.workers(a),
             "peek" => {
-                let Some(w) = self.pool.find(&s("worker")) else { return text("No such shikigami.", true) };
+                let key = s("worker");
+                let count = a["count"].as_i64().or_else(|| s("count").parse().ok()).unwrap_or(30).max(0) as usize;
+                let Some(w) = self.pool.find(&key) else {
+                    let Some(log_path) = safe_worker_log(self.pool.state(), &key) else {
+                        return text("No such shikigami.", true);
+                    };
+                    let full = format!("its log: {}", log_path.display());
+                    let head = format!("{} (from local log).", key.trim());
+                    if flag(&a["full"]) {
+                        let last = peek_log_last_assistant(&log_path);
+                        return text(&whole(&head, last.as_deref(), &full), false);
+                    }
+                    let lines = peek_log_recent(&log_path, count);
+                    return text(&capped(&head, &lines, &full), false);
+                };
                 let r = w.rec();
+                let log_path = w.log.path();
                 let path = r.started.then(|| transcript(&r.session_id, &r.cwd)).flatten();
                 let full = match path {
                     Some(p) => format!("its transcript: {}", p.display()),
-                    None => format!("its log: {}", w.log.path().display()),
+                    None => format!("its log: {}", log_path.display()),
                 };
                 let task = chars(&r.task, 500);
                 let head = match self.pool.current(&w.id) {
@@ -784,23 +896,24 @@ impl Tools {
                     None => format!("{} ({}) is {}. Task: {task}", w.name(), w.id, w.state()),
                 };
                 if flag(&a["full"]) {
-                    let last = w.log.before(None, 500).into_iter().rev().find(|e| e["type"] == "assistant");
-                    return text(&whole(&head, last.map(|e| as_text(&e["text"])).as_deref(), &full), false);
+                    let recent_last = w
+                        .log
+                        .before(None, 500)
+                        .into_iter()
+                        .rev()
+                        .find(|e| e["type"] == "assistant" && !as_text(&e["text"]).trim().is_empty())
+                        .map(|e| as_text(&e["text"]));
+                    let last = match recent_last {
+                        Some(msg) if !is_upstream_not_found(&msg) => Some(msg),
+                        fallback => peek_log_last_assistant(log_path)
+                            .or(fallback)
+                            .or_else(|| (!r.result.trim().is_empty()).then_some(r.result)),
+                    };
+                    return text(&whole(&head, last.as_deref(), &full), false);
                 }
-                let count = a["count"].as_i64().or_else(|| s("count").parse().ok()).unwrap_or(30).max(0) as usize;
-                let mut lines = vec![];
-                for ev in w.log.before(None, count) {
-                    let t = |k: &str, n| chars(ev[k].as_str().unwrap_or(""), n);
-                    match ev["type"].as_str().unwrap_or("") {
-                        kind @ ("user" | "assistant") => lines.push(format!("[{kind}] {}", t("text", 1500))),
-                        "tool" => lines.push(format!(
-                            "[tool] {}: {}",
-                            ev["name"].as_str().unwrap_or(""),
-                            ev["summary"].as_str().unwrap_or("")
-                        )),
-                        "tool_result" if ev["error"] == true => lines.push(format!("[tool error] {}", t("text", 300))),
-                        _ => {}
-                    }
+                let mut lines: Vec<String> = w.log.before(None, count).iter().filter_map(|ev| format_peek_event(ev)).collect();
+                if lines.is_empty() && count > 0 && log_path.is_file() {
+                    lines = peek_log_recent(log_path, count);
                 }
                 text(&capped(&head, &lines, &full), false)
             }
@@ -1080,6 +1193,7 @@ impl Tools {
                     session: Value::Null,
                     by: String::new(),
                     shikigami: vec![],
+                    bundle: flag(&a["bundle"]),
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
                 // An unknown trigger is the first thing to hear about, then a missing title.
@@ -1309,6 +1423,9 @@ impl Tools {
                 if w["quiet"] == true {
                     line += ", quiet";
                 }
+                if w["ephemeral"] == true {
+                    line += ", ephemeral";
+                }
                 if !s("summary").is_empty() {
                     line += &format!(": {}", s("summary"));
                 }
@@ -1454,5 +1571,39 @@ mod tests {
         assert_eq!(e2["url"], format!("/api/artifacts/{aid2}"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn peek_log_helpers_recover_reports_past_404_and_deep_tool_tails() {
+        let dir = std::env::temp_dir().join(format!("seimei-peek-log-{}", crate::util::uuid4()));
+        let workers = dir.join("workers");
+        std::fs::create_dir_all(&workers).unwrap();
+        let log = workers.join("deadbeef.jsonl");
+
+        // Write an early full report, >550 tool lines, then an upstream 404 stub at the end.
+        let mut lines = vec![
+            json!({"id": 1, "type": "user", "text": "audit the repo"}).to_string(),
+            json!({"id": 2, "type": "assistant", "text": "Full audit report: all checks passed."}).to_string(),
+        ];
+        for i in 3..560 {
+            lines.push(json!({"id": i, "type": "tool", "name": "Read", "summary": format!("file-{i}.rs")}).to_string());
+        }
+        lines.push(json!({"id": 560, "type": "tool_result", "error": true, "text": "exit 1"}).to_string());
+        lines.push(json!({"id": 561, "type": "assistant", "text": "⚠ NOT_FOUND (code 404)"}).to_string());
+        std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+
+        assert_eq!(peek_log_last_assistant(&log).as_deref(), Some("Full audit report: all checks passed."));
+        let recent = peek_log_recent(&log, 3);
+        assert_eq!(recent.len(), 3, "{recent:?}");
+        assert!(recent[0].starts_with("[tool] Read: file-559.rs"), "{recent:?}");
+        assert_eq!(recent[1], "[tool error] exit 1");
+        assert_eq!(recent[2], "[assistant] ⚠ NOT_FOUND (code 404)");
+
+        // Path traversal is refused; valid worker id resolves to workers/<id>.jsonl.
+        assert_eq!(safe_worker_log(&dir, "deadbeef"), Some(log));
+        assert_eq!(safe_worker_log(&dir, "../deadbeef"), None);
+        assert_eq!(safe_worker_log(&dir, "a/b"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

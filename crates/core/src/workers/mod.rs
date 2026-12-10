@@ -289,6 +289,9 @@ pub struct Record {
     pub mode: Option<String>,
     /// When true, its events do not wake the dispatcher (still recorded as notes).
     pub quiet: bool,
+    /// When true, no board item is filed for it and it never triggers board drift.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
     /// "acp:<agent>"; None for the default harness.
     pub harness: Option<String>,
     /// The plugin groups summon granted.
@@ -439,17 +442,24 @@ impl Worker {
 
     /// A new state, with what else f changes; its board task follows.
     fn set(&self, state: &str, f: impl FnOnce(&mut Record)) {
-        self.edit(|r| {
+        let auto_note = self.edit(|r| {
             r.state = state.into();
             r.updated = now();
             f(r);
+            match state {
+                "asking" => r.question.clone(),
+                "done" | "failed" | "stopped" | "interrupted" => {
+                    (!r.summary.trim().is_empty()).then(|| r.summary.clone())
+                }
+                _ => None,
+            }
         });
         let pool = self.pool();
         if self.is_thread() {
             pool.changed_threads();
         } else {
             pool.changed_workers();
-            pool.board.lock().unwrap().follow(&self.id, state);
+            pool.board.lock().unwrap().follow_with_note(&self.id, state, auto_note.as_deref());
         }
     }
 
@@ -478,7 +488,8 @@ impl Worker {
         let pool = self.pool();
         pool.changed();
         let state = if card.is_some() { "asking".to_string() } else { self.state() };
-        pool.board.lock().unwrap().follow(&self.id, &state);
+        let card_note = card.as_deref().map(|t| format!("permission card: {t}"));
+        pool.board.lock().unwrap().follow_with_note(&self.id, &state, card_note.as_deref());
         if let Some(t) = text {
             pool.tell(&self.id, &format!("waits on a permission card: {t}"), false, Some(&format!("perm:{}", self.id)));
         }
@@ -1809,6 +1820,8 @@ pub struct Summon {
     pub worktree: Option<String>,
     /// When true, its events do not wake the dispatcher.
     pub quiet: bool,
+    /// When true, no board item is filed for it and it never triggers board drift.
+    pub ephemeral: bool,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -2170,8 +2183,8 @@ impl Pool {
             "harness": r.harness.as_deref().unwrap_or(harness::KIND), "effort": r.effort,
             "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
-            "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "started": r.started,
-            "archived": self.archive.worker(r), "worktree": r.worktree});
+            "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "ephemeral": r.ephemeral,
+            "started": r.started, "archived": self.archive.worker(r), "worktree": r.worktree});
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
             out["now"] = json!({"id": id, "title": title});
@@ -2182,6 +2195,16 @@ impl Pool {
     /// The board item a worker works on now: its id and title.
     pub fn current(&self, worker: &str) -> Option<(String, String)> {
         self.board.lock().unwrap().current(worker).map(|t| (t.id.clone(), t.title.clone()))
+    }
+
+    /// Workers included in board drift checks: archived and ephemeral workers stay out unless a task still links them.
+    pub fn drift_workers(&self, board: &Board) -> Vec<(String, String, String)> {
+        self.all()
+            .iter()
+            .map(|w| (w.id.clone(), w.rec()))
+            .filter(|(id, rec)| (!self.archive.worker(rec) && !rec.ephemeral) || board.current(id).is_some())
+            .map(|(id, rec)| (id, rec.name, rec.state))
+            .collect()
     }
 
     /// The Agents page's live list: active ones and those that ended in the last day, released ones aside.
@@ -2513,8 +2536,10 @@ impl Pool {
             "stopped" => "was stopped".into(),
             _ => "was interrupted by a restart".into(),
         };
-        // Everything but a stop the user asked for wakes the dispatcher, so it can follow up on its own.
-        self.tell(&w.id, &line, event != "stopped", Some(&format!("report:{}", w.id)));
+        let bundled = matches!(event, "done" | "failed" | "stopped" | "interrupted")
+            && self.watches.get().is_some_and(|ws| ws.bundles_worker(&w.id));
+        // Everything but a stop the user asked for (or an end covered by a bundled watch) wakes the dispatcher.
+        self.tell(&w.id, &line, event != "stopped" && !bundled, Some(&format!("report:{}", w.id)));
     }
 
     /// Its task on the board: the one seimei named, or a new one (project from its folder unless given).
@@ -2554,6 +2579,9 @@ impl Pool {
         let contexts = crate::plan::get().contexts();
         if !contexts.contains(&s.context.as_str()) {
             return Err(format!("context is one of {}", contexts.join(", ")));
+        }
+        if s.ephemeral && s.link.is_some() {
+            return Err("ephemeral shikigami cannot be linked to a task_id".into());
         }
         if let Some(link) = &s.link
             && !self.board.lock().unwrap().knows(link)
@@ -2632,6 +2660,7 @@ impl Pool {
             updated: at,
             mode: s.mode.clone(),
             quiet: s.quiet,
+            ephemeral: s.ephemeral,
             harness: harness.map(String::from),
             tools,
             worktree: tree.clone(),
@@ -2648,7 +2677,9 @@ impl Pool {
             Ok(w) => w,
             Err(e) => return undo(e).await,
         };
-        if let Err(e) = self.file(&w, &title_of(&s.task, &name), s.project.as_deref(), s.link.as_deref()) {
+        if !s.ephemeral
+            && let Err(e) = self.file(&w, &title_of(&s.task, &name), s.project.as_deref(), s.link.as_deref())
+        {
             self.workers.lock().unwrap().retain(|x| x.id != w.id);
             let _ = std::fs::remove_file(self.dir.join(format!("{}.jsonl", w.id)));
             return undo(e).await;
@@ -2979,6 +3010,10 @@ fn load_records(state: &Path, kind: &str, cold: impl Fn(&Record) -> bool) -> std
     Ok(out)
 }
 
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
 /// A card opened (Some) or settled (None) among a worker's open ones: what its record shows now, when that changed. The newest open card is shown.
 fn open_card(open: &mut BTreeMap<u64, String>, seq: u64, text: Option<String>) -> Option<Option<String>> {
     let before = open.last_key_value().map(|(_, t)| t.clone());
@@ -3263,6 +3298,82 @@ mod tests {
             .handle_http_mcp("shikigami", &tok2, json!({"jsonrpc":"2.0","id":3,"method":"ping"}), &approvals)
             .await;
         assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_watch_suppresses_intermediate_end_wakeups_not_questions() {
+        let dir = std::env::temp_dir().join(format!("seimei-bundled-suppress-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([
+            {
+                "id": "w1",
+                "name": "alpha",
+                "state": "running",
+                "task": "first",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s1",
+                "started": true,
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "w2",
+                "name": "beta",
+                "state": "running",
+                "task": "second",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s2",
+                "started": true,
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events,
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let watches = Arc::new(crate::watches::Watches::new(&dir.join("watches.json"), push, Box::new(|_| {})));
+        watches
+            .add(crate::watches::NewRule {
+                trigger: "shikigami_all_done".into(),
+                target: "alpha,beta".into(),
+                note: "combine".into(),
+                level: "normal".into(),
+                hours: 24.0,
+                shikigami: vec![("w1".into(), "alpha".into(), "running".into()), ("w2".into(), "beta".into(), "running".into())],
+                bundle: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = pool.watches.set(watches);
+
+        let w1 = pool.get("w1").unwrap();
+        for (ev, msg) in [("done", "alpha done"), ("failed", "alpha failed")] {
+            pool.batch.lock().unwrap().clear();
+            pool.report(&w1, ev, msg);
+            let outs = flushed(&pool.batch.lock().unwrap());
+            assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "expected note for {ev}: {outs:?}");
+        }
+        // Questions still wake immediately even under a bundled watch.
+        pool.batch.lock().unwrap().clear();
+        pool.report(&w1, "asking", "Need input?");
+        let outs = flushed(&pool.batch.lock().unwrap());
+        assert!(outs.iter().any(|o| matches!(o, Out::Wake(_))), "expected wake for asking: {outs:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

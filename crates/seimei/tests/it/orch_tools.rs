@@ -187,4 +187,69 @@ async fn run(state: PathBuf, work: PathBuf) {
     assert_eq!(g.rec().cwd, repo.display().to_string());
     let (said, error) = call(&app, "archive", json!({"worker": "reporter", "remove_worktree": true})).await;
     assert!(error && said.contains("reporter has no worktree of its own"), "{said}");
+
+    // ephemeral: true files no board card, never triggers board drift, and refuses task_id.
+    let mut bad_eph = summon("bad-eph", "!longreport", &work);
+    bad_eph["ephemeral"] = json!(true);
+    bad_eph["task_id"] = json!("#1");
+    let (said, error) = call(&app, "summon", bad_eph).await;
+    assert!(error && said.contains("ephemeral shikigami cannot be linked"), "{said}");
+
+    let before_tasks = app.board.lock().unwrap().tasks().len();
+    let mut eph = summon("scout", "!run", &work);
+    eph["ephemeral"] = json!(true);
+    let (said, error) = call(&app, "summon", eph).await;
+    assert!(!error && said.contains("Ephemeral (not on the board)."), "{said}");
+    let scout = app.pool.find("scout").unwrap();
+    let s2 = scout.clone();
+    assert!(until(20, || s2.state() == "running").await, "{}", scout.state());
+    assert_eq!(app.board.lock().unwrap().tasks().len(), before_tasks);
+    assert!(app.pool.current(&scout.id).is_none());
+    {
+        let mut board = app.board.lock().unwrap();
+        let ws = app.pool.drift_workers(&board);
+        assert!(!ws.iter().any(|(id, _, _)| id == &scout.id), "ephemeral worker must stay out of drift: {ws:?}");
+        let drift = board.drift(&ws, seimei_core::util::now());
+        assert!(drift.as_deref().is_none_or(|d| !d.contains("scout")), "{drift:?}");
+    }
+    let (list, _) = call(&app, "workers", json!({})).await;
+    assert!(list.contains("scout") && list.contains(", ephemeral"), "{list}");
+    call(&app, "stop", json!({"worker": "scout"})).await;
+    let s2 = scout.clone();
+    assert!(until(20, || s2.state() == "stopped").await, "{}", scout.state());
+
+    // peek local .jsonl fallback: orphaned worker log on disk and 404 stub recovery both work.
+    let orphan_log = state.join("workers/deadbeef.jsonl");
+    std::fs::write(
+        &orphan_log,
+        format!(
+            "{}\n{}\n",
+            json!({"id": 1, "type": "user", "text": "check status"}),
+            json!({"id": 2, "type": "assistant", "text": "Recovered full report from local jsonl."}),
+        ),
+    )
+    .unwrap();
+    let (got, error) = call(&app, "peek", json!({"worker": "deadbeef", "full": true})).await;
+    assert!(!error && got.contains("Recovered full report from local jsonl."), "{got}");
+    let (got, error) = call(&app, "peek", json!({"worker": "deadbeef"})).await;
+    assert!(!error && got.contains("[user] check status") && got.contains("[assistant] Recovered full report"), "{got}");
+
+    // If a known worker's latest assistant entry is an upstream 404 stub, peek(full=true) recovers the prior report.
+    w.log.add(json!({"type": "assistant", "text": "⚠ NOT_FOUND (code 404)"}));
+    let (got, error) = call(&app, "peek", json!({"worker": "reporter", "full": true})).await;
+    assert!(!error && got.contains(&report), "{got}");
+
+    // Auto-populated task note on reporter's board task, plus bundled watch with inlined reports.
+    {
+        let board = app.board.lock().unwrap();
+        let t = board.current(&w.id).expect("reporter task");
+        assert!(t.note.as_deref().is_some_and(|n| n.starts_with("Paragraph 0:")), "{:?}", t.note);
+    }
+    let (said, error) = call(
+        &app,
+        "watch",
+        json!({"action": "add", "trigger": "shikigami_all_done", "target": "reporter,scout", "note": "all in", "bundle": true}),
+    )
+    .await;
+    assert!(!error && said.ends_with("they have all ended already, so it fired now."), "{said}");
 }

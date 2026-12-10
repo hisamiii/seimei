@@ -55,6 +55,7 @@ fn run(s: &Value, seed: &Value, fails: &mut Vec<String>) {
                     owner: text("owner"),
                     worker: text("worker"),
                     state: text("state"),
+                    note: text("note"),
                 };
                 task(b.update(st("id").unwrap(), &f))
             }

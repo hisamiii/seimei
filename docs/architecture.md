@@ -98,7 +98,7 @@ A watch rule pings the user, or wakes the dispatcher with its own note, when som
 - **time** wakes the dispatcher at a local time or after a delay, and again every so often when it repeats. A time that passed while seimei was down fires at the next start and says it came late.
 - **after_reboot** holds a note for the first start on a new boot. A shikigami leaves one with its own after_reboot tool.
 - **after_restart** holds a note for the next start of seimei (after a deploy settles through verify, or a plain restart). It expires after its hours.
-- **shikigami_all_done** wakes the dispatcher once every shikigami it names has ended: done, failed, stopped or interrupted. The rule keeps each one's last state, so those that ended before it count. When all of them ended already, it fires as it is added. It expires after its hours.
+- **shikigami_all_done** wakes the dispatcher once every shikigami it names has ended: done, failed, stopped or interrupted. The rule keeps each one's last state, so those that ended before it count. With `bundle: true`, the fired wake-up inlines each worker's concise final report and suppresses intermediate end wake-ups while active. When all of them ended already, it fires as it is added. It expires after its hours.
 
 A command outlives a restart of seimei. Under systemd it runs in a scope of its own. Elsewhere it runs in a cgroup next to seimei's, since the OpenRC service empties seimei's cgroup on stop. A restarted seimei finds it by pid and start time and still sees its exit file. A command that ends without one, after a kill or a reboot, wakes the dispatcher with no exit code. seimei never runs it again by itself.
 

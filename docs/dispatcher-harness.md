@@ -100,7 +100,7 @@ A rollover starts a new dispatcher session and seeds it with saved state. seimei
 
 Most of the seed comes from disk via `recall.rs`:
 
-- `notes.md`, the dispatcher's persistent notes.
+- `notes.md`, or the optional split files `rules.md` for standing rules and `state.md` for dated per-project sections. Sections in `state.md` older than 10 days emit a stale-state hint after compaction.
 - Open board items and running shikigami.
 - The user's last five messages from the event log.
 

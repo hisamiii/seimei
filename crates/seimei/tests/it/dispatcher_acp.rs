@@ -461,6 +461,7 @@ async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf
         harness: Some("acp:mux".into()),
         worktree: None,
         quiet: false,
+        ephemeral: false,
     };
     let (w, other) = tokio::join!(app.pool.summon(summon("muxw", &work)), app.pool.summon(summon("muxo", &wwork)));
     let (w, other) = (w.unwrap(), other.unwrap());
