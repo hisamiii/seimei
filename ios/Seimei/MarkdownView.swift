@@ -49,6 +49,7 @@ struct MarkdownView: View, Equatable {
                 MarkdownBlockView(block: block)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
     }
 }
@@ -66,6 +67,10 @@ private struct MarkdownBlockView: View {
                 .font(.system(size: 16))
                 .foregroundStyle(t.text)
                 .lineSpacing(3)
+                .lineLimit(nil)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         case .code(let lang, let code):
             CodeBlockView(language: lang, code: code)
         case .chart(let spec):
@@ -90,6 +95,10 @@ private struct MarkdownBlockView: View {
         return inlineText(text)
             .font(.system(size: size, weight: .semibold))
             .foregroundStyle(t.text)
+            .lineLimit(nil)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, level == 1 ? 4 : 2)
     }
 
@@ -126,7 +135,13 @@ private struct MarkdownBlockView: View {
                 .font(.system(size: 15))
                 .foregroundStyle(t.text2)
                 .lineSpacing(3)
+                .lineLimit(nil)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 2)
     }
 
@@ -137,14 +152,22 @@ private struct MarkdownBlockView: View {
                     Text(ordered ? "\(idx + 1)." : "\u{2022}")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(t.text3)
+                        .fixedSize()
                         .frame(minWidth: ordered ? 20 : 12, alignment: .trailing)
                     inlineText(item)
                         .font(.system(size: 16))
                         .foregroundStyle(t.text)
                         .lineSpacing(3)
+                        .lineLimit(nil)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func inlineText(_ raw: String) -> Text {
