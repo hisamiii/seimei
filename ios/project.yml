@@ -23,7 +23,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(SEIMEI_BUNDLE_ID)
-        # Seimei/Info.plist holds NSSupportsLiveActivities, UIBackgroundModes (audio, fetch), BGTaskSchedulerPermittedIdentifiers and seimei://.
+        # Seimei/Info.plist holds NSSupportsLiveActivities, NSSupportsLiveActivitiesFrequentUpdates, UIBackgroundModes (audio, fetch), BGTaskSchedulerPermittedIdentifiers and seimei://.
         INFOPLIST_FILE: Seimei/Info.plist
         GENERATE_INFOPLIST_FILE: "NO"
         # Its aps-environment stays development: Xcode's export for the App Store or Ad Hoc switches it to production.

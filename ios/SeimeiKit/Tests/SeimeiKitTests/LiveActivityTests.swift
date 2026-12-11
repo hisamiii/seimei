@@ -1093,4 +1093,111 @@ final class LiveActivityTests: XCTestCase {
         )
         XCTAssertEqual(syncEffect, .update(activeSnap))
     }
+
+    func testBackgroundRefreshIdentifierPrefersPermittedPlistEntryOverResignedBundleId() {
+        XCTAssertEqual(
+            LiveActivityCoordinator.resolveBackgroundRefreshIdentifier(
+                permittedIdentifiers: ["com.hisamiowo.seimei.refresh"],
+                bundleIdentifier: "com.hisamiowo.seimei.ABC123TEAM"
+            ),
+            "com.hisamiowo.seimei.refresh"
+        )
+        XCTAssertEqual(
+            LiveActivityCoordinator.resolveBackgroundRefreshIdentifier(
+                permittedIdentifiers: ["com.example.other", "com.example.app.refresh"],
+                bundleIdentifier: "com.example.rewritten"
+            ),
+            "com.example.app.refresh"
+        )
+        XCTAssertEqual(
+            LiveActivityCoordinator.resolveBackgroundRefreshIdentifier(
+                permittedIdentifiers: [],
+                bundleIdentifier: "com.example.custom"
+            ),
+            "com.example.custom.refresh"
+        )
+        XCTAssertEqual(
+            LiveActivityCoordinator.resolveBackgroundRefreshIdentifier(
+                permittedIdentifiers: [],
+                bundleIdentifier: nil
+            ),
+            "com.hisamiowo.seimei.refresh"
+        )
+    }
+
+    func testPendingOutgoingStartsOptimisticallyAndHandsOffWithoutFalseDone() throws {
+        // Sending a message while foregrounded starts a placeholder activity before the user switches apps.
+        var coordinator = LiveActivityCoordinator()
+        let start = coordinator.sync(
+            input: LiveActivityInput(hasPendingOutgoing: true),
+            hasActiveActivity: false,
+            canStartActivity: true,
+            now: baseNow
+        )
+        guard case .start(let sendingSnap) = start else {
+            return XCTFail("Expected .start for pending send, got \(start)")
+        }
+        XCTAssertEqual(sendingSnap.phase, .running)
+        XCTAssertEqual(sendingSnap.title, "seimei")
+        XCTAssertEqual(sendingSnap.detail, "Sending\u{2026}")
+        XCTAssertEqual(sendingSnap.items.map(\.id), ["chat:sending"])
+
+        // Once the server reports busy in the background, the existing activity updates in place with clean task counts.
+        let busyUpdate = coordinator.sync(
+            input: LiveActivityInput(dispatcherBusy: true, chatToolDetail: "Reading files"),
+            hasActiveActivity: true,
+            canStartActivity: false,
+            now: baseNow.addingTimeInterval(1)
+        )
+        guard case .update(let busySnap) = busyUpdate else {
+            return XCTFail("Expected in-place .update when server goes busy, got \(busyUpdate)")
+        }
+        XCTAssertEqual(busySnap.phase, .running)
+        XCTAssertEqual(busySnap.detail, "Reading files")
+        XCTAssertEqual(busySnap.completedTasks, 0)
+        XCTAssertEqual(busySnap.totalTasks, 1)
+
+        // If a pending send fails or finishes without starting real work, dismiss immediately with no fake Done hold.
+        var failedSendCoordinator = LiveActivityCoordinator()
+        _ = failedSendCoordinator.sync(
+            input: LiveActivityInput(hasPendingOutgoing: true),
+            hasActiveActivity: false,
+            canStartActivity: true,
+            now: baseNow
+        )
+        let aborted = failedSendCoordinator.sync(
+            input: LiveActivityInput(hasPendingOutgoing: false),
+            hasActiveActivity: true,
+            canStartActivity: true,
+            now: baseNow.addingTimeInterval(2)
+        )
+        XCTAssertEqual(aborted, .endImmediately(nil))
+        XCTAssertFalse(failedSendCoordinator.hasPendingCompletion)
+    }
+
+    func testFromHistoryJSONUsesFallbackSessionsWhenSessionsKeyAbsent() throws {
+        let runningSession = makeSession(pid: 77, name: "Build fix", status: "busy", project: "seimei")
+        let historyWithoutSessions: [String: Any] = [
+            "name": "seimei",
+            "state": ["busy": false],
+            "workers": [],
+            "events": [],
+        ]
+        let input = LiveActivityInput.fromHistoryJSON(
+            historyWithoutSessions,
+            fallbackSessions: [runningSession]
+        )
+        let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
+        XCTAssertEqual(snap.phase, .running)
+        XCTAssertEqual(snap.title, "Build fix")
+        XCTAssertEqual(snap.route, .agents)
+
+        var historyWithEmptySessions = historyWithoutSessions
+        historyWithEmptySessions["sessions"] = []
+        let cleared = LiveActivityInput.fromHistoryJSON(
+            historyWithEmptySessions,
+            fallbackSessions: [runningSession]
+        )
+        XCTAssertTrue(cleared.sessions.isEmpty)
+    }
 }

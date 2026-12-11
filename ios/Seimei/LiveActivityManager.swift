@@ -7,11 +7,15 @@ import SeimeiKit
 @MainActor
 final class LiveActivityManager {
     static var backgroundRefreshIdentifier: String {
-        (Bundle.main.bundleIdentifier ?? "com.hisamiowo.seimei") + ".refresh"
+        let permitted = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []
+        return LiveActivityCoordinator.resolveBackgroundRefreshIdentifier(
+            permittedIdentifiers: permitted,
+            bundleIdentifier: Bundle.main.bundleIdentifier
+        )
     }
 
-    private static let foregroundUpdateInterval: TimeInterval = 1.0
-    private static let backgroundUpdateInterval: TimeInterval = 2.0
+    private static let foregroundUpdateInterval: TimeInterval = 2.0
+    private static let backgroundUpdateInterval: TimeInterval = 4.0
 
     private var currentActivity: Activity<SeimeiActivityAttributes>?
     private var coordinator = LiveActivityCoordinator()
@@ -93,7 +97,7 @@ final class LiveActivityManager {
         onSettled: (@MainActor () -> Void)? = nil
     ) {
         let existing = activeActivity()
-        let previousPhase = coordinator.lastSnapshot?.phase
+        let previousSnapshot = coordinator.lastSnapshot
         let hadPendingCompletion = coordinator.hasPendingCompletion
         let activityIsStale = existing?.activityState == .stale
         let canStart = !userDismissedRun && isForeground && ActivityAuthorizationInfo().areActivitiesEnabled
@@ -152,7 +156,13 @@ final class LiveActivityManager {
             let state = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
             let staleDate = Date().addingTimeInterval(LiveActivityCoordinator.activeStaleInterval)
             let content = ActivityContent(state: state, staleDate: staleDate)
-            let urgent = hadPendingCompletion || activityIsStale || previousPhase != snapshot.phase || !allowDeferredDismissal
+            let urgent = hadPendingCompletion
+                || activityIsStale
+                || previousSnapshot?.phase != snapshot.phase
+                || previousSnapshot?.needsApproval != snapshot.needsApproval
+                || previousSnapshot?.approvalCount != snapshot.approvalCount
+                || previousSnapshot?.runningCount != snapshot.runningCount
+                || !allowDeferredDismissal
             scheduleUpdate(activity: existing, content: content, isForeground: isForeground, urgent: urgent)
 
         case .holdCompletion(let snapshot, let dismissAt, let generation):
@@ -274,10 +284,15 @@ final class LiveActivityManager {
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.backgroundRefreshIdentifier)
     }
 
-    func waitForPendingOperations() async {
+    /// Flushes any coalesced Live Activity update immediately before app suspension.
+    func flushPendingUpdateIfNeeded() {
         updateDelayTask?.cancel()
         updateDelayTask = nil
         flushPendingUpdate()
+    }
+
+    func waitForPendingOperations() async {
+        flushPendingUpdateIfNeeded()
         _ = await operationTask?.value
     }
 

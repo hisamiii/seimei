@@ -171,7 +171,7 @@ public struct Api {
         guard let url = URL(string: server + "/" + path) else {
             throw ApiError.network("Not an address: \(path)")
         }
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = method
         if let token {
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")

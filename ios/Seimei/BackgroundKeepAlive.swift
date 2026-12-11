@@ -6,10 +6,11 @@ import Foundation
 @MainActor
 final class BackgroundKeepAlive {
     static let maxDuration: TimeInterval = 60 * 60
-    /// Non-zero volume prevents iOS from treating the player as muted and suspending the process.
-    private static let playbackVolume: Float = 0.01
+    /// Non-zero volume paired with a -90 dBFS infrasonic wave keeps CoreAudio rendering without audible output.
+    private static let playbackVolume: Float = 0.5
 
     private(set) var isActive = false
+    var isPlaying: Bool { isActive && player?.isPlaying == true }
     private var player: AVAudioPlayer?
     private var timeoutTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
@@ -28,7 +29,7 @@ final class BackgroundKeepAlive {
             try configureAndActivateSession(session)
             let audioPlayer = try makePlayer()
             guard audioPlayer.play() else {
-                try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+                try? session.setActive(false)
                 return
             }
             player = audioPlayer
@@ -91,7 +92,8 @@ final class BackgroundKeepAlive {
         let wasActive = isActive
         isActive = false
         if wasActive {
-            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            // Mix-with-others never interrupts other apps, so avoid notifying them to resume on deactivation.
+            try? AVAudioSession.sharedInstance().setActive(false)
         }
     }
 
@@ -169,11 +171,13 @@ final class BackgroundKeepAlive {
         observers = [interruption, routeChange, mediaReset]
     }
 
-    /// One second of 8 kHz, 16-bit, mono silent PCM wrapped in a minimal WAV header.
+    /// One second of 44.1 kHz, 16-bit, mono infrasonic 10 Hz PCM at 2 LSB amplitude (-84 dBFS raw, -90 dBFS at 0.5 volume).
+    /// Non-zero samples prevent iOS from treating the buffer as pure digital silence and suspending the audio assertion.
     private static let silentWavData: Data = {
-        let sampleRate: UInt32 = 8_000
+        let sampleRate: UInt32 = 44_100
         let channels: UInt16 = 1
         let bitsPerSample: UInt16 = 16
+        let sampleCount = Int(sampleRate)
         let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
         let blockAlign: UInt16 = channels * (bitsPerSample / 8)
         let dataSize: UInt32 = byteRate
@@ -197,7 +201,12 @@ final class BackgroundKeepAlive {
         appendLE(bitsPerSample)
         data.append(contentsOf: "data".utf8)
         appendLE(dataSize)
-        data.append(Data(count: Int(dataSize)))
+        // Ten full cycles in one second meet cleanly at zero so looping produces no click.
+        let step = (2.0 * Double.pi * 10.0) / Double(sampleCount)
+        for i in 0..<sampleCount {
+            let sample = Int16((sin(step * Double(i)) * 2.0).rounded())
+            appendLE(sample)
+        }
         return data
     }()
 }
