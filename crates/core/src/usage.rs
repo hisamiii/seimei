@@ -35,6 +35,28 @@ const FIVE: f64 = 5.0 * 3600.0;
 const TOP: usize = 10;
 const AGY_POLL: Duration = Duration::from_secs(300);
 pub const AGY_MIN_GAP: f64 = 120.0;
+const AGY_PRIOR_CAP: usize = 64;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct AgyCacheState {
+    #[serde(flatten)]
+    step: agy::StepUsage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_totals: Vec<u64>,
+}
+
+fn push_agy_prior(prior: &mut Vec<u64>, prev_total: u64, cur_total: u64) {
+    if cur_total == 0 {
+        return;
+    }
+    if prev_total >= 4_000 && cur_total * 2 < prev_total {
+        prior.clear();
+    }
+    if prior.len() >= AGY_PRIOR_CAP {
+        prior.remove(0);
+    }
+    prior.push(cur_total);
+}
 
 fn title_words(raw: &str) -> String {
     let mut out = Vec::new();
@@ -692,8 +714,18 @@ impl Usage {
         if self.data.lock().unwrap()["agy_cache"].get(session).is_some() {
             return;
         }
-        let Some(last) = agy::last_step_usage(root, session) else { return };
-        let Ok(val) = serde_json::to_value(last) else { return };
+        let steps = agy::read_step_usage(root, session, None);
+        let Some(last) = steps.last().cloned() else { return };
+        let mut prior_totals = vec![];
+        let mut prev_total = 0u64;
+        for s in &steps {
+            let total = s.input_tokens + s.cache_read_tokens;
+            push_agy_prior(&mut prior_totals, prev_total, total);
+            if total > 0 {
+                prev_total = total;
+            }
+        }
+        let Ok(val) = serde_json::to_value(AgyCacheState { step: last, prior_totals }) else { return };
         let mut d = self.data.lock().unwrap();
         let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
         if cache.contains_key(session) {
@@ -709,26 +741,36 @@ impl Usage {
         if session.is_empty() {
             return vec![];
         }
-        let prev: Option<agy::StepUsage> = {
+        let prev_state: Option<AgyCacheState> = {
             let d = self.data.lock().unwrap();
             d["agy_cache"].get(session).and_then(|v| serde_json::from_value(v.clone()).ok())
         };
-        let after = prev.as_ref().map(|p| p.step_index);
+        let after = prev_state.as_ref().map(|p| p.step.step_index);
         let steps = agy::read_step_usage(root, session, after);
         if steps.is_empty() {
             return vec![];
         }
+        let mut prior_totals = prev_state.as_ref().map(|p| p.prior_totals.clone()).unwrap_or_default();
+        if let Some(p) = prev_state.as_ref() {
+            let pt = p.step.input_tokens + p.step.cache_read_tokens;
+            if pt > 0 && prior_totals.last().copied() != Some(pt) {
+                push_agy_prior(&mut prior_totals, 0, pt);
+            }
+        }
         let mut notices = vec![];
         for (i, cur) in steps.iter().enumerate() {
-            let p = if i == 0 { prev.as_ref() } else { Some(&steps[i - 1]) };
+            let p = if i == 0 { prev_state.as_ref().map(|s| &s.step) } else { Some(&steps[i - 1]) };
             if let Some(p) = p
-                && let Some(msg) = agy::cache_invalidation_notice(p, cur, steps.get(i + 1))
+                && let Some(msg) = agy::cache_invalidation_notice(p, cur, steps.get(i + 1), &prior_totals)
             {
                 notices.push(msg);
             }
+            let prev_total = p.map_or(0, |s| s.input_tokens + s.cache_read_tokens);
+            let cur_total = cur.input_tokens + cur.cache_read_tokens;
+            push_agy_prior(&mut prior_totals, prev_total, cur_total);
         }
-        if let Some(last) = steps.last()
-            && let Ok(val) = serde_json::to_value(last)
+        if let Some(last) = steps.last().cloned()
+            && let Ok(val) = serde_json::to_value(AgyCacheState { step: last, prior_totals })
         {
             let mut d = self.data.lock().unwrap();
             let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");

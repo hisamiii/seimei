@@ -14,6 +14,25 @@ use crate::util::{chars, local_time, now};
 
 /// The compaction hook prints this; the harness appends it to the compactor's instructions.
 const CHECKLIST: &str = include_str!("checklist.md");
+/// Compact core dispatcher rules and top MCP tool signatures re-injected after compaction so compaction never wipes them.
+const CORE_RULES: &str = "\
+## Core dispatcher rules
+- Replies go to a phone: answer first, keep short, avoid wide tables, follow [style].
+- Markers at start of a reply (removed, any order): `chat:` sends to chat, `trajectory:` keeps in trajectory, first line `re: <5-60 exact words>` quotes a user message.
+- Delegate multi-step coding, research or >5 tool calls to a shikigami via mcp__seimei__summon (worktree for concurrent edits, ask user before >5 running). Answer opinion questions yourself.
+- Worker reports already reach the user as cards: add only what the card lacks or what is next.
+- Never paste secrets in chat: use mcp__seimei__secret and pass only the file path.
+- Never stop, close, attach, delete or resume the user's own sessions without asking first.
+
+## Top MCP tool signatures (mcp__seimei__*)
+- summon(name*, task*, cwd*, model*, [effort, context, role=build|gate, worktree, task_id, project, mode, tools, harness, quiet, ephemeral, timeout_mins, handoff_from, confirmed])
+- message(worker*, text*, [task_id, rotate])
+- peek(worker*, [count=30, full=false])
+- tasks(action*=list|add|update|done|remove|order|project, [id, ids, title, project, owner, state, worker, note, numbered, name, paused, color, q])
+- send_file(path*, [caption])
+- show_image(path*, [caption])
+- workers([archived, metrics, worker])
+- watch(action*=list|add|remove|after_restart, [trigger, target, title, body, level, key, reply, hours, repeat, note, bundle, every, session, message, id])";
 const NOTES_MAX: usize = 8000;
 const USER_LAST: usize = 5;
 /// The user's last messages together, chars (about 1.5k tokens).
@@ -145,6 +164,7 @@ pub fn block_at(notes: &Path, events: &[Event], state: &str, today: NaiveDate) -
     let mut parts = vec![
         "[seimei] After compaction: what must survive it, put back by seimei (no need to re-read these now)."
             .to_string(),
+        CORE_RULES.to_string(),
     ];
     if !has_split {
         let shown = if notes_text.is_empty() {
@@ -257,6 +277,12 @@ mod tests {
         std::fs::write(&notes, "- Always verify before reporting.\n").unwrap();
         let dedup = block_at(&notes, &[], "", ymd(2026, 12, 10));
         assert!(!dedup.contains(&format!("## {}", notes.display())), "{dedup}");
+
+        // Core dispatcher rules and top-8 MCP signatures are always re-injected after compaction.
+        assert!(dedup.contains("## Core dispatcher rules"), "{dedup}");
+        for tool in ["summon(", "message(", "peek(", "tasks(", "send_file(", "show_image(", "workers(", "watch("] {
+            assert!(dedup.contains(tool), "missing {tool} in recall block:\n{dedup}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

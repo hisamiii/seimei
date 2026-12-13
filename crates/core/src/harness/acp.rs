@@ -350,6 +350,10 @@ impl Harness for Session {
         self.client.takes_audio()
     }
 
+    fn can_steer(&self) -> bool {
+        Session::can_steer(self)
+    }
+
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         if self.turn && !self.can_steer() {
             self.waiting.push((text.to_string(), images.to_vec()));
@@ -381,6 +385,7 @@ impl Harness for Session {
             return Box::pin(async { Err("the agent compacts by itself".into()) });
         }
         self.compacting = true;
+        // Send bare `/compact` only: trailing text after `/compact` causes Antigravity to run an extra model turn.
         let res = self.start("/compact", &[]);
         if res.is_err() {
             self.compacting = false;

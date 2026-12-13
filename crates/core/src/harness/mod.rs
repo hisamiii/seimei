@@ -156,6 +156,10 @@ pub trait Harness: Send {
     fn takes_audio(&self) -> bool {
         false
     }
+    /// Whether `send()` mid-turn steers the active turn rather than queuing a follow-up turn.
+    fn can_steer(&self) -> bool {
+        true
+    }
     /// A message; one sent mid-turn joins the running turn. media: (media type, base64 data) for images or audio.
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String>;
     /// The next event; None when the agent is gone.

@@ -2043,8 +2043,13 @@ fn format_gap(sec: f64) -> String {
 }
 
 /// Detect a prompt cache invalidation between consecutive `PLANNER_RESPONSE` steps, ignoring compactions and block rounding.
-/// Reports `<prev prompt> -> <cached now>` and labels idle expiries (`>= 300s`), prefix shrinks, and 1-step upstream misses.
-pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option<&StepUsage>) -> Option<String> {
+/// Reports `<prev prompt> -> <cached now>` and labels idle expiries (`>= 300s`), prefix shrinks, stale replicas, and 1-step upstream misses.
+pub fn cache_invalidation_notice(
+    prev: &StepUsage,
+    cur: &StepUsage,
+    next: Option<&StepUsage>,
+    prior_totals: &[u64],
+) -> Option<String> {
     let prev_total = prev.input_tokens + prev.cache_read_tokens;
     let cur_total = cur.input_tokens + cur.cache_read_tokens;
     // Compactions drop total context by >50%; do not report them as cache invalidations.
@@ -2075,14 +2080,22 @@ pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option
     } else if !model_changed && gap.is_some_and(|g| g >= 300.0) {
         details.push("idle expiry".into());
     }
-    let upstream_miss = !model_changed
+    let rebounds = next.is_some_and(|n| {
+        let same_model = cur.model.is_empty() || n.model.is_empty() || cur.model == n.model;
+        same_model && n.cache_read_tokens >= prev_total.saturating_sub(2049)
+    });
+    let low_tol = if rebounds { 2049 } else { 4 };
+    let stale_replica = !model_changed
         && !prefix_shrank
-        && gap.is_some_and(|g| g < 300.0)
-        && next.is_some_and(|n| {
-            let same_model = cur.model.is_empty() || n.model.is_empty() || cur.model == n.model;
-            same_model && n.cache_read_tokens >= prev_total.saturating_sub(2049)
+        && gap.is_none_or(|g| g < 300.0)
+        && cur.cache_read_tokens >= 1_024
+        && prior_totals.iter().any(|&pt| {
+            cur.cache_read_tokens >= pt.saturating_sub(low_tol) && cur.cache_read_tokens <= pt.saturating_add(3)
         });
-    if upstream_miss {
+    let upstream_miss = !model_changed && !prefix_shrank && gap.is_some_and(|g| g < 300.0) && rebounds;
+    if stale_replica {
+        details.push("stale replica".into());
+    } else if upstream_miss {
         details.push("temporary upstream miss".into());
     }
     Some(format!(
@@ -2300,23 +2313,23 @@ mod tests {
         // Normal growth: no notice.
         let p = step(1, 10_000, 90_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c = step(2, 1_000, 100_000, "gemini-4-neon-high", "2026-11-28T12:00:10Z");
-        assert_eq!(cache_invalidation_notice(&p, &c, None), None);
+        assert_eq!(cache_invalidation_notice(&p, &c, None, &[]), None);
 
         // 2049-token block rounding: no notice.
         let p = step(2, 2_000, 98_000, "gemini-4-neon-high", "2026-11-28T12:00:10Z");
         let c = step(3, 4_500, 95_951, "gemini-4-neon-high", "2026-11-28T12:00:20Z");
-        assert_eq!(cache_invalidation_notice(&p, &c, None), None);
+        assert_eq!(cache_invalidation_notice(&p, &c, None, &[]), None);
 
         // Compaction (>50% drop in total context): no notice.
         let p = step(3, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:20Z");
         let c = step(4, 20_000, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
-        assert_eq!(cache_invalidation_notice(&p, &c, None), None);
+        assert_eq!(cache_invalidation_notice(&p, &c, None, &[]), None);
 
         // Full bust (a 110k prompt -> 0 cached, 7 min gap -> idle expiry).
         let p = step(4, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c = step(5, 110_000, 0, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c, None).as_deref(),
+            cache_invalidation_notice(&p, &c, None, &[]).as_deref(),
             Some("Prompt cache reset: 110k to 0 cached (110k uncached, 7 min gap, idle expiry).")
         );
 
@@ -2324,7 +2337,7 @@ mod tests {
         let p = step(5, 2_000, 76_000, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         let c = step(6, 25_000, 54_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c, None).as_deref(),
+            cache_invalidation_notice(&p, &c, None, &[]).as_deref(),
             Some("Prompt cache reset: 78k to 54k cached (25k uncached, 45 s gap).")
         );
 
@@ -2333,7 +2346,7 @@ mod tests {
         let c = step(7, 82_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:07:57Z");
         let n = step(8, 2_000, 82_000, "gemini-4-hydrogen-medium", "2026-11-28T12:08:05Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
+            cache_invalidation_notice(&p, &c, Some(&n), &[]).as_deref(),
             Some(
                 "Prompt cache reset: 81k to 0 cached (82k uncached, 12 s gap, model gemini-4-neon-high -> \
                  gemini-4-hydrogen-medium)."
@@ -2344,7 +2357,7 @@ mod tests {
         let p = step(8, 267_000, 120_000, "gemini-4-neon-high", "2026-11-28T12:10:00Z");
         let c = step(9, 294_000, 120_000, "gemini-4-neon-high", "2026-11-28T12:13:00Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c, None).as_deref(),
+            cache_invalidation_notice(&p, &c, None, &[]).as_deref(),
             Some("Prompt cache reset: 387k to 120k cached (294k uncached, 3 min gap).")
         );
 
@@ -2352,7 +2365,7 @@ mod tests {
         let p = step(9, 40_000, 0, "gemini-4-neon-high", "2026-11-28T12:13:00Z");
         let c = step(10, 41_000, 0, "gemini-4-neon-high", "2026-11-28T12:13:30Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c, None).as_deref(),
+            cache_invalidation_notice(&p, &c, None, &[]).as_deref(),
             Some("Prompt cache reset: 40k to 0 cached (41k uncached, 30 s gap).")
         );
 
@@ -2361,14 +2374,14 @@ mod tests {
         let c = step(11, 111_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:10Z");
         let n = step(12, 2_000, 108_500, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
+            cache_invalidation_notice(&p, &c, Some(&n), &[]).as_deref(),
             Some("Prompt cache reset: 110k to 0 cached (111k uncached, 10 s gap, temporary upstream miss).")
         );
 
         // Next step stays uncached: genuine invalidation, not a 1-step miss.
         let n_miss = step(12, 113_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c, Some(&n_miss)).as_deref(),
+            cache_invalidation_notice(&p, &c, Some(&n_miss), &[]).as_deref(),
             Some("Prompt cache reset: 110k to 0 cached (111k uncached, 10 s gap).")
         );
     }
@@ -2387,7 +2400,7 @@ mod tests {
         let p = step(1, 2_000, 451_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c_boundary = step(2, 458_000, 0, "gemini-4-neon-high", "2026-11-28T12:05:00Z");
         let n = step(3, 1_500, 458_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z");
-        let msg = cache_invalidation_notice(&p, &c_boundary, Some(&n)).unwrap();
+        let msg = cache_invalidation_notice(&p, &c_boundary, Some(&n), &[]).unwrap();
         assert_eq!(msg, "Prompt cache reset: 453k to 0 cached (458k uncached, 5 min gap, idle expiry).");
         assert!(!msg.contains("temporary upstream miss"));
 
@@ -2395,17 +2408,23 @@ mod tests {
         let c_long = step(2, 444_000, 9_400, "gemini-4-neon-high", "2026-11-28T21:25:00Z");
         let n_long = step(3, 1_500, 453_400, "gemini-4-neon-high", "2026-11-28T21:25:15Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c_long, Some(&n_long)).as_deref(),
+            cache_invalidation_notice(&p, &c_long, Some(&n_long), &[]).as_deref(),
             Some("Prompt cache reset: 453k to 9k cached (444k uncached, 9 h 25 min gap, idle expiry).")
         );
 
-        // < 300s (299 s) partial stale-replica miss that rebuilds on the next step is labeled `temporary upstream miss`.
+        // < 300s (299 s) partial miss without prior totals that rebuilds on the next step is `temporary upstream miss`.
         let p_short = step(10, 2_000, 108_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c_short = step(11, 101_000, 49_000, "gemini-4-neon-high", "2026-11-28T12:04:59Z");
         let n_short = step(12, 1_000, 150_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z");
         assert_eq!(
-            cache_invalidation_notice(&p_short, &c_short, Some(&n_short)).as_deref(),
+            cache_invalidation_notice(&p_short, &c_short, Some(&n_short), &[]).as_deref(),
             Some("Prompt cache reset: 110k to 49k cached (101k uncached, 4 min gap, temporary upstream miss).")
+        );
+
+        // With prior totals, stale replicas label immediately even with `next = None`.
+        assert_eq!(
+            cache_invalidation_notice(&p_short, &c_short, None, &[49_004, 110_000]).as_deref(),
+            Some("Prompt cache reset: 110k to 49k cached (101k uncached, 4 min gap, stale replica).")
         );
 
         // Non-compaction prompt shrink (`cur_total + 2049 < prev_total`) is labeled `prefix shrank` and never `temporary upstream miss`.
@@ -2413,14 +2432,14 @@ mod tests {
         let c_shrink = step(21, 33_136, 0, "gemini-4-neon-high", "2026-11-28T07:57:14Z");
         let n_shrink = step(22, 2_000, 31_087, "gemini-4-neon-high", "2026-11-28T07:57:30Z");
         assert_eq!(
-            cache_invalidation_notice(&p_shrink, &c_shrink, Some(&n_shrink)).as_deref(),
+            cache_invalidation_notice(&p_shrink, &c_shrink, Some(&n_shrink), &[]).as_deref(),
             Some("Prompt cache reset: 49k to 0 cached (33k uncached, 4 min gap, prefix shrank).")
         );
 
         // Shrink after a >= 300s gap still reports `prefix shrank` rather than hiding under `idle expiry`.
         let c_shrink_idle = step(21, 33_136, 0, "gemini-4-neon-high", "2026-11-28T08:02:20Z");
         assert_eq!(
-            cache_invalidation_notice(&p_shrink, &c_shrink_idle, Some(&n_shrink)).as_deref(),
+            cache_invalidation_notice(&p_shrink, &c_shrink_idle, Some(&n_shrink), &[]).as_deref(),
             Some("Prompt cache reset: 49k to 0 cached (33k uncached, 10 min gap, prefix shrank).")
         );
 
@@ -2428,7 +2447,7 @@ mod tests {
         let p_edge = step(30, 0, 50_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c_edge = step(31, 47_951, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
         assert_eq!(
-            cache_invalidation_notice(&p_edge, &c_edge, None).as_deref(),
+            cache_invalidation_notice(&p_edge, &c_edge, None, &[]).as_deref(),
             Some("Prompt cache reset: 50k to 0 cached (48k uncached, 30 s gap).")
         );
     }

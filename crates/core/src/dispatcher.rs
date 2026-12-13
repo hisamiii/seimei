@@ -37,15 +37,21 @@ const RE_SEARCH: usize = 50;
 const HOLD: Duration = Duration::from_secs(30 * 60);
 /// Tokens at which the dispatcher's context compacts; config [dispatcher] compact_window.
 const COMPACT_WINDOW: i64 = 400_000;
+/// Default compaction cap for Antigravity dispatcher sessions when `[dispatcher] compact_window` is unset.
+const AGY_COMPACT_WINDOW: i64 = 220_000;
+/// Emit `[style]` trailer every this many user turns (and immediately after compaction).
+const STYLE_EVERY_USER_TURNS: u64 = 8;
+/// Direct non-MCP tool counts per turn that trigger a delegation steer to summon a shikigami.
+const DIRECT_TOOL_STEER_AT: [u64; 2] = [6, 12];
 /// What a tool result shows at most.
 const RESULT_CHARS: usize = 4000;
 /// What a reply quotes to seimei: the first this many chars of the message, or a card's first line.
 const QUOTE: usize = 200;
 
-/// Idle this long after a turn (the 1 h prompt cache still warm) with at least IDLE_COMPACT_MIN tokens of context:
+/// Idle this long after a turn (prompt cache still warm) with at least IDLE_COMPACT_MIN tokens of context:
 /// compact now, at a natural break, instead of mid-task at the window's edge.
-const IDLE_COMPACT: Duration = Duration::from_secs(40 * 60);
-const IDLE_COMPACT_MIN: i64 = 150_000;
+const IDLE_COMPACT: Duration = Duration::from_secs(15 * 60);
+const IDLE_COMPACT_MIN: i64 = 140_000;
 
 const PROMPT: &str = include_str!("dispatcher.md");
 const CHECKLIST: &str = include_str!("checklist.md");
@@ -89,6 +95,79 @@ fn asks(text: &str) -> bool {
     text.trim_end().rsplit("\n\n").next().is_some_and(|p| p.contains('?'))
 }
 
+/// Tracks when to attach the `[style]` trailer: on session start, after compaction, and every `STYLE_EVERY_USER_TURNS` user turns.
+struct StyleCadence {
+    after_compact: bool,
+    user_turns: u64,
+}
+
+impl StyleCadence {
+    fn new() -> Self {
+        Self { after_compact: true, user_turns: 0 }
+    }
+
+    fn on_compacted(&mut self) {
+        self.after_compact = true;
+        self.user_turns = 0;
+    }
+
+    fn should_emit(&mut self, is_user: bool, restored: bool) -> bool {
+        if restored || self.after_compact {
+            self.after_compact = false;
+            self.user_turns = 0;
+            return true;
+        }
+        if !is_user {
+            return false;
+        }
+        self.user_turns += 1;
+        if self.user_turns >= STYLE_EVERY_USER_TURNS {
+            self.user_turns = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Whether a dispatcher tool call is direct non-MCP work that should delegate to a shikigami on long turns.
+fn is_direct_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "Bash"
+            | "Read"
+            | "Write"
+            | "Edit"
+            | "Grep"
+            | "Glob"
+            | "WebSearch"
+            | "WebFetch"
+            | "run_command"
+            | "read_file"
+            | "write_file"
+            | "edit_file"
+            | "grep_search"
+            | "find_by_name"
+            | "search_web"
+    ) || name.starts_with("browser_")
+        || name.starts_with("mcp__browser__")
+}
+
+/// Returns the delegation steer message when a turn reaches a direct-tool threshold, else None.
+fn direct_tool_steer(count: u64) -> Option<String> {
+    DIRECT_TOOL_STEER_AT.contains(&count).then(|| {
+        format!(
+            "[seimei] {count} direct tool calls in this turn; summon a shikigami for multi-step work instead of \
+             growing dispatcher context."
+        )
+    })
+}
+
+/// Whether an idle turn boundary should trigger context-cap compaction.
+fn should_cap_compact(used: i64, cap: Option<i64>, just_compacted: bool) -> bool {
+    !just_compacted && cap.is_some_and(|c| c > 0 && used >= c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::asks;
@@ -110,6 +189,63 @@ mod tests {
         assert!(asks("Built it.\n\nShould I deploy, or wait for the review? Either works."));
         assert!(!asks("Why did it fail? The cache was stale.\n\nFixed and deployed."));
         assert!(!asks("Noted."));
+    }
+
+    #[test]
+    fn style_cadence_emits_every_eight_user_turns_and_after_compaction() {
+        let mut s = super::StyleCadence::new();
+        // First user turn emits.
+        assert!(s.should_emit(true, false));
+        // Event turns between user turns do not emit and do not advance user turn count.
+        assert!(!s.should_emit(false, false));
+        // Next 7 user turns skip; the 8th user turn emits again.
+        for _ in 0..7 {
+            assert!(!s.should_emit(true, false));
+            assert!(!s.should_emit(false, false));
+        }
+        assert!(s.should_emit(true, false));
+        // Compaction emits immediately on the next message (even an event turn) and resets the counter.
+        assert!(!s.should_emit(true, false));
+        s.on_compacted();
+        assert!(s.should_emit(false, true));
+        for _ in 0..7 {
+            assert!(!s.should_emit(true, false));
+        }
+        assert!(s.should_emit(true, false));
+    }
+
+    #[test]
+    fn direct_tool_fence_and_cap_compact_triggers() {
+        for tool in [
+            "Bash",
+            "Read",
+            "Write",
+            "Edit",
+            "Grep",
+            "Glob",
+            "WebSearch",
+            "browser_read",
+            "mcp__browser__browser_open",
+        ] {
+            assert!(super::is_direct_tool(tool), "expected direct tool: {tool}");
+        }
+        for tool in ["mcp__seimei__summon", "mcp__seimei__peek", "mcp__seimei__tasks"] {
+            assert!(!super::is_direct_tool(tool), "expected non-direct tool: {tool}");
+        }
+        assert_eq!(super::direct_tool_steer(5), None);
+        assert_eq!(
+            super::direct_tool_steer(6).as_deref(),
+            Some(
+                "[seimei] 6 direct tool calls in this turn; summon a shikigami for multi-step work instead of growing \
+                 dispatcher context."
+            )
+        );
+        assert_eq!(super::direct_tool_steer(7), None);
+        assert!(super::direct_tool_steer(12).is_some_and(|m| m.contains("12 direct tool calls")));
+        assert!(super::should_cap_compact(220_000, Some(220_000), false));
+        assert!(!super::should_cap_compact(219_999, Some(220_000), false));
+        assert!(!super::should_cap_compact(250_000, Some(220_000), true));
+        assert!(!super::should_cap_compact(250_000, None, false));
     }
 
     struct FailingHarness {
@@ -298,6 +434,66 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(interrupted, 1);
         assert!(events.after(0).iter().any(|e| e["type"] == "system" && e["text"] == "Stopped"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compacting_suppresses_assistant_replies_until_turn_end() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("seimei-disp-cmp-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: "xterm".into(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("watches.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: Arc::new(crate::cost::Cost::new(&dir)),
+            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            push,
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
+        let mut t = super::Turns::new(d);
+        t.compacting = true;
+        let _ = t.handle(super::Ev::Text("leaked summary".into())).await;
+        let _ = t.handle(super::Ev::Reply("leaked summary".into())).await;
+        let _ = t.handle(super::Ev::Compacted).await;
+        let _ = t.handle(super::Ev::End(crate::harness::TurnEnd::default())).await;
+        assert!(!t.compacting);
+        let logged = events.after(0);
+        assert!(!logged.iter().any(|e| e["type"] == "assistant"), "compaction reply leaked: {logged:?}");
+        assert!(logged.iter().any(|e| e["type"] == "system" && e["text"] == "Context compacted."));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -601,6 +797,7 @@ pub struct Config {
     pub mode: String,
     pub about: String,
     pub compact_window: i64,
+    compact_window_explicit: bool,
     /// The default harness, or "acp:<name>" for an [agents.<name>] entry.
     pub harness: String,
 }
@@ -614,6 +811,7 @@ impl Config {
     pub fn new(disp: &toml::Table, mode: &str, about: &str, dev: bool) -> Config {
         let s = |k: &str| disp.get(k).and_then(|v| v.as_str()).map(String::from);
         let plan = crate::plan::get();
+        let compact_window_explicit = disp.get("compact_window").is_some();
         let compact_window = match disp.get("compact_window") {
             // Where the plan's models hold less, a fifth below that.
             None => COMPACT_WINDOW.min((plan.max_context * 0.8) as i64),
@@ -639,6 +837,7 @@ impl Config {
             mode: mode.into(),
             about: about.into(),
             compact_window,
+            compact_window_explicit,
             harness: s("harness").unwrap_or_else(|| "claude".into()), // lint: allow scoped-name
         }
     }
@@ -1286,11 +1485,21 @@ struct Turns {
     session: String,
     /// seimei stops: who waits for the session to close.
     closing: Option<oneshot::Sender<()>>,
+    /// Cadence for emitting the `[style]` trailer without duplicating it on every turn.
+    style: StyleCadence,
+    /// Direct non-MCP tool calls made by the dispatcher in the current turn.
+    direct_tools: u64,
+    /// Guards against back-to-back cap compaction right after a compaction turn ends.
+    just_compacted: bool,
+    /// True while an automatic idle or cap `/compact` turn runs: suppresses compaction replies from leaking to chat.
+    compacting: bool,
 }
 
 /// What the session loop does after a message was handled.
 enum After {
     Nothing,
+    /// Inject a mid-turn steer message when the harness supports steering.
+    Steer(String),
     /// The turn is over.
     Idle,
 }
@@ -1346,6 +1555,10 @@ impl Turns {
             handoff_marked: false,
             session: String::new(),
             closing: None,
+            style: StyleCadence::new(),
+            direct_tools: 0,
+            just_compacted: false,
+            compacting: false,
         }
     }
 
@@ -1366,8 +1579,12 @@ impl Turns {
         // A message that came while it connected is its first.
         if !self.pending.is_empty() {
             let first = std::mem::take(&mut self.pending[0].text);
-            self.pending[0].text = self.restore(first);
+            self.pending[0].text = self.restore(first).0;
         }
+        self.style.on_compacted();
+        self.direct_tools = 0;
+        self.just_compacted = false;
+        self.compacting = false;
     }
 
     /// Marks a handoff as started once so deploy.sh holds off even if the current turn is silent.
@@ -1486,6 +1703,13 @@ impl Turns {
                     None => return "the agent exited".into(),
                     Some(ev) => match self.handle(ev).await {
                         After::Nothing => {}
+                        After::Steer(msg) => {
+                            if h.can_steer()
+                                && let Err(e) = h.send(&msg, &[])
+                            {
+                                eprintln!("seimei: steer: {e}");
+                            }
+                        }
                         After::Idle => {
                             self.idle_due = Some(Instant::now() + IDLE_COMPACT);
                             if let Some(tx) = self.handoff_later.take()
@@ -1493,6 +1717,7 @@ impl Turns {
                             {
                                 return e;
                             }
+                            self.maybe_cap_compact(h).await;
                         }
                     },
                 },
@@ -1587,12 +1812,21 @@ impl Turns {
         {
             text = if text.is_empty() { drift } else { format!("{drift}\n\n{text}") };
         }
-        text = self.restore(text);
-        // The user's style reminder rides on every message; the event log already has what the user saw.
-        text = crate::style::with(&text, &crate::style::text(&self.d.state));
+        let (text_restored, restored) = self.restore(text);
+        text = text_restored;
+        let is_user = matches!(src, Some(Source::User(_)));
+        // Emit `[style]` only every 8 user turns and right after compaction, avoiding repeated trailers in checkpoints.
+        if self.style.should_emit(is_user, restored) {
+            text = crate::style::with(&text, &crate::style::text(&self.d.state));
+        }
         if !images.is_empty() && text.is_empty() {
             text = "(photo)".into();
         }
+        if !self.busy {
+            self.direct_tools = 0;
+        }
+        self.just_compacted = false;
+        self.compacting = false;
         let content = Content { text, images };
         self.set(None, Some(true));
         if let Some(s) = src {
@@ -1609,13 +1843,15 @@ impl Turns {
 
     /// The first message after a compaction puts back what the summary may have lost.
     /// A new session in place of one that could not be resumed gets what the last one handed off first.
-    fn restore(&mut self, mut text: String) -> String {
+    fn restore(&mut self, mut text: String) -> (String, bool) {
+        let mut restored = false;
         let compacted = self.d.state.join("compacted");
         if compacted.exists() {
             let _ = std::fs::remove_file(&compacted);
             let state = self.d.recall.get().and_then(|f| f()).unwrap_or_default();
             let back = crate::recall::block(&self.d.notes_path(), &self.events.before(None, 3000), &state);
             text = if text.is_empty() { back } else { format!("{back}\n\n{text}") };
+            restored = true;
         }
         let handoff = self.d.state.join("handoff.md");
         if std::mem::take(&mut self.seed)
@@ -1623,8 +1859,50 @@ impl Turns {
         {
             let _ = std::fs::remove_file(&handoff);
             text = format!("[seimei] Your last session's handoff, written before the restart:\n{h}\n\n{text}");
+            restored = true;
         }
-        text
+        (text, restored)
+    }
+
+    /// Compaction threshold enforced at turn boundaries on Antigravity dispatcher sessions.
+    fn agy_compact_cap(&self) -> Option<i64> {
+        if self.d.harness_key() != crate::agy::KIND {
+            return None;
+        }
+        Some(if self.d.cfg.compact_window_explicit {
+            self.d.cfg.compact_window
+        } else {
+            self.d.cfg.compact_window.min(AGY_COMPACT_WINDOW)
+        })
+    }
+
+    /// Enforce `compact_window` at turn boundaries on Antigravity dispatcher sessions.
+    async fn maybe_cap_compact(&mut self, h: &mut dyn Harness) {
+        let Some(cap) = self.agy_compact_cap() else { return };
+        if self.busy || !self.connected || !self.pending.is_empty() || self.handoff.is_some() || self.just_compacted {
+            return;
+        }
+        let used = match h.context_used().await {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("seimei: context usage failed: {e}");
+                return;
+            }
+        };
+        if !should_cap_compact(used, Some(cap), self.just_compacted) || self.busy {
+            return;
+        }
+        let text = format!("Compacting context at {}k tokens (cap {}k).", used / 1000, cap / 1000);
+        self.events.add(json!({"type": "system", "lane": "t", "text": text}));
+        self.just_compacted = true;
+        self.compacting = true;
+        self.idle_due = None;
+        self.set(None, Some(true));
+        if let Err(e) = h.compact().await {
+            eprintln!("seimei: cap compaction failed: {e}");
+            self.compacting = false;
+            self.set(None, Some(false));
+        }
     }
 
     /// Idle with a big context and a warm cache: compact now.
@@ -1645,9 +1923,12 @@ impl Turns {
         }
         let text = format!("Compacting older context while idle ({}k tokens).", used / 1000);
         self.events.add(json!({"type": "system", "lane": "t", "text": text}));
+        self.just_compacted = true;
+        self.compacting = true;
         self.set(None, Some(true));
         if let Err(e) = h.compact().await {
             eprintln!("seimei: idle compaction failed: {e}");
+            self.compacting = false;
             self.set(None, Some(false));
         }
     }
@@ -1662,17 +1943,28 @@ impl Turns {
                 self.set(None, Some(true));
                 self.step();
             }
-            Ev::Text(text) => self.text(text),
+            Ev::Text(text) => {
+                if !self.compacting {
+                    self.text(text);
+                }
+            }
             Ev::Thinking => {
-                // More of the turn follows the held reply: it did not end the turn, so it stays in the trajectory.
-                self.route_held(false);
-                self.events.flash(json!({"type": "thinking"}));
+                if !self.compacting {
+                    // More of the turn follows the held reply: it did not end the turn, so it stays in the trajectory.
+                    self.route_held(false);
+                    self.events.flash(json!({"type": "thinking"}));
+                }
             }
             Ev::Update(text) => {
-                self.route_held(false);
-                self.events.add(json!({"type": "update", "text": text}));
+                if !self.compacting {
+                    self.route_held(false);
+                    self.events.add(json!({"type": "update", "text": text}));
+                }
             }
             Ev::Reply(text) => {
+                if self.compacting {
+                    return After::Nothing;
+                }
                 if let Some((_, said)) = &mut self.handoff {
                     said.push_str(&text);
                     said.push('\n');
@@ -1698,6 +1990,12 @@ impl Turns {
                         ev["command"] = json!(cmd);
                     }
                     self.events.add(ev);
+                    if is_direct_tool(&name) {
+                        self.direct_tools += 1;
+                        if let Some(steer) = direct_tool_steer(self.direct_tools) {
+                            return After::Steer(steer);
+                        }
+                    }
                 }
             }
             Ev::Result { id, text, error } => {
@@ -1708,6 +2006,8 @@ impl Turns {
             Ev::Own(what) => self.own = Some(what),
             Ev::Compacted => {
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
+                self.style.on_compacted();
+                self.just_compacted = true;
                 self.events.add(json!({"type": "system", "text": "Context compacted."}));
             }
             Ev::Usage(session, usage) => {
@@ -1835,6 +2135,8 @@ impl Turns {
             }
         }
         self.stopping = false;
+        self.compacting = false;
+        self.direct_tools = 0;
         self.class = Class::Noise;
         self.events.set_turn(Map::new());
         self.set(None, Some(false));

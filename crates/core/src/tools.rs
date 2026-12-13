@@ -35,9 +35,13 @@ pub(crate) static SERVER: LazyLock<Value> =
 /// More running shikigami than this need the user's OK.
 const MAX_RUNNING: usize = 5;
 /// A peek's text, at most: it lands in the dispatcher's context and stays there until a compaction.
-const PEEK_MAX: usize = 6000;
+const PEEK_MAX: usize = 4000;
 /// A full peek's last message, at most: a whole report, still bounded.
-pub const PEEK_FULL_MAX: usize = 32_000;
+pub const PEEK_FULL_MAX: usize = 12_000;
+/// Soft warning threshold for `summon` task briefs; longer briefs raise resume rate and turn count.
+const BRIEF_SOFT_MAX: usize = 4_500;
+/// Context size above which switching a worker to a new board task emits a freshness rotation notice.
+const FRESHNESS_CTX_THRESHOLD: i64 = 200_000;
 /// Maximum characters kept for a handoff_from worker's final summary.
 pub const HANDOFF_SUMMARY_MAX: usize = 1500;
 /// Maximum unique edited/written file paths included in a handoff_from block.
@@ -566,6 +570,24 @@ fn writers(pool: &Pool, w: &Worker) -> Option<String> {
     ))
 }
 
+/// Freshness notice emitted on `message` when switching tasks on a stale worker or past 3 compactions.
+fn freshness_notice(name: &str, id: &str, switching_task: bool, ctx_used: i64, compactions: u64) -> Option<String> {
+    let ctx_k = ctx_used / 1000;
+    if switching_task && (ctx_used > FRESHNESS_CTX_THRESHOLD || compactions >= 1) {
+        Some(format!(
+            "Freshness notice: {name} ({id}) is switching tasks at {ctx_k}k context ({compactions} compaction(s)); \
+             rotate to a fresh shikigami via message(..., rotate=true) or summon(..., handoff_from=\"{id}\")."
+        ))
+    } else if compactions >= 3 {
+        Some(format!(
+            "Freshness notice: {name} ({id}) has {compactions} compactions ({ctx_k}k context); quality degrades past \
+             3 compactions - rotate via message(..., rotate=true) or summon(..., handoff_from=\"{id}\")."
+        ))
+    } else {
+        None
+    }
+}
+
 /// The first letter upper case, the rest as it is.
 fn upper_first(s: &str) -> String {
     let mut it = s.chars();
@@ -601,9 +623,16 @@ fn summon_spec_with(
     }
     let default_agent = default_harness.and_then(|h| h.strip_prefix("acp:")).and_then(|n| agents.get(n));
     let drop_effort_context = default_agent.is_some_and(|a| !a.models.is_empty());
+    let is_agy_default = default_agent.is_some_and(|a| crate::agy::is_binary(Path::new(&a.command)));
     if drop_effort_context {
         props["model"]["enum"] = json!(model_choices);
-        props["model"]["description"] = json!(format!("model for this task ({})", model_notes.join("; ")));
+        let guide = if is_agy_default {
+            "model for this task: high for ML/kernel/forensics/adversarial gates, medium for routine \
+             fixes/docs/config/scouts, low for quick lookups; never xhigh on visual or iterative work"
+        } else {
+            "model for this task"
+        };
+        props["model"]["description"] = json!(format!("{guide} ({})", model_notes.join("; ")));
     } else if !model_notes.is_empty() {
         props["model"]["enum"] = json!(model_choices);
         props["model"]["description"] = json!(format!("{}; {}", plan.model_guide(), model_notes.join("; ")));
@@ -613,7 +642,18 @@ fn summon_spec_with(
     props["effort"]["description"] = json!(effort_guide((!drop_effort_context).then_some(plan.quick.as_str())));
     props["context"]["enum"] = json!(plan.contexts());
     props["context"]["description"] = json!(plan.context_guide());
-    props["subagent_model"]["default"] = json!(plan.quick);
+    if drop_effort_context {
+        if let Some(sub) = props["subagent_model"].as_object_mut() {
+            sub.remove("default");
+            sub.remove("enum");
+            sub.insert(
+                "description".into(),
+                json!("optional subagent model override; omit on ACP agents so subagents inherit the harness model"),
+            );
+        }
+    } else {
+        props["subagent_model"]["default"] = json!(plan.quick);
+    }
     if !groups.is_empty() {
         props["tools"] = json!({"type": "array", "items": {"type": "string", "enum": groups},
                 "description": "plugin tool groups to grant it, with the same cards and rules as yours (their \
@@ -710,8 +750,32 @@ impl Tools {
             "threads" => self.threads(a).await,
             "message" => {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
-                // The board moves before the message goes, so the turn it starts follows the new item.
                 let tid = arg(a, "task_id");
+                let msg_text = arg(a, "text");
+                if flag(&a["rotate"]) {
+                    let prev_name = w.name();
+                    let prev_id = w.id.clone();
+                    return match self
+                        .pool
+                        .rotate(&w, msg_text, (!tid.is_empty()).then_some(tid), MAX_RUNNING, flag(&a["confirmed"]))
+                        .await
+                    {
+                        Ok(fresh) => {
+                            let r = fresh.rec();
+                            text(
+                                &format!(
+                                    "Rotated {} ({}) -> fresh {} ({}) in {} with handoff.",
+                                    prev_name, prev_id, r.name, fresh.id, r.cwd
+                                ),
+                                false,
+                            )
+                        }
+                        Err(e) => text(&format!("Could not rotate {prev_name}: {e}"), true),
+                    };
+                }
+                let prev_task = self.pool.current(&w.id).map(|(id, _)| id);
+                let switching_task = !tid.is_empty() && prev_task.as_deref() != Some(tid.as_str());
+                // The board moves before the message goes, so the turn it starts follows the new item.
                 let mut on = String::new();
                 if !tid.is_empty() {
                     match self.board.lock().unwrap().give(&w.id, &w.name(), &tid) {
@@ -719,14 +783,23 @@ impl Tools {
                         Err(e) => return text(&format!("Not sent: {e}"), true),
                     }
                 }
+                let w_stats = w.clone();
+                let (ctx_used, compactions) =
+                    tokio::task::spawn_blocking(move || w_stats.freshness_stats()).await.unwrap_or((0, 0));
                 let asked = w.state() == "asking";
-                match w.send(&arg(a, "text"), None, vec![]).await {
+                match w.send(&msg_text, None, vec![]).await {
                     Ok(()) => {
                         // A message to a shikigami that asks answers it: its open card in the chat settles.
                         if asked {
                             self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
                         }
-                        text(&format!("Sent to {}.{on}", w.name()), false)
+                        let mut said = format!("Sent to {}.{on}", w.name());
+                        if let Some(notice) =
+                            freshness_notice(&w.name(), &w.id, switching_task, ctx_used, compactions)
+                        {
+                            said += &format!("\n\n{notice}");
+                        }
+                        text(&said, false)
                     }
                     Err(e) => text(&e, true),
                 }
@@ -865,9 +938,11 @@ impl Tools {
         let tools = (a["tools"].as_array().into_iter().flatten()).map(as_text).collect();
         let context =
             opt("context").unwrap_or_else(|| crate::plan::get().contexts().last().copied().unwrap_or("256k").into());
+        let task_brief = arg(a, "task");
+        let brief_len = task_brief.chars().count();
         let s = Summon {
             name: arg(a, "name"),
-            task: arg(a, "task"),
+            task: task_brief,
             cwd: arg(a, "cwd"),
             model: arg(a, "model"),
             effort: opt("effort"),
@@ -883,6 +958,7 @@ impl Tools {
             ephemeral: flag(&a["ephemeral"]),
             timeout_mins,
             handoff_from: opt("handoff_from"),
+            role: opt("role"),
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -890,16 +966,19 @@ impl Tools {
         };
         let r = w.rec();
         let effort = r.effort.as_deref().filter(|e| !e.is_empty()).unwrap_or("default");
+        let sub_note = if r.subagents.is_empty() { String::new() } else { format!(", subagents on {}", r.subagents) };
         let mut said = format!(
-            "Summoned {} ({}) in {} on {}, effort {effort}, mode {}, context {}, subagents on {}.",
+            "Summoned {} ({}) in {} on {}, effort {effort}, mode {}, context {}{sub_note}.",
             r.name,
             w.id,
             r.cwd,
             r.model,
             w.mode(),
             r.context_cap,
-            r.subagents
         );
+        if let Some(role) = r.role.as_deref() {
+            said += &format!(" Role: {role}.");
+        }
         if r.quiet {
             said += " Wakeups muted.";
         }
@@ -914,6 +993,12 @@ impl Tools {
         }
         if let Some((t, _)) = self.pool.current(&w.id) {
             said += &format!(" On the board as {t}.");
+        }
+        if brief_len > BRIEF_SOFT_MAX {
+            said += &format!(
+                "\n\nHeads-up: task brief is {brief_len} chars (over {BRIEF_SOFT_MAX}); long briefs raise resume \
+                 rates and turn counts - keep briefs concise and reference repo docs or AGENTS.md."
+            );
         }
         let (pool, w2) = (self.pool.clone(), w.clone());
         if let Ok(Some(crowd)) = tokio::task::spawn_blocking(move || writers(&pool, &w2)).await {
@@ -1823,5 +1908,49 @@ mod tests {
         assert!(block.contains("- (+7 more)"), "{block}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_summon_schema_uses_neon_guidance_and_drops_haiku_subagent_default() {
+        let mut agents = std::collections::BTreeMap::new();
+        agents.insert(
+            "agy".into(),
+            crate::workers::Agent {
+                command: "/home/u/.local/bin/agy".into(),
+                models: vec![
+                    "gemini-4-neon-low".into(),
+                    "gemini-4-neon-medium".into(),
+                    "gemini-4-neon-high".into(),
+                    "gemini-4-neon-xhigh".into(),
+                ],
+                ..Default::default()
+            },
+        );
+        let spec = summon_spec_with(&[], &agents, Some("acp:agy"));
+        let props = &spec["inputSchema"]["properties"];
+        let desc = props["model"]["description"].as_str().unwrap_or("");
+        assert!(desc.contains("high for ML/kernel/forensics/adversarial gates"), "{desc}");
+        assert!(desc.contains("never xhigh on visual or iterative work"), "{desc}");
+        assert!(props["subagent_model"].get("default").is_none(), "stale haiku default must be removed");
+        assert!(props["subagent_model"].get("enum").is_none(), "stale model enum must be removed on ACP");
+        assert_eq!(props["role"]["enum"], json!(["build", "gate"]));
+    }
+
+    #[test]
+    fn freshness_notice_triggers_on_stale_task_switch_and_three_compactions() {
+        assert_eq!(freshness_notice("w", "id1", false, 250_000, 1), None);
+        assert_eq!(freshness_notice("w", "id1", true, 150_000, 0), None);
+        assert!(
+            freshness_notice("w", "id1", true, 210_000, 0)
+                .is_some_and(|m| m.contains("switching tasks") && m.contains("rotate=true"))
+        );
+        assert!(
+            freshness_notice("w", "id1", true, 90_000, 1)
+                .is_some_and(|m| m.contains("switching tasks") && m.contains("handoff_from=\"id1\""))
+        );
+        assert!(
+            freshness_notice("w", "id1", false, 100_000, 3)
+                .is_some_and(|m| m.contains("3 compactions") && m.contains("rotate=true"))
+        );
     }
 }

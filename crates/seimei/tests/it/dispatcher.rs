@@ -250,6 +250,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
             ephemeral: false,
             timeout_mins: None,
             handoff_from: None,
+            role: None,
         })
         .await
         .unwrap();

@@ -92,6 +92,7 @@ async fn codex_shikigami() {
         ephemeral: false,
         timeout_mins: None,
         handoff_from: None,
+        role: None,
     };
 
     // 1. Its task is its first turn, with the prompt; the thread id goes on the record.
