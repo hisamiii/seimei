@@ -75,6 +75,11 @@ pub fn strip_env(c: &mut Command) {
     }
 }
 
+/// Whether a model id belongs to this harness's model family.
+pub fn is_model(model: &str) -> bool {
+    model.starts_with("claude-")
+}
+
 /// USD per million tokens: input, 5-minute cache write, 1-hour cache write, cache read, output.
 /// From https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-11-09). Longest prefix wins.
 pub const PRICES_CHECKED: &str = "2026-11-09";

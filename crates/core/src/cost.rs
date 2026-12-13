@@ -394,10 +394,10 @@ pub fn pava_survival(obs: &[(u32, bool)]) -> (Option<f64>, Option<f64>, Option<f
     (median, min_miss, max_hit)
 }
 
-/// Maximum prior turn prompt sizes retained since the last compaction to detect stale-replica hits.
+/// Maximum prior turn prompt snapshots retained since the last compaction to detect stale-replica hits and breakpoint lag.
 const PRIOR_TOTALS_CAP: usize = 256;
 
-fn track_prior_total(prior: &mut VecDeque<u64>, prev: Option<&CacheTurn>, cur: &CacheTurn) {
+fn track_prior_turn(prior: &mut VecDeque<(u64, u64)>, prev: Option<&CacheTurn>, cur: &CacheTurn) {
     let total_in = cur.input + cur.cache_read + cur.cache_write;
     let compacted = cur.compacted
         || (total_in > 0
@@ -412,14 +412,16 @@ fn track_prior_total(prior: &mut VecDeque<u64>, prev: Option<&CacheTurn>, cur: &
         if prior.len() >= PRIOR_TOTALS_CAP {
             prior.pop_front();
         }
-        prior.push_back(total_in);
+        prior.push_back((total_in, cur.output));
     }
 }
 
 fn record_turn(
     prev: Option<&CacheTurn>,
     cur: &CacheTurn,
-    prior_totals: &VecDeque<u64>,
+    next: Option<&CacheTurn>,
+    prior_turns: &VecDeque<(u64, u64)>,
+    turn0_cold_cr: Option<u64>,
     explicit_ttl: bool,
     out: &mut CacheAgg,
 ) {
@@ -466,7 +468,28 @@ fn record_turn(
         return;
     }
 
-    let hit = cur.cache_read >= (prev_total as f64 * 0.9) as u64 || prev_total.saturating_sub(cur.cache_read) <= 4_096;
+    // A non-compaction prompt shrink signals a real client-side prefix change rather than cache eviction.
+    let prefix_shrank = total_in.saturating_add(2049) < prev_total;
+    // Right after compaction, implicit block caches align the compacted prompt down to an 8192-token boundary.
+    let post_compact_align = p.compacted
+        && cur.cache_read > 0
+        && cur.cache_read.is_multiple_of(8_192)
+        && cur.cache_read == (prev_total / 8_192) * 8_192;
+    // Implicit-TTL proxy sessions on explicit-breakpoint models lag one turn behind (`prior_total[-2] + prior_output[-2]`).
+    let breakpoint_lag = !explicit_ttl
+        && !prefix_shrank
+        && cur.cache_read >= 1_024
+        && crate::workers::harness::is_model(&cur.model)
+        && prior_turns.len() >= 2
+        && {
+            let (pt2, po2) = prior_turns[prior_turns.len() - 2];
+            cur.cache_read >= pt2.saturating_sub(256)
+                && cur.cache_read <= pt2.saturating_add(po2).saturating_add(256)
+        };
+    let hit = cur.cache_read >= (prev_total as f64 * 0.9) as u64
+        || prev_total.saturating_sub(cur.cache_read) <= 4_096
+        || post_compact_align
+        || breakpoint_lag;
     if hit {
         if !explicit_ttl && (1.0..=86_400.0).contains(&gap) {
             out.survival.push((gap.round() as u32, true));
@@ -474,15 +497,24 @@ fn record_turn(
         return;
     }
 
-    // A non-compaction prompt shrink signals a real client-side prefix change rather than cache eviction.
-    let prefix_shrank = total_in.saturating_add(2049) < prev_total;
-    // A globally-hot static system prompt (a few thousand tokens) still hits after full session eviction.
+    // A globally-hot static system prompt (matching turn-0 cold prompt or <= 8192 on < 30k prompts) still hits after full eviction.
+    let cold_static_hit = (cur.cache_read <= 10_240
+        && turn0_cold_cr.is_some_and(|t0| cur.cache_read.abs_diff(t0) <= 64))
+        || (cur.cache_read <= 8_192 && prev_total < 30_000);
     let full_miss = cur.cache_read < 1_024
         || cur.cache_read * 10 < prev_total
-        || (cur.cache_read <= 10_240 && cur.cache_read * 5 < prev_total);
-    // Upstream stale-replica hits land on an earlier turn's prefill boundary (`prior_total + 1`, within +-2 tokens).
-    let stale_replica =
-        !full_miss && prior_totals.iter().any(|&pt| cur.cache_read.abs_diff(pt.saturating_add(1)) <= 2);
+        || (cur.cache_read <= 10_240 && cur.cache_read * 5 < prev_total)
+        || cold_static_hit;
+    // Upstream stale-replica hits land near an earlier turn's prefill boundary, or one 2049-token block below when the next turn rebounds.
+    let next_rebounds = next.is_some_and(|n| {
+        let same = cur.model.is_empty() || n.model.is_empty() || cur.model == n.model;
+        same && n.cache_read >= prev_total.saturating_sub(2049)
+    });
+    let low_tol = if next_rebounds { 2049 } else { 4 };
+    let stale_replica = !full_miss
+        && prior_turns.iter().any(|&(pt, _)| {
+            cur.cache_read >= pt.saturating_sub(low_tol) && cur.cache_read <= pt.saturating_add(3)
+        });
 
     out.rebuilds += 1;
     if prefix_shrank {
@@ -526,15 +558,22 @@ pub(crate) fn fold_turns_with_prev(
     out: &mut CacheAgg,
 ) {
     let mut prev: Option<&CacheTurn> = None;
-    let mut prior_totals: VecDeque<u64> = VecDeque::new();
-    for cur in seed.into_iter().chain(turns.iter()) {
-        if cur.input == 0 && cur.cache_read == 0 && cur.cache_write == 0 && cur.output == 0 {
-            continue;
+    let mut prior_turns: VecDeque<(u64, u64)> = VecDeque::new();
+    let mut turn0_cold_cr: Option<u64> = None;
+    let mut it = seed
+        .into_iter()
+        .chain(turns.iter())
+        .filter(|c| !(c.input == 0 && c.cache_read == 0 && c.cache_write == 0 && c.output == 0))
+        .peekable();
+    while let Some(cur) = it.next() {
+        let next = it.peek().copied();
+        if prev.is_none() && cur.cache_read > 0 && cur.cache_read <= 10_240 {
+            turn0_cold_cr = Some(cur.cache_read);
         }
         if cur.t >= start {
-            record_turn(prev, cur, &prior_totals, explicit_ttl, out);
+            record_turn(prev, cur, next, &prior_turns, turn0_cold_cr, explicit_ttl, out);
         }
-        track_prior_total(&mut prior_totals, prev, cur);
+        track_prior_turn(&mut prior_turns, prev, cur);
         prev = Some(cur);
     }
 }
@@ -549,16 +588,23 @@ pub(crate) fn build_hourly_cache_with_prev(
 ) -> Vec<(i64, CacheAgg)> {
     let mut by_hour: HashMap<i64, CacheAgg> = HashMap::new();
     let mut prev: Option<&CacheTurn> = None;
-    let mut prior_totals: VecDeque<u64> = VecDeque::new();
-    for cur in seed.into_iter().chain(turns.iter()) {
-        if cur.input == 0 && cur.cache_read == 0 && cur.cache_write == 0 && cur.output == 0 {
-            continue;
+    let mut prior_turns: VecDeque<(u64, u64)> = VecDeque::new();
+    let mut turn0_cold_cr: Option<u64> = None;
+    let mut it = seed
+        .into_iter()
+        .chain(turns.iter())
+        .filter(|c| !(c.input == 0 && c.cache_read == 0 && c.cache_write == 0 && c.output == 0))
+        .peekable();
+    while let Some(cur) = it.next() {
+        let next = it.peek().copied();
+        if prev.is_none() && cur.cache_read > 0 && cur.cache_read <= 10_240 {
+            turn0_cold_cr = Some(cur.cache_read);
         }
         if cur.t >= start && cur.t < end {
             let hour = (cur.t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
-            record_turn(prev, cur, &prior_totals, explicit_ttl, by_hour.entry(hour).or_default());
+            record_turn(prev, cur, next, &prior_turns, turn0_cold_cr, explicit_ttl, by_hour.entry(hour).or_default());
         }
-        track_prior_total(&mut prior_totals, prev, cur);
+        track_prior_turn(&mut prior_turns, prev, cur);
         prev = Some(cur);
     }
     let mut out: Vec<(i64, CacheAgg)> = by_hour.into_iter().filter(|(_, v)| !v.is_empty()).collect();
@@ -1443,5 +1489,71 @@ mod tests {
             (2, 0, 0, 0, 2)
         );
         assert!(shrink.survival.is_empty());
+    }
+
+    #[test]
+    fn cache_classifier_handles_widened_stale_replicas_cold_prompts_compact_align_and_breakpoint_lag() {
+        let turn = |t: f64, model: &str, inp: u64, cr: u64, out: u64, compacted: bool| CacheTurn {
+            t,
+            model: model.into(),
+            input: inp,
+            cache_read: cr,
+            output: out,
+            compacted,
+            ..CacheTurn::default()
+        };
+
+        // Stale replica tolerance covers [pt - 4, pt + 3], and [pt - 2049, pt + 3] when next rebounds >= prev_total - 2049.
+        let stale = vec![
+            turn(1000.0, "gemini-4-neon-high", 50_000, 0, 200, false),        // pt = 50_000
+            turn(1010.0, "gemini-4-neon-high", 40_000, 50_000, 200, false),   // pt = 90_000 (hit)
+            turn(1020.0, "gemini-4-neon-high", 50_000, 49_996, 200, false),   // pt - 4 -> eviction (stale replica)
+            turn(1030.0, "gemini-4-neon-high", 10_000, 99_996, 200, false),   // pt = 109_996 (hit)
+            turn(1040.0, "gemini-4-neon-high", 70_000, 47_951, 200, false),   // pt - 2049, next rebounds -> eviction
+            turn(1050.0, "gemini-4-neon-high", 10_000, 108_000, 200, false),  // rebounds >= 109_996 - 2049
+            turn(1060.0, "gemini-4-neon-high", 80_000, 47_951, 200, false),   // pt - 2049, no rebound -> mid_context
+            turn(1070.0, "gemini-4-neon-high", 85_000, 47_951, 200, false),   // no rebound (47_951 < 118_000 - 2049)
+        ];
+        let mut s_agg = CacheAgg::default();
+        fold_turns_since(&stale, 0.0, false, &mut s_agg);
+        assert_eq!((s_agg.eviction, s_agg.mid_context), (2, 2));
+
+        // Cold static system-prompt hits matching turn-0 (<= 10_240) or <= 8_192 on < 30k prompts count as full_miss.
+        let cold_t0 = vec![
+            turn(2000.0, "gemini-4-neon-high", 35_000, 9_500, 200, false),    // turn-0 cold prompt cr = 9_500
+            turn(2600.0, "gemini-4-neon-high", 36_000, 9_500, 200, false),    // 600s gap -> full idle miss, not mid_context
+        ];
+        let mut c0 = CacheAgg::default();
+        fold_turns_since(&cold_t0, 0.0, false, &mut c0);
+        assert_eq!((c0.idle, c0.mid_context, c0.rebuilds), (1, 0, 1));
+
+        let cold_small = vec![
+            turn(3000.0, "gemini-4-neon-high", 24_000, 0, 200, false),        // < 30k prompt
+            turn(3060.0, "gemini-4-neon-high", 18_000, 7_500, 200, false),    // cr <= 8_192 on < 30k -> full eviction miss
+        ];
+        let mut cs = CacheAgg::default();
+        fold_turns_since(&cold_small, 0.0, false, &mut cs);
+        assert_eq!((cs.eviction, cs.mid_context, cs.rebuilds), (1, 0, 1));
+
+        // Post-compaction 8192-block alignment counts as hit, not mid_context.
+        let align = vec![
+            turn(4000.0, "gemini-4-neon-high", 120_000, 0, 200, false),
+            turn(4020.0, "gemini-4-neon-high", 24_500, 0, 200, true),         // compacted total = 24_500
+            turn(4030.0, "gemini-4-neon-high", 10_000, 16_384, 200, false),   // (24_500 / 8192) * 8192 = 16_384 -> hit
+        ];
+        let mut al = CacheAgg::default();
+        fold_turns_since(&align, 0.0, false, &mut al);
+        assert_eq!((al.compact, al.mid_context, al.eviction, al.rebuilds), (1, 0, 0, 1));
+
+        // 1-turn breakpoint lag on explicit-breakpoint models via implicit-TTL proxy (`prior_total[-2] + prior_output[-2]`).
+        let lag_model = crate::workers::harness::PRICES[0].0;
+        let lag = vec![
+            turn(5000.0, lag_model, 50_000, 0, 1_200, false),                 // [-2]: total=50_000, out=1_200
+            turn(5010.0, lag_model, 30_000, 50_000, 300, false),              // [-1]: total=80_000
+            turn(5020.0, lag_model, 32_000, 51_200, 200, false),              // cur: cr = 50_000 + 1_200 -> hit
+        ];
+        let mut lg = CacheAgg::default();
+        fold_turns_since(&lag, 0.0, false, &mut lg);
+        assert_eq!((lg.mid_context, lg.eviction, lg.rebuilds), (0, 0, 0));
     }
 }
