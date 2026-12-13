@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -BS
-"""SessionStart hook: emit a compact workspace, git, and toolchain snapshot."""
+"""SessionStart hook: emit a compact workspace, git, and toolchain snapshot for workers."""
 
 import os
 import subprocess
@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common  # noqa: E402
 
 MAX_TOP_ENTRIES = 30
-TOOLCHAIN_BINS = ("cargo", "pytest", "ruff", "doas")
+TOOLCHAIN_BINS = ("cargo", "pytest", "ruff", "node")
 GIT_TIMEOUT_S = 0.25
 
 
@@ -89,6 +89,9 @@ def list_top_entries(root):
 
 
 def main():
+    if not common.is_worker():
+        common.fail_open()
+
     payload = common.read_payload()
     if not payload:
         common.fail_open()

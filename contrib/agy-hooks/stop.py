@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -BS
-"""Stop hook: block exit at most once if code files were edited after the last check command."""
+"""Stop hook: block worker exit at most once if code files were edited after the last check."""
 
 import os
 import sys
@@ -9,6 +9,9 @@ import common  # noqa: E402
 
 
 def main():
+    if not common.is_worker():
+        common.fail_open()
+
     payload = common.read_payload()
     if not payload:
         common.fail_open()

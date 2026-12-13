@@ -12,16 +12,25 @@ import tomllib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common  # noqa: E402
 
-RUFF_SELECT = "E9,F63,F7,F82,F401"
+RUFF_SELECT = "E9,F63,F7,F82"
 CMD_TIMEOUT_S = 3.0
+BACKGROUND_WAIT_MS_MAX = 500
 
-# Match common test, lint, and build verification invocations.
+INSPECT_TOOLS = frozenset({
+    "read_file",
+    "view_file",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+})
+
+# Match common test, lint, syntax, and build verification invocations.
 VERIFY_CMD_RE = re.compile(
     r"(?:^|[;&|]\s*|\s)("
     r"cargo\s+(?:test|check|clippy|build|nextest)\b"
     r"|pytest\b"
-    r"|python3?\s+-m\s+(?:pytest|unittest|py_compile)\b"
-    r"|python3?\s+[^\n;|&]*test[^\s;|&]*\.py\b"
+    r"|python3?\b"
+    r"|bash\s+-n\b|sh\s+-n\b"
     r"|ruff\s+check\b"
     r"|mypy\b"
     r"|flake8\b"
@@ -29,10 +38,14 @@ VERIFY_CMD_RE = re.compile(
     r"|(?:npm|pnpm|yarn)\s+(?:test|run\s+(?:test|check|lint|build))\b"
     r"|vitest\b|jest\b|tsc\b"
     r"|go\s+(?:test|vet|build)\b"
-    r"|make\s+(?:test|check)\b"
+    r"|make\b"
+    r"|cmake\s+--build\b"
+    r"|zig\b"
+    r"|javac\b"
     r"|ctest\b|meson\s+test\b|ninja\s+test\b"
     r"|(?:\./)?gradlew?\s+(?:test|check|build)\b"
     r"|mvn\s+test\b"
+    r"|(?:\./)?tests/live\.sh\b"
     r"|shellcheck\b"
     r"|lint\b"
     r")",
@@ -40,8 +53,20 @@ VERIFY_CMD_RE = re.compile(
 )
 
 
+def is_jsonc_file(path):
+    """Return True for JSONC files that allow comments or trailing commas."""
+    base = os.path.basename(path).lower()
+    if base.endswith(".jsonc"):
+        return True
+    if base in ("tsconfig.json", "jsconfig.json"):
+        return True
+    if base.endswith(".json") and (base.startswith("tsconfig.") or base.startswith("jsconfig.")):
+        return True
+    return False
+
+
 def check_python(path, rel_path):
-    """Run in-process Python syntax compilation plus ruff critical checks if available."""
+    """Run in-process Python syntax compilation plus ruff hard-error checks if available."""
     errors = []
     try:
         with open(path, "rb") as fh:
@@ -98,7 +123,9 @@ def check_js(path):
 
 
 def check_json(path, rel_path):
-    """Validate JSON syntax in-process."""
+    """Validate strict JSON syntax in-process, skipping JSONC files."""
+    if is_jsonc_file(path):
+        return None
     try:
         with open(path, "r", encoding="utf-8") as fh:
             json.load(fh)
@@ -149,6 +176,19 @@ def extract_command(args):
     return ""
 
 
+def is_background_command(args):
+    """Return True when run_command starts a daemon or backgrounded process."""
+    if not isinstance(args, dict):
+        return False
+    if args.get("IsDaemon") is True or args.get("isDaemon") is True:
+        return True
+    for key in ("WaitMsBeforeAsync", "waitMsBeforeAsync"):
+        val = args.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val <= BACKGROUND_WAIT_MS_MAX:
+            return True
+    return False
+
+
 def is_verify_command(cmd):
     """Return True when a shell command runs tests, builds, or lint checks."""
     return bool(cmd and VERIFY_CMD_RE.search(cmd))
@@ -177,6 +217,7 @@ def handle_edit(payload, args, had_error):
         counts = state["editCounts"]
         counts[path] = int(counts.get(path, 0)) + 1
         state["turnHadEdit"] = True
+        state["turnResetInspect"] = True
         state["inspectStreak"] = 0
         state["inspectWarned"] = []
         if code_file and not had_error:
@@ -192,17 +233,20 @@ def handle_edit(payload, args, had_error):
     common.update_state(payload, _mutate)
 
 
-def handle_command(payload, args, had_error):
-    """Track inspection commands and clear verification flag on passing check commands."""
+def handle_command(payload, args):
+    """Track inspection commands and clear verification flag on foreground check attempts."""
     cmd = extract_command(args)
     verify = is_verify_command(cmd)
+    background = is_background_command(args)
 
     def _mutate(state):
         state["turnToolCount"] = int(state.get("turnToolCount", 0)) + 1
         if verify:
+            state["turnResetInspect"] = True
             state["inspectStreak"] = 0
             state["inspectWarned"] = []
-            if not had_error:
+            # Clear on attempted foreground verification (even if failing) so blocked reports are not trapped.
+            if not background:
                 state["needsVerification"] = False
                 state["lastCheckCommand"] = cmd[:120]
         else:
@@ -211,8 +255,8 @@ def handle_command(payload, args, had_error):
     common.update_state(payload, _mutate)
 
 
-def handle_read(payload):
-    """Record a read_file call for sequential inspection streak tracking."""
+def handle_inspect_tool(payload):
+    """Record a read or search tool call for sequential inspection streak tracking."""
     def _mutate(state):
         state["turnToolCount"] = int(state.get("turnToolCount", 0)) + 1
         state["turnInspectTools"] = int(state.get("turnInspectTools", 0)) + 1
@@ -220,7 +264,21 @@ def handle_read(payload):
     common.update_state(payload, _mutate)
 
 
+def handle_other_tool(payload):
+    """Reset inspection streaks when non-inspection tools run."""
+    def _mutate(state):
+        state["turnToolCount"] = int(state.get("turnToolCount", 0)) + 1
+        state["turnResetInspect"] = True
+        state["inspectStreak"] = 0
+        state["inspectWarned"] = []
+
+    common.update_state(payload, _mutate)
+
+
 def main():
+    if not common.is_worker():
+        common.fail_open()
+
     payload = common.read_payload()
     if not payload:
         common.fail_open()
@@ -236,9 +294,11 @@ def main():
     if name in ("edit_file", "write_file"):
         handle_edit(payload, args, had_error)
     elif name == "run_command":
-        handle_command(payload, args, had_error)
-    elif name == "read_file":
-        handle_read(payload)
+        handle_command(payload, args)
+    elif name in INSPECT_TOOLS:
+        handle_inspect_tool(payload)
+    elif name:
+        handle_other_tool(payload)
 
     # Always emit {} so PostToolUse never overwrites tool output or adds tokens on clean edits.
     common.emit({})

@@ -31,11 +31,11 @@ TARGET_DIR=$(dirname -- "$TARGET")
 DEST_SCRIPTS="$TARGET_DIR/agy-hooks"
 mkdir -p -- "$DEST_SCRIPTS"
 
-for f in common.py session_start.py pre_tool_use.py post_tool_use.py pre_invocation.py stop.py; do
+for f in common.py session_start.py post_tool_use.py pre_invocation.py stop.py; do
     cp -f -- "$SCRIPT_DIR/$f" "$DEST_SCRIPTS/$f"
 done
-chmod 755 -- "$DEST_SCRIPTS/session_start.py" "$DEST_SCRIPTS/pre_tool_use.py" \
-    "$DEST_SCRIPTS/post_tool_use.py" "$DEST_SCRIPTS/pre_invocation.py" "$DEST_SCRIPTS/stop.py"
+chmod 755 -- "$DEST_SCRIPTS/session_start.py" "$DEST_SCRIPTS/post_tool_use.py" \
+    "$DEST_SCRIPTS/pre_invocation.py" "$DEST_SCRIPTS/stop.py"
 
 python3 -S - "$SCRIPT_DIR/hooks.json" "$TARGET" <<'PY'
 import json

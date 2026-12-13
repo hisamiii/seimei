@@ -26,12 +26,18 @@ CODE_EXTENSIONS = frozenset({
     ".go",
     ".sh",
     ".bash",
+    ".zsh",
     ".zig",
     ".loom",
 })
 
 MAX_DIAGNOSTIC_LINES = 9
 MAX_DIAGNOSTIC_CHARS = 1200
+
+
+def is_worker():
+    """Return True only inside a seimei worker environment."""
+    return os.environ.get("SEIMEI_WORKER") == "1"
 
 
 def read_payload():
@@ -104,15 +110,15 @@ def extract_tool_path(args):
 
 
 def state_file_path(payload):
-    """Return the scratch state file path for this hook invocation."""
+    """Return the scratch or user-private cache state file path."""
     artifact_dir = payload.get("artifactDirectoryPath")
     if isinstance(artifact_dir, str) and artifact_dir.strip():
         scratch_dir = os.path.join(artifact_dir.strip(), "scratch")
-        return os.path.join(scratch_dir, ".hook_state.json")
+        return os.path.join(scratch_dir, ".hook_state.json"), False
     conv_id = str(payload.get("conversationId") or "default")
     safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", conv_id)[:64] or "default"
-    tmp_dir = os.environ.get("TMPDIR") or "/tmp"
-    return os.path.join(tmp_dir, f"agy-hook-state-{safe_id}.json")
+    cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "agy-hooks")
+    return os.path.join(cache_dir, f"state-{safe_id}.json"), True
 
 
 def default_conv_state():
@@ -121,13 +127,13 @@ def default_conv_state():
         "editCounts": {},
         "doomWarned": {},
         "pendingDiagnostics": [],
-        "pendingOutlines": [],
         "editedCodeFiles": [],
         "needsVerification": False,
         "lastCheckCommand": "",
         "inspectStreak": 0,
         "inspectWarned": [],
         "turnHadEdit": False,
+        "turnResetInspect": False,
         "turnToolCount": 0,
         "turnInspectTools": 0,
     }
@@ -142,12 +148,20 @@ def _normalize_conv_state(raw):
     return state
 
 
+def _ensure_parent_dir(parent, private_dir):
+    if private_dir:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        os.chmod(parent, 0o700)
+    else:
+        os.makedirs(parent, exist_ok=True)
+
+
 def update_state(payload, mutator):
     """Atomically load, mutate, and persist per-conversation hook state."""
-    path = state_file_path(payload)
+    path, private_dir = state_file_path(payload)
     conv_id = str(payload.get("conversationId") or "default")
     parent = os.path.dirname(path)
-    os.makedirs(parent, exist_ok=True)
+    _ensure_parent_dir(parent, private_dir)
     lock_path = path + ".lock"
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -167,6 +181,8 @@ def update_state(payload, mutator):
             tmp_path = f"{path}.{os.getpid()}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as fh:
                 json.dump(root, fh, separators=(",", ":"))
+            if private_dir:
+                os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, path)
             return result
         finally:
@@ -175,7 +191,7 @@ def update_state(payload, mutator):
 
 def load_state(payload):
     """Read per-conversation hook state without modifying disk."""
-    path = state_file_path(payload)
+    path, _ = state_file_path(payload)
     conv_id = str(payload.get("conversationId") or "default")
     if not os.path.isfile(path):
         return default_conv_state()

@@ -4,8 +4,8 @@
 import json
 import os
 import shutil
+import stat
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -13,16 +13,36 @@ import unittest
 HOOKS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
+def worker_env(extra=None):
+    """Return an environment with SEIMEI_WORKER=1 set."""
+    env = os.environ.copy()
+    env["SEIMEI_WORKER"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def non_worker_env(value=None):
+    """Return an environment with SEIMEI_WORKER unset (or set to value)."""
+    env = os.environ.copy()
+    if value is None:
+        env.pop("SEIMEI_WORKER", None)
+    else:
+        env["SEIMEI_WORKER"] = value
+    return env
+
+
 def run_hook(script_name, payload, cwd=HOOKS_DIR, env=None):
-    """Run a hook script with JSON (or raw string) stdin and return (rc, parsed_or_raw, elapsed_ms)."""
+    """Run a hook script with JSON (or raw string) stdin and return (rc, parsed, elapsed_ms, stderr)."""
     script_path = os.path.join(HOOKS_DIR, script_name)
     stdin_text = payload if isinstance(payload, str) else json.dumps(payload)
+    run_env = worker_env() if env is None else env
     t0 = time.perf_counter()
     proc = subprocess.run(
         ["python3", "-BS", script_path],
         input=stdin_text,
         cwd=cwd,
-        env=env,
+        env=run_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -37,12 +57,13 @@ def run_hook(script_name, payload, cwd=HOOKS_DIR, env=None):
 def run_shell_cmd(command, payload, cwd, env=None):
     """Run a hooks.json shell command string via sh -c from cwd."""
     stdin_text = payload if isinstance(payload, str) else json.dumps(payload)
+    run_env = worker_env() if env is None else env
     t0 = time.perf_counter()
     proc = subprocess.run(
         ["sh", "-c", command],
         input=stdin_text,
         cwd=cwd,
-        env=env,
+        env=run_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -62,6 +83,10 @@ class TestHooksManifest(unittest.TestCase):
         self.assertIn("seimei-lifecycle", data)
         entry = data["seimei-lifecycle"]
 
+        # PreToolUse read_file truncation is removed.
+        self.assertNotIn("PreToolUse", entry)
+        self.assertFalse(os.path.exists(os.path.join(HOOKS_DIR, "pre_tool_use.py")))
+
         # Flat handler lists.
         for flat_event in ("SessionStart", "PreInvocation", "Stop"):
             self.assertIsInstance(entry[flat_event], list)
@@ -71,19 +96,12 @@ class TestHooksManifest(unittest.TestCase):
                 self.assertIn("command", handler)
                 self.assertNotIn("matcher", handler)
 
-        # Grouped matcher lists.
-        for grouped_event in ("PreToolUse", "PostToolUse"):
-            self.assertIsInstance(entry[grouped_event], list)
-            self.assertGreaterEqual(len(entry[grouped_event]), 1)
-            for group in entry[grouped_event]:
-                self.assertIn("matcher", group)
-                self.assertIsInstance(group["hooks"], list)
-                self.assertGreaterEqual(len(group["hooks"]), 1)
-
-        post_matchers = [g["matcher"] for g in entry["PostToolUse"]]
-        self.assertIn("edit_file|write_file", post_matchers)
-        edit_group = next(g for g in entry["PostToolUse"] if g["matcher"] == "edit_file|write_file")
-        self.assertEqual(edit_group["hooks"][0]["timeout"], 5)
+        # PostToolUse matches all tools so inspectStreak resets across tool types.
+        self.assertIsInstance(entry["PostToolUse"], list)
+        self.assertEqual(len(entry["PostToolUse"]), 1)
+        group = entry["PostToolUse"][0]
+        self.assertEqual(group["matcher"], "*")
+        self.assertEqual(group["hooks"][0]["timeout"], 5)
 
 
 class TestHooksBehavior(unittest.TestCase):
@@ -111,26 +129,53 @@ class TestHooksBehavior(unittest.TestCase):
             data.update(extra)
         return data
 
-    def test_session_start_snapshot_and_latency(self):
+    def test_worker_scoping_fail_open_when_unset(self):
+        # Populate state under SEIMEI_WORKER=1 so both PreInvocation and Stop would fire.
+        bad_py = os.path.join(self.repo, "bad.py")
+        with open(bad_py, "w", encoding="utf-8") as fh:
+            fh.write("def oops(:\n")
+        run_hook(
+            "post_tool_use.py",
+            self.base_payload("PostToolUse", {"toolCall": {"id": "t1", "name": "edit_file", "args": {"Path": bad_py}}}),
+        )
+
+        stop_payload = self.base_payload(
+            "Stop",
+            {"executionNum": 0, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False},
+        )
+        for env in (non_worker_env(None), non_worker_env("0")):
+            for script, payload in (
+                ("session_start.py", self.base_payload("SessionStart")),
+                ("post_tool_use.py", self.base_payload("PostToolUse", {"toolCall": {"id": "t2", "name": "edit_file", "args": {"Path": bad_py}}})),
+                ("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 1})),
+                ("stop.py", stop_payload),
+            ):
+                rc, out, _, err = run_hook(script, payload, env=env)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(out, {}, f"{script} must stay silent when SEIMEI_WORKER != 1")
+
+    def test_session_start_snapshot_generic_tools_and_latency(self):
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
-        # Create 35 entries so top-level capping at 30 is exercised.
         for i in range(35):
             os.makedirs(os.path.join(self.repo, f"dir_{i:02d}"), exist_ok=True)
         with open(os.path.join(self.repo, "dirty.txt"), "w", encoding="utf-8") as fh:
             fh.write("dirty\n")
 
-        # Warm OS page cache once, then assert <50ms latency.
         payload = self.base_payload("SessionStart")
         run_hook("session_start.py", payload)
         rc, out, elapsed_ms, err = run_hook("session_start.py", payload)
         self.assertEqual(rc, 0, err)
         self.assertLess(elapsed_ms, 50.0, f"SessionStart took {elapsed_ms:.1f}ms")
-        self.assertIn("injectSteps", out)
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn(self.repo, msg)
         self.assertIn("git: dirty=1", msg)
         self.assertIn("(+6 more)", msg)
         self.assertIn("tools:", msg)
+        allowed_tools = {"cargo", "pytest", "ruff", "node", "none"}
+        for part in msg.split(" | "):
+            if part.startswith("tools: ") or part.startswith("missing: "):
+                names = {n.strip() for n in part.split(": ", 1)[1].split(",") if n.strip()}
+                self.assertTrue(names.issubset(allowed_tools), f"Unexpected tool names: {names}")
 
     def test_clean_edits_zero_tokens_and_fast(self):
         py_file = os.path.join(self.repo, "clean.py")
@@ -160,7 +205,7 @@ class TestHooksBehavior(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(pre_out, {})
 
-    def test_broken_python_and_json_and_toml_and_js(self):
+    def test_broken_python_json_toml_js_and_jsonc_skip(self):
         bad_py = os.path.join(self.repo, "broken.py")
         with open(bad_py, "w", encoding="utf-8") as fh:
             fh.write("def oops(:\n    pass\n")
@@ -183,7 +228,19 @@ class TestHooksBehavior(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(pre2, {})
 
-        # Broken JSON.
+        # JSONC files with comments and trailing commas are skipped cleanly.
+        for name in ("tsconfig.json", "jsconfig.json", "tsconfig.app.json", "settings.jsonc"):
+            jsonc_path = os.path.join(self.repo, name)
+            with open(jsonc_path, "w", encoding="utf-8") as fh:
+                fh.write("// comment\n{\n  \"compilerOptions\": { \"strict\": true, },\n}\n")
+            run_hook(
+                "post_tool_use.py",
+                self.base_payload("PostToolUse", {"toolCall": {"id": "jc", "name": "edit_file", "args": {"Path": jsonc_path}}}),
+            )
+        _, pre_jsonc, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 3}))
+        self.assertEqual(pre_jsonc, {})
+
+        # Strict broken JSON still fails.
         bad_json = os.path.join(self.repo, "broken.json")
         with open(bad_json, "w", encoding="utf-8") as fh:
             fh.write('{"a": 1,}\n')
@@ -191,7 +248,7 @@ class TestHooksBehavior(unittest.TestCase):
             "post_tool_use.py",
             self.base_payload("PostToolUse", {"toolCall": {"id": "t2", "name": "edit_file", "args": {"Path": bad_json}}}),
         )
-        _, pre_json, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 3}))
+        _, pre_json, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 4}))
         msg_json = pre_json["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("broken.json", msg_json)
         self.assertIn("JSONDecodeError", msg_json)
@@ -204,7 +261,7 @@ class TestHooksBehavior(unittest.TestCase):
             "post_tool_use.py",
             self.base_payload("PostToolUse", {"toolCall": {"id": "t3", "name": "edit_file", "args": {"Path": bad_toml}}}),
         )
-        _, pre_toml, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 4}))
+        _, pre_toml, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 5}))
         msg_toml = pre_toml["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("broken.toml", msg_toml)
         self.assertIn("TOMLDecodeError", msg_toml)
@@ -218,34 +275,41 @@ class TestHooksBehavior(unittest.TestCase):
                 "post_tool_use.py",
                 self.base_payload("PostToolUse", {"toolCall": {"id": "t4", "name": "edit_file", "args": {"Path": bad_js}}}),
             )
-            _, pre_js, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 5}))
+            _, pre_js, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 6}))
             msg_js = pre_js["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("broken.js", msg_js)
             self.assertLess(len(msg_js.splitlines()), 10)
 
-    def test_ruff_oracle_and_line_truncation(self):
+    def test_ruff_hard_error_select_and_truncation(self):
         fake_bin = os.path.join(self.tmp, "fakebin")
+        args_log = os.path.join(self.tmp, "ruff_args.txt")
         os.makedirs(fake_bin, exist_ok=True)
         fake_ruff = os.path.join(fake_bin, "ruff")
         with open(fake_ruff, "w", encoding="utf-8") as fh:
-            fh.write("#!/usr/bin/env sh\nfor i in $(seq 1 15); do echo \"lint.py:$i:1: F401 unused $i\"; done\nexit 1\n")
+            fh.write(
+                f"#!/usr/bin/env sh\nprintf '%s\\n' \"$@\" > {args_log}\n"
+                "for i in $(seq 1 15); do echo \"lint.py:$i:1: F821 undef $i\"; done\nexit 1\n"
+            )
         os.chmod(fake_ruff, 0o755)
 
         py_file = os.path.join(self.repo, "lint.py")
         with open(py_file, "w", encoding="utf-8") as fh:
-            fh.write("import os\n")
+            fh.write("print(missing_name)\n")
 
-        env = os.environ.copy()
-        env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
+        env = worker_env({"PATH": fake_bin + os.pathsep + os.environ.get("PATH", "")})
         run_hook(
             "post_tool_use.py",
             self.base_payload("PostToolUse", {"toolCall": {"id": "t1", "name": "edit_file", "args": {"Path": py_file}}}),
             env=env,
         )
+        with open(args_log, "r", encoding="utf-8") as fh:
+            ruff_args = fh.read()
+        self.assertIn("E9,F63,F7,F82", ruff_args)
+        self.assertNotIn("F401", ruff_args)
+
         _, pre_out, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 1}), env=env)
         msg = pre_out["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("F401", msg)
-        # Header line + at most 9 diagnostic lines = at most 10 lines total; diagnostic itself is <10 lines.
+        self.assertIn("F821", msg)
         diag_lines = msg.splitlines()[1:]
         self.assertLess(len(diag_lines), 10)
         self.assertIn("more lines", diag_lines[-1])
@@ -255,7 +319,6 @@ class TestHooksBehavior(unittest.TestCase):
         with open(target, "w", encoding="utf-8") as fh:
             fh.write("x = 1\n")
 
-        # Edits 1 through 5 stay completely silent.
         for i in range(1, 6):
             run_hook(
                 "post_tool_use.py",
@@ -264,7 +327,6 @@ class TestHooksBehavior(unittest.TestCase):
             _, pre, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": i}))
             self.assertEqual(pre, {}, f"Edit {i} should stay silent")
 
-        # Edit 6 triggers doom-loop guard once.
         run_hook(
             "post_tool_use.py",
             self.base_payload("PostToolUse", {"toolCall": {"id": "e6", "name": "edit_file", "args": {"Path": target}}}),
@@ -275,7 +337,6 @@ class TestHooksBehavior(unittest.TestCase):
         self.assertIn("loop.py", msg6)
         self.assertIn("6 times", msg6)
 
-        # Edits 7 through 11 stay silent.
         for i in range(7, 12):
             run_hook(
                 "post_tool_use.py",
@@ -284,7 +345,6 @@ class TestHooksBehavior(unittest.TestCase):
             _, pre, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": i}))
             self.assertEqual(pre, {}, f"Edit {i} should stay silent")
 
-        # Edit 12 triggers second doom-loop guard.
         run_hook(
             "post_tool_use.py",
             self.base_payload("PostToolUse", {"toolCall": {"id": "e12", "name": "edit_file", "args": {"Path": target}}}),
@@ -293,7 +353,7 @@ class TestHooksBehavior(unittest.TestCase):
         msg12 = pre12["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("12 times", msg12)
 
-    def test_sequential_inspection_batching_hint(self):
+    def test_sequential_inspection_batching_and_non_inspect_reset(self):
         run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 0}))
         for turn in range(1, 4):
             run_hook(
@@ -303,22 +363,35 @@ class TestHooksBehavior(unittest.TestCase):
             _, pre, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": turn}))
             self.assertEqual(pre, {}, f"Inspection turn {turn} should stay silent")
 
-        # Turn 4 triggers batching hint once.
+        # A non-inspection tool (like invoke_subagent or MCP call) resets the streak.
         run_hook(
             "post_tool_use.py",
-            self.base_payload("PostToolUse", {"toolCall": {"id": "r4", "name": "run_command", "args": {"CommandLine": "rg foo"}}}),
+            self.base_payload("PostToolUse", {"toolCall": {"id": "s1", "name": "invoke_subagent", "args": {}}}),
         )
-        _, pre4, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 4}))
-        msg4 = pre4["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("4 sequential inspection turns", msg4)
+        _, pre_reset, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 4}))
+        self.assertEqual(pre_reset, {})
 
-        # Turn 5 stays silent.
+        # Now run 4 consecutive sequential inspection turns -> fires once on turn 4.
+        for idx, tool in enumerate(("read_file", "grep_search", "read_file", "run_command"), start=5):
+            args = {"CommandLine": "rg foo"} if tool == "run_command" else {"Path": "a.py"}
+            run_hook(
+                "post_tool_use.py",
+                self.base_payload("PostToolUse", {"toolCall": {"id": f"i{idx}", "name": tool, "args": args}}),
+            )
+            _, pre, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": idx}))
+            if idx < 8:
+                self.assertEqual(pre, {})
+            else:
+                msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("4 sequential inspection turns", msg)
+
+        # Turn after threshold stays silent.
         run_hook(
             "post_tool_use.py",
-            self.base_payload("PostToolUse", {"toolCall": {"id": "r5", "name": "read_file", "args": {"Path": "b.py"}}}),
+            self.base_payload("PostToolUse", {"toolCall": {"id": "r9", "name": "read_file", "args": {"Path": "b.py"}}}),
         )
-        _, pre5, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 5}))
-        self.assertEqual(pre5, {})
+        _, pre9, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 9}))
+        self.assertEqual(pre9, {})
 
         # Batched turn (>=3 tools in one round) resets the streak.
         for idx in range(3):
@@ -326,67 +399,16 @@ class TestHooksBehavior(unittest.TestCase):
                 "post_tool_use.py",
                 self.base_payload("PostToolUse", {"toolCall": {"id": f"b{idx}", "name": "read_file", "args": {"Path": f"f{idx}.py"}}}),
             )
-        _, pre_batch, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 6}))
+        _, pre_batch, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 10}))
         self.assertEqual(pre_batch, {})
 
-    def test_pre_tool_use_large_code_outline_guard(self):
-        big_py = os.path.join(self.repo, "big.py")
-        with open(big_py, "w", encoding="utf-8") as fh:
-            fh.write("class Alpha:\n    pass\n")
-            for i in range(400):
-                if i % 50 == 0:
-                    fh.write(f"def func_{i}(x):\n")
-                else:
-                    fh.write(f"    value = {i} # padding line for size\n")
-
-        big_md = os.path.join(self.repo, "big.md")
-        with open(big_md, "w", encoding="utf-8") as fh:
-            for i in range(450):
-                fh.write(f"# Heading {i} with plenty of markdown text to exceed twelve kilobytes\n")
-
-        small_py = os.path.join(self.repo, "small.py")
-        with open(small_py, "w", encoding="utf-8") as fh:
-            fh.write("def tiny():\n    return 1\n")
-
-        # Range-less read on large code file rewrites to L1-L150 and queues outline.
-        rc, out, _, _ = run_hook(
-            "pre_tool_use.py",
-            self.base_payload("PreToolUse", {"toolCall": {"id": "p1", "name": "read_file", "args": {"Path": big_py}}}),
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(out.get("decision"), "allow")
-        self.assertEqual(out.get("overwrite"), {"StartLine": 1, "EndLine": 150})
-
-        _, pre, _, _ = run_hook("pre_invocation.py", self.base_payload("PreInvocation", {"invocationNum": 1}))
-        outline = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("Code outline for big.py", outline)
-        self.assertIn("class Alpha", outline)
-        self.assertIn("def func_0", outline)
-
-        # Ranged reads on the same large code file are never touched.
-        for extra_args in ({"StartLine": 151}, {"EndLine": 200}, {"StartLine": 1, "EndLine": 300}):
-            args = {"Path": big_py, **extra_args}
-            _, out_ranged, _, _ = run_hook(
-                "pre_tool_use.py",
-                self.base_payload("PreToolUse", {"toolCall": {"id": "p2", "name": "read_file", "args": args}}),
-            )
-            self.assertEqual(out_ranged, {})
-
-        # Large markdown and small code files are never touched.
-        for untouched in (big_md, small_py):
-            _, out_skip, _, _ = run_hook(
-                "pre_tool_use.py",
-                self.base_payload("PreToolUse", {"toolCall": {"id": "p3", "name": "read_file", "args": {"Path": untouched}}}),
-            )
-            self.assertEqual(out_skip, {})
-
-    def test_stop_gate_read_only_vs_untested_edits(self):
+    def test_stop_gate_verification_rules(self):
         stop_normal = self.base_payload(
             "Stop",
             {"executionNum": 0, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False},
         )
 
-        # Read-only session: Stop stays silent.
+        # Read-only session stays silent.
         run_hook(
             "post_tool_use.py",
             self.base_payload("PostToolUse", {"toolCall": {"id": "r1", "name": "read_file", "args": {"Path": "README.md"}}}),
@@ -394,7 +416,7 @@ class TestHooksBehavior(unittest.TestCase):
         _, out_ro, _, _ = run_hook("stop.py", stop_normal)
         self.assertEqual(out_ro, {})
 
-        # Markdown-only edit: Stop stays silent.
+        # Markdown-only edit stays silent.
         md_file = os.path.join(self.repo, "notes.md")
         with open(md_file, "w", encoding="utf-8") as fh:
             fh.write("# notes\n")
@@ -405,7 +427,7 @@ class TestHooksBehavior(unittest.TestCase):
         _, out_md, _, _ = run_hook("stop.py", stop_normal)
         self.assertEqual(out_md, {})
 
-        # Code file edit without check: Stop blocks once.
+        # Code file edit without check blocks once.
         py_file = os.path.join(self.repo, "app.py")
         with open(py_file, "w", encoding="utf-8") as fh:
             fh.write("x = 42\n")
@@ -427,33 +449,89 @@ class TestHooksBehavior(unittest.TestCase):
         _, out_cancel, _, _ = run_hook("stop.py", stop_cancel)
         self.assertEqual(out_cancel, {})
 
-        # Failing test command keeps verification required.
+        # Daemon or backgrounded run_command does NOT clear needsVerification.
+        for bg_args in (
+            {"CommandLine": "cargo test", "IsDaemon": True, "WaitMsBeforeAsync": 5000},
+            {"CommandLine": "pytest -q", "WaitMsBeforeAsync": 500},
+            {"CommandLine": "make", "WaitMsBeforeAsync": 250},
+        ):
+            run_hook(
+                "post_tool_use.py",
+                self.base_payload("PostToolUse", {"toolCall": {"id": "bg", "name": "run_command", "args": bg_args}}),
+            )
+            _, out_bg, _, _ = run_hook("stop.py", stop_normal)
+            self.assertEqual(out_bg.get("decision"), "continue", f"Background cmd {bg_args} should not clear gate")
+
+        # Foreground attempted verification clears needsVerification EVEN if failing (so blocked reports are not trapped).
         run_hook(
             "post_tool_use.py",
             self.base_payload(
                 "PostToolUse",
                 {
-                    "toolCall": {"id": "cmd1", "name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    "toolCall": {"id": "cmd_fail", "name": "run_command", "args": {"CommandLine": "pytest -q", "WaitMsBeforeAsync": 10000}},
                     "error": "exit status 1",
                 },
             ),
         )
-        _, out_still, _, _ = run_hook("stop.py", stop_normal)
-        self.assertEqual(out_still.get("decision"), "continue")
+        _, out_attempted_fail, _, _ = run_hook("stop.py", stop_normal)
+        self.assertEqual(out_attempted_fail, {})
 
-        # Passing test command clears verification requirement.
-        run_hook(
-            "post_tool_use.py",
-            self.base_payload(
-                "PostToolUse",
-                {"toolCall": {"id": "cmd2", "name": "run_command", "args": {"CommandLine": "pytest -q"}}},
-            ),
+        # Every widened verification command clears needsVerification on a fresh edit.
+        widened_cmds = (
+            "python3 app.py",
+            "bash -n script.sh",
+            "make",
+            "cmake --build build",
+            "zig build test",
+            "javac Main.java",
+            "tests/live.sh smoke",
+            "lint --all",
         )
-        _, out_pass, _, _ = run_hook("stop.py", stop_normal)
-        self.assertEqual(out_pass, {})
+        for cmd in widened_cmds:
+            run_hook(
+                "post_tool_use.py",
+                self.base_payload("PostToolUse", {"toolCall": {"id": "ed", "name": "edit_file", "args": {"Path": py_file}}}),
+            )
+            _, out_need, _, _ = run_hook("stop.py", stop_normal)
+            self.assertEqual(out_need.get("decision"), "continue")
+
+            run_hook(
+                "post_tool_use.py",
+                self.base_payload(
+                    "PostToolUse",
+                    {"toolCall": {"id": "chk", "name": "run_command", "args": {"CommandLine": cmd, "WaitMsBeforeAsync": 5000}}},
+                ),
+            )
+            _, out_clear, _, _ = run_hook("stop.py", stop_normal)
+            self.assertEqual(out_clear, {}, f"Command {cmd!r} should clear Stop gate")
+
+    def test_fallback_state_dir_permissions(self):
+        fake_home = os.path.join(self.tmp, "fake-home")
+        os.makedirs(fake_home, exist_ok=True)
+        py_file = os.path.join(self.repo, "f.py")
+        with open(py_file, "w", encoding="utf-8") as fh:
+            fh.write("x = 1\n")
+
+        payload = {
+            "conversationId": "fallback-conv-42",
+            "cwd": self.repo,
+            "hookEventName": "PostToolUse",
+            "toolCall": {"id": "t1", "name": "edit_file", "args": {"Path": py_file}},
+        }
+        env = worker_env({"HOME": fake_home})
+        rc, out, _, err = run_hook("post_tool_use.py", payload, env=env)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, {})
+
+        cache_dir = os.path.join(fake_home, ".cache", "agy-hooks")
+        state_file = os.path.join(cache_dir, "state-fallback-conv-42.json")
+        self.assertTrue(os.path.isdir(cache_dir))
+        self.assertTrue(os.path.isfile(state_file))
+        self.assertEqual(stat.S_IMODE(os.stat(cache_dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(state_file).st_mode), 0o600)
 
     def test_malformed_stdin_fails_open(self):
-        scripts = ("session_start.py", "pre_tool_use.py", "post_tool_use.py", "pre_invocation.py", "stop.py")
+        scripts = ("session_start.py", "post_tool_use.py", "pre_invocation.py", "stop.py")
         bad_inputs = ("", "{not valid json", "[]", "null", '{"unexpected": 123}')
         for script in scripts:
             for bad in bad_inputs:
@@ -480,12 +558,17 @@ class TestHooksBehavior(unittest.TestCase):
             installed = json.load(fh)
         self.assertIn("custom-other", installed)
         self.assertIn("seimei-lifecycle", installed)
+        self.assertNotIn("PreToolUse", installed["seimei-lifecycle"])
 
-        # Execute the installed SessionStart command from target_dir as agy does.
+        # Execute installed SessionStart from target_dir with and without SEIMEI_WORKER.
         cmd = installed["seimei-lifecycle"]["SessionStart"][0]["command"]
-        rc, out, _, err = run_shell_cmd(cmd, self.base_payload("SessionStart"), cwd=target_dir)
+        rc, out_worker, _, err = run_shell_cmd(cmd, self.base_payload("SessionStart"), cwd=target_dir, env=worker_env())
         self.assertEqual(rc, 0, err)
-        self.assertIn("injectSteps", out)
+        self.assertIn("injectSteps", out_worker)
+
+        rc, out_plain, _, err = run_shell_cmd(cmd, self.base_payload("SessionStart"), cwd=target_dir, env=non_worker_env())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out_plain, {})
 
         # Uninstall removes seimei-lifecycle and scripts while preserving custom-other.
         subprocess.run(

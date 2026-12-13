@@ -7,36 +7,14 @@
         "timeout": 5
       }
     ],
-    "PreToolUse": [
-      {
-        "matcher": "read_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -BS ./pre_tool_use.py",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
     "PostToolUse": [
       {
-        "matcher": "edit_file|write_file",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
             "command": "python3 -BS ./post_tool_use.py",
             "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "run_command|read_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -BS ./post_tool_use.py",
-            "timeout": 2
           }
         ]
       }

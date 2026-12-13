@@ -12,6 +12,9 @@ INSPECT_THRESHOLDS = (4, 8)
 
 
 def main():
+    if not common.is_worker():
+        common.fail_open()
+
     payload = common.read_payload()
     if not payload:
         common.fail_open()
@@ -27,18 +30,21 @@ def main():
             state["inspectStreak"] = 0
             state["inspectWarned"] = []
             state["turnHadEdit"] = False
+            state["turnResetInspect"] = False
             state["turnToolCount"] = 0
             state["turnInspectTools"] = 0
         else:
             had_edit = bool(state.get("turnHadEdit"))
+            reset_inspect = bool(state.get("turnResetInspect"))
             tool_count = int(state.get("turnToolCount", 0))
             inspect_tools = int(state.get("turnInspectTools", 0))
-            if had_edit or tool_count > 2:
+            if had_edit or reset_inspect or tool_count > 2 or tool_count == 0:
                 state["inspectStreak"] = 0
                 state["inspectWarned"] = []
             elif inspect_tools > 0:
                 state["inspectStreak"] = int(state.get("inspectStreak", 0)) + 1
             state["turnHadEdit"] = False
+            state["turnResetInspect"] = False
             state["turnToolCount"] = 0
             state["turnInspectTools"] = 0
 
@@ -51,15 +57,6 @@ def main():
                 if summary:
                     messages.append(f"Post-edit check failed for {rel_path}:\n{summary}")
             state["pendingDiagnostics"] = []
-
-        # Pop stored large-file outlines once.
-        outlines = state.get("pendingOutlines") or []
-        if outlines:
-            for item in outlines:
-                outline = item.get("outline") or ""
-                if outline:
-                    messages.append(outline)
-            state["pendingOutlines"] = []
 
         # Fire same-file edit doom-loop guard once per threshold (6, 12).
         edit_counts = state.get("editCounts") or {}
