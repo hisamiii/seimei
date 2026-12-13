@@ -72,10 +72,13 @@ const COMPACT_CONTRACT: &str = "\
 - End your final report with a 1-line `not exercised:` field listing untested paths (or `none`).
 - Verify claims against primary sources (code, telemetry, binaries), never search snippets or mtimes.
 - Prefer targeted `edit_file` edits over full overwrites and pass line ranges on files >300 lines; delegate >=40KB read-only scans on multi-step tasks to a `research` subagent.";
-const GATE_ROLE_NOTE: &str = "Role: adversarial verification gate (read-only). Verify against primary sources \
-     (code, telemetry, binaries, abstracts) rather than summaries or file mtimes; mark anything unchecked as \
-     unverified. For ML or benchmark claims, check base sanity bounds (null/inverted metrics, leakage, nonzero \
-     gradients) before accepting a win.\n";
+const GATE_ROLE_NOTE: &str = "\
+Role: adversarial verification gate (read-only). Verify against primary sources (code, telemetry, binaries, \
+abstracts) rather than summaries or file mtimes; mark anything unchecked as unverified. For ML or benchmark claims, \
+check base sanity bounds (null/inverted metrics, leakage, nonzero gradients) before accepting a win.
+Before writing or reviewing tests, state a brief contract: preconditions, invariants, and out-of-distribution bounds.
+Run 1-2 adversarial mutant or null-sanity checks proving each key test actually fails when the underlying logic is broken.
+";
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 pub const MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 /// The context a shikigami may fill before it compacts, in tokens: most at 256-400k, 1m only where really needed,
@@ -103,6 +106,8 @@ const WARM_IDLE_DISCONNECT: Duration = Duration::from_secs(300);
 const WARM_IDLE_CAP: usize = 3;
 /// Default context cap enforced at turn boundaries on Antigravity workers.
 const AGY_WORKER_CONTEXT_CAP: i64 = 280_000;
+/// Minimum additional token growth above the last compacted context required before re-compacting a worker.
+const COMPACT_GROWTH_MIN: i64 = 30_000;
 /// Maximum characters inlined from a worker's final report in its end wakeup to the dispatcher.
 const END_WAKEUP_CHARS: usize = 1500;
 /// Maximum unique edited/written file paths appended to a worker's end wakeup.
@@ -674,12 +679,21 @@ impl Worker {
                 plugins.allowed(Some(&groups)),
             )
         };
-        let env = match (&agent, thread) {
-            // ACP sessions share one process per agent config, so their process env stays session-neutral.
+        let mut env = match (&agent, thread) {
+            // ACP sessions share one process per agent config, so generic ACP env stays session-neutral.
             (Some(a), _) => pool.plugins.env(if a.protocol == "codex" { &r.name } else { "seimei" }),
             (None, true) => harness::worker_env(&crate::plan::get().quick, None),
             (None, false) => self.env(),
         };
+        // Mark shikigami worker subprocesses (never dispatcher or side threads) so native agent hooks can scope to workers.
+        if !thread
+            && (agent.is_none()
+                || agent
+                    .as_ref()
+                    .is_some_and(|a| a.protocol == "codex" || crate::agy::is_binary(Path::new(&a.command))))
+        {
+            env.push(("SEIMEI_WORKER".into(), "1".into()));
+        }
         let explicit_model = Some(r.model.clone()).filter(|m| !m.is_empty() && !m.starts_with("acp:"));
         Ok(Spec {
             role: if thread { Role::Thread } else { Role::Worker },
@@ -1110,8 +1124,20 @@ struct Session {
     compacting_cap: bool,
     /// Suppresses immediate repeat cap compaction after a compaction just ran.
     just_compacted: bool,
+    /// Context size recorded at the last compaction (or post-compact trough) to prevent repeat re-compaction loops.
+    last_compact_ctx: Option<i64>,
+    /// Follow-up sends deferred while `compacting_cap` runs so they execute cleanly after compaction ends.
+    deferred_sends: VecDeque<DeferredSend>,
     /// True after a compaction so the next follow-up message re-injects the concise worker closing contract.
     contract_due: bool,
+}
+
+struct DeferredSend {
+    text: String,
+    shown: Option<String>,
+    files: Vec<Value>,
+    extra: Map<String, Value>,
+    done: oneshot::Sender<Result<(), String>>,
 }
 
 /// Keeps the `WARM_IDLE_CAP` most-recently-finished idle Antigravity workers connected, evicting oldest above cap.
@@ -1209,6 +1235,28 @@ fn agy_worker_cap(context_cap: &str) -> i64 {
     }
 }
 
+/// Whether a worker turn boundary should trigger cap compaction: requires `>= cap` and `>= last_compact_ctx + 30k`.
+fn should_worker_cap_compact(used: i64, cap: i64, just_compacted: bool, last_compact_ctx: Option<i64>) -> bool {
+    if just_compacted || cap <= 0 || used < cap {
+        return false;
+    }
+    last_compact_ctx.is_none_or(|prev| used >= prev.saturating_add(COMPACT_GROWTH_MIN))
+}
+
+/// Disambiguated name for a rotated replacement worker (`foo` -> `foo-r2`, `foo-r2` -> `foo-r3`).
+fn rotated_name(name: &str) -> String {
+    let (base, next) = match name.rsplit_once("-r") {
+        Some((b, n)) if !b.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+            (b, n.parse::<u32>().unwrap_or(1).saturating_add(1))
+        }
+        _ => (name, 2),
+    };
+    let suffix = format!("-r{next}");
+    let keep = 32usize.saturating_sub(suffix.len());
+    let head: String = base.chars().take(keep).collect();
+    slug(&format!("{}{suffix}", head.trim_end_matches('-')))
+}
+
 /// Formats a worker's `done`/`failed` wakeup with up to 1500 chars of its report plus compact edited file paths.
 fn format_end_wakeup(verb: &str, text: &str, log_path: &Path) -> String {
     let summary = chars(text.trim(), END_WAKEUP_CHARS);
@@ -1262,6 +1310,8 @@ impl Session {
             polling: PollingDetector::default(),
             compacting_cap: false,
             just_compacted: false,
+            last_compact_ctx: None,
+            deferred_sends: VecDeque::new(),
             contract_due: false,
         }
     }
@@ -1335,6 +1385,9 @@ impl Session {
         self.timeout_nudged = false;
         self.timed_out = false;
         self.compacting_cap = false;
+        while let Some(d) = self.deferred_sends.pop_front() {
+            let _ = d.done.send(Err("its session ended".into()));
+        }
     }
 
     /// Records a system note when queued mid-turn messages were dropped, returning the suffix for failure reports.
@@ -1388,7 +1441,11 @@ impl Session {
     async fn command(&mut self, c: Cmd) {
         match c {
             Cmd::Send { text, shown, files, extra, done } => {
-                let _ = done.send(self.send(&text, shown, files, extra).await);
+                if self.compacting_cap {
+                    self.deferred_sends.push_back(DeferredSend { text, shown, files, extra, done });
+                } else {
+                    let _ = done.send(self.send(&text, shown, files, extra).await);
+                }
             }
             Cmd::Quiet { text, done } => self.quiet_turn(&text, done).await,
             Cmd::Stop { done } => {
@@ -1670,6 +1727,9 @@ impl Session {
                 self.turn = true;
             }
             Ev::Text(t) => {
+                if self.compacting_cap {
+                    return;
+                }
                 if self.aside.is_none() {
                     self.turn_goes_on();
                 }
@@ -1678,6 +1738,9 @@ impl Session {
                 self.chunk_until = Some(Instant::now() + CHUNK_PAUSE);
             }
             Ev::Reply(text) => {
+                if self.compacting_cap {
+                    return;
+                }
                 if std::mem::take(&mut self.streamed) {
                     self.flush_chunk();
                 } else {
@@ -1703,6 +1766,9 @@ impl Session {
                 }
             }
             Ev::Update(text) => {
+                if self.compacting_cap {
+                    return;
+                }
                 self.flush_chunk();
                 self.message.clear();
                 if self.aside.is_none() && !text.trim().is_empty() {
@@ -1837,7 +1903,24 @@ impl Session {
         self.stop_due = None;
         self.polling.on_turn_end();
         if std::mem::take(&mut self.compacting_cap) {
-            self.go_idle();
+            self.turn = false;
+            if let Some(h) = self.session.as_mut()
+                && let Ok(used_after) = h.context_used().await
+                && used_after > 0
+            {
+                self.last_compact_ctx = Some(used_after);
+            }
+            let mut started_followup = false;
+            while let Some(d) = self.deferred_sends.pop_front() {
+                let res = self.send(&d.text, d.shown, d.files, d.extra).await;
+                if res.is_ok() {
+                    started_followup = true;
+                }
+                let _ = d.done.send(res);
+            }
+            if !started_followup {
+                self.go_idle();
+            }
             return;
         }
         if !std::mem::take(&mut self.turn_counted) {
@@ -1951,24 +2034,32 @@ impl Session {
         if stopped
             || self.w.is_thread()
             || !self.w.is_agy()
-            || std::mem::take(&mut self.just_compacted)
             || !matches!(self.w.state().as_str(), "done" | "asking")
         {
             return false;
         }
+        let just_compacted = std::mem::take(&mut self.just_compacted);
         let cap = agy_worker_cap(context_cap);
         let Some(h) = self.session.as_mut() else { return false };
         let used = match h.context_used().await {
             Ok(n) => n,
             Err(_) => return false,
         };
-        if used < cap {
+        // Track post-compact trough so a session that actually shrank below `last_compact_ctx` re-arms at `cap`.
+        if let Some(prev) = self.last_compact_ctx
+            && used > 0
+            && used < prev
+        {
+            self.last_compact_ctx = Some(used);
+        }
+        if !should_worker_cap_compact(used, cap, just_compacted, self.last_compact_ctx) {
             return false;
         }
         let msg = format!("Compacting context at {}k tokens (cap {}k).", used / 1000, cap / 1000);
         self.w.add(json!({"type": "system", "text": msg}));
         self.compacting_cap = true;
         self.just_compacted = true;
+        self.last_compact_ctx = Some(used);
         self.turn = true;
         if let Err(e) = h.compact().await {
             eprintln!("seimei: worker cap compaction for {}: {e}", self.w.name());
@@ -2034,12 +2125,13 @@ impl Session {
         self.schedule_idle();
     }
 
-    /// Schedules idle disconnect: warm 5m LRU pool for Antigravity workers, 5s disconnect for other harnesses.
+    /// Schedules idle disconnect: warm 5m LRU pool for done/asking Antigravity workers, 5s disconnect otherwise.
     fn schedule_idle(&mut self) {
-        if self.w.is_agy() && !self.w.is_thread() {
+        if self.w.is_agy() && !self.w.is_thread() && matches!(self.w.state().as_str(), "done" | "asking") {
             self.idle = Some(Instant::now() + WARM_IDLE_DISCONNECT);
             self.pool.warm_register(&self.w.id);
         } else {
+            self.pool.warm_remove(&self.w.id);
             self.idle = Some(Instant::now() + IDLE_DISCONNECT);
         }
     }
@@ -2620,6 +2712,10 @@ impl Pool {
         w.log.set_cache(if on { 0 } else { crate::events::CACHE });
         if on {
             self.plugins.forget(&w.name(), Some(&w.id));
+            self.warm_remove(&w.id);
+            if let Some(tx) = w.tx.lock().unwrap().as_ref() {
+                let _ = tx.send(Cmd::EvictIdle);
+            }
         }
         self.events.flash(self.listing());
         Ok(())
@@ -2937,6 +3033,89 @@ impl Pool {
 
     /// Starts a new shikigami on its first task. Errors are for the dispatcher: a mode above the config's ceiling, an unknown effort, context, board item, tool group or harness.
     pub async fn summon(&self, s: Summon) -> Result<Arc<Worker>, String> {
+        self.summon_inner(s, None).await
+    }
+
+    /// Replaces a finished, stopped or asking shikigami with a fresh session carrying its handoff, board task and active worktree.
+    pub async fn rotate(
+        &self,
+        prev: &Arc<Worker>,
+        task: String,
+        tid: Option<String>,
+        max_running: usize,
+        confirmed: bool,
+    ) -> Result<Arc<Worker>, String> {
+        if prev.is_thread() {
+            return Err("side threads cannot be rotated".into());
+        }
+        let check_state = |st: &str| {
+            if matches!(st, "done" | "failed" | "stopped" | "interrupted" | "asking") {
+                Ok(())
+            } else {
+                Err(format!("{} is {} (stop it first)", prev.name(), st))
+            }
+        };
+        check_state(&prev.state())?;
+        let _wt_lock = prev.worktree_lock.write().await;
+        let state = prev.state();
+        check_state(&state)?;
+        if state == "asking" {
+            prev.stop().await;
+            self.events.add(json!({
+                "type": "worker",
+                "event": "settled",
+                "worker": prev.id,
+                "name": prev.name(),
+                "by": "seimei",
+            }));
+        }
+        let running = self.running();
+        if running >= max_running && !confirmed {
+            return Err(format!(
+                "{running} shikigami are already running. Ask the user before rotating, then call again with \
+                 confirmed=true."
+            ));
+        }
+        prev.close().await;
+        let rec = prev.rec();
+        let active_wt = rec.worktree.clone().filter(|t| !t.removed);
+        let link = tid
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.current(&prev.id).map(|(id, _)| id));
+        let s = Summon {
+            name: rotated_name(&rec.name),
+            task,
+            cwd: rec.cwd.clone(),
+            model: rec.model.clone(),
+            effort: rec.effort.clone(),
+            context: rec.context_cap.clone(),
+            subagents: rec.subagents.clone(),
+            project: None,
+            link: link.clone(),
+            tools: rec.tools.clone(),
+            mode: rec.mode.clone(),
+            harness: rec.harness.clone(),
+            worktree: None,
+            quiet: rec.quiet,
+            ephemeral: rec.ephemeral && link.is_none(),
+            timeout_mins: rec.timeout_mins,
+            handoff_from: Some(prev.id.clone()),
+            role: rec.role.clone(),
+        };
+        let fresh = self.summon_inner(s, active_wt.clone()).await?;
+        if let Some(wt) = active_wt {
+            // Transfer worktree ownership to `fresh` so `remove_worktree(prev)` can never delete an active checkout.
+            prev.edit(|r| {
+                r.worktree = None;
+                r.cwd = wt.repo;
+            });
+        }
+        let _ = self.set_archived(prev, true);
+        Ok(fresh)
+    }
+
+    async fn summon_inner(&self, s: Summon, existing_wt: Option<Worktree>) -> Result<Arc<Worker>, String> {
         let name = slug(&s.name);
         if let Some(m) = s.mode.as_deref().filter(|m| !crate::permissions::within(m, &self.mode)) {
             return Err(format!(
@@ -3044,13 +3223,17 @@ impl Pool {
             Some(r) => return Err(format!("role is build or gate, not {r}")),
         };
         let id = hex(&random_bytes(4));
-        let (cwd, tree) = match s.worktree.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
-            Some(branch) => {
-                let at = self.state.join("worktrees").join(format!("{id}-{name}"));
-                let (wt, inner) = worktree::add(&path, branch, &at).await?;
-                (inner.display().to_string(), Some(wt))
-            }
-            None => (path.display().to_string(), None),
+        let created_new_wt = existing_wt.is_none();
+        let (cwd, tree) = match existing_wt {
+            Some(wt) => (path.display().to_string(), Some(wt)),
+            None => match s.worktree.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+                Some(branch) => {
+                    let at = self.state.join("worktrees").join(format!("{id}-{name}"));
+                    let (wt, inner) = worktree::add(&path, branch, &at).await?;
+                    (inner.display().to_string(), Some(wt))
+                }
+                None => (path.display().to_string(), None),
+            },
         };
         let mut tools: Vec<String> = vec![];
         for t in &s.tools {
@@ -3082,9 +3265,11 @@ impl Pool {
             worktree: tree.clone(),
             ..Record::default()
         };
-        // Never started: no record and no new worktree stay behind.
+        // Never started: no record and no newly created worktree stay behind.
         let undo = async |e: String| {
-            if let Some(wt) = &tree {
+            if created_new_wt
+                && let Some(wt) = &tree
+            {
                 let _ = worktree::remove(wt, true).await;
             }
             Err(e)
@@ -3104,7 +3289,12 @@ impl Pool {
         if let Err(e) = w.send(&task_prompt, None, vec![]).await {
             // Its card is in the chat already: it shows as failed, not as starting for good.
             self.plugins.forget(&w.name(), Some(&w.id));
-            w.set("failed", |r| r.summary = first_line(&e, 160));
+            w.set("failed", |r| {
+                r.summary = first_line(&e, 160);
+                if !created_new_wt {
+                    r.worktree = None;
+                }
+            });
             self.events.add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
                 "text": chars(&e, 4000)}));
             return Err(e);
@@ -3863,5 +4053,181 @@ mod tests {
         assert_eq!(p.on_result(), None);
         p.on_tool("schedule");
         assert_eq!(p.on_result(), Some(POLL_STEER));
+    }
+
+    #[test]
+    fn worker_cap_compact_requires_growth_above_last_compact_ctx() {
+        assert!(should_worker_cap_compact(280_000, 280_000, false, None));
+        assert!(!should_worker_cap_compact(279_999, 280_000, false, None));
+        assert!(!should_worker_cap_compact(300_000, 280_000, true, None));
+        // If context stayed high after compaction (285k), do not re-compact until +30k growth (315k).
+        assert!(!should_worker_cap_compact(314_999, 280_000, false, Some(285_000)));
+        assert!(should_worker_cap_compact(315_000, 280_000, false, Some(285_000)));
+        // If context dropped to 80k after compaction, hitting 280k again passes >= 80k + 30k.
+        assert!(should_worker_cap_compact(280_000, 280_000, false, Some(80_000)));
+    }
+
+    #[test]
+    fn rotated_name_increments_suffix_and_stays_bounded() {
+        assert_eq!(rotated_name("worker"), "worker-r2");
+        assert_eq!(rotated_name("worker-r2"), "worker-r3");
+        assert_eq!(rotated_name("worker-r9"), "worker-r10");
+        let long = rotated_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(long.ends_with("-r2") && long.len() <= 32, "{long}");
+    }
+
+    #[test]
+    fn worker_spec_exports_seimei_worker_for_workers_only_and_gate_prompt_includes_contract() {
+        let dir = std::env::temp_dir().join(format!("seimei-worker-env-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([
+            {
+                "id": "w1",
+                "name": "agy-gate",
+                "state": "done",
+                "task": "audit",
+                "cwd": dir.display().to_string(),
+                "model": "gemini-4-neon-high",
+                "harness": "acp:agy",
+                "role": "gate",
+                "session_id": "s1",
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "w2",
+                "name": "def-worker",
+                "state": "done",
+                "task": "build",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s2",
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let threads = json!([
+            {
+                "id": "t1",
+                "name": "side-thread",
+                "state": "idle",
+                "task": "tangent",
+                "cwd": dir.display().to_string(),
+                "model": "gemini-4-neon-medium",
+                "harness": "acp:agy",
+                "session_id": "s3",
+                "thread": {"parent": "seimei"},
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("threads.json"), threads.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let _ = pool.agents.set(BTreeMap::from([(
+            "agy".into(),
+            Agent { command: "/usr/local/bin/agy".into(), protocol: "acp".into(), ..Agent::default() },
+        )]));
+
+        let w1 = pool.get("w1").unwrap();
+        let s1 = w1.spec().unwrap();
+        assert!(s1.env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"), "{:?}", s1.env);
+        let prompt = w1.prompt();
+        assert!(prompt.contains("preconditions, invariants, and out-of-distribution bounds"), "{prompt}");
+        assert!(prompt.contains("adversarial mutant or null-sanity checks"), "{prompt}");
+
+        let w2 = pool.get("w2").unwrap();
+        let s2 = w2.spec().unwrap();
+        assert!(s2.env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"), "{:?}", s2.env);
+
+        let t1 = pool.thread("t1").unwrap();
+        let st1 = t1.spec().unwrap();
+        assert!(!st1.env.iter().any(|(k, _)| k == "SEIMEI_WORKER"), "{:?}", st1.env);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rotate_rejects_threads_active_workers_and_max_running_and_evicts_on_archive() {
+        let dir = std::env::temp_dir().join(format!("seimei-rotate-guards-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([
+            {
+                "id": "w1",
+                "name": "busy",
+                "state": "running",
+                "task": "work",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "context_cap": "256k",
+                "session_id": "s1",
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "w2",
+                "name": "done-one",
+                "state": "done",
+                "task": "work",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "context_cap": "256k",
+                "session_id": "s2",
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let threads = json!([
+            {
+                "id": "t1",
+                "name": "side",
+                "state": "idle",
+                "task": "q",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s3",
+                "thread": {"parent": "seimei"},
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("threads.json"), threads.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+
+        let t1 = pool.thread("t1").unwrap();
+        let err = pool.rotate(&t1, "next".into(), None, 5, false).await.err().unwrap();
+        assert!(err.contains("side threads"), "{err}");
+
+        let w1 = pool.get("w1").unwrap();
+        let err = pool.rotate(&w1, "next".into(), None, 5, false).await.err().unwrap();
+        assert!(err.contains("stop it first"), "{err}");
+
+        // MAX_RUNNING guard: 1 running worker with max_running=1 requires confirmed=true.
+        let w2 = pool.get("w2").unwrap();
+        let err = pool.rotate(&w2, "next".into(), None, 1, false).await.err().unwrap();
+        assert!(err.contains("already running"), "{err}");
+
+        // Archiving removes the worker from WarmPool immediately.
+        pool.warm_register("w2");
+        assert!(pool.warm_idle.lock().unwrap().order.iter().any(|x| x == "w2"));
+        pool.set_archived(&w2, true).unwrap();
+        assert!(!pool.warm_idle.lock().unwrap().order.iter().any(|x| x == "w2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@ use crate::events::Event;
 use crate::util::{chars, local_time, now};
 
 /// The compaction hook prints this; the harness appends it to the compactor's instructions.
-pub const CHECKLIST: &str = include_str!("checklist.md");
+const CHECKLIST: &str = include_str!("checklist.md");
 /// Compact core dispatcher rules and top MCP tool signatures re-injected after compaction so compaction never wipes them.
 const CORE_RULES: &str = "\
 ## Core dispatcher rules

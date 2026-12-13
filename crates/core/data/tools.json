@@ -210,7 +210,11 @@
      "rotate": {
       "type": "boolean",
       "default": false,
-      "description": "when true, summon a fresh replacement shikigami with handoff_from=worker instead of reusing a stale context"
+      "description": "when true, summon a fresh replacement shikigami with handoff_from=worker (transferring its board task and worktree, and archiving the old worker) instead of reusing a stale context; requires the worker to be ended or asking"
+     },
+     "confirmed": {
+      "type": "boolean",
+      "description": "with rotate: set only after the user OKed more than 5 running workers"
      }
     },
     "required": [

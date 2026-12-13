@@ -39,18 +39,6 @@ pub struct Session {
     agy_checkpoints: usize,
     /// True while a manual or idle `/compact` turn is running on an Antigravity session.
     compacting: bool,
-    /// Dispatcher compaction checklist file, passed inline with `/compact <checklist>` on Antigravity.
-    checklist: Option<PathBuf>,
-}
-
-/// Build the `/compact` command for an Antigravity session, appending the checklist for the dispatcher.
-fn compact_command(checklist: Option<&Path>) -> String {
-    let Some(path) = checklist else {
-        return "/compact".into();
-    };
-    let custom = std::fs::read_to_string(path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let body = custom.as_deref().unwrap_or(crate::recall::CHECKLIST.trim());
-    if body.is_empty() { "/compact".into() } else { format!("/compact {body}") }
 }
 
 impl Session {
@@ -58,10 +46,6 @@ impl Session {
     pub async fn connect(spec: Spec) -> Result<Session, String> {
         let a = spec.agent.clone().expect("an ACP agent");
         let is_dispatcher = matches!(spec.role, Role::Dispatcher { .. });
-        let checklist = match &spec.role {
-            Role::Dispatcher { checklist, .. } => Some(checklist.clone()),
-            _ => None,
-        };
         let own_name = match spec.role {
             Role::Dispatcher { .. } => Some("seimei"),
             Role::Worker => Some("shikigami"),
@@ -152,7 +136,6 @@ impl Session {
             is_agy,
             agy_checkpoints,
             compacting: false,
-            checklist,
         })
     }
 
@@ -402,8 +385,8 @@ impl Harness for Session {
             return Box::pin(async { Err("the agent compacts by itself".into()) });
         }
         self.compacting = true;
-        let cmd = compact_command(self.checklist.as_deref());
-        let res = self.start(&cmd, &[]);
+        // Send bare `/compact` only: trailing text after `/compact` causes Antigravity to run an extra model turn.
+        let res = self.start("/compact", &[]);
         if res.is_err() {
             self.compacting = false;
         }
@@ -758,7 +741,6 @@ mod tests {
             is_agy,
             agy_checkpoints: 0,
             compacting: false,
-            checklist: None,
         };
         (sess, dir)
     }
@@ -983,21 +965,5 @@ mod tests {
             acp_thread_mode("Grep", &json!({"SearchPath": "/srv/sub/../signing/key.pem"}), cwd, &denied),
             Mode::Deny(_)
         ));
-    }
-
-    #[test]
-    fn compact_command_inlines_checklist_for_dispatcher_only() {
-        assert_eq!(compact_command(None), "/compact");
-        let dir = std::env::temp_dir().join(format!("seimei-acp-compact-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("compact-checklist.md");
-        // Missing checklist file falls back to the built-in checklist.
-        let built_in = compact_command(Some(&path));
-        assert!(built_in.starts_with("/compact "), "{built_in}");
-        assert!(built_in.contains("## Must survive"), "{built_in}");
-        // Custom checklist file overrides the built-in text.
-        std::fs::write(&path, "Keep active branch and open PRs.\n").unwrap();
-        assert_eq!(compact_command(Some(&path)), "/compact Keep active branch and open PRs.");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

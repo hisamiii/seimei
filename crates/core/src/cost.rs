@@ -497,10 +497,9 @@ fn record_turn(
         return;
     }
 
-    // A globally-hot static system prompt (matching turn-0 cold prompt or <= 8192 on < 30k prompts) still hits after full eviction.
-    let cold_static_hit = (cur.cache_read <= 10_240
-        && turn0_cold_cr.is_some_and(|t0| cur.cache_read.abs_diff(t0) <= 64))
-        || (cur.cache_read <= 8_192 && prev_total < 30_000);
+    // A globally-hot static system prompt (matching turn-0 cold prompt) still hits after full eviction.
+    let cold_static_hit =
+        cur.cache_read <= 10_240 && turn0_cold_cr.is_some_and(|t0| cur.cache_read.abs_diff(t0) <= 64);
     let full_miss = cur.cache_read < 1_024
         || cur.cache_read * 10 < prev_total
         || (cur.cache_read <= 10_240 && cur.cache_read * 5 < prev_total)
@@ -567,7 +566,7 @@ pub(crate) fn fold_turns_with_prev(
         .peekable();
     while let Some(cur) = it.next() {
         let next = it.peek().copied();
-        if prev.is_none() && cur.cache_read > 0 && cur.cache_read <= 10_240 {
+        if seed.is_none() && prev.is_none() && cur.cache_read > 0 && cur.cache_read <= 10_240 {
             turn0_cold_cr = Some(cur.cache_read);
         }
         if cur.t >= start {
@@ -597,7 +596,7 @@ pub(crate) fn build_hourly_cache_with_prev(
         .peekable();
     while let Some(cur) = it.next() {
         let next = it.peek().copied();
-        if prev.is_none() && cur.cache_read > 0 && cur.cache_read <= 10_240 {
+        if seed.is_none() && prev.is_none() && cur.cache_read > 0 && cur.cache_read <= 10_240 {
             turn0_cold_cr = Some(cur.cache_read);
         }
         if cur.t >= start && cur.t < end {
@@ -1518,7 +1517,7 @@ mod tests {
         fold_turns_since(&stale, 0.0, false, &mut s_agg);
         assert_eq!((s_agg.eviction, s_agg.mid_context), (2, 2));
 
-        // Cold static system-prompt hits matching turn-0 (<= 10_240) or <= 8_192 on < 30k prompts count as full_miss.
+        // Cold static system-prompt hit matching turn-0 (<= 10_240) counts as full_miss.
         let cold_t0 = vec![
             turn(2000.0, "gemini-4-neon-high", 35_000, 9_500, 200, false),    // turn-0 cold prompt cr = 9_500
             turn(2600.0, "gemini-4-neon-high", 36_000, 9_500, 200, false),    // 600s gap -> full idle miss, not mid_context
@@ -1527,13 +1526,21 @@ mod tests {
         fold_turns_since(&cold_t0, 0.0, false, &mut c0);
         assert_eq!((c0.idle, c0.mid_context, c0.rebuilds), (1, 0, 1));
 
-        let cold_small = vec![
-            turn(3000.0, "gemini-4-neon-high", 24_000, 0, 200, false),        // < 30k prompt
-            turn(3060.0, "gemini-4-neon-high", 18_000, 7_500, 200, false),    // cr <= 8_192 on < 30k -> full eviction miss
+        // Mid-context bust on a small prompt (16k -> 8k) stays mid_context, not full_miss.
+        let small_mid = vec![
+            turn(3000.0, "gemini-4-neon-high", 16_000, 0, 200, false),
+            turn(3060.0, "gemini-4-neon-high", 10_000, 8_000, 200, false),
         ];
-        let mut cs = CacheAgg::default();
-        fold_turns_since(&cold_small, 0.0, false, &mut cs);
-        assert_eq!((cs.eviction, cs.mid_context, cs.rebuilds), (1, 0, 1));
+        let mut sm = CacheAgg::default();
+        fold_turns_since(&small_mid, 0.0, false, &mut sm);
+        assert_eq!((sm.mid_context, sm.eviction, sm.rebuilds), (1, 0, 1));
+
+        // Mid-session seed must not be captured as turn-0 cold prompt.
+        let seed_turn = turn(3500.0, "gemini-4-neon-high", 20_000, 8_000, 200, false);
+        let after_seed = vec![turn(3560.0, "gemini-4-neon-high", 22_000, 8_000, 200, false)];
+        let mut sd = CacheAgg::default();
+        fold_turns_with_prev(Some(&seed_turn), &after_seed, 3550.0, false, &mut sd);
+        assert_eq!((sd.mid_context, sd.eviction, sd.rebuilds), (1, 0, 1));
 
         // Post-compaction 8192-block alignment counts as hit, not mid_context.
         let align = vec![

@@ -138,12 +138,16 @@ fn is_direct_tool(name: &str) -> bool {
             | "Read"
             | "Write"
             | "Edit"
+            | "Grep"
+            | "Glob"
             | "WebSearch"
             | "WebFetch"
             | "run_command"
             | "read_file"
             | "write_file"
             | "edit_file"
+            | "grep_search"
+            | "find_by_name"
             | "search_web"
     ) || name.starts_with("browser_")
         || name.starts_with("mcp__browser__")
@@ -212,7 +216,17 @@ mod tests {
 
     #[test]
     fn direct_tool_fence_and_cap_compact_triggers() {
-        for tool in ["Bash", "Read", "Write", "Edit", "WebSearch", "browser_read", "mcp__browser__browser_open"] {
+        for tool in [
+            "Bash",
+            "Read",
+            "Write",
+            "Edit",
+            "Grep",
+            "Glob",
+            "WebSearch",
+            "browser_read",
+            "mcp__browser__browser_open",
+        ] {
             assert!(super::is_direct_tool(tool), "expected direct tool: {tool}");
         }
         for tool in ["mcp__seimei__summon", "mcp__seimei__peek", "mcp__seimei__tasks"] {
@@ -420,6 +434,66 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(interrupted, 1);
         assert!(events.after(0).iter().any(|e| e["type"] == "system" && e["text"] == "Stopped"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compacting_suppresses_assistant_replies_until_turn_end() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("seimei-disp-cmp-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: "xterm".into(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("watches.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: Arc::new(crate::cost::Cost::new(&dir)),
+            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            push,
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
+        let mut t = super::Turns::new(d);
+        t.compacting = true;
+        let _ = t.handle(super::Ev::Text("leaked summary".into())).await;
+        let _ = t.handle(super::Ev::Reply("leaked summary".into())).await;
+        let _ = t.handle(super::Ev::Compacted).await;
+        let _ = t.handle(super::Ev::End(crate::harness::TurnEnd::default())).await;
+        assert!(!t.compacting);
+        let logged = events.after(0);
+        assert!(!logged.iter().any(|e| e["type"] == "assistant"), "compaction reply leaked: {logged:?}");
+        assert!(logged.iter().any(|e| e["type"] == "system" && e["text"] == "Context compacted."));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1417,6 +1491,8 @@ struct Turns {
     direct_tools: u64,
     /// Guards against back-to-back cap compaction right after a compaction turn ends.
     just_compacted: bool,
+    /// True while an automatic idle or cap `/compact` turn runs: suppresses compaction replies from leaking to chat.
+    compacting: bool,
 }
 
 /// What the session loop does after a message was handled.
@@ -1482,6 +1558,7 @@ impl Turns {
             style: StyleCadence::new(),
             direct_tools: 0,
             just_compacted: false,
+            compacting: false,
         }
     }
 
@@ -1507,6 +1584,7 @@ impl Turns {
         self.style.on_compacted();
         self.direct_tools = 0;
         self.just_compacted = false;
+        self.compacting = false;
     }
 
     /// Marks a handoff as started once so deploy.sh holds off even if the current turn is silent.
@@ -1748,6 +1826,7 @@ impl Turns {
             self.direct_tools = 0;
         }
         self.just_compacted = false;
+        self.compacting = false;
         let content = Content { text, images };
         self.set(None, Some(true));
         if let Some(s) = src {
@@ -1816,10 +1895,12 @@ impl Turns {
         let text = format!("Compacting context at {}k tokens (cap {}k).", used / 1000, cap / 1000);
         self.events.add(json!({"type": "system", "lane": "t", "text": text}));
         self.just_compacted = true;
+        self.compacting = true;
         self.idle_due = None;
         self.set(None, Some(true));
         if let Err(e) = h.compact().await {
             eprintln!("seimei: cap compaction failed: {e}");
+            self.compacting = false;
             self.set(None, Some(false));
         }
     }
@@ -1843,9 +1924,11 @@ impl Turns {
         let text = format!("Compacting older context while idle ({}k tokens).", used / 1000);
         self.events.add(json!({"type": "system", "lane": "t", "text": text}));
         self.just_compacted = true;
+        self.compacting = true;
         self.set(None, Some(true));
         if let Err(e) = h.compact().await {
             eprintln!("seimei: idle compaction failed: {e}");
+            self.compacting = false;
             self.set(None, Some(false));
         }
     }
@@ -1860,17 +1943,28 @@ impl Turns {
                 self.set(None, Some(true));
                 self.step();
             }
-            Ev::Text(text) => self.text(text),
+            Ev::Text(text) => {
+                if !self.compacting {
+                    self.text(text);
+                }
+            }
             Ev::Thinking => {
-                // More of the turn follows the held reply: it did not end the turn, so it stays in the trajectory.
-                self.route_held(false);
-                self.events.flash(json!({"type": "thinking"}));
+                if !self.compacting {
+                    // More of the turn follows the held reply: it did not end the turn, so it stays in the trajectory.
+                    self.route_held(false);
+                    self.events.flash(json!({"type": "thinking"}));
+                }
             }
             Ev::Update(text) => {
-                self.route_held(false);
-                self.events.add(json!({"type": "update", "text": text}));
+                if !self.compacting {
+                    self.route_held(false);
+                    self.events.add(json!({"type": "update", "text": text}));
+                }
             }
             Ev::Reply(text) => {
+                if self.compacting {
+                    return After::Nothing;
+                }
                 if let Some((_, said)) = &mut self.handoff {
                     said.push_str(&text);
                     said.push('\n');
@@ -2041,6 +2135,7 @@ impl Turns {
             }
         }
         self.stopping = false;
+        self.compacting = false;
         self.direct_tools = 0;
         self.class = Class::Noise;
         self.events.set_turn(Map::new());

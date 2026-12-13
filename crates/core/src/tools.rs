@@ -753,39 +753,24 @@ impl Tools {
                 let tid = arg(a, "task_id");
                 let msg_text = arg(a, "text");
                 if flag(&a["rotate"]) {
-                    let prev = w.rec();
-                    let s = Summon {
-                        name: prev.name.clone(),
-                        task: msg_text,
-                        cwd: prev.cwd.clone(),
-                        model: prev.model.clone(),
-                        effort: prev.effort.clone(),
-                        context: prev.context_cap.clone(),
-                        subagents: prev.subagents.clone(),
-                        project: None,
-                        link: (!tid.is_empty()).then_some(tid),
-                        tools: prev.tools.clone(),
-                        mode: prev.mode.clone(),
-                        harness: prev.harness.clone(),
-                        worktree: None,
-                        quiet: prev.quiet,
-                        ephemeral: prev.ephemeral && arg(a, "task_id").is_empty(),
-                        timeout_mins: prev.timeout_mins,
-                        handoff_from: Some(w.id.clone()),
-                        role: prev.role.clone(),
-                    };
-                    return match self.pool.summon(s).await {
+                    let prev_name = w.name();
+                    let prev_id = w.id.clone();
+                    return match self
+                        .pool
+                        .rotate(&w, msg_text, (!tid.is_empty()).then_some(tid), MAX_RUNNING, flag(&a["confirmed"]))
+                        .await
+                    {
                         Ok(fresh) => {
                             let r = fresh.rec();
                             text(
                                 &format!(
                                     "Rotated {} ({}) -> fresh {} ({}) in {} with handoff.",
-                                    prev.name, w.id, r.name, fresh.id, r.cwd
+                                    prev_name, prev_id, r.name, fresh.id, r.cwd
                                 ),
                                 false,
                             )
                         }
-                        Err(e) => text(&format!("Could not rotate {}: {e}", prev.name), true),
+                        Err(e) => text(&format!("Could not rotate {prev_name}: {e}"), true),
                     };
                 }
                 let prev_task = self.pool.current(&w.id).map(|(id, _)| id);
