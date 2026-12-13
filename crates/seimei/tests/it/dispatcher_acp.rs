@@ -464,6 +464,7 @@ async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf
         ephemeral: false,
         timeout_mins: None,
         handoff_from: None,
+        role: None,
     };
     let (w, other) = tokio::join!(app.pool.summon(summon("muxw", &work)), app.pool.summon(summon("muxo", &wwork)));
     let (w, other) = (w.unwrap(), other.unwrap());

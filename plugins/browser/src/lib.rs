@@ -20,7 +20,7 @@ use seimei_core::plugins::{Builtin, Fut, Host, Session, int, shot_file, size, st
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, b64_decode, flag, now, truthy};
 
-const READ_LIMIT: i64 = 20000;
+const READ_LIMIT: i64 = 6000;
 /// A read is kept this long so paging through a page does not reload it.
 const READ_KEEP: f64 = 120.0;
 const READ_CAP: usize = 4;

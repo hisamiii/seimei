@@ -47,7 +47,7 @@
      },
      "limit": {
       "type": "integer",
-      "description": "characters, default 20000"
+      "description": "characters, default 6000"
      },
      "elements": {
       "type": "boolean",

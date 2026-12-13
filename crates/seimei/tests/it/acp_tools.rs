@@ -93,6 +93,7 @@ async fn acp_own_tools() {
             ephemeral: false,
             timeout_mins: None,
             handoff_from: None,
+            role: None,
         })
         .await
         .unwrap();
