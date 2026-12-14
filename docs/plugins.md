@@ -183,7 +183,7 @@ description = "Bob's seimei on the shared workstation"
 - `timeout_secs` sets the outbound HTTP timeout, defaulting to 15 seconds.
 - `description` is a short note shown by the `peers` tool.
 
-Inbound requests arrive at `POST /hooks/peers/<name>` with a JSON body of at most 16 KiB holding `message`, `hop` and `thread_id`. seimei checks `X-Seimei-Peer-Timestamp` within 300 seconds and verifies `X-Seimei-Peer-Signature` (`sha256=<hex>` HMAC-SHA256 over `{timestamp}.{raw_body}`) in constant time. Hops past `max_hops` get HTTP 429; accepted messages go to the audit log and wake the dispatcher as untrusted data.
+Inbound requests arrive at `POST /hooks/peers/<name>` with a JSON body of at most 16 KiB holding `message`, `hop` and `thread_id`. seimei checks `X-Seimei-Peer-Timestamp` within 300 seconds and verifies `X-Seimei-Peer-Signature` (`sha256=<hex>` HMAC-SHA256 over `{timestamp}.{raw_body}`) in constant time. Replayed requests and non-increasing hops on a thread get HTTP 409, while requests past `max_hops` or the per-peer rate limit (20 per 60 seconds) get HTTP 429; accepted messages go to the audit log and wake the dispatcher framed with a per-message nonce as untrusted data.
 
 - `peer_send` sends a signed message on a new or existing `thread_id`, advancing the hop count and refusing locally past `max_hops`.
 - `peers` lists configured peers and recent inbound and outbound messages, persisted in `peers.json` in the state folder.

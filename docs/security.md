@@ -11,7 +11,7 @@ The service worker is `/sw.js`, and it holds no data. There are two kinds of ses
 - **Browsers:** a 30-day `__Host-` cookie after the password or a passkey. The cookie is Lax, HttpOnly and Secure.
 - **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its keystore. The fingerprint unlocks the key for each login. A phone without one uses its screen lock instead, and a device without a screen lock uses the key unguarded. The token lives only in the app's memory.
 
-POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB, and plugin webhooks under `/hooks/` read at most 16 KB and enforce their own authentication. For `peers`, each request must carry a valid HMAC-SHA256 signature and a timestamp within 300 seconds.
+POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB, and plugin webhooks under `/hooks/` read at most 16 KB and enforce their own authentication. For `peers`, each request must carry a valid HMAC-SHA256 signature and a timestamp within 300 seconds; replayed requests and non-increasing hops get HTTP 409, and each peer is rate-limited to 20 requests per 60 seconds.
 
 - **Password:** scrypt with N=2^17, r=8 and p=1, checked one at a time. After 5 failures a global lockout starts, doubling up to 15 minutes. Passkeys and phones are not throttled, so a guesser cannot lock the owner out.
 - **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a phone session cannot add either. Each addition sends an urgent push that names the device.

@@ -16,7 +16,7 @@ use seimei_plugin_peers::{HEADER_SIGNATURE, HEADER_TIMESTAMP, MAX_BODY_BYTES, si
 use seimei_server::{App, Setup, router};
 use serde_json::{Value, json};
 
-use crate::access::{call, start_with};
+use crate::access::{call, login, put_json, start_with};
 
 struct Instance {
     app: Arc<App>,
@@ -151,6 +151,32 @@ async fn http_hook_auth_skew_body_cap_and_hop_limits() {
     assert_eq!(j["ok"], true);
     assert_eq!(j["hop"], 1);
     assert_eq!(j["max_hops"], 2);
+
+    // Replaying the exact same signed request inside the skew window -> 409.
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header(HEADER_TIMESTAMP, &ts)
+        .header(HEADER_SIGNATURE, &sig)
+        .body(body.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 409);
+
+    // Freshly signed request with non-increasing hop on the same thread -> 409.
+    let stale_body = br#"{"message":"looping hop 1","hop":1,"thread_id":"t-100"}"#;
+    let stale_sig = sign(b"top-secret-hmac-key", &ts, stale_body).unwrap();
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header(HEADER_TIMESTAMP, &ts)
+        .header(HEADER_SIGNATURE, &stale_sig)
+        .body(stale_body.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 409);
 
     // Invalid HMAC -> 401.
     let resp = client
@@ -414,6 +440,59 @@ description = "Bob's test server"
         body,
     );
     assert_eq!(r.status, 401, "{}", r.body);
+
+    // Live HTTP GET /api/config redacts nested secret_file; structured PUT cannot overwrite it and preserves it on edit.
+    let cookie = login(srv.port);
+    let g = call(srv.port, "GET", "/api/config", &[cookie.as_str()], b"");
+    assert_eq!(g.status, 200, "{}", g.body);
+    assert!(!g.body.contains("bob.key"), "GET /api/config leaked secret_file: {}", g.body);
+
+    let cfg_path = srv.home.join("cfg/seimei/config.toml");
+    let before = std::fs::read_to_string(&cfg_path).unwrap();
+    let bad_put = json!({
+        "config": {
+            "plugins": {
+                "enabled": ["peers"],
+                "settings": {
+                    "peers": {
+                        "self_name": "alice",
+                        "bob": {
+                            "url": "https://bob.example.com",
+                            "secret_file": "/etc/passwd",
+                            "max_hops": 2,
+                            "description": "Bob's test server"
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let r = put_json(srv.port, "/api/config", &[cookie.as_str()], &bad_put.to_string());
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+
+    let ok_put = json!({
+        "config": {
+            "plugins": {
+                "enabled": ["peers"],
+                "settings": {
+                    "peers": {
+                        "self_name": "alice",
+                        "bob": {
+                            "url": "https://bob.example.com",
+                            "max_hops": 5,
+                            "description": "Bob's test server"
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let r = put_json(srv.port, "/api/config", &[cookie.as_str()], &ok_put.to_string());
+    assert_eq!(r.status, 200, "{}", r.body);
+    let after = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(after.contains("max_hops = 5"), "{after}");
+    assert!(after.contains(&secret_file.display().to_string()), "secret_file was wiped:\n{after}");
 
     let _ = std::fs::remove_dir_all(&sec_dir);
 }

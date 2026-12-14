@@ -118,7 +118,7 @@ pub fn is_secret_key(section: &[&str], key: &str) -> bool {
     }
     if matches!(
         low.as_str(),
-        "key" | "auth" | "headers" | "vapid" | "passphrase" | "signing_key" | "private" | "credentials"
+        "key" | "key_file" | "auth" | "headers" | "vapid" | "passphrase" | "signing_key" | "private" | "credentials"
     ) {
         return true;
     }
@@ -231,11 +231,9 @@ fn find_secret_keys_rec<'a>(path: &mut Vec<&'a str>, table: &'a toml::Table, fou
             found.push(full.join("."));
             continue;
         }
-        if let toml::Value::Table(sub) = v {
-            path.push(k.as_str());
-            find_secret_keys_rec(path, sub, found);
-            path.pop();
-        }
+        path.push(k.as_str());
+        find_secret_keys_in_value(path, v, found);
+        path.pop();
     }
 }
 
@@ -1272,6 +1270,11 @@ fn merge_plugins_section(
     errors: &mut Vec<String>,
 ) {
     let sec_tbl = ensure_table(merged, "plugins");
+    for k in obj.keys() {
+        if is_secret_key(&["plugins"], k) {
+            errors.push(format!("secret field plugins.{k} cannot be modified"));
+        }
+    }
     if let Some(enabled) = obj.get("enabled")
         && cur_sec.and_then(|c| c.get("enabled")) != Some(enabled)
     {
@@ -1285,6 +1288,10 @@ fn merge_plugins_section(
     if let Some(settings) = obj.get("settings").and_then(|v| v.as_object()) {
         let cur_settings = cur_sec.and_then(|c| c.get("settings")).and_then(|v| v.as_object());
         for (name, val) in settings {
+            if is_secret_key(&["plugins"], name) {
+                errors.push(format!("secret field plugins.{name} cannot be modified"));
+                continue;
+            }
             if cur_settings.and_then(|c| c.get(name)) == Some(val) {
                 continue;
             }
@@ -1292,26 +1299,9 @@ fn merge_plugins_section(
                 errors.push(format!("[plugins.{name}] must be an object"));
                 continue;
             };
-            let old_sub = sec_tbl.get(name).and_then(|v| v.as_table()).cloned().unwrap_or_default();
-            let mut next = toml::Table::new();
-            for (k, v) in sub_obj {
-                if is_secret_key(&["plugins", name.as_str()], k) {
-                    errors.push(format!("secret field plugins.{name}.{k} cannot be modified"));
-                    continue;
-                }
-                match json_to_toml(v) {
-                    Ok(tv) => {
-                        next.insert(k.clone(), tv);
-                    }
-                    Err(e) => errors.push(format!("[plugins.{name}] {k}: {e}")),
-                }
-            }
-            // Preserve secret keys (env, headers, etc.) that lived under [plugins.<name>] on disk.
-            for (k, v) in old_sub {
-                if is_secret_key(&["plugins", name.as_str()], &k) {
-                    next.insert(k, v);
-                }
-            }
+            let old_sub = sec_tbl.get(name).and_then(|v| v.as_table()).cloned();
+            let mut path = vec!["plugins", name.as_str()];
+            let next = merge_plugin_table(&mut path, old_sub.as_ref(), sub_obj, errors);
             if next.is_empty() {
                 sec_tbl.remove(name);
             } else {
@@ -1321,6 +1311,80 @@ fn merge_plugins_section(
     }
     if sec_tbl.is_empty() {
         merged.remove("plugins");
+    }
+}
+
+fn merge_plugin_table<'a>(
+    path: &mut Vec<&'a str>,
+    old_sub: Option<&'a toml::Table>,
+    new_obj: &'a Map<String, Value>,
+    errors: &mut Vec<String>,
+) -> toml::Table {
+    let mut next = toml::Table::new();
+    for (k, v) in new_obj {
+        if is_secret_key(path, k) {
+            let mut full = path.clone();
+            full.push(k.as_str());
+            errors.push(format!("secret field {} cannot be modified", full.join(".")));
+            continue;
+        }
+        match v {
+            Value::Object(child_obj) => {
+                let child_old = old_sub.and_then(|o| o.get(k)).and_then(|x| x.as_table());
+                path.push(k.as_str());
+                let merged_child = merge_plugin_table(path, child_old, child_obj, errors);
+                path.pop();
+                if !merged_child.is_empty() {
+                    next.insert(k.clone(), toml::Value::Table(merged_child));
+                }
+            }
+            other => match json_to_toml(other) {
+                Ok(tv) => {
+                    let mut nested_secrets = Vec::new();
+                    let mut vpath: Vec<&str> = path.clone();
+                    vpath.push(k.as_str());
+                    find_secret_keys_in_value(&mut vpath, &tv, &mut nested_secrets);
+                    if !nested_secrets.is_empty() {
+                        for s in nested_secrets {
+                            errors.push(format!("secret field {s} cannot be modified"));
+                        }
+                        continue;
+                    }
+                    next.insert(k.clone(), tv);
+                }
+                Err(e) => errors.push(format!("[{}] {k}: {e}", path.join("."))),
+            },
+        }
+    }
+    // Preserve secret keys (env, headers, secret_file, etc.) at this depth and inside omitted subtables.
+    if let Some(old_t) = old_sub {
+        for (k, v) in old_t {
+            if is_secret_key(path, k) {
+                next.insert(k.clone(), v.clone());
+            } else if let toml::Value::Table(child_old) = v
+                && !next.contains_key(k)
+            {
+                path.push(k.as_str());
+                let kept = extract_secrets_only(path, child_old);
+                path.pop();
+                if !kept.is_empty() {
+                    next.insert(k.clone(), toml::Value::Table(kept));
+                }
+            }
+        }
+    }
+    next
+}
+
+fn find_secret_keys_in_value<'a>(path: &mut Vec<&'a str>, val: &'a toml::Value, found: &mut Vec<String>) {
+    match val {
+        toml::Value::Table(sub) => find_secret_keys_rec(path, sub, found),
+        toml::Value::Array(items) => {
+            for item in items {
+                find_secret_keys_in_value(path, item, found);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2063,6 +2127,127 @@ env = { TOKEN = "super-secret" }
         assert_eq!(theme_res.changed, vec!["theme.preset"]);
         assert!(!theme_res.restart_required);
         assert_eq!(theme_res.theme.preset.as_deref(), Some("nord"));
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn structured_plugin_update_preserves_and_guards_nested_secret_file() {
+        let path = tmp_path("nested-plugin-secret");
+        let initial = r#"# Peer config
+[plugins]
+enabled = ["peers"]
+
+[plugins.peers]
+self_name = "alice"
+
+[plugins.peers.bob]
+url = "https://bob.example.com"
+secret_file = "~/.local/share/seimei/secrets/peer-bob" # keep secret
+max_hops = 2
+description = "Bob"
+"#;
+        std::fs::write(&path, initial).unwrap();
+
+        // GET /api/config view redacts nested secret_file consistently.
+        let view = load_view(&path).unwrap();
+        assert!(!view.to_string().contains("peer-bob"), "GET view leaked secret_file: {view}");
+        assert!(
+            view["meta"]["redacted"].as_array().unwrap().iter().any(|v| v == "plugins.peers.bob.secret_file"),
+            "{:?}",
+            view["meta"]["redacted"]
+        );
+
+        // Structured PUT cannot overwrite existing nested secret_file.
+        let overwrite = json!({
+            "config": {
+                "plugins": {
+                    "enabled": ["peers"],
+                    "settings": {
+                        "peers": {
+                            "self_name": "alice",
+                            "bob": {
+                                "url": "https://bob.example.com",
+                                "secret_file": "/etc/passwd",
+                                "max_hops": 2,
+                                "description": "Bob"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(apply_update(&path, &overwrite).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+        // Structured PUT cannot inject secret_file on a new nested peer either.
+        let inject = json!({
+            "config": {
+                "plugins": {
+                    "enabled": ["peers"],
+                    "settings": {
+                        "peers": {
+                            "self_name": "alice",
+                            "bob": {
+                                "url": "https://bob.example.com",
+                                "max_hops": 2,
+                                "description": "Bob"
+                            },
+                            "carol": {
+                                "url": "https://carol.example.com",
+                                "secret_file": "/etc/shadow"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(apply_update(&path, &inject).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+        // Editing a non-secret peer field via structured PUT preserves secret_file and comments on disk.
+        let edit_hops = json!({
+            "config": {
+                "plugins": {
+                    "enabled": ["peers"],
+                    "settings": {
+                        "peers": {
+                            "self_name": "alice",
+                            "bob": {
+                                "url": "https://bob.example.com",
+                                "max_hops": 5,
+                                "description": "Bob"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let saved = apply_update(&path, &edit_hops).unwrap();
+        assert_eq!(saved.changed, vec!["plugins.peers.bob.max_hops"]);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("max_hops = 5"), "{after}");
+        assert!(after.contains("secret_file = \"~/.local/share/seimei/secrets/peer-bob\" # keep secret"), "{after}");
+        assert!(!saved.view.to_string().contains("peer-bob"));
+
+        // Omitting the peer subtable in a partial structured update still preserves its secret_file.
+        let partial = json!({
+            "config": {
+                "plugins": {
+                    "enabled": ["peers"],
+                    "settings": {
+                        "peers": {
+                            "self_name": "alice-2"
+                        }
+                    }
+                }
+            }
+        });
+        let saved2 = apply_update(&path, &partial).unwrap();
+        assert!(saved2.changed.contains(&"plugins.peers.self_name".to_string()));
+        let after2 = std::fs::read_to_string(&path).unwrap();
+        assert!(after2.contains("self_name = \"alice-2\""), "{after2}");
+        assert!(after2.contains("secret_file = \"~/.local/share/seimei/secrets/peer-bob\""), "{after2}");
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
