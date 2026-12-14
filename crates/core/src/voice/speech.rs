@@ -14,7 +14,20 @@ pub const GOOGLE_TTS_URL: &str = "https://generativelanguage.googleapis.com";
 /// The socket's rate: PCM16 mono.
 pub const RATE: u32 = 16_000;
 /// The first piece of a reply is spoken from a clause this long, so the first words come sooner.
-const FIRST_WORDS: usize = 6;
+const FIRST_WORDS: usize = 5;
+/// Subsequent long sentences also split on a clause break once this many words accumulate, keeping TTS requests short.
+const CLAUSE_WORDS: usize = 12;
+/// Target active-speech RMS (~ -14 dBFS) for TTS loudness normalization.
+const NORM_TARGET_RMS: f64 = 0.20;
+/// Frame RMS floor (~ -45 dBFS) so leading/trailing silence does not skew active-speech RMS.
+const NORM_ACTIVE_FLOOR: f64 = 0.0056;
+/// Below this overall RMS (~ -50 dBFS), leave the buffer untouched instead of boosting noise.
+const NORM_SILENCE_FLOOR: f64 = 0.003;
+/// Maximum linear gain (+12 dB) applied during TTS loudness normalization.
+const NORM_MAX_GAIN: f64 = 4.0;
+/// Soft-limiter knee (~ -1.9 dBFS) and asymptotic peak ceiling (~ -0.45 dBFS).
+const NORM_KNEE: f64 = 0.80;
+const NORM_CEIL: f64 = 0.95;
 
 /// Direct Google TTS request timeout before falling back.
 const GOOGLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -155,8 +168,13 @@ impl Tts {
         }
     }
 
-    /// The text as PCM16 mono at RATE, and who spoke it: Google Gemini TTS when set and not resting, then HeyGen, else OpenRouter.
+    /// The text as PCM16 mono at RATE, normalized for voice-call audibility, and who spoke it: Google Gemini TTS when set and not resting, then HeyGen, else OpenRouter.
     pub async fn speak(&self, text: &str) -> Result<(Vec<u8>, By), String> {
+        let (pcm, by) = self.speak_raw(text).await?;
+        Ok((normalize_pcm(&pcm), by))
+    }
+
+    async fn speak_raw(&self, text: &str) -> Result<(Vec<u8>, By), String> {
         if let Some(g) = &self.google {
             let resting = self.google_rest.lock().unwrap().is_some_and(|until| Instant::now() < until);
             if !resting {
@@ -387,6 +405,51 @@ pub fn resample(x: &[i16], from: u32, to: u32) -> Vec<i16> {
         .collect()
 }
 
+/// Normalizes 16 kHz mono PCM16 speech toward -14 dBFS active RMS with a C1 soft peak limiter.
+pub fn normalize_pcm(pcm: &[u8]) -> Vec<u8> {
+    let samples: Vec<f64> =
+        pcm.as_chunks::<2>().0.iter().map(|b| f64::from(i16::from_le_bytes(*b)) / 32768.0).collect();
+    if samples.is_empty() {
+        return pcm.to_vec();
+    }
+    const FRAME: usize = 320;
+    let mut active_sum = 0.0;
+    let mut active_n = 0usize;
+    let mut total_sum = 0.0;
+    for chunk in samples.chunks(FRAME) {
+        let s: f64 = chunk.iter().map(|x| x * x).sum();
+        total_sum += s;
+        if (s / chunk.len() as f64).sqrt() >= NORM_ACTIVE_FLOOR {
+            active_sum += s;
+            active_n += chunk.len();
+        }
+    }
+    let total_rms = (total_sum / samples.len() as f64).sqrt();
+    if total_rms < NORM_SILENCE_FLOOR {
+        return pcm.to_vec();
+    }
+    let active_rms = if active_n > 0 { (active_sum / active_n as f64).sqrt() } else { total_rms };
+    let gain = (NORM_TARGET_RMS / active_rms).clamp(0.5, NORM_MAX_GAIN);
+    samples
+        .iter()
+        .flat_map(|&x| {
+            let y = soft_limit(x * gain);
+            ((y * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes()
+        })
+        .collect()
+}
+
+fn soft_limit(x: f64) -> f64 {
+    let a = x.abs();
+    if a <= NORM_KNEE {
+        x
+    } else {
+        let span = NORM_CEIL - NORM_KNEE;
+        let y = NORM_KNEE + span * ((a - NORM_KNEE) / span).tanh();
+        y.copysign(x)
+    }
+}
+
 /// PCM16 mono at RATE played `speed` times as fast at the same pitch (WSOLA: overlap-add of 20 ms frames, each placed where it best continues the last).
 pub fn stretch(pcm: &[u8], speed: f64) -> Vec<u8> {
     const N: usize = 320;
@@ -480,9 +543,10 @@ impl Splitter {
             if b[i] == b'\n' {
                 return Some(i + 1);
             }
-            if !self.continued && matches!(b[i], b',' | b';' | b':') && next.is_some_and(|n| n.is_ascii_whitespace()) {
+            if matches!(b[i], b',' | b';' | b':') && next.is_some_and(|n| n.is_ascii_whitespace()) {
                 let words = self.buf[..i].split_whitespace().count();
-                if words >= FIRST_WORDS {
+                let limit = if self.continued { CLAUSE_WORDS } else { FIRST_WORDS };
+                if words >= limit {
                     return Some(i + 2);
                 }
             }
@@ -588,6 +652,63 @@ mod tests {
         let mut got = s.push("Да, тест эха прошёл, сборка уже на телефоне. Версия 3.5 вышла! Звони");
         got.extend(s.end());
         assert_eq!(got, ["Да, тест эха прошёл, сборка уже на телефоне.", "Версия 3.5 вышла!", "Звони"]);
+    }
+
+    #[test]
+    fn splits_long_continued_clauses() {
+        let mut s = Splitter::new();
+        let mut got = s.push(
+            "First sentence is done. Then we checked the server logs and the audio pipeline and the client buffer, and found the root cause.",
+        );
+        got.extend(s.end());
+        assert_eq!(
+            got,
+            [
+                "First sentence is done.",
+                "Then we checked the server logs and the audio pipeline and the client buffer,",
+                "and found the root cause.",
+            ]
+        );
+    }
+
+    #[test]
+    fn normalizes_quiet_tts_without_clipping() {
+        let rms = |pcm: &[u8]| -> f64 {
+            let s: Vec<f64> =
+                pcm.as_chunks::<2>().0.iter().map(|b| f64::from(i16::from_le_bytes(*b)) / 32768.0).collect();
+            (s.iter().map(|x| x * x).sum::<f64>() / s.len() as f64).sqrt()
+        };
+        let peak = |pcm: &[u8]| -> f64 {
+            pcm.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| (f64::from(i16::from_le_bytes(*b)) / 32768.0).abs())
+                .fold(0.0, f64::max)
+        };
+        // Quiet speech (~ -24 dBFS sine) padded with silence should boost toward -14 dBFS RMS without clipping.
+        let mut quiet = vec![0u8; 3200];
+        quiet.extend((0..8000i32).flat_map(|i| (((f64::from(i) * 0.1).sin() * 2800.0) as i16).to_le_bytes()));
+        quiet.extend(vec![0u8; 3200]);
+        let boosted = normalize_pcm(&quiet);
+        let active_before = rms(&quiet[3200..19200]);
+        let active_after = rms(&boosted[3200..19200]);
+        assert!(active_after > active_before * 2.0, "before {active_before}, after {active_after}");
+        assert!((0.17..=0.22).contains(&active_after), "active rms {active_after}");
+        assert!(peak(&boosted) <= NORM_CEIL + 0.002, "peak {}", peak(&boosted));
+
+        // Hot transient speech stays strictly below full scale.
+        let hot: Vec<u8> = (0..6400i32)
+            .flat_map(|i| {
+                let amp = if i % 400 == 0 { 32000.0 } else { 3000.0 };
+                (((f64::from(i) * 0.1).sin() * amp).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes()
+            })
+            .collect();
+        let limited = normalize_pcm(&hot);
+        assert!(peak(&limited) <= NORM_CEIL + 0.002, "limited peak {}", peak(&limited));
+
+        // Near-silence is left untouched.
+        let silent: Vec<u8> = (0..3200i32).flat_map(|i| ((i % 3) as i16).to_le_bytes()).collect();
+        assert_eq!(normalize_pcm(&silent), silent);
     }
 
     #[test]

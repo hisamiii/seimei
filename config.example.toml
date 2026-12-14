@@ -153,7 +153,7 @@ enabled = []
 # Direct mode (docs/voice-direct.md): the dispatcher answers. Uses [asr] google_key_file (or [asr] key_file on OpenRouter).
 # engine = "phonic"                 # "direct" for direct mode
 # native_audio = false              # send turn WAV straight to the dispatcher (zero ASR); automatic when no ASR key is set
-# end_native_ms = 650               # silence in ms that ends a turn in native-audio mode
+# end_native_ms = 1400              # silence in ms that ends a turn in native-audio mode
 # google_tts_model = "gemini-3.8-flash-lite-tts"   # direct Gemini TTS model ("gemini-3.8-flash-tts" for higher fidelity)
 # google_tts_voice = "Zephyr"                      # direct Gemini prebuilt or designed voice id (e.g. "voice_...")
 # google_tts_instructions = ""                     # optional style instructions (speechMetadata.style)
@@ -162,7 +162,7 @@ enabled = []
 # heygen_model = "heygen-voice-1-turbo"   # HeyGen speech model
 # heygen_key_file = "~/.config/heygen/api_key"
 # tts_fallback = true               # fall back to HeyGen or OpenRouter when the primary TTS fails
-# end_finished_ms = 400             # silence that ends a turn whose words sound finished
+# end_finished_ms = 1200            # silence that ends a turn whose words sound finished
 # end_trailing_ms = 2500            # silence that ends a turn that trails off ("and", "like", "um", a comma)
 # near_db = 15                      # speech this far under your own level is someone else's
 # floor_db = -60                    # the least level of your voice, in dBFS

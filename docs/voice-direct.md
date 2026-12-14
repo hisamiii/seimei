@@ -24,7 +24,7 @@ client <--PCM-- Gemini 3.8 TTS / HeyGen / OpenRouter, one sentence a request <--
 
 Direct mode supports zero-ASR native audio (`native_audio = true`, or automatic when no ASR key is set) as well as live Gemini or OpenRouter transcription.
 
-In native-audio mode, the server VAD records 16 kHz PCM16 until `end_native_ms` (650 ms) of silence. It saves a WAV upload and sends it straight to the dispatcher. ACP agents that advertise `promptCapabilities.audio` receive the WAV inline in zero tool calls; other harnesses receive its file path for `read_file`.
+In native-audio mode, the server VAD records 16 kHz PCM16 until `end_native_ms` (1400 ms) of silence. It saves a WAV upload and sends it straight to the dispatcher. ACP agents that advertise `promptCapabilities.audio` receive the WAV inline in zero tool calls; other harnesses receive its file path for `read_file`.
 
 When `native_audio = false` and `[asr] google_key_file` is set, the call pre-warms a `gemini-transcribe-live-1` WebSocket session with seimei's live word list as `customVocabulary`. Microphone frames stream in real time while the user speaks, and finalized text runs through `asr/fix.rs` and `misses.log`.
 
@@ -32,7 +32,7 @@ Without `google_key_file`, or if Google fails, the call falls back to chopping c
 
 - **VAD on the server.** The client streams the microphone nonstop over the voice socket, so one VAD serves every client in `voice/vad.rs`.
 - **The end of the turn** waits for the words. At 300 ms of silence the cutter marks a pause and checks the words heard so far:
-  - **finished words** end the turn after `end_finished_ms`, 400 ms. They end in `.`, `?` or `!`, and their last word does not lead on;
+  - **finished words** end the turn after `end_finished_ms`, 1200 ms. They end in `.`, `?` or `!`, and their last word does not lead on;
   - **words that trail off** wait up to `end_trailing_ms`, 2.5 s. They end on a comma, an ellipsis or no stop. They also trail off on words such as "and", "but", "so", "like", "um", or their Russian peers;
   - **speech in the pause** goes on in the same turn. A filler such as "um" is speech, so it starts the wait again, and its words trail off.
 - **Far voices** open no turn. The call learns the user's level from the turns it sends. A turn's level is the 80th percentile of its voice frames, and the user's is the quietest of their last 5 turns.
@@ -150,7 +150,7 @@ These keys under `[voice]` set direct mode.
 |---|---|---|
 | `engine` | `"phonic"` | `"direct"` for this mode |
 | `native_audio` | `false` | send turn WAV straight to the dispatcher (zero ASR) |
-| `end_native_ms` | `650` | silence in ms that ends a turn in native-audio mode |
+| `end_native_ms` | `1400` | silence in ms that ends a turn in native-audio mode |
 | `google_tts_model` | `"gemini-3.8-flash-lite-tts"` | direct Gemini TTS model |
 | `google_tts_voice` | `"Zephyr"` | direct Gemini prebuilt or designed voice id |
 | `google_tts_instructions` | `""` | optional style instructions for direct Gemini TTS |
@@ -162,7 +162,7 @@ These keys under `[voice]` set direct mode.
 | `heygen_model` | `"heygen-voice-1-turbo"` | HeyGen's speech model |
 | `heygen_key_file` | `"~/.config/heygen/api_key"` | the HeyGen API key |
 | `tts_fallback` | `true` | fall back to HeyGen or OpenRouter when primary TTS fails |
-| `end_finished_ms` | `400` | the silence that ends a turn whose words sound finished |
+| `end_finished_ms` | `1200` | the silence that ends a turn whose words sound finished |
 | `end_trailing_ms` | `2500` | the silence that ends a turn whose words trail off |
 | `near_db` | `15` | how far under the user's level speech is someone else's |
 | `floor_db` | `-60` | the least level of the user's voice, in dBFS |

@@ -13,6 +13,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
+import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
@@ -110,9 +111,10 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
     @Volatile private var played = 0.0
     @Volatile private var cutS = 0.0
     @Volatile private var flushes = 0
-    // The echo canceller and noise suppressor: on, off (made but not enabled), none (this phone gives apps none), or the error that made it fail.
+    // The echo canceller, noise suppressor and loudness enhancer: on, off, none, or the error that made them fail.
     private var aec = "none"
     private var ns = "none"
+    private var loud = "none"
     // What the platform says it has: the effects it lists for apps, and whether it offers an echo canceller.
     private val offered = try {
         AudioEffect.queryEffects()?.map { it.name } ?: emptyList()
@@ -193,6 +195,12 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
             r.release()
             unroute()
             return false
+        }
+        // Voice-call output on phones sits quieter than media; boost non-watch speakers cleanly with platform limiting.
+        if (shelf == null) {
+            loud = attach(r.audioSessionId, true) {
+                LoudnessEnhancer(it).apply { setTargetGain(LOUDNESS_GAIN_MB) }
+            }
         }
         ws = api.socket(Voice.path(speed), listener)
         Thread(::record, "voice-mic").start()
@@ -488,7 +496,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
             .put("gated", round1(up.gated * Voice.FRAME.toDouble() / Voice.RATE)).put("echo", round1(echo)).put("muted", muted)
             .put("canceller", if (canceller != null) "webrtc" else if (aec == "on") "platform" else "none").put("echoIn", echoDb(echoIn))
             .put("echoOut", echoDb(echoOut)).put("aec3", canceller?.stats()?.let { JSONArray(it.map { v -> if (v.isNaN()) null else round1(v) }) })
-            .put("aec", aec).put("aecOffered", aecOffered).put("ns", ns).put("fx", JSONArray(fx))
+            .put("aec", aec).put("aecOffered", aecOffered).put("ns", ns).put("loud", loud).put("fx", JSONArray(fx))
             .put("wrote", round1(wrote.toDouble() / Voice.RATE)).put("outDb", if (wrote == 0L) null else round1(10 * Math.log10(maxOf(wrotePower / wrote / (32768.0 * 32768.0), 1e-10))))
             .put("head", round1(headTotal.toDouble() / Voice.RATE)).put("route", route)
             .put("comm", if (Build.VERSION.SDK_INT >= 31) am.communicationDevice?.type ?: -1 else -1)
@@ -589,6 +597,8 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
         const val AHEAD_MS = 60
         /** The silence kept queued while the partner is quiet: two of the output's 20 ms periods. */
         const val SILENCE_MS = 40
+        /** Extra output gain in millibels (+6 dB) for phone voice-call playback through LoudnessEnhancer. */
+        const val LOUDNESS_GAIN_MB = 600
         private val SILENCE = ShortArray(Voice.FRAME)
         private val HEADSETS = setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID)

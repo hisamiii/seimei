@@ -163,7 +163,7 @@ async fn run(base: PathBuf) {
     // In real time, so pre-think's guess lands while the user still talks: a 1.6 s turn gets a window at 1.2 s of its clause.
     let mut talk = frames(1000, false);
     talk.extend(frames(1600, true));
-    talk.extend(frames(600, false));
+    talk.extend(frames(1400, false));
     for f in talk {
         tx.send(Message::Binary(f.into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -201,7 +201,7 @@ async fn run(base: PathBuf) {
     // A second turn, once seimei is quiet, cut off by a barge while seimei speaks: the client hears a flush.
     assert!(until(20, || msgs().last().is_some_and(|m| m["state"] == "listening")).await, "{:?}", msgs());
     tokio::time::sleep(Duration::from_millis(400)).await;
-    for f in frames(1600, true).into_iter().chain(frames(600, false)) {
+    for f in frames(1600, true).into_iter().chain(frames(1400, false)) {
         tx.send(Message::Binary(f.into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -228,7 +228,7 @@ async fn run(base: PathBuf) {
     let mut talk = frames(700, true);
     talk.extend(frames(1500, false));
     talk.extend(frames(1600, true));
-    talk.extend(frames(600, false));
+    talk.extend(frames(1400, false));
     for f in talk {
         tx.send(Message::Binary(f.into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -249,7 +249,7 @@ async fn run(base: PathBuf) {
     assert!(until(20, || msgs().last().is_some_and(|m| m["state"] == "listening")).await, "{:?}", msgs());
     tokio::time::sleep(Duration::from_millis(400)).await;
     let before = msgs().len();
-    for f in frames(2700, true).into_iter().chain(frames(800, false)) {
+    for f in frames(2700, true).into_iter().chain(frames(1400, false)) {
         tx.send(Message::Binary(f.into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -275,7 +275,7 @@ async fn run(base: PathBuf) {
     assert!(until(20, || msgs().last().is_some_and(|m| m["state"] == "listening")).await, "{:?}", msgs());
     tokio::time::sleep(Duration::from_millis(400)).await;
     let before = msgs().len();
-    for f in frames(4000, true).into_iter().chain(frames(800, false)) {
+    for f in frames(4000, true).into_iter().chain(frames(1400, false)) {
         tx.send(Message::Binary(f.into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -707,7 +707,7 @@ async fn run_native_acp(base: PathBuf) {
     };
     let mut talk = frames(1000, false);
     talk.extend(frames(900, true));
-    talk.extend(frames(1000, false));
+    talk.extend(frames(1600, false));
     for f in talk {
         vtx.send(Message::Binary(f.into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -804,7 +804,7 @@ async fn run_native_path(base: PathBuf) {
     };
     let mut talk = frames(1000, false);
     talk.extend(frames(900, true));
-    talk.extend(frames(1000, false));
+    talk.extend(frames(1600, false));
     for f in talk {
         vtx.send(Message::Binary(f.into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;

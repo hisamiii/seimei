@@ -60,7 +60,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | `[voice]` | `on` | `false` | voice mode, see [voice.md](voice.md) |
 | | `engine` | `phonic` | `direct`: the dispatcher answers, see [voice-direct.md](voice-direct.md) |
 | | `native_audio` | `false` | send turn WAV straight to the dispatcher (zero ASR) |
-| | `end_native_ms` | `650` | silence in ms that ends a turn in native-audio mode |
+| | `end_native_ms` | `1400` | silence in ms that ends a turn in native-audio mode |
 | | `google_tts_model` | `gemini-3.8-flash-lite-tts` | direct Gemini TTS model |
 | | `google_tts_voice` | `Zephyr` | direct Gemini prebuilt or designed voice id |
 | | `google_tts_instructions` | empty | optional style instructions for direct Gemini TTS |
@@ -74,7 +74,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `heygen_key_file` | `~/.config/heygen/api_key` | the HeyGen API key |
 | | `heygen_url` | `https://api.heygen.com` | HeyGen's API |
 | | `tts_fallback` | `true` | fall back to HeyGen or OpenRouter when primary TTS fails |
-| | `end_finished_ms` | 400 | the silence that ends a turn whose words sound finished |
+| | `end_finished_ms` | 1200 | the silence that ends a turn whose words sound finished |
 | | `end_trailing_ms` | 2500 | the silence that ends a turn whose words trail off |
 | | `near_db` | 15 | how far under the user's level speech is someone else's |
 | | `floor_db` | -60 | the least level of the user's voice, in dBFS |
