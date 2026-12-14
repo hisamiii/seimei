@@ -192,25 +192,6 @@ struct Play {
     /// What the user heard of the reply that plays, and of a reply they cut.
     heard: String,
     cut: Option<String>,
-    /// Piece sequence watermark recorded when a tool starts mid-turn; stale pre-tool status pieces below this are dropped once the post-tool reply arrives.
-    pre_tool_mark: Option<u64>,
-}
-
-impl Play {
-    fn mark_pre_tool(&mut self, speaking: bool) {
-        let mark = self.next_seq + self.queue.len() as u64;
-        if mark > self.out_seq || !self.out.is_empty() || speaking {
-            self.pre_tool_mark = Some(mark);
-        }
-    }
-
-    fn should_drop_pre_tool(&mut self, speaking: bool, pending: bool) -> bool {
-        let Some(mark) = self.pre_tool_mark.take() else { return false };
-        if pending {
-            return false;
-        }
-        self.out_seq < mark || !self.out.is_empty() || speaking
-    }
 }
 
 struct Direct {
@@ -848,7 +829,6 @@ impl Direct {
         self.play.split = Splitter::new();
         self.play.streamed = false;
         self.play.heard.clear();
-        self.play.pre_tool_mark = None;
         if had {
             self.s.say(json!({"type": "flush"}));
         }
@@ -1342,14 +1322,6 @@ impl Direct {
         }
     }
 
-    /// Drops queued or still-playing pre-tool status audio once the post-tool reply starts arriving.
-    fn drop_stale_pre_tool(&mut self) {
-        if self.play.should_drop_pre_tool(self.speaking(), self.pending.is_some()) {
-            eprintln!("seimei: voice: dropped stale pre-tool status audio before final reply");
-            self.silence();
-        }
-    }
-
     /// A thread event: seimei's replies to this call stream in as deltas, and its news in the chat is said whole.
     fn event(&mut self, ev: &Value) {
         let re = ev["re"].as_i64().is_some_and(|r| self.mine.contains(&r));
@@ -1359,11 +1331,7 @@ impl Direct {
                 self.set_muted(false, "a typed message", true);
             }
             "call" => self.call_tool(ev),
-            "tool" if re && self.pending.is_none() => {
-                self.play.mark_pre_tool(self.speaking());
-            }
             "delta" if re && ev["lane"] == "c" => {
-                self.drop_stale_pre_tool();
                 if let Some((_, t)) = self.timings.iter_mut().find(|(id, _)| Some(*id) == ev["re"].as_i64()) {
                     t.delta.get_or_insert_with(Instant::now);
                 }
@@ -1376,7 +1344,6 @@ impl Direct {
                 let text = ev_str(ev, "text");
                 let from_event = ev.get("from").is_some_and(|f| !f.is_null());
                 if re {
-                    self.drop_stale_pre_tool();
                     if self.answering == ev["re"].as_i64() {
                         self.answering = None;
                     }
@@ -1451,29 +1418,6 @@ mod tests {
         assert!(!fillers_only("Mm. Mm. Yeah."));
         assert!(!fillers_only("In the"));
         assert!(!fillers_only(""));
-    }
-
-    #[test]
-    fn pre_tool_watermark_drops_only_stale_non_pending_audio() {
-        let mut p = Play::default();
-        p.queue.push_back("Let me check that.".into());
-        p.mark_pre_tool(false);
-        assert_eq!(p.pre_tool_mark, Some(1));
-        // Still queued when the post-tool answer arrives -> drop it.
-        assert!(p.should_drop_pre_tool(false, false));
-        assert_eq!(p.pre_tool_mark, None);
-
-        // If the pre-tool line already played out before the post-tool answer arrived -> keep clean.
-        p.next_seq = 1;
-        p.out_seq = 1;
-        p.queue.clear();
-        p.mark_pre_tool(true);
-        assert!(!p.should_drop_pre_tool(false, false));
-
-        // If a pending call tool (mute_call/end_call) is waiting for its words -> never drop.
-        p.queue.push_back("Goodbye.".into());
-        p.mark_pre_tool(false);
-        assert!(!p.should_drop_pre_tool(false, true));
     }
 
     #[test]

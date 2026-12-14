@@ -173,7 +173,7 @@ Keys and `zdr` come from `[asr]`, so direct mode needs either `[asr] google_key_
 
 Most risks are about speed and about services outside seimei.
 
-- **Speech recognition sets the stops.** The recognizer may end a fragment with a full stop, ending the turn at 400 ms. Later speech continues that message, keeping one answer.
+- **Speech recognition sets the stops.** The recognizer may end a fragment with a full stop, ending the turn at 1200 ms. Later speech continues that message, keeping one answer.
 - **The dispatcher may be busy.** A voice message during another turn folds into it, and the answer waits for that turn's next step.
 - **The dispatcher's speed is the floor.** Its 2 to 4 s to the first word set the answer's time.
 - **Echo.** The server holds the microphone while seimei speaks, so it relies on the client's barge to hear the user over it.
