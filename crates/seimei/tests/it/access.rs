@@ -372,7 +372,7 @@ fn local_file_preview_and_deny_paths() {
     assert_eq!(call(p, "GET", &format!("/api/local?path={trav}"), &h, b"").status, 403);
 }
 
-fn put_json(port: u16, path: &str, extra: &[&str], body: &str) -> Reply {
+pub(crate) fn put_json(port: u16, path: &str, extra: &[&str], body: &str) -> Reply {
     let origin = format!("Origin: http://localhost:{port}");
     let mut h = vec!["Content-Type: application/json", origin.as_str()];
     h.extend_from_slice(extra);

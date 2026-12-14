@@ -16,9 +16,22 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use crate::approvals::Approvals;
+use crate::audit::Audit;
 use crate::events::EventLog;
 use crate::util::{config_file, token_urlsafe};
 use crate::watches::Watches;
+
+/// Context passed to a built-in plugin's inbound HTTP hook.
+pub struct HookContext<'a> {
+    pub audit: &'a Audit,
+    pub wake: &'a (dyn Fn(&str) + Send + Sync),
+}
+
+/// Response from a built-in plugin's inbound HTTP hook.
+pub struct HookReply {
+    pub status: u16,
+    pub body: Value,
+}
 
 /// A plugin built into the binary, from its crate under plugins/: what it ships and how it is made.
 #[derive(Clone, Copy)]
@@ -90,6 +103,16 @@ pub trait Builtin: Any + Send + Sync {
     /// The desktop's windows, when it drives them: sessions opened in a terminal use them.
     fn windows(self: Arc<Self>) -> Option<Arc<dyn Windows>> {
         None
+    }
+    /// An inbound HTTP webhook (`POST /hooks/<plugin>/<target>`): None when this plugin handles no hooks.
+    fn hook<'a>(
+        &'a self,
+        _target: &'a str,
+        _headers: &'a http::HeaderMap,
+        _body: &'a [u8],
+        _ctx: &'a HookContext<'a>,
+    ) -> Fut<'a, Option<HookReply>> {
+        Box::pin(async { None })
     }
 }
 
@@ -737,6 +760,19 @@ impl Plugins {
             Some((_, b)) => b.call(tool, args, session).await,
             None => crate::tools::text(&format!("{plugin} is not on"), true),
         }
+    }
+
+    /// Dispatches an inbound HTTP webhook (`POST /hooks/<plugin>/<target>`) to the named built-in plugin.
+    pub async fn hook(
+        &self,
+        plugin: &str,
+        target: &str,
+        headers: &http::HeaderMap,
+        body: &[u8],
+        ctx: &HookContext<'_>,
+    ) -> Option<HookReply> {
+        let (_, b) = self.made.iter().find(|(n, _)| *n == plugin)?;
+        b.hook(target, headers, body, ctx).await
     }
 
     /// Binds the plugin Unix socket before spawning the accept loop, so sessions started next can connect immediately.

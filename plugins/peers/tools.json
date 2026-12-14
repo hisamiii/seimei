@@ -1,0 +1,65 @@
+{
+ "initialize": {
+  "capabilities": {
+   "tools": {
+    "listChanged": false
+   }
+  },
+  "protocolVersion": "2025-06-18",
+  "serverInfo": {
+   "name": "peers",
+   "version": "1.0.0"
+  }
+ },
+ "tools": [
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "name": "peer_send",
+   "description": "Send an HMAC-signed message to a configured peer seimei server. Pass thread_id to reply on an existing thread (advances the hop counter and refuses locally past max_hops), or omit it to start a new thread at hop 1.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "peer": {
+      "type": "string",
+      "description": "Configured peer name from [plugins.peers.<name>]."
+     },
+     "message": {
+      "type": "string",
+      "description": "Message text to send to the peer."
+     },
+     "thread_id": {
+      "type": "string",
+      "description": "Optional thread id to continue; omit to start a new thread."
+     }
+    },
+    "required": [
+     "peer",
+     "message"
+    ]
+   }
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "name": "peers",
+   "description": "List configured peers and recent inbound and outbound peer messages.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "peer": {
+      "type": "string",
+      "description": "Optional peer name to filter recent messages."
+     },
+     "limit": {
+      "type": "integer",
+      "description": "Maximum number of recent messages to show (default 20, max 100)."
+     }
+    },
+    "required": []
+   }
+  }
+ ]
+}

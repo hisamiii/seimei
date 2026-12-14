@@ -16,7 +16,7 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has five built-in plugins: desktop, browser, music, queue and watch. Each one needs some programs on the server.
+seimei has six built-in plugins: desktop, browser, music, queue, watch and peers. Most need programs on the server, while peers uses HTTPS between two seimei servers.
 
 | plugin | what | needs |
 |---|---|---|
@@ -25,6 +25,7 @@ seimei has five built-in plugins: desktop, browser, music, queue and watch. Each
 | `music` | Quod Libet and MPRIS players | the Quod Libet bridge for tags and playlists |
 | `queue` | GPU turns: one command holds the GPU at a time | claude-queue installed, with its shim and command prefix |
 | `watch` | the Wear OS watch: screen, taps, elements, apps, media, volume | adb, the watch app's adb relay and its accessibility service |
+| `peers` | HMAC-signed messaging between two seimei servers | `[plugins.peers.<name>]` entries and shared secret files |
 
 The desktop plugin also keeps a layout memory and unlocks the screen. After a WM restart or a reboot, `layout-previous.json` in its state folder lists what was open, and seimei reopens what the user asks for. On niri, sway and Hyprland it also reads the clipboard and mako's notifications. On niri, KDE Plasma and GNOME it also runs the agent display, see [below](#the-agent-display-and-the-agent-browser).
 
@@ -153,6 +154,39 @@ claude-queue's command prefix puts each command of a queued session in its own s
 - `queue_free` and `queue_wait` are watch triggers.
 
 Without claude-queue installed the plugin does nothing. While claude-queue's own daemon, cqd, still answers on the socket, seimei leaves it alone and takes over once cqd stops.
+
+### Peers
+
+The peers plugin sends and receives HMAC-signed messages between two seimei servers for agent-to-agent coordination. Each peer uses a shared secret stored in a mode-600 file on both machines.
+
+Configure each peer under `[plugins.peers.<name>]` in `config.toml`:
+
+```toml
+[plugins]
+enabled = ["peers"]
+
+[plugins.peers]
+self_name = "alice"
+
+[plugins.peers.bob]
+url = "https://bob.example.com"
+secret_file = "~/.local/share/seimei/secrets/peer-bob"
+max_hops = 4
+timeout_secs = 15
+description = "Bob's seimei on the shared workstation"
+```
+
+- `url` is the peer's base URL without a trailing path.
+- `secret_file` holds the shared secret, trimmed on read and never logged or returned by `/api/config`.
+- `as_name` overrides `self_name` for one peer and sets the `<name>` segment in `POST /hooks/peers/<name>` on the remote server. When both are omitted, seimei posts to the peer's own table name.
+- `max_hops` caps exchanges per thread to stop ping-pong loops, defaulting to 4.
+- `timeout_secs` sets the outbound HTTP timeout, defaulting to 15 seconds.
+- `description` is a short note shown by the `peers` tool.
+
+Inbound requests arrive at `POST /hooks/peers/<name>` with a JSON body of at most 16 KiB holding `message`, `hop` and `thread_id`. seimei checks `X-Seimei-Peer-Timestamp` within 300 seconds and verifies `X-Seimei-Peer-Signature` (`sha256=<hex>` HMAC-SHA256 over `{timestamp}.{raw_body}`) in constant time. Replayed requests and non-increasing hops on a thread get HTTP 409, while requests past `max_hops` or the per-peer rate limit (20 per 60 seconds) get HTTP 429; accepted messages go to the audit log and wake the dispatcher framed with a per-message nonce as untrusted data.
+
+- `peer_send` sends a signed message on a new or existing `thread_id`, advancing the hop count and refusing locally past `max_hops`.
+- `peers` lists configured peers and recent inbound and outbound messages, persisted in `peers.json` in the state folder.
 
 ## External MCP servers
 
