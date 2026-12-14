@@ -14,6 +14,7 @@ seimei-core = { path = "../core" }
 seimei-plugin-browser = { path = "../../plugins/browser" }
 seimei-plugin-desktop = { path = "../../plugins/desktop" }
 seimei-plugin-music = { path = "../../plugins/music" }
+seimei-plugin-peers = { path = "../../plugins/peers" }
 seimei-plugin-queue = { path = "../../plugins/queue" }
 seimei-plugin-watch = { path = "../../plugins/watch" }
 seimei-server = { path = "../server" }

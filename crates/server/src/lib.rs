@@ -69,7 +69,8 @@ fn bad_request() -> Response {
     text(StatusCode::BAD_REQUEST, "Bad request.")
 }
 
-/// Request body caps: before login, for a message with pictures, and for the rest.
+/// Request body caps: plugin webhooks, before login, for a message with pictures, and for the rest.
+const HOOK_BODY: usize = 16 << 10;
 const PUBLIC_BODY: usize = 64 << 10;
 const SEND_BODY: usize = 40 << 20;
 const BODY: usize = 1 << 20;
@@ -716,7 +717,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/asr/edit", post(asr::edited))
         .route("/api/voice", get(voice::status))
         .route("/api/voice/ws", get(voice::ws))
-        .route("/_mcp/{plugin}", post(mcp_http));
+        .route("/_mcp/{plugin}", post(mcp_http))
+        .route("/hooks/{plugin}/{target}", post(plugin_hook));
     if app.auth.is_some() {
         r = r
             .route("/api/auth/password", post(login_password))
@@ -792,6 +794,24 @@ async fn mcp_http(
     }
 }
 
+/// Inbound plugin webhook endpoint: bypasses user session auth while each plugin enforces its own authentication.
+async fn plugin_hook(
+    State(app): Shared,
+    UrlPath((plugin, target)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let wake = |line: &str| app.dispatcher.wake(line);
+    let ctx = seimei_core::plugins::HookContext { audit: &app.pool.audit, wake: &wake };
+    match app.pool.plugins.hook(&plugin, &target, &headers, &body, &ctx).await {
+        Some(reply) => {
+            let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            json_status(status, reply.body)
+        }
+        None => not_found().await,
+    }
+}
+
 fn host_of(headers: &HeaderMap) -> &str {
     let h = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if let Some(rest) = h.strip_prefix('[') {
@@ -818,8 +838,11 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     if mcp && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
         return text(StatusCode::FORBIDDEN, "localhost only");
     }
+    // Inbound plugin webhooks bypass user login and Origin checks; each plugin enforces its own cryptographic auth.
+    let hook = method == Method::POST && path_str.starts_with("/hooks/");
     // Never trust the peer address: cloudflared connects from localhost too.
     let public = mcp
+        || hook
         || PUBLIC.contains(&key)
         || DEVICE_PUBLIC.contains(&key)
         || (method == Method::GET && path_str.starts_with("/static/"));
@@ -838,12 +861,17 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         let key = (method.as_str(), path);
         let declared: usize =
             req.headers().get(header::CONTENT_LENGTH).and_then(|h| h.to_str().ok()?.parse().ok()).unwrap_or(0);
-        if public && !mcp && declared > PUBLIC_BODY {
+        if hook && declared > HOOK_BODY {
+            return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+        }
+        if public && !mcp && !hook && declared > PUBLIC_BODY {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
         }
         // A bearer token is never sent on its own, so the app's calls need no Origin; cookies do.
-        let app_call =
-            mcp || DEVICE_PUBLIC.contains(&key) || (app.auth.is_some() && Auth::bearer_str(req.headers()).is_some());
+        let app_call = mcp
+            || hook
+            || DEVICE_PUBLIC.contains(&key)
+            || (app.auth.is_some() && Auth::bearer_str(req.headers()).is_some());
         // Uploads stream raw bytes; the Origin check is what keeps other sites out.
         let body_type = match path {
             "/api/upload" => "application/octet-stream",
@@ -856,7 +884,9 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         }
         // Body caps that also hold for chunked bodies. Uploads cap their own stream.
         if path != "/api/upload" {
-            let cap = if public && !mcp {
+            let cap = if hook {
+                HOOK_BODY
+            } else if public && !mcp {
                 PUBLIC_BODY
             } else if path == "/api/send" {
                 SEND_BODY

@@ -45,7 +45,7 @@ pub const RESTART_SECTIONS: [&str; 11] = [
     "voice",
 ];
 
-pub const BUILTIN_PLUGINS: [&str; 5] = ["desktop", "browser", "music", "queue", "watch"];
+pub const BUILTIN_PLUGINS: [&str; 6] = ["desktop", "browser", "music", "queue", "watch", "peers"];
 pub const ASR_MODES: [&str; 2] = ["transcribe", "voice_note"];
 pub const VOICE_ENGINES: [&str; 2] = ["phonic", "direct"];
 pub const VOICE_TURN_TAKING: [&str; 2] = ["eager", "patient"];

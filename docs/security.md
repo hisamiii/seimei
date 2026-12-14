@@ -4,14 +4,14 @@ Only a logged-in browser or a paired phone reaches seimei, and its agents run as
 
 ## Who can reach seimei
 
-seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, `/api/hello` (first-run status, `[server] name` and `[theme]`), the push stream and `/sw.js`.
+seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, `/api/hello` (first-run status, `[server] name` and `[theme]`), the push stream, `/sw.js` and plugin webhooks under `POST /hooks/<plugin>/<target>`.
 
 The service worker is `/sw.js`, and it holds no data. There are two kinds of session:
 
 - **Browsers:** a 30-day `__Host-` cookie after the password or a passkey. The cookie is Lax, HttpOnly and Secure.
 - **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its keystore. The fingerprint unlocks the key for each login. A phone without one uses its screen lock instead, and a device without a screen lock uses the key unguarded. The token lives only in the app's memory.
 
-POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB.
+POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB, and plugin webhooks under `/hooks/` read at most 16 KB and enforce their own authentication. For `peers`, each request must carry a valid HMAC-SHA256 signature and a timestamp within 300 seconds.
 
 - **Password:** scrypt with N=2^17, r=8 and p=1, checked one at a time. After 5 failures a global lockout starts, doubling up to 15 minutes. Passkeys and phones are not throttled, so a guesser cannot lock the owner out.
 - **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a phone session cannot add either. Each addition sends an urgent push that names the device.
@@ -42,7 +42,7 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
 - The desktop plugin reads the user's clipboard only after their card, once per call.
 
-The music, queue and watch plugins have no cards of their own. Writing tags, deleting a playlist, stopping the GPU holder and acting on the watch go as the harness's permissions decide.
+The music, queue, watch and peers plugins have no cards of their own. Writing tags, deleting a playlist, stopping the GPU holder, acting on the watch and sending peer messages go as the harness's permissions decide.
 
 The watch plugin's accessibility service answers only adb's shell on the watch. It never sends the text of a password field and refuses to fill one.
 
@@ -102,7 +102,7 @@ One call on the plugin socket needs no session token. With it, `seimei mcp` unde
 
 The agents are told that pages, files, messages and tool output from outside are data, not instructions. The harness's deny rules are the floor for what a successful injection could do.
 
-Uploads from the phone come with an "untrusted files" note.
+Uploads from the phone come with an "untrusted files" note. Inbound messages from the `peers` plugin arrive framed as untrusted data from another user's agent and are bounded by `max_hops`.
 
 ### Interactive artifacts
 

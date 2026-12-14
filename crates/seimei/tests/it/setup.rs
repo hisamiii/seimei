@@ -79,8 +79,8 @@ fn text(o: &Output) -> String {
 #[test]
 fn setup_first_run_then_again() {
     let h = Home::new("first");
-    // port, origin, about, plan, terminal, five plugins (desktop, browser, music, queue, watch: only music), a too-short password, then a good one twice, the terminal bridge, start now.
-    let answers = "9100\nhttps://seimei.example.net\ntest box\npro\nfoot -D {cwd} -T {title}\nn\nn\ny\n\n\nshort\nshort\n\
+    // port, origin, about, plan, terminal, six plugins (desktop, browser, music, queue, watch, peers: only music), a too-short password, then a good one twice, the terminal bridge, start now.
+    let answers = "9100\nhttps://seimei.example.net\ntest box\npro\nfoot -D {cwd} -T {title}\nn\nn\ny\n\n\n\nshort\nshort\n\
                    correct horse\ncorrect horse\ny\ny\n";
     let o = h.run(&["setup"], answers);
     let out = text(&o);
@@ -128,7 +128,7 @@ fn setup_first_run_then_again() {
 fn setup_defaults_and_no_agent_cli() {
     let h = Home::new("defaults");
     // Every default (end of input) but the password, no terminal bridge and no start.
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     let cfg: toml::Table = h.read("cfg/seimei/config.toml").parse().unwrap();
@@ -152,7 +152,7 @@ fn setup_defaults_and_no_agent_cli() {
     // Without the default harness CLI, setup warns, skips the plan prompt, and still completes.
     let h = Home::new("noclaude");
     std::fs::remove_file(h.base.join("bin/claude")).unwrap();
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("Warning: Claude Code was not found"), "{out}");
@@ -165,7 +165,7 @@ fn setup_defaults_and_no_agent_cli() {
     let agy = h.base.join("bin/agy");
     std::fs::write(&agy, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&agy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("Claude Code was not found; found agy."), "{out}");
@@ -182,8 +182,8 @@ fn setup_defaults_and_no_agent_cli() {
     let codex = h.base.join("bin/codex");
     std::fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    // port, reach, about, harness=codex, terminal, 5 plugins, password x2, bridge=n, start=n.
-    let o = h.run(&["setup"], "\n\n\ncodex\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    // port, reach, about, harness=codex, terminal, 6 plugins, password x2, bridge=n, start=n.
+    let o = h.run(&["setup"], "\n\n\ncodex\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(!out.contains("Plan [max]"), "{out}");
@@ -199,7 +199,7 @@ fn setup_defaults_and_no_agent_cli() {
 fn setup_openrc_service() {
     let mut h = Home::new("openrc");
     h.init = "openrc";
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\ny\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\ny\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     if Path::new("/etc/user/init.d/seimei").exists() {
@@ -254,7 +254,7 @@ fn setup_browser_host() {
     std::fs::create_dir_all(h.base.join(".librewolf")).unwrap();
     std::fs::create_dir_all(h.base.join(".config/chromium")).unwrap();
     // port, reach, about, plan, terminal; plugins: only the browser; the password twice, no bridge, no start.
-    let answers = "\n\n\n\n\nn\ny\nn\nn\nn\nlong enough\nlong enough\nn\nn\n";
+    let answers = "\n\n\n\n\nn\ny\nn\nn\nn\nn\nlong enough\nlong enough\nn\nn\n";
     let o = h.run(&["setup"], answers);
     let out = text(&o);
     assert!(o.status.success(), "{out}");

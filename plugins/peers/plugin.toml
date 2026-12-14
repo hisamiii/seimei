@@ -1,0 +1,5 @@
+# The peers plugin, built into seimei: symmetric HMAC-signed messaging between seimei servers.
+name = "peers"
+command = "seimei"
+args = ["plugin", "peers"]
+prompt = "prompt.md"

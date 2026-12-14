@@ -33,6 +33,7 @@ Everything runs locally as your Linux user, using the agent CLIs and logins you 
   - Linux desktop control (niri, KDE Plasma, GNOME, Hyprland)
   - Firefox and Chromium tab control
   - Media player control, GPU/NPU turn-taking, and Wear OS adb relay
+  - Symmetric HMAC-signed `peers` messaging between seimei servers
 
 ## Screenshots
 

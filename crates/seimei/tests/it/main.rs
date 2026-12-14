@@ -17,6 +17,7 @@ mod interim;
 mod live_acp;
 mod live_dispatcher;
 mod orch_tools;
+mod peers;
 mod plugin;
 mod relay;
 mod search;
