@@ -1023,13 +1023,15 @@ impl Tools {
             said += &format!(" Timeout {mins} min.");
         }
         if !r.can_message.is_empty() {
-            let cap = r.max_peer_turns.unwrap_or(crate::workers::DEFAULT_MAX_PEER_TURNS);
             let peers: Vec<String> = r
                 .can_message
                 .iter()
-                .map(|id| self.pool.get(id).map_or_else(|| id.clone(), |p| format!("{} ({id})", p.name())))
+                .map(|id| match self.pool.get(id) {
+                    Some(p) => format!("{} ({id}, max {} hops)", p.name(), crate::workers::peer_cap(&r, &p.rec())),
+                    None => id.clone(),
+                })
                 .collect();
-            said += &format!(" Linked peers: {} (max {cap} hops).", peers.join(", "));
+            said += &format!(" Linked peers: {}.", peers.join(", "));
         }
         if let Some(t) = &r.worktree {
             said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);

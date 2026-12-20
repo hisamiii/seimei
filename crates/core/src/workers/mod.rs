@@ -301,6 +301,10 @@ enum Cmd {
     },
     /// Evict a finished idle worker from the warm LRU pool; no-op if it became active again.
     EvictIdle,
+    /// Same as EvictIdle, notifying the caller once the idle process has closed.
+    EvictIdleWait {
+        done: oneshot::Sender<()>,
+    },
     /// A side thread's turn that only answers the caller: nothing of it shows in its log.
     Quiet {
         text: String,
@@ -359,9 +363,9 @@ pub struct Record {
     /// Optional cap on total peer-to-peer hops per linked pair (default 6, hard cap 20).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_peer_turns: Option<u32>,
-    /// Peer-to-peer messages sent by this worker so far.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub peer_turns: u32,
+    /// Peer-to-peer hops sent by this worker, keyed by linked peer worker ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_turns: BTreeMap<String, u32>,
     /// Number of context compactions observed on this worker.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub compactions: u64,
@@ -445,6 +449,8 @@ pub struct Worker {
     calls: AtomicU64,
     /// Set when `message_peer` succeeds in the running turn so turn-end suppresses the normal dispatcher wakeup.
     peer_handed_off: AtomicBool,
+    /// Set when a retroactive peer link adds `message_peer` so the next idle turn reconnects for a fresh `tools/list`.
+    tools_stale: AtomicBool,
     /// Serializes worktree removal against concurrent follow-up sends.
     worktree_lock: tokio::sync::RwLock<()>,
 }
@@ -462,6 +468,7 @@ impl Worker {
             cards: Mutex::new(BTreeMap::new()),
             calls,
             peer_handed_off: AtomicBool::new(false),
+            tools_stale: AtomicBool::new(false),
             worktree_lock: tokio::sync::RwLock::new(()),
         })
     }
@@ -1045,7 +1052,18 @@ impl Worker {
             .unwrap_or_else(|e| crate::tools::text(&format!("The tool failed: {e}"), true))
     }
 
-    /// Resolves a linked peer target by id or name, enforcing both the sender's allowlist and link symmetry.
+    /// Closes an idle process without disturbing active turns or background shells, waiting until it exits.
+    async fn evict_idle(&self) {
+        let tx = self.tx.lock().unwrap().clone();
+        if let Some(tx) = tx.filter(|t| !t.is_closed()) {
+            let (done, rx) = oneshot::channel();
+            if tx.send(Cmd::EvictIdleWait { done }).is_ok() {
+                let _ = rx.await;
+            }
+        }
+    }
+
+    /// Resolves a linked peer target by id or name, enforcing allowlist, archive state, and link symmetry.
     fn find_peer(&self, key: &str) -> Result<Arc<Worker>, String> {
         let key = key.trim();
         if key.is_empty() {
@@ -1077,11 +1095,15 @@ impl Worker {
         if target.is_thread() {
             return Err("side threads cannot receive peer messages.".into());
         }
-        if target.state() == "released" {
-            return Err(format!("{} is released to the user and cannot receive peer messages.", target.name()));
+        let target_rec = target.rec();
+        if pool.archive.worker(&target_rec) {
+            return Err(format!("{} is archived and cannot receive peer messages.", target_rec.name));
         }
-        if !target.rec().can_message.iter().any(|id| id == &self.id) {
-            return Err(format!("not allowed to message {} (link is not symmetric).", target.name()));
+        if target_rec.state == "released" {
+            return Err(format!("{} is released to the user and cannot receive peer messages.", target_rec.name));
+        }
+        if !target_rec.can_message.iter().any(|id| id == &self.id) {
+            return Err(format!("not allowed to message {} (link is not symmetric).", target_rec.name));
         }
         Ok(target)
     }
@@ -1104,14 +1126,24 @@ impl Worker {
         let pool = self.pool();
         let sender_name = self.name();
         let (target_name_before, target_id_before) = (target.name(), target.id.clone());
-        // Reserve the hop under peer_lock so concurrent calls cannot bypass max_peer_turns.
+        // Reserve the pair hop under peer_lock so concurrent calls cannot bypass max_peer_turns.
         let (hop, cap) = {
             let _guard = pool.peer_lock.lock().unwrap();
             let a_rec = self.rec();
             let b_rec = target.rec();
+            if pool.archive.worker(&b_rec) {
+                return text(&format!("{target_name_before} is archived and cannot receive peer messages."), true);
+            }
+            if !a_rec.can_message.iter().any(|id| id == &target_id_before)
+                || !b_rec.can_message.iter().any(|id| id == &self.id)
+            {
+                return text(&format!("not allowed to message {target_name_before} (link is not symmetric)."), true);
+            }
             let cap = peer_cap(&a_rec, &b_rec);
-            let used = a_rec.peer_turns.saturating_add(b_rec.peer_turns);
-            if a_rec.peer_turns >= cap || used >= cap {
+            let sent_ab = a_rec.peer_turns.get(&target_id_before).copied().unwrap_or(0);
+            let sent_ba = b_rec.peer_turns.get(&self.id).copied().unwrap_or(0);
+            let used = sent_ab.saturating_add(sent_ba);
+            if used >= cap {
                 let notice = format!(
                     "hit max_peer_turns ({used}/{cap}) messaging {target_name_before} ({target_id_before}) - escalating to seimei"
                 );
@@ -1127,7 +1159,10 @@ impl Worker {
                     true,
                 );
             }
-            self.edit(|r| r.peer_turns = r.peer_turns.saturating_add(1));
+            self.edit(|r| {
+                let count = r.peer_turns.entry(target_id_before.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+            });
             (used + 1, cap)
         };
         let header = format!(
@@ -1136,7 +1171,10 @@ impl Worker {
         );
         let body = format!("{header}\n\n{msg_text}");
         let delivered = if rotate {
-            pool.rotate(&target, body, None, crate::tools::MAX_RUNNING, false).await.map(|fresh| (fresh.name(), fresh.id.clone()))
+            // Peer rotate replaces an ended/asking peer 1-for-1; bypass MAX_RUNNING since workers cannot pass confirmed=true.
+            pool.rotate(&target, body, None, usize::MAX, true)
+                .await
+                .map(|fresh| (fresh.name(), fresh.id.clone()))
         } else {
             let asked = target.state() == "asking";
             let shown = format!("[from peer {sender_name} ({}), hop {hop}/{cap}]\n{msg_text}", self.id);
@@ -1191,7 +1229,7 @@ impl Worker {
             Err(e) => {
                 {
                     let _guard = pool.peer_lock.lock().unwrap();
-                    self.edit(|r| r.peer_turns = r.peer_turns.saturating_sub(1));
+                    self.edit(|r| dec_peer_turn(&mut r.peer_turns, &target_id_before));
                 }
                 pool.changed_workers();
                 text(&format!("Could not message peer {target_name_before}: {e}"), true)
@@ -1668,12 +1706,18 @@ impl Session {
                 self.close().await;
                 let _ = done.send(());
             }
-            Cmd::EvictIdle => {
-                if !self.turn && !ACTIVE.contains(&self.w.state().as_str()) && self.shells.is_empty() {
-                    self.idle = None;
-                    self.close().await;
-                }
+            Cmd::EvictIdle => self.evict_idle_if_unused().await,
+            Cmd::EvictIdleWait { done } => {
+                self.evict_idle_if_unused().await;
+                let _ = done.send(());
             }
+        }
+    }
+
+    async fn evict_idle_if_unused(&mut self) {
+        if !self.turn && !ACTIVE.contains(&self.w.state().as_str()) && self.shells.is_empty() {
+            self.idle = None;
+            self.close().await;
         }
     }
 
@@ -1720,12 +1764,16 @@ impl Session {
         // The user's style rides on every message, for the model only (its log has what the user saw).
         let styled = crate::style::with(&body, &crate::style::text(self.pool.state()));
         let was_turn = self.turn;
+        if !was_turn && self.shells.is_empty() && self.w.tools_stale.load(Ordering::SeqCst) {
+            self.close().await;
+        }
         self.write_prompt(&styled).await?;
+        // Always clear peer_handed_off on every incoming message so a mid-turn reply cannot suppress the final report.
+        self.w.peer_handed_off.store(false, Ordering::SeqCst);
         self.stopping = false;
         self.stop_due = None;
         self.grace = None;
         if !was_turn {
-            self.w.peer_handed_off.store(false, Ordering::SeqCst);
             self.last_text.clear();
             self.message.clear();
             if self.timeout_due.is_none() {
@@ -1746,6 +1794,7 @@ impl Session {
         }
         let started = self.w.rec().started;
         let h = crate::harness::connect(self.w.spec()?).await?;
+        self.w.tools_stale.store(false, Ordering::SeqCst);
         let r = self.w.rec();
         if !self.w.is_thread() {
             // Its plugins run under this process: their session token is good only from there.
@@ -2154,6 +2203,7 @@ impl Session {
             return;
         }
         if end.continuing {
+            self.w.peer_handed_off.store(false, Ordering::SeqCst);
             self.last_text.clear();
             self.message.clear();
             self.turn_text = false;
@@ -2182,19 +2232,21 @@ impl Session {
         }
         let text = if said.is_empty() { self.last_text.trim().to_string() } else { said };
         let state = self.w.state();
-        let handed_off = self.w.peer_handed_off.swap(false, Ordering::SeqCst);
+        let handed_off = self.w.peer_handed_off.load(Ordering::SeqCst);
         if (state == "asking" && !stopped) || (trivial && matches!(state.as_str(), "done" | "failed" | "stopped")) {
+            self.w.peer_handed_off.store(false, Ordering::SeqCst);
         } else if stopped {
+            self.w.peer_handed_off.store(false, Ordering::SeqCst);
             self.stopped();
         } else if !self.tasks.is_empty() && end.error.is_none() {
-            // Background subagents report back with a new turn; the report waits for that one.
+            // Background subagents report back with a new turn; keep peer_handed_off until the turn finalizes.
             let n = self.tasks.len();
             let doing = format!("Waiting for {n} subagent{}", if n > 1 { "s" } else { "" });
             self.w.set("running", |r| r.doing = json!({"text": doing}));
             self.turn = false;
             return;
         } else if !self.shells.is_empty() && end.error.is_none() {
-            // Its background commands still run: reporting now would drop their result.
+            // Its background commands still run: keep peer_handed_off until the turn finalizes.
             let n = self.shells.len();
             let doing = format!("Waiting for {n} background command{}", if n > 1 { "s" } else { "" });
             self.w.set("running", |r| r.doing = json!({"text": doing}));
@@ -2202,6 +2254,7 @@ impl Session {
             self.turn = false;
             return;
         } else if let Some(reason) = end.error {
+            self.w.peer_handed_off.store(false, Ordering::SeqCst);
             if end.result.is_none() {
                 let why = crate::harness::acp::stop_reason(&reason)
                     .map(String::from)
@@ -2214,12 +2267,13 @@ impl Session {
                 self.w.set("failed", |r| r.summary = first_line(&said, 160));
                 self.pool.report(&self.w, "failed", &(said + &unsent));
             }
-        } else if trivial && state == "running" {
+        } else if trivial && state == "running" && !handed_off {
             // Nothing said: most likely a replayed notification ahead of the user's message, so no report yet.
             self.grace = Some(Instant::now() + TRIVIAL_GRACE);
             self.turn = false;
             return;
         } else {
+            let handed_off = self.w.peer_handed_off.swap(false, Ordering::SeqCst);
             self.done(&text, handed_off);
         }
         if !self.maybe_cap_compact(&r.context_cap, stopped).await {
@@ -2330,7 +2384,10 @@ impl Session {
 
     /// Schedules idle disconnect: warm 5m LRU pool for done/asking Antigravity workers, 5s disconnect otherwise.
     fn schedule_idle(&mut self) {
-        if self.w.is_agy() && !self.w.is_thread() && matches!(self.w.state().as_str(), "done" | "asking") {
+        if self.w.tools_stale.load(Ordering::SeqCst) {
+            self.pool.warm_remove(&self.w.id);
+            self.idle = Some(Instant::now());
+        } else if self.w.is_agy() && !self.w.is_thread() && matches!(self.w.state().as_str(), "done" | "asking") {
             self.idle = Some(Instant::now() + WARM_IDLE_DISCONNECT);
             self.pool.warm_register(&self.w.id);
         } else {
@@ -2861,7 +2918,7 @@ impl Pool {
             out["can_message"] = json!(r.can_message);
             out["max_peer_turns"] = json!(r.max_peer_turns.unwrap_or(DEFAULT_MAX_PEER_TURNS));
         }
-        if r.peer_turns > 0 {
+        if !r.peer_turns.is_empty() {
             out["peer_turns"] = json!(r.peer_turns);
         }
         // What it works on now, from the board: the summon text is only its first task.
@@ -3295,10 +3352,19 @@ impl Pool {
                 Err(format!("{} is {} (stop it first)", prev.name(), st))
             }
         };
+        let check_archived = || {
+            if self.archive.worker(&prev.rec()) {
+                Err(format!("{} is archived", prev.name()))
+            } else {
+                Ok(())
+            }
+        };
         check_state(&prev.state())?;
+        check_archived()?;
         let _wt_lock = prev.worktree_lock.write().await;
         let state = prev.state();
         check_state(&state)?;
+        check_archived()?;
         if state == "asking" {
             prev.stop().await;
             self.events.add(json!({
@@ -3345,15 +3411,29 @@ impl Pool {
             can_message: vec![],
             max_peer_turns: rec.max_peer_turns,
         };
-        let inherited_peers =
-            (!rec.can_message.is_empty() || rec.peer_turns > 0).then(|| (prev.id.clone(), rec.can_message.clone(), rec.peer_turns));
+        let inherited_peers = (!rec.can_message.is_empty() || !rec.peer_turns.is_empty())
+            .then(|| (prev.id.clone(), rec.can_message.clone(), rec.peer_turns.clone()));
         let fresh = self.summon_inner(s, active_wt.clone(), inherited_peers).await?;
+        let cleared_peers = {
+            let _guard = self.peer_lock.lock().unwrap();
+            let had_peers = !prev.rec().can_message.is_empty() || !prev.rec().peer_turns.is_empty();
+            if had_peers {
+                prev.edit(|r| {
+                    r.can_message.clear();
+                    r.peer_turns.clear();
+                });
+            }
+            had_peers
+        };
         if let Some(wt) = active_wt {
             // Transfer worktree ownership to `fresh` so `remove_worktree(prev)` can never delete an active checkout.
             prev.edit(|r| {
                 r.worktree = None;
                 r.cwd = wt.repo;
             });
+        }
+        if cleared_peers {
+            self.changed_workers();
         }
         let _ = self.set_archived(prev, true);
         Ok(fresh)
@@ -3363,7 +3443,7 @@ impl Pool {
         &self,
         s: Summon,
         existing_wt: Option<Worktree>,
-        inherited_peers: Option<(String, Vec<String>, u32)>,
+        inherited_peers: Option<(String, Vec<String>, BTreeMap<String, u32>)>,
     ) -> Result<Arc<Worker>, String> {
         let name = slug(&s.name);
         if let Some(m) = s.mode.as_deref().filter(|m| !crate::permissions::within(m, &self.mode)) {
@@ -3491,14 +3571,18 @@ impl Pool {
                     if peer.is_thread() {
                         return Err(format!("cannot link side thread \"{key}\""));
                     }
-                    if peer.state() == "released" {
-                        return Err(format!("cannot link released shikigami \"{}\"", peer.name()));
+                    let peer_rec = peer.rec();
+                    if self.archive.worker(&peer_rec) {
+                        return Err(format!("cannot link archived shikigami \"{}\"", peer_rec.name));
+                    }
+                    if peer_rec.state == "released" {
+                        return Err(format!("cannot link released shikigami \"{}\"", peer_rec.name));
                     }
                     if !ids.contains(&peer.id) {
                         ids.push(peer.id.clone());
                     }
                 }
-                (None, ids, 0)
+                (None, ids, BTreeMap::new())
             }
         };
         let id = hex(&random_bytes(4));
@@ -3560,68 +3644,85 @@ impl Pool {
             Ok(w) => w,
             Err(e) => return undo(e).await,
         };
-        // Record symmetric reverse links (or rewire them on rotate) before spawning so peers stay linked immediately.
-        let mut linked_peers: Vec<Arc<Worker>> = vec![];
-        for peer_id in &peer_ids {
-            if let Some(peer) = self.get(peer_id) {
-                peer.edit(|r| match replacing_peer_id.as_deref() {
-                    Some(old_id) => {
-                        let mut next = vec![];
-                        for id in &r.can_message {
-                            let mapped = if id == old_id { &w.id } else { id };
-                            if !next.contains(mapped) {
-                                next.push(mapped.clone());
+        // Record symmetric reverse links (or rewire them on rotate) under peer_lock before spawning.
+        let (touched_peers, newly_linked_peers) = {
+            let _guard = self.peer_lock.lock().unwrap();
+            let mut touched = false;
+            let mut newly_linked: Vec<Arc<Worker>> = vec![];
+            for peer_id in &peer_ids {
+                if let Some(peer) = self.get(peer_id) {
+                    let was_empty = peer.edit(|r| {
+                        let empty = r.can_message.is_empty();
+                        match replacing_peer_id.as_deref() {
+                            Some(old_id) => {
+                                rewire_peer_list(&mut r.can_message, old_id, &w.id);
+                                rewire_peer_turns(&mut r.peer_turns, old_id, &w.id);
+                            }
+                            None => {
+                                if !r.can_message.contains(&w.id) {
+                                    r.can_message.push(w.id.clone());
+                                }
                             }
                         }
-                        if !next.contains(&w.id) {
-                            next.push(w.id.clone());
-                        }
-                        r.can_message = next;
+                        empty
+                    });
+                    touched = true;
+                    if was_empty && replacing_peer_id.is_none() {
+                        peer.tools_stale.store(true, Ordering::SeqCst);
+                        newly_linked.push(peer);
                     }
-                    None => {
-                        if !r.can_message.contains(&w.id) {
-                            r.can_message.push(w.id.clone());
-                        }
-                    }
-                });
-                linked_peers.push(peer);
+                }
             }
-        }
-        let unlink_peers = |peers: &[Arc<Worker>], new_id: &str| {
-            for peer in peers {
-                peer.edit(|r| match replacing_peer_id.as_deref() {
-                    Some(old_id) => {
-                        let mut next = vec![];
-                        for id in &r.can_message {
-                            let mapped = if id == new_id { old_id } else { id.as_str() };
-                            if !next.iter().any(|x: &String| x == mapped) {
-                                next.push(mapped.to_string());
-                            }
+            (touched, newly_linked)
+        };
+        let rollback_peers = |clear_new: bool| {
+            let _guard = self.peer_lock.lock().unwrap();
+            for peer_id in &peer_ids {
+                if let Some(peer) = self.get(peer_id) {
+                    peer.edit(|r| match replacing_peer_id.as_deref() {
+                        Some(old_id) => {
+                            rewire_peer_list(&mut r.can_message, &w.id, old_id);
+                            rewire_peer_turns(&mut r.peer_turns, &w.id, old_id);
                         }
-                        r.can_message = next;
-                    }
-                    None => r.can_message.retain(|id| id != new_id),
+                        None => {
+                            r.can_message.retain(|id| id != &w.id);
+                            r.peer_turns.remove(&w.id);
+                        }
+                    });
+                }
+            }
+            if clear_new {
+                w.edit(|r| {
+                    r.can_message.clear();
+                    r.peer_turns.clear();
                 });
             }
         };
-        if !linked_peers.is_empty() {
+        if touched_peers {
             self.changed_workers();
+        }
+        // Evict idle sessions on retroactively linked peers so their next turn re-fetches tools/list with message_peer.
+        for peer in &newly_linked_peers {
+            self.warm_remove(&peer.id);
+            if !ACTIVE.contains(&peer.state().as_str()) {
+                peer.evict_idle().await;
+            }
         }
         if !s.ephemeral
             && let Err(e) = self.file(&w, &board_title, s.project.as_deref(), s.link.as_deref())
         {
-            unlink_peers(&linked_peers, &w.id);
+            rollback_peers(false);
             self.workers.lock().unwrap().retain(|x| x.id != w.id);
             let _ = std::fs::remove_file(self.dir.join(format!("{}.jsonl", w.id)));
-            if !linked_peers.is_empty() {
+            if touched_peers {
                 self.changed_workers();
             }
             return undo(e).await;
         }
         self.summoned(&w, &task_prompt);
         if let Err(e) = w.send(&task_prompt, None, vec![]).await {
-            unlink_peers(&linked_peers, &w.id);
-            if !linked_peers.is_empty() {
+            rollback_peers(true);
+            if touched_peers {
                 self.changed_workers();
             }
             // Its card is in the chat already: it shows as failed, not as starting for good.
@@ -3961,8 +4062,35 @@ fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
-fn is_zero_u32(n: &u32) -> bool {
-    *n == 0
+fn dec_peer_turn(turns: &mut BTreeMap<String, u32>, peer_id: &str) {
+    if let Some(n) = turns.get_mut(peer_id) {
+        if *n <= 1 {
+            turns.remove(peer_id);
+        } else {
+            *n -= 1;
+        }
+    }
+}
+
+fn rewire_peer_list(list: &mut Vec<String>, old_id: &str, new_id: &str) {
+    let mut next = vec![];
+    for id in list.iter() {
+        let mapped = if id == old_id { new_id } else { id.as_str() };
+        if !next.iter().any(|x: &String| x == mapped) {
+            next.push(mapped.to_string());
+        }
+    }
+    if !next.iter().any(|x| x == new_id) {
+        next.push(new_id.to_string());
+    }
+    *list = next;
+}
+
+fn rewire_peer_turns(turns: &mut BTreeMap<String, u32>, old_id: &str, new_id: &str) {
+    if let Some(count) = turns.remove(old_id) {
+        let entry = turns.entry(new_id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
 }
 
 /// Effective peer hop cap between two linked workers: minimum of explicit caps, defaulting to 6 and capped at 20.
@@ -4722,9 +4850,13 @@ mod tests {
         assert!(asym["content"][0]["text"].as_str().unwrap().contains("not symmetric"), "{asym}");
         wb.edit(|r| r.can_message.push("wa".into()));
 
-        // Circuit breaker rejects at max_peer_turns and wakes dispatcher urgently even for quiet workers.
-        wa.edit(|r| r.peer_turns = 1);
-        wb.edit(|r| r.peer_turns = 1);
+        // Circuit breaker rejects at max_peer_turns per pair and wakes dispatcher urgently even for quiet workers.
+        wa.edit(|r| {
+            r.peer_turns.insert("wb".into(), 1);
+        });
+        wb.edit(|r| {
+            r.peer_turns.insert("wa".into(), 1);
+        });
         pool.batch.lock().unwrap().clear();
         let tripped = wa.call_async("message_peer", &json!({"worker": "gate", "text": "round 3"})).await;
         assert_eq!(tripped["isError"], true);
@@ -4735,6 +4867,64 @@ mod tests {
             outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_peer_turns"))),
             "expected urgent escalation wake: {outs:?}"
         );
+
+        // Per-pair isolation: exhausting wa<->wb must not exhaust wa<->wc.
+        wc.edit(|r| r.can_message.push("wa".into()));
+        wa.edit(|r| r.can_message.push("wc".into()));
+        let wa_to_c_used = wa.rec().peer_turns.get("wc").copied().unwrap_or(0)
+            + wc.rec().peer_turns.get("wa").copied().unwrap_or(0);
+        assert_eq!(wa_to_c_used, 0);
+        // Rewire helpers keep can_message and peer_turns maps consistent without duplicates.
+        wa.edit(|r| {
+            rewire_peer_list(&mut r.can_message, "wb", "wb2");
+            rewire_peer_turns(&mut r.peer_turns, "wb", "wb2");
+        });
+        assert!(wa.rec().can_message.contains(&"wb2".to_string()));
+        assert!(!wa.rec().can_message.contains(&"wb".to_string()));
+        assert_eq!(wa.rec().peer_turns.get("wb2").copied(), Some(1));
+        assert_eq!(wa.rec().peer_turns.get("wb").copied(), None);
+        wa.edit(|r| {
+            rewire_peer_list(&mut r.can_message, "wb2", "wb");
+            rewire_peer_turns(&mut r.peer_turns, "wb2", "wb");
+        });
+        wc.edit(|r| r.can_message.retain(|id| id != "wa"));
+        wa.edit(|r| r.can_message.retain(|id| id != "wc"));
+
+        // Archived peer is rejected by find_peer, summon_inner(can_message), and rotate.
+        pool.set_archived(&wb, true).unwrap();
+        let arch_peer = wa.call_async("message_peer", &json!({"worker": "wb", "text": "ping"})).await;
+        assert_eq!(arch_peer["isError"], true);
+        assert!(arch_peer["content"][0]["text"].as_str().unwrap().contains("archived"), "{arch_peer}");
+        let arch_rot = pool.rotate(&wb, "next".into(), None, 5, false).await.err().unwrap();
+        assert!(arch_rot.contains("archived"), "{arch_rot}");
+        let arch_summon = pool
+            .summon(Summon {
+                name: "linker".into(),
+                task: "hi".into(),
+                cwd: dir.display().to_string(),
+                model: "sonnet".into(),
+                effort: Some("low".into()),
+                context: "256k".into(),
+                subagents: String::new(),
+                project: None,
+                link: None,
+                tools: vec![],
+                mode: None,
+                harness: None,
+                worktree: None,
+                quiet: false,
+                ephemeral: true,
+                timeout_mins: None,
+                handoff_from: None,
+                role: None,
+                can_message: vec!["wb".into()],
+                max_peer_turns: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(arch_summon.contains("archived"), "{arch_summon}");
+        pool.set_archived(&wb, false).unwrap();
 
         // Peer handoff suppresses dispatcher wakeup and full done card; normal done still wakes.
         pool.batch.lock().unwrap().clear();
@@ -4750,6 +4940,36 @@ mod tests {
         pool.report(&wb, "done", "all done");
         let outs = flushed(&pool.batch.lock().unwrap());
         assert!(outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("finished: all done"))), "{outs:?}");
+
+        // Silent peer handoff bypasses TRIVIAL_GRACE and clears peer_handed_off only on finalization.
+        wa.set("running", |_| {});
+        wa.peer_handed_off.store(true, Ordering::SeqCst);
+        let mut sess = Session::new(wa.clone());
+        sess.turn = true;
+        sess.turn_text = false;
+        pool.batch.lock().unwrap().clear();
+        sess.finish(TurnEnd { result: Some("".into()), error: None, continuing: false, dropped: 0 }).await;
+        assert_eq!(wa.state(), "done");
+        assert!(sess.grace.is_none(), "silent handoff must bypass TRIVIAL_GRACE");
+        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+        let outs = flushed(&pool.batch.lock().unwrap());
+        assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "silent handoff must stay quiet: {outs:?}");
+
+        // end.continuing clears stale peer_handed_off so a following turn reports normally.
+        wa.set("running", |_| {});
+        wa.peer_handed_off.store(true, Ordering::SeqCst);
+        sess.finish(TurnEnd { result: None, error: None, continuing: true, dropped: 0 }).await;
+        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+
+        // Tasks/shells early return preserves peer_handed_off until the turn finalizes.
+        wa.set("running", |_| {});
+        wa.peer_handed_off.store(true, Ordering::SeqCst);
+        sess.tasks.insert("t1".into(), "bg".into());
+        sess.finish(TurnEnd { result: Some("".into()), error: None, continuing: false, dropped: 0 }).await;
+        assert!(wa.peer_handed_off.load(Ordering::SeqCst), "subagent wait must preserve peer_handed_off");
+        sess.tasks.clear();
+        sess.finish(TurnEnd { result: Some("done".into()), error: None, continuing: false, dropped: 0 }).await;
+        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

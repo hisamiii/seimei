@@ -277,6 +277,14 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     assert_eq!(wa.rec().can_message, vec![wb.id.clone()]);
     assert_eq!(wb.rec().can_message, vec![wa.id.clone()]);
 
+    // Retroactively linked builder sees message_peer on its next turn without manually stopping it.
+    wa.send("!tools shikigami", None, vec![]).await.unwrap();
+    assert!(until(20, || said(&wa2).len() == 2 && wa2.state() == "done").await, "{:?}", said(&wa));
+    let tools_a2: Value = serde_json::from_str(&said(&wa)[1]).unwrap();
+    let names_a2: Vec<&str> =
+        tools_a2["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names_a2.contains(&"message_peer"), "retroactively linked peer missing message_peer: {names_a2:?}");
+
     // Wait for startup batch flush, clear wakes, and send hop 1 from gate -> builder without waking the dispatcher.
     tokio::time::sleep(Duration::from_millis(3300)).await;
     wakes.lock().unwrap().clear();
@@ -290,7 +298,7 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     .await
     .unwrap();
     assert!(until(20, || said(&wb2).len() == 2 && wb2.state() == "done").await, "{:?}", said(&wb));
-    assert!(until(20, || said(&wa2).len() == 2).await, "{:?}", said(&wa));
+    assert!(until(20, || said(&wa2).len() == 3).await, "{:?}", said(&wa));
     let hop1_res: Value = serde_json::from_str(&said(&wb)[1]).unwrap();
     assert_ne!(hop1_res["isError"], true, "{hop1_res}");
     assert!(
@@ -340,10 +348,17 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     assert!(until(20, || g2.state() == "done").await, "{}", gate_r2.state());
     assert_eq!(gate_r2.rec().can_message, vec![wa.id.clone()]);
     assert_eq!(wa.rec().can_message, vec![gate_r2.id.clone()]);
+    assert!(wb.rec().can_message.is_empty(), "rotated prev must clear can_message");
+    assert!(wb.rec().peer_turns.is_empty(), "rotated prev must clear peer_turns");
     assert_eq!(gate_r2.rec().max_peer_turns, Some(2));
-    assert_eq!(gate_r2.rec().peer_turns, 1);
-    assert_eq!(wa.rec().peer_turns, 1);
+    assert_eq!(gate_r2.rec().peer_turns.get(&wa.id).copied(), Some(1));
+    assert_eq!(wa.rec().peer_turns.get(&gate_r2.id).copied(), Some(1));
     assert!(gate_r2.rec().task.contains("hop 2/2"), "{}", gate_r2.rec().task);
+
+    // Concurrent double-rotate on the already-rotated (archived) gate is rejected cleanly.
+    let double_rot = pool.rotate(&wb, "dup".into(), None, 5, true).await.err().unwrap();
+    assert!(double_rot.contains("archived"), "{double_rot}");
+    assert!(pool.find("gate-r3").is_none(), "double-rotate must not spawn gate-r3");
 
     // Hop 3 hits max_peer_turns (2/2), rejects, and escalates urgently to dispatcher.
     wakes.lock().unwrap().clear();
