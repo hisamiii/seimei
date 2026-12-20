@@ -125,6 +125,19 @@
        "gate"
       ],
       "description": "optional worker role: build (default) for implementation or investigation, or gate for a fresh read-only adversarial verification pass"
+     },
+     "can_message": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "optional list of existing shikigami names or ids this worker may message directly (bidirectional link; exposes mcp__shikigami__message_peer only when non-empty)"
+     },
+     "max_peer_turns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20,
+      "description": "optional cap on total peer-to-peer hops per linked pair before rejecting and escalating to you (default 6, hard cap 20)"
      }
     },
     "required": [
@@ -1165,6 +1178,32 @@
      "type": "object"
     },
     "name": "after_reboot"
+   },
+   {
+    "description": "Message a linked peer shikigami directly without waking seimei (only workers in your can_message allowlist). Set rotate=true to replace the peer with a fresh context carrying its handoff, board task and worktree. End your turn after handing off; seimei wakes only on final completion, ask, error or max_peer_turns.",
+    "inputSchema": {
+     "properties": {
+      "worker": {
+       "type": "string",
+       "description": "linked peer shikigami id or name"
+      },
+      "text": {
+       "type": "string",
+       "description": "message for the peer"
+      },
+      "rotate": {
+       "type": "boolean",
+       "default": false,
+       "description": "when true, rotate the peer into a fresh context round with handoff (requires it to be ended or asking)"
+      }
+     },
+     "required": [
+      "worker",
+      "text"
+     ],
+     "type": "object"
+    },
+    "name": "message_peer"
    }
   ]
  },

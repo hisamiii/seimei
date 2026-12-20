@@ -28,12 +28,12 @@ use crate::watches::{DEFAULT_HOURS, NewRule, TRIGGERS, WAKES, Watches, mins};
 use crate::workers::harness::transcript;
 use crate::workers::{ACTIVE, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, Worker};
 
-/// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot), and "session" (`seimei mcp`).
+/// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot, message_peer), and "session" (`seimei mcp`).
 pub(crate) static SERVER: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("../data/tools.json")).expect("tools.json"));
 
 /// More running shikigami than this need the user's OK.
-const MAX_RUNNING: usize = 5;
+pub(crate) const MAX_RUNNING: usize = 5;
 /// A peek's text, at most: it lands in the dispatcher's context and stays there until a compaction.
 const PEEK_MAX: usize = 4000;
 /// A full peek's last message, at most: a whole report, still bounded.
@@ -594,6 +594,17 @@ fn upper_first(s: &str) -> String {
     it.next().map(|c| c.to_uppercase().chain(it).collect()).unwrap_or_default()
 }
 
+/// The shikigami MCP server spec for one worker: `message_peer` is listed only when the worker has allowed peers.
+pub fn shikigami_spec(has_peers: bool) -> Value {
+    let mut spec = SERVER["shikigami"].clone();
+    if !has_peers
+        && let Some(tools) = spec["tools"].as_array_mut()
+    {
+        tools.retain(|t| t["name"] != "message_peer");
+    }
+    spec
+}
+
 /// The summon tool as listed: tools.json's with the plan's models and contexts, plus a tools option when plugins can be granted and a harness option when config has ACP agents.
 pub fn summon_spec(groups: &[String], agents: &[String]) -> Value {
     let map: std::collections::BTreeMap<String, crate::workers::Agent> =
@@ -936,6 +947,27 @@ impl Tools {
             }
         };
         let tools = (a["tools"].as_array().into_iter().flatten()).map(as_text).collect();
+        let can_message: Vec<String> = match a.get("can_message") {
+            None | Some(Value::Null) => vec![],
+            Some(Value::Array(items)) => items.iter().map(as_text).filter(|s| !s.trim().is_empty()).collect(),
+            Some(_) => return text("Could not summon: can_message must be a list of worker names or ids.", true),
+        };
+        let max_peer_turns = match a.get("max_peer_turns") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let parsed = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+                let cap = crate::workers::HARD_MAX_PEER_TURNS;
+                match parsed.and_then(|n| u32::try_from(n).ok()).filter(|&n| (1..=cap).contains(&n)) {
+                    Some(n) => Some(n),
+                    None => {
+                        return text(
+                            &format!("Could not summon: max_peer_turns must be an integer between 1 and {cap}."),
+                            true,
+                        );
+                    }
+                }
+            }
+        };
         let context =
             opt("context").unwrap_or_else(|| crate::plan::get().contexts().last().copied().unwrap_or("256k").into());
         let task_brief = arg(a, "task");
@@ -959,6 +991,8 @@ impl Tools {
             timeout_mins,
             handoff_from: opt("handoff_from"),
             role: opt("role"),
+            can_message,
+            max_peer_turns,
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -987,6 +1021,15 @@ impl Tools {
         }
         if let Some(mins) = r.timeout_mins {
             said += &format!(" Timeout {mins} min.");
+        }
+        if !r.can_message.is_empty() {
+            let cap = r.max_peer_turns.unwrap_or(crate::workers::DEFAULT_MAX_PEER_TURNS);
+            let peers: Vec<String> = r
+                .can_message
+                .iter()
+                .map(|id| self.pool.get(id).map_or_else(|| id.clone(), |p| format!("{} ({id})", p.name())))
+                .collect();
+            said += &format!(" Linked peers: {} (max {cap} hops).", peers.join(", "));
         }
         if let Some(t) = &r.worktree {
             said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);
@@ -1952,5 +1995,29 @@ mod tests {
             freshness_notice("w", "id1", false, 100_000, 3)
                 .is_some_and(|m| m.contains("3 compactions") && m.contains("rotate=true"))
         );
+    }
+
+    #[test]
+    fn shikigami_spec_gates_message_peer_and_summon_lists_peer_fields() {
+        let without = shikigami_spec(false);
+        let names_without: Vec<&str> = without["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names_without.contains(&"message_peer"), "{names_without:?}");
+        assert!(names_without.contains(&"ask"), "{names_without:?}");
+
+        let with = shikigami_spec(true);
+        let mp = with["tools"].as_array().unwrap().iter().find(|t| t["name"] == "message_peer").unwrap();
+        assert_eq!(mp["inputSchema"]["required"], json!(["worker", "text"]));
+        assert_eq!(mp["inputSchema"]["properties"]["rotate"]["type"], "boolean");
+
+        let spec = summon_spec(&[], &[]);
+        let props = &spec["inputSchema"]["properties"];
+        assert_eq!(props["can_message"]["type"], "array");
+        assert_eq!(props["max_peer_turns"]["minimum"], 1);
+        assert_eq!(props["max_peer_turns"]["maximum"], crate::workers::HARD_MAX_PEER_TURNS);
     }
 }

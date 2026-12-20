@@ -224,6 +224,8 @@ def turn(sid: str, text: str, req_id: int) -> str:
     elif cmd == "!call":
         server, tool, args = rest.split(" ", 2)
         say(sid, json.dumps(mcp_call(sid, server, "tools/call", {"name": tool, "arguments": json.loads(args)})))
+    elif cmd == "!tools":
+        say(sid, json.dumps(mcp_call(sid, rest.strip(), "tools/list", {})))
     elif cmd == "!early":
         say(sid, json.dumps(sessions[sid].get("early")))
     elif cmd == "!fs":

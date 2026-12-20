@@ -47,6 +47,8 @@ async fn run(state: PathBuf, work: PathBuf) {
         timeout_mins: None,
         handoff_from: None,
         role: None,
+        can_message: vec![],
+        max_peer_turns: None,
     };
     let w = app.pool.summon(s).await.unwrap();
     let log = state.join(format!("workers/{}.jsonl", w.id));
