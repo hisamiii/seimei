@@ -140,7 +140,9 @@ pub struct Host {
 const MCP_KEYS: [&str; 6] = ["type", "command", "args", "env", "url", "headers"];
 
 /// Runs a shikigami's own tool for it: (worker id, tool, args) to the tool's result, None for no such worker.
-pub type OwnTools = Box<dyn Fn(&str, &str, &Value) -> Option<Value> + Send + Sync>;
+pub type OwnTools = Box<dyn Fn(&str, &str, &Value) -> Fut<'static, Option<Value>> + Send + Sync>;
+/// Builds the shikigami MCP server spec for one worker id (filtering worker-only tools like message_peer).
+pub type OwnSpec = Box<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 /// show_image and send_file for one of the user's own sessions: (the caller's pid, tool, args) to the tool's result.
 pub type ShareTools = Box<dyn Fn(u32, &str, &Value) -> Value + Send + Sync>;
 /// The dispatcher's own MCP server: one JSON-RPC message to its response, None for a notification or when seimei is shutting down.
@@ -182,6 +184,8 @@ pub struct Plugins {
     http_seq: AtomicU64,
     /// The shikigami's own tools, for a session that reaches them through the socket; set by the worker pool.
     pub own: OnceLock<OwnTools>,
+    /// Per-worker shikigami MCP spec builder; set by the worker pool.
+    pub own_spec: OnceLock<OwnSpec>,
     /// The dispatcher's own tools, for a harness that cannot serve them in-process; set by the server.
     pub seimei: OnceLock<SeimeiTools>,
     /// `seimei mcp` in the user's own sessions; set by the worker pool.
@@ -283,6 +287,7 @@ impl Plugins {
             http_inflight: Mutex::default(),
             http_seq: AtomicU64::new(0),
             own: OnceLock::new(),
+            own_spec: OnceLock::new(),
             seimei: OnceLock::new(),
             share: OnceLock::new(),
         };
@@ -606,6 +611,24 @@ impl Plugins {
         ])
     }
 
+    /// Serves one JSON-RPC message for a shikigami's own MCP server using its per-worker tool list.
+    async fn serve_shikigami(&self, worker: &str, msg: Value) -> Option<Value> {
+        let spec = self
+            .own_spec
+            .get()
+            .and_then(|f| f(worker))
+            .unwrap_or_else(|| crate::tools::shikigami_spec(false));
+        let worker = worker.to_string();
+        crate::tools::serve(&spec, msg, move |tool, args| async move {
+            let fut = self.own.get().map(|f| f(&worker, &tool, &args));
+            match fut {
+                Some(fut) => fut.await.unwrap_or_else(|| crate::tools::text("this session has no shikigami tools", true)),
+                None => crate::tools::text("this session has no shikigami tools", true),
+            }
+        })
+        .await
+    }
+
     /// Handle one Streamable HTTP MCP JSON-RPC message in-process, authenticated by the session's bearer token.
     /// Returns Ok(Some(reply)) for requests, Ok(None) for notifications, or Err(McpError) on auth/plugin failure.
     pub async fn handle_http_mcp(
@@ -651,16 +674,7 @@ impl Plugins {
             }
             if plugin_owned == "shikigami" {
                 let worker = grant.worker?;
-                let spec = &crate::tools::SERVER["shikigami"];
-                let me2 = me.clone();
-                return crate::tools::serve(spec, msg, move |tool, args| async move {
-                    let run = move || me2.own.get()?(&worker, &tool, &args);
-                    match tokio::task::spawn_blocking(run).await.ok().flatten() {
-                        Some(r) => r,
-                        None => crate::tools::text("this session has no shikigami tools", true),
-                    }
-                })
-                .await;
+                return me.serve_shikigami(&worker, msg).await;
             }
             let spec = me.specs.get(&plugin_owned)?;
             let session =
@@ -828,17 +842,30 @@ impl Plugins {
                     (None, _) => json!({"error": "unknown session"}),
                     (Some(g), _) if !mine(&g) => json!({"error": "not this session's process"}),
                     (Some(g), Some("mcp")) => {
-                        // The dispatcher's own tools: only its token carries them.
-                        let tools =
-                            me.seimei.get().filter(|_| g.worker.is_none() && g.plugins.iter().any(|p| p == "seimei"));
-                        let Some(tools) = tools else {
-                            let _ = wr.write_all(b"{\"error\": \"this session has no seimei tools\"}\n").await;
-                            return;
-                        };
-                        // The call went away (cancelled, or its session ended): drop it, cards and all.
-                        tokio::select! {
-                            r = tools(req["message"].clone()) => json!({"result": r}),
-                            _ = rd.read_u8() => return,
+                        // Each own server's token only reaches its own tools: dispatcher -> seimei, worker -> shikigami.
+                        if req["plugin"].as_str() == Some("shikigami") {
+                            let Some(worker) =
+                                g.worker.as_deref().filter(|_| g.plugins.iter().any(|p| p == "shikigami"))
+                            else {
+                                let _ = wr.write_all(b"{\"error\": \"this session has no shikigami tools\"}\n").await;
+                                return;
+                            };
+                            tokio::select! {
+                                r = me.serve_shikigami(worker, req["message"].clone()) => json!({"result": r}),
+                                _ = rd.read_u8() => return,
+                            }
+                        } else {
+                            let tools =
+                                me.seimei.get().filter(|_| g.worker.is_none() && g.plugins.iter().any(|p| p == "seimei"));
+                            let Some(tools) = tools else {
+                                let _ = wr.write_all(b"{\"error\": \"this session has no seimei tools\"}\n").await;
+                                return;
+                            };
+                            // The call went away (cancelled, or its session ended): drop it, cards and all.
+                            tokio::select! {
+                                r = tools(req["message"].clone()) => json!({"result": r}),
+                                _ = rd.read_u8() => return,
+                            }
                         }
                     }
                     (Some(g), Some("call")) => {
@@ -847,13 +874,17 @@ impl Plugins {
                             json!({"error": format!("this session has no {plugin} tools")})
                         } else if plugin == "shikigami" {
                             // Its own tools, as the in-process server runs them: only a shikigami has them.
-                            let (tool, args) = (req["tool"].as_str().unwrap_or("").to_string(), req["args"].clone());
-                            let me2 = me.clone();
-                            let run = move || {
-                                let w = g.worker.as_deref()?;
-                                me2.own.get()?(w, &tool, &args)
+                            let Some(w) = g.worker.as_deref() else {
+                                let _ = wr.write_all(b"{\"error\": \"this session has no shikigami tools\"}\n").await;
+                                return;
                             };
-                            match tokio::task::spawn_blocking(run).await.ok().flatten() {
+                            let (tool, args) = (req["tool"].as_str().unwrap_or(""), &req["args"]);
+                            let fut = me.own.get().map(|f| f(w, tool, args));
+                            let got = match fut {
+                                Some(fut) => fut.await,
+                                None => None,
+                            };
+                            match got {
                                 Some(r) => json!({"result": r}),
                                 None => json!({"error": "this session has no shikigami tools"}),
                             }
@@ -1101,7 +1132,7 @@ impl Remote {
 /// A hosted one forwards each call to seimei; the others run their tools in this process.
 pub async fn serve_stdio(name: &str, builtins: &[Factory]) -> Result<(), String> {
     let var = |k: &str| std::env::var(k).unwrap_or_default();
-    if name == "seimei" {
+    if matches!(name, "seimei" | "shikigami") {
         return forward_stdio(Remote {
             plugin: name.into(),
             socket: var("SEIMEI_SOCKET"),
@@ -1112,8 +1143,6 @@ pub async fn serve_stdio(name: &str, builtins: &[Factory]) -> Result<(), String>
     }
     let factory = builtins.iter().find(|f| f.name == name);
     let mut spec = match (name, factory) {
-        // The shikigami's own tools, for an ACP agent (the default harness has them in-process).
-        ("shikigami", _) => crate::tools::SERVER["shikigami"].clone(),
         // seimei's own sessions have these tools already: there it lists none.
         ("session", _) if !var("SEIMEI_SESSION").is_empty() => {
             json!({"initialize": crate::tools::SERVER["session"]["initialize"], "tools": []})
@@ -1207,7 +1236,7 @@ async fn forward_stdio(remote: Remote) -> Result<(), String> {
         let (remote, out, done, key) = (remote.clone(), out.clone(), running.clone(), id.to_string());
         let mut calls = running.lock().unwrap();
         let task = tokio::spawn(async move {
-            let req = json!({"token": remote.token, "op": "mcp", "message": msg});
+            let req = json!({"token": remote.token, "op": "mcp", "plugin": remote.plugin, "message": msg});
             let reply = remote.request(req).await.unwrap_or_default();
             let r = match reply.get("result") {
                 Some(Value::Null) | None => {

@@ -94,6 +94,8 @@ async fn acp_own_tools() {
             timeout_mins: None,
             handoff_from: None,
             role: None,
+            can_message: vec![],
+            max_peer_turns: None,
         })
         .await
         .unwrap();
@@ -171,5 +173,211 @@ async fn acp_own_tools() {
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"error": "not this session's process"}));
     assert_eq!(w.rec().question, None, "the outside call asked nothing");
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
+    let base = std::env::temp_dir().join(format!("seimei-acpp-{}", seimei_core::util::uuid4()));
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+    let approvals = Arc::new(Approvals::new(events.clone()));
+    let plugins =
+        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
+    let parts = Parts {
+        events: events.clone(),
+        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
+        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
+        approvals: approvals.clone(),
+        audit: Arc::new(Audit::new(&state)),
+        terminal: String::new(),
+        plugins,
+    };
+    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
+    let wakes: Arc<Mutex<Vec<String>>> = Arc::default();
+    let notes: Arc<Mutex<Vec<String>>> = Arc::default();
+    struct Spy {
+        wakes: Arc<Mutex<Vec<String>>>,
+        notes: Arc<Mutex<Vec<String>>>,
+    }
+    impl seimei_core::workers::Listener for Spy {
+        fn wake(&self, text: &str) {
+            self.wakes.lock().unwrap().push(text.to_string());
+        }
+        fn note(&self, text: &str, _key: Option<&str>) {
+            self.notes.lock().unwrap().push(text.to_string());
+        }
+        fn rate_limit(&self, _info: &Value, _harness: &str, _who: &str, _session: &str) {}
+        fn session_id(&self) -> Option<String> {
+            None
+        }
+    }
+    let _ = pool.dispatcher.set(Arc::new(Spy { wakes: wakes.clone(), notes: notes.clone() }));
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let agent = Agent {
+        command: root.join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
+    tokio::spawn(pool.plugins.clone().listen(approvals.clone()));
+    let socket = state.join("plugins.sock");
+    let s2 = socket.clone();
+    assert!(until(5, || s2.exists()).await);
+
+    let make = |name: &str, task: &str, can_message: Vec<String>, max_peer_turns: Option<u32>| Summon {
+        name: name.into(),
+        task: task.into(),
+        cwd: work.display().to_string(),
+        model: String::new(),
+        effort: None,
+        context: "256k".into(),
+        subagents: String::new(),
+        project: None,
+        link: None,
+        tools: vec![],
+        mode: None,
+        harness: Some("acp:fake".into()),
+        worktree: None,
+        quiet: false,
+        ephemeral: false,
+        timeout_mins: None,
+        handoff_from: None,
+        role: None,
+        can_message,
+        max_peer_turns,
+    };
+
+    // Unlinked worker does not see message_peer in tools/list over stdio MCP.
+    let wa = pool.summon(make("builder", "!tools shikigami", vec![], None)).await.unwrap();
+    let wa2 = wa.clone();
+    assert!(until(20, || said(&wa2).len() == 1 && wa2.state() == "done").await, "{:?}", said(&wa));
+    let tools_a: Value = serde_json::from_str(&said(&wa)[0]).unwrap();
+    let names_a: Vec<&str> =
+        tools_a["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names_a.contains(&"message_peer"), "{names_a:?}");
+
+    // Summoning gate linked to builder creates a symmetric link and exposes message_peer.
+    let wb = pool.summon(make("gate", "!tools shikigami", vec!["builder".into()], Some(2))).await.unwrap();
+    let wb2 = wb.clone();
+    assert!(until(20, || said(&wb2).len() == 1 && wb2.state() == "done").await, "{:?}", said(&wb));
+    let tools_b: Value = serde_json::from_str(&said(&wb)[0]).unwrap();
+    let names_b: Vec<&str> =
+        tools_b["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names_b.contains(&"message_peer"), "{names_b:?}");
+    assert_eq!(wa.rec().can_message, vec![wb.id.clone()]);
+    assert_eq!(wb.rec().can_message, vec![wa.id.clone()]);
+
+    // Retroactively linked builder sees message_peer on its next turn without manually stopping it.
+    wa.send("!tools shikigami", None, vec![]).await.unwrap();
+    assert!(until(20, || said(&wa2).len() == 2 && wa2.state() == "done").await, "{:?}", said(&wa));
+    let tools_a2: Value = serde_json::from_str(&said(&wa)[1]).unwrap();
+    let names_a2: Vec<&str> =
+        tools_a2["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names_a2.contains(&"message_peer"), "retroactively linked peer missing message_peer: {names_a2:?}");
+
+    // Wait for startup batch flush, clear wakes, and send hop 1 from gate -> builder without waking the dispatcher.
+    tokio::time::sleep(Duration::from_millis(3300)).await;
+    wakes.lock().unwrap().clear();
+    notes.lock().unwrap().clear();
+    let ev_start = events.after(0).len();
+    wb.send(
+        "!call shikigami message_peer {\"worker\": \"builder\", \"text\": \"!wait\"}",
+        None,
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(until(20, || said(&wb2).len() == 2 && wb2.state() == "done").await, "{:?}", said(&wb));
+    assert!(until(20, || said(&wa2).len() == 3).await, "{:?}", said(&wa));
+    let hop1_res: Value = serde_json::from_str(&said(&wb)[1]).unwrap();
+    assert_ne!(hop1_res["isError"], true, "{hop1_res}");
+    assert!(
+        wa.log.after(0).iter().any(|e| {
+            e["type"] == "user"
+                && e["from_worker"] == wb.id
+                && e["peer_hop"] == 1
+                && e["peer_cap"] == 2
+                && e["text"].as_str().is_some_and(|t| t.contains("[from peer gate ("))
+        }),
+        "receiver log missing peer metadata: {:?}",
+        wa.log.after(0)
+    );
+    // Wait past batch flush window (default 3s) while builder is still busy and verify gate's handoff did NOT wake dispatcher.
+    tokio::time::sleep(Duration::from_millis(3300)).await;
+    let handoff_events = &events.after(0)[ev_start..];
+    assert!(
+        !handoff_events.iter().any(|e| e["type"] == "worker" && e["worker"] == wb.id && e["event"] == "done"),
+        "intermediate peer handoff should not emit worker/done card: {handoff_events:?}"
+    );
+    assert!(
+        notes.lock().unwrap().iter().any(|n| n.contains("handed off to peer")),
+        "expected passive handoff note: {:?}",
+        notes.lock().unwrap()
+    );
+    assert!(
+        wakes.lock().unwrap().is_empty(),
+        "intermediate peer handoff must not wake dispatcher: {:?}",
+        wakes.lock().unwrap()
+    );
+
+    // Stop builder's !wait turn before sending hop 2 (acp.py waits 30s before reading the next prompt).
+    wa.stop().await;
+    assert!(until(10, || wa2.state() == "stopped").await, "{}", wa.state());
+
+    // Hop 2 from builder -> gate with rotate=true creates gate-r2 carrying link and turn counter.
+    wa.send(
+        "!call shikigami message_peer {\"worker\": \"gate\", \"text\": \"round 2 check\", \"rotate\": true}",
+        None,
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(until(20, || said(&wa2).iter().any(|s| s.contains("gate-r2")) && wa2.state() == "done").await, "{:?}", said(&wa));
+    let gate_r2 = pool.find("gate-r2").expect("rotated gate-r2 should exist");
+    let g2 = gate_r2.clone();
+    assert!(until(20, || g2.state() == "done").await, "{}", gate_r2.state());
+    assert_eq!(gate_r2.rec().can_message, vec![wa.id.clone()]);
+    assert_eq!(wa.rec().can_message, vec![gate_r2.id.clone()]);
+    assert!(wb.rec().can_message.is_empty(), "rotated prev must clear can_message");
+    assert!(wb.rec().peer_turns.is_empty(), "rotated prev must clear peer_turns");
+    assert_eq!(gate_r2.rec().max_peer_turns, Some(2));
+    assert_eq!(gate_r2.rec().peer_turns.get(&wa.id).copied(), Some(1));
+    assert_eq!(wa.rec().peer_turns.get(&gate_r2.id).copied(), Some(1));
+    assert!(gate_r2.rec().task.contains("hop 2/2"), "{}", gate_r2.rec().task);
+
+    // Concurrent double-rotate on the already-rotated (archived) gate is rejected cleanly.
+    let double_rot = pool.rotate(&wb, "dup".into(), None, 5, true).await.err().unwrap();
+    assert!(double_rot.contains("archived"), "{double_rot}");
+    assert!(pool.find("gate-r3").is_none(), "double-rotate must not spawn gate-r3");
+
+    // Hop 3 hits max_peer_turns (2/2), rejects, and escalates urgently to dispatcher.
+    wakes.lock().unwrap().clear();
+    gate_r2
+        .send("!call shikigami message_peer {\"worker\": \"builder\", \"text\": \"loop again\"}", None, vec![])
+        .await
+        .unwrap();
+    assert!(until(20, || !said(&g2).is_empty() && g2.state() == "done").await, "{:?}", said(&gate_r2));
+    let last_reply = said(&gate_r2).last().unwrap().clone();
+    let hop3_res: Value = serde_json::from_str(&last_reply).unwrap();
+    assert_eq!(hop3_res["isError"], true, "{hop3_res}");
+    assert!(hop3_res["content"][0]["text"].as_str().unwrap().contains("limit reached (2/2"), "{hop3_res}");
+    let wakes2 = wakes.clone();
+    assert!(
+        until(10, || wakes2.lock().unwrap().iter().any(|w| w.contains("max_peer_turns"))).await,
+        "expected dispatcher escalation wake, got: {:?}",
+        wakes.lock().unwrap()
+    );
+
+    pool.close_all().await;
     let _ = std::fs::remove_dir_all(&base);
 }

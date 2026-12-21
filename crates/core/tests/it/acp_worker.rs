@@ -104,6 +104,8 @@ async fn acp_shikigami() {
         timeout_mins: None,
         handoff_from: None,
         role: None,
+        can_message: vec![],
+        max_peer_turns: None,
     };
     let e = pool.summon(summon("acp:nope")).await.err().unwrap();
     assert!(e.contains("acp:fake"), "{e}");
@@ -478,6 +480,8 @@ async fn acp_multiplexed_shikigami() {
         timeout_mins: None,
         handoff_from: None,
         role: None,
+        can_message: vec![],
+        max_peer_turns: None,
     };
 
     // 1. Two concurrent shikigami in one folder share one OS process.
