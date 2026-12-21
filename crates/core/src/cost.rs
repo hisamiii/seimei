@@ -21,9 +21,11 @@ pub use crate::workers::harness::{PRICES, PRICES_CHECKED};
 use crate::workers::harness::{FAST, LONG};
 
 /// Published API prices (USD per million tokens: input, 5m write, 1h write, cache read, output) for non-default harnesses.
-pub const EXTRA_PRICES_CHECKED: &str = "2026-11-29";
-pub const EXTRA_PRICES: [(&str, [f64; 5]); 31] = [
+pub const EXTRA_PRICES_CHECKED: &str = "2026-12-20";
+pub const EXTRA_PRICES: [(&str, [f64; 5]); 33] = [
     ("gemini-4-neon", [2.0, 2.0, 2.0, 0.2, 12.0]),
+    ("gemini-4-helium", [1.5, 1.5, 1.5, 0.075, 7.5]),
+    ("gemini-helium", [1.5, 1.5, 1.5, 0.075, 7.5]),
     ("gemini-4-hydrogen", [0.5, 0.5, 0.5, 0.05, 3.0]),
     ("gemini-4-pro", [2.0, 2.0, 2.0, 0.2, 12.0]),
     ("gemini-4-flash", [0.3, 0.3, 0.3, 0.03, 2.5]),
@@ -1297,6 +1299,19 @@ mod tests {
         // Saved: ($2 - $0.20) * 2M = $3.60.
         let saved = cache_saved_usd("gemini-4-neon-high", &tok);
         assert!((saved - 3.6).abs() < 1e-6, "got {saved}");
+
+        // Gemini Helium: $1.50 in, $0.075 cache read, $7.50 out -> $1.50 + $0.15 + $3.75 = $5.40.
+        let helium_row = [1.5, 1.5, 1.5, 0.075, 7.5];
+        for model in ["gemini-helium-high", "gemini-helium-medium"] {
+            assert_eq!(price_for(model), Some(("gemini-helium", helium_row)));
+            let (usd, key) = cost(model, &tok);
+            assert_eq!(key, Some("gemini-helium"));
+            assert!((usd - 5.4).abs() < 1e-6, "got {usd}");
+            // Saved: ($1.50 - $0.075) * 2M = $2.85.
+            let saved = cache_saved_usd(model, &tok);
+            assert!((saved - 2.85).abs() < 1e-6, "got {saved}");
+        }
+        assert_eq!(price_for("gemini-4-helium"), Some(("gemini-4-helium", helium_row)));
 
         // Codex GPT-5.3: $1.75 in, $0.175 cache read, $14 out -> $1.75 + $0.35 + $7 = $9.10.
         let (usd, key) = cost("gpt-5.3-codex", &tok);

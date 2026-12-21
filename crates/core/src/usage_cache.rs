@@ -18,7 +18,7 @@ use crate::cost::{
 };
 use crate::util::{has_bytes, now, parse_rfc3339, write_json_compact};
 
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 pub(crate) const RETAIN_RAW: f64 = 86400.0;
 pub(crate) const RETAIN_BUCKETS: f64 = 14.0 * 86400.0;
 pub(crate) const BUCKET_SECS: i64 = 3600;
