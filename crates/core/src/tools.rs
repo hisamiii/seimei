@@ -690,6 +690,11 @@ fn summon_spec_with(
         };
         props["harness"] = json!({"type": "string", "enum": harness, "description": desc});
     }
+    if agents.values().any(|a| a.account_command.is_some()) {
+        props["account"] = json!({"type": "string",
+            "description": "login account for an agent whose config sets account_command: auto (the least-used \
+                           pool account) or an enrolled account name; default auto"});
+    }
     if drop_effort_context && let Some(req) = t["inputSchema"]["required"].as_array_mut() {
         req.retain(|v| v != "effort" && v != "context");
     }
@@ -985,6 +990,7 @@ impl Tools {
             tools,
             mode: opt("mode"),
             harness: opt("harness"),
+            account: opt("account"),
             worktree: opt("worktree"),
             quiet: flag(&a["quiet"]),
             ephemeral: flag(&a["ephemeral"]),

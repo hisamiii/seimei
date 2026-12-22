@@ -1347,6 +1347,7 @@ impl Dispatcher {
             session,
             fresh,
             agent,
+            account: None,
             acp: self.tools.pool.acp.clone(),
             mcp_servers: plugins.servers("seimei", None, None),
             mcp_stdio_servers: plugins.stdio_servers("seimei", None, None),

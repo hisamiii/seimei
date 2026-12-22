@@ -447,6 +447,7 @@ async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf
     assert!(evs.iter().any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap().contains("dispatcher ready")));
 
     let summon = |name: &str, cwd: &Path| seimei_core::workers::Summon {
+        account: None,
         name: name.into(),
         task: "!pwd".into(),
         cwd: cwd.display().to_string(),

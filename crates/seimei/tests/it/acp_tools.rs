@@ -76,6 +76,7 @@ async fn acp_own_tools() {
     let task = "!call shikigami ask {\"question\": \"Blue or green?\"}";
     let w = pool
         .summon(Summon {
+            account: None,
             name: "asker".into(),
             task: task.into(),
             cwd: work.display().to_string(),
@@ -235,6 +236,7 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     assert!(until(5, || s2.exists()).await);
 
     let make = |name: &str, task: &str, can_message: Vec<String>, max_peer_turns: Option<u32>| Summon {
+        account: None,
         name: name.into(),
         task: task.into(),
         cwd: work.display().to_string(),

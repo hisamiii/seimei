@@ -165,6 +165,9 @@ pub struct Agent {
     pub model: Option<String>,
     /// Selectable model ids for summon and tune on this agent.
     pub models: Vec<String>,
+    /// A helper that names the login account a new process runs as (config key account_command):
+    /// run as `<cmd> env --account <auto|name> --json`, it answers the env to inject and the vars to drop.
+    pub account_command: Option<String>,
 }
 
 /// The [agents] table: each entry with a command.
@@ -181,9 +184,19 @@ pub fn agents_from(cfg: Option<&toml::Table>) -> BTreeMap<String, Agent> {
         let protocol = a.get("protocol").and_then(|p| p.as_str()).unwrap_or("acp").to_string();
         let model = a.get("model").and_then(|m| m.as_str()).filter(|m| !m.is_empty()).map(String::from);
         let models = strs(a.get("models"));
+        let account_command =
+            a.get("account_command").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(expand);
         out.insert(
             name.clone(),
-            Agent { command: expand(command), args: strs(a.get("args")), env, protocol, model, models },
+            Agent {
+                command: expand(command),
+                args: strs(a.get("args")),
+                env,
+                protocol,
+                model,
+                models,
+                account_command,
+            },
         );
     }
     out
@@ -371,6 +384,10 @@ pub struct Record {
     pub compactions: u64,
     /// "acp:<agent>"; None for the default harness.
     pub harness: Option<String>,
+    /// The login account pick for an agent with account_command: "auto" or a name; None leaves it to the helper's default.
+    /// Once a session connected, the account it resolved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// The plugin groups summon granted.
     pub tools: Vec<String>,
     pub tunes: Vec<Tune>,
@@ -746,6 +763,7 @@ impl Worker {
             session: r.session_id,
             fresh: !r.started,
             agent,
+            account: r.account.clone(),
             acp: pool.acp.clone(),
             mcp_servers,
             mcp_stdio_servers,
@@ -1796,6 +1814,13 @@ impl Session {
         let h = crate::harness::connect(self.w.spec()?).await?;
         self.w.tools_stale.store(false, Ordering::SeqCst);
         let r = self.w.rec();
+        // The account a pool helper picked stays on the record, so a reconnect resumes on the same login instead of picking a different one.
+        if let Some(account) = h.account()
+            && r.account.as_deref() != Some(account.as_str())
+        {
+            self.w.edit(|r| r.account = Some(account));
+            self.pool.changed();
+        }
         if !self.w.is_thread() {
             // Its plugins run under this process: their session token is good only from there.
             self.pool.plugins.root(&r.name, Some(&self.w.id), h.pid());
@@ -2512,6 +2537,8 @@ pub struct Summon {
     pub mode: Option<String>,
     /// The default harness (None) or acp:<agent>, an agent from config [agents].
     pub harness: Option<String>,
+    /// The login account pick for an agent with account_command: "auto" or a name.
+    pub account: Option<String>,
     /// A branch: it works in a git worktree of its own on it, made from cwd's checkout.
     pub worktree: Option<String>,
     /// When true, its events do not wake the dispatcher.
@@ -3402,6 +3429,7 @@ impl Pool {
             tools: rec.tools.clone(),
             mode: rec.mode.clone(),
             harness: rec.harness.clone(),
+            account: rec.account.clone(),
             worktree: None,
             quiet: rec.quiet,
             ephemeral: rec.ephemeral && link.is_none(),
@@ -4911,6 +4939,7 @@ mod tests {
                 tools: vec![],
                 mode: None,
                 harness: None,
+                account: None,
                 worktree: None,
                 quiet: false,
                 ephemeral: true,

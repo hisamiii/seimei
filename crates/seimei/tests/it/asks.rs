@@ -31,6 +31,7 @@ fn an_asks_card_settles() {
 
 async fn asking(app: &seimei_server::App, name: &str, work: &Path) -> Arc<Worker> {
     let s = Summon {
+        account: None,
         name: name.into(),
         task: "!ask".into(),
         cwd: work.display().to_string(),

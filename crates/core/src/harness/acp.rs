@@ -33,12 +33,48 @@ pub struct Session {
     /// Codex's latest token use of the thread, for the turn's end, and the model it runs.
     usage: Option<Value>,
     model: String,
+    /// The login account a pool helper picked, when the agent has account_command.
+    account: Option<String>,
     /// Antigravity CLI session: read turn token totals and compaction state from its transcript on disk.
     is_agy: bool,
     /// Last seen `CHECKPOINT` count in an Antigravity transcript, to emit `Ev::Compacted` when one lands.
     agy_checkpoints: usize,
     /// True while a manual or idle `/compact` turn is running on an Antigravity session.
     compacting: bool,
+}
+
+/// What a pool helper answers for one session: the env to inject, the vars to drop, the account it picked, and a note for the log.
+#[derive(serde::Deserialize, Debug)]
+struct AccountEnv {
+    account: Option<String>,
+    #[serde(default)]
+    env: Vec<(String, String)>,
+    #[serde(default)]
+    env_remove: Vec<String>,
+    #[serde(default)]
+    note: String,
+    error: Option<String>,
+}
+
+/// Run an agent's account helper for one session: `<cmd> env --account <want> --json`. A helper that fails, or that names an error, fails the connect.
+async fn account_env(cmd: &str, want: &str) -> Result<AccountEnv, String> {
+    let out = tokio::process::Command::new(cmd)
+        .args(["env", "--account", want, "--json"])
+        .output()
+        .await
+        .map_err(|e| format!("account helper {cmd} did not run: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("account helper {cmd} failed: {}", err.trim()));
+    }
+    let picked: AccountEnv =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("account helper {cmd} answered invalid JSON: {e}"))?;
+    if let Some(err) = picked.error.as_deref()
+        && !err.is_empty()
+    {
+        return Err(format!("account helper {cmd}: {err}"));
+    }
+    Ok(picked)
 }
 
 impl Session {
@@ -61,6 +97,19 @@ impl Session {
         stdio.extend(spec.mcp_stdio_servers.clone());
         let mut env = spec.env.clone();
         env.extend(a.env);
+        // An agent with account_command runs each process under the login a pool helper picks; a helper that fails fails the connect, so a session never silently lands on the default login.
+        let mut env_remove: Vec<String> = vec![];
+        let mut account: Option<String> = None;
+        if let Some(cmd) = a.account_command.as_deref() {
+            let want = spec.account.as_deref().unwrap_or("auto");
+            let picked = account_env(cmd, want).await?;
+            env.extend(picked.env);
+            env_remove.extend(picked.env_remove);
+            account = picked.account;
+            if !picked.note.is_empty() {
+                eprintln!("seimei: {}: account helper: {}", spec.label, picked.note);
+            }
+        }
         let model = match (spec.explicit_model.as_ref(), a.model.as_ref()) {
             (Some(m), _) if a.models.is_empty() || a.models.iter().any(|x| x == m) => Some(m.clone()),
             (_, Some(m)) => Some(m.clone()),
@@ -78,7 +127,7 @@ impl Session {
             args: a.args,
             cwd: spec.cwd.clone(),
             env,
-            env_remove: vec![],
+            env_remove,
             mcp_servers: acp_servers(stdio),
             mcp_http_servers: acp_servers(http),
             load: (!spec.fresh).then(|| spec.session.clone()),
@@ -133,6 +182,7 @@ impl Session {
             thinking: false,
             usage: None,
             model,
+            account,
             is_agy,
             agy_checkpoints,
             compacting: false,
@@ -340,6 +390,10 @@ impl Harness for Session {
 
     fn session_id(&self) -> String {
         self.client.session_id.clone()
+    }
+
+    fn account(&self) -> Option<String> {
+        self.account.clone()
     }
 
     fn resumes(&self) -> bool {
@@ -738,6 +792,7 @@ mod tests {
             thinking: false,
             usage: None,
             model: "fake".into(),
+            account: None,
             is_agy,
             agy_checkpoints: 0,
             compacting: false,
@@ -965,5 +1020,47 @@ mod tests {
             acp_thread_mode("Grep", &json!({"SearchPath": "/srv/sub/../signing/key.pem"}), cwd, &denied),
             Mode::Deny(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_pool_helper_names_the_env_or_fails_the_connect() {
+        let dir = std::env::temp_dir().join(format!("seimei-acct-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let ok = helper(
+            "ok.sh",
+            "echo '{\"account\": \"acct1\", \"env\": [[\"AGENT_HOME\", \"/pool/acct1\"]], \"env_remove\": [\"AGENT_API_KEY\"], \"note\": \"\"}'",
+        );
+        let picked = account_env(&ok, "auto").await.unwrap();
+        assert_eq!(picked.account.as_deref(), Some("acct1"));
+        assert_eq!(picked.env, vec![("AGENT_HOME".to_string(), "/pool/acct1".to_string())]);
+        assert_eq!(picked.env_remove, vec!["AGENT_API_KEY".to_string()]);
+
+        // No pool accounts: the helper answers no env, and the default login applies.
+        let empty = helper(
+            "empty.sh",
+            "echo '{\"account\": null, \"env\": [], \"env_remove\": [], \"note\": \"no pool accounts enrolled\"}'",
+        );
+        let picked = account_env(&empty, "auto").await.unwrap();
+        assert_eq!(picked.account, None);
+        assert!(picked.env.is_empty() && picked.env_remove.is_empty());
+        assert_eq!(picked.note, "no pool accounts enrolled");
+
+        // A helper that fails or answers garbage fails the connect.
+        let bad = helper("bad.sh", "echo 'not json'");
+        assert!(account_env(&bad, "auto").await.unwrap_err().contains("invalid JSON"));
+        let fail = helper("fail.sh", "echo 'no enrolled account' >&2; exit 1");
+        assert!(account_env(&fail, "auto").await.unwrap_err().contains("no enrolled account"));
+        let err = helper("err.sh", "echo '{\"error\": \"no enrolled account\"}'");
+        assert!(account_env(&err, "x").await.unwrap_err().contains("no enrolled account"));
+        let gone = dir.join("gone.sh").display().to_string();
+        assert!(account_env(&gone, "auto").await.unwrap_err().contains("did not run"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

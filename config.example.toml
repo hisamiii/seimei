@@ -120,6 +120,9 @@ enabled = []
 # Mistral Vibe speaks ACP through its `vibe-acp` binary.
 # [agents.vibe]
 # command = "vibe-acp"
+# model = "mistral-5-0-flash"        # default model via ACP session/set_model
+# models = ["mistral-5-0-flash"]     # model ids summon and tune may pick
+# account_command = "/path/to/account-helper"   # optional login helper: each session runs as the account it picks, auto or the summon account option
 
 [asr]
 # Dictation (docs/asr.md): the app's and the page's mic, and a local dictate tool through <state>/asr.sock.

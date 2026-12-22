@@ -44,6 +44,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `protocol` | `acp` | `codex` for `codex app-server` |
 | | `model` | none | default ACP model id set on session open |
 | | `models` | `[]` | ACP model ids summon and tune may pick |
+| | `account_command` | none | a helper that picks the login account per session |
 | `[asr]` | `mode` | `transcribe` | `transcribe` for text, or `voice_note` for native WAV |
 | | `google_key_file` | none | direct Gemini API key for live streaming (`gemini-transcribe-live-1`) |
 | | `google_model` | `gemini-transcribe-live-1` | direct Google live transcription model |
@@ -108,6 +109,7 @@ Notes on the keys:
 - `compact_window` is 80% of `[models] context` when that is less than 400000.
 - An ACP agent is one `[agents.<name>]` entry, picked as `harness = "acp:<name>"`. Examples are `command = "vibe-acp"` for Mistral Vibe or `command = "agy"` with `args = ["acp"]` for Antigravity CLI. It keeps its own login, and its permission requests become cards. The first entry that runs `agy` is also where the user's own `agy` sessions go on when adopted.
 - Setting `model` on `[agents.<name>]` (or `[dispatcher] model`) calls ACP `session/set_model` on open. Setting `models` lets summon and tune pick among those model ids for shikigami on that agent.
+- `account_command` on `[agents.<name>]` runs a helper each time a session opens, as `<cmd> env --account <auto|name> --json`. The helper answers the environment to inject and the variables to drop, so one agent config can draw on several logins. Summon's `account` option picks `auto` or an account name. The pick is saved on the worker's record, so a reconnect resumes on the same login. A helper that fails fails the session rather than silently using the default login; with no accounts enrolled, the default login applies.
 - `[workers] harness` sets the default shikigami harness when summon leaves `harness` unset.
 - `harness` takes the same values as summon's harness option. A Codex dispatcher is an `[agents.<name>]` entry with `protocol = "codex"`.
 - On an ACP agent or Codex, `[approvals] dispatcher` works as for an ACP shikigami: seimei applies the mode, and what is left becomes a card. The agent uses its own auto-compaction window, so `compact_window` applies to Claude Code only. `model` sets `--model` on Claude Code, the thread model on Codex, or `session/set_model` on ACP. Idle and manual compaction work on Claude Code and Antigravity CLI.

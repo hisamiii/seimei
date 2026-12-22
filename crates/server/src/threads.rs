@@ -183,6 +183,7 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
         tools: vec![],
         mode: None,
         harness: rec.harness,
+        account: None,
         worktree: None,
         quiet: false,
         ephemeral: false,

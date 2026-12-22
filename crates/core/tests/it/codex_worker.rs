@@ -87,6 +87,7 @@ async fn codex_shikigami() {
         tools: vec!["music".into()],
         mode: None,
         harness: Some("acp:codex".into()),
+        account: None,
         worktree: None,
         quiet: false,
         ephemeral: false,

@@ -144,6 +144,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
 
     // Make it a shikigami: it summons with the thread as context, and the thread goes read-only.
     let s = Summon {
+        account: None,
         name: "repaste-check".into(),
         task: "compare the temps".into(),
         cwd: work.display().to_string(),
@@ -206,6 +207,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let make = || {
         let app = app_on(&state, &work, "harness = \"acp:fake\"");
         let agent = Agent {
+            account_command: None,
             command: root.join("tests/fakes/acp.py").display().to_string(),
             args: vec![],
             env: vec![

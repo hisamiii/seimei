@@ -233,6 +233,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
     let w = first
         .pool
         .summon(seimei_core::workers::Summon {
+            account: None,
             name: "cutter".into(),
             task: "the first task".into(),
             cwd: work.display().to_string(),

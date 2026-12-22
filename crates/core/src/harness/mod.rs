@@ -125,6 +125,8 @@ pub struct Spec {
     pub fresh: bool,
     /// The ACP agent to run on; None for the default harness.
     pub agent: Option<Agent>,
+    /// The login account pick for an agent with account_command: "auto" or a name; None leaves it to the helper.
+    pub account: Option<String>,
     /// Shared ACP process pool, shared across the dispatcher, shikigami and side threads.
     pub acp: Arc<seimei_proto::acp::Pool>,
     /// The plugins' MCP servers (Streamable HTTP or stdio).
@@ -150,6 +152,10 @@ pub trait Harness: Send {
     fn pid(&self) -> Option<u32>;
     /// The session's id, which a restart resumes.
     fn session_id(&self) -> String;
+    /// The login account a pool helper picked for this session, when the agent has account_command.
+    fn account(&self) -> Option<String> {
+        None
+    }
     /// A restart can open this session again; when not, a planned one asks for a handoff first.
     fn resumes(&self) -> bool;
     /// Whether this harness accepts inline `audio/*` prompt blocks directly.

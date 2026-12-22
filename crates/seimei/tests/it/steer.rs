@@ -29,6 +29,7 @@ fn a_message_into_a_running_turn_is_answered() {
 async fn run(state: PathBuf, work: PathBuf) {
     let app = app(&state, &work);
     let s = Summon {
+        account: None,
         name: "builder".into(),
         task: "!work".into(),
         cwd: work.display().to_string(),
