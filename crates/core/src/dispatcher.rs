@@ -48,10 +48,11 @@ const RESULT_CHARS: usize = 4000;
 /// What a reply quotes to seimei: the first this many chars of the message, or a card's first line.
 const QUOTE: usize = 200;
 
-/// Idle this long after a turn (prompt cache still warm) with at least IDLE_COMPACT_MIN tokens of context:
+/// Idle this long after a turn (prompt cache still warm) with at least idle_compact_min tokens of context:
 /// compact now, at a natural break, instead of mid-task at the window's edge.
 const IDLE_COMPACT: Duration = Duration::from_secs(15 * 60);
 const IDLE_COMPACT_MIN: i64 = 140_000;
+const IDLE_COMPACT_RATIO: f64 = 0.70;
 
 const PROMPT: &str = include_str!("dispatcher.md");
 const CHECKLIST: &str = include_str!("checklist.md");
@@ -168,6 +169,11 @@ fn should_cap_compact(used: i64, cap: Option<i64>, just_compacted: bool) -> bool
     !just_compacted && cap.is_some_and(|c| c > 0 && used >= c)
 }
 
+/// Minimum context tokens before idle compaction fires, scaled to 70% of the effective compact window.
+fn idle_compact_min(effective_compact_window: i64) -> i64 {
+    (((effective_compact_window as f64) * IDLE_COMPACT_RATIO) as i64).max(IDLE_COMPACT_MIN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::asks;
@@ -246,6 +252,10 @@ mod tests {
         assert!(!super::should_cap_compact(219_999, Some(220_000), false));
         assert!(!super::should_cap_compact(250_000, Some(220_000), true));
         assert!(!super::should_cap_compact(250_000, None, false));
+        assert_eq!(super::idle_compact_min(400_000), 280_000);
+        assert_eq!(super::idle_compact_min(220_000), 154_000);
+        assert_eq!(super::idle_compact_min(200_000), 140_000);
+        assert_eq!(super::idle_compact_min(160_000), 140_000);
     }
 
     struct FailingHarness {
@@ -1982,7 +1992,8 @@ impl Turns {
                 return;
             }
         };
-        if used < IDLE_COMPACT_MIN || self.busy {
+        let min_tokens = idle_compact_min(self.agy_compact_cap().unwrap_or(self.d.cfg.compact_window));
+        if used < min_tokens || self.busy {
             return;
         }
         let text = format!("Compacting older context while idle ({}k tokens).", used / 1000);
