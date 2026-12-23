@@ -334,8 +334,11 @@ impl Session {
                 if std::mem::take(&mut self.steers) > 0 {
                     self.queue.push_back(Ev::Step);
                 }
+                let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
+                let succeeded = !cancelled && end.as_deref() == Ok("end_turn");
                 // A thought-only turn (agent_thought_chunk but no agent_message_chunk): surface the thought as the reply.
-                if self.reply.trim().is_empty() && !self.thought.trim().is_empty() {
+                // Only on a cleanly finished turn: a user-cancelled turn interrupted mid-thought keeps the thought log-only.
+                if !cancelled && succeeded && self.reply.trim().is_empty() && !self.thought.trim().is_empty() {
                     let thought = std::mem::take(&mut self.thought);
                     self.thinking = false;
                     self.reply = format!("[the agent produced only thinking, no visible reply]\n{}", thought.trim());
@@ -343,8 +346,6 @@ impl Session {
                 self.said();
                 self.flush_thought();
                 self.turn = false;
-                let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
-                let succeeded = !cancelled && end.as_deref() == Ok("end_turn");
                 if self.is_agy {
                     let sid = self.client.session_id.clone();
                     let cp = tokio::task::spawn_blocking(move || crate::agy::checkpoint_count(None, &sid))
@@ -986,6 +987,27 @@ mod tests {
         assert!(
             !events.iter().any(|ev| matches!(ev, Ev::Reply(t) if t.contains("only thinking"))),
             "normal turn must not get the thought-only marker ({n} events)"
+        );
+
+        // A user-cancelled turn interrupted mid-thought: the thought stays log-only (Ev::Update), not promoted.
+        sess.send("cancelled question", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+        sess.read(thought("partial thinking before the user hit stop")).await;
+        sess.interrupt().await.unwrap();
+        sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
+        let events: Vec<Ev> = sess.queue.drain(..).collect();
+        let n = events.len();
+        assert!(
+            !events.iter().any(|ev| matches!(ev, Ev::Reply(_))),
+            "cancelled mid-thought turn must not produce Ev::Reply ({n} events)"
+        );
+        assert!(
+            events.iter().any(|ev| matches!(ev, Ev::Update(t) if t.contains("partial thinking"))),
+            "cancelled mid-thought turn should keep the thought as Ev::Update ({n} events)"
+        );
+        assert!(
+            events.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("cancelled"))),
+            "cancelled turn must end with cancelled error ({n} events)"
         );
 
         sess.close().await;
