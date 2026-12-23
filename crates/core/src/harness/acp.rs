@@ -334,6 +334,12 @@ impl Session {
                 if std::mem::take(&mut self.steers) > 0 {
                     self.queue.push_back(Ev::Step);
                 }
+                // A thought-only turn (agent_thought_chunk but no agent_message_chunk): surface the thought as the reply.
+                if self.reply.trim().is_empty() && !self.thought.trim().is_empty() {
+                    let thought = std::mem::take(&mut self.thought);
+                    self.thinking = false;
+                    self.reply = format!("[the agent produced only thinking, no visible reply]\n{}", thought.trim());
+                }
                 self.said();
                 self.flush_thought();
                 self.turn = false;
@@ -819,6 +825,10 @@ mod tests {
         Event::Update(Update::Text(t.into()))
     }
 
+    fn thought(t: &str) -> Event {
+        Event::Update(Update::Thought(t.into()))
+    }
+
     #[tokio::test]
     async fn cancel_clears_waiting_messages_and_skips_next_turn() {
         let (mut sess, dir) = fake("cancel", false, false).await;
@@ -916,6 +926,68 @@ mod tests {
         sess.send("again", &[]).unwrap();
         assert_eq!(taken(&mut sess), ["step"]);
         assert_eq!(sess.steers, 0);
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A thought-only turn (agent_thought_chunk, no agent_message_chunk) must surface the thought as a visible reply.
+    #[tokio::test]
+    async fn a_thought_only_turn_surfaces_the_thought_as_a_visible_reply() {
+        let (mut sess, dir) = fake("thought-only", false, false).await;
+        sess.send("why is no agent handling the extraction?", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // The agent thinks, then the turn ends with no message chunk and no tool call.
+        sess.read(thought("Initial assumption was a missing agent configuration for the extraction step.")).await;
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+
+        // Drain the queue and inspect the raw events.
+        let events: Vec<Ev> = sess.queue.drain(..).collect();
+        let n = events.len();
+        // The thought must come out as a Reply (visible in chat), not just as an Update (log-only).
+        let reply = events.iter().find_map(|ev| match ev {
+            Ev::Reply(t) => Some(t),
+            _ => None,
+        });
+        assert!(reply.is_some(), "thought-only turn produced no Ev::Reply ({n} events)");
+        let reply = reply.unwrap();
+        assert!(
+            reply.contains("only thinking"),
+            "reply should carry the thought-only marker: {reply}"
+        );
+        assert!(
+            reply.contains("missing agent configuration"),
+            "reply should contain the thought text: {reply}"
+        );
+        // The thought must NOT also come out as a bare Ev::Update (promoted, not duplicated).
+        assert!(
+            !events.iter().any(|ev| matches!(ev, Ev::Update(_))),
+            "thought should not also appear as Ev::Update ({n} events)"
+        );
+        // The turn must end.
+        assert!(
+            events.iter().any(|ev| matches!(ev, Ev::End(_))),
+            "turn must end ({n} events)"
+        );
+        assert!(!sess.turn);
+
+        // A normal turn with both thought and text still emits them separately, no marker.
+        sess.send("next question", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+        sess.read(thought("some reasoning")).await;
+        sess.read(text("a real answer")).await;
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        let events: Vec<Ev> = sess.queue.drain(..).collect();
+        let n = events.len();
+        assert!(
+            events.iter().any(|ev| matches!(ev, Ev::Reply(t) if t == "a real answer")),
+            "normal turn reply missing ({n} events)"
+        );
+        assert!(
+            !events.iter().any(|ev| matches!(ev, Ev::Reply(t) if t.contains("only thinking"))),
+            "normal turn must not get the thought-only marker ({n} events)"
+        );
+
         sess.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
