@@ -21,9 +21,9 @@ pub use crate::workers::harness::{PRICES, PRICES_CHECKED};
 use crate::workers::harness::{FAST, LONG};
 
 /// Published API prices (USD per million tokens: input, 5m write, 1h write, cache read, output) for non-default harnesses.
-pub const EXTRA_PRICES_CHECKED: &str = "2026-12-20";
+pub const EXTRA_PRICES_CHECKED: &str = "2026-12-23";
 pub const EXTRA_PRICES: [(&str, [f64; 5]); 33] = [
-    ("gemini-4-neon", [2.0, 2.0, 2.0, 0.2, 12.0]),
+    ("gemini-4-neon", [3.0, 3.0, 3.0, 0.15, 15.0]),
     ("gemini-4-helium", [1.5, 1.5, 1.5, 0.075, 7.5]),
     ("gemini-helium", [1.5, 1.5, 1.5, 0.075, 7.5]),
     ("gemini-4-hydrogen", [0.5, 0.5, 0.5, 0.05, 3.0]),
@@ -1292,13 +1292,13 @@ mod tests {
     #[test]
     fn multi_harness_pricing_and_cache_savings_handle_known_and_unknown_models() {
         let tok = Tokens::basic(1_000_000, 500_000, 2_000_000, 0);
-        // Gemini 4 Neon: $2 in, $0.20 cache read, $12 out -> $2 + $0.40 + $6 = $8.40.
+        // Gemini 4 Neon: $3 in, $0.15 cache read, $15 out -> $3 + $0.30 + $7.50 = $10.80.
         let (usd, key) = cost("gemini-4-neon-high", &tok);
         assert_eq!(key, Some("gemini-4-neon"));
-        assert!((usd - 8.4).abs() < 1e-6, "got {usd}");
-        // Saved: ($2 - $0.20) * 2M = $3.60.
+        assert!((usd - 10.8).abs() < 1e-6, "got {usd}");
+        // Saved: ($3 - $0.15) * 2M = $5.70.
         let saved = cache_saved_usd("gemini-4-neon-high", &tok);
-        assert!((saved - 3.6).abs() < 1e-6, "got {saved}");
+        assert!((saved - 5.7).abs() < 1e-6, "got {saved}");
 
         // Gemini Helium: $1.50 in, $0.075 cache read, $7.50 out -> $1.50 + $0.15 + $3.75 = $5.40.
         let helium_row = [1.5, 1.5, 1.5, 0.075, 7.5];
@@ -1322,6 +1322,27 @@ mod tests {
         let (usd, key) = cost("gpt-5.9-unpriced", &tok);
         assert_eq!((usd, key), (0.0, None));
         assert_eq!(cache_saved_usd("gpt-5.9-unpriced", &tok), 0.0);
+    }
+
+    #[test]
+    fn gemini_4_neon_prices_flat_below_and_above_200k_context() {
+        // No 200k 2x context cliff: the same row applies at any prompt size.
+        for model in ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-neon-xhigh"] {
+            assert_eq!(price_for(model), Some(("gemini-4-neon", [3.0, 3.0, 3.0, 0.15, 15.0])));
+        }
+        // 100k input + 50k output, well under 200k: $3 * 0.1 + $15 * 0.05 = $1.05.
+        let small = Tokens::basic(100_000, 50_000, 0, 0);
+        let (usd_small, _) = cost("gemini-4-neon-high", &small);
+        assert!((usd_small - 1.05).abs() < 1e-6, "got {usd_small}");
+        // 300k input + 50k output, over 200k: same flat rate -> $3 * 0.3 + $15 * 0.05 = $1.65.
+        let large = Tokens::basic(300_000, 50_000, 0, 0);
+        let (usd_large, _) = cost("gemini-4-neon-high", &large);
+        assert!((usd_large - 1.65).abs() < 1e-6, "got {usd_large}");
+        // The per-token input rate is identical on both sides of 200k.
+        let rate_small = (usd_small - 50_000.0 * 15.0 / 1e6) / 100_000.0;
+        let rate_large = (usd_large - 50_000.0 * 15.0 / 1e6) / 300_000.0;
+        assert!((rate_small - rate_large).abs() < 1e-12, "input rate changed across 200k");
+        assert!((rate_small - 3.0 / 1e6).abs() < 1e-12, "input rate is not $3/MTok");
     }
 
     #[test]

@@ -423,6 +423,7 @@ impl Usage {
         Usage::roll(d);
         let at = now();
         let main = self.main_key(d);
+        let primary = self.primary.get().map_or(harness::KIND, String::as_str);
         let mut keys: Vec<String> = main.iter().cloned().collect();
         keys.extend(
             d["by_harness"]
@@ -438,6 +439,23 @@ impl Usage {
             let mut windows = h["windows"].clone();
             if windows.as_object().is_none_or(|w| w.is_empty()) {
                 continue;
+            }
+            // Hide a non-primary harness whose every window has a known, passed reset and whose reading is over a day old.
+            // A window without a resets_at has no known expiry, so its harness stays: sub-pools like agy's 3p-5h read 0% until first touched, not stale.
+            if k != primary && main.as_deref() != Some(k.as_str()) {
+                let mut all_expired = true;
+                for w in windows.as_object().into_iter().flat_map(|m| m.values()) {
+                    match w["resets_at"].as_f64() {
+                        Some(r) if r > 0.0 && r <= at => {}
+                        _ => {
+                            all_expired = false;
+                            break;
+                        }
+                    }
+                }
+                if all_expired && !h["updated"].as_f64().is_some_and(|u| u > at - 86400.0) {
+                    continue;
+                }
             }
             // A window past its reset has started over; the next reading fills it in.
             for (wkey, w) in windows.as_object_mut().into_iter().flat_map(|m| m.iter_mut()) {
@@ -2493,6 +2511,127 @@ mod tests {
         assert!(u.quota_heads_up_at("agy", "gemini-pro", at).is_some());
         assert_eq!(u.quota_heads_up_at("agy", "opus", at), None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snap_omits_stale_non_primary_harnesses() {
+        let dir = std::env::temp_dir().join(format!("seimei-usage-stale-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = crate::util::now();
+        let old = at - 90000.0; // 25h ago
+        let expired = at - 3600.0; // reset an hour ago
+        let live = at + 3600.0; // resets in an hour
+        let doc = json!({
+            "by_harness": {
+                "agy": {
+                    "windows": {
+                        "five_hour": {"label": "Gemini 5-hour", "utilization": 0.2, "resets_at": live},
+                        "seven_day": {"label": "Gemini Weekly", "utilization": 0.1, "resets_at": live},
+                    },
+                    "source": "agy", "status": "allowed", "updated": at,
+                    "history": {}, "warned": {},
+                },
+                "claude": {
+                    "windows": {
+                        "five_hour": {"label": "5-hour", "utilization": 0.5, "resets_at": expired},
+                        "seven_day": {"label": "Weekly", "utilization": 0.3, "resets_at": expired},
+                    },
+                    "source": "claude", "status": "allowed", "updated": old,
+                    "history": {}, "warned": {},
+                },
+            },
+        });
+        std::fs::write(dir.join("usage.json"), doc.to_string()).unwrap();
+        let u = Usage::new(&dir, None);
+        u.set_primary(agy::KIND);
+        let snap = u.snapshot();
+        let by = snap["by_harness"].as_object().unwrap();
+        // The active primary harness is kept.
+        assert!(by.contains_key("agy"), "agy missing: {by:?}");
+        // The stale non-primary harness (all windows past reset, reading > 24h old) is omitted.
+        assert!(!by.contains_key("claude"), "claude should be hidden: {by:?}");
+        // The report also stops printing it.
+        let report = u.report(None, &HashMap::new());
+        assert!(!report.contains("claude"), "report still shows claude: {report}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snap_keeps_active_harness_with_all_pools_including_zero_pct_null_resets() {
+        let dir = std::env::temp_dir().join(format!("seimei-usage-pools-keep-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = crate::util::now();
+        let live = at + 3600.0;
+        let doc = json!({
+            "by_harness": {
+                "agy": {
+                    "windows": {
+                        "five_hour": {"label": "Gemini 5-hour", "group": "Gemini", "utilization": 0.2, "resets_at": live},
+                        "seven_day": {"label": "Gemini Weekly", "group": "Gemini", "utilization": 0.1, "resets_at": live},
+                        "3p-5h": {"label": "3P 5-hour", "group": "3P", "utilization": 0.0, "resets_at": null},
+                        "3p-weekly": {"label": "3P Weekly", "group": "3P", "utilization": 0.0, "resets_at": null},
+                    },
+                    "source": "agy", "status": "allowed", "updated": at,
+                    "history": {}, "warned": {},
+                },
+            },
+        });
+        std::fs::write(dir.join("usage.json"), doc.to_string()).unwrap();
+        let u = Usage::new(&dir, None);
+        u.set_primary(agy::KIND);
+        let snap = u.snapshot();
+        let wins = snap["by_harness"]["agy"]["windows"].as_object().unwrap();
+        // All four windows survive, including the 0% 3p pools with null resets_at.
+        assert_eq!(wins.len(), 4, "windows: {wins:?}");
+        assert!(wins.contains_key("3p-5h"), "3p-5h hidden: {wins:?}");
+        assert!(wins.contains_key("3p-weekly"), "3p-weekly hidden: {wins:?}");
+        assert_eq!(wins["3p-5h"]["utilization"], 0.0);
+        assert_eq!(wins["3p-5h"]["stale"], Value::Null);
+        // The pools grouping also keeps the 3P pool visible.
+        let pools = snap["by_harness"]["agy"]["pools"].as_array().unwrap();
+        let names: Vec<&str> = pools.iter().filter_map(|p| p["name"].as_str()).collect();
+        assert!(names.contains(&"3P"), "3P pool missing: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snap_always_keeps_primary_harness_even_when_stale() {
+        let dir = std::env::temp_dir().join(format!("seimei-usage-primary-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = crate::util::now();
+        let old = at - 90000.0; // 25h ago
+        let expired = at - 3600.0; // reset an hour ago
+        let doc = json!({
+            "by_harness": {
+                "agy": {
+                    "windows": {
+                        "five_hour": {"label": "Gemini 5-hour", "utilization": 0.0, "resets_at": expired},
+                        "seven_day": {"label": "Gemini Weekly", "utilization": 0.0, "resets_at": expired},
+                    },
+                    "source": "agy", "status": "allowed", "updated": old,
+                    "history": {}, "warned": {},
+                },
+                "codex": {
+                    "windows": {
+                        "five_hour": {"label": "5-hour", "utilization": 0.3, "resets_at": at + 3600.0},
+                    },
+                    "source": "codex", "status": "allowed", "updated": at,
+                    "history": {}, "warned": {},
+                },
+            },
+        });
+        std::fs::write(dir.join("usage.json"), doc.to_string()).unwrap();
+        let u = Usage::new(&dir, None);
+        u.set_primary(agy::KIND);
+        let snap = u.snapshot();
+        let by = snap["by_harness"].as_object().unwrap();
+        // The primary harness is kept even though all its windows expired and its reading is old.
+        assert!(by.contains_key("agy"), "primary agy hidden: {by:?}");
+        // Its windows are marked stale.
+        assert_eq!(by["agy"]["windows"]["five_hour"]["stale"], true);
+        // The other active harness is kept too.
+        assert!(by.contains_key("codex"), "codex missing: {by:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
