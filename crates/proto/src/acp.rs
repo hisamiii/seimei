@@ -728,6 +728,12 @@ fn supports_http_mcp_init(init: &Value) -> bool {
         || init["agentInfo"]["name"] == json!("Antigravity ACP Server")
 }
 
+/// Whether an ACP agent accepts a mid-turn `session/prompt` to steer the active turn. True for Antigravity ACP Server (by name) or any agent advertising `agentCapabilities._meta.steer == true` in its initialize response.
+fn supports_steer_init(init: &Value) -> bool {
+    init["agentInfo"]["name"] == json!("Antigravity ACP Server")
+        || init["agentCapabilities"]["_meta"]["steer"] == json!(true)
+}
+
 /// Whether an ACP agent supports multiple sessions on one process via `session/close`.
 fn supports_multiplex(init: &Value, opts: &Options) -> bool {
     !opts.args.iter().any(|a| a == "--process-per-session")
@@ -980,9 +986,9 @@ impl Client {
         self.codex.is_none() && self.init["agentCapabilities"]["promptCapabilities"]["audio"] == json!(true)
     }
 
-    /// Whether the ACP agent accepts a new `session/prompt` mid-turn to steer the active turn.
+    /// Whether the ACP agent accepts a new `session/prompt` mid-turn to steer the active turn. True for Antigravity ACP Server (by name) or any agent advertising `agentCapabilities._meta.steer == true` in its initialize response. The wire method is `session/prompt`: a second prompt sent while one is active supersedes the first; the superseded prompt's response arrives as `Superseded`.
     pub fn supports_steer(&self) -> bool {
-        self.codex.is_none() && self.init["agentInfo"]["name"] == json!("Antigravity ACP Server")
+        self.codex.is_none() && supports_steer_init(&self.init)
     }
 
     /// The raw names of tool calls currently in flight (not yet completed or failed), as the reader task last saw them. Used to decide when a steer-cancel is safe.
@@ -1375,6 +1381,20 @@ mod tests {
         assert!(supports_http_mcp_init(&json!({"agentCapabilities": {"mcpCapabilities": {"http": true}}})));
         assert!(!supports_http_mcp_init(&json!({"agentCapabilities": {"mcpCapabilities": {"http": false}}})));
         assert!(!supports_http_mcp_init(&json!({"agentCapabilities": {}})));
+    }
+
+    #[test]
+    fn supports_steer_checks_name_and_meta_capability() {
+        // Antigravity ACP Server by name.
+        assert!(supports_steer_init(&json!({"agentInfo": {"name": "Antigravity ACP Server"}, "agentCapabilities": {}})));
+        // Explicit capability via agentCapabilities._meta.steer == true.
+        assert!(supports_steer_init(&json!({"agentInfo": {"name": "vibe-ptc-acp"}, "agentCapabilities": {"_meta": {"steer": true}}})));
+        // No steer capability.
+        assert!(!supports_steer_init(&json!({"agentInfo": {"name": "fake-acp"}, "agentCapabilities": {}})));
+        // _meta.steer explicitly false.
+        assert!(!supports_steer_init(&json!({"agentInfo": {"name": "vibe-ptc-acp"}, "agentCapabilities": {"_meta": {"steer": false}}})));
+        // _meta present but steer missing.
+        assert!(!supports_steer_init(&json!({"agentInfo": {"name": "vibe-ptc-acp"}, "agentCapabilities": {"_meta": {}}})));
     }
 
     #[test]

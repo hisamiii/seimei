@@ -223,6 +223,23 @@ def turn(sid: str, text: str, req_id: int) -> str:
         update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_w", "status": "completed",
                      "content": [{"type": "content", "content": {"type": "text", "text": "waited"}}]})
         say(sid, "Gave up waiting.")
+    elif cmd == "!holdtool":
+        # A regular tool call held in flight until a release file appears or the session is cancelled. Tests the >0 -> 0 inflight transition.
+        release = DIR / "release-tool"
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_h", "title": f"Run {rest}",
+                     "kind": "execute", "status": "in_progress", "rawInput": {"command": rest}})
+        say(sid, "Holding.")
+        for _ in range(600):
+            if sid in cancelled:
+                update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_h", "status": "failed"})
+                return "cancelled"
+            if release.exists():
+                release.unlink()
+                break
+            time.sleep(0.05)
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_h", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": f"ran {rest}"}}]})
+        say(sid, f"Ran it ({rest}).")
     elif cmd == "!fail":
         say(sid, "Thinking it over.")
         time.sleep(1)

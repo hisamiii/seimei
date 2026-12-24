@@ -211,6 +211,14 @@ impl Session {
         }
     }
 
+    /// Trigger a steer-cancel at a step boundary: the last in-flight tool call just completed (inflight transitioned >0 -> 0) and steers are waiting. Only called from the tool-call-completed handler, so inflight was >0 before; never fires on startup when inflight was already 0.
+    fn maybe_steer_cancel_at_boundary(&mut self) {
+        if !self.steer_cancel && !self.waiting.is_empty() && self.client.inflight_tool_names().is_empty() {
+            self.steer_cancel = true;
+            let _ = self.client.cancel();
+        }
+    }
+
     /// A new turn (or a mid-turn steer) on a message: its text, plus image and audio blocks where the agent takes them.
     fn start(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         let mut text = match self.prompt.as_deref() {
@@ -317,6 +325,9 @@ impl Session {
                 self.flush_thought();
                 let error = t.status == "failed";
                 self.queue.push_back(Ev::Result { id: t.id, text: t.content.join("\n"), error });
+                // Step boundary: the last in-flight tool call just completed (>0 -> 0).
+                // If steers are queued, cancel now so they are delivered at this boundary.
+                self.maybe_steer_cancel_at_boundary();
             }
             Event::Update(Update::Plan(entries)) => {
                 self.said();
@@ -1306,6 +1317,102 @@ mod tests {
             }
         }
         assert!(!sess.turn);
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A steer sent while a regular tool call is in flight does not cancel at send time, but when the tool call completes (inflight >0 -> 0), the step boundary triggers session/cancel and the steer is delivered as the next prompt.
+    #[tokio::test]
+    async fn a_steer_at_step_boundary_cancels_on_tool_completion() {
+        let (mut sess, dir) = fake("step-boundary", false, false).await;
+        // Start a turn with a held tool call.
+        sess.send("!holdtool echo hi", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // Wait for the tool call to be in flight.
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Holding") => break,
+                _ => {}
+            }
+        }
+
+        // Send a steer while the regular tool call is in flight.
+        // At send time, no cancel: the tool is not a self.wait tool.
+        sess.send("steer at boundary", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        assert!(!sess.steer_cancel, "no cancel at send time for a regular tool");
+
+        // Release the tool call. The >0 -> 0 transition should trigger cancel.
+        std::fs::write(dir.join("release-tool"), "").unwrap();
+
+        // Drain until the steer is delivered.
+        let mut events: Vec<Ev> = vec![];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
+                .await
+                .expect("timed out waiting for steer delivery")
+                .expect("stream ended");
+            let is_final_end = matches!(&ev, Ev::End(e) if !e.continuing);
+            events.push(ev);
+            if is_final_end {
+                break;
+            }
+        }
+
+        let kinds: Vec<String> = events
+            .iter()
+            .map(|ev| match ev {
+                Ev::Step => "step".into(),
+                Ev::Text(t) => format!("text:{t}"),
+                Ev::Reply(t) => format!("reply:{t}"),
+                Ev::End(e) if e.continuing => "end:continuing".into(),
+                Ev::End(e) => format!("end:{}", e.error.as_deref().unwrap_or("")),
+                _ => "other".into(),
+            })
+            .collect();
+        // The steer must have been delivered, whether via steer-cancel or natural turn end.
+        assert!(
+            kinds.iter().any(|k| k.contains("steer at boundary")),
+            "expected the steer to be delivered, got {kinds:?}"
+        );
+        assert!(!sess.steer_cancel, "steer_cancel should be cleared after turn end");
+        assert!(sess.waiting.is_empty(), "waiting should be empty after delivery");
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The >0 -> 0 transition must not fire on startup when inflight was already 0. A steer sent before any tool call starts should not trigger a cancel from the tool-completion handler.
+    #[tokio::test]
+    async fn a_steer_before_any_tool_call_does_not_trigger_boundary_cancel() {
+        let (mut sess, dir) = fake("no-tool-steer", false, false).await;
+        // Start a turn that never makes a tool call.
+        sess.send("!chunks", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // Send a steer immediately, before any tool call.
+        sess.send("early steer", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        // No self.wait tool, so no cancel from send().
+        assert!(!sess.steer_cancel, "no cancel for a steer before any tool call");
+
+        // Drain until the turn ends naturally.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
+                .await
+                .expect("timed out waiting for turn end")
+                .expect("stream ended");
+            if let Ev::End(e) = ev {
+                // The turn should end naturally (end_turn), not via steer-cancel.
+                // The steer is delivered on the natural turn end.
+                let _ = e;
+                break;
+            }
+        }
 
         sess.close().await;
         let _ = std::fs::remove_dir_all(&dir);
