@@ -986,6 +986,22 @@ impl Board {
         if out.is_empty() { "The board is empty.".into() } else { out.join("\n") }
     }
 
+    /// One-line summary of paused board items and paused projects for post-compaction recall.
+    pub fn paused_line(&self) -> Option<String> {
+        let held: Vec<&str> = self.data.projects.iter().filter(|p| p.paused).map(|p| p.name.as_str()).collect();
+        let mut items: Vec<String> = self
+            .data
+            .tasks
+            .iter()
+            .filter(|t| t.state == "paused")
+            .map(|t| format!("{} ({})", t.id, t.project))
+            .collect();
+        for name in held {
+            items.push(format!("project:{name}"));
+        }
+        (!items.is_empty()).then(|| items.join(", "))
+    }
+
     /// seimei's tasks tool: (text, is_error).
     pub fn tool(&mut self, a: &Value) -> (String, bool) {
         match self.act(a) {

@@ -2,7 +2,7 @@
 //! seimei never writes to the transcript: messages go into the session's terminal window (directly or via its UDS inbox socket).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::c_int;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use seimei_proto::BoxFuture;
 use serde_json::{Map, Value, json};
 
 use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
+use crate::sqlite::{SQLITE, SQLITE_OK, SQLITE_OPEN_READONLY, SQLITE_OPEN_URI, SQLITE_ROW, SqliteApi, SqliteGuard, ro_uri};
 use crate::transcripts::summary;
 use crate::util::{as_text, chars, mtime, now, parse_rfc3339};
 use crate::workers::Agent;
@@ -342,130 +343,50 @@ fn db_of(row: &Live) -> Option<PathBuf> {
     Some(db_path(brain.parent()?, sid_dir.file_name()?.to_str()?))
 }
 
-/// Read-only `libsqlite3.so.0` C API loaded dynamically so the binary carries no extra link dependency.
-struct SqliteApi {
-    open_v2: unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int,
-    close_v2: unsafe extern "C" fn(*mut c_void) -> c_int,
-    busy_timeout: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
-    prepare_v2: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int,
-    bind_int64: unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int,
-    step: unsafe extern "C" fn(*mut c_void) -> c_int,
-    column_int64: unsafe extern "C" fn(*mut c_void, c_int) -> i64,
-    column_blob: unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void,
-    column_bytes: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
-    finalize: unsafe extern "C" fn(*mut c_void) -> c_int,
-}
-
-const SQLITE_OK: c_int = 0;
-const SQLITE_ROW: c_int = 100;
-const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
-const SQLITE_OPEN_URI: c_int = 0x0000_0040;
-
-static SQLITE: LazyLock<Option<SqliteApi>> = LazyLock::new(SqliteApi::load);
-
-impl SqliteApi {
-    fn load() -> Option<SqliteApi> {
-        unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
-            let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
-            if p.is_null() { None } else { Some(unsafe { std::mem::transmute_copy(&p) }) }
-        }
-        let handle = [c"libsqlite3.so.0", c"libsqlite3.so"].into_iter().find_map(|name| {
-            let h = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-            (!h.is_null()).then_some(h)
-        })?;
-        // Keep the shared library loaded for the process lifetime.
-        unsafe {
-            Some(SqliteApi {
-                open_v2: sym(handle, c"sqlite3_open_v2")?,
-                close_v2: sym(handle, c"sqlite3_close_v2")?,
-                busy_timeout: sym(handle, c"sqlite3_busy_timeout")?,
-                prepare_v2: sym(handle, c"sqlite3_prepare_v2")?,
-                bind_int64: sym(handle, c"sqlite3_bind_int64")?,
-                step: sym(handle, c"sqlite3_step")?,
-                column_int64: sym(handle, c"sqlite3_column_int64")?,
-                column_blob: sym(handle, c"sqlite3_column_blob")?,
-                column_bytes: sym(handle, c"sqlite3_column_bytes")?,
-                finalize: sym(handle, c"sqlite3_finalize")?,
-            })
-        }
+/// Query `steps` rows with `idx > after_idx` in ascending index order, strictly read-only.
+fn query_steps_after(api: &SqliteApi, path: &Path, after_idx: i64) -> Option<Vec<Value>> {
+    let uri = ro_uri(path)?;
+    let mut raw_db: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe {
+        (api.open_v2)(uri.as_ptr(), &mut raw_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, std::ptr::null())
+    };
+    let conn = SqliteGuard { ptr: raw_db, free: api.close_v2 };
+    if rc != SQLITE_OK || conn.ptr.is_null() {
+        return None;
     }
-
-    /// Query `steps` rows with `idx > after_idx` in ascending index order, strictly read-only.
-    fn query_steps_after(&self, path: &Path, after_idx: i64) -> Option<Vec<Value>> {
-        let uri = sqlite_ro_uri(path)?;
-        let mut raw_db: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe {
-            (self.open_v2)(uri.as_ptr(), &mut raw_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, std::ptr::null())
+    unsafe { (api.busy_timeout)(conn.ptr, DB_BUSY_TIMEOUT_MS) };
+    let sql = c"SELECT idx, step_type, status, step_payload FROM steps WHERE idx > ?1 ORDER BY idx DESC LIMIT ?2";
+    let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe { (api.prepare_v2)(conn.ptr, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
+    let stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
+    if rc != SQLITE_OK || stmt.ptr.is_null() {
+        return None;
+    }
+    if unsafe { (api.bind_int64)(stmt.ptr, 1, after_idx) } != SQLITE_OK
+        || unsafe { (api.bind_int64)(stmt.ptr, 2, DB_TAIL_LIMIT) } != SQLITE_OK
+    {
+        return None;
+    }
+    let mut out = vec![];
+    while unsafe { (api.step)(stmt.ptr) } == SQLITE_ROW {
+        let idx = unsafe { (api.column_int64)(stmt.ptr, 0) };
+        let step_type = unsafe { (api.column_int64)(stmt.ptr, 1) };
+        let status = unsafe { (api.column_int64)(stmt.ptr, 2) };
+        let ptr = unsafe { (api.column_blob)(stmt.ptr, 3) };
+        let len = unsafe { (api.column_bytes)(stmt.ptr, 3) };
+        let payload = if !ptr.is_null() && len > 0 {
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize) }
+        } else {
+            &[]
         };
-        let conn = SqliteGuard { ptr: raw_db, free: self.close_v2 };
-        if rc != SQLITE_OK || conn.ptr.is_null() {
-            return None;
-        }
-        unsafe { (self.busy_timeout)(conn.ptr, DB_BUSY_TIMEOUT_MS) };
-        let sql = c"SELECT idx, step_type, status, step_payload FROM steps WHERE idx > ?1 ORDER BY idx DESC LIMIT ?2";
-        let mut raw_stmt: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { (self.prepare_v2)(conn.ptr, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-        let stmt = SqliteGuard { ptr: raw_stmt, free: self.finalize };
-        if rc != SQLITE_OK || stmt.ptr.is_null() {
-            return None;
-        }
-        if unsafe { (self.bind_int64)(stmt.ptr, 1, after_idx) } != SQLITE_OK
-            || unsafe { (self.bind_int64)(stmt.ptr, 2, DB_TAIL_LIMIT) } != SQLITE_OK
+        if idx >= 0
+            && let Some(step) = decode_db_step(idx as u64, step_type, status, payload)
         {
-            return None;
-        }
-        let mut out = vec![];
-        while unsafe { (self.step)(stmt.ptr) } == SQLITE_ROW {
-            let idx = unsafe { (self.column_int64)(stmt.ptr, 0) };
-            let step_type = unsafe { (self.column_int64)(stmt.ptr, 1) };
-            let status = unsafe { (self.column_int64)(stmt.ptr, 2) };
-            let ptr = unsafe { (self.column_blob)(stmt.ptr, 3) };
-            let len = unsafe { (self.column_bytes)(stmt.ptr, 3) };
-            let payload = if !ptr.is_null() && len > 0 {
-                unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize) }
-            } else {
-                &[]
-            };
-            if idx >= 0
-                && let Some(step) = decode_db_step(idx as u64, step_type, status, payload)
-            {
-                out.push(step);
-            }
-        }
-        out.reverse();
-        Some(out)
-    }
-}
-
-struct SqliteGuard {
-    ptr: *mut c_void,
-    free: unsafe extern "C" fn(*mut c_void) -> c_int,
-}
-
-impl Drop for SqliteGuard {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe { (self.free)(self.ptr) };
+            out.push(step);
         }
     }
-}
-
-/// Build a read-only SQLite URI (`file:<encoded>?mode=ro`) for `path`.
-fn sqlite_ro_uri(path: &Path) -> Option<CString> {
-    let raw = path.to_str()?;
-    let mut uri = String::with_capacity(raw.len() + 16);
-    uri.push_str("file:");
-    for b in raw.bytes() {
-        match b {
-            b'%' => uri.push_str("%25"),
-            b'?' => uri.push_str("%3f"),
-            b'#' => uri.push_str("%23"),
-            0 => return None,
-            _ => uri.push(b as char),
-        }
-    }
-    uri.push_str("?mode=ro");
-    CString::new(uri).ok()
+    out.reverse();
+    Some(out)
 }
 
 /// Minimal protobuf wire-format value for decoding `steps.step_payload` without extra crates.
@@ -783,7 +704,7 @@ fn read_db_tail_cached(db: &Path, after_idx: i64) -> Arc<Vec<Value>> {
     {
         *DB_READS.lock().unwrap().entry(db.to_path_buf()).or_default() += 1;
     }
-    let steps = Arc::new(api.query_steps_after(db, after_idx).unwrap_or_default());
+    let steps = Arc::new(query_steps_after(api, db, after_idx).unwrap_or_default());
     let mut cache = SESSION_CACHE.lock().unwrap();
     cache_put(&mut cache, db, DB_TAIL_CACHE_CAP, |e| &mut e.db_tail, CachedDbTail { db_stamp, wal_stamp, after_idx, steps: steps.clone() });
     steps
@@ -2109,6 +2030,7 @@ pub fn cache_invalidation_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{CStr, CString, c_char, c_void};
 
     #[test]
     fn an_agy_process_is_the_cli_without_a_subcommand() {

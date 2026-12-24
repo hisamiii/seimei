@@ -666,7 +666,13 @@ fn wire(app: &Arc<seimei_server::App>) {
             })
             .collect();
         let live = if live.is_empty() { "(none)".to_string() } else { live.join("\n") };
-        Some(format!("## Open board items\n{}\n\n## Shikigami at work\n{live}", a.board.lock().unwrap().text(false)))
+        let board = a.board.lock().unwrap();
+        let mut block = format!("## Open board items\n{}", board.text(false));
+        if let Some(paused) = board.paused_line() {
+            block.push_str(&format!("\n\n## Paused board items\n{paused}"));
+        }
+        block.push_str(&format!("\n\n## Shikigami at work\n{live}"));
+        Some(block)
     }));
 }
 

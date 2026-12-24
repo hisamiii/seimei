@@ -1273,11 +1273,26 @@ impl Tools {
             }
             "alias" => self.alias(a),
             "watch" => self.watch(a),
+            "recall" => self.recall(a),
             "session_peek" => self.session_peek(a),
             "session_message" => self.session_message(a),
             "session_spawn" => self.session_spawn(a),
             "session_close" => self.session_close(a),
             _ => text(&format!("Tool '{name}' not found"), true),
+        }
+    }
+
+    /// Ranked BM25 search over local memory files, tasks, and conversational events.
+    fn recall(&self, a: &Value) -> Value {
+        let q = arg(a, "q");
+        if q.trim().is_empty() {
+            return text("recall needs a non-empty query `q`.", true);
+        }
+        let scope = a["scope"].as_str();
+        let limit = a["limit"].as_u64().map(|n| n as usize).unwrap_or(crate::memory::DEFAULT_LIMIT);
+        match crate::memory::search(self.pool.state(), &q, scope, limit) {
+            Ok(hits) => text(&crate::memory::format_hits(&hits), false),
+            Err(e) => text(&e, true),
         }
     }
 

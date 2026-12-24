@@ -221,6 +221,76 @@ mod tests {
     }
 
     #[test]
+    fn deliver_appends_topic_cues_with_epoch_cooldown() {
+        let dir = std::env::temp_dir().join(format!("seimei-disp-trig-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("triggers.toml"),
+            "[[trigger]]\nid = \"eval\"\nkeywords = [\"model-ab\"]\ntext = \"use the real eval suite\"\n",
+        )
+        .unwrap();
+        let events = std::sync::Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = std::sync::Arc::new(std::sync::Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = std::sync::Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = std::sync::Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = std::sync::Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = std::sync::Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let tools = std::sync::Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: std::sync::Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: std::sync::Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: std::sync::Arc::new(crate::cost::Cost::new(&dir)),
+            secrets: std::sync::Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            push,
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events, &dir, usage, approvals, audit, tools);
+        let mut t = super::Turns::new(d);
+        t.set(Some(true), Some(false));
+
+        let first = t.deliver("check model-ab results".into(), vec![], Some(super::Source::User(1))).unwrap();
+        assert!(first.text.starts_with("check model-ab results\n\n[seimei] topic cues:\n- [eval]"), "{}", first.text);
+
+        // Same compaction epoch: cooldown suppresses repeat injection.
+        let second = t.deliver("check model-ab again".into(), vec![], Some(super::Source::User(2))).unwrap();
+        assert!(!second.text.contains("topic cues"), "{}", second.text);
+
+        // Compaction marker resets the cooldown epoch on next delivery.
+        std::fs::write(dir.join("compacted"), "").unwrap();
+        let third = t.deliver("model-ab after compact".into(), vec![], Some(super::Source::User(3))).unwrap();
+        assert!(third.text.contains("After compaction"), "{}", third.text);
+        assert!(third.text.contains("\n\nmodel-ab after compact\n\n[seimei] topic cues:\n- [eval]"), "{}", third.text);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn direct_tool_fence_and_cap_compact_triggers() {
         for tool in [
             "Bash",
@@ -235,7 +305,7 @@ mod tests {
         ] {
             assert!(super::is_direct_tool(tool), "expected direct tool: {tool}");
         }
-        for tool in ["mcp__seimei__summon", "mcp__seimei__peek", "mcp__seimei__tasks"] {
+        for tool in ["mcp__seimei__summon", "mcp__seimei__peek", "mcp__seimei__tasks", "mcp__seimei__recall"] {
             assert!(!super::is_direct_tool(tool), "expected non-direct tool: {tool}");
         }
         assert_eq!(super::direct_tool_steer(5), None);
@@ -1672,6 +1742,10 @@ struct Turns {
     just_compacted: bool,
     /// True while an automatic idle or cap `/compact` turn runs: suppresses compaction replies from leaking to chat.
     compacting: bool,
+    /// Hot-reloaded declarative topic triggers from `<state_dir>/triggers.toml`.
+    triggers: crate::triggers::TriggerCache,
+    /// Trigger IDs already appended in the current compaction epoch.
+    fired_triggers: std::collections::HashSet<String>,
 }
 
 /// What the session loop does after a message was handled.
@@ -1738,6 +1812,8 @@ impl Turns {
             direct_tools: 0,
             just_compacted: false,
             compacting: false,
+            triggers: crate::triggers::TriggerCache::new(),
+            fired_triggers: std::collections::HashSet::new(),
         }
     }
 
@@ -1765,6 +1841,7 @@ impl Turns {
         self.direct_tools = 0;
         self.just_compacted = false;
         self.compacting = false;
+        self.fired_triggers.clear();
     }
 
     /// Marks a handoff as started once so deploy.sh holds off even if the current turn is silent.
@@ -1976,6 +2053,8 @@ impl Turns {
     fn deliver(&mut self, mut text: String, images: Vec<(String, String)>, src: Option<Source>) -> Option<Content> {
         self.idle_due = None;
         self.stopping = false;
+        let is_user = matches!(src, Some(Source::User(_)));
+        let raw_user_text = is_user.then(|| text.clone());
         if !self.notes.is_empty() {
             let notes: Vec<String> =
                 self.notes.drain(..).map(|n| format!("- {}", n.rsplit('\0').next().unwrap_or(""))).collect();
@@ -1994,7 +2073,12 @@ impl Turns {
         }
         let (text_restored, restored) = self.restore(text);
         text = text_restored;
-        let is_user = matches!(src, Some(Source::User(_)));
+        // Append topic cues strictly to the end of the incoming user turn so prefix KV caches stay warm.
+        if let Some(raw) = raw_user_text
+            && let Some(cues) = self.triggers.match_block(&self.d.state, &raw, &mut self.fired_triggers)
+        {
+            text = if text.is_empty() { cues } else { format!("{text}\n\n{cues}") };
+        }
         // Emit `[style]` only every 8 user turns and right after compaction, avoiding repeated trailers in checkpoints.
         if self.style.should_emit(is_user, restored) {
             text = crate::style::with(&text, &crate::style::text(&self.d.state));
@@ -2028,8 +2112,16 @@ impl Turns {
         let compacted = self.d.state.join("compacted");
         if compacted.exists() {
             let _ = std::fs::remove_file(&compacted);
+            self.fired_triggers.clear();
             let state = self.d.recall.get().and_then(|f| f()).unwrap_or_default();
-            let back = crate::recall::block(&self.d.notes_path(), &self.events.before(None, 3000), &state);
+            let agy_hint = self.d.harness_key() == crate::agy::KIND;
+            let back = crate::recall::block_at_for(
+                &self.d.notes_path(),
+                &self.events.before(None, 3000),
+                &state,
+                chrono::Local::now().date_naive(),
+                agy_hint,
+            );
             text = if text.is_empty() { back } else { format!("{back}\n\n{text}") };
             restored = true;
         }
@@ -2188,6 +2280,7 @@ impl Turns {
             Ev::Compacted => {
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
                 self.style.on_compacted();
+                self.fired_triggers.clear();
                 self.just_compacted = true;
                 self.events.add(json!({"type": "system", "text": "Context compacted."}));
             }

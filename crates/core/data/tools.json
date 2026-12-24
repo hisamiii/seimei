@@ -1036,6 +1036,35 @@
     "type": "object"
    },
    "name": "ask"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Search seimei's local BM25 FTS5 memory index (rules, state, assets, notes-archive, research, external memory, tasks, and conversational events; tool noise excluded). Preserves exact tokens like hyphenated names, #id, and paths.",
+   "inputSchema": {
+    "properties": {
+     "q": {
+      "type": "string",
+      "description": "query terms or exact identifiers (e.g. #819, foo-bar, OIDC)"
+     },
+     "scope": {
+      "type": "string",
+      "description": "optional scope: all (default), rules, state, assets, archive, research, memory, tasks, events (comma-separated allowed)"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 25,
+      "default": 8
+     }
+    },
+    "required": [
+     "q"
+    ],
+    "type": "object"
+   },
+   "name": "recall"
   }
  ],
  "shikigami": {
