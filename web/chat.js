@@ -18,6 +18,7 @@ const input = $('input'), sendBtn = $('send'), stopBtn = $('stop');
 let live = null;
 let liveText = '';
 let liveFrozenNodes = 0;
+let liveRe = null;
 
 export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
 // Whether the reader sits at the bottom; content that grows later (pictures loading) keeps them there.
@@ -1022,6 +1023,9 @@ export class Renderer {
     this.folded = null;
     this.lastUser = null;
     this.between = false;
+    // Recent user message anchors so a late reply from an earlier turn renders before the next user message.
+    this.users = [];
+    this.maxAnsweredRe = 0;
     // Trajectory: the dispatcher turn being drawn.
     this.turn = null;
     this.cur = null;
@@ -1029,14 +1033,21 @@ export class Renderer {
     this.spoken = new Set();
   }
 
-  put(node) {
+  put(node, before = this.before) {
     // The last thing drawn, when it is an approval card (add sets it after this)
     this.card = null;
     if (this.cur && !node.dataset.id) node.dataset.id = this.cur;
-    this.target.insertBefore(node, this.before);
+    this.target.insertBefore(node, before);
     // What the last drawn node says happened ("dev finished"): a trigger line naming it right after repeats it
     this.said = node.dataset.said || null;
     return node;
+  }
+
+  hoistTarget(re) {
+    if (this.lane !== 'c' || !(re > 0)) return null;
+    this.users = this.users.filter((u) => u.start.isConnected);
+    const u = this.users.find((x) => x.id > re);
+    return u && this.maxAnsweredRe < u.id ? u : null;
   }
 
   trig(ev) {
@@ -1150,8 +1161,9 @@ export class Renderer {
     }
     if (ev.type === 'offer') return this.offer(ev);
     this.cur = ev.id;
-    if (ev.type !== 'tool_result') this.folded = null;
-    this.daily(ev);
+    const hoist = ev.type === 'assistant' && !ev.re_pin && ev.re ? this.hoistTarget(ev.re) : null;
+    if (ev.type !== 'tool_result' && !hoist) this.folded = null;
+    if (!hoist) this.daily(ev);
     // Each dispatcher turn in the trajectory opens with what started it.
     if (this.lane === 't' && ev.turn && ev.turn !== this.turn && ev.type !== 'tool_result') {
       this.turn = ev.turn;
@@ -1160,12 +1172,12 @@ export class Renderer {
       this.trig(ev);
     } else if (this.lane === 't' && !ev.turn) this.turn = null;
     // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it.
-    if (this.lane === 'c' && ev.from && ev.from !== this.from && ev.type !== 'tool_result' && ev.type !== 'user') {
+    if (this.lane === 'c' && !hoist && ev.from && ev.from !== this.from && ev.type !== 'tool_result' && ev.type !== 'user') {
       this.from = ev.from;
       this.activity?.finish();
       this.activity = null;
       this.trig(ev);
-    } else if (this.lane === 'c' && !ev.from) this.from = null;
+    } else if (this.lane === 'c' && !hoist && !ev.from) this.from = null;
     // The summoned and question cards already say it.
     if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask')) return;
     if (ev.type === 'tool') {
@@ -1197,7 +1209,7 @@ export class Renderer {
       }
       return;
     }
-    this.activity = null;
+    if (!hoist) this.activity = null;
     // A voice call flows into the chat like typed messages, with a voice mark: no card, no summary.
     if (ev.type === 'voice_end' || ev.type === 'voice_summary') return;
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
@@ -1207,11 +1219,16 @@ export class Renderer {
         said.set(ev.id, ev.text);
         capMap(said, 600);
       }
+      let userStart = null;
       // Sent from a side thread: the thread's name above the message, one tap from it
-      if (ev.type === 'user' && ev.thread) this.put(threadLine(ev));
+      if (ev.type === 'user' && ev.thread) userStart = this.put(threadLine(ev));
       // In a side thread: what seimei wrote to it, over its message
-      if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
-      const node = this.put(message(ev));
+      if (ev.type === 'user' && ev.from) {
+        const trig = this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
+        userStart ??= trig;
+      }
+      const node = this.put(message(ev), hoist ? hoist.start : this.before);
+      userStart ??= node;
       if (ev.type === 'assistant' && ev.id != null) {
         this.byId.set(String(ev.id), { type: 'assistant', node });
         capMap(this.byId, 512);
@@ -1222,13 +1239,26 @@ export class Renderer {
       }
       if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
       if (ev.type === 'user') {
+        if (this.lane === 'c' && ev.id) {
+          this.users.push({ id: ev.id, start: userStart, prevUser: this.lastUser, prevBetween: this.between });
+          if (this.users.length > 64) this.users.shift();
+        }
         this.lastUser = ev.id;
         this.between = false;
+      } else if (hoist) {
+        if (ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
+        if ((hoist.prevUser !== ev.re || hoist.prevBetween) && ((this.global && said.has(ev.re)) || ev.re_text)) {
+          node.prepend(anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
+        }
+        hoist.prevBetween = false;
       } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && ((this.global && said.has(ev.re)) || ev.re_text)) {
         // A reply far from what it answers says which message that was.
         // re_pin: seimei named the message (re:), so the chip shows even right after it.
+        if (ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
         node.prepend(anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         this.between = false;
+      } else if (ev.re && ev.re > this.maxAnsweredRe) {
+        this.maxAnsweredRe = ev.re;
       }
       if (this.global && ev.type === 'assistant') replyable(node, ev, ev.text || '');
       if (this.lane === 't' && ev.type === 'assistant') {
@@ -1398,17 +1428,24 @@ export function clearLive() {
   live = null;
   liveText = '';
   liveFrozenNodes = 0;
+  liveRe = null;
 }
 
 // Streaming text of the running turn, in the lane the turn belongs to.
-export function onDelta(text, lane) {
+export function onDelta(text, lane, re = null) {
   liveText += text;
   if (!live) {
     stickLive = pinned;
     live = el('div', 'msg assistant live');
     live.hidden = lane !== (S.lane === 't' ? 't' : 'c');
     liveFrozenNodes = 0;
-    (lane === 't' ? traj : thread).append(live);
+    liveRe = typeof re === 'number' && re > 0 ? re : null;
+    if (lane === 't') {
+      traj.append(live);
+    } else {
+      const before = liveRe ? (main.hoistTarget(liveRe)?.start || (pending.size ? thread.querySelector(':scope > .msg.user.pending') : null)) : null;
+      thread.insertBefore(live, before);
+    }
     syncWorking();
     if (document.hidden) {
       liveDirty = true;
@@ -1481,8 +1518,17 @@ export function addEvent(ev) {
     pending.delete(ev.cid);
   }
   if (ev.type === 'assistant') clearLive();
-  route(ev);
-  if (live) live.parentNode.append(live);
+  const firstPending = ev.type === 'assistant' && !ev.re_pin && ev.re && !inTraj(ev) && pending.size > 0 && main.lastUser === ev.re
+    ? thread.querySelector(':scope > .msg.user.pending')
+    : null;
+  if (firstPending) main.before = firstPending;
+  try {
+    route(ev);
+  } finally {
+    if (firstPending) main.before = null;
+  }
+  // Keep an active turn's streaming bubble above a newer user message sent mid-turn.
+  if (live && !(live.parentNode === thread && liveRe && main.hoistTarget(liveRe))) live.parentNode.append(live);
   hello();
   if (stick) {
     trimLiveDom();
@@ -1813,7 +1859,7 @@ async function deliver(text, sending, reply = null) {
   pending.set(cid, node);
   if (S.lane !== 'c') showLane('c');
   thread.append(node);
-  if (live?.parentNode === thread) thread.append(live);
+  if (live?.parentNode === thread && !liveRe) thread.append(live);
   hello();
   toBottom();
   try {

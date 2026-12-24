@@ -150,6 +150,10 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
     private val notesSeen = ArrayList<String>()
     private var lastUser = 0L
     private var between = false
+    // Recent user message anchors so a late reply from an earlier turn renders before the next user message.
+    private class UserMark(val id: Long, val startIdx: Int, val prevUser: Long, var prevBetween: Boolean)
+    private val users = ArrayList<UserMark>()
+    private var maxAnsweredRe = 0L
     // Trajectory: the dispatcher turn being drawn.
     private var turn = 0L
     private var from = 0L
@@ -178,6 +182,29 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         lastSaid = null
         card = null
         return items.size - 1
+    }
+
+    private fun hoistTarget(re: Long): UserMark? {
+        if (lane != "c" || re <= 0L) return null
+        val u = users.firstOrNull { it.id > re } ?: return null
+        return if (maxAnsweredRe < u.id && u.startIdx in 0..items.size) u else null
+    }
+
+    private fun insertAt(idx: Int, item: Item): Int {
+        items.add(idx, item)
+        if (fold >= idx) fold++
+        if (activity >= idx) activity++
+        for (k in tools.keys.toList()) tools[k]?.let { if (it >= idx) tools[k] = it + 1 }
+        for (k in notes.keys.toList()) notes[k]?.let { if (it >= idx) notes[k] = it + 1 }
+        for (k in approvals.keys.toList()) approvals[k]?.let { if (it >= idx) approvals[k] = it + 1 }
+        for (k in msgAt.keys.toList()) msgAt[k]?.let { if (it >= idx) msgAt[k] = it + 1 }
+        for (k in asks.keys.toList()) asks[k]?.let { (owner, i) ->
+            if (owner === this && i >= idx) asks[k] = owner to (i + 1)
+        }
+        val shifted = users.map { u -> if (u.startIdx >= idx) UserMark(u.id, u.startIdx + 1, u.prevUser, u.prevBetween) else u }
+        users.clear()
+        users.addAll(shifted)
+        return idx
     }
 
     private fun trig(key: String, why: String) {
@@ -272,8 +299,11 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             msgAt[ev.optLong("re")]?.let { i -> (items[i] as? Item.Msg)?.let { items[i] = it.copy(offer = true) } }
             return
         }
-        if (type != "tool_result") fold = -1
-        daily(t)
+        val id = ev.optLong("id")
+        val re = ev.optLong("re")
+        val hoist = if (type == "assistant" && !ev.optBoolean("re_pin") && re > 0L) hoistTarget(re) else null
+        if (type != "tool_result" && hoist == null) fold = -1
+        if (hoist == null) daily(t)
         // Each dispatcher turn in the trajectory opens with what started it.
         val turnId = ev.optLong("turn")
         if (lane == "t" && turnId > 0 && turnId != turn && type != "tool_result") {
@@ -283,11 +313,11 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         } else if (lane == "t" && turnId == 0L) turn = 0
         // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it.
         val fromId = ev.optLong("from")
-        if (lane == "c" && fromId > 0 && fromId != from && type != "tool_result") {
+        if (lane == "c" && hoist == null && fromId > 0 && fromId != from && type != "tool_result") {
             from = fromId
             activity = -1
             trig("from$key", ev.str("why"))
-        } else if (lane == "c" && fromId == 0L) from = 0
+        } else if (lane == "c" && hoist == null && fromId == 0L) from = 0
         // The summoned card already says it; a question shows as its own card (as on the web).
         if (type == "tool" && ev.str("name") in setOf("mcp__seimei__summon", "AskUserQuestion", "mcp__seimei__ask")) return
         if (type == "tool") {
@@ -326,18 +356,20 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             }
             return
         }
-        activity = -1
-        val id = ev.optLong("id")
+        if (hoist == null) activity = -1
         // A voice call flows into the chat like typed messages, with a wave: no card, no summary.
         if (type == "voice_end" || type == "voice_summary") return
         // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
         if (type == "voice") return add(JSONObject(ev.toString()).put("type", if (ev.str("who") == "user") "user" else "assistant").put("voice", true))
         if (type == "user" || type == "assistant") {
             if (id > 0) said[id] = ev.str("text")
-            val re = ev.optLong("re")
             val anchor = when {
                 type == "user" && ev.str("quote").isNotEmpty() ->
                     Anchor(anchorText(ev.str("quote")), "e${ev.optLong("quote_id")}", ev.str("quote_lane").ifEmpty { "t" })
+                hoist != null ->
+                    if ((re != hoist.prevUser || hoist.prevBetween) && (said.containsKey(re) || ev.str("re_text").isNotEmpty()))
+                        Anchor(anchorText(said[re] ?: ev.str("re_text")), "e$re", "c")
+                    else null
                 // A reply far from what it answers says which message that was.
                 // re_pin: seimei named the message (re:), so the chip shows even right after it.
                 type == "assistant" && re > 0 && (ev.optBoolean("re_pin") || re != lastUser || between)
@@ -345,21 +377,33 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
                     Anchor(anchorText(said[re] ?: ev.str("re_text")), "e$re", "c")
                 else -> null
             }
+            val userStart = if (type == "user") items.size else -1
             if (type == "user") {
+                if (lane == "c" && id > 0L) {
+                    users.add(UserMark(id, userStart, lastUser, between))
+                    if (users.size > 64) users.removeAt(0)
+                }
                 lastUser = id
                 between = false
-            } else if (anchor != null) between = false
+            } else if (hoist != null) {
+                if (re > maxAnsweredRe) maxAnsweredRe = re
+                hoist.prevBetween = false
+            } else {
+                if (re > maxAnsweredRe) maxAnsweredRe = re
+                if (anchor != null) between = false
+            }
             if (type == "user" && ev.optBoolean("voice")) spoken.add(id)
             val voiced = ev.optBoolean("voice") || (type == "assistant" && re in spoken)
             val imgs = ev.optJSONArray("images")
             val files = ev.optJSONArray("files")
             val local = ev.optJSONArray("attachments").objects().map { it.localRef() }
-            val at = put(Item.Msg(key, type, ev.str("text"), List(imgs?.length() ?: 0) { imgs!!.getString(it) }, t,
+            val msg = Item.Msg(key, type, ev.str("text"), List(imgs?.length() ?: 0) { imgs!!.getString(it) }, t,
                 List(files?.length() ?: 0) { files!!.getJSONObject(it).fileRef() }, anchor,
                 if (lane == "t" && type == "assistant") id else 0,
                 thread = ev.str("thread"), threadName = ev.str("thread_name"),
                 // "from" is a number on seimei's events (the turn's trigger), a name on a thread's
-                sender = (ev.opt("from") as? String).orEmpty(), voiced = voiced, local = local))
+                sender = (ev.opt("from") as? String).orEmpty(), voiced = voiced, local = local)
+            val at = if (hoist != null) insertAt(hoist.startIdx, msg) else put(msg)
             if (id > 0) msgAt[id] = at
             return
         }

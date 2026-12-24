@@ -360,6 +360,40 @@ class ChatTest {
         assertNull(harnessLabel(""))
     }
 
+    @Test fun lateReplyHoistsBeforeNextUserMessageWithoutBogusQuote() {
+        val c = Chat(utc)
+        c.add(ev("user", kv = arrayOf("text" to "turn N question")))
+        val u1 = id
+        c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "t1", "summary" to "ls")))
+        c.add(ev("user", kv = arrayOf("text" to "how much sniping did it take")))
+        val u2 = id
+        c.add(ev("assistant", kv = arrayOf("text" to "turn N answer", "lane" to "c", "re" to u1)))
+        val a1 = id
+        c.add(ev("tool_result", kv = arrayOf("tool_id" to "t1", "text" to "ok", "error" to false)))
+        c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "t2", "summary" to "pwd")))
+        c.add(ev("offer", kv = arrayOf("re" to a1, "lane" to "c")))
+
+        val rows = c.items.filter { it !is Item.Day }
+        assertEquals(5, rows.size)
+        assertEquals("turn N question", (rows[0] as Item.Msg).text)
+        val act1 = rows[1] as Item.Activity
+        assertEquals(false, act1.calls[0].running)
+        val reply = rows[2] as Item.Msg
+        assertEquals("turn N answer", reply.text)
+        assertNull(reply.anchor)
+        assertEquals(true, reply.offer)
+        assertEquals("how much sniping did it take", (rows[3] as Item.Msg).text)
+        assertEquals("t2", (rows[4] as Item.Activity).calls[0].id)
+
+        // Explicit re_pin stays at the tail with its quote chip.
+        c.add(ev("assistant", kv = arrayOf("text" to "turn N+1 answer", "lane" to "c", "re" to u2)))
+        c.add(ev("assistant", kv = arrayOf("text" to "late unpinned after answered", "lane" to "c", "re" to u1)))
+        c.add(ev("assistant", kv = arrayOf("text" to "pinned back", "lane" to "c", "re" to u1, "re_pin" to true)))
+        val tail = c.items.filterIsInstance<Item.Msg>().takeLast(3)
+        assertEquals(listOf("turn N+1 answer", "late unpinned after answered", "pinned back"), tail.map { it.text })
+        assertEquals("e$u1", tail[2].anchor?.goto)
+    }
+
 }
 
 class MarkdownTest {

@@ -243,7 +243,7 @@ function handle(ev) {
     if (!ev.busy) clearLive();
     render();
   } else if (ev.type === 'delta') {
-    onDelta(ev.text, ev.lane);
+    onDelta(ev.text, ev.lane, ev.re);
   } else if (ev.type === 'workers') {
     setWorkers(ev);
   } else if (ev.type === 'w') {
