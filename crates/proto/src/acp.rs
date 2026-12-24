@@ -985,6 +985,17 @@ impl Client {
         self.codex.is_none() && self.init["agentInfo"]["name"] == json!("Antigravity ACP Server")
     }
 
+    /// The raw names of tool calls currently in flight (not yet completed or failed), as the reader task last saw them. Used to decide when a steer-cancel is safe.
+    pub fn inflight_tool_names(&self) -> Vec<String> {
+        let Some(slot) = &self.slot else { return vec![] };
+        slot.calls
+            .lock()
+            .unwrap()
+            .values()
+            .map(|c| if !c.name.is_empty() { c.name.clone() } else { c.title.clone() })
+            .collect()
+    }
+
     /// Whether the ACP agent supports `session/close`.
     pub fn supports_close(&self) -> bool {
         self.codex.is_none() && self.init["agentCapabilities"]["sessionCapabilities"]["close"].is_object()

@@ -24,6 +24,8 @@ pub struct Session {
     steers: usize,
     /// Interrupt was requested for the active turn; waiting messages are dropped on turn end.
     stopping: bool,
+    /// A steer triggered session/cancel on a non-steerable agent; the cancelled turn's end delivers waiting messages instead of dropping them.
+    steer_cancel: bool,
     waiting: Vec<(String, Vec<(String, String)>)>,
     /// The reply so far, whole once something else comes.
     reply: String,
@@ -176,6 +178,7 @@ impl Session {
             turn: false,
             steers: 0,
             stopping: false,
+            steer_cancel: false,
             waiting: vec![],
             reply: String::new(),
             thought: String::new(),
@@ -192,6 +195,20 @@ impl Session {
     /// Whether a message sent mid-turn can steer the running turn directly.
     fn can_steer(&self) -> bool {
         self.is_agy || self.client.supports_steer()
+    }
+
+    /// Whether a steer-cancel is safe right now: only when a `self.wait`-style tool (name contains "wait") is in flight. Such tools are designed to be interrupted. Any other state (no tool, or a regular tool mid-call) waits for the natural turn end, matching the previous behavior and avoiding races with in-flight replies.
+    fn safe_to_steer_cancel(&self) -> bool {
+        let names = self.client.inflight_tool_names();
+        !names.is_empty() && names.iter().all(|name| name.to_lowercase().contains("wait"))
+    }
+
+    /// Trigger a steer-cancel if steers are queued, it is safe, and not already pending.
+    fn maybe_steer_cancel(&mut self) {
+        if !self.steer_cancel && !self.waiting.is_empty() && self.safe_to_steer_cancel() {
+            self.steer_cancel = true;
+            let _ = self.client.cancel();
+        }
     }
 
     /// A new turn (or a mid-turn steer) on a message: its text, plus image and audio blocks where the agent takes them.
@@ -334,7 +351,9 @@ impl Session {
                 if std::mem::take(&mut self.steers) > 0 {
                     self.queue.push_back(Ev::Step);
                 }
-                let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
+                // A steer-cancelled turn delivers its waiting messages; a user stop drops them.
+                let steer_cancelled = std::mem::take(&mut self.steer_cancel) && end.as_deref() == Ok("cancelled");
+                let cancelled = std::mem::take(&mut self.stopping) || (end.as_deref() == Ok("cancelled") && !steer_cancelled);
                 let succeeded = !cancelled && end.as_deref() == Ok("end_turn");
                 // A thought-only turn (agent_thought_chunk but no agent_message_chunk): surface the thought as the reply.
                 // Only on a cleanly finished turn: a user-cancelled turn interrupted mid-thought keeps the thought log-only.
@@ -358,7 +377,7 @@ impl Session {
                     }
                 }
                 self.push_usage().await;
-                if !cancelled && succeeded && !self.waiting.is_empty() {
+                if (!cancelled && succeeded || steer_cancelled) && !self.waiting.is_empty() {
                     // What came during the turn goes on as the next one; `continuing` tells workers not to report done yet.
                     let waiting = std::mem::take(&mut self.waiting);
                     let waiting_n = waiting.len();
@@ -418,6 +437,8 @@ impl Harness for Session {
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         if self.turn && !self.can_steer() {
             self.waiting.push((text.to_string(), images.to_vec()));
+            // Queue the steer and cancel if a self.wait-style tool is in flight so it is delivered without waiting for the whole prompt.
+            self.maybe_steer_cancel();
             return Ok(());
         }
         self.start(text, images)
@@ -437,6 +458,7 @@ impl Harness for Session {
 
     fn interrupt(&mut self) -> Fut<'_, Result<(), String>> {
         self.stopping = self.turn;
+        self.steer_cancel = false;
         self.waiting.clear();
         Box::pin(async move { self.client.cancel().map_err(|e| e.to_string()) })
     }
@@ -476,6 +498,7 @@ impl Harness for Session {
     fn clear_queued(&mut self) -> usize {
         let n = self.waiting.len();
         self.waiting.clear();
+        self.steer_cancel = false;
         n
     }
 
@@ -793,6 +816,7 @@ mod tests {
             turn: false,
             steers: 0,
             stopping: false,
+            steer_cancel: false,
             waiting: vec![],
             reply: String::new(),
             thought: String::new(),
@@ -1156,5 +1180,134 @@ mod tests {
         let gone = dir.join("gone.sh").display().to_string();
         assert!(account_env(&gone, "auto").await.unwrap_err().contains("did not run"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A steer sent while a `self.wait`-style tool call is in flight on a non-steerable agent triggers session/cancel, and the cancelled turn's end delivers the steer as a new prompt instead of dropping it or waiting for the full wait duration.
+    #[tokio::test]
+    async fn a_steer_during_self_wait_cancels_and_delivers() {
+        let (mut sess, dir) = fake("selfwait-steer", false, false).await;
+        // Start a turn blocked in a self.wait-style tool call.
+        sess.send("!selfwait", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // Wait for the tool call to be registered and the initial text.
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Waiting") => break,
+                _ => {}
+            }
+        }
+
+        // The self.wait tool call is in flight; a steer should trigger cancel.
+        sess.send("steer message", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        assert!(sess.steer_cancel, "self.wait in flight should trigger steer cancel");
+
+        // Drain until the cancelled turn ends and the steer is delivered.
+        let mut events: Vec<Ev> = vec![];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
+                .await
+                .expect("timed out waiting for steer delivery")
+                .expect("stream ended");
+            let is_final_end = matches!(&ev, Ev::End(e) if !e.continuing);
+            events.push(ev);
+            if is_final_end {
+                break;
+            }
+        }
+
+        let kinds: Vec<String> = events
+            .iter()
+            .map(|ev| match ev {
+                Ev::Step => "step".into(),
+                Ev::Text(t) => format!("text:{t}"),
+                Ev::Reply(t) => format!("reply:{t}"),
+                Ev::End(e) if e.continuing => "end:continuing".into(),
+                Ev::End(e) => format!("end:{}", e.error.as_deref().unwrap_or("")),
+                _ => "other".into(),
+            })
+            .collect();
+        assert!(
+            kinds.contains(&"end:continuing".to_string()),
+            "expected a continuing end after steer-cancel, got {kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|k| k.contains("steer message")),
+            "expected the steer to be delivered, got {kinds:?}"
+        );
+        assert!(!sess.steer_cancel, "steer_cancel should be cleared after turn end");
+        assert!(sess.waiting.is_empty(), "waiting should be empty after delivery");
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A steer sent during a regular (non-wait) tool call does NOT trigger cancel;
+    /// it waits for the natural turn end, matching the previous behavior.
+    #[tokio::test]
+    async fn a_steer_during_regular_tool_does_not_cancel() {
+        let (mut sess, dir) = fake("regular-tool-steer", false, false).await;
+        // !tool asks for permission; the tool call is in flight but not a wait tool.
+        sess.send("!tool echo hi", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // Wait for the tool call to appear.
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Tool { .. } => break,
+                _ => {}
+            }
+        }
+
+        // Send a steer while the regular tool call is in flight (awaiting permission).
+        sess.send("steer message", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        assert!(!sess.steer_cancel, "regular tool in flight should NOT trigger steer cancel");
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A user stop during a steer-cancel wait drops the queued steers.
+    #[tokio::test]
+    async fn a_user_stop_during_steer_cancel_drops_queued_steers() {
+        let (mut sess, dir) = fake("stop-during-steer", false, false).await;
+        sess.send("!selfwait", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Waiting") => break,
+                _ => {}
+            }
+        }
+
+        // Queue a steer (triggers cancel), then user stops before the turn ends.
+        sess.send("steer message", &[]).unwrap();
+        assert!(sess.steer_cancel);
+        sess.interrupt().await.unwrap();
+        assert!(!sess.steer_cancel, "interrupt clears steer_cancel");
+        assert!(sess.waiting.is_empty(), "interrupt clears waiting");
+        assert!(sess.stopping, "interrupt sets stopping");
+
+        // The turn ends as cancelled (user stop), not as a continuing steer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
+                .await
+                .expect("timed out waiting for turn end")
+                .expect("stream ended");
+            if let Ev::End(e) = ev {
+                assert!(!e.continuing, "user stop must not continue with steers");
+                assert_eq!(e.error.as_deref(), Some("cancelled"));
+                break;
+            }
+        }
+        assert!(!sess.turn);
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
