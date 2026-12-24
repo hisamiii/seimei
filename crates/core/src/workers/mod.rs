@@ -3657,6 +3657,7 @@ impl Pool {
             max_peer_turns,
             peer_turns,
             harness: harness.map(String::from),
+            account: s.account.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(String::from),
             tools,
             worktree: tree.clone(),
             ..Record::default()
@@ -5001,6 +5002,154 @@ mod tests {
         sess.tasks.clear();
         sess.finish(TurnEnd { result: Some("done".into()), error: None, continuing: false, dropped: 0 }).await;
         assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn summon_preserves_explicit_account_and_rotate_carries_it() {
+        let dir = std::env::temp_dir().join(format!("seimei-acct-summon-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts {
+            events,
+            board,
+            usage,
+            approvals,
+            audit,
+            terminal: "xterm".into(),
+            plugins,
+        };
+        let pool = Pool::new(&dir, "bypassPermissions", "test", parts).unwrap();
+        let args_log = dir.join("helper-args.log");
+        let helper = dir.join("account-helper.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho 'stop-after-account' >&2\nexit 1\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = pool.agents.set(BTreeMap::from([(
+            "mock".into(),
+            Agent {
+                command: "mock-agent".into(),
+                args: vec![],
+                env: vec![],
+                protocol: "acp".into(),
+                model: Some("m1".into()),
+                models: vec!["m1".into()],
+                account_command: Some(helper.display().to_string()),
+            },
+        )]));
+
+        // Link a real board task to verify task_id never drops or overrides explicit account.
+        let task_id = pool
+            .board
+            .lock()
+            .unwrap()
+            .add(crate::tasks::NewTask {
+                title: "#815 Account test",
+                project: "test",
+                owner: "seimei",
+                state: "open",
+                worker: None,
+                numbered: true,
+                tid: Some("#815"),
+                note: None,
+            })
+            .unwrap()
+            .id;
+        let err = pool
+            .summon(Summon {
+                name: "acct-worker".into(),
+                task: "test explicit account".into(),
+                cwd: dir.display().to_string(),
+                model: "m1".into(),
+                effort: None,
+                context: "256k".into(),
+                subagents: String::new(),
+                project: None,
+                link: Some(task_id),
+                tools: vec![],
+                mode: None,
+                harness: Some("acp:mock".into()),
+                account: Some(" acct3 ".into()),
+                worktree: None,
+                quiet: false,
+                ephemeral: false,
+                timeout_mins: None,
+                handoff_from: None,
+                role: None,
+                can_message: vec![],
+                max_peer_turns: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("stop-after-account"), "{err}");
+
+        let w = pool.find("acct-worker").unwrap();
+        assert_eq!(w.rec().account.as_deref(), Some("acct3"));
+        assert_eq!(w.spec().unwrap().account.as_deref(), Some("acct3"));
+
+        // Rotating carries the resolved account onto the replacement worker.
+        let rot_err = pool.rotate(&w, "continue".into(), None, 5, false).await.err().unwrap();
+        assert!(rot_err.contains("stop-after-account"), "{rot_err}");
+
+        // Blank account normalizes to None and invokes the helper with --account auto.
+        let blank_err = pool
+            .summon(Summon {
+                name: "acct-blank".into(),
+                task: "test blank account".into(),
+                cwd: dir.display().to_string(),
+                model: "m1".into(),
+                effort: None,
+                context: "256k".into(),
+                subagents: String::new(),
+                project: None,
+                link: None,
+                tools: vec![],
+                mode: None,
+                harness: Some("acp:mock".into()),
+                account: Some("  ".into()),
+                worktree: None,
+                quiet: false,
+                ephemeral: true,
+                timeout_mins: None,
+                handoff_from: None,
+                role: None,
+                can_message: vec![],
+                max_peer_turns: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(blank_err.contains("stop-after-account"), "{blank_err}");
+        let blank = pool.find("acct-blank").unwrap();
+        assert_eq!(blank.rec().account, None);
+        assert_eq!(blank.spec().unwrap().account, None);
+
+        let lines: Vec<String> = std::fs::read_to_string(&args_log).unwrap().lines().map(String::from).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "env --account acct3 --json",
+                "env --account acct3 --json",
+                "env --account auto --json",
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
