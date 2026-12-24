@@ -644,6 +644,110 @@ mod tests {
         );
         assert_eq!(class(&mixed), Class::User);
     }
+
+    #[tokio::test]
+    async fn dropped_and_held_events_are_not_silently_lost_and_interleaved_reply_keeps_its_re() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("seimei-disp-order-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: Arc::new(crate::cost::Cost::new(&dir)),
+            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            push,
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
+        let mut t = super::Turns::new(d.clone());
+        t.set(Some(true), Some(false));
+
+        // Turn N starts with user(1), calls a tool, user(3) arrives mid-turn, then turn N replies with re: 1.
+        let u1 = events.add(json!({"type": "user", "text": "turn N"}))["id"].as_i64().unwrap();
+        t.deliver("turn N".into(), vec![], Some(super::Source::User(u1)));
+        let _ = t.handle(super::Ev::Step).await;
+        let _ = t
+            .handle(super::Ev::Tool {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: json!({"command": "echo hi"}),
+                display: None,
+                agent: None,
+            })
+            .await;
+        let u2 = events.add(json!({"type": "user", "text": "turn N+1"}))["id"].as_i64().unwrap();
+        t.deliver("turn N+1".into(), vec![], Some(super::Source::User(u2)));
+        let _ = t.handle(super::Ev::Reply("turn N reply".into())).await;
+        let _ = t.handle(super::Ev::Step).await;
+        let _ = t.handle(super::Ev::Reply("turn N+1 reply".into())).await;
+
+        let logged = events.after(0);
+        let r1 = logged.iter().find(|e| e["text"] == "turn N reply").unwrap();
+        let r2 = logged.iter().find(|e| e["text"] == "turn N+1 reply").unwrap();
+        assert_eq!(r1["re"], u1);
+        assert!(r1.get("re_pin").is_none());
+        assert_eq!(r2["re"], u2);
+
+        // Dropped queued messages emit an error note instead of vanishing silently.
+        let _ = t
+            .handle(super::Ev::End(crate::harness::TurnEnd {
+                error: Some("backend error".into()),
+                dropped: 2,
+                ..crate::harness::TurnEnd::default()
+            }))
+            .await;
+        assert!(events.after(0).iter().any(|e| {
+            e["type"] == "system"
+                && e["level"] == "error"
+                && e["lane"] == "c"
+                && e["text"] == "The 2 messages sent during the turn did not go."
+        }));
+
+        // A held event-turn reply flushes to the trajectory on session roll rather than leaking or dropping.
+        t.deliver("event".into(), vec![], Some(super::Source::Event("job finished".into(), super::Class::Other)));
+        let _ = t.handle(super::Ev::Step).await;
+        let _ = t.handle(super::Ev::Reply("held event reply".into())).await;
+        assert!(t.held.is_some());
+        t.rolled(false);
+        assert!(t.held.is_none());
+        assert!(events.after(0).iter().any(|e| e["type"] == "assistant" && e["text"] == "held event reply"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Lowercase, one space between words.
@@ -1411,6 +1515,7 @@ impl Dispatcher {
                     }
                     (delay, failures) = (Duration::from_secs(1), 0);
                     let why = t.session(&mut *session, &mut rx).await;
+                    t.route_held(false);
                     self.takes_audio.store(false, Ordering::Relaxed);
                     session.close().await;
                     t.cancel_handoff();
@@ -1639,6 +1744,7 @@ impl Turns {
     /// A session connected: when it is new in place of one that could not be resumed, its first message is seeded with the handoff and the After compaction block.
     fn rolled(&mut self, new: bool) {
         // A handoff turn the last session did not finish: close its marker and release any waiter.
+        self.route_held(false);
         self.cancel_handoff();
         let handoff = self.d.state.join("handoff.md");
         if !new {
@@ -2104,7 +2210,7 @@ impl Turns {
             Ev::End(end) => {
                 self.d.usage.nudge();
                 self.handed_off();
-                return self.end(end.error);
+                return self.end(end.error, end.dropped);
             }
         }
         After::Nothing
@@ -2179,7 +2285,7 @@ impl Turns {
         }
     }
 
-    fn end(&mut self, failed: Option<String>) -> After {
+    fn end(&mut self, failed: Option<String>, dropped: usize) -> After {
         // The held reply ended the turn: it is what the turn has to say, so it goes to the chat, unless only noise started the turn.
         self.route_held(self.class != Class::Noise);
         if self.d.tools.offer.swap(false, Ordering::SeqCst) {
@@ -2208,6 +2314,13 @@ impl Turns {
                 let text = format!("Turn failed: {}", crate::util::turn_error(&why, cmd));
                 self.events.add(json!({"type": "system", "level": "error", "text": text, "lane": lane}));
             }
+        }
+        if dropped > 0 {
+            let text = match dropped {
+                1 => "The message sent during the turn did not go.".to_string(),
+                n => format!("The {n} messages sent during the turn did not go."),
+            };
+            self.events.add(json!({"type": "system", "level": "error", "text": text, "lane": "c"}));
         }
         self.stopping = false;
         self.compacting = false;
