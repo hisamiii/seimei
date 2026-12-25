@@ -48,8 +48,22 @@ function fmtDur(sec) {
 
 function resetClock(t) {
   const d = new Date(t * 1000);
-  if (d.toDateString() === new Date().toDateString()) return clock(t);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return clock(t);
+  const days = Math.abs((d.getTime() - now.getTime()) / 86400000);
+  if (days > 6) return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${clock(t)}`;
   return `${d.toLocaleDateString([], { weekday: 'short' })} ${clock(t)}`;
+}
+
+// Primary quota window for the drawer ring: five_hour when present, else primary pool's first window.
+export function primaryUsageWindow(u) {
+  if (!u) return null;
+  if (u.windows?.five_hour) return u.windows.five_hour;
+  const pools = u.pools || [];
+  const p = pools.find((x) => x.primary) || pools[0];
+  if (p?.windows?.length) return p.windows[0];
+  const vals = Object.values(u.windows || {}).filter((w) => w && typeof w.utilization === 'number');
+  return vals.sort((a, b) => b.utilization - a.utilization)[0] || null;
 }
 
 const sinceDayLabel = (ts) => (ts ? `Since ${resetClock(ts)}` : 'Since midnight');
@@ -282,7 +296,7 @@ function quotaRowEl(w, compact, insideSeg) {
   const rem = resets - Date.now() / 1000;
   const sub = resets > 0 && rem > 0
     ? h('div', 'uqsub', el('span', null, `Resets in ${fmtDur(rem)}`), el('span', null, resetClock(resets)))
-    : h('div', 'uqsub', el('span', null, w.stale ? 'Window reset, awaiting update' : 'No active window'), el('span'));
+    : h('div', 'uqsub', el('span', null, resets > 0 || w.stale ? 'Window reset, awaiting update' : 'No active window'), el('span'));
 
   const pTone = w.projection?.tone && w.projection.tone !== 'ok' ? ` ${w.projection.tone}` : '';
   return h(
@@ -311,7 +325,10 @@ function renderQuota(hkey) {
     primary.forEach((w, idx) => grp.append(quotaRowEl(w, idx > 0, true)));
     for (const pool of extras) {
       const tx = h('span', 'uptx', el('b', null, pool.name),
-        h('span', 'upsums', ...pool.windows.map((w) => el('span', null, `${fmtPct(w.utilization)} ${w.label.toLowerCase()}`))));
+        h('span', 'upsums', ...pool.windows.map((w) => {
+          const wt = w.tone && w.tone !== 'ok' ? w.tone : null;
+          return el('span', wt, `${fmtPct(w.utilization)} ${w.label.toLowerCase()}`);
+        })));
       grp.append(toggleSeg({
         key: `${hkey}:pool:${pool.name}`,
         openSet: ui.openPools,
@@ -653,7 +670,7 @@ function renderCache(hkey) {
         ui.showAllSessions = true;
         ui.openSession = f.id;
         renderSessions(hkey);
-        $(`sess-${f.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        $(`sess-${f.id}`)?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
       });
       return b;
     })),

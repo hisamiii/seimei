@@ -11,5 +11,6 @@ try {
     const s = document.documentElement.style;
     for (const k in t.vars) s.setProperty('--' + k, t.vars[k]);
     s.colorScheme = t.dark ? 'dark' : 'light';
+    if (t.vars?.surface) document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.vars.surface);
   }
 } catch {}

@@ -95,13 +95,13 @@ async function material(f, isDark, seed) {
   const c = (k) => hexFromArgb(m[k]);
   const side = f[isDark ? 'dark' : 'light'];
   const t = {
-    surface: c('surface'), 'surface-low': mix(c('surface'), c('surfaceContainerLowest'), .5), 'surface-lowest': c('surfaceContainerLowest'),
+    surface: c('surface'), 'surface-low': c('surfaceContainerLow'), 'surface-lowest': c('surfaceContainerLowest'),
     container: c('surfaceContainer'), 'container-high': c('surfaceContainerHigh'), 'container-highest': c('surfaceContainerHighest'),
     primary: c('primary'), 'on-primary': c('onPrimary'), 'primary-container': c('primaryContainer'),
     'on-primary-container': c('onPrimaryContainer'), 'inverse-primary': c('inversePrimary'),
     tonal: c('secondaryContainer'), 'on-tonal': c('onSecondaryContainer'),
     ok: side.ok, warn: side.warn, error: c('error'),
-    text: c('onSurface'), 'text-2': c('onSurfaceVariant'), 'text-3': mix(c('onSurfaceVariant'), c('surface'), .78), outline: c('outline'),
+    text: c('onSurface'), 'text-2': c('onSurfaceVariant'), 'text-3': mix(c('onSurfaceVariant'), c('surface'), isDark ? .78 : .86), outline: c('outline'),
   };
   t.tint = mix(t.primary, t.surface, .07);
   Object.assign(t, extras(t, isDark));

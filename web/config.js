@@ -3,7 +3,7 @@ import { S, el, getJSON, toLogin, snack, ask, EFFORTS as EFFORT_LEVELS } from '.
 import { sheet, sheetOpen, showSheet } from './sheet.js';
 import { applyServerTheme } from './theme.js';
 
-const BUILTIN_PLUGINS = ['desktop', 'browser', 'music', 'queue', 'watch'];
+const BUILTIN_PLUGINS = ['desktop', 'browser', 'music', 'queue', 'watch', 'peers'];
 const THEME_PRESETS = ['catppuccin', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
 const THEME_MODES = ['system', 'light', 'dark'];
 const EFFORTS = ['', ...EFFORT_LEVELS];

@@ -1,10 +1,11 @@
 // The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, side threads, agents, watches, files; usage and settings at its foot.
-import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren } from './util.js';
+import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren, viewing } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen, activePage } from './agents.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
-import { tone } from './usage.js';
+import { tone, primaryUsageWindow } from './usage.js';
 import { sheetOpen } from './sheet.js';
+import { artifactOpen } from './artifact.js';
 import { SEARCH } from './search.js';
 
 const wrap = $('drawer');
@@ -108,8 +109,10 @@ function recentAgents() {
   // One given to the user (released) is with their sessions now.
   const items = [...S.workers.filter((w) => w.state !== 'released').map(fromWorker), ...S.sessions.map(fromSession)]
     .filter((x) => !x.archived);
+  const named = items.filter((x) => !x.untitled);
+  const pool = named.length ? named : items;
   const rank = { ask: 0, work: 1 };
-  recentCache = items.sort((a, b) => (rank[a.state] ?? 2) - (rank[b.state] ?? 2) || b.since - a.since).slice(0, RECENT.agents);
+  recentCache = pool.sort((a, b) => (rank[a.state] ?? 2) - (rank[b.state] ?? 2) || b.since - a.since).slice(0, RECENT.agents);
   return recentCache;
 }
 
@@ -239,10 +242,10 @@ export function renderDrawer() {
   syncChildren(list, parts);
   syncDrawerFade();
 
-  const w = S.usage?.windows?.five_hour;
+  const w = primaryUsageWindow(S.usage);
   const pct = w ? Math.min(Math.max(Number(w.utilization || 0) * 100, 0), 100) : 0;
   const pctText = w ? fmtPct(w.utilization) : '';
-  const label = w?.label || '5-hour window';
+  const label = w?.label || 'Quota window';
   const t = !w ? '' : S.usage.status === 'rejected' ? 'bad' : tone(w.utilization);
   setOn(d.usage, tab === 'usage' && !open);
   d.usage.classList.toggle('warn', t === 'warn');
@@ -442,7 +445,7 @@ document.addEventListener('touchstart', (e) => {
   endSwipe();
   if (isRail() || e.touches.length !== 1) return;
   const open = drawerOpen();
-  if (!open && (pageOpen() || sheetOpen())) return;
+  if (!open && (pageOpen() || sheetOpen() || viewing() || artifactOpen())) return;
   const p = e.touches[0];
   swipe = { x: p.clientX, y: p.clientY, t: e.timeStamp, el: e.target, open, ours: false };
   document.addEventListener('touchmove', onSwipeMove, { passive: false });

@@ -69,7 +69,7 @@ for (const t of TABS) pages[t].addEventListener('scroll', liftSoon, { passive: t
 // Chat is home: other pages sit one step of history above it, so the phone's back button returns to the chat.
 function go(tab) {
   if (tab === S.tab) {
-    pages[tab].scrollTo({ top: tab === 'chat' ? pages[tab].scrollHeight : 0, behavior: 'smooth' });
+    pages[tab].scrollTo({ top: tab === 'chat' ? pages[tab].scrollHeight : 0, behavior: reduced() ? 'auto' : 'smooth' });
     return;
   }
   if (tab === 'chat') {

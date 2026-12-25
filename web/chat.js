@@ -83,12 +83,13 @@ function jumpState(sh, st, ch) {
 }
 jump.addEventListener('click', () => {
   const view = log.getBoundingClientRect();
+  const behavior = reduced() ? 'auto' : 'smooth';
   const open = [...(S.lane === 't' ? traj : thread).querySelectorAll('.wcard.approval:not(.settled), .wcard.asking')].pop();
   if (open && open.getBoundingClientRect().bottom < view.top) {
-    open.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    open.scrollIntoView({ block: 'center', behavior });
     return;
   }
-  log.scrollTo({ top: log.scrollHeight, behavior: 'smooth' });
+  log.scrollTo({ top: log.scrollHeight, behavior });
 });
 addEventListener('resize', () => {
   jumpState();
@@ -131,6 +132,7 @@ function phrase(name, n) {
   if (name === 'mcp__seimei__session_peek') return n === 1 ? 'checked a session' : `checked sessions ${n} times`;
   if (name === 'mcp__seimei__screenshot') return n === 1 ? 'took a screenshot' : `took ${n} screenshots`;
   if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
+  if (name === 'mcp__shikigami__message_peer') return n === 1 ? 'messaged a peer' : `sent ${n} peer messages`;
   if (name === 'mcp__seimei__stop') return 'stopped a shikigami';
   if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
   if (name === 'mcp__seimei__show_image') return n === 1 ? 'showed you an image' : `showed you ${n} images`;
@@ -156,6 +158,7 @@ export function doing(name) {
   if (name === 'WebSearch') return 'searching the web';
   if (name === 'WebFetch') return 'opening a page';
   if (/^(Agent|Task)$/.test(name)) return 'running a subagent';
+  if (name === 'mcp__shikigami__message_peer') return 'messaging a peer';
   const short = name.startsWith('mcp__') ? name.split('__').pop().replace(/_/g, ' ') : name;
   return `using ${short}`;
 }
@@ -886,7 +889,23 @@ function shownArtifact(ev) {
   return fig;
 }
 
+const PEER_PREFIX = /^\[from peer [^\]]+\]\s*\n?/;
+
 function message(ev) {
+  if (ev.type === 'user' && ev.from_worker) {
+    const node = el('div', 'msg peer');
+    const head = el('button', 'peer-head sl');
+    head.type = 'button';
+    head.dataset.worker = ev.from_worker;
+    head.append(el('b', null, ev.from_name || ev.from_worker));
+    if (ev.peer_cap > 0 && ev.peer_hop > 0) head.append(el('span', 'peer-hop', `Hop ${ev.peer_hop}/${ev.peer_cap}`));
+    head.append(svg(ICON.chev, 14));
+    const body = el('div', 'peer-body');
+    body.innerHTML = md(String(ev.text || '').replace(PEER_PREFIX, ''));
+    node.append(head, body);
+    node.dataset.t = ev.t;
+    return node;
+  }
   const node = el('div', `msg ${ev.type}`);
   if (ev.type === 'assistant') node.innerHTML = md(ev.text);
   else {

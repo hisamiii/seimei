@@ -127,6 +127,13 @@ let gallery = null;
 
 export async function showFiles() {
   if (gallery) renderFiles();
+  else {
+    const empty = el('div', 'empty');
+    const spin = el('span', 'loader');
+    spin.append(el('i'));
+    empty.append(spin, el('span', null, 'Loading files…'));
+    $('files').replaceChildren(empty);
+  }
   const r = await getJSON('api/gallery');
   if (!r) return;
   gallery = r.items;

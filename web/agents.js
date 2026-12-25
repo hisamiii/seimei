@@ -116,24 +116,39 @@ function tint(project) {
   return tints[h % tints.length];
 }
 
+const RAW_SESSION_NAME = /^(?:(vibe|dsh) [0-9a-f]{6,}|pid \d+)$/i;
+
+function sessionDisplayName(raw, project, kind) {
+  const s = (raw || '').trim();
+  if (!RAW_SESSION_NAME.test(s)) return { name: raw, rawFallback: false };
+  const base = (kind || s.split(' ')[0] || 'session').trim().toLowerCase();
+  const label = base.charAt(0).toUpperCase() + base.slice(1);
+  return { name: project ? `${project} (${label})` : `Untitled ${label}`, rawFallback: true };
+}
+
 export function fromWorker(w) {
   const state = w.state === 'asking' ? 'ask' : ACTIVE.has(w.state) ? 'work' : 'done';
   return {
     kind: 'worker', id: w.id, name: w.name, project: w.project, context: w.context, state, since: w.updated,
     line: state === 'ask' ? (w.question || '') : state === 'work' ? workerLine(w) : (w.summary || stateText(w)),
-    bad: w.state === 'failed', end: w.state, archived: !!w.archived, quiet: !!w.quiet, find: [w.name, w.task, w.summary, w.now && `${w.now.id} ${w.now.title}`],
+    bad: w.state === 'failed', end: w.state, archived: !!w.archived, quiet: !!w.quiet, peers: w.can_message || [],
+    find: [w.name, w.task, w.summary, w.now && `${w.now.id} ${w.now.title}`],
   };
 }
 
 export function fromSession(s) {
   const asking = s.question || s.status === 'waiting';
   const state = asking ? 'ask' : s.status === 'busy' ? 'work' : 'idle';
+  const { name, rawFallback } = sessionDisplayName(s.name, s.project, s.kind);
+  const rawLine = s.question ? (s.ask || '') : asking ? (s.waiting_text || 'Waiting on the server')
+    : state === 'work' ? sessionLine(s.doing) : (s.line || '');
+  const untitled = rawFallback && state === 'idle' && !rawLine;
   return {
-    kind: 'session', id: s.pid, name: s.name, project: s.project, context: s.context, state, since: s.since,
-    line: s.question ? (s.ask || '') : asking ? (s.waiting_text || 'Waiting on the server')
-      : state === 'work' ? sessionLine(s.doing) : (s.line || ''),
-    fresh: state === 'idle' && s.active > (seen[s.session_id] || 0) + 1,
-    archived: !!s.archived, find: [s.name, s.project, s.line],
+    kind: 'session', id: s.pid, name, project: s.project, context: s.context, state, since: s.since,
+    line: untitled ? 'Idle in terminal' : rawLine,
+    fresh: state === 'idle' && !untitled && s.active > (seen[s.session_id] || 0) + 1,
+    untitled,
+    archived: !!s.archived, find: [name, s.name, s.project, rawLine],
   };
 }
 
@@ -1452,6 +1467,13 @@ function build(kind, id, row) {
   }, { passive: true });
   P.grow = new ResizeObserver(() => stick());
   P.grow.observe(thread);
+  thread.addEventListener('click', (e) => {
+    const peer = e.target.closest('[data-worker]');
+    if (peer?.dataset.worker) {
+      e.preventDefault();
+      openWorker(peer.dataset.worker);
+    }
+  });
   attach.addEventListener('click', () => file.click());
   file.addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
   input.addEventListener('input', () => { autosize(); sendState(); });
