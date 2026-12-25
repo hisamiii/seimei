@@ -28,7 +28,7 @@ use crate::watches::{DEFAULT_HOURS, NewRule, TRIGGERS, WAKES, Watches, mins};
 use crate::workers::harness::transcript;
 use crate::workers::{ACTIVE, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, Worker};
 
-/// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot, message_peer), and "session" (`seimei mcp`).
+/// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot, message_peer, broadcast_channel), and "session" (`seimei mcp`).
 pub(crate) static SERVER: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("../data/tools.json")).expect("tools.json"));
 
@@ -594,15 +594,64 @@ fn upper_first(s: &str) -> String {
     it.next().map(|c| c.to_uppercase().chain(it).collect()).unwrap_or_default()
 }
 
-/// The shikigami MCP server spec for one worker: `message_peer` is listed only when the worker has allowed peers.
-pub fn shikigami_spec(has_peers: bool) -> Value {
+/// The shikigami MCP server spec for one worker: `message_peer` is listed when it has peers or channels, and `broadcast_channel` only when it has channels.
+pub fn shikigami_spec(has_peers: bool, has_channels: bool) -> Value {
     let mut spec = SERVER["shikigami"].clone();
-    if !has_peers
-        && let Some(tools) = spec["tools"].as_array_mut()
-    {
-        tools.retain(|t| t["name"] != "message_peer");
+    if let Some(tools) = spec["tools"].as_array_mut() {
+        if !has_peers && !has_channels {
+            tools.retain(|t| t["name"] != "message_peer");
+        }
+        if !has_channels {
+            tools.retain(|t| t["name"] != "broadcast_channel");
+        }
     }
     spec
+}
+
+/// Parses optional `channels` (array) and/or `channel` (single string shorthand) tool arguments.
+fn parse_channels_arg(a: &Value) -> Result<Option<Vec<String>>, String> {
+    let mut provided = false;
+    let mut out = vec![];
+    match a.get("channels") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            provided = true;
+            for item in items {
+                let s = as_text(item);
+                if !s.trim().is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+        Some(_) => return Err("channels must be a list of channel names.".into()),
+    }
+    match a.get("channel") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            provided = true;
+            if !s.trim().is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Some(_) => return Err("channel must be a channel name string.".into()),
+    }
+    Ok(provided.then_some(out))
+}
+
+/// Parses optional `max_channel_messages` within `[1, HARD_MAX_CHANNEL_MESSAGES]`.
+fn parse_max_channel_messages(a: &Value) -> Result<Option<u32>, String> {
+    match a.get("max_channel_messages") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let parsed = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+            let cap = crate::workers::HARD_MAX_CHANNEL_MESSAGES;
+            parsed
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| (1..=cap).contains(&n))
+                .map(Some)
+                .ok_or_else(|| format!("max_channel_messages must be an integer between 1 and {cap}."))
+        }
+    }
 }
 
 /// The summon tool as listed: tools.json's with the plan's models and contexts, plus a tools option when plugins can be granted and a harness option when config has ACP agents.
@@ -882,8 +931,26 @@ impl Tools {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
                 let (effort, model) = (arg(a, "effort"), arg(a, "model"));
                 let quiet = a.get("quiet").and_then(Value::as_bool);
+                let channels = match parse_channels_arg(a) {
+                    Ok(c) => c,
+                    Err(e) => return text(&format!("Could not tune: {e}"), true),
+                };
+                let max_channel_messages = match parse_max_channel_messages(a) {
+                    Ok(m) => m,
+                    Err(e) => return text(&format!("Could not tune: {e}"), true),
+                };
                 let pick = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
-                match w.tune(pick(&effort).as_deref(), pick(&model).as_deref(), quiet, "seimei").await {
+                match w
+                    .tune(
+                        pick(&effort).as_deref(),
+                        pick(&model).as_deref(),
+                        quiet,
+                        channels,
+                        max_channel_messages,
+                        "seimei",
+                    )
+                    .await
+                {
                     Err(e) => text(&e, true),
                     Ok(changed) if changed.is_empty() => text(&format!("{} already runs like that.", w.name()), false),
                     Ok(changed) => {
@@ -973,6 +1040,14 @@ impl Tools {
                 }
             }
         };
+        let channels = match parse_channels_arg(a) {
+            Ok(c) => c.unwrap_or_default(),
+            Err(e) => return text(&format!("Could not summon: {e}"), true),
+        };
+        let max_channel_messages = match parse_max_channel_messages(a) {
+            Ok(m) => m,
+            Err(e) => return text(&format!("Could not summon: {e}"), true),
+        };
         let context =
             opt("context").unwrap_or_else(|| crate::plan::get().contexts().last().copied().unwrap_or("256k").into());
         let task_brief = arg(a, "task");
@@ -999,6 +1074,8 @@ impl Tools {
             role: opt("role"),
             can_message,
             max_peer_turns,
+            channels,
+            max_channel_messages,
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -1038,6 +1115,11 @@ impl Tools {
                 })
                 .collect();
             said += &format!(" Linked peers: {}.", peers.join(", "));
+        }
+        if !r.channels.is_empty() {
+            let chs: Vec<String> = r.channels.iter().map(|c| format!("#{c}")).collect();
+            let cap = r.max_channel_messages.unwrap_or(crate::workers::DEFAULT_MAX_CHANNEL_MESSAGES);
+            said += &format!(" Channels: {} (max {cap} msgs).", chs.join(", "));
         }
         if let Some(t) = &r.worktree {
             said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);
@@ -2022,7 +2104,7 @@ mod tests {
 
     #[test]
     fn shikigami_spec_gates_message_peer_and_summon_lists_peer_fields() {
-        let without = shikigami_spec(false);
+        let without = shikigami_spec(false, false);
         let names_without: Vec<&str> = without["tools"]
             .as_array()
             .unwrap()
@@ -2030,17 +2112,42 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert!(!names_without.contains(&"message_peer"), "{names_without:?}");
+        assert!(!names_without.contains(&"broadcast_channel"), "{names_without:?}");
         assert!(names_without.contains(&"ask"), "{names_without:?}");
 
-        let with = shikigami_spec(true);
-        let mp = with["tools"].as_array().unwrap().iter().find(|t| t["name"] == "message_peer").unwrap();
+        let peers_only = shikigami_spec(true, false);
+        let names_peers: Vec<&str> = peers_only["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names_peers.contains(&"message_peer"), "{names_peers:?}");
+        assert!(!names_peers.contains(&"broadcast_channel"), "{names_peers:?}");
+        let mp = peers_only["tools"].as_array().unwrap().iter().find(|t| t["name"] == "message_peer").unwrap();
         assert_eq!(mp["inputSchema"]["required"], json!(["worker", "text"]));
         assert_eq!(mp["inputSchema"]["properties"]["rotate"]["type"], "boolean");
+
+        let with_chan = shikigami_spec(false, true);
+        let names_chan: Vec<&str> = with_chan["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names_chan.contains(&"message_peer"), "{names_chan:?}");
+        assert!(names_chan.contains(&"broadcast_channel"), "{names_chan:?}");
+        let bc = with_chan["tools"].as_array().unwrap().iter().find(|t| t["name"] == "broadcast_channel").unwrap();
+        assert_eq!(bc["inputSchema"]["required"], json!(["channel", "text"]));
 
         let spec = summon_spec(&[], &[]);
         let props = &spec["inputSchema"]["properties"];
         assert_eq!(props["can_message"]["type"], "array");
         assert_eq!(props["max_peer_turns"]["minimum"], 1);
         assert_eq!(props["max_peer_turns"]["maximum"], crate::workers::HARD_MAX_PEER_TURNS);
+        assert_eq!(props["channel"]["type"], "string");
+        assert_eq!(props["channels"]["type"], "array");
+        assert_eq!(props["max_channel_messages"]["minimum"], 1);
+        assert_eq!(props["max_channel_messages"]["maximum"], crate::workers::HARD_MAX_CHANNEL_MESSAGES);
     }
 }

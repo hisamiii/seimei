@@ -138,6 +138,23 @@
       "minimum": 1,
       "maximum": 20,
       "description": "optional cap on total peer-to-peer hops per linked pair before rejecting and escalating to you (default 6, hard cap 20)"
+     },
+     "channel": {
+      "type": "string",
+      "description": "optional shared channel name (shorthand for channels: [name]); members can message each other directly or broadcast to the channel"
+     },
+     "channels": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "optional list of shared channel names this worker joins (e.g. swarm-a); members can message each other directly or broadcast without listing pairwise can_message links"
+     },
+     "max_channel_messages": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50,
+      "description": "optional shared message cap per channel before rejecting and escalating to you (default 20, hard cap 50)"
      }
     },
     "required": [
@@ -288,7 +305,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Change a shikigami's effort, model and/or wakeup muting without restarting its task: the model from its next request, the effort from its next turn (a running turn finishes first). A new effort keeps the prompt cache; a new model rebuilds it once. Its permission mode is the user's to change, not yours.",
+   "description": "Change a shikigami's effort, model, wakeup muting and/or shared channel membership without restarting its task: the model from its next request, the effort from its next turn (a running turn finishes first). A new effort keeps the prompt cache; a new model rebuilds it once. Its permission mode is the user's to change, not yours.",
    "inputSchema": {
     "properties": {
      "worker": {
@@ -317,6 +334,23 @@
      "quiet": {
       "type": "boolean",
       "description": "when true, its events do not wake you; false restores normal wakeups"
+     },
+     "channel": {
+      "type": "string",
+      "description": "optional single shared channel name to set (shorthand for channels: [name])"
+     },
+     "channels": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "optional replacement list of shared channel names ([] leaves all channels)"
+     },
+     "max_channel_messages": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50,
+      "description": "optional shared message cap per channel (default 20, hard cap 50)"
      }
     },
     "required": [
@@ -1209,21 +1243,21 @@
     "name": "after_reboot"
    },
    {
-    "description": "Message a linked peer shikigami directly without waking seimei (only workers in your can_message allowlist). Set rotate=true to replace the peer with a fresh context carrying its handoff, board task and worktree. End your turn after handing off; seimei wakes only on final completion, ask, error or max_peer_turns.",
+    "description": "Message a linked or same-channel peer shikigami directly without waking seimei, or pass worker=\"#<channel>\" to broadcast to a shared channel. Set rotate=true on a single peer to replace it with a fresh context carrying its handoff, board task and worktree. End your turn after handing off; seimei wakes only on final completion, ask, error or hitting a turn/message cap.",
     "inputSchema": {
      "properties": {
       "worker": {
        "type": "string",
-       "description": "linked peer shikigami id or name"
+       "description": "linked or shared-channel peer shikigami id/name, or #<channel> to broadcast"
       },
       "text": {
        "type": "string",
-       "description": "message for the peer"
+       "description": "message for the peer or channel"
       },
       "rotate": {
        "type": "boolean",
        "default": false,
-       "description": "when true, rotate the peer into a fresh context round with handoff (requires it to be ended or asking)"
+       "description": "when true, rotate the single peer into a fresh context round with handoff (requires it to be ended or asking; not supported for #channel)"
       }
      },
      "required": [
@@ -1233,6 +1267,27 @@
      "type": "object"
     },
     "name": "message_peer"
+   },
+   {
+    "description": "Broadcast a message to all other active shikigami in a shared channel you belong to without waking seimei. End your turn after broadcasting; seimei wakes only on final completion, ask, error or max_channel_messages.",
+    "inputSchema": {
+     "properties": {
+      "channel": {
+       "type": "string",
+       "description": "shared channel name (with or without leading #)"
+      },
+      "text": {
+       "type": "string",
+       "description": "message for all other active members of the channel"
+      }
+     },
+     "required": [
+      "channel",
+      "text"
+     ],
+     "type": "object"
+    },
+    "name": "broadcast_channel"
    }
   ]
  },

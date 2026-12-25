@@ -254,6 +254,8 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
             role: None,
             can_message: vec![],
             max_peer_turns: None,
+            channels: vec![],
+            max_channel_messages: None,
         })
         .await
         .unwrap();

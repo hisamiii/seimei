@@ -93,6 +93,14 @@ pub const ACTIVE: [&str; 2] = ["running", "asking"];
 pub const DEFAULT_MAX_PEER_TURNS: u32 = 6;
 /// Hard ceiling for `max_peer_turns` so linked workers cannot loop indefinitely.
 pub const HARD_MAX_PEER_TURNS: u32 = 20;
+/// Default cap on total broadcasts per shared channel before escalating to the dispatcher.
+pub const DEFAULT_MAX_CHANNEL_MESSAGES: u32 = 20;
+/// Hard ceiling for `max_channel_messages` so group channels cannot storm indefinitely.
+pub const HARD_MAX_CHANNEL_MESSAGES: u32 = 50;
+/// Default minimum seconds between consecutive broadcasts by the same sender to the same channel.
+const DEFAULT_CHANNEL_COOLDOWN_SECS: f64 = 2.0;
+/// Window in seconds during which an identical broadcast from the same sender to the same channel is dropped.
+const CHANNEL_DEDUPE_SECS: f64 = 60.0;
 
 /// Whether a worker or side thread in `state` can be stopped.
 pub fn stoppable(state: &str) -> bool {
@@ -295,6 +303,8 @@ enum Cmd {
         effort: Option<String>,
         model: Option<String>,
         quiet: Option<bool>,
+        channels: Option<Vec<String>>,
+        max_channel_messages: Option<u32>,
         by: String,
         done: oneshot::Sender<Result<Vec<String>, String>>,
     },
@@ -381,6 +391,15 @@ pub struct Record {
     /// Peer-to-peer hops sent by this worker, keyed by linked peer worker ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_turns: BTreeMap<String, u32>,
+    /// Shared group channels this shikigami belongs to (normalized slugs without leading '#').
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+    /// Optional cap on total broadcasts per shared channel (default 20, hard cap 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_channel_messages: Option<u32>,
+    /// Broadcast messages sent by this worker, keyed by normalized channel name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_turns: BTreeMap<String, u32>,
     /// Number of context compactions observed on this worker.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub compactions: u64,
@@ -692,6 +711,39 @@ impl Worker {
                 peers.join(", ")
             );
         }
+        if !r.channels.is_empty() {
+            let all_recs: Vec<Record> = pool.all().into_iter().map(|w| w.rec()).collect();
+            let ch_desc: Vec<String> = r
+                .channels
+                .iter()
+                .map(|ch| {
+                    let members: Vec<String> = all_recs
+                        .iter()
+                        .filter(|o| {
+                            o.id != self.id
+                                && o.thread.is_none()
+                                && !pool.archive.worker(o)
+                                && o.state != "released"
+                                && o.channels.contains(ch)
+                        })
+                        .map(|o| format!("{} ({})", o.name, o.id))
+                        .collect();
+                    let cap = channel_cap(all_recs.iter().filter(|o| !pool.archive.worker(o) && o.state != "released"), ch);
+                    if members.is_empty() {
+                        format!("#{ch} (max {cap} msgs)")
+                    } else {
+                        format!("#{ch} [members: {}; max {cap} msgs]", members.join(", "))
+                    }
+                })
+                .collect();
+            text += &format!(
+                "Group channels (mcp__shikigami__broadcast_channel or mcp__shikigami__message_peer): {}. Broadcast \
+                 to everyone else in a channel with broadcast_channel (or message_peer worker=\"#<channel>\"), or \
+                 message any member directly with message_peer; end your turn after handing off so seimei stays quiet \
+                 until final completion, ask, error or hitting a cap.\n",
+                ch_desc.join(", ")
+            );
+        }
         let groups = self.granted();
         if let Some(first) = groups.first() {
             text += &format!(
@@ -973,10 +1025,21 @@ impl Worker {
         effort: Option<&str>,
         model: Option<&str>,
         quiet: Option<bool>,
+        channels: Option<Vec<String>>,
+        max_channel_messages: Option<u32>,
         by: &str,
     ) -> Result<Vec<String>, String> {
         if self.state() == "released" {
             return Err(format!("{} is now your own session.", self.name()));
+        }
+        let channels = match channels {
+            Some(raw) => Some(normalize_channels(&raw)?),
+            None => None,
+        };
+        if let Some(cap) = max_channel_messages
+            && !(1..=HARD_MAX_CHANNEL_MESSAGES).contains(&cap)
+        {
+            return Err(format!("max_channel_messages must be between 1 and {HARD_MAX_CHANNEL_MESSAGES}"));
         }
         if effort.is_some() || model.is_some() {
             if let Some(agent_name) = self.agent() {
@@ -1006,7 +1069,7 @@ impl Worker {
         }
         let (done, rx) = oneshot::channel();
         let (effort, model) = (effort.map(String::from), model.map(String::from));
-        self.cmd(Cmd::Tune { effort, model, quiet, by: by.into(), done });
+        self.cmd(Cmd::Tune { effort, model, quiet, channels, max_channel_messages, by: by.into(), done });
         rx.await.unwrap_or_else(|_| Err("its session ended".into()))
     }
 
@@ -1061,10 +1124,13 @@ impl Worker {
         harness::after_tool_context(&nudge)
     }
 
-    /// Its own tools, supporting async `message_peer` without starving the blocking thread pool.
+    /// Its own tools, supporting async peer and channel messaging without starving the blocking thread pool.
     async fn call_async(self: &Arc<Self>, name: &str, a: &Value) -> Value {
         if name == "message_peer" {
             return self.message_peer(a).await;
+        }
+        if name == "broadcast_channel" {
+            return self.broadcast_channel(a).await;
         }
         let (w, name, a) = (self.clone(), name.to_string(), a.clone());
         tokio::task::spawn_blocking(move || w.call(&name, &a))
@@ -1083,29 +1149,61 @@ impl Worker {
         }
     }
 
-    /// Resolves a linked peer target by id or name, enforcing allowlist, archive state, and link symmetry.
-    fn find_peer(&self, key: &str) -> Result<Arc<Worker>, String> {
+    /// Resolves a linked or same-channel peer target by id or name, enforcing allowlist, archive state, and symmetry.
+    fn find_peer(&self, key: &str) -> Result<(Arc<Worker>, Option<String>), String> {
         let key = key.trim();
         if key.is_empty() {
             return Err("message_peer needs a peer worker id or name.".into());
         }
         let pool = self.pool();
-        let allowed = self.rec().can_message;
-        if allowed.is_empty() {
+        let my_rec = self.rec();
+        if my_rec.can_message.is_empty() && my_rec.channels.is_empty() {
             return Err(format!("not allowed to message {key} (no linked peers in can_message allowlist)."));
         }
-        let target = if allowed.iter().any(|id| id == key) {
-            pool.get(key)
+        let mut candidates: Vec<Arc<Worker>> = vec![];
+        for id in &my_rec.can_message {
+            if let Some(w) = pool.get(id)
+                && !candidates.iter().any(|x| x.id == w.id)
+            {
+                candidates.push(w);
+            }
+        }
+        if !my_rec.channels.is_empty() {
+            for w in pool.all() {
+                if w.id == self.id || w.is_thread() || candidates.iter().any(|x| x.id == w.id) {
+                    continue;
+                }
+                let wr = w.rec();
+                if !pool.archive.worker(&wr) && wr.state != "released" && shared_channel(&my_rec, &wr).is_some() {
+                    candidates.push(w);
+                }
+            }
+        }
+        let target = if let Some(exact) = candidates.iter().find(|w| w.id == key) {
+            Some(exact.clone())
         } else {
-            let mut named: Vec<Arc<Worker>> =
-                allowed.iter().filter_map(|id| pool.get(id)).filter(|w| w.name() == key).collect();
+            let mut named: Vec<Arc<Worker>> = candidates.into_iter().filter(|w| w.name() == key).collect();
             named.sort_by(|a, b| a.rec().created.total_cmp(&b.rec().created));
             named.pop()
         };
         let Some(target) = target else {
             return match pool.find(key) {
                 Some(w) if w.id == self.id => Err("cannot message yourself with message_peer.".into()),
-                Some(_) => Err(format!("not allowed to message {key} (not in can_message allowlist).")),
+                Some(w) => {
+                    let wr = w.rec();
+                    if shared_channel(&my_rec, &wr).is_some() {
+                        if pool.archive.worker(&wr) {
+                            return Err(format!("{} is archived and cannot receive peer messages.", wr.name));
+                        }
+                        if wr.state == "released" {
+                            return Err(format!(
+                                "{} is released to the user and cannot receive peer messages.",
+                                wr.name
+                            ));
+                        }
+                    }
+                    Err(format!("not allowed to message {key} (not in can_message allowlist or shared channel)."))
+                }
                 None => Err(format!("no linked peer shikigami \"{key}\".")),
             };
         };
@@ -1122,10 +1220,13 @@ impl Worker {
         if target_rec.state == "released" {
             return Err(format!("{} is released to the user and cannot receive peer messages.", target_rec.name));
         }
-        if !target_rec.can_message.iter().any(|id| id == &self.id) {
+        let sym = my_rec.can_message.iter().any(|id| id == &target.id)
+            && target_rec.can_message.iter().any(|id| id == &self.id);
+        let shared = shared_channel(&my_rec, &target_rec);
+        if !sym && shared.is_none() {
             return Err(format!("not allowed to message {} (link is not symmetric).", target_rec.name));
         }
-        Ok(target)
+        Ok((target, if sym { None } else { shared }))
     }
 
     async fn message_peer(self: &Arc<Self>, a: &Value) -> Value {
@@ -1133,13 +1234,22 @@ impl Worker {
         if self.is_thread() {
             return text("side threads cannot send peer messages.", true);
         }
-        let target_key = as_text(&a["worker"]).trim().to_string();
+        let target_key = {
+            let w = as_text(&a["worker"]).trim().to_string();
+            if w.is_empty() { as_text(&a["target"]).trim().to_string() } else { w }
+        };
         let msg_text = as_text(&a["text"]).trim().to_string();
         if msg_text.is_empty() {
             return text("message_peer needs non-empty text.", true);
         }
         let rotate = a["rotate"].as_bool().unwrap_or(false);
-        let target = match self.find_peer(&target_key) {
+        if target_key.starts_with('#') {
+            if rotate {
+                return text("rotate=true is only supported for a single peer, not a #channel broadcast.", true);
+            }
+            return self.broadcast_channel_inner(&target_key, &msg_text).await;
+        }
+        let (target, via_channel) = match self.find_peer(&target_key) {
             Ok(t) => t,
             Err(e) => return text(&e, true),
         };
@@ -1154,9 +1264,9 @@ impl Worker {
             if pool.archive.worker(&b_rec) {
                 return text(&format!("{target_name_before} is archived and cannot receive peer messages."), true);
             }
-            if !a_rec.can_message.iter().any(|id| id == &target_id_before)
-                || !b_rec.can_message.iter().any(|id| id == &self.id)
-            {
+            let sym = a_rec.can_message.iter().any(|id| id == &target_id_before)
+                && b_rec.can_message.iter().any(|id| id == &self.id);
+            if !sym && shared_channel(&a_rec, &b_rec).is_none() {
                 return text(&format!("not allowed to message {target_name_before} (link is not symmetric)."), true);
             }
             let cap = peer_cap(&a_rec, &b_rec);
@@ -1203,6 +1313,9 @@ impl Worker {
             extra.insert("from_name".into(), json!(sender_name));
             extra.insert("peer_hop".into(), json!(hop));
             extra.insert("peer_cap".into(), json!(cap));
+            if let Some(ch) = &via_channel {
+                extra.insert("channel".into(), json!(ch));
+            }
             target.send_with(&body, Some(&shown), vec![], extra).await.map(|()| {
                 if asked {
                     pool.events.add(json!({
@@ -1220,17 +1333,22 @@ impl Worker {
             Ok((target_name, target_id)) => {
                 self.peer_handed_off.store(true, Ordering::SeqCst);
                 let suffix = if rotate { " (rotated)" } else { "" };
-                self.add(json!({
-                    "type": "system",
-                    "text": format!("Sent peer message to {target_name} ({target_id}), hop {hop}/{cap}{suffix}"),
-                }));
-                pool.events.add(json!({
-                    "type": "system",
-                    "text": format!(
-                        "peer {sender_name} -> {target_name}{suffix} (hop {hop}/{cap}): {}",
-                        first_line(&msg_text, 120)
-                    ),
-                }));
+                let mut ev = json!({
+                    "type": "peer_message",
+                    "from_worker": self.id,
+                    "from_name": sender_name,
+                    "to_worker": target_id,
+                    "to_name": target_name,
+                    "hop": hop,
+                    "cap": cap,
+                    "rotated": rotate,
+                    "text": chars(&msg_text, 4000),
+                });
+                if let Some(ch) = &via_channel {
+                    ev["channel"] = json!(ch);
+                }
+                self.add(ev.clone());
+                pool.events.add(ev);
                 // Passive note only: intermediate peer hops must not wake the dispatcher.
                 pool.tell(
                     &self.id,
@@ -1255,6 +1373,192 @@ impl Worker {
                 text(&format!("Could not message peer {target_name_before}: {e}"), true)
             }
         }
+    }
+
+    async fn broadcast_channel(self: &Arc<Self>, a: &Value) -> Value {
+        let ch = as_text(&a["channel"]).trim().to_string();
+        let msg = as_text(&a["text"]).trim().to_string();
+        self.broadcast_channel_inner(&ch, &msg).await
+    }
+
+    async fn broadcast_channel_inner(self: &Arc<Self>, raw_channel: &str, msg_text: &str) -> Value {
+        let text = crate::tools::text;
+        if self.is_thread() {
+            return text("side threads cannot broadcast to channels.", true);
+        }
+        if msg_text.is_empty() {
+            return text("broadcast_channel needs non-empty text.", true);
+        }
+        let channel = match normalize_channel(raw_channel) {
+            Ok(c) => c,
+            Err(e) => return text(&e, true),
+        };
+        let pool = self.pool();
+        let sender_name = self.name();
+        let (msg_num, cap, recipients, prev_last) = {
+            let mut state = pool.peer_lock.lock().unwrap();
+            let my_rec = self.rec();
+            if !my_rec.channels.contains(&channel) {
+                return text(&format!("not a member of channel #{channel}."), true);
+            }
+            let all = pool.all();
+            let all_recs: Vec<(Arc<Worker>, Record)> = all.into_iter().map(|w| {
+                let r = w.rec();
+                (w, r)
+            }).collect();
+            let recipients: Vec<Arc<Worker>> = all_recs
+                .iter()
+                .filter(|(w, r)| {
+                    w.id != self.id
+                        && !w.is_thread()
+                        && !pool.archive.worker(r)
+                        && r.state != "released"
+                        && r.channels.contains(&channel)
+                })
+                .map(|(w, _)| w.clone())
+                .collect();
+            if recipients.is_empty() {
+                return text(&format!("no other active workers in channel #{channel}."), true);
+            }
+            let at = now();
+            let last_key = (channel.clone(), self.id.clone());
+            if let Some((last_at, last_text)) = state.channel_last.get(&last_key) {
+                let dt = at - *last_at;
+                if last_text == msg_text && dt < CHANNEL_DEDUPE_SECS {
+                    return text(
+                        &format!("Duplicate broadcast to #{channel} suppressed (already sent recently)."),
+                        true,
+                    );
+                }
+                if state.channel_cooldown_secs > 0.0 && dt < state.channel_cooldown_secs {
+                    return text(
+                        &format!(
+                            "Cooldown active on #{channel}; wait briefly before broadcasting again."
+                        ),
+                        true,
+                    );
+                }
+            }
+            let active_recs = all_recs
+                .iter()
+                .map(|(_, r)| r)
+                .filter(|r| r.thread.is_none() && !pool.archive.worker(r) && r.state != "released");
+            let cap = channel_cap(active_recs, &channel);
+            let used: u32 = all_recs
+                .iter()
+                .map(|(_, r)| r.channel_turns.get(&channel).copied().unwrap_or(0))
+                .fold(0u32, u32::saturating_add);
+            if used >= cap {
+                let notice = format!(
+                    "hit max_channel_messages ({used}/{cap}) in #{channel} - escalating to seimei"
+                );
+                self.add(json!({"type": "system", "level": "warn", "text": notice}));
+                pool.events.add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
+                let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
+                // Always wake the dispatcher on circuit-breaker escalation, even for quiet workers.
+                pool.notify(&wake_line, true, Some(&format!("channel_cap:{channel}")));
+                return text(
+                    &format!(
+                        "Channel #{channel} message limit reached ({used}/{cap}); escalated to seimei. End your turn now."
+                    ),
+                    true,
+                );
+            }
+            self.edit(|r| {
+                let count = r.channel_turns.entry(channel.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+            });
+            let prev = state.channel_last.insert(last_key, (at, msg_text.to_string()));
+            (used + 1, cap, recipients, prev)
+        };
+
+        let header = format!(
+            "[channel #{channel} from {sender_name} ({}), msg {msg_num}/{cap} - reply with mcp__shikigami__broadcast_channel or mcp__shikigami__message_peer, or end your turn to report to seimei]",
+            self.id
+        );
+        let body = format!("{header}\n\n{msg_text}");
+        let shown = format!("[from #{channel} - {sender_name} ({}), msg {msg_num}/{cap}]\n{msg_text}", self.id);
+        let mut delivered: Vec<(String, String)> = vec![];
+        let mut failed: Vec<(String, String)> = vec![];
+        for target in recipients {
+            let asked = target.state() == "asking";
+            let mut extra = Map::new();
+            extra.insert("from_worker".into(), json!(self.id));
+            extra.insert("from_name".into(), json!(sender_name));
+            extra.insert("channel".into(), json!(channel));
+            extra.insert("peer_hop".into(), json!(msg_num));
+            extra.insert("peer_cap".into(), json!(cap));
+            match target.send_with(&body, Some(&shown), vec![], extra).await {
+                Ok(()) => {
+                    if asked {
+                        pool.events.add(json!({
+                            "type": "worker",
+                            "event": "settled",
+                            "worker": target.id,
+                            "name": target.name(),
+                            "by": sender_name,
+                        }));
+                    }
+                    delivered.push((target.id.clone(), target.name()));
+                }
+                Err(e) => failed.push((target.name(), e)),
+            }
+        }
+        if delivered.is_empty() {
+            {
+                let mut state = pool.peer_lock.lock().unwrap();
+                self.edit(|r| dec_peer_turn(&mut r.channel_turns, &channel));
+                let key = (channel.clone(), self.id.clone());
+                match prev_last {
+                    Some(prev) => {
+                        state.channel_last.insert(key, prev);
+                    }
+                    None => {
+                        state.channel_last.remove(&key);
+                    }
+                }
+            }
+            pool.changed_workers();
+            let errs: Vec<String> = failed.into_iter().map(|(n, e)| format!("{n}: {e}")).collect();
+            return text(&format!("Could not broadcast to #{channel}: {}", errs.join("; ")), true);
+        }
+        self.peer_handed_off.store(true, Ordering::SeqCst);
+        let recipient_names: Vec<String> = delivered.iter().map(|(_, n)| n.clone()).collect();
+        let recipient_ids: Vec<String> = delivered.iter().map(|(id, _)| id.clone()).collect();
+        let ev = json!({
+            "type": "channel_message",
+            "channel": channel,
+            "from_worker": self.id,
+            "from_name": sender_name,
+            "recipients": recipient_names,
+            "recipient_ids": recipient_ids,
+            "hop": msg_num,
+            "cap": cap,
+            "text": chars(msg_text, 4000),
+        });
+        self.add(ev.clone());
+        pool.events.add(ev);
+        // Passive note only: intermediate channel broadcasts must not wake the dispatcher.
+        pool.tell(
+            &self.id,
+            &format!("broadcast to #{channel} ({}), msg {msg_num}/{cap}", recipient_names.join(", ")),
+            false,
+            Some(&format!("channel:{channel}:{}", self.id)),
+        );
+        pool.changed_workers();
+        let fail_note = if failed.is_empty() {
+            String::new()
+        } else {
+            let errs: Vec<String> = failed.into_iter().map(|(n, e)| format!("{n}: {e}")).collect();
+            format!(" Failed: {}.", errs.join("; "))
+        };
+        text(
+            &format!(
+                "Broadcast to #{channel} ({}), msg {msg_num}/{cap}.{fail_note} End your turn now without extra report text if waiting for replies.",
+                recipient_names.join(", ")
+            ),
+            false,
+        )
     }
 
     /// Its own tools: ask, board, show_image, send_file, show_artifact, after_reboot.
@@ -1706,8 +2010,8 @@ impl Session {
                 self.stop().await;
                 let _ = done.send(());
             }
-            Cmd::Tune { effort, model, quiet, by, done } => {
-                let _ = done.send(self.tune(effort, model, quiet, &by).await);
+            Cmd::Tune { effort, model, quiet, channels, max_channel_messages, by, done } => {
+                let _ = done.send(self.tune(effort, model, quiet, channels, max_channel_messages, &by).await);
             }
             Cmd::SetMode { mode, done } => {
                 let _ = done.send(self.set_mode(&mode).await);
@@ -1888,9 +2192,13 @@ impl Session {
         effort: Option<String>,
         model: Option<String>,
         quiet: Option<bool>,
+        channels: Option<Vec<String>>,
+        max_channel_messages: Option<u32>,
         by: &str,
     ) -> Result<Vec<String>, String> {
         let r = self.w.rec();
+        let had_peers_before = !r.can_message.is_empty() || !r.channels.is_empty();
+        let had_channels_before = !r.channels.is_empty();
         let mut changed = vec![];
         if let Some(m) = model.filter(|m| r.model != *m) {
             if let Some(h) = self.session.as_mut() {
@@ -1910,7 +2218,31 @@ impl Session {
             changed.push(if q { "wakeups muted".into() } else { "wakeups unmuted".into() });
             self.w.edit(|r| r.quiet = q);
         }
+        if let Some(chs) = channels.filter(|c| r.channels != *c) {
+            if chs.is_empty() {
+                changed.push("channels cleared".into());
+            } else {
+                let labels: Vec<String> = chs.iter().map(|c| format!("#{c}")).collect();
+                changed.push(format!("channels {}", labels.join(", ")));
+            }
+            self.w.edit(|r| r.channels = chs);
+        }
+        if let Some(cap) = max_channel_messages.filter(|c| r.max_channel_messages != Some(*c)) {
+            changed.push(format!("max_channel_messages {cap}"));
+            self.w.edit(|r| r.max_channel_messages = Some(cap));
+        }
         if !changed.is_empty() {
+            let after = self.w.rec();
+            let has_peers_now = !after.can_message.is_empty() || !after.channels.is_empty();
+            let has_channels_now = !after.channels.is_empty();
+            if had_peers_before != has_peers_now || had_channels_before != has_channels_now {
+                self.w.tools_stale.store(true, Ordering::SeqCst);
+                if !self.turn && !ACTIVE.contains(&self.w.state().as_str()) && self.shells.is_empty() {
+                    self.pool.warm_remove(&self.w.id);
+                    self.idle = None;
+                    self.close().await;
+                }
+            }
             let what = changed.join(", ");
             self.w.add(json!({"type": "system", "text": format!("{}, by {}", capitalize(&what), if by == "the user" { "you" } else { by })}));
             self.w.edit(|r| r.tunes.push(Tune { t: now(), by: by.into(), what }));
@@ -2514,7 +2846,8 @@ impl Handler for Side {
                 let error = json!({"code": -32601, "message": format!("Server '{server}' not found")});
                 return Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
             }
-            let spec = crate::tools::shikigami_spec(!w.rec().can_message.is_empty());
+            let r = w.rec();
+            let spec = crate::tools::shikigami_spec(!r.can_message.is_empty() || !r.channels.is_empty(), !r.channels.is_empty());
             crate::tools::serve(&spec, message, |name, args| {
                 let w = w.clone();
                 async move { w.call_async(&name, &args).await }
@@ -2557,6 +2890,30 @@ pub struct Summon {
     pub can_message: Vec<String>,
     /// Optional cap on total peer-to-peer hops per linked pair (default 6, hard cap 20).
     pub max_peer_turns: Option<u32>,
+    /// Optional shared group channels this worker joins on summon.
+    pub channels: Vec<String>,
+    /// Optional cap on total broadcasts per shared channel (default 20, hard cap 50).
+    pub max_channel_messages: Option<u32>,
+}
+
+struct PeerState {
+    /// Per `(channel, sender_id)` last broadcast timestamp and text for cooldown and dedupe.
+    channel_last: BTreeMap<(String, String), (f64, String)>,
+    /// Minimum seconds between broadcasts by the same sender to the same channel.
+    channel_cooldown_secs: f64,
+}
+
+impl Default for PeerState {
+    fn default() -> Self {
+        Self { channel_last: BTreeMap::new(), channel_cooldown_secs: DEFAULT_CHANNEL_COOLDOWN_SECS }
+    }
+}
+
+struct InheritedComms {
+    prev_id: String,
+    can_message: Vec<String>,
+    peer_turns: BTreeMap<String, u32>,
+    channel_turns: BTreeMap<String, u32>,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -2719,8 +3076,8 @@ pub struct Pool {
     hidden: Mutex<HashSet<String>>,
     /// Warm LRU pool of finished Antigravity worker ids kept connected for up to `WARM_IDLE_DISCONNECT`.
     warm_idle: Mutex<WarmPool>,
-    /// Serializes peer hop checks and counter updates across concurrent `message_peer` calls.
-    peer_lock: Mutex<()>,
+    /// Serializes peer/channel hop checks, cooldown/dedupe state, and counter updates across concurrent calls.
+    peer_lock: Mutex<PeerState>,
     /// Held from the snapshot to the rename: a slower save of an older list must not land last.
     saving: Mutex<()>,
 }
@@ -2770,7 +3127,7 @@ impl Pool {
                 flushing: AtomicBool::new(false),
                 hidden: Mutex::new(HashSet::new()),
                 warm_idle: Mutex::new(WarmPool::default()),
-                peer_lock: Mutex::new(()),
+                peer_lock: Mutex::new(PeerState::default()),
                 saving: Mutex::new(()),
             }
         });
@@ -2787,7 +3144,11 @@ impl Pool {
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.own_spec.set(Box::new(move |id| {
             let w = me.upgrade()?.get(id)?;
-            Some(crate::tools::shikigami_spec(!w.rec().can_message.is_empty()))
+            let r = w.rec();
+            Some(crate::tools::shikigami_spec(
+                !r.can_message.is_empty() || !r.channels.is_empty(),
+                !r.channels.is_empty(),
+            ))
         }));
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.share.set(Box::new(move |pid, tool, args| match me.upgrade() {
@@ -2949,6 +3310,13 @@ impl Pool {
         }
         if !r.peer_turns.is_empty() {
             out["peer_turns"] = json!(r.peer_turns);
+        }
+        if !r.channels.is_empty() {
+            out["channels"] = json!(r.channels);
+            out["max_channel_messages"] = json!(r.max_channel_messages.unwrap_or(DEFAULT_MAX_CHANNEL_MESSAGES));
+        }
+        if !r.channel_turns.is_empty() {
+            out["channel_turns"] = json!(r.channel_turns);
         }
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
@@ -3440,20 +3808,35 @@ impl Pool {
             role: rec.role.clone(),
             can_message: vec![],
             max_peer_turns: rec.max_peer_turns,
+            channels: rec.channels.clone(),
+            max_channel_messages: rec.max_channel_messages,
         };
-        let inherited_peers = (!rec.can_message.is_empty() || !rec.peer_turns.is_empty())
-            .then(|| (prev.id.clone(), rec.can_message.clone(), rec.peer_turns.clone()));
-        let fresh = self.summon_inner(s, active_wt.clone(), inherited_peers).await?;
+        let inherited = (!rec.can_message.is_empty()
+            || !rec.peer_turns.is_empty()
+            || !rec.channel_turns.is_empty())
+        .then(|| InheritedComms {
+            prev_id: prev.id.clone(),
+            can_message: rec.can_message.clone(),
+            peer_turns: rec.peer_turns.clone(),
+            channel_turns: rec.channel_turns.clone(),
+        });
+        let fresh = self.summon_inner(s, active_wt.clone(), inherited).await?;
         let cleared_peers = {
             let _guard = self.peer_lock.lock().unwrap();
-            let had_peers = !prev.rec().can_message.is_empty() || !prev.rec().peer_turns.is_empty();
-            if had_peers {
+            let pr = prev.rec();
+            let had_comms = !pr.can_message.is_empty()
+                || !pr.peer_turns.is_empty()
+                || !pr.channels.is_empty()
+                || !pr.channel_turns.is_empty();
+            if had_comms {
                 prev.edit(|r| {
                     r.can_message.clear();
                     r.peer_turns.clear();
+                    r.channels.clear();
+                    r.channel_turns.clear();
                 });
             }
-            had_peers
+            had_comms
         };
         if let Some(wt) = active_wt {
             // Transfer worktree ownership to `fresh` so `remove_worktree(prev)` can never delete an active checkout.
@@ -3473,7 +3856,7 @@ impl Pool {
         &self,
         s: Summon,
         existing_wt: Option<Worktree>,
-        inherited_peers: Option<(String, Vec<String>, BTreeMap<String, u32>)>,
+        inherited_comms: Option<InheritedComms>,
     ) -> Result<Arc<Worker>, String> {
         let name = slug(&s.name);
         if let Some(m) = s.mode.as_deref().filter(|m| !crate::permissions::within(m, &self.mode)) {
@@ -3586,8 +3969,14 @@ impl Pool {
             Some(n) if (1..=HARD_MAX_PEER_TURNS).contains(&n) => Some(n),
             Some(_) => return Err(format!("max_peer_turns must be between 1 and {HARD_MAX_PEER_TURNS}")),
         };
-        let (replacing_peer_id, peer_ids, peer_turns) = match inherited_peers {
-            Some((prev_id, peers, turns)) => (Some(prev_id), peers, turns),
+        let channels = normalize_channels(&s.channels)?;
+        let max_channel_messages = match s.max_channel_messages {
+            None => None,
+            Some(n) if (1..=HARD_MAX_CHANNEL_MESSAGES).contains(&n) => Some(n),
+            Some(_) => return Err(format!("max_channel_messages must be between 1 and {HARD_MAX_CHANNEL_MESSAGES}")),
+        };
+        let (replacing_peer_id, peer_ids, peer_turns, channel_turns) = match inherited_comms {
+            Some(c) => (Some(c.prev_id), c.can_message, c.peer_turns, c.channel_turns),
             None => {
                 let mut ids: Vec<String> = vec![];
                 for key in &s.can_message {
@@ -3612,7 +4001,7 @@ impl Pool {
                         ids.push(peer.id.clone());
                     }
                 }
-                (None, ids, BTreeMap::new())
+                (None, ids, BTreeMap::new(), BTreeMap::new())
             }
         };
         let id = hex(&random_bytes(4));
@@ -3656,6 +4045,9 @@ impl Pool {
             can_message: peer_ids.clone(),
             max_peer_turns,
             peer_turns,
+            channels,
+            max_channel_messages,
+            channel_turns,
             harness: harness.map(String::from),
             account: s.account.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(String::from),
             tools,
@@ -4134,6 +4526,56 @@ pub fn peer_cap(a: &Record, b: &Record) -> u32 {
     .clamp(1, HARD_MAX_PEER_TURNS)
 }
 
+/// Normalizes a shared channel name (strips optional leading '#', lowercases, validates `[a-z0-9][a-z0-9_-]{0,47}`).
+pub fn normalize_channel(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().strip_prefix('#').unwrap_or(raw.trim()).trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return Err("channel name must be 1-48 chars of a-z, 0-9, '-' or '_'.".into());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let mut chars = lowered.chars();
+    let valid_start = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if !valid_start || !valid_rest {
+        return Err(format!(
+            "invalid channel name \"{trimmed}\" (use 1-48 ASCII chars: a-z, 0-9, '-' or '_', starting with letter/digit)."
+        ));
+    }
+    Ok(lowered)
+}
+
+/// Normalizes and deduplicates a list of shared channel names, preserving order.
+pub fn normalize_channels(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ch = normalize_channel(trimmed)?;
+        if !out.contains(&ch) {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+/// First shared channel name between two workers, if any.
+fn shared_channel(a: &Record, b: &Record) -> Option<String> {
+    a.channels.iter().find(|c| b.channels.contains(c)).cloned()
+}
+
+/// Effective message cap for a shared channel: minimum explicit cap among active members, defaulting to 20 and capped at 50.
+pub fn channel_cap<'a>(members: impl IntoIterator<Item = &'a Record>, channel: &str) -> u32 {
+    members
+        .into_iter()
+        .filter(|r| r.channels.iter().any(|c| c == channel))
+        .filter_map(|r| r.max_channel_messages)
+        .min()
+        .unwrap_or(DEFAULT_MAX_CHANNEL_MESSAGES)
+        .clamp(1, HARD_MAX_CHANNEL_MESSAGES)
+}
+
 /// A card opened (Some) or settled (None) among a worker's open ones: what its record shows now, when that changed. The newest open card is shown.
 fn open_card(open: &mut BTreeMap<u64, String>, seq: u64, text: Option<String>) -> Option<Option<String>> {
     let before = open.last_key_value().map(|(_, t)| t.clone());
@@ -4326,7 +4768,7 @@ mod tests {
         assert_eq!(logged, vec!["done", "failed", "asking"]);
 
         // Toggling quiet off on a running worker restores wakeups even when effort and model are omitted.
-        let changed = w.tune(None, None, Some(false), "seimei").await.unwrap();
+        let changed = w.tune(None, None, Some(false), None, None, "seimei").await.unwrap();
         assert_eq!(changed, vec!["wakeups unmuted".to_string()]);
         assert!(!w.rec().quiet);
         assert_eq!(pool.info(&w.rec())["quiet"], false);
@@ -4337,7 +4779,7 @@ mod tests {
 
         // Toggling quiet on a finished worker works and survives a pool reload.
         w.set("done", |_| {});
-        let changed = w.tune(None, None, Some(true), "the user").await.unwrap();
+        let changed = w.tune(None, None, Some(true), None, None, "the user").await.unwrap();
         assert_eq!(changed, vec!["wakeups muted".to_string()]);
         assert!(w.rec().quiet);
         let (reloaded, _) = make_pool();
@@ -4951,6 +5393,8 @@ mod tests {
                 role: None,
                 can_message: vec!["wb".into()],
                 max_peer_turns: None,
+                channels: vec![],
+                max_channel_messages: None,
             })
             .await
             .err()
@@ -5002,6 +5446,213 @@ mod tests {
         sess.tasks.clear();
         sess.finish(TurnEnd { result: Some("done".into()), error: None, continuing: false, dropped: 0 }).await;
         assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn channel_normalization_and_cap_rules() {
+        assert_eq!(normalize_channel(" #Swarm-Alpha_1 ").unwrap(), "swarm-alpha_1");
+        assert_eq!(normalize_channel("team_b").unwrap(), "team_b");
+        assert!(normalize_channel("").is_err());
+        assert!(normalize_channel("#").is_err());
+        assert!(normalize_channel("-bad").is_err());
+        assert!(normalize_channel("bad space").is_err());
+        assert!(normalize_channel(&"a".repeat(49)).is_err());
+
+        let deduped = normalize_channels(&["#Team-A".into(), "team-a".into(), "  ".into(), "Team-B".into()]).unwrap();
+        assert_eq!(deduped, vec!["team-a".to_string(), "team-b".to_string()]);
+
+        let a = Record { channels: vec!["team-a".into()], max_channel_messages: Some(12), ..Record::default() };
+        let b = Record { channels: vec!["team-a".into()], max_channel_messages: Some(8), ..Record::default() };
+        let c = Record { channels: vec!["other".into()], max_channel_messages: Some(2), ..Record::default() };
+        assert_eq!(channel_cap([&a, &b, &c], "team-a"), 8);
+        assert_eq!(channel_cap([&c], "team-a"), DEFAULT_MAX_CHANNEL_MESSAGES);
+        let high = Record { channels: vec!["team-a".into()], max_channel_messages: Some(999), ..Record::default() };
+        assert_eq!(channel_cap([&high], "team-a"), HARD_MAX_CHANNEL_MESSAGES);
+    }
+
+    #[tokio::test]
+    async fn group_channels_tune_antistorm_dedupe_cooldown_and_escalation() {
+        let dir = std::env::temp_dir().join(format!("seimei-channel-unit-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([
+            {
+                "id": "wa",
+                "name": "builder",
+                "state": "done",
+                "task": "build it",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "context_cap": "256k",
+                "session_id": "sa",
+                "started": true,
+                "channels": ["swarm-a"],
+                "max_channel_messages": 3,
+                "quiet": true,
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "wb",
+                "name": "gate",
+                "state": "done",
+                "task": "check it",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "context_cap": "256k",
+                "session_id": "sb",
+                "started": true,
+                "channels": ["swarm-a"],
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "wc",
+                "name": "scout",
+                "state": "done",
+                "task": "scout it",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "context_cap": "256k",
+                "session_id": "sc",
+                "started": true,
+                "quiet": true,
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+        let parts = Parts {
+            events: events.clone(),
+            board,
+            usage,
+            approvals: approvals.clone(),
+            audit,
+            terminal: "xterm".into(),
+            plugins: plugins.clone(),
+        };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let wa = pool.get("wa").unwrap();
+        let wb = pool.get("wb").unwrap();
+        let wc = pool.get("wc").unwrap();
+
+        // Empty channel fields are omitted from serialized records.
+        let wc_json = serde_json::to_value(wc.rec()).unwrap();
+        assert!(wc_json.get("channels").is_none());
+        assert!(wc_json.get("max_channel_messages").is_none());
+        assert!(wc_json.get("channel_turns").is_none());
+
+        // HTTP MCP tools/list exposes both message_peer and broadcast_channel for channel members, neither for outsider.
+        let tools_for = |name: &str, id: &str| {
+            let plugins = plugins.clone();
+            let approvals = approvals.clone();
+            let name = name.to_string();
+            let id = id.to_string();
+            async move {
+                let tok = plugins.own_server(&name, Some(&id))["headers"]["Authorization"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("Bearer ")
+                    .unwrap()
+                    .to_string();
+                let list = plugins
+                    .handle_http_mcp("shikigami", &tok, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), &approvals)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                list["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|t| t["name"].as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let names_a = tools_for("builder", "wa").await;
+        let names_c = tools_for("scout", "wc").await;
+        assert!(names_a.iter().any(|n| n == "message_peer"), "{names_a:?}");
+        assert!(names_a.iter().any(|n| n == "broadcast_channel"), "{names_a:?}");
+        assert!(!names_c.iter().any(|n| n == "message_peer"), "{names_c:?}");
+        assert!(!names_c.iter().any(|n| n == "broadcast_channel"), "{names_c:?}");
+
+        // Prompt lists group channels and active members.
+        assert!(wa.prompt().contains("Group channels (mcp__shikigami__broadcast_channel"));
+        assert!(wa.prompt().contains("#swarm-a [members: gate (wb); max 3 msgs]"));
+        assert!(!wc.prompt().contains("Group channels"));
+
+        // Non-member cannot broadcast or message channel members directly.
+        let not_mem = wc.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "hi"})).await;
+        assert_eq!(not_mem["isError"], true);
+        assert!(not_mem["content"][0]["text"].as_str().unwrap().contains("not a member"), "{not_mem}");
+
+        // rotate=true is rejected on #channel broadcasts via message_peer.
+        let bad_rot = wa.call_async("message_peer", &json!({"worker": "#swarm-a", "text": "hi", "rotate": true})).await;
+        assert_eq!(bad_rot["isError"], true);
+        assert!(bad_rot["content"][0]["text"].as_str().unwrap().contains("rotate=true"), "{bad_rot}");
+
+        // Joining via tune enables channel tools and allows direct find_peer without pairwise can_message.
+        let changed = wc
+            .tune(None, None, None, Some(vec!["#Swarm-A".into()]), None, "seimei")
+            .await
+            .unwrap();
+        assert!(changed.iter().any(|c| c == "channels #swarm-a"), "{changed:?}");
+        assert_eq!(wc.rec().channels, vec!["swarm-a".to_string()]);
+        assert!(wc.tools_stale.load(Ordering::SeqCst));
+        let names_c2 = tools_for("scout", "wc").await;
+        assert!(names_c2.iter().any(|n| n == "message_peer"), "{names_c2:?}");
+        assert!(names_c2.iter().any(|n| n == "broadcast_channel"), "{names_c2:?}");
+        let (peer, via) = wa.find_peer("scout").unwrap();
+        assert_eq!(peer.id, "wc");
+        assert_eq!(via.as_deref(), Some("swarm-a"));
+
+        // Anti-storm dedupe and per-sender cooldown reject without consuming budget or waking dispatcher.
+        {
+            let mut st = pool.peer_lock.lock().unwrap();
+            st.channel_last.insert(("swarm-a".into(), "wa".into()), (now(), "sync now".into()));
+        }
+        pool.batch.lock().unwrap().clear();
+        let dup = wa.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "sync now"})).await;
+        assert_eq!(dup["isError"], true);
+        assert!(dup["content"][0]["text"].as_str().unwrap().contains("Duplicate broadcast"), "{dup}");
+        let cool = wa.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "another update"})).await;
+        assert_eq!(cool["isError"], true);
+        assert!(cool["content"][0]["text"].as_str().unwrap().contains("Cooldown active"), "{cool}");
+        assert!(wa.rec().channel_turns.is_empty());
+        assert!(flushed(&pool.batch.lock().unwrap()).is_empty());
+
+        // Shared channel budget cap rejects at max_channel_messages and urgently wakes dispatcher even for quiet workers.
+        wa.edit(|r| {
+            r.channel_turns.insert("swarm-a".into(), 2);
+        });
+        wb.edit(|r| {
+            r.channel_turns.insert("swarm-a".into(), 1);
+        });
+        pool.batch.lock().unwrap().clear();
+        let capped = wc.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "over budget"})).await;
+        assert_eq!(capped["isError"], true);
+        assert!(capped["content"][0]["text"].as_str().unwrap().contains("limit reached (3/3)"), "{capped}");
+        assert!(!wc.peer_handed_off.load(Ordering::SeqCst));
+        let outs = flushed(&pool.batch.lock().unwrap());
+        assert!(
+            outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_channel_messages"))),
+            "expected urgent escalation wake on channel cap: {outs:?}"
+        );
+
+        // Leaving all channels via tune removes broadcast_channel and message_peer from tools/list.
+        let left = wc.tune(None, None, None, Some(vec![]), None, "seimei").await.unwrap();
+        assert!(left.iter().any(|c| c == "channels cleared"), "{left:?}");
+        assert!(wc.rec().channels.is_empty());
+        let names_c3 = tools_for("scout", "wc").await;
+        assert!(!names_c3.iter().any(|n| n == "broadcast_channel"), "{names_c3:?}");
+        assert!(!names_c3.iter().any(|n| n == "message_peer"), "{names_c3:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5094,6 +5745,8 @@ mod tests {
                 role: None,
                 can_message: vec![],
                 max_peer_turns: None,
+                channels: vec![],
+                max_channel_messages: None,
             })
             .await
             .err()
@@ -5132,6 +5785,8 @@ mod tests {
                 role: None,
                 can_message: vec![],
                 max_peer_turns: None,
+                channels: vec![],
+                max_channel_messages: None,
             })
             .await
             .err()

@@ -2289,7 +2289,7 @@ async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
         if let Some(mode) = pick("mode").filter(|m| *m != w.mode()) {
             w.set_mode(&mode).await?;
         }
-        w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, "the user").await
+        w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, None, None, "the user").await
     };
     match tuned.await {
         Ok(_) => Ok(ok(app.pool.info(&w.rec()))),

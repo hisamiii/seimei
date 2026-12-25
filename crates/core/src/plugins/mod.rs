@@ -617,7 +617,7 @@ impl Plugins {
             .own_spec
             .get()
             .and_then(|f| f(worker))
-            .unwrap_or_else(|| crate::tools::shikigami_spec(false));
+            .unwrap_or_else(|| crate::tools::shikigami_spec(false, false));
         let worker = worker.to_string();
         crate::tools::serve(&spec, msg, move |tool, args| async move {
             let fut = self.own.get().map(|f| f(&worker, &tool, &args));

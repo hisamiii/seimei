@@ -796,7 +796,7 @@ impl Inner {
             return;
         }
         let trajectory = (kind == "worker" && !matches!(what, Some("asking" | "replied" | "settled")))
-            || kind == "system"
+            || matches!(kind, "system" | "peer_message" | "channel_message")
             || (kind == "rate_limit" && ev.get("status").and_then(Value::as_str) != Some("rejected"));
         if trajectory {
             ev.insert("lane".into(), json!("t"));

@@ -97,6 +97,8 @@ async fn acp_own_tools() {
             role: None,
             can_message: vec![],
             max_peer_turns: None,
+            channels: vec![],
+            max_channel_messages: None,
         })
         .await
         .unwrap();
@@ -257,6 +259,8 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
         role: None,
         can_message,
         max_peer_turns,
+        channels: vec![],
+        max_channel_messages: None,
     };
 
     // Unlinked worker does not see message_peer in tools/list over stdio MCP.
@@ -377,6 +381,216 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     assert!(
         until(10, || wakes2.lock().unwrap().iter().any(|w| w.contains("max_peer_turns"))).await,
         "expected dispatcher escalation wake, got: {:?}",
+        wakes.lock().unwrap()
+    );
+
+    pool.close_all().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Group channels: summon/tune membership, broadcast fan-out excluding sender, direct channel peer message, structured events, and cap escalation.
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_group_channel_broadcast_direct_tune_and_cap_escalation() {
+    let base = std::env::temp_dir().join(format!("seimei-acp-chan-{}", seimei_core::util::uuid4()));
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+    let approvals = Arc::new(Approvals::new(events.clone()));
+    let plugins =
+        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
+    let parts = Parts {
+        events: events.clone(),
+        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
+        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
+        approvals: approvals.clone(),
+        audit: Arc::new(Audit::new(&state)),
+        terminal: String::new(),
+        plugins,
+    };
+    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
+    let wakes: Arc<Mutex<Vec<String>>> = Arc::default();
+    let notes: Arc<Mutex<Vec<String>>> = Arc::default();
+    struct Spy {
+        wakes: Arc<Mutex<Vec<String>>>,
+        notes: Arc<Mutex<Vec<String>>>,
+    }
+    impl seimei_core::workers::Listener for Spy {
+        fn wake(&self, text: &str) {
+            self.wakes.lock().unwrap().push(text.to_string());
+        }
+        fn note(&self, text: &str, _key: Option<&str>) {
+            self.notes.lock().unwrap().push(text.to_string());
+        }
+        fn rate_limit(&self, _info: &Value, _harness: &str, _who: &str, _session: &str) {}
+        fn session_id(&self) -> Option<String> {
+            None
+        }
+    }
+    let _ = pool.dispatcher.set(Arc::new(Spy { wakes: wakes.clone(), notes: notes.clone() }));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let agent = Agent {
+        command: root.join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
+    tokio::spawn(pool.plugins.clone().listen(approvals.clone()));
+    let socket = state.join("plugins.sock");
+    let s2 = socket.clone();
+    assert!(until(5, || s2.exists()).await);
+
+    let make = |name: &str, task: &str, channels: Vec<String>, max_channel_messages: Option<u32>| Summon {
+        account: None,
+        name: name.into(),
+        task: task.into(),
+        cwd: work.display().to_string(),
+        model: String::new(),
+        effort: None,
+        context: "256k".into(),
+        subagents: String::new(),
+        project: None,
+        link: None,
+        tools: vec![],
+        mode: None,
+        harness: Some("acp:fake".into()),
+        worktree: None,
+        quiet: false,
+        ephemeral: false,
+        timeout_mins: None,
+        handoff_from: None,
+        role: None,
+        can_message: vec![],
+        max_peer_turns: None,
+        channels,
+        max_channel_messages,
+    };
+
+    // alpha and beta join #team-x on summon (cap 2); gamma starts outside any channel.
+    let alpha = pool.summon(make("alpha", "!tools shikigami", vec!["#Team-X".into()], Some(2))).await.unwrap();
+    let beta = pool.summon(make("beta", "!tools shikigami", vec!["team-x".into()], None)).await.unwrap();
+    let gamma = pool.summon(make("gamma", "!tools shikigami", vec![], None)).await.unwrap();
+    let (a2, b2, g2) = (alpha.clone(), beta.clone(), gamma.clone());
+    assert!(until(20, || said(&a2).len() == 1 && a2.state() == "done").await, "{:?}", said(&alpha));
+    assert!(until(20, || said(&b2).len() == 1 && b2.state() == "done").await, "{:?}", said(&beta));
+    assert!(until(20, || said(&g2).len() == 1 && g2.state() == "done").await, "{:?}", said(&gamma));
+
+    let tool_names = |reply: &str| -> Vec<String> {
+        let v: Value = serde_json::from_str(reply).unwrap();
+        v["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect()
+    };
+    let a_tools = tool_names(&said(&alpha)[0]);
+    let g_tools = tool_names(&said(&gamma)[0]);
+    assert!(a_tools.iter().any(|n| n == "message_peer"), "{a_tools:?}");
+    assert!(a_tools.iter().any(|n| n == "broadcast_channel"), "{a_tools:?}");
+    assert!(!g_tools.iter().any(|n| n == "message_peer"), "{g_tools:?}");
+    assert!(!g_tools.iter().any(|n| n == "broadcast_channel"), "{g_tools:?}");
+
+    // gamma joins #team-x via tune and sees both channel tools on its next turn.
+    gamma.tune(None, None, None, Some(vec!["team-x".into()]), None, "seimei").await.unwrap();
+    gamma.send("!tools shikigami", None, vec![]).await.unwrap();
+    assert!(until(20, || said(&g2).len() == 2 && g2.state() == "done").await, "{:?}", said(&gamma));
+    let g_tools2 = tool_names(&said(&gamma)[1]);
+    assert!(g_tools2.iter().any(|n| n == "message_peer"), "{g_tools2:?}");
+    assert!(g_tools2.iter().any(|n| n == "broadcast_channel"), "{g_tools2:?}");
+
+    // Wait past startup batch flush, clear wakes/notes, then broadcast msg 1 from alpha -> #team-x.
+    tokio::time::sleep(Duration::from_millis(3300)).await;
+    wakes.lock().unwrap().clear();
+    notes.lock().unwrap().clear();
+    let ev_start = events.after(0).len();
+    alpha
+        .send("!call shikigami broadcast_channel {\"channel\": \"team-x\", \"text\": \"hello swarm\"}", None, vec![])
+        .await
+        .unwrap();
+    assert!(until(20, || said(&a2).len() == 2 && a2.state() == "done").await, "{:?}", said(&alpha));
+    assert!(until(20, || said(&b2).len() == 2 && b2.state() == "done").await, "{:?}", said(&beta));
+    assert!(until(20, || said(&g2).len() == 3 && g2.state() == "done").await, "{:?}", said(&gamma));
+    let bc1_res: Value = serde_json::from_str(&said(&alpha)[1]).unwrap();
+    assert_ne!(bc1_res["isError"], true, "{bc1_res}");
+    // Sender excluded; both beta and gamma received the broadcast with channel metadata.
+    assert!(
+        !alpha.log.after(0).iter().any(|e| e["type"] == "user" && e["from_worker"] == alpha.id),
+        "sender must not receive its own broadcast"
+    );
+    for peer in [&beta, &gamma] {
+        assert!(
+            peer.log.after(0).iter().any(|e| {
+                e["type"] == "user"
+                    && e["from_worker"] == alpha.id
+                    && e["channel"] == "team-x"
+                    && e["peer_hop"] == 1
+                    && e["peer_cap"] == 2
+            }),
+            "{} missing broadcast event: {:?}",
+            peer.name(),
+            peer.log.after(0)
+        );
+    }
+    let ch_events = &events.after(0)[ev_start..];
+    assert!(
+        ch_events.iter().any(|e| {
+            e["type"] == "channel_message"
+                && e["lane"] == "t"
+                && e["channel"] == "team-x"
+                && e["from_worker"] == alpha.id
+                && e["hop"] == 1
+                && e["cap"] == 2
+                && e["text"] == "hello swarm"
+        }),
+        "missing structured channel_message event: {ch_events:?}"
+    );
+    // Broadcast msg 2 via message_peer(worker="#team-x") from beta -> alpha & gamma.
+    beta.send("!call shikigami message_peer {\"worker\": \"#team-x\", \"text\": \"ack from beta\"}", None, vec![])
+        .await
+        .unwrap();
+    assert!(until(20, || said(&b2).len() == 3 && b2.state() == "done").await, "{:?}", said(&beta));
+    assert!(until(20, || said(&a2).len() == 3 && a2.state() == "done").await, "{:?}", said(&alpha));
+    assert!(until(20, || said(&g2).len() == 4 && g2.state() == "done").await, "{:?}", said(&gamma));
+    let bc2_res: Value = serde_json::from_str(&said(&beta)[2]).unwrap();
+    assert_ne!(bc2_res["isError"], true, "{bc2_res}");
+
+    // Direct 1:1 message_peer between channel members without pairwise can_message emits peer_message with channel.
+    let ev_direct = events.after(0).len();
+    gamma
+        .send("!call shikigami message_peer {\"worker\": \"alpha\", \"text\": \"direct ping\"}", None, vec![])
+        .await
+        .unwrap();
+    assert!(until(20, || said(&g2).len() == 5 && g2.state() == "done").await, "{:?}", said(&gamma));
+    assert!(until(20, || said(&a2).len() == 4 && a2.state() == "done").await, "{:?}", said(&alpha));
+    let direct_evs = &events.after(0)[ev_direct..];
+    assert!(
+        direct_evs.iter().any(|e| {
+            e["type"] == "peer_message"
+                && e["lane"] == "t"
+                && e["from_worker"] == gamma.id
+                && e["to_worker"] == alpha.id
+                && e["channel"] == "team-x"
+                && e["text"] == "direct ping"
+        }),
+        "missing structured peer_message event: {direct_evs:?}"
+    );
+
+    // Broadcast msg 3 hits max_channel_messages (2/2), rejects, and escalates urgently to dispatcher.
+    wakes.lock().unwrap().clear();
+    gamma
+        .send("!call shikigami broadcast_channel {\"channel\": \"team-x\", \"text\": \"one too many\"}", None, vec![])
+        .await
+        .unwrap();
+    assert!(until(20, || said(&g2).len() == 6 && g2.state() == "done").await, "{:?}", said(&gamma));
+    let cap_res: Value = serde_json::from_str(&said(&gamma)[5]).unwrap();
+    assert_eq!(cap_res["isError"], true, "{cap_res}");
+    assert!(cap_res["content"][0]["text"].as_str().unwrap().contains("limit reached (2/2)"), "{cap_res}");
+    let wakes2 = wakes.clone();
+    assert!(
+        until(10, || wakes2.lock().unwrap().iter().any(|w| w.contains("max_channel_messages"))).await,
+        "expected dispatcher escalation wake on channel cap, got: {:?}",
         wakes.lock().unwrap()
     );
 

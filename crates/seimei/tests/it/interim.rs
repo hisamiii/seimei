@@ -51,6 +51,8 @@ async fn run(state: PathBuf, work: PathBuf) {
         role: None,
         can_message: vec![],
         max_peer_turns: None,
+        channels: vec![],
+        max_channel_messages: None,
     };
     let w = app.pool.summon(s).await.unwrap();
     let w2 = w.clone();

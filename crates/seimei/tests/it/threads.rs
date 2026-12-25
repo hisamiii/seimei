@@ -165,6 +165,8 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
         role: None,
         can_message: vec![],
         max_peer_turns: None,
+        channels: vec![],
+        max_channel_messages: None,
     };
     let sw = pool.thread_to_shikigami(&w, s).await.unwrap();
     assert!(sw.rec().task.starts_with("compare the temps") && sw.rec().task.contains("[user] how much pressure"));
