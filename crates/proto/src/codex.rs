@@ -364,7 +364,7 @@ async fn read(
                                 *turn.state.lock().unwrap() = TurnState::default();
                                 let _ = events.send(Event::TurnEnd(Err(e)));
                             }
-                            (Waiter::NewSession { .. } | Waiter::Prompt(_), _) => {}
+                            (Waiter::NewSession { .. } | Waiter::OrphanSession | Waiter::Prompt(_), _) => {}
                         }
                     }
                     (None, None) => {

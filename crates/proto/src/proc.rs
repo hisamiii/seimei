@@ -56,6 +56,18 @@ impl Proc {
         if status.is_none() {
             signal(self.pid, libc::SIGKILL);
             status = child.wait().await.ok();
+        } else if let Some(pid) = self.pid {
+            // Leader exited on stdin EOF; escalate to SIGKILL if a group member trapped SIGTERM.
+            for _ in 0..20 {
+                // SAFETY: signal 0 only probes whether the child's process group still has live members.
+                if unsafe { libc::killpg(pid as i32, 0) } != 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if unsafe { libc::killpg(pid as i32, 0) } == 0 {
+                signal(self.pid, libc::SIGKILL);
+            }
         }
         self.child = None;
         status
@@ -127,6 +139,15 @@ mod tests {
     #[tokio::test]
     async fn a_clean_exit_ends_its_background_commands() {
         let (mut p, _tx, _out) = Proc::spawn(Command::new("sh").args(["-c", "sleep 30 & exec cat"])).unwrap();
+        let pid = p.pid().unwrap();
+        assert!(p.close().await.is_some_and(|s| s.success()));
+        assert!(!group_alive(pid).await);
+    }
+
+    #[tokio::test]
+    async fn a_clean_exit_kills_sigterm_ignoring_background_commands() {
+        let (mut p, _tx, _out) =
+            Proc::spawn(Command::new("sh").args(["-c", "(trap '' TERM; sleep 30) & exec cat"])).unwrap();
         let pid = p.pid().unwrap();
         assert!(p.close().await.is_some_and(|s| s.success()));
         assert!(!group_alive(pid).await);

@@ -495,11 +495,15 @@ fn main() {
                 // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
                 app.shutdown_streams();
                 // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
-                let agents = async {
-                    tokio::join!(app.dispatcher.close(), app.pool.close_all());
-                    app.pool.acp.close_all().await;
-                };
-                let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
+                // Reserve part of the close budget for shared ACP daemons so a stuck solo worker cannot skip them.
+                let sessions_budget = Duration::from_secs(7);
+                let acp_budget = AGENTS_CLOSE.saturating_sub(sessions_budget);
+                let _ = tokio::time::timeout(
+                    sessions_budget,
+                    async { tokio::join!(app.dispatcher.close(), app.pool.close_all()) },
+                )
+                .await;
+                let _ = tokio::time::timeout(acp_budget, app.pool.acp.close_all()).await;
                 tokio::spawn(async {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     std::process::exit(0);

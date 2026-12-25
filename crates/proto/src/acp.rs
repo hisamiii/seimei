@@ -246,6 +246,8 @@ pub(crate) enum Waiter {
     Turn,
     /// An ACP `session/new`: registers the session slot in the reader before any later line is read.
     NewSession { slot: Arc<SessionSlot>, tx: oneshot::Sender<Result<Value, String>> },
+    /// A timed-out shared `session/new`: a late reply must send `session/close` so the daemon does not leak it.
+    OrphanSession,
     /// An ACP `session/prompt`: carries its session slot so steering and turn ends stay per session.
     Prompt(Arc<SessionSlot>),
 }
@@ -476,6 +478,8 @@ type DaemonSlot = Arc<tokio::sync::Mutex<Option<Arc<Daemon>>>>;
 struct PoolInner {
     slots: Mutex<HashMap<DaemonKey, DaemonSlot>>,
     idle: Option<Duration>,
+    closing: AtomicBool,
+    request_timeout: Duration,
 }
 
 impl PoolInner {
@@ -513,13 +517,38 @@ impl Default for Pool {
 
 impl Pool {
     pub fn new() -> Pool {
-        Pool { inner: Arc::new(PoolInner { slots: Mutex::default(), idle: Some(DEFAULT_IDLE) }) }
+        Pool {
+            inner: Arc::new(PoolInner {
+                slots: Mutex::default(),
+                idle: Some(DEFAULT_IDLE),
+                closing: AtomicBool::new(false),
+                request_timeout: REQUEST_TIMEOUT,
+            }),
+        }
     }
 
     /// How long an unused shared process stays warm after its last session closes; None keeps it until shutdown.
     pub fn with_idle(mut self, idle: Option<Duration>) -> Pool {
         Arc::get_mut(&mut self.inner).expect("unique pool").idle = idle;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_request_timeout(mut self, timeout: Duration) -> Pool {
+        Arc::get_mut(&mut self.inner).expect("unique pool").request_timeout = timeout;
+        self
+    }
+
+    async fn evict_dead_daemon(&self, key: &DaemonKey, slot: &DaemonSlot, daemon: &Arc<Daemon>) {
+        daemon.state.mark_dead();
+        let mut cur = slot.lock().await;
+        if cur.as_ref().is_some_and(|live| Arc::ptr_eq(live, daemon)) {
+            *cur = None;
+            self.inner.forget(key, slot);
+        }
+        drop(cur);
+        let d = daemon.clone();
+        tokio::spawn(async move { d.shutdown().await });
     }
 
     /// Open a session on a shared process for this folder/command/args/env, or a standalone process if the agent does not multiplex.
@@ -530,8 +559,15 @@ impl Pool {
         let key = DaemonKey::from_opts(&opts);
         let mut retried = false;
         loop {
+            if self.inner.closing.load(Ordering::Acquire) {
+                return Err(Error::Closed);
+            }
             let slot = self.inner.slot(&key);
             let mut cur = slot.lock().await;
+            if self.inner.closing.load(Ordering::Acquire) {
+                self.inner.forget(&key, &slot);
+                return Err(Error::Closed);
+            }
             // The slot was forgotten while this waited for its lock: take the one the map holds now.
             if !self.inner.holds(&key, &slot) {
                 continue;
@@ -540,19 +576,42 @@ impl Pool {
                 if daemon.state.is_alive() {
                     let guard = daemon.acquire();
                     drop(cur);
-                    match open_shared(&daemon, &opts, handler.clone(), guard).await {
+                    match open_shared(&daemon, &opts, handler.clone(), guard, self.inner.request_timeout).await {
                         Ok(c) => return Ok(c),
                         Err(Error::Closed) if !retried => {
                             retried = true;
                             daemon.state.mark_dead();
                             continue;
                         }
+                        Err(Error::Timeout(m)) => {
+                            // A shared daemon with no live sessions that times out on open is wedged: replace it instead of looping forever.
+                            if daemon.refs.load(Ordering::SeqCst) == 0 {
+                                self.evict_dead_daemon(&key, &slot, &daemon).await;
+                                if !retried {
+                                    retried = true;
+                                    continue;
+                                }
+                            }
+                            return Err(Error::Timeout(m));
+                        }
                         Err(e) => return Err(e),
                     }
                 }
                 *cur = None;
             }
-            let (proc, rpc, router, state, init) = spawn_and_init(&opts).await?;
+            let (mut proc, rpc, router, state, init) = match spawn_and_init(&opts, self.inner.request_timeout).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.inner.forget(&key, &slot);
+                    return Err(e);
+                }
+            };
+            if self.inner.closing.load(Ordering::Acquire) {
+                self.inner.forget(&key, &slot);
+                drop(cur);
+                proc.close().await;
+                return Err(Error::Closed);
+            }
             if !supports_multiplex(&init, &opts) {
                 self.inner.forget(&key, &slot);
                 drop(cur);
@@ -560,7 +619,17 @@ impl Pool {
                 if let Some(pid) = pid {
                     handler.spawned(pid);
                 }
-                return open_session(&rpc, &router, &init, &opts, handler, Owner::Solo(proc), pid).await;
+                return open_session(
+                    &rpc,
+                    &router,
+                    &init,
+                    &opts,
+                    handler,
+                    Owner::Solo(proc),
+                    pid,
+                    self.inner.request_timeout,
+                )
+                .await;
             }
             let pid = proc.pid();
             let daemon = Arc::new(Daemon {
@@ -593,6 +662,7 @@ impl Pool {
                 });
             }));
             if !armed {
+                self.inner.forget(&key, &slot);
                 drop(cur);
                 daemon.shutdown().await;
                 return Err(Error::Closed);
@@ -600,20 +670,33 @@ impl Pool {
             let guard = daemon.acquire();
             *cur = Some(daemon.clone());
             drop(cur);
-            return open_shared(&daemon, &opts, handler, guard).await;
+            match open_shared(&daemon, &opts, handler, guard, self.inner.request_timeout).await {
+                Ok(c) => return Ok(c),
+                Err(Error::Timeout(m)) => {
+                    if daemon.refs.load(Ordering::SeqCst) == 0 {
+                        self.evict_dead_daemon(&key, &slot, &daemon).await;
+                    }
+                    return Err(Error::Timeout(m));
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
-    /// Cleanly close every shared agent process in the pool.
+    /// Cleanly close every shared agent process in the pool without letting a slow slot block live daemons.
     pub async fn close_all(&self) {
+        self.inner.closing.store(true, Ordering::Release);
         let slots: Vec<DaemonSlot> = self.inner.slots.lock().unwrap().drain().map(|(_, s)| s).collect();
-        let mut live = vec![];
-        for slot in slots {
-            if let Some(d) = slot.lock().await.take() {
-                live.push(d);
-            }
-        }
-        let closing: Vec<_> = live.into_iter().map(|d| tokio::spawn(async move { d.shutdown().await })).collect();
+        let closing: Vec<_> = slots
+            .into_iter()
+            .map(|slot| {
+                tokio::spawn(async move {
+                    if let Some(d) = slot.lock().await.take() {
+                        d.shutdown().await;
+                    }
+                })
+            })
+            .collect();
         for c in closing {
             let _ = c.await;
         }
@@ -754,7 +837,10 @@ fn spawn_proc(opts: &Options) -> Result<(Proc, Arc<Rpc>, ChildStdout), Error> {
     Ok((proc, rpc, stdout))
 }
 
-async fn spawn_and_init(opts: &Options) -> Result<(Proc, Arc<Rpc>, Arc<Router>, Arc<DaemonState>, Value), Error> {
+async fn spawn_and_init(
+    opts: &Options,
+    timeout: Duration,
+) -> Result<(Proc, Arc<Rpc>, Arc<Router>, Arc<DaemonState>, Value), Error> {
     let (mut proc, rpc, stdout) = spawn_proc(opts)?;
     let router = Arc::new(Router::default());
     let state = Arc::new(DaemonState::new());
@@ -762,7 +848,7 @@ async fn spawn_and_init(opts: &Options) -> Result<(Proc, Arc<Rpc>, Arc<Router>, 
     let caps = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
     let info = json!({"name": "seimei", "version": env!("CARGO_PKG_VERSION")});
     let params = json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": caps, "clientInfo": info});
-    let init = match rpc_request(&rpc, "initialize", params).await {
+    let init = match rpc_request_timeout(&rpc, "initialize", params, timeout).await {
         Ok(v) => v,
         Err(e) => {
             proc.close().await;
@@ -782,12 +868,13 @@ async fn open_shared(
     opts: &Options,
     handler: Arc<dyn Handler>,
     guard: SessionGuard,
+    timeout: Duration,
 ) -> Result<Client, Error> {
     if let Some(pid) = daemon.pid {
         handler.spawned(pid);
     }
     let owner = Owner::Shared { daemon: daemon.clone(), closed: false, guard: Some(guard) };
-    open_session(&daemon.rpc, &daemon.router, &daemon.init, opts, handler, owner, daemon.pid).await
+    open_session(&daemon.rpc, &daemon.router, &daemon.init, opts, handler, owner, daemon.pid, timeout).await
 }
 
 async fn fail_owner(mut owner: Owner, err: Error) -> Error {
@@ -797,6 +884,7 @@ async fn fail_owner(mut owner: Owner, err: Error) -> Error {
     err
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_session(
     rpc: &Arc<Rpc>,
     router: &Arc<Router>,
@@ -805,6 +893,7 @@ async fn open_session(
     handler: Arc<dyn Handler>,
     owner: Owner,
     pid: Option<u32>,
+    timeout: Duration,
 ) -> Result<Client, Error> {
     let http_ok = supports_http_mcp_init(init);
     let servers =
@@ -831,7 +920,7 @@ async fn open_session(
             params["sessionId"] = json!(id);
             // Register before sending so history updates replayed during session/load reach this slot.
             router.insert(id.clone(), slot.clone());
-            match rpc_request(rpc, method, params).await {
+            match rpc_request_timeout(rpc, method, params, timeout).await {
                 Ok(r) => (id.clone(), r),
                 Err(e) => {
                     router.remove_if(id, &slot);
@@ -842,13 +931,27 @@ async fn open_session(
         }
         None => {
             let s_slot = slot.clone();
-            match rpc_request_with(rpc, "session/new", params, REQUEST_TIMEOUT, |tx| Waiter::NewSession {
-                slot: s_slot,
-                tx,
-            })
+            let orphan_on_timeout = matches!(owner, Owner::Shared { .. });
+            match rpc_request_with(
+                rpc,
+                "session/new",
+                params,
+                timeout,
+                orphan_on_timeout,
+                |tx| Waiter::NewSession { slot: s_slot, tx },
+            )
             .await
             {
-                Ok(r) => (s(&r["sessionId"]), r),
+                Ok(r) => {
+                    let sid = s(&r["sessionId"]);
+                    if sid.is_empty() {
+                        slot.close_events();
+                        return Err(
+                            fail_owner(owner, Error::Refused("session/new returned an empty sessionId".into())).await,
+                        );
+                    }
+                    (sid, r)
+                }
                 Err(e) => {
                     slot.close_events();
                     return Err(fail_owner(owner, e).await);
@@ -883,7 +986,7 @@ async fn rpc_request(rpc: &Rpc, method: &str, params: Value) -> Result<Value, Er
 }
 
 async fn rpc_request_timeout(rpc: &Rpc, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
-    rpc_request_with(rpc, method, params, timeout, Waiter::Once).await
+    rpc_request_with(rpc, method, params, timeout, false, Waiter::Once).await
 }
 
 async fn rpc_request_with(
@@ -891,6 +994,7 @@ async fn rpc_request_with(
     method: &str,
     params: Value,
     timeout: Duration,
+    orphan_on_timeout: bool,
     waiter: impl FnOnce(oneshot::Sender<Result<Value, String>>) -> Waiter,
 ) -> Result<Value, Error> {
     let n = rpc.id();
@@ -905,7 +1009,12 @@ async fn rpc_request_with(
         Ok(Ok(Err(e))) => Err(Error::Refused(e)),
         Ok(Err(_)) => Err(Error::Closed),
         Err(_) => {
-            rpc.pending.lock().unwrap().remove(&n);
+            let mut pending = rpc.pending.lock().unwrap();
+            if orphan_on_timeout {
+                pending.insert(n, Waiter::OrphanSession);
+            } else {
+                pending.remove(&n);
+            }
             Err(Error::Timeout(method.into()))
         }
     }
@@ -917,12 +1026,12 @@ impl Client {
         if !opts.cwd.is_dir() {
             return Err(Error::NoFolder(opts.cwd.clone()));
         }
-        let (proc, rpc, router, _state, init) = spawn_and_init(&opts).await?;
+        let (proc, rpc, router, _state, init) = spawn_and_init(&opts, REQUEST_TIMEOUT).await?;
         let pid = proc.pid();
         if let Some(pid) = pid {
             handler.spawned(pid);
         }
-        open_session(&rpc, &router, &init, &opts, handler, Owner::Solo(proc), pid).await
+        open_session(&rpc, &router, &init, &opts, handler, Owner::Solo(proc), pid, REQUEST_TIMEOUT).await
     }
 
     /// Start the agent's process in the session's folder; its reader gets its stdout and sends to the events.
@@ -1061,6 +1170,8 @@ impl Client {
                 if let Some(slot) = &self.slot {
                     slot.abort_inflight();
                     slot.close_events();
+                } else {
+                    cancel_inflight_map(&self.rpc.inflight, &self.rpc);
                 }
                 proc.close().await
             }
@@ -1270,6 +1381,20 @@ fn answered(rpc: &Rpc, router: &Router, n: u64, v: &Value) {
                 }
             }
             let _ = tx.send(res);
+        }
+        Waiter::OrphanSession => {
+            if let Ok(r) = res {
+                let sid = s(&r["sessionId"]);
+                if !sid.is_empty() {
+                    let close_id = rpc.id();
+                    let _ = rpc.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": close_id,
+                        "method": "session/close",
+                        "params": {"sessionId": sid}
+                    }));
+                }
+            }
         }
         Waiter::Prompt(slot) => {
             if let Ok(r) = &res
@@ -1505,5 +1630,82 @@ mod tests {
         assert_eq!(events(&mut rx_a), [Event::TurnEnd(Ok("end_turn".into()))]);
         answered(&rpc, &router, pb, &json!({"result": {"stopReason": "end_turn"}}));
         assert_eq!(events(&mut rx_b), [Event::TurnEnd(Ok("end_turn".into()))]);
+    }
+
+    #[test]
+    fn orphan_session_waiter_sends_session_close_on_late_reply() {
+        let (rpc, mut out) = Rpc::detached();
+        let router = Router::default();
+        let n = rpc.id();
+        rpc.pending.lock().unwrap().insert(n, Waiter::OrphanSession);
+        answered(&rpc, &router, n, &json!({"result": {"sessionId": "late-sess-1"}}));
+        let sent = out.try_recv().expect("expected session/close for late orphan session");
+        let msg: Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(msg["method"], "session/close");
+        assert_eq!(msg["params"]["sessionId"], "late-sess-1");
+        assert!(router.get("late-sess-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn pool_replaces_wedged_shared_daemon_after_session_new_timeout() {
+        let dir = std::env::temp_dir().join(format!("seimei-acp-wedge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let flag = dir.join("wedged-once");
+        let script = dir.join("fake-wedge.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys, time
+flag = sys.argv[1]
+wedged = False
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    i = msg.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"close": {}}}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "session/new":
+        if not os.path.exists(flag):
+            open(flag, "w").close()
+            wedged = True
+            # First session succeeds, then daemon wedges on the second session/new.
+            print(json.dumps({"jsonrpc": "2.0", "id": i, "result": {"sessionId": "s1"}}), flush=True)
+        elif wedged:
+            time.sleep(10)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": i, "result": {"sessionId": "s2"}}), flush=True)
+    elif m == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": i, "result": {}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let pool = Pool::new().with_idle(None).with_request_timeout(Duration::from_millis(250));
+        let opts = Options {
+            program: "python3".into(),
+            args: vec!["-u".into(), script.display().to_string(), flag.display().to_string()],
+            cwd: dir.clone(),
+            ..Options::default()
+        };
+        let mut first = pool.connect(opts.clone(), Arc::new(Quiet)).await.unwrap();
+        assert_eq!(first.session_id, "s1");
+        first.close().await;
+        // Second connect hits the wedged daemon (times out in 250ms), evicts it, and succeeds on a fresh daemon.
+        let mut second = pool.connect(opts, Arc::new(Quiet)).await.unwrap();
+        assert_eq!(second.session_id, "s2");
+        second.close().await;
+        pool.close_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pool_close_all_rejects_new_connects() {
+        let dir = std::env::temp_dir().join(format!("seimei-acp-closing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = Pool::new();
+        pool.close_all().await;
+        let opts = Options { program: "true".into(), cwd: dir.clone(), ..Options::default() };
+        assert!(matches!(pool.connect(opts, Arc::new(Quiet)).await, Err(Error::Closed)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

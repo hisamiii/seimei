@@ -60,10 +60,11 @@ struct AccountEnv {
 
 /// Run an agent's account helper for one session: `<cmd> env --account <want> --json`. A helper that fails, or that names an error, fails the connect.
 async fn account_env(cmd: &str, want: &str) -> Result<AccountEnv, String> {
-    let out = tokio::process::Command::new(cmd)
-        .args(["env", "--account", want, "--json"])
-        .output()
+    let mut proc = tokio::process::Command::new(cmd);
+    proc.args(["env", "--account", want, "--json"]).kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), proc.output())
         .await
+        .map_err(|_| format!("account helper {cmd} timed out"))?
         .map_err(|e| format!("account helper {cmd} did not run: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -1266,9 +1267,8 @@ mod tests {
 
         // Wait for the tool call to appear.
         loop {
-            match sess.recv().await.unwrap() {
-                Ev::Tool { .. } => break,
-                _ => {}
+            if let Ev::Tool { .. } = sess.recv().await.unwrap() {
+                break;
             }
         }
 

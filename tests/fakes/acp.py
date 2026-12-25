@@ -91,8 +91,11 @@ def save(sid: str):
         if s is None:
             return
         data = {"cwd": s["cwd"], "history": list(s["history"])}
-    (DIR / "sessions").mkdir(parents=True, exist_ok=True)
-    (DIR / "sessions" / f"{sid}.json").write_text(json.dumps(data))
+        folder = DIR / "sessions"
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / f"{sid}.json.tmp"
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, folder / f"{sid}.json")
 
 
 def turn(sid: str, text: str, req_id: int) -> str:
