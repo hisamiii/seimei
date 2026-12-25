@@ -140,15 +140,27 @@ pub(crate) fn ro_uri(path: &Path) -> Option<CString> {
     let raw = path.to_str()?;
     let mut uri = String::with_capacity(raw.len() + 16);
     uri.push_str("file:");
-    for b in raw.bytes() {
-        match b {
-            b'%' => uri.push_str("%25"),
-            b'?' => uri.push_str("%3f"),
-            b'#' => uri.push_str("%23"),
-            0 => return None,
-            _ => uri.push(b as char),
+    for ch in raw.chars() {
+        match ch {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3f"),
+            '#' => uri.push_str("%23"),
+            '\0' => return None,
+            _ => uri.push(ch),
         }
     }
     uri.push_str("?mode=ro");
     CString::new(uri).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ro_uri_preserves_utf8_and_escapes_uri_delimiters() {
+        let p = Path::new("/tmp/caf\u{00e9}/a%b?c#d.db");
+        let uri = ro_uri(p).expect("uri");
+        assert_eq!(uri.to_str().unwrap(), "file:/tmp/caf\u{00e9}/a%25b%3fc%23d.db?mode=ro");
+    }
 }

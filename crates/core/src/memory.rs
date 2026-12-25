@@ -15,14 +15,16 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::sqlite::{
-    SQLITE, SQLITE_CORRUPT, SQLITE_DONE, SQLITE_NOTADB, SQLITE_OK, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
-    SQLITE_ROW, SqliteApi, SqliteGuard,
+    SQLITE, SQLITE_CORRUPT, SQLITE_DONE, SQLITE_NOTADB, SQLITE_OK, SQLITE_OPEN_CREATE, SQLITE_OPEN_READONLY,
+    SQLITE_OPEN_READWRITE, SQLITE_OPEN_URI, SQLITE_ROW, SqliteApi, SqliteGuard, ro_uri,
 };
 use crate::util::local_time;
 
 pub const SCOPES: [&str; 8] = ["rules", "state", "assets", "archive", "research", "memory", "tasks", "events"];
 pub const DEFAULT_LIMIT: usize = 8;
 pub const MAX_LIMIT: usize = 25;
+/// Maximum unique query tokens forwarded to FTS5 so pasted logs cannot exceed SQLite's expression stack.
+const MAX_QUERY_TOKENS: usize = 32;
 const SCHEMA_VERSION: &str = "1";
 const DB_BUSY_TIMEOUT_MS: i32 = 2000;
 const CHUNK_MAX_CHARS: usize = 4000;
@@ -88,8 +90,13 @@ pub fn db_path(state_dir: &Path) -> PathBuf {
 
 fn memory_files_dir() -> Option<PathBuf> {
     let home = crate::paths::home();
-    let encoded = home.to_str()?.replace('/', "-");
-    let dir = home.join(".claude").join("projects").join(encoded).join("memory"); // lint: allow scoped-name
+    let encoded: String = home.to_str()?.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let base = std::env::var("CLAUDE_CONFIG_DIR") // lint: allow scoped-name
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(crate::paths::expand(&s)))
+        .unwrap_or_else(|| home.join(".claude")); // lint: allow scoped-name
+    let dir = base.join("projects").join(encoded).join("memory");
     dir.is_dir().then_some(dir)
 }
 
@@ -132,6 +139,21 @@ fn open_db(api: &SqliteApi, path: &Path) -> Result<SqliteGuard, (i32, String)> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
+    Ok(guard)
+}
+
+fn open_db_readonly(api: &SqliteApi, path: &Path) -> Result<SqliteGuard, (i32, String)> {
+    let uri = ro_uri(path).ok_or_else(|| (-1, "db path is not valid UTF-8 or contains NUL".into()))?;
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe {
+        (api.open_v2)(uri.as_ptr(), &mut raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, std::ptr::null())
+    };
+    let guard = SqliteGuard { ptr: raw, free: api.close_v2 };
+    if rc != SQLITE_OK || guard.ptr.is_null() {
+        let msg = api.last_error(guard.ptr);
+        return Err((rc, msg));
+    }
+    unsafe { (api.busy_timeout)(guard.ptr, DB_BUSY_TIMEOUT_MS) };
     Ok(guard)
 }
 
@@ -238,10 +260,19 @@ fn collect_md_dir(dir: &Path, source: &'static str, out: &mut Vec<(&'static str,
 
 fn collect_sources(state_dir: &Path, extra_memory_dir: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
     let mut out = vec![];
+    let mut has_split = false;
     for (source, name) in [("rules", "rules.md"), ("state", "state.md"), ("assets", "assets.md")] {
         let p = state_dir.join(name);
         if p.is_file() {
+            has_split = true;
             out.push((source, p));
+        }
+    }
+    // Index legacy notes.md under state when split files do not exist yet.
+    if !has_split {
+        let notes = state_dir.join("notes.md");
+        if notes.is_file() {
+            out.push(("state", notes));
         }
     }
     collect_md_dir(&state_dir.join("notes-archive"), "archive", &mut out);
@@ -435,18 +466,19 @@ fn index_tasks_file(
     db: *mut std::ffi::c_void,
     insert_stmt: *mut std::ffi::c_void,
     path: &Path,
-) -> Result<(), (i32, String)> {
+) -> Result<bool, (i32, String)> {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("tasks.json");
-    delete_task_file(api, db, fname)?;
-    let Ok(bytes) = std::fs::read(path) else { return Ok(()) };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else { return Ok(()) };
+    // Read and parse before deleting old rows so a transient write or syntax error never wipes indexed tasks.
+    let Ok(bytes) = std::fs::read(path) else { return Ok(false) };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else { return Ok(false) };
     let arr = match val.as_array() {
         Some(a) => a,
         None => match val["tasks"].as_array() {
             Some(a) => a,
-            None => return Ok(()),
+            None => return Ok(false),
         },
     };
+    delete_task_file(api, db, fname)?;
     for (idx, t) in arr.iter().enumerate() {
         let id = t["id"].as_str().unwrap_or("");
         let title = t["title"].as_str().unwrap_or("");
@@ -468,7 +500,7 @@ fn index_tasks_file(
             Row { source: "tasks", path: id, heading: &heading, body: &body, line: idx + 1, date: &date },
         )?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn is_fast_skip_tool_line(trimmed: &[u8]) -> bool {
@@ -485,13 +517,19 @@ fn index_events(
     state_dir: &Path,
 ) -> Result<usize, (i32, String)> {
     let events_path = state_dir.join("events.jsonl");
-    let Ok(meta) = std::fs::metadata(&events_path) else {
-        api.exec_sql(db, "DELETE FROM chunks_fts WHERE source = 'events'")?;
-        set_meta(api, db, "events_offset", "0")?;
-        set_meta(api, db, "events_ino", "0")?;
-        set_meta(api, db, "events_line", "0")?;
-        return Ok(0);
+    let mut file = match File::open(&events_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            api.exec_sql(db, "DELETE FROM chunks_fts WHERE source = 'events'")?;
+            set_meta(api, db, "events_offset", "0")?;
+            set_meta(api, db, "events_ino", "0")?;
+            set_meta(api, db, "events_line", "0")?;
+            return Ok(0);
+        }
+        Err(_) => return Ok(0),
     };
+    // fstat the opened handle so inode and size match the file being read.
+    let Ok(meta) = file.metadata() else { return Ok(0) };
     let size = meta.len();
     let ino = meta.ino();
     let saved_offset = get_meta(api, db, "events_offset")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -507,7 +545,6 @@ fn index_events(
         (saved_offset, saved_line)
     };
 
-    let Ok(mut file) = File::open(&events_path) else { return Ok(0) };
     if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
         api.exec_sql(db, "DELETE FROM chunks_fts WHERE source = 'events'")?;
         offset = 0;
@@ -620,10 +657,13 @@ fn sync_inner(
                 continue;
             }
             if source == "tasks" {
-                index_tasks_file(api, conn.ptr, insert_stmt.ptr, &fpath)?;
+                if !index_tasks_file(api, conn.ptr, insert_stmt.ptr, &fpath)? {
+                    continue;
+                }
             } else {
+                let Ok(bytes) = std::fs::read(&fpath) else { continue };
+                let text = String::from_utf8_lossy(&bytes).into_owned();
                 delete_by_path(api, conn.ptr, &key)?;
-                let text = std::fs::read(&fpath).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                 for chunk in chunk_markdown(&fpath, &text) {
                     insert_chunk(
                         api,
@@ -705,15 +745,22 @@ pub fn sync_with_memory_dir(state_dir: &Path, extra_memory_dir: Option<&Path>) -
 
 fn query_tokens(query: &str) -> Vec<String> {
     let mut tokens = vec![];
+    let mut seen = HashSet::new();
     let mut cur = String::new();
     for ch in query.chars() {
         if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '#' | '/') {
             cur.push(ch);
         } else if !cur.is_empty() {
-            tokens.push(std::mem::take(&mut cur));
+            let tok = std::mem::take(&mut cur);
+            if seen.insert(tok.to_ascii_lowercase()) {
+                tokens.push(tok);
+                if tokens.len() >= MAX_QUERY_TOKENS {
+                    return tokens;
+                }
+            }
         }
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() && tokens.len() < MAX_QUERY_TOKENS && seen.insert(cur.to_ascii_lowercase()) {
         tokens.push(cur);
     }
     tokens
@@ -771,7 +818,7 @@ fn run_query(
     limit: usize,
     tokens: &[String],
 ) -> Result<Vec<Hit>, (i32, String)> {
-    let conn = open_db(api, path)?;
+    let conn = open_db_readonly(api, path)?;
     let scope_clause = if scopes.is_empty() {
         String::new()
     } else {
@@ -1025,6 +1072,44 @@ mod tests {
         let hits = search_with_memory_dir(&dir, None, "OR \"NOT\" NEAR:*", None, 5).unwrap();
         assert!(!hits.is_empty());
         assert!(search_with_memory_dir(&dir, None, "rules", Some("bogus"), 5).is_err());
+
+        // Huge queries and punctuation-heavy queries stay bounded and never error in FTS5.
+        let huge = (0..500).map(|i| format!("tok{i}")).collect::<Vec<_>>().join(" ") + " OR rules";
+        assert_eq!(query_tokens(&huge).len(), MAX_QUERY_TOKENS);
+        assert!(search_with_memory_dir(&dir, None, &huge, None, 5).is_ok());
+        assert!(search_with_memory_dir(&dir, None, "\"\" () * : ^ ' --- ### ///", None, 5).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_notes_indexed_and_bad_tasks_json_preserves_index() {
+        let dir = temp_dir("legacy-and-tasks");
+        std::fs::write(dir.join("notes.md"), "# Legacy\nUnique legacy token zephyr77.\n").unwrap();
+        std::fs::write(
+            dir.join("tasks.json"),
+            r##"{"tasks":[{"id":"#55","title":"Keep tasks safe","project":"demo","owner":"seimei","state":"open"}]}"##,
+        )
+        .unwrap();
+        let hits = search_with_memory_dir(&dir, None, "zephyr77", Some("state"), 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        let thits = search_with_memory_dir(&dir, None, "#55", Some("tasks"), 5).unwrap();
+        assert_eq!(thits.len(), 1);
+
+        // Corrupting tasks.json mid-write must not wipe already indexed tasks.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(dir.join("tasks.json"), b"{not valid json").unwrap();
+        let still = search_with_memory_dir(&dir, None, "#55", Some("tasks"), 5).unwrap();
+        assert_eq!(still.len(), 1, "transient parse failure must preserve indexed tasks");
+
+        // Recovering tasks.json re-indexes normally on the next sync.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(
+            dir.join("tasks.json"),
+            r##"{"tasks":[{"id":"#56","title":"Recovered task","project":"demo","owner":"seimei","state":"open"}]}"##,
+        )
+        .unwrap();
+        let rec = search_with_memory_dir(&dir, None, "#56", Some("tasks"), 5).unwrap();
+        assert_eq!(rec.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

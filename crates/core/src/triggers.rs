@@ -30,7 +30,7 @@ pub struct Trigger {
 #[derive(Default)]
 pub struct TriggerCache {
     path: Option<PathBuf>,
-    stamp: Option<(i64, i64, u64)>,
+    stamp: Option<(u64, i64, i64, u64)>,
     triggers: Vec<Trigger>,
 }
 
@@ -40,23 +40,39 @@ impl TriggerCache {
     }
 
     pub fn load(&mut self, path: &Path) -> &[Trigger] {
-        let Ok(meta) = std::fs::metadata(path) else {
-            self.path = Some(path.to_path_buf());
-            self.stamp = None;
-            self.triggers.clear();
-            return &self.triggers;
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.path = Some(path.to_path_buf());
+                self.stamp = None;
+                self.triggers.clear();
+                return &self.triggers;
+            }
+            Err(e) => {
+                eprintln!("seimei: triggers: {}: {e}", path.display());
+                return &self.triggers;
+            }
         };
-        let stamp = (meta.mtime(), meta.mtime_nsec(), meta.len());
+        let stamp = (meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len());
         if self.path.as_deref() == Some(path) && self.stamp == Some(stamp) {
             return &self.triggers;
         }
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("seimei: triggers: read {}: {e}", path.display());
+                return &self.triggers;
+            }
+        };
         self.path = Some(path.to_path_buf());
         self.stamp = Some(stamp);
-        self.triggers = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| toml::from_str::<TriggerFile>(&s).ok())
-            .map(|f| f.trigger)
-            .unwrap_or_default();
+        match toml::from_str::<TriggerFile>(&raw) {
+            Ok(f) => self.triggers = f.trigger,
+            Err(e) => {
+                // Keep the last valid triggers on a syntax typo so one bad edit does not silence all cues.
+                eprintln!("seimei: triggers: parse {}: {e}", path.display());
+            }
+        }
         &self.triggers
     }
 
@@ -109,7 +125,7 @@ fn render_line(trigger: &Trigger) -> String {
         .path
         .as_deref()
         .map(str::trim)
-        .filter(|p| !p.is_empty() && std::fs::metadata(p).is_err())
+        .filter(|p| !p.is_empty() && std::fs::metadata(crate::paths::expand(p)).is_err())
         .map(|p| format!("[MISSING: {p}] "));
     format!("- [{}] {}{}", trigger.id, missing.unwrap_or_default(), body)
 }
@@ -238,6 +254,19 @@ mod tests {
         std::fs::write(&path, "[[trigger]]\nid = \"two\"\nkeywords = [\"beta\"]\ntext = \"second cue\"\n").unwrap();
         let second = cache.match_block(&dir, "beta", &mut fired).unwrap();
         assert!(second.contains("second cue"), "{second}");
+
+        // Invalid TOML keeps previously loaded triggers active instead of wiping them.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "[[trigger]\nbroken = [").unwrap();
+        fired.clear();
+        let kept = cache.match_block(&dir, "beta", &mut fired).unwrap();
+        assert!(kept.contains("second cue"), "parse error must preserve last valid triggers: {kept}");
+
+        // Tilde paths expand before checking existence.
+        let home_trigger = mk("h", &["homecheck"], Some("~"), "home exists");
+        let mut fired3 = HashSet::new();
+        let home_out = format_matches(&[home_trigger], "homecheck", &mut fired3).unwrap();
+        assert!(!home_out.contains("[MISSING:"), "tilde path should expand: {home_out}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

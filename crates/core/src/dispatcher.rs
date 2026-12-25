@@ -164,6 +164,9 @@ fn direct_tool_steer(count: u64) -> Option<String> {
     })
 }
 
+/// Minimum token growth above the post-compaction trough before cap compaction may trigger again.
+const COMPACT_GROWTH_MIN: i64 = 30_000;
+
 /// Whether an idle turn boundary should trigger context-cap compaction.
 fn should_cap_compact(used: i64, cap: Option<i64>, just_compacted: bool) -> bool {
     !just_compacted && cap.is_some_and(|c| c > 0 && used >= c)
@@ -574,6 +577,85 @@ mod tests {
         let logged = events.after(0);
         assert!(!logged.iter().any(|e| e["type"] == "assistant"), "compaction reply leaked: {logged:?}");
         assert!(logged.iter().any(|e| e["type"] == "system" && e["text"] == "Context compacted."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn offline_interrupt_preserves_compacted_and_continuing_holds_busy() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("seimei-disp-offline-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: Arc::new(crate::cost::Cost::new(&dir)),
+            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            push,
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
+        let mut t = super::Turns::new(d);
+
+        // Offline deliver + Interrupt must NOT consume state/compacted or double-stack on rolled(true).
+        std::fs::write(dir.join("compacted"), "").unwrap();
+        std::fs::write(dir.join("notes.md"), "must survive").unwrap();
+        t.offline(super::Cmd::Deliver { text: "aborted".into(), images: vec![], src: Some(super::Source::User(1)) });
+        assert!(dir.join("compacted").exists(), "offline deliver must not delete compacted before send");
+        t.offline(super::Cmd::Interrupt);
+        assert!(dir.join("compacted").exists(), "offline interrupt must preserve compacted for next turn");
+
+        // Double rolled(true) with a queued raw offline message must restore only once at send time.
+        t.offline(super::Cmd::Deliver { text: "hello".into(), images: vec![], src: Some(super::Source::User(2)) });
+        t.rolled(true);
+        t.rolled(true);
+        t.prepare_raw_pending();
+        assert_eq!(t.pending.len(), 1);
+        assert_eq!(
+            t.pending[0].text.matches("[seimei] After compaction:").count(),
+            1,
+            "recall block must not double-stack: {}",
+            t.pending[0].text
+        );
+
+        // TurnEnd { continuing: true } must keep busy=true and not return After::Idle.
+        t.set(Some(true), Some(true));
+        let after = t.handle(super::Ev::End(crate::harness::TurnEnd { continuing: true, ..Default::default() })).await;
+        assert!(matches!(after, super::After::Nothing));
+        assert!(t.busy);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1562,7 +1644,24 @@ impl Dispatcher {
             });
             let before = self.saved_session().map(|(_, id)| id);
             let session = match self.spec(handler) {
-                Ok(spec) => harness::connect(spec).await,
+                Ok(spec) => {
+                    let connect = harness::connect(spec);
+                    tokio::pin!(connect);
+                    loop {
+                        tokio::select! {
+                            res = &mut connect => break res,
+                            cmd = rx.recv() => match cmd {
+                                Some(Cmd::Close(done)) => {
+                                    t.set(Some(false), Some(false));
+                                    let _ = done.send(());
+                                    return;
+                                }
+                                Some(cmd) => t.offline(cmd),
+                                None => return,
+                            },
+                        }
+                    }
+                }
                 Err(e) => Err(e),
             };
             let why = match session {
@@ -1586,6 +1685,7 @@ impl Dispatcher {
                     (delay, failures) = (Duration::from_secs(1), 0);
                     let why = t.session(&mut *session, &mut rx).await;
                     t.route_held(false);
+                    t.requeue_deferred_offline();
                     self.takes_audio.store(false, Ordering::Relaxed);
                     session.close().await;
                     t.cancel_handoff();
@@ -1605,7 +1705,7 @@ impl Dispatcher {
             }
             failures += 1;
             self.events.set_turn(Map::new());
-            t.set(Some(false), Some(false));
+            t.set(Some(false), Some(!t.pending.is_empty()));
             // Messages that come in meanwhile wait for the next session.
             let until = Instant::now() + delay;
             loop {
@@ -1703,6 +1803,10 @@ struct Turns {
     stopping: bool,
     /// Messages that came while there was no session.
     pending: Vec<Content>,
+    /// `is_user` flags for raw (unrestored) items sitting at the tail of `pending`.
+    pending_raw_user: std::collections::VecDeque<bool>,
+    /// Incoming delivers held while an automatic `/compact` turn runs so compaction completes cleanly.
+    deferred_delivers: std::collections::VecDeque<Cmd>,
     /// Notes for the next message, each "\0key\0text" or plain.
     notes: Vec<String>,
     notes_due: Option<Instant>,
@@ -1740,6 +1844,8 @@ struct Turns {
     direct_tools: u64,
     /// Guards against back-to-back cap compaction right after a compaction turn ends.
     just_compacted: bool,
+    /// Lowest observed context tokens after the most recent cap compaction (hysteresis against thrashing).
+    last_compact_ctx: Option<i64>,
     /// True while an automatic idle or cap `/compact` turn runs: suppresses compaction replies from leaking to chat.
     compacting: bool,
     /// Hot-reloaded declarative topic triggers from `<state_dir>/triggers.toml`.
@@ -1791,6 +1897,8 @@ impl Turns {
             busy: false,
             stopping: false,
             pending: vec![],
+            pending_raw_user: std::collections::VecDeque::new(),
+            deferred_delivers: std::collections::VecDeque::new(),
             notes: vec![],
             notes_due: None,
             idle_due: None,
@@ -1811,6 +1919,7 @@ impl Turns {
             style: StyleCadence::new(),
             direct_tools: 0,
             just_compacted: false,
+            last_compact_ctx: None,
             compacting: false,
             triggers: crate::triggers::TriggerCache::new(),
             fired_triggers: std::collections::HashSet::new(),
@@ -1832,16 +1941,40 @@ impl Turns {
         let from = if handoff.exists() { "its handoff and notes" } else { "its notes" };
         let text = format!("A new session started: the last one could not be resumed, so it goes on from {from}.");
         self.events.add(json!({"type": "system", "text": text}));
-        // A message that came while it connected is its first.
-        if !self.pending.is_empty() {
+        // A message that came while it connected is its first; unprepared offline items will restore at send time.
+        let prepared_len = self.pending.len().saturating_sub(self.pending_raw_user.len());
+        if prepared_len > 0 && !self.pending[0].text.starts_with("[seimei] After compaction:") {
             let first = std::mem::take(&mut self.pending[0].text);
             self.pending[0].text = self.restore(first).0;
         }
         self.style.on_compacted();
         self.direct_tools = 0;
         self.just_compacted = false;
+        self.last_compact_ctx = None;
         self.compacting = false;
         self.fired_triggers.clear();
+    }
+
+    /// Move any delivers held for an interrupted compaction turn back into the offline queue.
+    fn requeue_deferred_offline(&mut self) {
+        while let Some(cmd) = self.deferred_delivers.pop_front() {
+            self.offline(cmd);
+        }
+    }
+
+    /// Prepare any raw offline items at the tail of `pending` right before sending on a connected session.
+    fn prepare_raw_pending(&mut self) {
+        let raw_n = self.pending_raw_user.len().min(self.pending.len());
+        if raw_n == 0 {
+            return;
+        }
+        let start = self.pending.len() - raw_n;
+        for i in start..self.pending.len() {
+            let is_user = self.pending_raw_user.pop_front().unwrap_or(false);
+            let raw_text = std::mem::take(&mut self.pending[i].text);
+            let has_images = !self.pending[i].images.is_empty();
+            self.pending[i].text = self.prepare_text(raw_text, is_user, has_images, i == start);
+        }
     }
 
     /// Marks a handoff as started once so deploy.sh holds off even if the current turn is silent.
@@ -1915,6 +2048,7 @@ impl Turns {
 
     /// A connected session until the agent exits; returns why it ended.
     async fn session(&mut self, h: &mut dyn Harness, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> String {
+        self.prepare_raw_pending();
         if let Err(e) = flush_pending(&mut self.pending, h) {
             return e;
         }
@@ -1925,6 +2059,8 @@ impl Turns {
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Interrupt) => {
                         self.pending.clear();
+                        self.pending_raw_user.clear();
+                        self.deferred_delivers.clear();
                         if self.connected && self.busy {
                             self.stopping = true;
                             if let Err(e) = h.interrupt().await {
@@ -1946,6 +2082,10 @@ impl Turns {
                     Some(Cmd::Close(done)) => {
                         self.closing = Some(done);
                         return "seimei is shutting down".into();
+                    }
+                    Some(cmd @ Cmd::Deliver { .. }) if self.compacting => {
+                        // Hold incoming messages until `/compact` finishes so compaction is not aborted and post-compact recall runs.
+                        self.deferred_delivers.push_back(cmd);
                     }
                     Some(cmd) => {
                         if let Some(c) = self.command(cmd)
@@ -1974,7 +2114,18 @@ impl Turns {
                             {
                                 return e;
                             }
-                            self.maybe_cap_compact(h).await;
+                            let mut sent_deferred = false;
+                            while let Some(cmd) = self.deferred_delivers.pop_front() {
+                                if let Some(c) = self.command(cmd) {
+                                    if let Err(e) = send_or_requeue(&mut self.pending, c, h) {
+                                        return e;
+                                    }
+                                    sent_deferred = true;
+                                }
+                            }
+                            if !sent_deferred {
+                                self.maybe_cap_compact(h).await;
+                            }
                         }
                     },
                 },
@@ -2003,6 +2154,8 @@ impl Turns {
     fn offline(&mut self, cmd: Cmd) {
         if matches!(cmd, Cmd::Interrupt) {
             self.pending.clear();
+            self.pending_raw_user.clear();
+            self.deferred_delivers.clear();
             self.inputs.clear();
             self.stopping = false;
             if self.busy {
@@ -2048,12 +2201,8 @@ impl Turns {
         }
     }
 
-    /// What goes to the session with a message: notes first, the board's drift on a new turn, the After compaction block once, the style reminder last.
-    /// Returns the message to write.
-    fn deliver(&mut self, mut text: String, images: Vec<(String, String)>, src: Option<Source>) -> Option<Content> {
-        self.idle_due = None;
-        self.stopping = false;
-        let is_user = matches!(src, Some(Source::User(_)));
+    /// Applies notes, board drift, post-compaction recall, topic cues, and style right before sending.
+    fn prepare_text(&mut self, mut text: String, is_user: bool, has_images: bool, allow_drift: bool) -> String {
         let raw_user_text = is_user.then(|| text.clone());
         if !self.notes.is_empty() {
             let notes: Vec<String> =
@@ -2066,7 +2215,7 @@ impl Turns {
         }
         self.notes_due = None;
         // A new turn starts with where the task board and the shikigami disagree, if they do.
-        if !self.busy
+        if allow_drift
             && let Some(drift) = self.d.drift.get().and_then(|f| f())
         {
             text = if text.is_empty() { drift } else { format!("{drift}\n\n{text}") };
@@ -2083,9 +2232,29 @@ impl Turns {
         if self.style.should_emit(is_user, restored) {
             text = crate::style::with(&text, &crate::style::text(&self.d.state));
         }
-        if !images.is_empty() && text.is_empty() {
+        if has_images && text.is_empty() {
             text = "(photo)".into();
         }
+        text
+    }
+
+    /// What goes to the session with a message: notes first, the board's drift on a new turn, the After compaction block once, the style reminder last.
+    /// Returns the message to write.
+    fn deliver(&mut self, text: String, images: Vec<(String, String)>, src: Option<Source>) -> Option<Content> {
+        self.idle_due = None;
+        self.stopping = false;
+        let is_user = matches!(src, Some(Source::User(_)));
+        // While offline, hold raw text without consuming compacted/handoff files or mutating fired_triggers.
+        if !self.connected {
+            self.set(None, Some(true));
+            if let Some(s) = src {
+                self.inputs.push(s);
+            }
+            self.pending.push(Content { text, images });
+            self.pending_raw_user.push_back(is_user);
+            return None;
+        }
+        let text = self.prepare_text(text, is_user, !images.is_empty(), !self.busy);
         if !self.busy {
             self.direct_tools = 0;
         }
@@ -2096,13 +2265,7 @@ impl Turns {
         if let Some(s) = src {
             self.inputs.push(s);
         }
-        // A message sent mid-turn is folded into the running turn at its next step.
-        if self.connected {
-            Some(content)
-        } else {
-            self.pending.push(content);
-            None
-        }
+        Some(content)
     }
 
     /// The first message after a compaction puts back what the summary may have lost.
@@ -2161,12 +2324,22 @@ impl Turns {
                 return;
             }
         };
+        // Track the post-compaction trough and require meaningful growth so high baselines do not compact every turn.
+        if let Some(prev) = self.last_compact_ctx {
+            if used < prev {
+                self.last_compact_ctx = Some(used);
+            }
+            if used < prev.saturating_add(COMPACT_GROWTH_MIN) {
+                return;
+            }
+        }
         if !should_cap_compact(used, Some(cap), self.just_compacted) || self.busy {
             return;
         }
         let text = format!("Compacting context at {}k tokens (cap {}k).", used / 1000, cap / 1000);
         self.events.add(json!({"type": "system", "lane": "t", "text": text}));
         self.just_compacted = true;
+        self.last_compact_ctx = Some(used);
         self.compacting = true;
         self.idle_due = None;
         self.set(None, Some(true));
@@ -2302,6 +2475,14 @@ impl Turns {
             }
             Ev::End(end) => {
                 self.d.usage.nudge();
+                if end.continuing {
+                    // A queued follow-up turn is already starting on the harness; stay busy and hold handoff_later.
+                    self.route_held(self.class != Class::Noise);
+                    self.direct_tools = 0;
+                    self.class = Class::Noise;
+                    self.events.set_turn(Map::new());
+                    return After::Nothing;
+                }
                 self.handed_off();
                 return self.end(end.error, end.dropped);
             }
@@ -2387,6 +2568,8 @@ impl Turns {
         let cancelled = self.stopping || failed.as_deref() == Some("cancelled");
         if cancelled {
             self.pending.clear();
+            self.pending_raw_user.clear();
+            self.deferred_delivers.clear();
             self.inputs.clear();
         }
         if let Some(why) = failed {

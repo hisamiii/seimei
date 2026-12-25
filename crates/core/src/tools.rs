@@ -959,6 +959,7 @@ impl Tools {
                     }
                 }
             }
+            "recall" => self.recall(a).await,
             "usage" => {
                 let _ = self.usage.refresh_agy(60.0).await;
                 let me = self.clone();
@@ -1355,7 +1356,6 @@ impl Tools {
             }
             "alias" => self.alias(a),
             "watch" => self.watch(a),
-            "recall" => self.recall(a),
             "session_peek" => self.session_peek(a),
             "session_message" => self.session_message(a),
             "session_spawn" => self.session_spawn(a),
@@ -1365,14 +1365,18 @@ impl Tools {
     }
 
     /// Ranked BM25 search over local memory files, tasks, and conversational events.
-    fn recall(&self, a: &Value) -> Value {
+    async fn recall(&self, a: &Value) -> Value {
         let q = arg(a, "q");
         if q.trim().is_empty() {
             return text("recall needs a non-empty query `q`.", true);
         }
-        let scope = a["scope"].as_str();
+        let scope = a["scope"].as_str().map(String::from);
         let limit = a["limit"].as_u64().map(|n| n as usize).unwrap_or(crate::memory::DEFAULT_LIMIT);
-        match crate::memory::search(self.pool.state(), &q, scope, limit) {
+        let state = self.pool.state().to_path_buf();
+        let res = tokio::task::spawn_blocking(move || crate::memory::search(&state, &q, scope.as_deref(), limit))
+            .await
+            .unwrap_or_else(|e| Err(format!("recall task failed: {e}")));
+        match res {
             Ok(hits) => text(&crate::memory::format_hits(&hits), false),
             Err(e) => text(&e, true),
         }
