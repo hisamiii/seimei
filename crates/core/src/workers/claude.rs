@@ -480,7 +480,11 @@ pub fn hooks(after: &[&str]) -> Vec<(String, Vec<HookMatcher>)> {
 pub fn deny_rules(paths: &[String]) -> Vec<String> {
     let mut out = vec![];
     for p in paths {
-        let p = p.strip_suffix('/').map_or_else(|| p.clone(), |dir| format!("{dir}/**"));
+        let p = match p.strip_suffix('/') {
+            Some(dir) => format!("{dir}/**"),
+            None if Path::new(p).is_dir() => format!("{p}/**"),
+            None => p.clone(),
+        };
         out.extend(["Read", "Edit"].map(|tool| format!("{tool}(/{p})")));
     }
     out

@@ -221,11 +221,18 @@ impl<T> Pending<T> {
 
 #[derive(Clone, PartialEq)]
 struct Ids {
-    sessions: HashSet<String>,
-    devices: HashSet<String>,
-    passkeys: HashSet<String>,
+    /// Session token hash -> immutable privilege fingerprint (device id + creation second).
+    sessions: HashMap<String, (Option<String>, i64)>,
+    /// Paired device id -> public key.
+    devices: HashMap<String, String>,
+    /// Passkey credential id -> public key.
+    passkeys: HashMap<String, String>,
     pairing: HashSet<String>,
     password: Option<String>,
+}
+
+fn session_fp(s: &Session) -> (Option<String>, i64) {
+    (s.device.clone(), s.created.floor() as i64)
 }
 
 #[derive(Debug)]
@@ -269,16 +276,18 @@ impl Inner {
     fn ids(&self) -> Ids {
         let d = &self.data;
         Ids {
-            sessions: d.sessions.keys().cloned().collect(),
-            devices: d.devices.iter().map(|x| x.id.clone()).collect(),
-            passkeys: d.passkeys.iter().map(|x| x.id.clone()).collect(),
+            sessions: d.sessions.iter().map(|(k, s)| (k.clone(), session_fp(s))).collect(),
+            devices: d.devices.iter().map(|x| (x.id.clone(), x.public_key.clone())).collect(),
+            passkeys: d.passkeys.iter().map(|x| (x.id.clone(), x.public_key.clone())).collect(),
             pairing: d.pairing.iter().map(|x| x.hash.clone()).collect(),
             password: d.password.as_ref().map(|p| p.hash.clone()),
         }
     }
 
-    fn known(&mut self) -> &mut Ids {
-        self.known.as_mut().expect("loaded")
+    fn track(&mut self, f: impl FnOnce(&mut Ids)) {
+        if let Some(k) = self.known.as_mut() {
+            f(k);
+        }
     }
 
     fn device(&self, id: &str) -> Option<&Device> {
@@ -349,8 +358,15 @@ impl Auth {
                 None => Data::default(),
             };
             g.mtime = mtime;
-            // A file that parses again is trusted as at startup: its logins were there before it broke.
-            if g.known.is_none() || was_unreadable {
+            // Only initialize known from a readable file; keep pre-corruption known across unreadable intervals so an invalid-JSON blip cannot disarm the tripwire.
+            if g.unreadable.is_some() {
+                if g.known.is_some() && !was_unreadable {
+                    g.alarm(
+                        "auth.json became unreadable",
+                        "Something on the server corrupted auth.json. Fix it or run seimei lockdown.",
+                    );
+                }
+            } else if g.known.is_none() {
                 g.known = Some(g.ids());
             } else {
                 self.tripwire(&mut g);
@@ -359,14 +375,29 @@ impl Auth {
         Guard { g: Some(g), auth: self }
     }
 
-    /// Drops externally forged sessions, devices and passkeys from auth.json with an urgent alarm; reports external password or pairing-code edits.
-    /// A tripwire against an agent minting its own login, not a security boundary (see docs/security.md).
+    /// Drops externally forged or mutated sessions, devices and passkeys from auth.json with an urgent alarm; reports external password or pairing-code edits.
+    /// A tripwire against an agent minting or altering its own login, not a security boundary (see docs/security.md).
     fn tripwire(&self, g: &mut Inner) {
         let now_ids = g.ids();
         let known = g.known.clone().expect("loaded");
-        let forged_sessions: HashSet<_> = now_ids.sessions.difference(&known.sessions).cloned().collect();
-        let forged_devices: HashSet<_> = now_ids.devices.difference(&known.devices).cloned().collect();
-        let forged_passkeys: HashSet<_> = now_ids.passkeys.difference(&known.passkeys).cloned().collect();
+        let forged_sessions: HashSet<_> = now_ids
+            .sessions
+            .iter()
+            .filter(|(k, fp)| known.sessions.get(*k) != Some(*fp))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let forged_devices: HashSet<_> = now_ids
+            .devices
+            .iter()
+            .filter(|(id, pk)| known.devices.get(*id) != Some(*pk))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let forged_passkeys: HashSet<_> = now_ids
+            .passkeys
+            .iter()
+            .filter(|(id, pk)| known.passkeys.get(*id) != Some(*pk))
+            .map(|(id, _)| id.clone())
+            .collect();
         let mut what = vec![];
         for (n, one, many) in [
             (forged_sessions.len(), "session", "sessions"),
@@ -407,9 +438,9 @@ impl Auth {
             );
         }
         let mut k = now_ids;
-        k.sessions.retain(|s| !forged_sessions.contains(s));
-        k.devices.retain(|s| !forged_devices.contains(s));
-        k.passkeys.retain(|s| !forged_passkeys.contains(s));
+        k.sessions.retain(|s, _| !forged_sessions.contains(s));
+        k.devices.retain(|s, _| !forged_devices.contains(s));
+        k.passkeys.retain(|s, _| !forged_passkeys.contains(s));
         g.known = Some(k);
     }
 
@@ -445,7 +476,7 @@ impl Auth {
         let hash = hex(&scrypt(password, &salt, self.scrypt));
         let mut g = self.lock();
         g.data.password = Some(Password { n, r, p, salt: hex(&salt), hash: hash.clone() });
-        g.known().password = Some(hash);
+        g.track(|k| k.password = Some(hash));
         self.save(&mut g);
     }
 
@@ -482,7 +513,7 @@ impl Auth {
                     let hash = hex(&digest);
                     let mut g = self.lock();
                     g.data.password = Some(Password { n: params.0, r: params.1, p: params.2, salt: hex(&salt), hash: hash.clone() });
-                    g.known().password = Some(hash);
+                    g.track(|k| k.password = Some(hash));
                     self.save(&mut g);
                 }
             }
@@ -511,10 +542,14 @@ impl Auth {
         let life = if device.is_some() { DEVICE_SESSION_HOURS * 3600.0 } else { SESSION_DAYS * 86400.0 };
         let mut g = self.lock();
         g.data.sessions.retain(|_, s| s.exp >= t);
-        g.known().sessions.insert(key(&token));
         let (how, agent, device) = (how.into(), chars(agent, 200), device.map(String::from));
         let s = Session { created: t, exp: t + life, how, agent, device, ..Session::default() };
-        g.data.sessions.insert(key(&token), s);
+        let k = key(&token);
+        let fp = session_fp(&s);
+        g.track(|ids| {
+            ids.sessions.insert(k.clone(), fp);
+        });
+        g.data.sessions.insert(k, s);
         self.save(&mut g);
         token
     }
@@ -708,17 +743,20 @@ impl Auth {
         let cred: Credential = pk.into();
         let cose = cbor_cose(&cred.cred).ok_or_else(|| AuthError("unsupported key type".into()))?;
         let id = b64url(cred.cred_id.as_ref());
+        let public_key = b64url(&cose);
         let mut g = self.lock();
         g.data.passkeys.push(Key {
             id: id.clone(),
-            public_key: b64url(&cose),
+            public_key: public_key.clone(),
             sign_count: cred.counter.into(),
             name: chars(name, 100),
             created: now(),
             backup_eligible: cred.backup_eligible,
             ..Key::default()
         });
-        g.known().passkeys.insert(id);
+        g.track(|ids| {
+            ids.passkeys.insert(id, public_key);
+        });
         self.save(&mut g);
         Ok(())
     }
@@ -780,7 +818,10 @@ impl Auth {
         let mut g = self.lock();
         g.data.pairing.retain(|c| c.exp > t);
         g.data.pairing.push(Code { hash: key(&code), exp: t + PAIR_SECONDS });
-        g.known().pairing.insert(key(&code));
+        let code_hash = key(&code);
+        g.track(|ids| {
+            ids.pairing.insert(code_hash);
+        });
         self.save(&mut g);
         (format!("{}-{}", &code[..4], &code[4..]), t + PAIR_SECONDS)
     }
@@ -820,7 +861,11 @@ impl Auth {
         open.remove(i);
         g.data.pairing = open;
         g.data.devices.push(device);
-        g.known().devices.insert(id.clone());
+        let dev_id = id.clone();
+        let dev_pk = public_key.to_string();
+        g.track(|ids| {
+            ids.devices.insert(dev_id, dev_pk);
+        });
         self.save(&mut g);
         Ok(id)
     }
@@ -1260,6 +1305,51 @@ mod tests {
             a.login_options().unwrap();
         }
         assert_eq!(a.pending(), (MAX_PENDING, MAX_PENDING));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tripwire_survives_unreadable_blip_and_catches_in_place_key_swap() {
+        let (a, dir) = auth("tripwire-hardened");
+        let alarms = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let alarms_cb = alarms.clone();
+        a.set_alarm(Box::new(move |title, _| alarms_cb.lock().unwrap().push(title.to_string())));
+
+        let (code, _) = a.pair_code();
+        let ec1 = openssl::ec::EcKey::generate(&openssl::ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap())
+            .unwrap();
+        let pk1 = b64url(&PKey::from_ec_key(ec1).unwrap().public_key_to_der().unwrap());
+        let dev = a.claim(&code, "phone", &pk1).unwrap();
+        let tok = a.new_session("device", "app", Some(&dev));
+        assert!(a.session(&headers(&tok)));
+        alarms.lock().unwrap().clear();
+
+        // Corrupting auth.json then writing valid JSON with a forged session must NOT bypass tripwire.
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(dir.join("auth.json")).unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("auth.json"), "{broken json").unwrap();
+        assert!(a.unreadable().is_some());
+        assert!(alarms.lock().unwrap().iter().any(|t| t.contains("unreadable")));
+
+        let forged_tok = "forged-token-after-blip";
+        raw["sessions"][key(forged_tok)] = json!({"created": now(), "exp": now() + 3600.0, "how": "password", "agent": "x"});
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("auth.json"), raw.to_string()).unwrap();
+        assert!(!a.session(&headers(forged_tok)), "forged session after unreadable blip must be rejected");
+        assert!(a.session(&headers(&tok)), "legitimate pre-existing session stays valid");
+        assert!(alarms.lock().unwrap().iter().any(|t| t.contains("Unauthorized")));
+
+        // Swapping an existing device's public_key or stripping a session's device field triggers tripwire.
+        alarms.lock().unwrap().clear();
+        let mut raw2: Value = serde_json::from_slice(&std::fs::read(dir.join("auth.json")).unwrap()).unwrap();
+        raw2["devices"][0]["public_key"] = json!("swapped-key");
+        raw2["sessions"][key(&tok)]["device"] = Value::Null;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("auth.json"), raw2.to_string()).unwrap();
+        assert!(a.device(&dev).is_none(), "device with swapped public_key must be rejected");
+        assert!(!a.session(&headers(&tok)), "session with mutated device field must be rejected");
+        assert!(alarms.lock().unwrap().iter().any(|t| t.contains("Unauthorized")));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

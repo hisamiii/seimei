@@ -612,10 +612,22 @@ pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
     }
 
     // [plugins]
-    if let Some(v) = parsed.plugins.get("enabled")
-        && !is_string_array(v)
-    {
-        errors.push("[plugins] enabled must be a list of strings".into());
+    if let Some(v) = parsed.plugins.get("enabled") {
+        match v.as_array() {
+            Some(arr) => {
+                for item in arr {
+                    match item.as_str() {
+                        Some(name)
+                            if !name.is_empty()
+                                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => {}
+                        _ => errors.push(format!(
+                            "[plugins] enabled entry {item} must be a valid plugin name (alphanumeric, '-', '_')"
+                        )),
+                    }
+                }
+            }
+            None => errors.push("[plugins] enabled must be a list of strings".into()),
+        }
     }
 
     // [asr]
@@ -888,6 +900,15 @@ fn validate_voice(t: &toml::Table, errors: &mut Vec<String>) {
         match v.as_table() {
             Some(tbl) if tbl.values().all(|x| x.is_str()) => {}
             _ => errors.push("[voice] pronounce must be a table of strings".into()),
+        }
+    }
+    for key in ["url", "search_url", "google_tts_url", "heygen_url"] {
+        if let Some(v) = t.get(key) {
+            match v.as_str() {
+                Some("") => {}
+                Some(u) if u.starts_with("https://") || u.starts_with("http://") => {}
+                _ => errors.push(format!("[voice] {key} must be an http:// or https:// URL")),
+            }
         }
     }
 }

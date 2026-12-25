@@ -113,14 +113,19 @@ pub fn fit(data: &Data) -> Vec<u8> {
     out
 }
 
-/// A push app's endpoint: https, or http on this machine (a push server for tests).
-pub fn valid_endpoint(endpoint: &str) -> bool {
+/// A push app's endpoint: https, or http on loopback when `allow_loopback` is enabled (tests).
+pub fn valid_endpoint_with(endpoint: &str, allow_loopback: bool) -> bool {
     let Ok(u) = url::Url::parse(endpoint) else { return false };
     match u.scheme() {
         "https" => u.host_str().is_some_and(|h| !h.is_empty()),
-        "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1")),
+        "http" if allow_loopback => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1")),
         _ => false,
     }
+}
+
+/// A push app's endpoint: https in production; tests may pass loopback http via `WebPush::allow_loopback`.
+pub fn valid_endpoint(endpoint: &str) -> bool {
+    valid_endpoint_with(endpoint, cfg!(test))
 }
 
 /// What auth.json keeps of a background stream's secret: only its hash.
@@ -226,7 +231,11 @@ pub struct WebPush {
     key: Mutex<Option<EcKey<Private>>>,
     pub_key: std::sync::OnceLock<String>,
     jwts: Mutex<HashMap<String, (String, f64)>>,
+    allow_loopback: bool,
 }
+
+/// Maximum cached VAPID JWT origins so distinct endpoints cannot grow memory without bound.
+const MAX_VAPID_JWTS: usize = 256;
 
 impl WebPush {
     pub fn new(key_path: PathBuf, contact: &str) -> WebPush {
@@ -241,7 +250,19 @@ impl WebPush {
             key: Mutex::new(None),
             pub_key: std::sync::OnceLock::new(),
             jwts: Mutex::new(HashMap::new()),
+            allow_loopback: false,
         }
+    }
+
+    /// Opt in to loopback HTTP push endpoints for integration tests against local fakes.
+    pub fn allow_loopback(mut self) -> WebPush {
+        self.allow_loopback = true;
+        self
+    }
+
+    /// Whether `endpoint` is permitted for this WebPush instance.
+    pub fn valid_endpoint(&self, endpoint: &str) -> bool {
+        valid_endpoint_with(endpoint, self.allow_loopback)
     }
 
     /// The VAPID key, made and saved (0600) on first use. A file that does not parse is kept as .bad, so the new key outlives a restart.
@@ -279,12 +300,13 @@ impl WebPush {
     }
 
     fn jwt(&self, audience: &str) -> String {
+        let t = now();
         if let Some((jwt, exp)) = self.jwts.lock().unwrap().get(audience)
-            && now() < exp - 3600.0
+            && t < exp - 3600.0
         {
             return jwt.clone();
         }
-        let exp = now() as i64 + 12 * 3600;
+        let exp = t as i64 + 12 * 3600;
         let head = b64url(br#"{"typ": "JWT", "alg": "ES256"}"#);
         let claims = b64url(json!({"aud": audience, "exp": exp, "sub": self.contact}).to_string().as_bytes());
         let input = format!("{head}.{claims}");
@@ -292,7 +314,12 @@ impl WebPush {
         let sig = EcdsaSig::sign(&digest, &self.key()).expect("sign");
         let raw = [sig.r().to_vec_padded(32).unwrap(), sig.s().to_vec_padded(32).unwrap()].concat();
         let jwt = format!("{input}.{}", b64url(&raw));
-        self.jwts.lock().unwrap().insert(audience.into(), (jwt.clone(), exp as f64));
+        let mut cache = self.jwts.lock().unwrap();
+        cache.retain(|_, (_, e)| t < *e - 3600.0);
+        if cache.len() >= MAX_VAPID_JWTS && !cache.contains_key(audience) {
+            cache.clear();
+        }
+        cache.insert(audience.into(), (jwt.clone(), exp as f64));
         jwt
     }
 
@@ -301,6 +328,9 @@ impl WebPush {
         let res = async {
             let field = |k: &str| sub[k].as_str().ok_or(format!("no {k}"));
             let endpoint = field("up")?;
+            if !self.valid_endpoint(endpoint) {
+                return Err("push endpoint is not allowed".into());
+            }
             let body = encrypt(
                 &fit(data),
                 &b64url_decode(field("p256dh")?).ok_or("p256dh")?,
@@ -309,12 +339,31 @@ impl WebPush {
                 None,
             )?;
             let u = url::Url::parse(endpoint).map_err(|e| e.to_string())?;
+            let host = u.host_str().ok_or("no host")?.trim_matches(['[', ']']).to_string();
+            let port = u.port_or_known_default().unwrap_or(443);
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|e| format!("resolve {host}: {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} did not resolve"));
+            }
+            if !self.allow_loopback && addrs.iter().any(|a| crate::voice::web::private(a.ip())) {
+                return Err(format!("push endpoint {host} resolves to a private or loopback address"));
+            }
+            let mut builder = reqwest::Client::builder()
+                .timeout(PUSH_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none());
+            if host.parse::<std::net::IpAddr>().is_err() {
+                builder = builder.resolve_to_addrs(&host, &addrs);
+            }
+            let client = builder.build().map_err(|e| e.to_string())?;
             let audience = u.origin().ascii_serialization();
             let urgent = matches!(data.get("kind").and_then(Value::as_str), Some("approval" | "urgent"));
             let tag = data.get("tag").and_then(Value::as_str).unwrap_or("");
             // A later message on the same topic replaces one still waiting (Topic allows 32 url-safe chars).
             let topic: String = b64url(&openssl::sha::sha256(tag.as_bytes())).chars().take(32).collect();
-            let r = crate::util::http_client()
+            let r = client
                 .post(endpoint)
                 .timeout(PUSH_TIMEOUT)
                 .header("Content-Encoding", "aes128gcm")
@@ -348,22 +397,25 @@ pub struct Stream {
     inner: Mutex<StreamInner>,
 }
 
+/// Bounded per-socket queue for `/api/push/ws` so a stalled client drops instead of growing memory.
+const STREAM_QUEUE: usize = 128;
+
 #[derive(Default)]
 struct StreamInner {
     next: u64,
-    live: HashMap<String, Vec<(u64, mpsc::UnboundedSender<String>)>>,
+    live: HashMap<String, Vec<(u64, mpsc::Sender<String>)>>,
     waiting: HashMap<String, Vec<(String, f64, Data)>>,
 }
 
 impl Stream {
     /// A phone's websocket opened: what waited for it comes first.
-    pub fn connect(&self, dev: &str) -> (u64, mpsc::UnboundedReceiver<String>) {
+    pub fn connect(&self, dev: &str) -> (u64, mpsc::Receiver<String>) {
         let mut g = self.inner.lock().unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
         let t = now();
         for (_, exp, data) in g.waiting.remove(dev).unwrap_or_default() {
             if exp > t {
-                let _ = tx.send(Value::Object(data).to_string());
+                let _ = tx.try_send(Value::Object(data).to_string());
             }
         }
         g.next += 1;
@@ -385,7 +437,7 @@ impl Stream {
         match live {
             Some(socks) => {
                 let text = Value::Object(data.clone()).to_string();
-                socks.retain(|(_, tx)| tx.send(text.clone()).is_ok());
+                socks.retain(|(_, tx)| tx.try_send(text.clone()).is_ok());
             }
             None => {
                 let tag = data.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
@@ -974,6 +1026,8 @@ mod tests {
     fn endpoints_and_ways() {
         assert!(valid_endpoint("https://ntfy.example/upX"));
         assert!(valid_endpoint("http://localhost:8080/up"));
+        assert!(!valid_endpoint_with("http://localhost:8080/up", false));
+        assert!(!valid_endpoint_with("http://127.0.0.1:8080/up", false));
         assert!(!valid_endpoint("http://192.168.1.5/up"));
         assert!(!valid_endpoint("ftp://x/y"));
         assert_eq!(

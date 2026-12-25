@@ -297,7 +297,12 @@ impl Tts {
         let status = r.status().as_u16();
         let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
         let ctype = r.headers().get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
-        let rate = r.headers().get("x-audio-sample-rate").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(RATE);
+        let rate = r
+            .headers()
+            .get("x-audio-sample-rate")
+            .and_then(|v| v.to_str().ok()?.parse::<u32>().ok())
+            .filter(|&r| r > 0)
+            .unwrap_or(RATE);
         let bytes = match tokio::time::timeout(Duration::from_secs(20), r.bytes()).await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
@@ -370,27 +375,44 @@ fn extract_google_audio(v: &Value) -> Option<(&str, &str)> {
 
 /// The sample rate in a content type such as `audio/pcm;rate=44100;channels=1`; 24 kHz when it says none.
 fn rate(ctype: &str) -> u32 {
-    ctype.split(';').find_map(|p| p.trim().strip_prefix("rate=")?.parse().ok()).unwrap_or(24_000)
+    ctype
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("rate=")?.parse::<u32>().ok())
+        .filter(|&r| r > 0)
+        .unwrap_or(24_000)
 }
 
-/// Linear interpolation after a short moving average, which is enough to keep speech clean when it goes down.
+/// Cap resampled output to 10 minutes at 16 kHz (~19 MB) so extreme rate ratios cannot OOM the process.
+const MAX_RESAMPLE_SAMPLES: usize = 16_000 * 600;
+
+/// Linear interpolation after an O(N) prefix-sum moving average, which keeps speech clean when downsampling.
 pub fn resample(x: &[i16], from: u32, to: u32) -> Vec<i16> {
-    if from == to || x.is_empty() {
+    if from == 0 || to == 0 || x.is_empty() {
+        return Vec::new();
+    }
+    if from == to {
         return x.to_vec();
     }
     let taps = (from / to).max(1) as usize;
     let smooth: Vec<f64> = if taps > 1 {
+        let mut prefix = Vec::with_capacity(x.len() + 1);
+        prefix.push(0.0f64);
+        let mut acc = 0.0f64;
+        for &s in x {
+            acc += f64::from(s);
+            prefix.push(acc);
+        }
         (0..x.len())
             .map(|i| {
                 let lo = i.saturating_sub(taps / 2);
-                let hi = (lo + taps).min(x.len());
-                x[lo..hi].iter().map(|s| f64::from(*s)).sum::<f64>() / (hi - lo) as f64
+                let hi = lo.saturating_add(taps).min(x.len());
+                (prefix[hi] - prefix[lo]) / (hi - lo) as f64
             })
             .collect()
     } else {
         x.iter().map(|s| f64::from(*s)).collect()
     };
-    let n = (x.len() as u64 * u64::from(to) / u64::from(from)) as usize;
+    let n = ((x.len() as u128 * u128::from(to) / u128::from(from)) as usize).min(MAX_RESAMPLE_SAMPLES);
     let step = f64::from(from) / f64::from(to);
     (0..n)
         .map(|i| {

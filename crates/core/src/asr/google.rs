@@ -48,6 +48,11 @@ pub struct WavPcm<'a> {
     pub pcm: &'a [u8],
 }
 
+/// Allowed WAV sample rate range so crafted headers cannot trigger OOM or CPU stalls during resampling.
+const MIN_WAV_RATE: u32 = 8_000;
+const MAX_WAV_RATE: u32 = 192_000;
+const MAX_WAV_CHANNELS: u16 = 8;
+
 /// Extracts the PCM16 payload and format fields from a RIFF WAV buffer.
 pub fn parse_wav(wav: &[u8]) -> Result<WavPcm<'_>, String> {
     if wav.len() < 44 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
@@ -72,7 +77,11 @@ pub fn parse_wav(wav: &[u8]) -> Result<WavPcm<'_>, String> {
             ]);
             bits = u16::from_le_bytes([wav[data_start + 14], wav[data_start + 15]]);
         } else if id == b"data" {
-            if bits != 16 || channels == 0 || sample_rate == 0 {
+            if bits != 16
+                || channels == 0
+                || channels > MAX_WAV_CHANNELS
+                || !(MIN_WAV_RATE..=MAX_WAV_RATE).contains(&sample_rate)
+            {
                 return Err(format!("unsupported WAV format: {sample_rate} Hz, {channels} ch, {bits}-bit"));
             }
             return Ok(WavPcm { sample_rate, channels, pcm: &wav[data_start..data_end] });
@@ -322,8 +331,13 @@ impl LiveSession {
 
 /// Transcribes a complete WAV clip by streaming its 16 kHz mono PCM through `gemini-transcribe-live-1`.
 pub async fn transcribe_wav(cfg: &LiveConfig, wav: &[u8]) -> Result<String, String> {
-    let parsed = parse_wav(wav)?;
-    let pcm = to_16k_mono(parsed.pcm, parsed.sample_rate, parsed.channels);
+    let raw = wav.to_vec();
+    let pcm = tokio::task::spawn_blocking(move || {
+        let parsed = parse_wav(&raw)?;
+        Ok::<Vec<u8>, String>(to_16k_mono(parsed.pcm, parsed.sample_rate, parsed.channels))
+    })
+    .await
+    .map_err(|e| format!("WAV decode failed: {e}"))??;
     if pcm.is_empty() {
         return Ok(String::new());
     }
@@ -451,5 +465,24 @@ mod tests {
         let text = transcribe_wav(&cfg, &wav).await.unwrap();
         assert_eq!(text, "check the shikigami");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_wav_rejects_extreme_sample_rates_and_resample_guards_zero_and_ratio() {
+        let low_sr = make_wav(&[100i16; 32], 1);
+        assert!(parse_wav(&low_sr).is_err(), "1 Hz WAV must be rejected to prevent resample OOM");
+        let mut high_sr = make_wav(&[100i16; 32], 48_000);
+        high_sr[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_wav(&high_sr).is_err(), "u32::MAX Hz WAV must be rejected");
+        let valid_sr = make_wav(&[100i16; 32], 48_000);
+        assert!(parse_wav(&valid_sr).is_ok());
+
+        // Resample never divides by zero and completes extreme downsampling in O(N).
+        assert!(crate::voice::speech::resample(&[1, 2, 3], 0, 16_000).is_empty());
+        assert!(crate::voice::speech::resample(&[1, 2, 3], 16_000, 0).is_empty());
+        let big = vec![1000i16; 4096];
+        let down = crate::voice::speech::resample(&big, 192_000, 16_000);
+        assert!(!down.is_empty());
+        assert!((down[down.len() / 2] - 1000).abs() <= 2);
     }
 }

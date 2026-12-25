@@ -64,8 +64,17 @@ pub fn configured(cfg: &toml::Table, key: &str) -> String {
 }
 
 /// seimei's own secrets in its data folder, and in the dev server's: always denied, before [approvals] deny_paths.
-pub(crate) const SECRETS: [&str; 7] =
-    ["auth.json", "unlock", "push-vapid.pem", "kitty-rc.conf", "signing/", "firebase/", "secrets/"];
+pub(crate) const SECRETS: [&str; 9] = [
+    "auth.json",
+    "unlock",
+    "push-vapid.pem",
+    "push-vapid.pem.bad",
+    "kitty-rc.conf",
+    "signing/",
+    "firebase/",
+    "secrets/",
+    "mcp/",
+];
 
 /// The paths no agent of seimei's may read or edit: seimei's own secrets, then [approvals] deny_paths.
 /// A configured path is absolute or under `~`, a folder with a trailing `/`.
@@ -108,18 +117,54 @@ fn lexical_clean(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-fn matches_denied(candidate: &std::path::Path, denied: &[String]) -> bool {
-    let s = candidate.to_string_lossy();
-    denied.iter().any(|d| {
-        if let Some(dir) = d.strip_suffix('/') {
-            s == dir || s.starts_with(d)
-        } else {
-            s == d.as_str()
+/// Resolves symlinks for `path`, falling back to canonicalizing the deepest existing ancestor for not-yet-created files.
+fn canonicalize_deepest(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let parent = cur.parent()?;
+        cur = parent;
+        if let Ok(mut base) = std::fs::canonicalize(cur) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
         }
+    }
+    None
+}
+
+fn rule_matches(candidate: &std::path::Path, rule: &str, is_dir: bool) -> bool {
+    let clean_rule = lexical_clean(std::path::Path::new(rule));
+    if is_dir || std::path::Path::new(rule).is_dir() {
+        candidate == clean_rule || candidate.starts_with(&clean_rule)
+    } else {
+        candidate == clean_rule
+    }
+}
+
+fn matches_denied(candidate: &std::path::Path, denied: &[String]) -> bool {
+    denied.iter().any(|d| {
+        let is_dir = d.ends_with('/');
+        let base = d.strip_suffix('/').unwrap_or(d);
+        if rule_matches(candidate, base, is_dir) {
+            return true;
+        }
+        if let Some(canon_rule) = canonicalize_deepest(std::path::Path::new(base)) {
+            let canon_str = canon_rule.to_string_lossy();
+            if rule_matches(candidate, &canon_str, is_dir || canon_rule.is_dir()) {
+                return true;
+            }
+        }
+        false
     })
 }
 
-/// Whether `path` (normalized lexically and via canonicalize when present) matches any `[approvals] deny_paths` entry.
+/// Whether `path` (normalized lexically and via canonicalize, including non-existent children under symlinks) matches any `[approvals] deny_paths` entry.
 pub fn path_denied(path: &std::path::Path, denied: &[String]) -> bool {
     if denied.is_empty() {
         return false;
@@ -128,7 +173,7 @@ pub fn path_denied(path: &std::path::Path, denied: &[String]) -> bool {
     if matches_denied(&clean, denied) {
         return true;
     }
-    if let Ok(canon) = std::fs::canonicalize(&clean)
+    if let Some(canon) = canonicalize_deepest(&clean)
         && matches_denied(&canon, denied)
     {
         return true;
@@ -460,7 +505,7 @@ mod tests {
     fn deny_paths_default_to_seimeis_secrets() {
         let data = crate::util::data_dir().display().to_string();
         let got = deny_paths(&toml::Table::new());
-        assert_eq!(got.len(), 14);
+        assert_eq!(got.len(), SECRETS.len() * 2);
         assert!(got.contains(&format!("{data}/auth.json")) && got.contains(&format!("{data}/dev/signing/")), "{got:?}");
         assert!(got.contains(&format!("{data}/secrets/")) && got.contains(&format!("{data}/dev/secrets/")), "{got:?}");
     }
@@ -475,5 +520,28 @@ mod tests {
         assert_eq!(got[..defaults.len()], defaults[..], "seimei's own come first, whatever the list");
         assert_eq!(got[defaults.len()..], [format!("{home}/.ssh/"), "/etc/key".to_string()], "{got:?}");
         assert_eq!(deny_paths(&"deny_paths = \"/etc/key\"".parse().unwrap()), defaults, "not a list");
+    }
+
+    #[test]
+    fn path_denied_handles_symlinked_rules_dir_without_slash_and_new_children() {
+        let dir = std::env::temp_dir().join(format!("seimei-perm-deny-{}", crate::util::uuid4()));
+        let real_secret = dir.join("real-secret");
+        let link_rule = dir.join("link-rule");
+        let link_access = dir.join("link-access");
+        std::fs::create_dir_all(&real_secret).unwrap();
+        std::os::unix::fs::symlink(&real_secret, &link_rule).unwrap();
+        std::os::unix::fs::symlink(&real_secret, &link_access).unwrap();
+
+        // Deny rule without trailing slash still denies children when the rule points to a directory.
+        let denied = vec![link_rule.display().to_string()];
+        assert!(path_denied(&real_secret.join("id_ed25519"), &denied));
+        // Non-existent child accessed through a symlink pointing into the denied dir is also denied.
+        assert!(path_denied(&link_access.join("new-uncreated-file"), &denied));
+        // Sibling with matching prefix name must not be falsely denied.
+        assert!(!path_denied(&dir.join("real-secret-other/file"), &denied));
+        assert!(SECRETS.contains(&"mcp/"));
+        assert!(SECRETS.contains(&"push-vapid.pem.bad"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

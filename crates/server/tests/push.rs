@@ -281,7 +281,7 @@ async fn fcm_signs_its_token_request_and_sends_data_messages() {
 async fn web_push_sends_what_the_phone_can_read() {
     let (f, addr) = fake().await;
     let d = dir("webpush");
-    let wp = WebPush::new(d.join("vapid.pem"), "https://seimei.example");
+    let wp = WebPush::new(d.join("vapid.pem"), "https://seimei.example").allow_loopback();
     let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
     let phone = openssl::ec::EcKey::generate(&group).unwrap();
     let secret = b"0123456789abcdef";
@@ -375,7 +375,7 @@ async fn a_browser_gets_pushes_while_its_page_is_away() {
         events.clone(),
         Some(auth.clone()),
         Fcm::new(d.join("none.json")),
-        WebPush::new(d.join("vapid.pem"), "x"),
+        WebPush::new(d.join("vapid.pem"), "x").allow_loopback(),
     );
     tokio::spawn(p.clone().run());
     settle().await;

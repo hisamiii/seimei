@@ -147,7 +147,7 @@ impl Files {
 fn make_thumb(src: &Path, out: &Path, is_webp: bool) -> Option<()> {
     let data = std::fs::read(src).ok()?;
     let (w, h) = imagesize::blob_size(&data).ok().map(|s| (s.width as u64, s.height as u64))?;
-    if w * h > MAX_PIXELS || animated(&data) || (w.max(h) <= THUMB as u64 && is_webp) {
+    if w.saturating_mul(h) > MAX_PIXELS || animated(&data) || (w.max(h) <= THUMB as u64 && is_webp) {
         return None;
     }
     let img = image::load_from_memory(&data).ok()?;
@@ -178,29 +178,80 @@ fn make_thumb(src: &Path, out: &Path, is_webp: bool) -> Option<()> {
     Some(())
 }
 
-/// Whether `data` is a GIF with more than one frame.
+/// Whether `data` is a GIF with more than one frame, counted from image descriptors without decoding RGBA pixels.
 pub fn is_animated_gif(data: &[u8]) -> bool {
-    if !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+    if data.len() < 13 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
         return false;
     }
-    let Ok(d) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data)) else { return false };
-    use image::AnimationDecoder;
-    d.into_frames().take(2).filter(Result::is_ok).count() > 1
+    let packed = data[10];
+    let mut i = 13usize;
+    if (packed & 0x80) != 0 {
+        let gct = 3usize << ((packed & 0x07) + 1);
+        i = i.saturating_add(gct);
+    }
+    let mut frames = 0u32;
+    while i < data.len() {
+        match data[i] {
+            0x2C => {
+                // Image descriptor: 10-byte header, optional local color table, LZW min code size, sub-blocks.
+                frames += 1;
+                if frames > 1 {
+                    return true;
+                }
+                if i + 10 > data.len() {
+                    break;
+                }
+                let img_packed = data[i + 9];
+                i += 10;
+                if (img_packed & 0x80) != 0 {
+                    let lct = 3usize << ((img_packed & 0x07) + 1);
+                    i = i.saturating_add(lct);
+                }
+                // LZW minimum code size byte, then length-prefixed sub-blocks terminated by 0x00.
+                i = i.saturating_add(1);
+                while i < data.len() {
+                    let sub = data[i] as usize;
+                    i += 1;
+                    if sub == 0 {
+                        break;
+                    }
+                    i = i.saturating_add(sub);
+                }
+            }
+            0x21 => {
+                // Extension block: introducer, label, then length-prefixed sub-blocks terminated by 0x00.
+                i = i.saturating_add(2);
+                while i < data.len() {
+                    let sub = data[i] as usize;
+                    i += 1;
+                    if sub == 0 {
+                        break;
+                    }
+                    i = i.saturating_add(sub);
+                }
+            }
+            0x3B => break,
+            _ => break,
+        }
+    }
+    false
 }
 
-/// Whether the file at `path` is a GIF with more than one frame, without loading non-GIF files.
+/// Whether the file at `path` is a GIF with more than one frame, without decoding RGBA pixels.
 pub fn is_animated_gif_file(path: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else { return false };
     let mut head = [0u8; 6];
     if f.read_exact(&mut head).is_err() || (&head != b"GIF87a" && &head != b"GIF89a") {
         return false;
     }
+    if f.metadata().is_ok_and(|m| m.len() > MAX_BYTES as u64) {
+        return false;
+    }
     if f.seek(SeekFrom::Start(0)).is_err() {
         return false;
     }
-    let Ok(d) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)) else { return false };
-    use image::AnimationDecoder;
-    d.into_frames().take(2).filter(Result::is_ok).count() > 1
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).is_ok() && is_animated_gif(&buf)
 }
 
 /// A GIF with more than one frame, or a WebP with the animation flag.

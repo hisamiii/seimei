@@ -363,6 +363,11 @@ impl Plugins {
     }
 
     fn plugin(&self, name: &str, own: &toml::Table, dir: &Path) -> Result<Plugin, String> {
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("invalid plugin name {name:?}"));
+        }
         let base = |mcp, prompt: String, worker_note: String, own, linked| Plugin {
             name: name.into(),
             mcp,
@@ -490,6 +495,8 @@ impl Plugins {
             !matches
         });
         self.abort_inflight(&revoked);
+        let cfg_id = worker.unwrap_or(who);
+        let _ = std::fs::remove_file(self.config_file(cfg_id));
     }
 
     fn abort_inflight(&self, tokens: &[String]) {
@@ -1444,6 +1451,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ok["result"], json!({}));
+
+        // Invalid plugin names containing path traversal are ignored safely on load.
+        let bad_cfg: toml::Table = "enabled = [\"../escape\", \"a/b\"]\n".parse().unwrap();
+        let p_bad = Plugins::load_at(&bad_cfg, &dir, "seimei", &[]);
+        assert!(p_bad.names().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1221,7 +1221,11 @@ async fn config_get(State(app): Shared) -> Response {
 }
 
 /// Validates and atomically writes non-secret server configuration to `config.toml` (mode 0600, `.bak` backup).
-async fn config_put(State(app): Shared, bytes: Bytes) -> ApiResult {
+async fn config_put(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    // Only browser sessions edit server config; phone bearer tokens cannot change host commands or approval modes.
+    if app.auth.as_ref().is_some_and(|a| a.device_of(&headers).is_some()) {
+        return Err(text(StatusCode::FORBIDDEN, "server config can only be edited from a browser session"));
+    }
     let b = body(&bytes)?;
     let res = {
         let _guard = app.config_lock.lock().unwrap();
@@ -1485,6 +1489,22 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
         .into_response()
 }
 
+/// Maximum missed events replayed on a single SSE connection (matching `/api/history`), preventing full-log OOM.
+const STREAM_REPLAY_CAP: usize = 1000;
+/// Maximum time an SSE send waits on a stalled TCP reader before closing the stream and re-enabling pushes.
+const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn send_sse(
+    tx: &mpsc::Sender<Result<Bytes, Infallible>>,
+    shut: &mut tokio::sync::watch::Receiver<bool>,
+    b: Bytes,
+) -> bool {
+    tokio::select! {
+        _ = wait_shutdown(shut) => false,
+        r = tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(Ok(b))) => matches!(r, Ok(Ok(()))),
+    }
+}
+
 async fn stream_events(
     app: &App,
     headers: &HeaderMap,
@@ -1492,14 +1512,23 @@ async fn stream_events(
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     mut last: i64,
 ) {
-    let send = |b: Bytes| {
-        let tx = tx.clone();
-        async move { tx.send(Ok(b)).await.is_ok() }
-    };
+    let mut shut = app.shutdown_rx();
     let ev = app.events.clone();
-    let missed = tokio::task::spawn_blocking(move || ev.after(last)).await.unwrap_or_default();
+    let missed = tokio::task::spawn_blocking(move || {
+        if last <= 0 || ev.last_id().saturating_sub(last) > STREAM_REPLAY_CAP as i64 {
+            let mut tail = ev.before(None, STREAM_REPLAY_CAP);
+            if last > 0 {
+                tail.retain(|e| e["id"].as_i64().is_some_and(|id| id > last));
+            }
+            tail
+        } else {
+            ev.after(last)
+        }
+    })
+    .await
+    .unwrap_or_default();
     for ev in missed {
-        if !send(sse(&app.sized(&ev))).await {
+        if !send_sse(tx, &mut shut, sse(&app.sized(&ev))).await {
             return;
         }
         last = ev["id"].as_i64().unwrap_or(last);
@@ -1512,7 +1541,7 @@ async fn stream_events(
         app.watcher.snapshot(),
     ];
     for snap in snaps {
-        if !send(sse(&snap)).await {
+        if !send_sse(tx, &mut shut, sse(&snap)).await {
             return;
         }
     }
@@ -1527,21 +1556,24 @@ async fn stream_events(
             }
             checked = Instant::now();
         }
-        let chunk = match tokio::time::timeout(HEARTBEAT, sub.recv()).await {
-            // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
-            Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
-            Ok(None) => break,
-            Ok(Some(ev)) => {
-                if let Some(id) = ev.get("id").and_then(Value::as_i64) {
-                    if id <= last {
-                        continue;
+        let chunk = tokio::select! {
+            _ = wait_shutdown(&mut shut) => break,
+            got = tokio::time::timeout(HEARTBEAT, sub.recv()) => match got {
+                // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
+                Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
+                Ok(None) => break,
+                Ok(Some(ev)) => {
+                    if let Some(id) = ev.get("id").and_then(Value::as_i64) {
+                        if id <= last {
+                            continue;
+                        }
+                        last = id;
                     }
-                    last = id;
+                    sse(&app.sized(&ev))
                 }
-                sse(&app.sized(&ev))
-            }
+            },
         };
-        if !send(chunk).await {
+        if !send_sse(tx, &mut shut, chunk).await {
             break;
         }
     }
@@ -1572,7 +1604,7 @@ async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Api
     let rec = if let Some(up) = b.get("up").filter(|u| u.is_object()) {
         let field = |k: &str, n: usize| json!(seimei_core::util::cut(up[k].as_str().unwrap_or(""), n));
         let rec = json!({"up": field("endpoint", 2048), "p256dh": field("p256dh", 200), "auth": field("auth", 100)});
-        if !push_mod::valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
+        if !app.push.webpush.valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
             return Err(text(StatusCode::BAD_REQUEST, "not a push endpoint"));
         }
         Some(rec)
@@ -1623,7 +1655,7 @@ async fn web_push_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> A
     let field = |v: &Value, n: usize| json!(seimei_core::util::cut(v.as_str().unwrap_or(""), n));
     let rec = json!({"up": field(&b["endpoint"], 2048), "p256dh": field(&b["keys"]["p256dh"], 200),
                      "auth": field(&b["keys"]["auth"], 100)});
-    if !push_mod::valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
+    if !app.push.webpush.valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
         return Err(text(StatusCode::BAD_REQUEST, "not a push subscription"));
     }
     auth(&app).set_browser_push(&id, Some(rec));
@@ -1747,10 +1779,7 @@ async fn artifact(
         });
         let ext = format!(".{kind}");
         let fname = if base.to_ascii_lowercase().ends_with(&ext) { base } else { format!("{base}{ext}") };
-        let disp = format!("attachment; filename=\"{}\"", safe_disposition_name(&fname));
-        if let Ok(hv) = HeaderValue::from_str(&disp) {
-            r.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
-        }
+        r.headers_mut().insert(header::CONTENT_DISPOSITION, attachment_disposition(&fname));
     }
     r
 }
@@ -1773,6 +1802,19 @@ fn safe_disposition_name(name: &str) -> String {
     if clean.is_empty() { "file".into() } else { clean }
 }
 
+/// Content-Disposition attachment header with RFC 5987 fallback so non-ASCII filenames never drop attachment.
+fn attachment_disposition(name: &str) -> HeaderValue {
+    let clean = safe_disposition_name(name);
+    let disp = if clean.is_ascii() {
+        format!("attachment; filename=\"{clean}\"")
+    } else {
+        let ascii: String = clean.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+        let encoded = percent_encoding::utf8_percent_encode(&clean, percent_encoding::NON_ALPHANUMERIC);
+        format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+    };
+    HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
 /// Authenticated read-only access to a host file from a `file://` link: JSON metadata/text preview, or raw bytes (`?raw=1`).
 async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
     let raw_path = q.get("path").map(String::as_str).unwrap_or("").trim();
@@ -1783,7 +1825,9 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
     if !expanded.is_absolute() {
         return text(StatusCode::BAD_REQUEST, "path must be absolute");
     }
-    let denied = app.pool.denied();
+    let mut denied = app.pool.denied();
+    denied.push(app.config_path.display().to_string());
+    denied.push(app.config_path.with_extension("toml.bak").display().to_string());
     if seimei_core::permissions::path_denied(&expanded, &denied) {
         return text(StatusCode::FORBIDDEN, "path is denied");
     }
@@ -1791,7 +1835,8 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
     if !meta.is_file() {
         return text(StatusCode::BAD_REQUEST, "not a regular file");
     }
-    let canon = tokio::fs::canonicalize(&expanded).await.unwrap_or(expanded);
+    // Fail closed if canonicalize fails rather than serving an unresolved path.
+    let Ok(canon) = tokio::fs::canonicalize(&expanded).await else { return not_found().await };
     if seimei_core::permissions::path_denied(&canon, &denied) {
         return text(StatusCode::FORBIDDEN, "path is denied");
     }
@@ -1816,10 +1861,7 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
         )
             .into_response();
         if want_dl || img_mime.is_none() {
-            let v = format!("attachment; filename=\"{}\"", safe_disposition_name(&name));
-            if let Ok(hv) = HeaderValue::from_str(&v) {
-                r.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
-            }
+            r.headers_mut().insert(header::CONTENT_DISPOSITION, attachment_disposition(&name));
         }
         return r;
     }
@@ -1985,7 +2027,9 @@ const PAGE: usize = 400;
 /// Loads up to `PAGE` events from a worker or thread log, incrementally after `after` when still in range.
 pub(crate) async fn log_page(w: Arc<workers::Worker>, after: Option<i64>) -> (Vec<Event>, bool) {
     let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
-        Some(a) if a <= w.log.last_id() => (w.log.after(a), false),
+        Some(a) if a > 0 && a <= w.log.last_id() && w.log.last_id().saturating_sub(a) <= PAGE as i64 => {
+            (w.log.after(a), false)
+        }
         _ => (w.log.before(None, PAGE), true),
     })
     .await
