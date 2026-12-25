@@ -403,7 +403,9 @@ fun TrigRow(t: Item.Trig) {
 fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false, onPicture: (String) -> Unit) {
     when (item) {
         is Item.Day -> NotePill(dayLabel(item.t), "")
-        is Item.Msg -> if (item.role == "user") UserMsg(item, vm, onPicture) else AssistantMsg(item, vm, chat)
+        is Item.Msg -> if (item.role == "user" && item.fromWorker.isNotEmpty()) PeerMsg(item, vm)
+            else if (item.role == "user") UserMsg(item, vm, onPicture)
+            else AssistantMsg(item, vm, chat)
         is Item.Fold -> FoldPill(item, vm)
         is Item.Trig -> TrigRow(item)
         is Item.Note -> NotePill(item.text + if (item.n > 1) "  ×${item.n}" else "", item.level)
@@ -453,9 +455,60 @@ fun NotePill(text: String, level: String) {
     }
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Text(
-            text, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, color = color, textAlign = TextAlign.Center,
+            text, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = color, textAlign = TextAlign.Center,
             modifier = Modifier.widthIn(max = 340.dp).padding(horizontal = 12.dp, vertical = 4.dp),
         )
+    }
+}
+
+/** Incoming peer-to-peer agent message rendered distinctly from human user turns. */
+@Composable
+fun PeerMsg(m: Item.Msg, vm: Seimei) {
+    val cs = MaterialTheme.colorScheme
+    val x = LocalExtra.current
+    val who = m.fromName.ifEmpty { m.fromWorker }
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+        Column(
+            Modifier
+                .fillMaxWidth(.92f)
+                .clip(RoundedCornerShape(20.dp, 20.dp, 20.dp, 4.dp))
+                .background(cs.surfaceContainerHigh)
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { vm.openWorker(m.fromWorker) },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ShapeTile(who, 22.dp, cs.secondaryContainer, false) {
+                    Icon(Icons.spark, null, Modifier.size(12.dp), tint = cs.onSecondaryContainer)
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    who,
+                    Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (m.peerCap > 0 && m.peerHop > 0) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Hop ${m.peerHop}/${m.peerCap}",
+                        Modifier.clip(CircleShape).background(cs.secondaryContainer).padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = cs.onSecondaryContainer,
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Icon(Icons.chev, null, Modifier.size(14.dp), tint = x.text3)
+            }
+            if (m.text.isNotEmpty()) SelectionContainer {
+                Md(m.text, 15, cs.onSurface)
+            }
+        }
     }
 }
 
@@ -840,11 +893,14 @@ fun Blocks(blocks: List<Block>, size: Int, color: Color) {
                         modifier = Modifier.fillMaxWidth().sideScroll(rememberScrollState())
                             .padding(start = 12.dp, end = 48.dp, top = 10.dp, bottom = 10.dp),
                     )
-                    IconButton({
-                        scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("code", b.text))) }
-                        vm?.snack = "Copied code"
-                    }, Modifier.align(Alignment.TopEnd).size(48.dp)) {
-                        Icon(Icons.copy, "Copy code", Modifier.size(16.dp), tint = LocalExtra.current.text3)
+                    Box(Modifier.align(Alignment.TopEnd).padding(4.dp).clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.92f))) {
+                        IconButton({
+                            scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("code", b.text))) }
+                            vm?.snack = "Copied code"
+                        }, Modifier.size(40.dp)) {
+                            Icon(Icons.copy, "Copy code", Modifier.size(16.dp), tint = LocalExtra.current.text3)
+                        }
                     }
                 }
             }
@@ -1022,9 +1078,9 @@ fun LivePill(a: Item.Activity, live: JSONObject, open: Boolean, toggle: () -> Un
         Text(live.str("what"), style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
             modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp))
         if (out.isNotEmpty()) Text(out.joinToString("\n"), fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 16.sp,
-            color = LocalExtra.current.text3, maxLines = 6, softWrap = false, overflow = TextOverflow.Clip,
+            color = LocalExtra.current.text3, maxLines = 6, softWrap = false,
             modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 8.dp).clip(RoundedCornerShape(12.dp))
-                .background(cs.surface).padding(horizontal = 10.dp, vertical = 7.dp))
+                .background(cs.surface).sideScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 7.dp))
         if (open) Column(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             for (s in a.steps) when (s) {
                 is ActivityStep.Tool -> CallRow(s.call)
@@ -1374,14 +1430,17 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
             Text(a.detail, style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text2)
         } else {
             val mono = !question
-            val text = if (perm && a.action == "edit") diffText(a.detail) else androidx.compose.ui.text.AnnotatedString(a.detail)
+            val isDiff = perm && a.action == "edit"
+            val text = if (isDiff) diffText(a.detail) else androidx.compose.ui.text.AnnotatedString(a.detail)
             Text(
                 text, style = MaterialTheme.typography.bodySmall.copy(fontFamily = if (mono) FontFamily.Monospace else null),
                 color = if (a.outcome == null) cs.onSurface else LocalExtra.current.text2,
+                softWrap = !isDiff,
                 maxLines = if (a.outcome == null) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
                 modifier = box
                     .clip(RoundedCornerShape(12.dp)).background(cs.surface).padding(horizontal = 10.dp, vertical = 8.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState())
+                    .then(if (isDiff) Modifier.sideScroll(rememberScrollState()) else Modifier),
             )
         }
         val once = a.options.firstOrNull { it.id == "once" }

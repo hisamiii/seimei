@@ -230,6 +230,41 @@ class ChatTest {
         val w = JSONObject().put("id", "w1").put("name", "dot").put("state", "running")
             .put("doing", JSONObject().put("name", "Edit").put("summary", "router.cpp"))
         assertEquals("Editing a file: router.cpp", fromWorker(w).line)
+
+        // Raw untitled harness fallback names become readable and do not light up as fresh when idle and empty.
+        val rawIdle = JSONObject().put("pid", 99).put("name", "vibe ea16d9e9").put("kind", "vibe")
+            .put("status", "idle").put("since", now).put("active", now).put("session_id", "ea16d9e9")
+        val formatted = fromSession(rawIdle, seen)
+        assertEquals("Untitled Vibe", formatted.name)
+        assertEquals("Idle in terminal", formatted.line)
+        assertEquals(false, formatted.fresh)
+        assertEquals(true, formatted.untitled)
+
+        val rawProj = JSONObject().put("pid", 100).put("name", "vibe 7e4d594f").put("kind", "vibe")
+            .put("project", "orchard").put("status", "idle").put("since", now).put("active", now).put("line", "Ready")
+        val withProj = fromSession(rawProj, seen)
+        assertEquals("orchard (Vibe)", withProj.name)
+        assertEquals(false, withProj.untitled)
+    }
+
+    @Test fun peerMessageStripsPrefixAndCarriesSender() {
+        val c = Chat(utc)
+        c.add(ev("user", kv = arrayOf(
+            "text" to "[from peer gate (w2), hop 1/6]\nCheck the schema.",
+            "from_worker" to "w2",
+            "from_name" to "gate",
+            "peer_hop" to 1,
+            "peer_cap" to 6,
+        )))
+        val msg = c.items.filterIsInstance<Item.Msg>().single()
+        assertEquals("w2", msg.fromWorker)
+        assertEquals("gate", msg.fromName)
+        assertEquals(1, msg.peerHop)
+        assertEquals(6, msg.peerCap)
+        assertEquals("Check the schema.", msg.text)
+        assertEquals("messaged a peer", phrase("mcp__shikigami__message_peer", 1))
+        assertEquals("sent 2 peer messages", phrase("mcp__shikigami__message_peer", 2))
+        assertEquals("messaging a peer", doingPhrase("mcp__shikigami__message_peer"))
     }
 
     @Test fun projectTintsMatchTheWebPage() {

@@ -200,8 +200,7 @@ fun TasksTab(vm: Seimei) {
                         Text("Loading tasks…", style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3)
                     }
                 } else {
-                    Text("No tasks", Modifier.padding(horizontal = 48.dp),
-                        style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3, textAlign = TextAlign.Center)
+                    EmptyState(Icons.list, "No tasks", "Tasks from your projects appear here.")
                 }
             }
             return@Column
@@ -497,7 +496,7 @@ private fun StepBar(t: Task) {
     val track = LocalTokens.current.containerHighest
     val f = if (t.steps.isEmpty()) 0f else t.stepsDone.toFloat() / t.steps.size
     val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
-    val still = reducedMotion() || !started
+    val still = reducedMotion() || !started || !LocalTabVisible.current
     val shift = if (still) null else rememberInfiniteTransition(label = "wave").animateFloat(
         0f, 1f, infiniteRepeatable(tween(if (f > 0f) 1200 else 1400, easing = LinearEasing)), label = "shift",
     )

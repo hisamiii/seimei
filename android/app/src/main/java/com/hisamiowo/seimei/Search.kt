@@ -80,13 +80,17 @@ fun SearchTab(vm: Seimei) {
         if (vm.searchHits.isEmpty()) item("none") {
             val pending = vm.searching || vm.searchQuery.trim() != vm.searched
             val first = vm.searched.isEmpty() && vm.searchQuery.trim().isEmpty()
-            Column(Modifier.fillMaxWidth().padding(start = 32.dp, end = 32.dp, top = 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (pending) {
+            if (pending) {
+                Box(Modifier.fillMaxWidth().padding(top = 64.dp), contentAlignment = Alignment.Center) {
                     Loader(36.dp, contained = false)
-                } else {
-                    Text(if (first) "Search your history" else "No matches", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                    Text(if (first) "Search messages, side threads, and agents" else "All search terms must appear in the same message.",
-                        Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium, color = x.text3, textAlign = TextAlign.Center)
+                }
+            } else {
+                Box(Modifier.fillMaxWidth().padding(top = 48.dp)) {
+                    EmptyState(
+                        Icons.search,
+                        if (first) "Search your history" else "No matches",
+                        if (first) "Search messages, side threads, and agents" else "All search terms must appear in the same message.",
+                    )
                 }
             }
         }

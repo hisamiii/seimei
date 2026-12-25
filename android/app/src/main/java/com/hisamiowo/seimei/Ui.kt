@@ -128,7 +128,9 @@ import androidx.compose.animation.core.snap
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.rememberTextMeasurer
 
 // ---------- theme: the picked theme's tokens (Theme.kt) arranged as Material 3 tonal roles, as on the web page ----------
@@ -224,6 +226,41 @@ fun ConnectedButtonGroup(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+    }
+}
+
+/** Shared expressive empty state with tonal icon container, title, subtitle, and optional CTA. */
+@Composable
+fun EmptyState(icon: ImageVector, title: String, subtitle: String = "", action: Pair<String, () -> Unit>? = null) {
+    val cs = MaterialTheme.colorScheme
+    Column(
+        Modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier.size(56.dp).clip(RoundedCornerShape(18.dp)).background(cs.surfaceContainerHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, null, Modifier.size(26.dp), tint = LocalExtra.current.text2)
+        }
+        Spacer(Modifier.height(16.dp))
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
+        if (subtitle.isNotEmpty()) {
+            Text(
+                subtitle,
+                Modifier.padding(top = 6.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = LocalExtra.current.text3,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (action != null) {
+            Spacer(Modifier.height(16.dp))
+            FilledTonalButton(action.second, Modifier.heightIn(min = 48.dp)) {
+                Text(action.first)
             }
         }
     }
@@ -653,7 +690,7 @@ fun AppScreen(vm: Seimei) {
     }
     // Forward and backward: a page comes in from the right and goes back out to it on expressive motion specs.
     AnimatedContent(vm.page, transitionSpec = {
-        if (still) fadeIn(tween(150)) togetherWith fadeOut(tween(150))
+        if (still) EnterTransition.None togetherWith ExitTransition.None
         else if (targetState != null) (slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it / 8 } + fadeIn(ExpressiveMotion.defaultEffects())) togetherWith
             fadeOut(ExpressiveMotion.fastEffects())
         else EnterTransition.None togetherWith (slideOutHorizontally(ExpressiveMotion.fastSpatial()) { it / 8 } + fadeOut(ExpressiveMotion.fastEffects()))
@@ -707,7 +744,7 @@ private fun Lanes(vm: Seimei, still: Boolean) {
     LaneTabs(vm)
     AnimatedContent(vm.lane, transitionSpec = {
         val dir = if (order.indexOf(targetState) > order.indexOf(initialState)) 1 else -1
-        if (still) fadeIn(tween(150)) togetherWith fadeOut(tween(150))
+        if (still) EnterTransition.None togetherWith ExitTransition.None
         else slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it * dir } togetherWith
             slideOutHorizontally(ExpressiveMotion.defaultSpatial()) { -it * dir }
     }, label = "lane") { l -> if (l == "k") TasksTab(vm) else ChatTab(vm, l) }

@@ -103,12 +103,14 @@ private const val RECENT_WATCHES = 3
 fun drawerNewsCount(vm: Seimei): Int =
     vm.threads.sumOf { maxOf(0, it.optInt("unread")) } + agentCounts(vm).second + if (!vm.chatInView) vm.unread else 0
 
-/** The agents the user last heard from: what asks and works first, then the newest. */
+/** The agents the user last heard from: what asks and works first, then named sessions before untitled idle ones. */
 private fun recentAgents(vm: Seimei): List<Agent> {
     val items = (vm.workers.filter { it.str("state") != "released" }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
         .filter { !it.archived }
+    val named = items.filter { !it.untitled }
+    val pool = if (named.isNotEmpty()) named else items
     val rank = mapOf("ask" to 0, "work" to 1)
-    return items.sortedWith(compareBy<Agent> { rank[it.state] ?: 2 }.thenByDescending { it.since }).take(RECENT_AGENTS)
+    return pool.sortedWith(compareBy<Agent> { rank[it.state] ?: 2 }.thenByDescending { it.since }).take(RECENT_AGENTS)
 }
 
 @Composable
@@ -212,7 +214,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
         }
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
             HorizontalDivider(Modifier.padding(horizontal = 28.dp, vertical = 8.dp), color = cs.outlineVariant)
-            val w = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
+            val w = primaryUsageWindow(vm.usage)
             Item("Usage", { UsageRing(vm) }, on = tab == "usage",
                 trail = w?.let { { Text(pct(it.optDouble("utilization")), style = numStyle, color = x.text3) } }) { vm.show("usage") }
             Item("Settings", { Ico(Icons.tune) }, on = tab == "settings",
@@ -279,7 +281,7 @@ fun WatchesTab(vm: Seimei) {
     var menu by remember { mutableStateOf<JSONObject?>(null) }
     val scroll = rememberScrollState()
     LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
-    if (vm.watches.isEmpty()) return Empty("No watches", "Timers and active triggers appear here.")
+    if (vm.watches.isEmpty()) return EmptyState(Icons.watch.getValue("time"), "No watches", "Timers and active triggers appear here.")
     Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
         for ((g, title) in WATCH_GROUPS) {
             val rows = vm.watches.filter { it.str("group") == g }
@@ -334,16 +336,8 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
             }
             val sub = if (g == "time") listOf(w.str("sub"), if (at > 0) ahead(at) else "", w.str("every").let { if (it.isEmpty()) "" else "every $it" })
                 .filter { it.isNotEmpty() }.joinToString(" · ") else w.str("sub")
-            if (sub.isNotEmpty()) Text(sub, fontSize = 14.sp, lineHeight = 20.sp, color = x.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"), color = x.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-    }
-}
-
-@Composable
-private fun Empty(title: String, line: String) {
-    Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(title, fontWeight = FontWeight.Medium, fontSize = 16.sp)
-        Text(line, Modifier.padding(top = 6.dp), fontSize = 14.sp, color = LocalExtra.current.text3, textAlign = TextAlign.Center)
     }
 }
 
@@ -365,7 +359,7 @@ fun FilesTab(vm: Seimei) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Loader(40.dp) }
         return
     }
-    if (items.isEmpty()) return Empty("No files yet", "Images and files shared in chat appear here.")
+    if (items.isEmpty()) return EmptyState(Icons.files, "No files yet", "Images and files shared in chat appear here.")
     val rows = remember(items) {
         buildList {
             for ((dayKey, day) in items.groupBy { dayOf(it.optDouble("t")) }) {

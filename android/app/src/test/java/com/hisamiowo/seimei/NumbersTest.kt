@@ -59,4 +59,17 @@ class NumbersTest {
         assertEquals("Since midnight", sinceDayLabel(0.0))
         assertEquals("", sinceDateLabel(0.0))
     }
+
+    @Test fun primaryUsageWindowFallsBackToPrimaryPool() {
+        val monthlyOnly = org.json.JSONObject().put(
+            "pools",
+            org.json.JSONArray().put(
+                org.json.JSONObject().put("primary", true).put(
+                    "windows",
+                    org.json.JSONArray().put(org.json.JSONObject().put("key", "seven_day").put("utilization", 0.35)),
+                ),
+            ),
+        )
+        assertEquals("seven_day", primaryUsageWindow(monthlyOnly)?.optString("key"))
+    }
 }

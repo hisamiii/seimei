@@ -18,7 +18,8 @@ sealed interface Item {
     data class Msg(override val key: String, val role: String, val text: String, val images: List<String>, val t: Double,
                    val files: List<FileRef> = emptyList(), val anchor: Anchor? = null, val reply: Long = 0,
                    val thread: String = "", val threadName: String = "", val sender: String = "", val offer: Boolean = false,
-                   val voiced: Boolean = false, val local: List<LocalRef> = emptyList()) : Item
+                   val voiced: Boolean = false, val local: List<LocalRef> = emptyList(),
+                   val fromWorker: String = "", val fromName: String = "", val peerHop: Int = 0, val peerCap: Int = 0) : Item
     /** A run of trajectory events, as one line in the chat; goto is the key of the first one. */
     data class Fold(override val key: String, val text: String, val goto: String) : Item
     /** What started a dispatcher turn in the trajectory: "after app-tester finished". */
@@ -397,12 +398,19 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             val imgs = ev.optJSONArray("images")
             val files = ev.optJSONArray("files")
             val local = ev.optJSONArray("attachments").objects().map { it.localRef() }
-            val msg = Item.Msg(key, type, ev.str("text"), List(imgs?.length() ?: 0) { imgs!!.getString(it) }, t,
+            val fromWorker = ev.str("from_worker")
+            val fromName = ev.str("from_name")
+            val peerHop = ev.optInt("peer_hop")
+            val peerCap = ev.optInt("peer_cap")
+            val rawText = ev.str("text")
+            val bodyText = if (fromWorker.isNotEmpty()) PEER_PREFIX.replaceFirst(rawText, "") else rawText
+            val msg = Item.Msg(key, type, bodyText, List(imgs?.length() ?: 0) { imgs!!.getString(it) }, t,
                 List(files?.length() ?: 0) { files!!.getJSONObject(it).fileRef() }, anchor,
                 if (lane == "t" && type == "assistant") id else 0,
                 thread = ev.str("thread"), threadName = ev.str("thread_name"),
                 // "from" is a number on seimei's events (the turn's trigger), a name on a thread's
-                sender = (ev.opt("from") as? String).orEmpty(), voiced = voiced, local = local)
+                sender = (ev.opt("from") as? String).orEmpty(), voiced = voiced, local = local,
+                fromWorker = fromWorker, fromName = fromName, peerHop = peerHop, peerCap = peerCap)
             val at = if (hoist != null) insertAt(hoist.startIdx, msg) else put(msg)
             if (id > 0) msgAt[id] = at
             return
@@ -459,6 +467,7 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
 
     companion object {
         val WORKER_CARDS = setOf("summoned", "done", "failed", "asking")
+        private val PEER_PREFIX = Regex("^\\[from peer [^\\]]+\\]\\s*\\n?")
     }
 }
 
@@ -523,6 +532,7 @@ private fun phraseOf(name: String, n: Int): String = when {
     name == "mcp__seimei__session_peek" -> if (n == 1) "checked a session" else "checked sessions $n times"
     name == "mcp__seimei__screenshot" -> if (n == 1) "took a screenshot" else "took $n screenshots"
     name == "mcp__seimei__message" -> if (n == 1) "messaged a shikigami" else "sent $n shikigami messages"
+    name == "mcp__shikigami__message_peer" -> if (n == 1) "messaged a peer" else "sent $n peer messages"
     name == "mcp__seimei__stop" -> "stopped a shikigami"
     name == "mcp__seimei__archive" -> if (n == 1) "archived a shikigami" else "archived $n shikigami"
     name == "mcp__seimei__show_image" -> if (n == 1) "showed you an image" else "showed you $n images"
@@ -550,6 +560,7 @@ fun doingPhrase(name: String): String = when {
     name == "WebSearch" -> "searching the web"
     name == "WebFetch" -> "opening a page"
     name in setOf("Agent", "Task") -> "running a subagent"
+    name == "mcp__shikigami__message_peer" -> "messaging a peer"
     else -> "using " + if (name.startsWith("mcp__")) name.split("__").last().replace('_', ' ') else name
 }
 

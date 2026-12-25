@@ -238,7 +238,7 @@ fun RecordingBar(d: Dictation, draft: String, modifier: Modifier) {
 @Composable
 private fun WaitingDots(color: Color) {
     val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
-    val pulse = if (started) {
+    val pulse = if (started && !reducedMotion()) {
         rememberInfiniteTransition(label = "dots").animateFloat(
             0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "dots",
         )

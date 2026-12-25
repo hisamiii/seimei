@@ -75,11 +75,12 @@ fun ThreadsTab(vm: Seimei) {
         Triple(list, list.filter { it.state == "work" }, list.filter { it.state != "work" })
     }
     if (open.isEmpty() && vm.threadsArchived == 0) {
-        Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("No side threads yet", fontWeight = FontWeight.Medium, style = MaterialTheme.typography.titleMedium)
-            Text("Start one with the compose button, or hold a message.", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium,
-                color = LocalExtra.current.text3, textAlign = TextAlign.Center)
-        }
+        EmptyState(
+            Icons.thread,
+            "No side threads yet",
+            "Start one here or hold a message in chat.",
+            "New side thread" to { vm.openDraft() },
+        )
         return
     }
     val list = rememberLazyListState()

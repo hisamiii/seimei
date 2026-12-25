@@ -385,7 +385,7 @@ private fun QuotaSection(
                                                 Text(
                                                     "${pct(wv.optDouble("utilization", 0.0))} ${wv.str("label").lowercase(Locale.US)}",
                                                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                                    color = tk.text3,
+                                                    color = toneTextColor(wv.str("tone"), tk.text3),
                                                 )
                                             }
                                         }
@@ -476,14 +476,23 @@ private fun QuotaCardBody(w: JSONObject, compact: Boolean) {
     val remSec = resets - System.currentTimeMillis() / 1000.0
     val leftFoot = when {
         resets > 0.0 && remSec > 0.0 -> "Resets in ${fmtDur(remSec)}"
-        w.optBoolean("stale") -> "Window reset, awaiting update"
+        resets > 0.0 || w.optBoolean("stale") -> "Window reset, awaiting update"
         else -> "No active window"
     }
     val rightFoot = if (resets > 0.0 && remSec > 0.0) resetClock(resets) else ""
 
     Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(w.str("label"), fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold, color = fg)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                w.str("label"),
+                Modifier.weight(1f),
+                fontSize = 16.sp,
+                lineHeight = 24.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (projText.isNotEmpty()) {
                 Text(
                     projText,
@@ -493,6 +502,7 @@ private fun QuotaCardBody(w: JSONObject, compact: Boolean) {
                     color = projColor,
                     style = TNUM,
                     textAlign = TextAlign.End,
+                    maxLines = 1,
                 )
             }
         }
@@ -1251,10 +1261,10 @@ fun metricFacts(m: JSONObject, brand: String = DEFAULT_BRAND): List<Pair<String,
     }
 }
 
-/** The Usage tab's icon: the 5-hour window as a ring, tinted warn at >=80% and error at >=90%. */
+/** The Usage tab's icon: the primary window as a ring, tinted warn at >=80% and error at >=90%. */
 @Composable
 fun UsageRing(vm: Seimei, on: Boolean = false) {
-    val w = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
+    val w = primaryUsageWindow(vm.usage)
     val util = w?.optDouble("utilization", 0.0) ?: 0.0
     val cs = MaterialTheme.colorScheme
     val tone = when {

@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -156,8 +157,8 @@ fun LocalFileSheet(vm: Seimei, preview: Seimei.LocalPreview, onDismiss: () -> Un
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 16.dp),
         ) {
-            Text(preview.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
-            Text(preview.path, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp, lineHeight = 16.sp, color = extra.text3)
+            Text(preview.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            Text(preview.path, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp, lineHeight = 16.sp, color = extra.text3, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilledTonalButton({
@@ -177,49 +178,56 @@ fun LocalFileSheet(vm: Seimei, preview: Seimei.LocalPreview, onDismiss: () -> Un
             } else {
                 val hlBg = cs.primary.copy(alpha = 0.16f)
                 val gutterW = (preview.lines.size.toString().length.coerceAtLeast(3) * 8 + 8).dp
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
+                val maxChars = remember(preview.lines) { preview.lines.maxOfOrNull { it.length } ?: 0 }
+                val contentW = gutterW + (maxChars * 7.6f + 36f).dp
+                BoxWithConstraints(
+                    Modifier
                         .fillMaxWidth()
                         .heightIn(max = maxCodeHeight)
                         .nestedScroll(remember { sheetBottomScrollGuard() })
                         .clip(RoundedCornerShape(12.dp))
-                        .background(cs.surfaceContainerLowest)
-                        .padding(vertical = 8.dp),
+                        .background(cs.surfaceContainerLowest),
                 ) {
-                    itemsIndexed(preview.lines) { idx, line ->
-                        val n = idx + 1
-                        val hit = lo > 0 && n in lo..hi
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .then(if (hit) Modifier.background(hlBg) else Modifier)
-                                .padding(horizontal = 10.dp, vertical = 1.dp),
+                    val sheetW = maxOf(maxWidth, contentW)
+                    Box(Modifier.fillMaxWidth().horizontalScroll(hScroll)) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.width(sheetW).padding(vertical = 8.dp),
                         ) {
-                            Text(
-                                n.toString(),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.5.sp,
-                                lineHeight = 18.sp,
-                                color = extra.text3,
-                                textAlign = TextAlign.End,
-                                modifier = Modifier.width(gutterW).padding(end = 10.dp),
-                            )
-                            Text(
-                                line.ifEmpty { " " },
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp,
-                                color = if (hit) cs.onSurface else extra.text2,
-                                softWrap = false,
-                                modifier = Modifier.horizontalScroll(hScroll),
-                            )
+                            itemsIndexed(preview.lines) { idx, line ->
+                                val n = idx + 1
+                                val hit = lo > 0 && n in lo..hi
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .then(if (hit) Modifier.background(hlBg) else Modifier)
+                                        .padding(horizontal = 10.dp, vertical = 1.dp),
+                                ) {
+                                    Text(
+                                        n.toString(),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 18.sp,
+                                        color = extra.text3,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(gutterW).padding(end = 10.dp),
+                                    )
+                                    Text(
+                                        line.ifEmpty { " " },
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        lineHeight = 18.sp,
+                                        color = if (hit) cs.onSurface else extra.text2,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
                 if (preview.truncated) {
                     Spacer(Modifier.height(6.dp))
-                    Text("Showing the first 512 KB. Use Download for the full file.", fontSize = 12.sp, color = extra.text3)
+                    Text("Showing the first 512 KB. Use Download for the full file.", style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"), color = extra.text3)
                 }
             }
         }

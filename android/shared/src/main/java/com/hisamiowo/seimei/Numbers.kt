@@ -5,7 +5,9 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -117,11 +119,40 @@ fun fmtDur(sec: Double): String {
     return if (remH > 0) "${days}d ${remH}h" else "${days}d"
 }
 
-/** Clock time today, or weekday and clock on another day. */
+/** Clock time today, weekday and clock within 6 days, or calendar date and clock farther out. */
 fun resetClock(t: Double): String {
     val z = ZoneId.systemDefault()
     val d = Instant.ofEpochMilli((t * 1000.0).toLong()).atZone(z)
-    return if (d.toLocalDate() == LocalDate.now(z)) clock(t) else "${d.format(FMT_EEE)} ${clock(t)}"
+    val today = LocalDate.now(z)
+    val date = d.toLocalDate()
+    return when {
+        date == today -> clock(t)
+        abs(ChronoUnit.DAYS.between(today, date)) > 6 -> "${d.format(FMT_MMM_D)}, ${clock(t)}"
+        else -> "${d.format(FMT_EEE)} ${clock(t)}"
+    }
+}
+
+/** Primary quota window for the drawer ring: five_hour when present, else the primary pool's first window. */
+fun primaryUsageWindow(u: JSONObject?): JSONObject? {
+    if (u == null) return null
+    u.optJSONObject("windows")?.optJSONObject("five_hour")?.let { return it }
+    val pools = u.optJSONArray("pools")
+    if (pools != null && pools.length() > 0) {
+        var chosen: JSONObject? = null
+        for (i in 0 until pools.length()) {
+            val p = pools.optJSONObject(i) ?: continue
+            if (p.optBoolean("primary")) { chosen = p; break }
+            if (chosen == null) chosen = p
+        }
+        chosen?.optJSONArray("windows")?.optJSONObject(0)?.let { return it }
+    }
+    val win = u.optJSONObject("windows") ?: return null
+    var best: JSONObject? = null
+    for (k in win.keys()) {
+        val w = win.optJSONObject(k) ?: continue
+        if (best == null || w.optDouble("utilization", 0.0) > best.optDouble("utilization", 0.0)) best = w
+    }
+    return best
 }
 
 /** "Since HH:MM" today, "Since EEE HH:MM" earlier, or "Since midnight" when unset. */

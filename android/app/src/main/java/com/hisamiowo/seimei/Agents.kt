@@ -46,6 +46,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -157,9 +160,7 @@ fun AgentsTab(vm: Seimei) {
     }
     val archived = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
     if (items.isEmpty() && done.isEmpty() && archived.isEmpty()) {
-        Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("No shikigami or sessions yet", fontWeight = FontWeight.Medium, fontSize = 16.sp)
-        }
+        EmptyState(Icons.agents, "No shikigami or sessions yet", "Ask ${vm.brand} to summon a shikigami or open a terminal session.")
         return
     }
     val groups = listOf(Triple("Needs you", PEACH, ask), Triple("Working", MAUVE, work), Triple("Idle", LocalExtraText3, idle))
@@ -184,7 +185,9 @@ fun AgentsTab(vm: Seimei) {
             }
             if (done.size > shown.size) item("all") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    TextButton({ showAll = true }) { Text("Show all ${done.size}") }
+                    TextButton({ showAll = true }) {
+                        Text("Show all ${done.size}", style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
+                    }
                 }
             }
         }
@@ -258,7 +261,7 @@ fun ArchivedRow(n: Int, sub: String = "$n archived ${if (n == 1) "agent" else "a
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text("Archived", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-            Text(sub, style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3)
+            Text(sub, style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"), color = LocalExtra.current.text3)
         }
         Icon(Icons.chev, null, Modifier.size(20.dp), tint = LocalExtra.current.text3)
     }
@@ -322,7 +325,10 @@ fun segment(i: Int, n: Int, outer: Dp = 20.dp, inner: Dp = 4.dp): Shape =
 @Composable
 fun reducedMotion(): Boolean {
     val ctx = LocalContext.current
-    return remember { android.provider.Settings.Global.getFloat(ctx.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }
+    val state = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value
+    return remember(state) {
+        android.provider.Settings.Global.getFloat(ctx.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    }
 }
 
 private val SPRING_K = floatArrayOf(0f, .103f, .3f, .506f, .684f, .817f, .907f, .962f, .994f, 1.009f, 1.014f, 1.014f, 1.012f, 1.008f, 1.006f, 1.003f, 1f)
@@ -340,7 +346,7 @@ val SpringEasing = Easing { t ->
 fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, content: @Composable () -> Unit) {
     val shapeName = remember(name) { shapeOf(name) }
     val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
-    if (!working || !started || reducedMotion()) {
+    if (!working || !started || !LocalTabVisible.current || reducedMotion()) {
         Box(Modifier.size(size).clip(shape(shapeName)).background(bg), contentAlignment = Alignment.Center) { content() }
         return
     }
@@ -530,8 +536,10 @@ fun AgentPage(vm: Seimei, pg: Page) {
             dismissButton = { TextButton({ confirmHandoff = false }) { Text("Cancel") } },
         )
     }
+    @OptIn(ExperimentalLayoutApi::class)
+    val imeVisible = WindowInsets.isImeVisible
     Surface(Modifier.fillMaxSize().then(gesture), color = cs.surface) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().imePadding().then(if (!imeVisible) Modifier.navigationBarsPadding() else Modifier)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(start = 4.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(vm::closePage, Modifier.size(48.dp)) {
                     if (thread && vm.unread > 0) {

@@ -19,7 +19,7 @@ fun materialTokens(ctx: Context, cs: ColorScheme, dark: Boolean): Tokens {
     val on = { c: Color -> if (dark) mix(c, Color.White, .46f) else mix(c, Color.Black, .5f) }
     val box = { c: Color -> if (dark) mix(c, cs.surface, .18f) else mix(c, cs.surface, .14f) }
     val m = mapOf(
-        "surface" to cs.surface, "surface-low" to mix(cs.surface, cs.surfaceContainerLowest, .5f), "surface-lowest" to cs.surfaceContainerLowest,
+        "surface" to cs.surface, "surface-low" to cs.surfaceContainerLow, "surface-lowest" to cs.surfaceContainerLowest,
         "container" to cs.surfaceContainer, "container-high" to cs.surfaceContainerHigh, "container-highest" to cs.surfaceContainerHighest,
         "primary" to cs.primary, "on-primary" to cs.onPrimary, "primary-container" to cs.primaryContainer,
         "on-primary-container" to cs.onPrimaryContainer, "inverse-primary" to cs.inversePrimary, "tint" to mix(cs.primary, cs.surface, .07f),
@@ -28,7 +28,7 @@ fun materialTokens(ctx: Context, cs: ColorScheme, dark: Boolean): Tokens {
         "warn-container" to box(warn), "on-warn-container" to on(warn), "ok-container" to box(ok), "on-ok-container" to on(ok),
         "error-container" to cs.errorContainer, "on-error-container" to cs.onErrorContainer,
         "on-warn" to if (dark) mix(warn, Color.Black, .22f) else Color.White,
-        "on-error" to cs.onError,
+        "on-error" to cs.onError, "on-ok" to onTone(ok),
     )
     val t = side.getJSONArray("tints")
     return Tokens(m, List(t.length()) { hex(t.getString(it)) })
@@ -107,9 +107,10 @@ fun schemeOf(t: Tokens, dark: Boolean): ColorScheme {
         primary = t.primary, onPrimary = t.onPrimary, primaryContainer = t.primaryContainer, onPrimaryContainer = t.onPrimaryContainer,
         inversePrimary = t.inversePrimary,
         secondary = secondary, onSecondary = onTone(secondary), secondaryContainer = t.tonal, onSecondaryContainer = t.onTonal,
-        tertiary = t.warn, onTertiary = t.onWarn,
+        tertiary = t.warn, onTertiary = t.onWarn, tertiaryContainer = t.warnContainer, onTertiaryContainer = t.onWarnContainer,
         background = t.surface, onBackground = t.text, surface = t.surface, onSurface = t.text, onSurfaceVariant = t.text2,
-        surfaceVariant = t.containerHigh,
+        surfaceVariant = t.containerHigh, surfaceTint = t.primary,
+        surfaceDim = t.surfaceLowest, surfaceBright = t.containerHighest, scrim = Color.Black,
         surfaceContainerLowest = t.surfaceLowest, surfaceContainerLow = t.surfaceLow, surfaceContainer = t.container,
         surfaceContainerHigh = t.containerHigh, surfaceContainerHighest = t.containerHighest,
         inverseSurface = t.text, inverseOnSurface = t.surface,
