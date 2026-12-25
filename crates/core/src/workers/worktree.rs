@@ -2,6 +2,7 @@
 //! The branch always stays, so removing a worktree never loses a commit.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,8 +19,12 @@ pub struct Worktree {
 
 /// git in `dir`: its trimmed stdout, or its stderr as the error.
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = tokio::process::Command::new("git").arg("-C").arg(dir).args(args).output().await;
-    let out = out.map_err(|e| format!("could not run git: {e}"))?;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args(args).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| format!("git {} timed out", args.first().copied().unwrap_or("")))?
+        .map_err(|e| format!("could not run git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {

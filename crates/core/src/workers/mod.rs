@@ -486,7 +486,10 @@ pub struct Worker {
     /// Its own tool calls (not its subagents'): every style::EVERY of them hears the user's style again.
     calls: AtomicU64,
     /// Set when `message_peer` succeeds in the running turn so turn-end suppresses the normal dispatcher wakeup.
-    peer_handed_off: AtomicBool,
+    /// Monotonic generation incremented on each incoming `Session::send`; pairs with `handoff_gen`.
+    send_gen: AtomicU64,
+    /// Set to `send_gen` when this turn handed off via `message_peer`; suppresses `worker/done` only if no newer send arrived.
+    handoff_gen: AtomicU64,
     /// Set when a retroactive peer link adds `message_peer` so the next idle turn reconnects for a fresh `tools/list`.
     tools_stale: AtomicBool,
     /// Serializes worktree removal against concurrent follow-up sends.
@@ -505,10 +508,29 @@ impl Worker {
             asked,
             cards: Mutex::new(BTreeMap::new()),
             calls,
-            peer_handed_off: AtomicBool::new(false),
+            send_gen: AtomicU64::new(1),
+            handoff_gen: AtomicU64::new(0),
             tools_stale: AtomicBool::new(false),
             worktree_lock: tokio::sync::RwLock::new(()),
         })
+    }
+
+    fn mark_handed_off(&self, turn_gen: u64) {
+        if self.send_gen.load(Ordering::SeqCst) == turn_gen {
+            self.handoff_gen.store(turn_gen, Ordering::SeqCst);
+        }
+    }
+
+    fn is_handed_off(&self) -> bool {
+        self.handoff_gen.load(Ordering::SeqCst) == self.send_gen.load(Ordering::SeqCst)
+    }
+
+    fn take_handed_off(&self) -> bool {
+        self.handoff_gen.swap(0, Ordering::SeqCst) == self.send_gen.load(Ordering::SeqCst)
+    }
+
+    fn clear_handed_off(&self) {
+        self.handoff_gen.store(0, Ordering::SeqCst);
     }
 
     fn pool(&self) -> Arc<Pool> {
@@ -855,6 +877,19 @@ impl Worker {
         files: Vec<Value>,
         extra: Map<String, Value>,
     ) -> Result<(), String> {
+        let wt = self.worktree_lock.read().await;
+        self.send_locked(text, shown, files, extra, &wt).await
+    }
+
+    /// Sends while the caller already holds `self.worktree_lock.read()`.
+    async fn send_locked(
+        self: &Arc<Self>,
+        text: &str,
+        shown: Option<&str>,
+        files: Vec<Value>,
+        extra: Map<String, Value>,
+        _wt: &tokio::sync::RwLockReadGuard<'_, ()>,
+    ) -> Result<(), String> {
         if self.state() == "released" {
             return Err(format!(
                 "{} is now your own session. Message it there, or tap Hand off to return it.",
@@ -864,7 +899,6 @@ impl Worker {
         if self.open_on_server().await {
             return Err(format!("{} is open on the server; message it there, or close that window first", self.name()));
         }
-        let _wt = self.worktree_lock.read().await;
         self.log.set_cache(crate::events::CACHE);
         let (done, rx) = oneshot::channel();
         self.cmd(Cmd::Send { text: text.into(), shown: shown.map(String::from), files, extra, done });
@@ -1256,56 +1290,26 @@ impl Worker {
         let pool = self.pool();
         let sender_name = self.name();
         let (target_name_before, target_id_before) = (target.name(), target.id.clone());
-        // Reserve the pair hop under peer_lock so concurrent calls cannot bypass max_peer_turns.
-        let (hop, cap) = {
-            let _guard = pool.peer_lock.lock().unwrap();
-            let a_rec = self.rec();
-            let b_rec = target.rec();
-            if pool.archive.worker(&b_rec) {
-                return text(&format!("{target_name_before} is archived and cannot receive peer messages."), true);
-            }
-            let sym = a_rec.can_message.iter().any(|id| id == &target_id_before)
-                && b_rec.can_message.iter().any(|id| id == &self.id);
-            if !sym && shared_channel(&a_rec, &b_rec).is_none() {
-                return text(&format!("not allowed to message {target_name_before} (link is not symmetric)."), true);
-            }
-            let cap = peer_cap(&a_rec, &b_rec);
-            let sent_ab = a_rec.peer_turns.get(&target_id_before).copied().unwrap_or(0);
-            let sent_ba = b_rec.peer_turns.get(&self.id).copied().unwrap_or(0);
-            let used = sent_ab.saturating_add(sent_ba);
-            if used >= cap {
-                let notice = format!(
-                    "hit max_peer_turns ({used}/{cap}) messaging {target_name_before} ({target_id_before}) - escalating to seimei"
-                );
-                self.add(json!({"type": "system", "level": "warn", "text": notice}));
-                pool.events.add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
-                let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
-                // Always wake the dispatcher on circuit-breaker escalation, even for quiet workers.
-                pool.notify(&wake_line, true, Some(&format!("peer_cap:{}:{}", self.id, target_id_before)));
-                return text(
-                    &format!(
-                        "Peer turn limit reached ({used}/{cap} with {target_name_before}); escalated to seimei. End your turn now."
-                    ),
-                    true,
-                );
-            }
-            self.edit(|r| {
-                let count = r.peer_turns.entry(target_id_before.clone()).or_insert(0);
-                *count = count.saturating_add(1);
-            });
-            (used + 1, cap)
-        };
-        let header = format!(
-            "[peer {sender_name} ({}), hop {hop}/{cap} - reply with mcp__shikigami__message_peer or end your turn to report to seimei]",
-            self.id
-        );
-        let body = format!("{header}\n\n{msg_text}");
+        let turn_gen = self.send_gen.load(Ordering::SeqCst);
         let delivered = if rotate {
-            // Peer rotate replaces an ended/asking peer 1-for-1; bypass MAX_RUNNING since workers cannot pass confirmed=true.
-            pool.rotate(&target, body, None, usize::MAX, true)
-                .await
-                .map(|fresh| (fresh.name(), fresh.id.clone()))
+            // Peer rotate reserves the hop under target.worktree_lock.write() + peer_lock so concurrent rotates cannot leak hops.
+            match pool.rotate_from_peer(&target, self, &msg_text).await {
+                Ok((fresh, hop, cap)) => Ok((fresh.name(), fresh.id.clone(), hop, cap)),
+                Err(PeerRotateErr::Escalated(msg)) => return text(&msg, true),
+                Err(PeerRotateErr::Failed(e)) => Err(e),
+            }
         } else {
+            // Hold target.worktree_lock.read() across archive/symmetry checks and send so rotate cannot archive target mid-flight.
+            let target_wt = target.worktree_lock.read().await;
+            let (hop, cap) = match self.reserve_peer_hop(&pool, &target) {
+                Ok(v) => v,
+                Err(msg) => return text(&msg, true),
+            };
+            let header = format!(
+                "[peer {sender_name} ({}), hop {hop}/{cap} - reply with mcp__shikigami__message_peer or end your turn to report to seimei]",
+                self.id
+            );
+            let body = format!("{header}\n\n{msg_text}");
             let asked = target.state() == "asking";
             let shown = format!("[from peer {sender_name} ({}), hop {hop}/{cap}]\n{msg_text}", self.id);
             let mut extra = Map::new();
@@ -1316,7 +1320,7 @@ impl Worker {
             if let Some(ch) = &via_channel {
                 extra.insert("channel".into(), json!(ch));
             }
-            target.send_with(&body, Some(&shown), vec![], extra).await.map(|()| {
+            let res = target.send_locked(&body, Some(&shown), vec![], extra, &target_wt).await.map(|()| {
                 if asked {
                     pool.events.add(json!({
                         "type": "worker",
@@ -1326,12 +1330,21 @@ impl Worker {
                         "by": sender_name,
                     }));
                 }
-                (target.name(), target.id.clone())
-            })
+                (target.name(), target.id.clone(), hop, cap)
+            });
+            drop(target_wt);
+            if res.is_err() {
+                {
+                    let _guard = pool.peer_lock.lock().unwrap();
+                    self.edit(|r| dec_peer_turn(&mut r.peer_turns, &target_id_before));
+                }
+                pool.changed_workers();
+            }
+            res
         };
         match delivered {
-            Ok((target_name, target_id)) => {
-                self.peer_handed_off.store(true, Ordering::SeqCst);
+            Ok((target_name, target_id, hop, cap)) => {
+                self.mark_handed_off(turn_gen);
                 let suffix = if rotate { " (rotated)" } else { "" };
                 let mut ev = json!({
                     "type": "peer_message",
@@ -1364,14 +1377,7 @@ impl Worker {
                     false,
                 )
             }
-            Err(e) => {
-                {
-                    let _guard = pool.peer_lock.lock().unwrap();
-                    self.edit(|r| dec_peer_turn(&mut r.peer_turns, &target_id_before));
-                }
-                pool.changed_workers();
-                text(&format!("Could not message peer {target_name_before}: {e}"), true)
-            }
+            Err(e) => text(&format!("Could not message peer {target_name_before}: {e}"), true),
         }
     }
 
@@ -1383,6 +1389,7 @@ impl Worker {
 
     async fn broadcast_channel_inner(self: &Arc<Self>, raw_channel: &str, msg_text: &str) -> Value {
         let text = crate::tools::text;
+        let turn_gen = self.send_gen.load(Ordering::SeqCst);
         if self.is_thread() {
             return text("side threads cannot broadcast to channels.", true);
         }
@@ -1522,7 +1529,7 @@ impl Worker {
             let errs: Vec<String> = failed.into_iter().map(|(n, e)| format!("{n}: {e}")).collect();
             return text(&format!("Could not broadcast to #{channel}: {}", errs.join("; ")), true);
         }
-        self.peer_handed_off.store(true, Ordering::SeqCst);
+        self.mark_handed_off(turn_gen);
         let recipient_names: Vec<String> = delivered.iter().map(|(_, n)| n.clone()).collect();
         let recipient_ids: Vec<String> = delivered.iter().map(|(id, _)| id.clone()).collect();
         let ev = json!({
@@ -1559,6 +1566,45 @@ impl Worker {
             ),
             false,
         )
+    }
+
+    /// Validates archive status, symmetric peer link (or shared channel), and max_peer_turns under peer_lock, reserving one hop on success.
+    fn reserve_peer_hop(&self, pool: &Pool, target: &Worker) -> Result<(u32, u32), String> {
+        let sender_name = self.name();
+        let target_name = target.name();
+        let target_id = target.id.clone();
+        let _guard = pool.peer_lock.lock().unwrap();
+        let a_rec = self.rec();
+        let b_rec = target.rec();
+        if pool.archive.worker(&b_rec) {
+            return Err(format!("{target_name} is archived and cannot receive peer messages."));
+        }
+        let sym = a_rec.can_message.iter().any(|id| id == &target_id)
+            && b_rec.can_message.iter().any(|id| id == &self.id);
+        if !sym && shared_channel(&a_rec, &b_rec).is_none() {
+            return Err(format!("not allowed to message {target_name} (link is not symmetric)."));
+        }
+        let cap = peer_cap(&a_rec, &b_rec);
+        let sent_ab = a_rec.peer_turns.get(&target_id).copied().unwrap_or(0);
+        let sent_ba = b_rec.peer_turns.get(&self.id).copied().unwrap_or(0);
+        let used = sent_ab.saturating_add(sent_ba);
+        if used >= cap {
+            let notice =
+                format!("hit max_peer_turns ({used}/{cap}) messaging {target_name} ({target_id}) - escalating to seimei");
+            self.add(json!({"type": "system", "level": "warn", "text": notice}));
+            pool.events.add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
+            let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
+            // Always wake the dispatcher on circuit-breaker escalation, even for quiet workers.
+            pool.notify(&wake_line, true, Some(&format!("peer_cap:{}:{}", self.id, target_id)));
+            return Err(format!(
+                "Peer turn limit reached ({used}/{cap} with {target_name}); escalated to seimei. End your turn now."
+            ));
+        }
+        self.edit(|r| {
+            let count = r.peer_turns.entry(target_id).or_insert(0);
+            *count = count.saturating_add(1);
+        });
+        Ok((used + 1, cap))
     }
 
     /// Its own tools: ask, board, show_image, send_file, show_artifact, after_reboot.
@@ -2092,8 +2138,9 @@ impl Session {
             self.close().await;
         }
         self.write_prompt(&styled).await?;
-        // Always clear peer_handed_off on every incoming message so a mid-turn reply cannot suppress the final report.
-        self.w.peer_handed_off.store(false, Ordering::SeqCst);
+        // Advance send_gen on every incoming message so an in-flight message_peer from the prior turn cannot suppress this report.
+        self.w.send_gen.fetch_add(1, Ordering::SeqCst);
+        self.w.clear_handed_off();
         self.stopping = false;
         self.stop_due = None;
         self.grace = None;
@@ -2516,7 +2563,9 @@ impl Session {
                 self.last_compact_ctx = Some(used_after);
             }
             let mut started_followup = false;
-            while let Some(d) = self.deferred_sends.pop_front() {
+            // Drain into a local queue first so a reconnect inside self.send() does not abort subsequent deferred sends.
+            let mut queued = std::mem::take(&mut self.deferred_sends);
+            while let Some(d) = queued.pop_front() {
                 let res = self.send(&d.text, d.shown, d.files, d.extra).await;
                 if res.is_ok() {
                     started_followup = true;
@@ -2562,7 +2611,7 @@ impl Session {
             return;
         }
         if end.continuing {
-            self.w.peer_handed_off.store(false, Ordering::SeqCst);
+            self.w.clear_handed_off();
             self.last_text.clear();
             self.message.clear();
             self.turn_text = false;
@@ -2591,21 +2640,21 @@ impl Session {
         }
         let text = if said.is_empty() { self.last_text.trim().to_string() } else { said };
         let state = self.w.state();
-        let handed_off = self.w.peer_handed_off.load(Ordering::SeqCst);
+        let handed_off = self.w.is_handed_off();
         if (state == "asking" && !stopped) || (trivial && matches!(state.as_str(), "done" | "failed" | "stopped")) {
-            self.w.peer_handed_off.store(false, Ordering::SeqCst);
+            self.w.clear_handed_off();
         } else if stopped {
-            self.w.peer_handed_off.store(false, Ordering::SeqCst);
+            self.w.clear_handed_off();
             self.stopped();
         } else if !self.tasks.is_empty() && end.error.is_none() {
-            // Background subagents report back with a new turn; keep peer_handed_off until the turn finalizes.
+            // Background subagents report back with a new turn; keep handoff_gen until the turn finalizes.
             let n = self.tasks.len();
             let doing = format!("Waiting for {n} subagent{}", if n > 1 { "s" } else { "" });
             self.w.set("running", |r| r.doing = json!({"text": doing}));
             self.turn = false;
             return;
         } else if !self.shells.is_empty() && end.error.is_none() {
-            // Its background commands still run: keep peer_handed_off until the turn finalizes.
+            // Its background commands still run: keep handoff_gen until the turn finalizes.
             let n = self.shells.len();
             let doing = format!("Waiting for {n} background command{}", if n > 1 { "s" } else { "" });
             self.w.set("running", |r| r.doing = json!({"text": doing}));
@@ -2613,7 +2662,7 @@ impl Session {
             self.turn = false;
             return;
         } else if let Some(reason) = end.error {
-            self.w.peer_handed_off.store(false, Ordering::SeqCst);
+            self.w.clear_handed_off();
             if end.result.is_none() {
                 let why = crate::harness::acp::stop_reason(&reason)
                     .map(String::from)
@@ -2632,7 +2681,7 @@ impl Session {
             self.turn = false;
             return;
         } else {
-            let handed_off = self.w.peer_handed_off.swap(false, Ordering::SeqCst);
+            let handed_off = self.w.take_handed_off();
             self.done(&text, handed_off);
         }
         if !self.maybe_cap_compact(&r.context_cap, stopped).await {
@@ -2695,7 +2744,7 @@ impl Session {
         }
         if self.w.state() == "running" && self.tasks.is_empty() {
             let text = self.last_text.trim().to_string();
-            let handed_off = self.w.peer_handed_off.swap(false, Ordering::SeqCst);
+            let handed_off = self.w.take_handed_off();
             self.done(&text, handed_off);
             self.go_idle();
         }
@@ -2855,6 +2904,12 @@ impl Handler for Side {
             .await
         })
     }
+}
+
+/// Error returned by `Pool::rotate_from_peer`, distinguishing circuit-breaker escalation from launch failure.
+enum PeerRotateErr {
+    Escalated(String),
+    Failed(String),
 }
 
 /// What summon gets: every pick, made for this task.
@@ -3759,6 +3814,82 @@ impl Pool {
         check_state(&prev.state())?;
         check_archived()?;
         let _wt_lock = prev.worktree_lock.write().await;
+        self.rotate_locked(prev, task, tid.as_deref(), max_running, confirmed, "seimei", &_wt_lock).await
+    }
+
+    /// Rotates `prev` on behalf of `sender` (`message_peer(..., rotate=true)`), reserving the hop under `prev.worktree_lock`.
+    async fn rotate_from_peer(
+        &self,
+        prev: &Arc<Worker>,
+        sender: &Worker,
+        msg_text: &str,
+    ) -> Result<(Arc<Worker>, u32, u32), PeerRotateErr> {
+        let check_state = |st: &str| {
+            if st == "running" || st == "starting" {
+                Err(format!(
+                    "{} is still {st}; wait for its turn to end (or stop it) before rotating",
+                    prev.name()
+                ))
+            } else if st == "released" {
+                Err(format!("{} is your own session; hand it back before rotating", prev.name()))
+            } else {
+                Ok(())
+            }
+        };
+        check_state(&prev.state()).map_err(PeerRotateErr::Failed)?;
+        let wt_lock = prev.worktree_lock.write().await;
+        check_state(&prev.state()).map_err(PeerRotateErr::Failed)?;
+        let (hop, cap) = sender.reserve_peer_hop(self, prev).map_err(PeerRotateErr::Escalated)?;
+        let sender_name = sender.name();
+        let header = format!(
+            "[peer {sender_name} ({}), hop {hop}/{cap} - reply with mcp__shikigami__message_peer or end your turn to report to seimei]",
+            sender.id
+        );
+        let body = format!("{header}\n\n{msg_text}");
+        // Peer rotate replaces an ended/asking peer 1-for-1; bypass MAX_RUNNING since workers cannot pass confirmed=true.
+        match self.rotate_locked(prev, body, None, usize::MAX, true, &sender_name, &wt_lock).await {
+            Ok(fresh) => Ok((fresh, hop, cap)),
+            Err(e) => {
+                {
+                    let _guard = self.peer_lock.lock().unwrap();
+                    sender.edit(|r| dec_peer_turn(&mut r.peer_turns, &prev.id));
+                }
+                self.changed_workers();
+                Err(PeerRotateErr::Failed(e))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rotate_locked(
+        &self,
+        prev: &Arc<Worker>,
+        task: String,
+        tid: Option<&str>,
+        max_running: usize,
+        confirmed: bool,
+        settled_by: &str,
+        _wt_lock: &tokio::sync::RwLockWriteGuard<'_, ()>,
+    ) -> Result<Arc<Worker>, String> {
+        let check_state = |st: &str| {
+            if st == "running" || st == "starting" {
+                Err(format!(
+                    "{} is still {st}; wait for its turn to end (or stop it) before rotating",
+                    prev.name()
+                ))
+            } else if st == "released" {
+                Err(format!("{} is your own session; hand it back before rotating", prev.name()))
+            } else {
+                Ok(())
+            }
+        };
+        let check_archived = || {
+            if self.archive.worker(&prev.rec()) {
+                Err(format!("{} is archived", prev.name()))
+            } else {
+                Ok(())
+            }
+        };
         let state = prev.state();
         check_state(&state)?;
         check_archived()?;
@@ -3769,7 +3900,7 @@ impl Pool {
                 "event": "settled",
                 "worker": prev.id,
                 "name": prev.name(),
-                "by": "seimei",
+                "by": settled_by,
             }));
         }
         let running = self.running();
@@ -3780,7 +3911,10 @@ impl Pool {
             ));
         }
         prev.close().await;
-        let rec = prev.rec();
+        let rec = {
+            let _guard = self.peer_lock.lock().unwrap();
+            prev.rec()
+        };
         let active_wt = rec.worktree.clone().filter(|t| !t.removed);
         let link = tid
             .map(|t| t.trim().to_string())
@@ -3823,11 +3957,28 @@ impl Pool {
         let fresh = self.summon_inner(s, active_wt.clone(), inherited).await?;
         let cleared_peers = {
             let _guard = self.peer_lock.lock().unwrap();
-            let pr = prev.rec();
-            let had_comms = !pr.can_message.is_empty()
-                || !pr.peer_turns.is_empty()
-                || !pr.channels.is_empty()
-                || !pr.channel_turns.is_empty();
+            let prev_rec = prev.rec();
+            let had_comms = !prev_rec.can_message.is_empty()
+                || !prev_rec.peer_turns.is_empty()
+                || !prev_rec.channels.is_empty()
+                || !prev_rec.channel_turns.is_empty();
+            // Rewire any peer linked to `prev` while `summon_inner` was running so no asymmetric link remains.
+            for peer_id in &prev_rec.can_message {
+                if peer_id == &fresh.id {
+                    continue;
+                }
+                if let Some(peer) = self.get(peer_id) {
+                    peer.edit(|r| {
+                        rewire_peer_list(&mut r.can_message, &prev.id, &fresh.id);
+                        rewire_peer_turns(&mut r.peer_turns, &prev.id, &fresh.id);
+                    });
+                }
+                fresh.edit(|r| {
+                    if !r.can_message.contains(peer_id) {
+                        r.can_message.push(peer_id.clone());
+                    }
+                });
+            }
             if had_comms {
                 prev.edit(|r| {
                     r.can_message.clear();
@@ -3838,6 +3989,7 @@ impl Pool {
             }
             had_comms
         };
+        let transferred_wt = active_wt.is_some();
         if let Some(wt) = active_wt {
             // Transfer worktree ownership to `fresh` so `remove_worktree(prev)` can never delete an active checkout.
             prev.edit(|r| {
@@ -3845,7 +3997,7 @@ impl Pool {
                 r.cwd = wt.repo;
             });
         }
-        if cleared_peers {
+        if cleared_peers || transferred_wt {
             self.changed_workers();
         }
         let _ = self.set_archived(prev, true);
@@ -4102,16 +4254,22 @@ impl Pool {
             let _guard = self.peer_lock.lock().unwrap();
             for peer_id in &peer_ids {
                 if let Some(peer) = self.get(peer_id) {
-                    peer.edit(|r| match replacing_peer_id.as_deref() {
-                        Some(old_id) => {
-                            rewire_peer_list(&mut r.can_message, &w.id, old_id);
-                            rewire_peer_turns(&mut r.peer_turns, &w.id, old_id);
+                    let now_empty = peer.edit(|r| {
+                        match replacing_peer_id.as_deref() {
+                            Some(old_id) => {
+                                rewire_peer_list(&mut r.can_message, &w.id, old_id);
+                                rewire_peer_turns(&mut r.peer_turns, &w.id, old_id);
+                            }
+                            None => {
+                                r.can_message.retain(|id| id != &w.id);
+                                r.peer_turns.remove(&w.id);
+                            }
                         }
-                        None => {
-                            r.can_message.retain(|id| id != &w.id);
-                            r.peer_turns.remove(&w.id);
-                        }
+                        r.can_message.is_empty()
                     });
+                    if now_empty && replacing_peer_id.is_none() {
+                        peer.tools_stale.store(false, Ordering::SeqCst);
+                    }
                 }
             }
             if clear_new {
@@ -4124,13 +4282,6 @@ impl Pool {
         if touched_peers {
             self.changed_workers();
         }
-        // Evict idle sessions on retroactively linked peers so their next turn re-fetches tools/list with message_peer.
-        for peer in &newly_linked_peers {
-            self.warm_remove(&peer.id);
-            if !ACTIVE.contains(&peer.state().as_str()) {
-                peer.evict_idle().await;
-            }
-        }
         if !s.ephemeral
             && let Err(e) = self.file(&w, &board_title, s.project.as_deref(), s.link.as_deref())
         {
@@ -4142,17 +4293,36 @@ impl Pool {
             }
             return undo(e).await;
         }
+        // Evict idle sessions on retroactively linked peers after filing succeeds so their next turn fetches message_peer.
+        for peer in &newly_linked_peers {
+            self.warm_remove(&peer.id);
+            if !ACTIVE.contains(&peer.state().as_str()) {
+                peer.evict_idle().await;
+            }
+        }
         self.summoned(&w, &task_prompt);
         if let Err(e) = w.send(&task_prompt, None, vec![]).await {
             rollback_peers(true);
             if touched_peers {
                 self.changed_workers();
             }
+            // Remove a newly created worktree when initial launch fails so retries on the same branch are not blocked.
+            if created_new_wt
+                && let Some(wt) = &tree
+            {
+                w.close().await;
+                let _ = worktree::remove(wt, true).await;
+            }
             // Its card is in the chat already: it shows as failed, not as starting for good.
             self.plugins.forget(&w.name(), Some(&w.id));
             w.set("failed", |r| {
                 r.summary = first_line(&e, 160);
-                if !created_new_wt {
+                if created_new_wt
+                    && let Some(wt) = &tree
+                {
+                    r.worktree = Some(Worktree { removed: true, ..wt.clone() });
+                    r.cwd = wt.repo.clone();
+                } else if !created_new_wt {
                     r.worktree = None;
                 }
             });
@@ -5334,7 +5504,7 @@ mod tests {
         let tripped = wa.call_async("message_peer", &json!({"worker": "gate", "text": "round 3"})).await;
         assert_eq!(tripped["isError"], true);
         assert!(tripped["content"][0]["text"].as_str().unwrap().contains("limit reached (2/2"), "{tripped}");
-        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+        assert!(!wa.is_handed_off());
         let outs = flushed(&pool.batch.lock().unwrap());
         assert!(
             outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_peer_turns"))),
@@ -5417,9 +5587,10 @@ mod tests {
         let outs = flushed(&pool.batch.lock().unwrap());
         assert!(outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("finished: all done"))), "{outs:?}");
 
-        // Silent peer handoff bypasses TRIVIAL_GRACE and clears peer_handed_off only on finalization.
+        // Silent peer handoff bypasses TRIVIAL_GRACE and clears handoff_gen only on finalization.
         wa.set("running", |_| {});
-        wa.peer_handed_off.store(true, Ordering::SeqCst);
+        let g = wa.send_gen.load(Ordering::SeqCst);
+        wa.mark_handed_off(g);
         let mut sess = Session::new(wa.clone());
         sess.turn = true;
         sess.turn_text = false;
@@ -5427,25 +5598,34 @@ mod tests {
         sess.finish(TurnEnd { result: Some("".into()), error: None, continuing: false, dropped: 0 }).await;
         assert_eq!(wa.state(), "done");
         assert!(sess.grace.is_none(), "silent handoff must bypass TRIVIAL_GRACE");
-        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+        assert!(!wa.is_handed_off());
         let outs = flushed(&pool.batch.lock().unwrap());
         assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "silent handoff must stay quiet: {outs:?}");
 
-        // end.continuing clears stale peer_handed_off so a following turn reports normally.
+        // A stale in-flight message_peer completing after a newer send_gen cannot suppress the new turn's final report.
         wa.set("running", |_| {});
-        wa.peer_handed_off.store(true, Ordering::SeqCst);
-        sess.finish(TurnEnd { result: None, error: None, continuing: true, dropped: 0 }).await;
-        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+        let old_gen = wa.send_gen.load(Ordering::SeqCst);
+        wa.send_gen.fetch_add(1, Ordering::SeqCst);
+        wa.mark_handed_off(old_gen);
+        assert!(!wa.is_handed_off(), "stale handoff_gen must not suppress a newer turn");
 
-        // Tasks/shells early return preserves peer_handed_off until the turn finalizes.
+        // end.continuing clears stale handoff_gen so a following turn reports normally.
         wa.set("running", |_| {});
-        wa.peer_handed_off.store(true, Ordering::SeqCst);
+        let g = wa.send_gen.load(Ordering::SeqCst);
+        wa.mark_handed_off(g);
+        sess.finish(TurnEnd { result: None, error: None, continuing: true, dropped: 0 }).await;
+        assert!(!wa.is_handed_off());
+
+        // Tasks/shells early return preserves handoff_gen until the turn finalizes.
+        wa.set("running", |_| {});
+        let g = wa.send_gen.load(Ordering::SeqCst);
+        wa.mark_handed_off(g);
         sess.tasks.insert("t1".into(), "bg".into());
         sess.finish(TurnEnd { result: Some("".into()), error: None, continuing: false, dropped: 0 }).await;
-        assert!(wa.peer_handed_off.load(Ordering::SeqCst), "subagent wait must preserve peer_handed_off");
+        assert!(wa.is_handed_off(), "subagent wait must preserve handoff_gen");
         sess.tasks.clear();
         sess.finish(TurnEnd { result: Some("done".into()), error: None, continuing: false, dropped: 0 }).await;
-        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+        assert!(!wa.is_handed_off());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5639,7 +5819,7 @@ mod tests {
         let capped = wc.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "over budget"})).await;
         assert_eq!(capped["isError"], true);
         assert!(capped["content"][0]["text"].as_str().unwrap().contains("limit reached (3/3)"), "{capped}");
-        assert!(!wc.peer_handed_off.load(Ordering::SeqCst));
+        assert!(!wc.is_handed_off());
         let outs = flushed(&pool.batch.lock().unwrap());
         assert!(
             outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_channel_messages"))),
@@ -5805,6 +5985,85 @@ mod tests {
                 "env --account auto --json",
             ]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_summon_removes_newly_created_worktree_and_allows_retry() {
+        let dir = std::env::temp_dir().join(format!("seimei-wt-fail-{}", uuid4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: String::new(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "broken".into(),
+            Agent {
+                command: "/nonexistent/seimei-missing-agent-bin".into(),
+                args: vec![],
+                env: vec![],
+                protocol: "acp".into(),
+                model: None,
+                models: vec![],
+                account_command: None,
+            },
+        );
+        let _ = pool.agents.set(agents);
+
+        let mk = |name: &str| Summon {
+            name: name.into(),
+            task: "do work".into(),
+            cwd: repo.display().to_string(),
+            model: "m1".into(),
+            effort: None,
+            context: "256k".into(),
+            subagents: String::new(),
+            project: None,
+            link: None,
+            tools: vec![],
+            mode: None,
+            harness: Some("acp:broken".into()),
+            account: None,
+            worktree: Some("feat-retry".into()),
+            quiet: false,
+            ephemeral: true,
+            timeout_mins: None,
+            handoff_from: None,
+            role: None,
+            can_message: vec![],
+            max_peer_turns: None,
+            channels: vec![],
+            max_channel_messages: None,
+        };
+
+        assert!(pool.summon(mk("w1")).await.is_err());
+        let failed = pool.find("w1").expect("failed worker record");
+        let wt = failed.rec().worktree.expect("worktree recorded");
+        assert!(wt.removed, "failed summon must mark newly created worktree as removed");
+        assert!(!Path::new(&wt.path).exists(), "worktree dir must be removed on disk: {}", wt.path);
+        assert_eq!(failed.rec().cwd, repo.display().to_string());
+
+        // Retrying the same branch must not fail with 'already used by worktree'.
+        let err = pool.summon(mk("w2")).await.err().unwrap();
+        assert!(!err.contains("already used by worktree"), "branch lock leaked: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
