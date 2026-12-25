@@ -410,6 +410,7 @@ fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false,
         is Item.Trig -> TrigRow(item)
         is Item.Note -> NotePill(item.text + if (item.n > 1) "  ×${item.n}" else "", item.level)
         is Item.Activity -> ActivityChip(item, live)
+        is Item.Hop -> HopCard(item)
         is Item.Worker -> WorkerCard(item, vm)
         is Item.Approval -> item.secret.let { s -> if (s != null) SecretCard(item, s, vm) else ApprovalCard(item, vm) }
         is Item.Sent -> Column(Modifier.fillMaxWidth()) {
@@ -1201,6 +1202,92 @@ fun modelLine(w: Item.Worker) = listOf(w.model.replaceFirstChar { it.uppercase()
 
 /** The first sentence of a failure, without its period. */
 fun firstSentence(t: String) = t.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim().split(SENTENCE_SPLIT_RE).first().removeSuffix(".")
+
+@Composable
+fun HopCard(h: Item.Hop) {
+    val cs = MaterialTheme.colorScheme
+    val x = LocalExtra.current
+    var open by rememberSaveable(h.key) { mutableStateOf(false) }
+    val sizeSpec = if (reducedMotion()) snap<IntSize>() else ExpressiveMotion.fastSpatial()
+    val preview = remember(h.text) { h.text.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim() }
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(if (open) 20.dp else 24.dp)).background(cs.surfaceContainer)
+            .animateContentSize(sizeSpec),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { open = !open }.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(28.dp).clip(CircleShape)
+                    .background(if (h.isChannel) cs.primaryContainer else cs.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    if (h.isChannel) Icons.channel else Icons.peer,
+                    null,
+                    Modifier.size(16.dp),
+                    tint = if (h.isChannel) cs.onPrimaryContainer else cs.primary,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                androidx.compose.ui.text.buildAnnotatedString {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.SemiBold, color = cs.onSurface)); append(h.from); pop()
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = x.text3)); append(" → "); pop()
+                    pushStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.SemiBold, color = if (h.isChannel) cs.primary else cs.onSurface)); append(h.to); pop()
+                },
+                Modifier.weight(1f),
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (h.rotated) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "rotated",
+                    Modifier.clip(CircleShape).background(cs.surfaceContainerHigh).padding(horizontal = 8.dp, vertical = 2.dp),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = x.text2,
+                )
+            }
+            if (h.hop > 0 && h.cap > 0) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "${h.hop}/${h.cap}",
+                    fontSize = 12.sp,
+                    color = x.text3,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Icon(Icons.expand, null, Modifier.size(18.dp).rotate(if (open) 180f else 0f), tint = x.text3)
+        }
+        if (!open && preview.isNotEmpty()) {
+            Text(
+                preview,
+                Modifier.padding(start = 52.dp, end = 14.dp, bottom = 10.dp),
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = x.text3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (open) {
+            Column(Modifier.padding(start = 52.dp, end = 14.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (h.isChannel && h.recipients.isNotEmpty()) {
+                    Text("To: ${h.recipients.joinToString(", ")}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = x.text3)
+                } else if (!h.isChannel && h.channel.isNotEmpty()) {
+                    Text("via #${h.channel}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = x.text3)
+                }
+                if (h.text.isNotEmpty()) Md(h.text, 14, x.text2)
+            }
+        }
+    }
+}
 
 @Composable
 fun WorkerCard(w: Item.Worker, vm: Seimei) {

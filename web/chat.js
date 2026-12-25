@@ -110,6 +110,8 @@ const ICONS = {
   Web: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18',
   Tool: 'M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-2.4z',
   Think: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
+  Peer: 'M5 12h14M13 6l6 6-6 6',
+  Channel: 'M4 9h16M4 15h16M10 3 8 21M16 3l-2 18',
 };
 
 // Map built-in plugin tool prefixes onto mcp__seimei__ for shared phrasing.
@@ -133,6 +135,7 @@ function phrase(name, n) {
   if (name === 'mcp__seimei__screenshot') return n === 1 ? 'took a screenshot' : `took ${n} screenshots`;
   if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
   if (name === 'mcp__shikigami__message_peer') return n === 1 ? 'messaged a peer' : `sent ${n} peer messages`;
+  if (name === 'mcp__shikigami__broadcast_channel') return n === 1 ? 'broadcast to a channel' : `sent ${n} channel broadcasts`;
   if (name === 'mcp__seimei__stop') return 'stopped a shikigami';
   if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
   if (name === 'mcp__seimei__show_image') return n === 1 ? 'showed you an image' : `showed you ${n} images`;
@@ -159,6 +162,7 @@ export function doing(name) {
   if (name === 'WebFetch') return 'opening a page';
   if (/^(Agent|Task)$/.test(name)) return 'running a subagent';
   if (name === 'mcp__shikigami__message_peer') return 'messaging a peer';
+  if (name === 'mcp__shikigami__broadcast_channel') return 'broadcasting to a channel';
   const short = name.startsWith('mcp__') ? name.split('__').pop().replace(/_/g, ' ') : name;
   return `using ${short}`;
 }
@@ -977,8 +981,59 @@ function noteText(ev) {
   return text;
 }
 
+function stripPeerHeader(text) {
+  return String(text || '').replace(/^\[from (?:peer|#)[^\]]*\]\n?/, '');
+}
+
+// Compact expandable pill for a peer-to-peer or shared-channel message hop.
+function hopCard(ev) {
+  const isChan = ev.type === 'channel_message' || (ev.type === 'user' && !!ev.channel);
+  const from = ev.from_name || ev.from_worker || 'peer';
+  const to = isChan ? `#${ev.channel}` : (ev.to_name || ev.to_worker || 'peer');
+  const hop = ev.hop ?? ev.peer_hop ?? 0;
+  const cap = ev.cap ?? ev.peer_cap ?? 0;
+  const rawText = ev.type === 'user' ? stripPeerHeader(ev.text) : (ev.text || '');
+  const node = el('div', `hop ${isChan ? 'channel' : 'peer'}`);
+  const chip = el('button', 'hop-chip sl');
+  chip.type = 'button';
+  chip.setAttribute('aria-expanded', 'false');
+  const ico = el('span', 'hop-ico');
+  ico.append(svg(isChan ? ICONS.Channel : ICONS.Peer, 15));
+  const route = el('span', 'hop-route');
+  route.append(el('b', null, from), el('span', 'hop-arrow', '→'), el('b', 'hop-dst', to));
+  chip.append(ico, route);
+  if (ev.rotated) chip.append(el('span', 'hop-tag', 'rotated'));
+  if (hop > 0 && cap > 0) chip.append(el('span', 'hop-meta', `${hop}/${cap}`));
+  const chev = svg(ICON.down, 16);
+  chev.classList.add('chev');
+  chip.append(chev);
+  node.append(chip);
+  const snippet = firstLine(rawText);
+  if (snippet) node.append(el('div', 'hop-preview', snippet));
+  const body = el('div', 'hop-body');
+  body.hidden = true;
+  if (isChan && Array.isArray(ev.recipients) && ev.recipients.length) {
+    body.append(el('div', 'hop-sub', `To: ${ev.recipients.join(', ')}`));
+  } else if (!isChan && ev.channel) {
+    body.append(el('div', 'hop-sub', `via #${ev.channel}`));
+  }
+  const textEl = el('div', 'hop-text');
+  textEl.innerHTML = md(rawText);
+  body.append(textEl);
+  node.append(body);
+  chip.addEventListener('click', () => {
+    const open = body.hidden;
+    body.hidden = !open;
+    node.classList.toggle('open', open);
+    chip.setAttribute('aria-expanded', String(open));
+  });
+  return node;
+}
+
 function foldLabel(ev) {
   if (ev.type === 'worker') return `${ev.name} ${ENDED[ev.event] || ev.event}`;
+  if (ev.type === 'peer_message') return `${ev.from_name || ev.from_worker} → ${ev.to_name || ev.to_worker}`;
+  if (ev.type === 'channel_message') return `${ev.from_name || ev.from_worker} → #${ev.channel}`;
   if (ev.type === 'system') return noteText(ev).replace(/\.$/, '');
   if (ev.type === 'rate_limit') return limitText(ev);
   // A reply of the user's turn that seimei marked trajectory:.
@@ -1233,6 +1288,10 @@ export class Renderer {
     if (ev.type === 'voice_end' || ev.type === 'voice_summary') return;
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
     if (ev.type === 'voice') ev = { ...ev, type: ev.who === 'user' ? 'user' : 'assistant', voice: true };
+    if (ev.type === 'user' && ev.from_worker) {
+      this.put(hopCard(ev));
+      return;
+    }
     if (ev.type === 'user' || ev.type === 'assistant') {
       if (this.global && ev.text) {
         said.set(ev.id, ev.text);
@@ -1291,6 +1350,7 @@ export class Renderer {
     // What the turn itself shows (lane c: a summoned card, a picture) does not come between.
     if (ev.lane !== 'c') this.between = true;
     if (ev.type === 'system') this.note(ev);
+    else if (ev.type === 'peer_message' || ev.type === 'channel_message') this.put(hopCard(ev));
     else if (ev.type === 'worker') {
       const open = this.asks.get(ev.worker);
       if (open && ev.event !== 'summoned') {

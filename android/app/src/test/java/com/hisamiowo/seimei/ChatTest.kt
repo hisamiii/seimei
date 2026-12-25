@@ -429,6 +429,49 @@ class ChatTest {
         assertEquals("e$u1", tail[2].anchor?.goto)
     }
 
+    @Test fun peerAndChannelHopsRenderAndFold() {
+        val c = Chat(utc)
+        val t = Chat(utc, lane = "t")
+        val peer = ev("peer_message", kv = arrayOf(
+            "lane" to "t", "from_worker" to "wa", "from_name" to "builder",
+            "to_worker" to "wb", "to_name" to "gate", "hop" to 1, "cap" to 6, "rotated" to true,
+            "channel" to "swarm-a", "text" to "ready for review",
+        ))
+        val chan = ev("channel_message", kv = arrayOf(
+            "lane" to "t", "channel" to "swarm-a", "from_worker" to "wa", "from_name" to "builder",
+            "recipients" to org.json.JSONArray(listOf("gate", "scout")), "hop" to 2, "cap" to 20,
+            "text" to "status update",
+        ))
+        t.add(peer)
+        c.fold(peer)
+        t.add(chan)
+        c.fold(chan)
+        val hops = t.items.filterIsInstance<Item.Hop>()
+        assertEquals(2, hops.size)
+        assertEquals("builder", hops[0].from)
+        assertEquals("gate", hops[0].to)
+        assertEquals(false, hops[0].isChannel)
+        assertEquals(true, hops[0].rotated)
+        assertEquals("swarm-a", hops[0].channel)
+        assertEquals("builder", hops[1].from)
+        assertEquals("#swarm-a", hops[1].to)
+        assertEquals(true, hops[1].isChannel)
+        assertEquals(listOf("gate", "scout"), hops[1].recipients)
+        val fold = c.items.filterIsInstance<Item.Fold>().single()
+        assertTrue(fold.text, fold.text.contains("builder → gate"))
+
+        // Worker-local incoming peer/channel user event strips header and renders as Hop.
+        val w = Chat(utc)
+        w.add(ev("user", kv = arrayOf(
+            "from_worker" to "wa", "from_name" to "builder", "channel" to "swarm-a",
+            "peer_hop" to 1, "peer_cap" to 20,
+            "text" to "[from #swarm-a - builder (wa), msg 1/20]\nhello team",
+        )))
+        val whop = w.items.filterIsInstance<Item.Hop>().single()
+        assertEquals("#swarm-a", whop.to)
+        assertEquals("hello team", whop.text)
+    }
+
 }
 
 class MarkdownTest {

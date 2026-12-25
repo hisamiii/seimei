@@ -1131,6 +1131,10 @@ fun Details(vm: Seimei, pg: Page) {
             }
             Fact("Compacts at", r.str("context_cap"))
             Fact("Subagents", r.str("subagents"))
+            val chs = r.optJSONArray("channels").strList()
+            if (chs.isNotEmpty()) Fact("Channels", chs.joinToString(", ") { "#$it" }, mono = true)
+            val peers = r.optJSONArray("can_message").strList()
+            if (peers.isNotEmpty()) Fact("Linked peers", "${peers.size} linked")
             Fact("Context", r.context()?.let { "$it% used" } ?: "")
             if (pg.kind == "worker") Fact("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
             else Fact("Last active", atTime(r.optDouble("active")).let { if (it.startsWith("at ")) "today $it" else it }.cap())

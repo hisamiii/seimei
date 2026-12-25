@@ -996,7 +996,7 @@ function add(events, reset = false) {
   }
   for (const ev of fresh) {
     // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
-    if (ev.type === 'user' && P.pending.length) {
+    if (ev.type === 'user' && !ev.from_worker && P.pending.length) {
       const i = P.pending.findIndex((n) => n.textContent === ev.text);
       P.pending.splice(Math.max(i, 0), 1)[0].remove();
     }
@@ -1221,6 +1221,8 @@ function details() {
   }
   fact('Compacts at', r.context_cap);
   fact('Subagents', r.subagents);
+  fact('Channels', r.channels?.length && r.channels.map((c) => `#${c}`).join(', '), 'mono');
+  fact('Linked peers', r.can_message?.length && `${r.can_message.length} linked`);
   fact('Context', r.context != null && `${r.context}% used`);
   fact(P.kind === 'worker' ? 'Started' : 'Last active', cap(atTime(P.kind === 'worker' ? r.created : r.active).replace(/^at /, 'today at ')));
   // What its run took (crates/core/src/metrics.rs): fetched when the sheet opens, since pricing it takes the server a moment.

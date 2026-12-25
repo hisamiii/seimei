@@ -54,6 +54,13 @@ sealed interface Item {
     /** An interactive HTML or SVG artifact shown as a collapsed preview card. */
     data class Artifact(override val key: String, val artifact: ArtifactRef, val t: Double = 0.0,
         val from: String = "", val worker: String = "") : Item
+    /** A peer-to-peer or shared-channel message hop between shikigami. */
+    data class Hop(
+        override val key: String, val from: String, val to: String, val text: String,
+        val channel: String = "", val isChannel: Boolean = false,
+        val recipients: List<String> = emptyList(), val hop: Int = 0, val cap: Int = 0,
+        val rotated: Boolean = false,
+    ) : Item
 }
 
 /** One choice on a permission card: kind once, rule, dir, mode or deny; a rule option carries its rule and where. */
@@ -259,6 +266,8 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         card?.let { (_, done) -> if (done > 0 && ev.optDouble("t", 0.0) - done <= AFTER_CARD) return }
         val label = when (type) {
             "worker" -> "${ev.str("name")} ${ENDED[ev.str("event")] ?: ev.str("event")}"
+            "peer_message" -> "${ev.str("from_name").ifEmpty { ev.str("from_worker") }} → ${ev.str("to_name").ifEmpty { ev.str("to_worker") }}"
+            "channel_message" -> "${ev.str("from_name").ifEmpty { ev.str("from_worker") }} → #${ev.str("channel")}"
             "system" -> noteText(ev).removeSuffix(".")
             "rate_limit" -> limitText(ev)
             // A reply of the user's turn that seimei marked trajectory:.
@@ -362,6 +371,15 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         if (type == "voice_end" || type == "voice_summary") return
         // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
         if (type == "voice") return add(JSONObject(ev.toString()).put("type", if (ev.str("who") == "user") "user" else "assistant").put("voice", true))
+        if (type == "user" && ev.str("from_worker").isNotEmpty()) {
+            val ch = ev.str("channel")
+            val isChan = ch.isNotEmpty()
+            val from = ev.str("from_name").ifEmpty { ev.str("from_worker") }
+            val body = PEER_HDR_RE.replaceFirst(ev.str("text"), "")
+            put(Item.Hop(key, from, if (isChan) "#$ch" else "peer", body, channel = ch, isChannel = isChan,
+                hop = ev.optInt("peer_hop"), cap = ev.optInt("peer_cap")))
+            return
+        }
         if (type == "user" || type == "assistant") {
             if (id > 0) said[id] = ev.str("text")
             val anchor = when {
@@ -419,6 +437,33 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         if (ev.str("lane") != "c") between = true
         when (type) {
             "system" -> note(noteText(ev), ev.str("level"), t, key)
+            "peer_message" -> put(Item.Hop(
+                key,
+                ev.str("from_name").ifEmpty { ev.str("from_worker") },
+                ev.str("to_name").ifEmpty { ev.str("to_worker") },
+                ev.str("text"),
+                channel = ev.str("channel"),
+                isChannel = false,
+                hop = ev.optInt("hop"),
+                cap = ev.optInt("cap"),
+                rotated = ev.optBoolean("rotated"),
+            ))
+            "channel_message" -> {
+                val ch = ev.str("channel")
+                val arr = ev.optJSONArray("recipients")
+                val recs = if (arr != null) List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() } else emptyList()
+                put(Item.Hop(
+                    key,
+                    ev.str("from_name").ifEmpty { ev.str("from_worker") },
+                    "#$ch",
+                    ev.str("text"),
+                    channel = ch,
+                    isChannel = true,
+                    recipients = recs,
+                    hop = ev.optInt("hop"),
+                    cap = ev.optInt("cap"),
+                ))
+            }
             "worker" -> {
                 val event = ev.str("event")
                 val wid = ev.str("worker")
@@ -467,7 +512,8 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
 
     companion object {
         val WORKER_CARDS = setOf("summoned", "done", "failed", "asking")
-        private val PEER_PREFIX = Regex("^\\[from peer [^\\]]+\\]\\s*\\n?")
+        private val PEER_PREFIX = Regex("^\\[from (?:peer|#)[^\\]]+\\]\\s*\\n?")
+        private val PEER_HDR_RE = Regex("^\\[from (?:peer|#)[^\\]]*\\]\\n?")
     }
 }
 
@@ -533,6 +579,7 @@ private fun phraseOf(name: String, n: Int): String = when {
     name == "mcp__seimei__screenshot" -> if (n == 1) "took a screenshot" else "took $n screenshots"
     name == "mcp__seimei__message" -> if (n == 1) "messaged a shikigami" else "sent $n shikigami messages"
     name == "mcp__shikigami__message_peer" -> if (n == 1) "messaged a peer" else "sent $n peer messages"
+    name == "mcp__shikigami__broadcast_channel" -> if (n == 1) "broadcast to a channel" else "sent $n channel broadcasts"
     name == "mcp__seimei__stop" -> "stopped a shikigami"
     name == "mcp__seimei__archive" -> if (n == 1) "archived a shikigami" else "archived $n shikigami"
     name == "mcp__seimei__show_image" -> if (n == 1) "showed you an image" else "showed you $n images"
@@ -561,6 +608,7 @@ fun doingPhrase(name: String): String = when {
     name == "WebFetch" -> "opening a page"
     name in setOf("Agent", "Task") -> "running a subagent"
     name == "mcp__shikigami__message_peer" -> "messaging a peer"
+    name == "mcp__shikigami__broadcast_channel" -> "broadcasting to a channel"
     else -> "using " + if (name.startsWith("mcp__")) name.split("__").last().replace('_', ' ') else name
 }
 
