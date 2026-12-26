@@ -151,7 +151,7 @@ pub fn terminate_tree_in(
 ) {
     let mut tracked: HashMap<i64, u64> = initial.iter().copied().collect();
     tracked.extend(rescan());
-    for (&pid, _) in tracked.iter() {
+    for &pid in tracked.keys() {
         crate::sys::kill(pid, crate::sys::SIGKILL);
     }
     let deadline = Instant::now() + kill_wait;

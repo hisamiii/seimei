@@ -1010,6 +1010,7 @@ mod tests {
 
         let c1 = Cost::with_cache(&projects, cache_path.clone());
         c1.refresh();
+        #[cfg(unix)]
         let meta1 = std::fs::metadata(&cache_path).unwrap();
         #[cfg(unix)]
         assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
@@ -1030,6 +1031,7 @@ mod tests {
             assert_eq!(files.values().map(|e| e.hourly.len()).sum::<usize>(), 1);
             assert_eq!(files.values().map(|e| e.folded_ids.len()).sum::<usize>(), 2);
         }
+        #[cfg(unix)]
         let meta2 = std::fs::metadata(&cache_path).unwrap();
         #[cfg(unix)]
         assert_eq!(meta1.ino(), meta2.ino());
