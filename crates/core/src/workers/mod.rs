@@ -2609,18 +2609,22 @@ pub struct Adoption {
 
 /// Start a command on its own, outside seimei (it opens wherever seimei's environment points it).
 fn spawn_detached(command: &str) -> Result<Value, String> {
-    use std::os::unix::process::CommandExt;
     let argv = shlex::split(command).filter(|a| !a.is_empty()).ok_or("the terminal command does not parse")?;
     let mut c = std::process::Command::new(&argv[0]);
     c.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     harness::strip_env(&mut c);
-    // SAFETY: setsid only moves the child into a session of its own; it runs between fork and exec.
-    unsafe {
-        c.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid only moves the child into a session of its own; it runs between fork and exec.
+        unsafe {
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
     }
+    crate::sys::detach_command(&mut c);
     let mut child = c.spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
     let pid = child.id();
     // Reaped when it ends, so it never lingers as a zombie.

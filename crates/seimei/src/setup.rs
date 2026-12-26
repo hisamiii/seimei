@@ -4,7 +4,7 @@
 //! Answers come from stdin, one line each; an empty line or the end of input takes the default.
 
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use seimei_core::util::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -355,8 +355,7 @@ fn openrc_service(exe: &Path) {
         std::fs::create_dir_all(dir).unwrap_or_else(|e| fail(&format!("{}: {e}", dir.display())));
     }
     std::fs::write(&script, openrc_text(exe)).unwrap_or_else(|e| fail(&format!("{}: {e}", script.display())));
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .unwrap_or_else(|e| fail(&format!("{}: {e}", script.display())));
+    seimei_core::util::set_mode(&script, 0o755).unwrap_or_else(|e| fail(&format!("{}: {e}", script.display())));
     println!("\nWrote {}.", script.display());
     let how = "rc-update --user add seimei default; rc-service --user seimei start";
     if yes(&format!("Start seimei now and at every login ({how})"), true) {
@@ -459,6 +458,7 @@ fn plugin_on(name: &str) -> Option<toml::Table> {
 
 /// The desktop plugin on GNOME reaches windows through seimei's GNOME Shell extension: written to the extensions folder and added to the enabled ones.
 /// GNOME on Wayland loads a new extension at the next login.
+#[cfg(unix)]
 fn gnome_extension() {
     let Some(own) = plugin_on("desktop") else { return };
     let gnome = match own.get("backend").and_then(|b| b.as_str()) {
@@ -708,6 +708,7 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
 
     let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("this binary: {e}")));
     browser_host(&state, &exe);
+    #[cfg(unix)]
     gnome_extension();
 
     if seimei_core::util::systemd() {

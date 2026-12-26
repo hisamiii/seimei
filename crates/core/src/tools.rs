@@ -1767,6 +1767,7 @@ fn ago(s: f64) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn share_refuses_denied_paths_and_symlinks() {
         let base = std::env::temp_dir().join(format!("seimei-share-deny-{}", crate::util::uuid4()));
@@ -1797,6 +1798,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn share_artifact_validates_and_round_trips_events() {
         let base = std::env::temp_dir().join(format!("seimei-artifact-tool-{}", crate::util::uuid4()));

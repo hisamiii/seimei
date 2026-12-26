@@ -3,7 +3,16 @@
 //! Page text and downloads are untrusted data. Acting in a tab the user opened needs their Approve card once per tab and site, and closing one needs a card each time.
 //! The agent browser (browser: "agent") is a logged-out Firefox of seimei's own in the agent display: every tab there is seimei's, so nothing in it asks.
 
+#[cfg(unix)]
 pub mod host;
+
+/// Native messaging is wired for Unix browsers only; on Windows the host is a stub.
+#[cfg(not(unix))]
+pub mod host {
+    pub fn run() {
+        eprintln!("seimei: browser-host is not supported on Windows yet");
+    }
+}
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};

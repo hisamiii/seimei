@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use crate::local::LocalStream;
 
 /// The protocol version the daemon checks on every request.
 pub const PROTOCOL: i64 = 1;
@@ -32,7 +32,7 @@ impl Refused {
 pub async fn reply(control: &Path, key: &str, short: &str, text: &str) -> io::Result<Result<(), Refused>> {
     let frame = json!({"proto": PROTOCOL, "op": "reply", "short": short, "text": text, "auth": key});
     let talk = async {
-        let mut s = UnixStream::connect(control).await?;
+        let mut s = LocalStream::connect(control).await?;
         s.write_all(format!("{frame}\n").as_bytes()).await?;
         let mut line = String::new();
         BufReader::new(s).read_line(&mut line).await?;
@@ -61,7 +61,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("control.sock");
         let _ = std::fs::remove_file(&sock);
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let listener = crate::local::LocalListener::bind(&sock).unwrap();
         let daemon = tokio::spawn(async move {
             let mut said = vec![];
             for answer in [

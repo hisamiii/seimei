@@ -4,7 +4,6 @@
 //! The key comes from SEIMEI_UPDATE_KEY at build time (contrib/release.sh); a build without one came from source.
 
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -61,7 +60,7 @@ pub fn install(exe: &Path, data: &[u8], version: &str) -> Result<(), String> {
     let (new, old) = (with("new"), with("old"));
     let err = |what: &str, p: &Path, e: std::io::Error| format!("{what} {}: {e}", p.display());
     std::fs::write(&new, data).map_err(|e| err("writing", &new, e))?;
-    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).map_err(|e| err("chmod", &new, e))?;
+    seimei_core::util::set_mode(&new, 0o755).map_err(|e| err("chmod", &new, e))?;
     let out = std::process::Command::new(&new).arg("version").output().map_err(|e| err("running", &new, e));
     let says = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     if says.as_deref() != Ok(&format!("seimei {version}")) {
