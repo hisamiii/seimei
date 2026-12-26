@@ -1,0 +1,7 @@
+// Signing: set DEVELOPMENT_TEAM, and a bundle id of your own, in Local.xcconfig next to this file; git ignores it.
+// Free personal Apple IDs cannot sign push entitlements: set SEIMEI_ENTITLEMENTS = in Local.xcconfig to build without APNs.
+SEIMEI_BUNDLE_ID = com.hisamiowo.seimei
+DEVELOPMENT_TEAM =
+SEIMEI_ENTITLEMENTS = Seimei/Seimei.entitlements
+
+#include? "Local.xcconfig"
