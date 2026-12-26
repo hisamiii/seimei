@@ -1,9 +1,56 @@
 //! Small helpers: JSON state files, time, tokens and encodings.
 
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Mode bits exist on Unix only. On Windows these extension traits are no-ops, so the same
+/// `DirBuilder::new().mode(0o700)` and `OpenOptions::new().mode(0o600)` calls compile on both.
+#[cfg(unix)]
+pub use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+#[cfg(not(unix))]
+mod mode_ext {
+    pub trait OpenOptionsExt {
+        fn mode(&mut self, mode: u32) -> &mut Self;
+    }
+    impl OpenOptionsExt for std::fs::OpenOptions {
+        fn mode(&mut self, _mode: u32) -> &mut Self {
+            self
+        }
+    }
+    pub trait DirBuilderExt {
+        fn mode(&mut self, mode: u32) -> &mut Self;
+    }
+    impl DirBuilderExt for std::fs::DirBuilder {
+        fn mode(&mut self, _mode: u32) -> &mut Self {
+            self
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub use mode_ext::{DirBuilderExt, OpenOptionsExt};
+
+/// Set a path's permission bits; a no-op on Windows, which has no mode bits.
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+#[cfg(not(unix))]
+pub fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Set an open file's permission bits; a no-op on Windows.
+#[cfg(unix)]
+pub fn set_file_mode(f: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    f.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+#[cfg(not(unix))]
+pub fn set_file_mode(_f: &std::fs::File, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -27,6 +74,9 @@ pub fn config_home() -> PathBuf {
 /// Whether systemd runs this machine (else OpenRC or another init): /run/systemd/system, the check sd_booted makes.
 /// SEIMEI_INIT=systemd or =openrc says so instead.
 pub fn systemd() -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     match std::env::var("SEIMEI_INIT").as_deref() {
         Ok("systemd") => true,
         Ok(i) if !i.is_empty() => false,
@@ -37,6 +87,10 @@ pub fn systemd() -> bool {
 /// Command prefix escaping seimei's cgroup so restarts do not kill spawned children.
 /// Under systemd uses a user scope; elsewhere creates a sibling cgroup leaf and falls back to empty when not permitted.
 pub fn detach_argv_with(is_systemd: bool, cgroup_text: &str, cgroup_root: &Path, leaf_name: &str) -> Vec<String> {
+    // No systemd-run or cgroups on Windows: commands run as they are.
+    if cfg!(windows) {
+        return vec![];
+    }
     if is_systemd {
         return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"].map(String::from).to_vec();
     }
@@ -62,10 +116,52 @@ pub fn detach_argv(leaf_name: &str) -> Vec<String> {
     detach_argv_with(systemd(), &text, Path::new("/sys/fs/cgroup"), leaf_name)
 }
 
+/// The user's home folder: HOME, else USERPROFILE on Windows.
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(var) {
         Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(fallback),
+        _ => home().join(fallback),
+    }
+}
+
+/// A file's (device, inode) identity on Unix; (0, 0) on Windows, where a changed file simply re-reads from the start.
+pub fn dev_ino(m: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        (0, 0)
+    }
+}
+
+/// Cache key of a file: (inode, length, mtime seconds, mtime nanoseconds). Windows has no inode;
+/// mtime and length still tell a changed file.
+pub fn file_sig(m: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let (secs, nsec) = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
+        (0, m.len(), secs, nsec)
     }
 }
 
@@ -128,7 +224,7 @@ pub(crate) fn write_json_compact(path: &Path, data: &impl Serialize) -> std::io:
     let tmp = path.with_extension(format!("json.tmp.{}.{n}", std::process::id()));
     let wrote = (|| -> std::io::Result<()> {
         let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        set_file_mode(&f, 0o600)?;
         let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
         serde_json::to_writer(&mut w, data).map_err(std::io::Error::other)?;
         w.flush()?;
@@ -153,7 +249,7 @@ pub fn write_file(path: &Path, buf: &[u8]) -> std::io::Result<()> {
         // A new file only: a link planted at the tmp name is removed, not written through.
         let _ = std::fs::remove_file(&tmp);
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        set_file_mode(&f, 0o600)?;
         f.write_all(buf)?;
         // Data on disk before the rename: after a crash, an unsynced rename can leave the file empty.
         f.sync_all()?;
@@ -290,7 +386,6 @@ pub fn local_time(t: f64, fmt: &str) -> String {
 /// Appends one line to a file, made 0600 when new.
 pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::{IoSlice, Write};
-    use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
     let bytes = line.as_bytes();
     let nl = b"\n";
@@ -440,8 +535,11 @@ mod tests {
         let p = dir.join("x.json");
         write_json(&p, &serde_json::json!({"b": [1, 2], "a": {}})).unwrap();
         assert_eq!(read_json(&p).unwrap(), serde_json::json!({"b": [1, 2], "a": {}}));
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

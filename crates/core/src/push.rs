@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use crate::util::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -989,8 +989,11 @@ mod tests {
         let w = WebPush::new(dir.join("push-vapid.pem"), "http://localhost:8417");
         let k = w.public();
         assert_eq!(b64url_decode(&k).unwrap().len(), 65);
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(dir.join("push-vapid.pem")).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("push-vapid.pem")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(WebPush::new(dir.join("push-vapid.pem"), "x").public(), k);
         assert_eq!(w.contact, "mailto:seimei@localhost");
         // The JWT verifies with the public key: header.claims signed raw r||s.

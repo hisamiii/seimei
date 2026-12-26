@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use crate::util::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -249,7 +249,7 @@ pub fn gif_to_mp4_with(bin: &str, src: &Path, out: &Path, timeout: Duration) -> 
         let tmp = out.with_file_name(format!("{stem}.tmp.{}.{n}.mp4", std::process::id()));
         match run_ffmpeg(bin, src, &tmp, &vf, codec, rem) {
             Ok(()) => {
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                let _ = crate::util::set_mode(&tmp, 0o600);
                 if std::fs::rename(&tmp, out).is_ok() {
                     return Ok(out.to_path_buf());
                 }
@@ -463,7 +463,7 @@ pub(crate) mod tests {
         // Timeout kills a hung encoder promptly.
         let slow_bin = dir.join("slow.sh");
         std::fs::write(&slow_bin, "#!/bin/sh\nsleep 5\n").unwrap();
-        std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::util::set_mode(&slow_bin, 0o700).unwrap();
         let slow_out = dir.join("slow/out.mp4");
         let t0 = Instant::now();
         let err = gif_to_mp4_with(slow_bin.to_str().unwrap(), &src, &slow_out, Duration::from_millis(80)).unwrap_err();

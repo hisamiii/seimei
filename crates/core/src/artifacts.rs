@@ -2,7 +2,7 @@
 //! Untrusted content stored at `<state>/artifacts/<id>.<ext>` (mode 0600) and served only under a strict sandbox CSP.
 
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use crate::util::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::uploads::is_id;
@@ -115,7 +115,6 @@ impl Artifacts {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -132,8 +131,12 @@ mod tests {
         let (path, loaded_kind) = store.load(&id).unwrap();
         assert_eq!(loaded_kind, "html");
         assert_eq!(std::fs::read(&path).unwrap(), b"<h1>Hello</h1>");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(dir.join("artifacts")).unwrap().permissions().mode() & 0o777, 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(dir.join("artifacts")).unwrap().permissions().mode() & 0o777, 0o700);
+        }
 
         // SVG round-trip from file.
         let svg_src = dir.join("diagram.svg");

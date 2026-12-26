@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! tests/cases.json: each scenario's tool calls on one browser, with a fake connector at its link that answers each op with the step's replies (or fails with its fails).
 //! The user decides each card as the step says; the test checks the text, the card and what the connector got.
 

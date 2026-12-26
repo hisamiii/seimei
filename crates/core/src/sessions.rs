@@ -138,7 +138,7 @@ impl Live {
     /// Where SendMessage reaches it, whatever its name.
     pub fn address(&self) -> String {
         let sock = self.rec["messagingSocketPath"].as_str().filter(|p| !p.is_empty()).map(String::from);
-        let uid = unsafe { libc::getuid() };
+        let uid = crate::sys::uid();
         format!("uds:{}", sock.unwrap_or_else(|| format!("/run/user/{uid}/cc-socks/{}.sock", self.pid)))
     }
 }
@@ -345,7 +345,6 @@ pub fn inbox_path(kind: &str, sid: &str) -> PathBuf {
 
 /// Serve a peer messaging socket for every running external session, forwarding frames through its `SessionSource`.
 pub async fn inboxes(pool: Arc<Pool>) {
-    use std::os::unix::fs::PermissionsExt;
     let mut open: HashMap<PathBuf, (Arc<Mutex<Live>>, tokio::task::JoinHandle<()>)> = HashMap::new();
     loop {
         let p = pool.clone();
@@ -377,10 +376,10 @@ pub async fn inboxes(pool: Arc<Pool>) {
             }
             let dir = path.parent().expect("a folder");
             let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            let _ = crate::util::set_mode(dir, 0o700);
             let _ = std::fs::remove_file(&path);
-            let Ok(listener) = tokio::net::UnixListener::bind(&path) else { continue };
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let Ok(listener) = seimei_proto::local::LocalListener::bind(&path) else { continue };
+            let _ = crate::util::set_mode(&path, 0o600);
             let slot = Arc::new(Mutex::new(r));
             let task = tokio::spawn(serve_inbox(listener, slot.clone(), pool.clone()));
             open.insert(path, (slot, task));
@@ -390,7 +389,7 @@ pub async fn inboxes(pool: Arc<Pool>) {
 }
 
 /// One external session's messaging socket: each frame's text is delivered through its provider.
-async fn serve_inbox(listener: tokio::net::UnixListener, slot: Arc<Mutex<Live>>, pool: Arc<Pool>) {
+async fn serve_inbox(listener: seimei_proto::local::LocalListener, slot: Arc<Mutex<Live>>, pool: Arc<Pool>) {
     use tokio::io::AsyncBufReadExt;
     while let Ok((s, _)) = listener.accept().await {
         let mut lines = tokio::io::BufReader::new(s).lines();
@@ -1445,7 +1444,6 @@ pub fn build_terminal_cmd(
 
 /// Spawns `argv` detached in its own session (`setsid`) with harness session env vars stripped, reaping on exit.
 pub fn spawn_detached_argv(argv: &[String], cwd: &str) -> Result<u32, String> {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let Some((prog, args)) = argv.split_first() else {
         return Err("empty command".into());
@@ -1453,13 +1451,18 @@ pub fn spawn_detached_argv(argv: &[String], cwd: &str) -> Result<u32, String> {
     let mut c = Command::new(prog);
     c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     crate::workers::harness::strip_env(&mut c);
-    // SAFETY: setsid only moves the child into a session of its own between fork and exec.
-    unsafe {
-        c.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid only moves the child into a session of its own between fork and exec.
+        unsafe {
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
     }
+    crate::sys::detach_command(&mut c);
     let mut child = c.spawn().map_err(|e| format!("{prog}: {e}"))?;
     let pid = child.id();
     std::thread::spawn(move || {
@@ -1491,15 +1494,20 @@ pub fn terminate_session_pid(pid: i64, force: bool) -> Result<&'static str, Stri
     if !procfs::alive(pid) {
         return Ok("already exited");
     }
-    // SAFETY: kill only sends a POSIX signal to the validated pid.
-    let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok("already exited");
+    #[cfg(unix)]
+    {
+        // SAFETY: kill only sends a POSIX signal to the validated pid.
+        let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok("already exited");
+            }
+            return Err(format!("could not signal pid {pid}: {err}"));
         }
-        return Err(format!("could not signal pid {pid}: {err}"));
     }
+    #[cfg(not(unix))]
+    crate::sys::kill(pid, crate::sys::SIGTERM);
     let steps = if force { 8 } else { 40 };
     for _ in 0..steps {
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1508,7 +1516,7 @@ pub fn terminate_session_pid(pid: i64, force: bool) -> Result<&'static str, Stri
         }
     }
     // SAFETY: kill only sends SIGKILL after SIGTERM grace expired.
-    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    crate::sys::kill(pid, crate::sys::SIGKILL);
     for _ in 0..10 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         if !procfs::alive(pid) {

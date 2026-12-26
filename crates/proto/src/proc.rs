@@ -8,6 +8,14 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use libc::{SIGKILL, SIGTERM};
+/// Windows has no signals: SIGTERM is a no-op (stdin closing is the graceful stop) and SIGKILL ends the tree.
+#[cfg(windows)]
+const SIGTERM: i32 = 15;
+#[cfg(windows)]
+const SIGKILL: i32 = 9;
+
 /// After stdin closes, the process gets this long to finish (Claude Code writes its transcript) before SIGTERM, and again before SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 
@@ -25,9 +33,10 @@ impl Proc {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            // Its own process group: a stop reaches the commands it runs (Bash commands are its children).
-            .process_group(0);
+            .kill_on_drop(true);
+        // Its own process group: a stop reaches the commands it runs (Bash commands are its children).
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
@@ -49,12 +58,12 @@ impl Proc {
         // The child stays in self.child until it is reaped: a close dropped halfway still kills the group on Drop.
         let child = self.child.as_mut()?;
         let mut status = tokio::time::timeout(GRACE, child.wait()).await.ok().and_then(Result::ok);
-        signal(self.pid, libc::SIGTERM);
+        signal(self.pid, SIGTERM);
         if status.is_none() {
             status = tokio::time::timeout(GRACE, child.wait()).await.ok().and_then(Result::ok);
         }
         if status.is_none() {
-            signal(self.pid, libc::SIGKILL);
+            signal(self.pid, SIGKILL);
             status = child.wait().await.ok();
         }
         self.child = None;
@@ -62,6 +71,7 @@ impl Proc {
     }
 }
 
+#[cfg(unix)]
 fn signal(pid: Option<u32>, sig: i32) {
     if let Some(pid) = pid {
         // SAFETY: killpg only sends a signal; the group is the child's own (process_group(0)).
@@ -71,12 +81,26 @@ fn signal(pid: Option<u32>, sig: i32) {
     }
 }
 
+/// Windows: SIGTERM is nothing (stdin closing already told the process to finish); SIGKILL ends the whole tree.
+#[cfg(windows)]
+fn signal(pid: Option<u32>, sig: i32) {
+    if sig == SIGKILL
+        && let Some(pid) = pid
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 impl Drop for Proc {
     fn drop(&mut self) {
         // kill_on_drop ends the child itself; the commands it runs get the group's SIGKILL.
         self.stop.cancel();
         if self.child.is_some() {
-            signal(self.pid, libc::SIGKILL);
+            signal(self.pid, SIGKILL);
         }
     }
 }
@@ -108,7 +132,7 @@ async fn write(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<String>, s
     // Dropping stdin is the process's EOF.
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

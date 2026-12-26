@@ -1981,6 +1981,7 @@ fn find_value_end(lines: &[&str], start: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn tmp_path(name: &str) -> std::path::PathBuf {
@@ -2116,10 +2117,14 @@ env = { TOKEN = "super-secret" }
         assert!(after.contains("key_file = \"~/.config/seimei/openrouter-key\""));
         assert!(after.contains("TOKEN = \"super-secret\""));
 
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let bak = path.with_extension("toml.bak");
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), initial);
+        #[cfg(unix)]
         assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o600);
 
         // Theme-only change does not require a restart.

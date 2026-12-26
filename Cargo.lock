@@ -2061,6 +2061,7 @@ dependencies = [
  "openssl",
  "percent-encoding",
  "seimei-core",
+ "seimei-proto",
  "serde_json",
  "tokio",
  "tokio-stream",

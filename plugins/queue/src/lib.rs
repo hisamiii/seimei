@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The queue plugin: GPU and NPU turns for every session.
 //! seimei serve runs the gate (gate.rs) on claude-queue's socket; claude-queue's shim and command prefix put each queued command under it.
 //! The tools show and stop the holder, [seimei] lines tell about long waits, and watch rules can ping when the queue frees or a wait drags on.

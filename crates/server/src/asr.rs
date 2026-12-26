@@ -419,17 +419,41 @@ pub fn local_router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+/// The local socket listener as an axum `Listener`: `LocalListener` is a Unix socket on Unix and
+/// a loopback TCP socket on Windows, so the wrapper gives both one type axum can serve.
+struct LocalIncoming(seimei_proto::local::LocalListener);
+
+impl axum::serve::Listener for LocalIncoming {
+    type Io = seimei_proto::local::LocalStream;
+    type Addr = seimei_proto::local::LocalAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok(tup) => return tup,
+                Err(e) => {
+                    eprintln!("seimei: asr: accept: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 /// Serve `<state>/asr.sock` until the process ends.
 pub async fn serve_socket(app: Arc<App>, state: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     let path = state.join("asr.sock");
     let _ = std::fs::remove_file(&path);
-    let l = match tokio::net::UnixListener::bind(&path) {
+    let l = match seimei_proto::local::LocalListener::bind(&path) {
         Ok(l) => l,
         Err(e) => return eprintln!("seimei: asr: {}: {e}", path.display()),
     };
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    if let Err(e) = axum::serve(l, local_router(app)).await {
+    let _ = seimei_core::util::set_mode(&path, 0o600);
+    if let Err(e) = axum::serve(LocalIncoming(l), local_router(app)).await {
         eprintln!("seimei: asr: {}: {e}", path.display());
     }
 }

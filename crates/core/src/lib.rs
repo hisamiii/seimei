@@ -24,7 +24,12 @@ pub mod paths;
 pub mod permissions;
 pub mod plan;
 pub mod plugins;
+#[cfg(windows)]
+#[path = "procfs_windows.rs"]
 pub mod procfs;
+#[cfg(not(windows))]
+pub mod procfs;
+pub mod sys;
 pub mod push;
 pub mod recall;
 pub mod search;

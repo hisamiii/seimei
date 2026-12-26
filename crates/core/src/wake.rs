@@ -24,6 +24,7 @@ pub fn span(seconds: f64) -> String {
     }
 }
 
+#[cfg(unix)]
 fn clock(id: libc::clockid_t) -> f64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: clock_gettime only writes the timespec it is given.
@@ -33,8 +34,17 @@ fn clock(id: libc::clockid_t) -> f64 {
     t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
 }
 
+/// (boot clock, monotonic clock) in seconds. On Windows the wall clock stands in for the boot
+/// clock and the process-wide monotonic Instant for the other, so a suspend shows as a gap.
+#[cfg(unix)]
 fn clocks() -> (f64, f64) {
     (clock(libc::CLOCK_BOOTTIME), clock(libc::CLOCK_MONOTONIC))
+}
+
+#[cfg(not(unix))]
+fn clocks() -> (f64, f64) {
+    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    (now(), START.elapsed().as_secs_f64())
 }
 
 fn hm(t: f64) -> String {

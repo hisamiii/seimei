@@ -162,22 +162,28 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
-/// A line from the terminal with echo off.
+/// A line from the terminal with echo off (Unix); Windows reads the line with echo on.
 fn secret(prompt: &str) -> String {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
-    let fd = 0;
-    let mut term: libc::termios = unsafe { std::mem::zeroed() };
-    let tty = unsafe { libc::tcgetattr(fd, &mut term) } == 0;
-    if tty {
-        let mut quiet = term;
-        quiet.c_lflag &= !libc::ECHO;
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
-    }
     let mut line = String::new();
+    #[cfg(unix)]
+    let mut restore: Option<libc::termios> = None;
+    #[cfg(unix)]
+    {
+        let fd = 0;
+        let mut term: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut term) } == 0 {
+            let mut quiet = term;
+            quiet.c_lflag &= !libc::ECHO;
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
+            restore = Some(term);
+        }
+    }
     let _ = std::io::stdin().read_line(&mut line);
-    if tty {
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) };
+    #[cfg(unix)]
+    if let Some(term) = restore {
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &term) };
         eprintln!();
     }
     line.trim_end_matches(['\n', '\r']).to_string()
@@ -285,12 +291,11 @@ fn account(auth: &Auth, a: &Args, state: &std::path::Path) {
             if !pw.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
                 die("the unlock tool can only type printable ASCII");
             }
-            use std::os::unix::fs::OpenOptionsExt;
+            use seimei_core::util::OpenOptionsExt;
             let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
             let written = f.and_then(|mut f| f.write_all(pw.as_bytes()));
             written.unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = seimei_core::util::set_mode(&path, 0o600);
             println!(
                 "Saved to {} (only you can read it). seimei types it into the lock screen; it never reaches the model.",
                 path.display()
@@ -355,8 +360,7 @@ fn main() {
     std::fs::create_dir_all(&state).unwrap_or_else(|e| die(&format!("{}: {e}", state.display())));
     // The chat, notes and board are the user's only, also on older installs made 755.
     for dir in [data_dir(), state.clone()] {
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
+        seimei_core::util::set_mode(&dir, 0o700).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
     }
 
     if a.command == "update" {
@@ -482,10 +486,17 @@ fn main() {
         let stop = {
             let app = app.clone();
             async move {
-                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-                tokio::select! {
-                    _ = term.recv() => {},
-                    _ = tokio::signal::ctrl_c() => {},
+                #[cfg(unix)]
+                {
+                    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+                    tokio::select! {
+                        _ = term.recv() => {},
+                        _ = tokio::signal::ctrl_c() => {},
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
                 }
                 // A reply cut off mid-stream would vanish without a word.
                 if app.dispatcher.busy() {
@@ -557,26 +568,30 @@ fn main() {
         let wake = seimei_core::wake::WakeWatch::new(events.clone(), app.pool.clone());
         tokio::spawn(wake.run(std::time::Duration::from_secs(10)));
         // `systemctl --user kill -s USR1 seimei` from a key binding: end the turn.
-        let (ev, d, plugins) = (events.clone(), app.dispatcher.clone(), app.pool.plugins.clone());
-        tokio::spawn(async move {
-            let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).unwrap();
-            while usr1.recv().await.is_some() {
-                // The plugins stop driving too.
-                let halted = plugins.halt();
-                let halted = if halted.is_empty() { halted } else { format!(" {halted}") };
-                d.interrupt();
-                ev.add(serde_json::json!({"type": "system", "level": "warn", "text": "Stopped with the stop key."}));
-                d.note(&format!("The user pressed the stop key: your turn was interrupted.{halted}"), None);
-            }
-        });
-        // USR2 from deploy.sh before it restarts seimei: a session its harness cannot resume hands off first.
-        let d = app.dispatcher.clone();
-        tokio::spawn(async move {
-            let mut usr2 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()).unwrap();
-            while usr2.recv().await.is_some() {
-                d.handoff().await;
-            }
-        });
+        // Windows has no USR1/USR2 signals, so the stop key and the deploy handoff do not exist there.
+        #[cfg(unix)]
+        {
+            let (ev, d, plugins) = (events.clone(), app.dispatcher.clone(), app.pool.plugins.clone());
+            tokio::spawn(async move {
+                let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).unwrap();
+                while usr1.recv().await.is_some() {
+                    // The plugins stop driving too.
+                    let halted = plugins.halt();
+                    let halted = if halted.is_empty() { halted } else { format!(" {halted}") };
+                    d.interrupt();
+                    ev.add(serde_json::json!({"type": "system", "level": "warn", "text": "Stopped with the stop key."}));
+                    d.note(&format!("The user pressed the stop key: your turn was interrupted.{halted}"), None);
+                }
+            });
+            // USR2 from deploy.sh before it restarts seimei: a session its harness cannot resume hands off first.
+            let d = app.dispatcher.clone();
+            tokio::spawn(async move {
+                let mut usr2 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()).unwrap();
+                while usr2.recv().await.is_some() {
+                    d.handoff().await;
+                }
+            });
+        }
         tokio::spawn(push.run());
         tokio::spawn(app.uploads.clone().run());
         // Release startup churn right away, again once boot tasks settle, and every minute while idle.

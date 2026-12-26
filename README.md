@@ -16,7 +16,7 @@ seimei watches the agent sessions you already have open on the machine so you ca
 
 Quick tangents can branch off into read-only side threads so they stay out of your main context until you want a summary pulled back.
 
-Everything runs locally as your Linux user, using the agent CLIs and logins you already have installed.
+Everything runs locally as your Linux user (Windows x86_64 works too, see [docs/windows.md](docs/windows.md)), using the agent CLIs and logins you already have installed.
 
 ## Features
 
@@ -109,6 +109,7 @@ State lives in `~/.local/share/seimei/` (mode 700). Run `seimei --help` for serv
 - [docs/asr.md](docs/asr.md), [docs/voice.md](docs/voice.md), [docs/voice-direct.md](docs/voice-direct.md) - dictation and voice calls
 - [docs/watch-adb.md](docs/watch-adb.md) - Wear OS adb relay
 - [docs/troubleshooting.md](docs/troubleshooting.md) - logs, login, push notifications, recovery
+- [docs/windows.md](docs/windows.md) - building and running on Windows, what stays Unix-only
 
 ## License
 
