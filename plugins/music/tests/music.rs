@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! tests/cases.json: the music tool's text, and the request a fake Quod Libet bridge gets for a call.
 
 #[path = "../../../crates/core/tests/it/env.rs"]

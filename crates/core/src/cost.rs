@@ -877,6 +877,7 @@ mod tests {
     use super::*;
     use crate::usage_cache::{IDLE_EVICT, RETAIN_RAW, has_valid_cache};
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::time::{Duration, Instant};
 
@@ -1010,6 +1011,7 @@ mod tests {
         let c1 = Cost::with_cache(&projects, cache_path.clone());
         c1.refresh();
         let meta1 = std::fs::metadata(&cache_path).unwrap();
+        #[cfg(unix)]
         assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
 
         let resets = Some(at + 4.0 * 86400.0);
@@ -1029,6 +1031,7 @@ mod tests {
             assert_eq!(files.values().map(|e| e.folded_ids.len()).sum::<usize>(), 2);
         }
         let meta2 = std::fs::metadata(&cache_path).unwrap();
+        #[cfg(unix)]
         assert_eq!(meta1.ino(), meta2.ino());
 
         let mut sum2 = c2.summary(resets);

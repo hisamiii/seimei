@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The desktop plugin: drive the user's graphical session (windows, screenshots, keys, clicks, accessibility trees, notifications, the lock screen).
 //! It also remembers the layout across restarts and opens released or lent sessions in windows there.
 //! The window manager is a backend: niri, sway, Hyprland, KDE Plasma, GNOME or any X11 WM.

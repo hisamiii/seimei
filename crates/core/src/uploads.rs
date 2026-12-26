@@ -3,7 +3,7 @@
 //! Each file sits alone in <state>/uploads/<id>/<safe name>, mode 600, outside anything that is run or imported, and is only ever served as a download (application/octet-stream, attachment).
 
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use crate::util::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -137,7 +137,7 @@ impl Uploads {
         let fallback = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (id, path) = self.fresh(name.unwrap_or(&fallback)).map_err(|e| e.to_string())?;
         std::fs::copy(src, &path).map_err(|e| e.to_string())?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = crate::util::set_mode(&path, 0o600);
         self.info(&id).ok_or("copy failed".into())
     }
 
@@ -275,7 +275,11 @@ mod tests {
             (info["name"].as_str(), info["size"].as_u64(), info["kind"].as_str()),
             (Some("notes.txt"), Some(5), Some("text"))
         );
-        assert_eq!(std::fs::metadata(u.path(&id).unwrap()).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(u.path(&id).unwrap()).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let mut big = u.receive("big.bin").unwrap();
         let chunk = vec![0u8; 1 << 20];
         let mut refused = false;

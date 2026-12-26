@@ -42,6 +42,13 @@ pub(crate) struct SqliteApi {
 pub(crate) static SQLITE: LazyLock<Option<SqliteApi>> = LazyLock::new(SqliteApi::load);
 
 impl SqliteApi {
+    #[cfg(not(unix))]
+    fn load() -> Option<SqliteApi> {
+        // SQLite is loaded dynamically via `libsqlite3.so`, which does not exist under that name on Windows.
+        None
+    }
+
+    #[cfg(unix)]
     fn load() -> Option<SqliteApi> {
         unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
             let p = unsafe { libc::dlsym(handle, name.as_ptr()) };

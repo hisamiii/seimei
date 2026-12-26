@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::net::unix::OwnedWriteHalf;
+use seimei_proto::local::OwnedWriteHalf;
 use tokio::sync::oneshot;
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
@@ -21,8 +21,20 @@ pub fn runtime_path(name: &str, dev: bool) -> PathBuf {
     let run = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::getuid() }).into());
+        .unwrap_or_else(runtime_fallback);
     run.join("seimei").join(if dev { format!("{name}-dev.sock") } else { format!("{name}.sock") })
+}
+
+/// /run/user/<uid> on Unix; the data folder's run/ on Windows, which has no XDG runtime dir.
+fn runtime_fallback() -> PathBuf {
+    #[cfg(unix)]
+    {
+        format!("/run/user/{}", crate::sys::uid()).into()
+    }
+    #[cfg(not(unix))]
+    {
+        crate::util::data_dir().join("run")
+    }
 }
 
 pub struct Link {
@@ -57,13 +69,12 @@ impl Link {
     }
 
     async fn listen(self: &std::sync::Arc<Self>, path: &Path) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = path.parent().unwrap_or(Path::new("/"));
+        let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        crate::util::set_mode(dir, 0o700)?;
         let _ = std::fs::remove_file(path);
-        let listener = tokio::net::UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let listener = seimei_proto::local::LocalListener::bind(path)?;
+        crate::util::set_mode(path, 0o600)?;
         loop {
             let (sock, _) = listener.accept().await?;
             let conn = self.conns.fetch_add(1, Ordering::Relaxed);
@@ -76,7 +87,7 @@ impl Link {
         }
     }
 
-    async fn read(&self, conn: u64, rd: tokio::net::unix::OwnedReadHalf) {
+    async fn read<R: tokio::io::AsyncRead + Unpin>(&self, conn: u64, rd: R) {
         let mut lines = tokio::io::BufReader::new(rd).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };

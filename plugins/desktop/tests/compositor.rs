@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Which compositor socket the desktop plugin talks to: the user's, not a nested or headless one started later.
 
 use std::os::unix::net::UnixListener;

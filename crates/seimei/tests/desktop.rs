@@ -1,3 +1,13 @@
+#[cfg(not(unix))]
+fn main() {}
+
+#[cfg(unix)]
+fn main() {
+    desktop_tests::main()
+}
+
+#[cfg(unix)]
+mod desktop_tests {
 //! plugins/desktop/tests/cases.json against the desktop plugin on fakes (plugins/desktop/tests/fakes), then `seimei plugin desktop` end to end.
 //! HOME, XDG_RUNTIME_DIR and PATH point into a temp folder before any thread starts: this test has its own main for that.
 //! The input devices write their events to a file instead of /dev/uinput; nothing reaches the real desktop.
@@ -170,7 +180,7 @@ impl Session for Denies {
     }
 }
 
-fn main() {
+pub(crate) fn main() {
     let root = std::env::temp_dir().join(format!("seimei-desktop-rs-{}", std::process::id()));
     let (home, run, bin) = (root.join("home"), root.join("run"), root.join("bin"));
     for d in [home.join(".config/niri"), run.clone(), bin.clone(), root.join("state"), root.join("proc")] {
@@ -384,4 +394,6 @@ async fn end_to_end(t: &mut T, g: &Value) {
     let text = r["content"][0]["text"].as_str().unwrap_or("");
     t.check("focus moved during the card", r["isError"] == true && text.starts_with("The focus moved"), &r);
     t.check("nothing closed", t.log() == json!([]), &json!(null));
+}
+
 }

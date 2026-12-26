@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! seimei's integration tests, one binary (desktop.rs stays apart: it has its own main).
 
 #[path = "../../../core/tests/it/env.rs"]

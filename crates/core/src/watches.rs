@@ -5,8 +5,7 @@
 //! The WAKES triggers wake the dispatcher with its own note instead, and ping only with a title. Plugins add triggers of their own (the queue's).
 
 use std::collections::HashMap;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::CommandExt;
+use crate::util::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -523,14 +522,19 @@ impl Watches {
         let mut c = std::process::Command::new(&argv[0]);
         let err = log.try_clone().map_err(|e| e.to_string())?;
         c.args(&argv[1..]).current_dir(crate::paths::home()).stdin(Stdio::null()).stdout(log).stderr(err);
-        // SAFETY: setsid and nice only change this child's session and priority; they run between fork and exec.
-        unsafe {
-            c.pre_exec(|| {
-                libc::setsid();
-                libc::nice(19);
-                Ok(())
-            });
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setsid and nice only change this child's session and priority; they run between fork and exec.
+            unsafe {
+                c.pre_exec(|| {
+                    libc::setsid();
+                    libc::nice(19);
+                    Ok(())
+                });
+            }
         }
+        crate::sys::detach_command(&mut c);
         let mut child = c.spawn().map_err(|e| format!("could not start it: {e}"))?;
         let pid = child.id();
         let ended = self.ended.clone();
@@ -702,10 +706,7 @@ impl Watches {
         if let Some(r) = gone.as_ref().filter(|r| r["trigger"] == "command_exits" && Watches::running(r)) {
             // Its own session: the whole group, the shell and what it started.
             let pid = r["pid"].as_i64().unwrap_or(0) as i32;
-            // SAFETY: kill only sends a signal.
-            unsafe {
-                libc::kill(-pid, libc::SIGTERM);
-            }
+            crate::sys::kill_group(pid as i64, crate::sys::SIGTERM);
         }
         gone.is_some() && self.take(&json!(id))
     }
