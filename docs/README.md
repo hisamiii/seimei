@@ -14,5 +14,6 @@ Start with [install.md](install.md), then [reach.md](reach.md) to bring seimei t
 - [watch-adb.md](watch-adb.md): adb on the server reaching the watch's adbd through the watch app, with its wifi off.
 - [dispatcher-harness.md](dispatcher-harness.md): architecture and capability matrix for running the dispatcher on Claude Code, ACP or Codex.
 - [troubleshooting.md](troubleshooting.md): logs, a page that does not load, logins, failed turns, notifications, a leak.
+- [windows.md](windows.md): building and running seimei on Windows, what works and what stays Unix-only.
 
 To contribute, read [CONTRIBUTING.md](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md). Report security problems as [SECURITY.md](../SECURITY.md) says.

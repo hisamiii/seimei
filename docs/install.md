@@ -4,14 +4,14 @@ Install seimei from a signed release, or build it from source, then run `seimei 
 
 ## Requirements
 
-seimei needs Linux on x86_64 and at least one logged-in agent CLI (Claude Code, Antigravity CLI, Codex, Mistral Vibe, or dsh). The phone needs HTTPS in front of seimei.
+seimei needs Linux on x86_64 (Windows x86_64 works too, see [windows.md](windows.md)) and at least one logged-in agent CLI (Claude Code, Antigravity CLI, Codex, Mistral Vibe, or dsh). The phone needs HTTPS in front of seimei.
 
 - At least one supported agent CLI is installed and logged in as the user seimei runs as: Claude Code, `agy`, Codex, Mistral Vibe, or `dsh`. seimei drives those tools with their own logins and settings, so it needs no API key.
 - HTTPS in front of seimei lets the phone reach it. [reach.md](reach.md) has recipes for Tailscale and a Cloudflare tunnel. Without it, seimei works only in the server's own browser.
 - The phone app needs Android 11 or later, and the watch app needs Wear OS 4 or later. An iPhone uses the web page, added to the Home Screen for notifications.
 - Each plugin needs its own programs, such as a supported window manager, playerctl, or the browser extension. See [plugins.md](plugins.md).
 - A build from source needs Rust 1.86 or later (edition 2024) and a C compiler. openssl is vendored.
-- seimei runs as a systemd or OpenRC user service. Without either, start `seimei serve` at login yourself.
+- seimei runs as a systemd or OpenRC user service. Without either (and on Windows), start `seimei serve` at login yourself.
 
 ## From a release
 
