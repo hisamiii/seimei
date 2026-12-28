@@ -1785,6 +1785,7 @@ export function resetChat() {
   clearLive();
   asks.clear();
   approvals.clear();
+  openApprovals.clear();
   outcomes.clear();
   said.clear();
   quotable.clear();

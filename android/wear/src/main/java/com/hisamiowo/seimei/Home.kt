@@ -183,22 +183,31 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
     val lift = rememberLift(false)
     val rows = vm.items.asReversed()
     val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "c" } }
-    val lead = (if (liveHere) 1 else 0) + vm.pending.size
+    val livePos = if (liveHere) vm.liveInsertIndex("c") else -1
+    val liveSplit = if (liveHere && livePos >= 0) livePos.coerceIn(0, rows.size) else -1
+    val baseLead = (if (liveHere && liveSplit < 0) 1 else 0) + vm.pending.size
     val newest = rows.firstOrNull()
     val follow = rememberFollow(list, if (liveHere) "live" else vm.pending.lastOrNull()?.cid ?: newest?.key, vm.sent,
         force = newest is Item.Approval && newest.outcome == null)
     val open = openCard(rows)
+    val openIdx = if (open >= 0) baseLead + open + (if (liveSplit in 0..open) 1 else 0) else -1
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(bottom = PILL_BOTTOM), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                 Log(list, lift, active = active) {
-                    if (liveHere) item("live") { Md(vm.live) }
+                    if (liveHere && liveSplit < 0) item("live") { Md(vm.live) }
                     items(vm.pending.reversed(), key = { "p" + it.cid }) { p ->
                         Bubble(p.text, dim = !p.failed, failed = p.failed, onClick = if (p.failed) ({ vm.retrySend(p) }) else null)
                     }
-                    items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                    if (liveSplit >= 0) {
+                        items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                        item("live") { Md(vm.live) }
+                        items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                    } else {
+                        items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                    }
                 }
-                JumpDown(list, follow, if (open >= 0) lead + open else -1)
+                JumpDown(list, follow, openIdx)
             }
             Gap(4.dp)
             val call = CallService.call

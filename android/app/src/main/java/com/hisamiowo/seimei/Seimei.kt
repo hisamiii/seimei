@@ -202,6 +202,10 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     override suspend fun onBeforeRestore() { if (board == null) board = storedBoard.await() }
     override fun onHistoryMeta(r: JSONObject) { if (r.has("harnesses")) applyHello(r) }
     override fun onHistoryLoaded() = shown()
+    override fun onChatReset() {
+        firstId = 0
+        hasOlder = false
+    }
     override fun onExtraStreamEvent(type: String, ev: JSONObject) { if (type == "tasks") takeBoard(ev) }
     override fun onWorkersTaken() { if (tab == "agents") refreshAll() }
     override fun onThreadsTaken(moved: Boolean) { if (tab == "threads" && (threadArchOpen || moved)) loadThreads() }
@@ -227,6 +231,10 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     }
 
     override fun onChatEvent(ev: JSONObject) {
+        if (firstId == 0L && ev.has("id")) {
+            firstId = ev.getLong("id")
+            hasOlder = firstId > 1
+        }
         val type = ev.str("type")
         // The partner's finished turn takes the place of its live line.
         if (type == "voice" && ev.str("who") == "partner") CallService.call?.clearSaying()

@@ -148,6 +148,16 @@ fun JSONObject.str(k: String) = optString(k, "").let { if (it == "null") "" else
 
 fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else List(length()) { getJSONObject(it) }
 
+/** Numeric event id encoded in an item key (`"e123"` -> `123L`), or `0L` for synthetic/string keys. */
+fun eventIdOf(item: Item): Long =
+    if (item.key.startsWith("e")) item.key.substring(1).toLongOrNull() ?: 0L else 0L
+
+/** Highest numeric event id present in [rows], or `0L` if none. */
+fun maxEventId(rows: List<Item>): Long = rows.maxOfOrNull(::eventIdOf) ?: 0L
+
+/** Count of persisted rows with numeric id strictly greater than [sinceId] (includes hoisted replies, ignores older history prepends). */
+fun missedSince(rows: List<Item>, sinceId: Long): Int = rows.count { eventIdOf(it) > sinceId }
+
 class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: String = "c", private val asks: Asks = Asks()) {
     val items = ArrayList<Item>()
     /** Texts of messages by event id, for anchors and "Reply in chat". */
@@ -196,6 +206,14 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         if (lane != "c" || re <= 0L) return null
         val u = users.firstOrNull { it.id > re } ?: return null
         return if (maxAnsweredRe < u.id && u.startIdx in 0..items.size) u else null
+    }
+
+    /** Placement of the streaming live bubble in a reversed list (`items.asReversed()`): -1 for bottom, 0 for above pending, or k > 0 for hoisted right above the target user row. */
+    fun liveInsertIndex(re: Long, hasPending: Boolean): Int {
+        if (lane != "c" || re <= 0L) return -1
+        val u = hoistTarget(re)
+        if (u != null) return items.size - u.startIdx
+        return if (hasPending && lastUser == re) 0 else -1
     }
 
     private fun insertAt(idx: Int, item: Item): Int {
@@ -248,7 +266,7 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             val d = dayOf(t, zone)
             if (d != day) {
                 day = d
-                put(Item.Day("d$d", t))
+                put(Item.Day("d$d-${seq++}", t))
             }
         }
     }

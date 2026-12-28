@@ -158,11 +158,13 @@ fun ChatTab(vm: Seimei, lane: String) {
     var follow by remember { mutableStateOf(true) }
     LaunchedEffect(state) {
         snapshotFlow { Triple(state.isScrollInProgress, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset) }
-            .collect { (moving, i, off) -> if (moving) follow = i == 0 && off < 160 }
+            .collect { (moving, i, off) -> if (moving || (i == 0 && off == 0)) follow = i == 0 && off < 160 }
     }
     val newest = rows.firstOrNull()
     val liveHere by remember(lane) { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == lane } }
-    LaunchedEffect(newest?.key, liveHere, vm.busy) {
+    val livePos = if (liveHere && !traj) vm.liveInsertIndex(lane) else -1
+    val liveSplit = if (liveHere && livePos >= 0) livePos.coerceIn(0, rows.size) else -1
+    LaunchedEffect(rows.size, newest?.key, liveHere, vm.busy) {
         if (vm.focus != null) return@LaunchedEffect
         // A card waiting for the user's OK always comes into view.
         if (follow || (newest is Item.Approval && newest.outcome == null)) {
@@ -178,15 +180,18 @@ fun ChatTab(vm: Seimei, lane: String) {
         }
     }
     // Rows sit after the away card and the live or working row, when those show.
-    val lead = listOf(!vm.online && vm.awaySince != null, liveHere || (vm.online && vm.busy && vm.waiting == 0)).count { it } +
-        if (traj) 0 else vm.pending.size
+    val baseLead = listOf(
+        !vm.online && vm.awaySince != null,
+        (liveHere && liveSplit < 0) || (!liveHere && vm.online && vm.busy && vm.waiting == 0),
+    ).count { it } + if (traj) 0 else vm.pending.size
+    fun rowIndex(i: Int) = baseLead + i + if (liveSplit in 0..i) 1 else 0
     // A tapped notification names an event; it may sit in either lane.
     LaunchedEffect(vm.focus, rows.size) {
         if (lane != vm.lane) return@LaunchedEffect
         val id = vm.focus ?: return@LaunchedEffect
         val i = rows.indexOfFirst { it.key == "e$id" }
         if (i >= 0) {
-            state.scrollToItem(lead + i)
+            state.scrollToItem(rowIndex(i))
             vm.focus = null
         } else if ((if (traj) vm.items else vm.trail).any { it.key == "e$id" }) vm.showLane(if (traj) "c" else "t")
     }
@@ -200,7 +205,7 @@ fun ChatTab(vm: Seimei, lane: String) {
         val i = rows.indexOfFirst { it.key == key }
         if (i < 0) return@LaunchedEffect
         follow = false
-        state.scrollToItem(lead + i, -200)
+        state.scrollToItem(rowIndex(i), -200)
         flashing = key
         delay(1400)
         flashing = null
@@ -222,10 +227,10 @@ fun ChatTab(vm: Seimei, lane: String) {
     LaunchedEffect(away) { if (away) state.animateScrollToItem(0) }
     DisposableEffect(Unit) { onDispose { vm.laneSpot[lane] = Triple(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset, follow) } }
     LaunchedEffect(state) { snapshotFlow { state.canScrollBackward }.collect { vm.lifted = it } }
-    // Rows that came in below since the reader left the end: the jump button counts them
-    var leftAt by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(follow) { leftAt = if (follow) null else rows.firstOrNull()?.key }
-    val missed = leftAt?.let { k -> rows.indexOfFirst { it.key == k }.takeIf { it > 0 } } ?: 0
+    // Rows that came in since the reader left the end (including hoisted late replies): the jump button counts them
+    var leftMaxId by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(follow) { leftMaxId = if (follow) null else maxEventId(rows) }
+    val missed = leftMaxId?.let { missedSince(rows, it) } ?: 0
     Box(Modifier.fillMaxSize()) {
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -235,14 +240,32 @@ fun ChatTab(vm: Seimei, lane: String) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (!vm.online && vm.awaySince != null) item(key = "away") { Away(vm) }
-        if (liveHere) item(key = "live") { Md(vm.live) }
-        else if (vm.online && vm.busy && vm.waiting == 0) item(key = "working") { Working() }
+        if (liveHere && liveSplit < 0) item(key = "live") { Md(vm.live) }
+        else if (!liveHere && vm.online && vm.busy && vm.waiting == 0) item(key = "working") { Working() }
         if (!traj) items(vm.pending.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
-        items(rows, key = { it.key }, contentType = { it::class }) { row ->
-            Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
-                val quote = row.quote(if (traj) "t" else "c")
-                if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
-                else Row(row, vm, chat = !traj) { zoom = it }
+        if (liveSplit >= 0) {
+            items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) { row ->
+                Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
+                    val quote = row.quote(if (traj) "t" else "c")
+                    if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
+                    else Row(row, vm, chat = !traj) { zoom = it }
+                }
+            }
+            item(key = "live") { Md(vm.live) }
+            items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { row ->
+                Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
+                    val quote = row.quote(if (traj) "t" else "c")
+                    if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
+                    else Row(row, vm, chat = !traj) { zoom = it }
+                }
+            }
+        } else {
+            items(rows, key = { it.key }, contentType = { it::class }) { row ->
+                Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
+                    val quote = row.quote(if (traj) "t" else "c")
+                    if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
+                    else Row(row, vm, chat = !traj) { zoom = it }
+                }
             }
         }
         if (vm.hasOlder) item(key = "older") {

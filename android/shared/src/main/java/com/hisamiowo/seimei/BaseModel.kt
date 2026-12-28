@@ -262,6 +262,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var harness by mutableStateOf(""); protected set
     var live by mutableStateOf(""); protected set
     var liveLane by mutableStateOf("c"); protected set
+    var liveRe by mutableStateOf(0L); protected set
     var items by mutableStateOf<List<Item>>(emptyList()); protected set
     var trail by mutableStateOf<List<Item>>(emptyList()); protected set
     var waiting by mutableStateOf(0); protected set
@@ -308,6 +309,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     private val deltaBuf = StringBuilder()
     private var deltaLane = "c"
+    private var deltaRe = 0L
     private var deltaFlush: Job? = null
     private var lastDeltaFlush = 0L
     private var asrCheckedAt = 0L
@@ -336,6 +338,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected open suspend fun onBeforeRestore() {}
     protected open fun onHistoryMeta(r: JSONObject) {}
     protected open fun onHistoryLoaded() = rebuild()
+    protected open fun onChatReset() {}
     protected open fun onChatEvent(ev: JSONObject) {}
     protected open fun onExtraStreamEvent(type: String, ev: JSONObject) {}
     protected open fun onWorkersTaken() {}
@@ -557,6 +560,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         opening++
         events = ArrayList()
         lastId = 0
+        onChatReset()
         rebuild()
     }
 
@@ -588,14 +592,23 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         deltaFlush?.cancel()
         deltaFlush = null
         deltaBuf.setLength(0)
+        deltaRe = 0L
+        liveRe = 0L
         if (live.isNotEmpty()) live = ""
     }
+
+    /** Placement of the streaming live bubble in a reversed list (`items.asReversed()`). */
+    fun liveInsertIndex(lane: String): Int =
+        if (lane == "c") chat.liveInsertIndex(liveRe, pending.isNotEmpty()) else -1
 
     protected fun flushDelta() {
         deltaFlush?.cancel()
         deltaFlush = null
         if (deltaBuf.isEmpty()) return
-        if (live.isEmpty()) liveLane = deltaLane
+        if (live.isEmpty()) {
+            liveLane = deltaLane
+            liveRe = deltaRe
+        }
         live += deltaBuf.toString()
         deltaBuf.setLength(0)
         lastDeltaFlush = System.currentTimeMillis()
@@ -605,7 +618,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     private fun pushDelta(ev: JSONObject) {
         val text = ev.str("text")
         if (text.isEmpty()) return
-        if (live.isEmpty() && deltaBuf.isEmpty()) deltaLane = if (ev.str("lane") == "t") "t" else "c"
+        if (live.isEmpty() && deltaBuf.isEmpty()) {
+            deltaLane = if (ev.str("lane") == "t") "t" else "c"
+            deltaRe = ev.optLong("re")
+        }
         deltaBuf.append(text)
         val elapsed = System.currentTimeMillis() - lastDeltaFlush
         if (elapsed >= policy.deltaCoalesceMs) {
@@ -662,9 +678,11 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                 events = ArrayList()
                 lastId = 0L
                 clearLive()
+                chatSave?.cancel()
+                chatDirty = false
+                viewModelScope.launch(Dispatchers.IO + NonCancellable) { store.drop(Store.CHAT) }
+                onChatReset()
                 rebuild()
-                chatDirty = true
-                saveChat()
             }
             "state" -> setState(ev)
             "delta" -> pushDelta(ev)
