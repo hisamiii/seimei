@@ -1106,6 +1106,7 @@ impl Tools {
             }
             "recall" => self.recall(a).await,
             "restart" => self.restart(a),
+            "worktrees" => self.worktrees(a).await,
             "usage" => {
                 let _ = self.usage.refresh_agy(60.0).await;
                 let me = self.clone();
@@ -1548,6 +1549,45 @@ impl Tools {
             "session_spawn" => self.session_spawn(a),
             "session_close" => self.session_close(a),
             _ => text(&format!("Tool '{name}' not found"), true),
+        }
+    }
+
+    /// Lists or safely prunes seimei-created git worktrees, refusing active, dirty, or unmerged worktrees unless forced.
+    async fn worktrees(&self, a: &Value) -> Value {
+        let action = arg(a, "action");
+        let action = if action.trim().is_empty() { "list" } else { action.trim() };
+        let target = Some(arg(a, "target")).filter(|s| !s.trim().is_empty());
+        let into = Some(arg(a, "into")).filter(|s| !s.trim().is_empty());
+        match action {
+            "list" => {
+                let items = self.pool.list_worktrees(into.as_deref(), target.as_deref()).await;
+                text(&crate::workers::worktree::format_list(&items), false)
+            }
+            "prune" => {
+                let force = flag(&a["force"]);
+                let dry_run = flag(&a["dry_run"]);
+                let delete_branch = flag(&a["delete_branch"]);
+                let (pruned, skipped, errors) = self
+                    .pool
+                    .prune_worktrees(into.as_deref(), target.as_deref(), force, dry_run, delete_branch)
+                    .await;
+                if pruned.is_empty() && skipped.is_empty() && errors.is_empty() {
+                    return text("No matching seimei worktrees found.", false);
+                }
+                let mut lines = Vec::new();
+                for p in &pruned {
+                    lines.push(format!("pruned: {p}"));
+                }
+                for (label, why) in &skipped {
+                    lines.push(format!("skipped {label}: {why}"));
+                }
+                for (label, err) in &errors {
+                    lines.push(format!("error {label}: {err}"));
+                }
+                let is_err = !errors.is_empty() || (pruned.is_empty() && target.is_some() && !skipped.is_empty());
+                text(&lines.join("\n"), is_err)
+            }
+            other => text(&format!("Unknown worktrees action \"{other}\" (expected list or prune)."), true),
         }
     }
 

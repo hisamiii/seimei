@@ -3771,6 +3771,146 @@ impl Pool {
         Ok(format!("removed its worktree {}; the branch {} stays in {}", wt.path, wt.branch, wt.repo))
     }
 
+    /// Lists all tracked non-removed seimei worktrees and any orphan directories under `<state>/worktrees/`.
+    pub async fn list_worktrees(&self, into: Option<&str>, filter: Option<&str>) -> Vec<worktree::WorktreeStatus> {
+        let filter = filter.map(str::trim).filter(|s| !s.is_empty());
+        let matches_filter = |st: &worktree::WorktreeStatus| -> bool {
+            let Some(f) = filter else { return true };
+            st.worker_id.as_deref() == Some(f)
+                || st.worker_name.as_deref() == Some(f)
+                || st.branch == f
+                || st.path == f
+                || Path::new(&st.path).file_name().and_then(|n| n.to_str()) == Some(f)
+        };
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for w in self.all() {
+            let r = w.rec();
+            let Some(wt) = r.worktree.filter(|t| !t.removed) else { continue };
+            seen_paths.insert(wt.path.clone());
+            let active = ACTIVE.contains(&r.state.as_str()) || matches!(r.state.as_str(), "starting" | "queued");
+            let st = worktree::inspect(&wt, Some(r.id), Some(r.name), Some(r.state), active, into).await;
+            if matches_filter(&st) {
+                out.push(st);
+            }
+        }
+        let wt_root = self.state.join("worktrees");
+        if let Ok(rd) = std::fs::read_dir(&wt_root) {
+            let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            for dir in dirs {
+                let pstr = dir.display().to_string();
+                if seen_paths.contains(&pstr) {
+                    continue;
+                }
+                if let Some(st) = worktree::inspect_orphan_dir(&dir, into).await
+                    && matches_filter(&st)
+                {
+                    out.push(st);
+                }
+            }
+        }
+        out
+    }
+
+    /// Prunes merged/stale seimei worktrees, strictly refusing active, dirty, or unmerged worktrees unless `force` is true (active workers are always refused).
+    pub async fn prune_worktrees(
+        &self,
+        into: Option<&str>,
+        filter: Option<&str>,
+        force: bool,
+        dry_run: bool,
+        delete_branch: bool,
+    ) -> (Vec<String>, Vec<(String, String)>, Vec<(String, String)>) {
+        let items = self.list_worktrees(into, filter).await;
+        let mut pruned = Vec::new();
+        let mut skipped = Vec::new();
+        let mut errors = Vec::new();
+        let mut changed = false;
+
+        for item in items {
+            let label = match (&item.worker_name, &item.worker_id) {
+                (Some(n), Some(id)) => format!("{n} ({id}, {})", item.branch),
+                _ => format!("{} ({})", item.path, item.branch),
+            };
+            if item.active_worker {
+                skipped.push((label, item.reason));
+                continue;
+            }
+            if !item.prunable && !force {
+                skipped.push((label, item.reason));
+                continue;
+            }
+            if dry_run {
+                let extra = if delete_branch && !item.branch.is_empty() && item.branch != "HEAD" {
+                    format!(" + delete branch {}", item.branch)
+                } else {
+                    String::new()
+                };
+                pruned.push(format!("{label}: would prune {} ({}){extra}", item.path, item.reason));
+                continue;
+            }
+
+            let wt = worktree::Worktree {
+                path: item.path.clone(),
+                repo: item.repo.clone(),
+                branch: item.branch.clone(),
+                removed: false,
+            };
+            let removed = if let Some(wid) = item.worker_id.as_deref()
+                && let Some(w) = self.get(wid)
+            {
+                let _guard = w.worktree_lock.write().await;
+                if ACTIVE.contains(&w.state().as_str()) || matches!(w.state().as_str(), "starting" | "queued") {
+                    skipped.push((label, format!("active worker ({})", w.state())));
+                    continue;
+                }
+                w.close().await;
+                match worktree::remove(&wt, force).await {
+                    Ok(()) => {
+                        w.edit(|r| {
+                            if let Some(t) = r.worktree.as_mut() {
+                                t.removed = true;
+                            }
+                            if let Ok(rel) = Path::new(&r.cwd).strip_prefix(&wt.path) {
+                                let sub = Path::new(&wt.repo).join(rel);
+                                r.cwd = if !rel.as_os_str().is_empty() && sub.is_dir() {
+                                    sub.display().to_string()
+                                } else {
+                                    wt.repo.clone()
+                                };
+                            }
+                        });
+                        changed = true;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                worktree::remove(&wt, force).await
+            };
+
+            match removed {
+                Ok(()) => {
+                    let mut note = format!("{label}: pruned {}", item.path);
+                    if delete_branch && !item.branch.is_empty() && item.branch != "HEAD" {
+                        match worktree::delete_branch(Path::new(&item.repo), &item.branch, force).await {
+                            Ok(()) => note.push_str(&format!(" and deleted branch {}", item.branch)),
+                            Err(e) => note.push_str(&format!(" (branch kept: {e})")),
+                        }
+                    }
+                    pruned.push(note);
+                }
+                Err(e) => errors.push((label, e)),
+            }
+        }
+
+        if changed {
+            self.changed();
+        }
+        (pruned, skipped, errors)
+    }
+
     /// Auto-archiving needs no event: tell the pages when a shikigami's 12 hours or a thread's 24 run out.
     /// Also drops in-memory log caches on ended or auto-archived workers and threads so long uptimes stay lean.
     pub async fn sweep(self: Arc<Self>) {

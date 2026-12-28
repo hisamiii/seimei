@@ -98,6 +98,201 @@ pub async fn remove(wt: &Worktree, force: bool) -> Result<(), String> {
     git(repo, &args).await.map(|_| ()).map_err(|e| format!("git worktree remove: {e}"))
 }
 
+/// Deletes a local branch in `repo`: safe `-d` by default, `-D` only when `force` is true.
+pub async fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<(), String> {
+    if branch.is_empty() || branch.starts_with('-') || branch == "HEAD" {
+        return Err(format!("refusing to delete invalid branch \"{branch}\""));
+    }
+    let flag = if force { "-D" } else { "-d" };
+    git(repo, &["branch", flag, branch]).await.map(|_| ()).map_err(|e| format!("git branch {flag} {branch}: {e}"))
+}
+
+/// Resolves the target ref used to check whether a worktree branch has been merged.
+pub async fn resolve_merge_target(repo: &Path, into: Option<&str>) -> Result<String, String> {
+    if let Some(explicit) = into.map(str::trim).filter(|s| !s.is_empty()) {
+        if explicit.starts_with('-') {
+            return Err(format!("invalid merge target \"{explicit}\""));
+        }
+        let verify = format!("{explicit}^{{commit}}");
+        git(repo, &["rev-parse", "--verify", "--quiet", &verify])
+            .await
+            .map_err(|_| format!("merge target \"{explicit}\" does not exist in {}", repo.display()))?;
+        return Ok(explicit.to_string());
+    }
+    if let Ok(sym) = git(repo, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).await {
+        let short = sym.strip_prefix("refs/remotes/").unwrap_or(&sym).to_string();
+        if !short.is_empty() && git(repo, &["rev-parse", "--verify", "--quiet", &format!("{short}^{{commit}}")]).await.is_ok() {
+            return Ok(short);
+        }
+    }
+    for cand in ["origin/main", "origin/master", "main", "master", "HEAD"] {
+        if git(repo, &["rev-parse", "--verify", "--quiet", &format!("{cand}^{{commit}}")]).await.is_ok() {
+            return Ok(cand.to_string());
+        }
+    }
+    Err(format!("could not determine merge target ref in {}", repo.display()))
+}
+
+/// Returns `(merged, target_ref)` for `branch` in `repo`; fails closed on git errors.
+pub async fn is_merged(repo: &Path, branch: &str, into: Option<&str>) -> Result<(bool, String), String> {
+    let target = resolve_merge_target(repo, into).await?;
+    let branch_ref = format!("refs/heads/{branch}");
+    if git(repo, &["rev-parse", "--verify", "--quiet", &branch_ref]).await.is_err() {
+        // Branch no longer exists locally: nothing unmerged left on that ref.
+        return Ok((true, target));
+    }
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(["merge-base", "--is-ancestor", &branch_ref, &target])
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| "git merge-base timed out".to_string())?
+        .map_err(|e| format!("could not run git: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok((true, target)),
+        Some(1) => Ok((false, target)),
+        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+    }
+}
+
+/// Safety inspection snapshot for one seimei-managed worktree.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorktreeStatus {
+    pub path: String,
+    pub repo: String,
+    pub branch: String,
+    pub worker_id: Option<String>,
+    pub worker_name: Option<String>,
+    pub worker_state: Option<String>,
+    pub active_worker: bool,
+    pub exists: bool,
+    pub dirty_files: usize,
+    pub merged: bool,
+    pub merge_target: Option<String>,
+    pub stale: bool,
+    pub prunable: bool,
+    pub reason: String,
+}
+
+/// Inspects a worktree for active worker, dirty files, and merge status (fail-closed).
+pub async fn inspect(
+    wt: &Worktree,
+    worker_id: Option<String>,
+    worker_name: Option<String>,
+    worker_state: Option<String>,
+    active_worker: bool,
+    into: Option<&str>,
+) -> WorktreeStatus {
+    let exists = Path::new(&wt.path).exists();
+    let orphan = worker_id.is_none();
+    if !exists {
+        let (prunable, reason) = if active_worker {
+            (false, format!("active worker ({})", worker_state.as_deref().unwrap_or("active")))
+        } else {
+            (true, "folder already missing (stale)".into())
+        };
+        return WorktreeStatus {
+            path: wt.path.clone(),
+            repo: wt.repo.clone(),
+            branch: wt.branch.clone(),
+            worker_id,
+            worker_name,
+            worker_state,
+            active_worker,
+            exists: false,
+            dirty_files: 0,
+            merged: true,
+            merge_target: None,
+            stale: true,
+            prunable,
+            reason,
+        };
+    }
+
+    let (dirty_files, dirty_err) = match changes(wt).await {
+        Ok(list) => (list.len(), None),
+        Err(e) => (1, Some(format!("status check failed: {e}"))),
+    };
+    let (merged, merge_target, merge_err) = if wt.branch.is_empty() || wt.branch == "HEAD" {
+        (false, None, Some("detached HEAD (not on a named branch)".into()))
+    } else {
+        match is_merged(Path::new(&wt.repo), &wt.branch, into).await {
+            Ok((m, target)) => (m, Some(target), None),
+            Err(e) => (false, None, Some(format!("merge check failed: {e}"))),
+        }
+    };
+
+    let (prunable, reason) = if active_worker {
+        (false, format!("active worker ({})", worker_state.as_deref().unwrap_or("active")))
+    } else if let Some(e) = dirty_err {
+        (false, e)
+    } else if dirty_files > 0 {
+        (false, format!("{dirty_files} uncommitted/untracked file{}", if dirty_files == 1 { "" } else { "s" }))
+    } else if let Some(e) = merge_err {
+        (false, e)
+    } else if !merged {
+        let tgt = merge_target.as_deref().unwrap_or("base");
+        (false, format!("branch {} is not merged into {tgt}", wt.branch))
+    } else {
+        let tgt = merge_target.as_deref().unwrap_or("base");
+        (true, format!("clean and merged into {tgt}"))
+    };
+
+    WorktreeStatus {
+        path: wt.path.clone(),
+        repo: wt.repo.clone(),
+        branch: wt.branch.clone(),
+        worker_id,
+        worker_name,
+        worker_state,
+        active_worker,
+        exists: true,
+        dirty_files,
+        merged,
+        merge_target,
+        stale: orphan || (prunable && !active_worker),
+        prunable,
+        reason,
+    }
+}
+
+/// Inspects an untracked directory under `<state>/worktrees/` if it is a git worktree.
+pub async fn inspect_orphan_dir(dir: &Path, into: Option<&str>) -> Option<WorktreeStatus> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let common = git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await.ok()?;
+    let common_path = PathBuf::from(&common);
+    let repo = common_path.parent()?.display().to_string();
+    let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await.unwrap_or_default();
+    let wt = Worktree { path: dir.display().to_string(), repo, branch, removed: false };
+    Some(inspect(&wt, None, None, None, false, into).await)
+}
+
+/// Formats inspected worktrees as concise plain text for the `worktrees` tool and CLI.
+pub fn format_list(items: &[WorktreeStatus]) -> String {
+    if items.is_empty() {
+        return "No seimei worktrees found.".into();
+    }
+    let mut lines = Vec::with_capacity(items.len());
+    for item in items {
+        let who = match (&item.worker_name, &item.worker_id, &item.worker_state) {
+            (Some(n), Some(id), Some(st)) => format!("{n} ({id}, {st})"),
+            _ => "orphan".into(),
+        };
+        let tag = if item.prunable { "prunable" } else { "keep" };
+        lines.push(format!(
+            "[{tag}] {who} | branch {} | {} | {}",
+            if item.branch.is_empty() { "(detached)" } else { &item.branch },
+            item.path,
+            item.reason
+        ));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +347,51 @@ mod tests {
         let err = add(&repo, "feat/dash", Some("--detach"), &wt_dash).await.unwrap_err();
         assert!(err.contains("invalid base_ref"), "{err}");
         assert!(!wt_dash.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn inspect_enforces_dirty_and_unmerged_safety_and_detects_merged() {
+        let base = std::env::temp_dir().join(format!("seimei-wt-gc-{}", crate::util::uuid4()));
+        let repo = base.join("repo");
+        init_repo(&repo).await;
+
+        // 1. Clean branch merged into main -> prunable.
+        let wt_merged_path = base.join("wt-merged");
+        let (wt_merged, _) = add(&repo, "feat/merged", None, &wt_merged_path).await.unwrap();
+        let st = inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("done".into()), false, Some("main")).await;
+        assert!(st.prunable && st.merged && st.dirty_files == 0, "{st:?}");
+
+        // 2. Dirty file on merged branch -> refused (!prunable).
+        std::fs::write(wt_merged_path.join("untracked.txt"), "wip\n").unwrap();
+        let st_dirty = inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("done".into()), false, Some("main")).await;
+        assert!(!st_dirty.prunable && st_dirty.dirty_files == 1, "{st_dirty:?}");
+        assert!(st_dirty.reason.contains("uncommitted"), "{}", st_dirty.reason);
+        std::fs::remove_file(wt_merged_path.join("untracked.txt")).unwrap();
+
+        // 3. Unmerged commit on branch -> refused (!prunable).
+        let wt_unmerged_path = base.join("wt-unmerged");
+        let (wt_unmerged, _) = add(&repo, "feat/unmerged", None, &wt_unmerged_path).await.unwrap();
+        std::fs::write(wt_unmerged_path.join("new.txt"), "work\n").unwrap();
+        git(&wt_unmerged_path, &["add", "new.txt"]).await.unwrap();
+        git(&wt_unmerged_path, &["commit", "-m", "unmerged work"]).await.unwrap();
+        let st_unmerged =
+            inspect(&wt_unmerged, Some("w2".into()), Some("beta".into()), Some("done".into()), false, Some("main")).await;
+        assert!(!st_unmerged.prunable && !st_unmerged.merged && st_unmerged.dirty_files == 0, "{st_unmerged:?}");
+        assert!(st_unmerged.reason.contains("not merged"), "{}", st_unmerged.reason);
+
+        // 4. Active worker on clean merged branch -> refused (!prunable).
+        let st_active =
+            inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("running".into()), true, Some("main")).await;
+        assert!(!st_active.prunable && st_active.active_worker, "{st_active:?}");
+
+        // 5. Cleanup works cleanly and safe delete_branch refuses unmerged without force.
+        remove(&wt_merged, false).await.unwrap();
+        delete_branch(&repo, "feat/merged", false).await.unwrap();
+        remove(&wt_unmerged, false).await.unwrap();
+        assert!(delete_branch(&repo, "feat/unmerged", false).await.is_err());
+        delete_branch(&repo, "feat/unmerged", true).await.unwrap();
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1161,6 +1161,47 @@
     "type": "object"
    },
    "name": "restart"
+  },
+  {
+   "description": "List or safely prune seimei-created git worktrees. Prune removes only merged/stale clean worktrees and strictly refuses active, dirty, or unmerged worktrees unless force=true (active workers are always refused).",
+   "inputSchema": {
+    "properties": {
+     "action": {
+      "type": "string",
+      "enum": [
+       "list",
+       "prune"
+      ],
+      "default": "list",
+      "description": "list (default) inspects all seimei worktrees; prune removes safe merged/stale ones"
+     },
+     "target": {
+      "type": "string",
+      "description": "optional worker id, worker name, branch name, or worktree folder name to filter"
+     },
+     "into": {
+      "type": "string",
+      "description": "optional git ref to check merge status against (default: origin/HEAD, origin/main, main, or HEAD)"
+     },
+     "dry_run": {
+      "type": "boolean",
+      "default": false,
+      "description": "with prune: preview what would be pruned or skipped without removing anything"
+     },
+     "force": {
+      "type": "boolean",
+      "default": false,
+      "description": "with prune: override dirty/unmerged safety refusals (still refuses active workers)"
+     },
+     "delete_branch": {
+      "type": "boolean",
+      "default": false,
+      "description": "with prune: also delete the local branch after removing the worktree"
+     }
+    },
+    "type": "object"
+   },
+   "name": "worktrees"
   }
  ],
  "shikigami": {

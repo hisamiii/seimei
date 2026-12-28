@@ -62,7 +62,7 @@ use seimei_core::util::{config_file, data_dir};
 /// How long a stop waits for the agents to close: each gets 5 s after its stdin closes, then 5 s after a SIGTERM.
 const AGENTS_CLOSE: Duration = Duration::from_secs(12);
 
-const COMMANDS: [&str; 14] = [
+const COMMANDS: [&str; 15] = [
     "serve",
     "setup",
     "update",
@@ -74,6 +74,7 @@ const COMMANDS: [&str; 14] = [
     "pair",
     "devices",
     "screen-password",
+    "worktrees",
     "plugin",
     "mcp",
     "browser-host",
@@ -94,6 +95,7 @@ usage: seimei [COMMAND] [OPTIONS]
   logout-all                    end every session
   lockdown                      end every session, remove every passkey, unpair every device
   screen-password [--clear]     the screen lock password the desktop plugin types
+  worktrees [list|prune]        list or safely prune merged/stale seimei worktrees (--into REF --target NAME --dry-run --force --delete-branch)
   mcp                           an MCP server for your own agent sessions: show_image and send_file to seimei's chat
   browser-host                  native-messaging host for the browser plugin extension
 
@@ -112,6 +114,13 @@ struct Args {
     model: Option<String>,
     /// `seimei plugin <name>`: which one.
     plugin: Option<String>,
+    /// `seimei worktrees [list|prune]` options.
+    wt_action: String,
+    wt_into: Option<String>,
+    wt_target: Option<String>,
+    wt_dry_run: bool,
+    wt_force: bool,
+    wt_delete_branch: bool,
 }
 
 fn args() -> Args {
@@ -125,6 +134,12 @@ fn args() -> Args {
         revoke: None,
         model: None,
         plugin: None,
+        wt_action: "list".into(),
+        wt_into: None,
+        wt_target: None,
+        wt_dry_run: false,
+        wt_force: false,
+        wt_delete_branch: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -134,6 +149,11 @@ fn args() -> Args {
             "--keep-sessions" => a.keep_sessions = true,
             "--clear" => a.clear = true,
             "--check" => a.check = true,
+            "--dry-run" => a.wt_dry_run = true,
+            "--force" => a.wt_force = true,
+            "--delete-branch" => a.wt_delete_branch = true,
+            "--into" => a.wt_into = it.next(),
+            "--target" => a.wt_target = it.next(),
             "--version" => a.command = "version".into(),
             "-h" | "--help" | "help" => {
                 print!("{USAGE}");
@@ -145,6 +165,7 @@ fn args() -> Args {
                 a.command = "plugin".into();
                 a.plugin = it.next();
             }
+            "list" | "prune" if a.command == "worktrees" => a.wt_action = x,
             c if COMMANDS.contains(&c) => a.command = c.into(),
             other => die(&format!("unknown argument {other}; `seimei --help` lists the commands")),
         }
@@ -296,7 +317,121 @@ fn account(auth: &Auth, a: &Args, state: &std::path::Path) {
                 path.display()
             );
         }
+        "worktrees" => {
+            let rt = stdio_runtime();
+            rt.block_on(worktrees_cli(&state, a));
+        }
         _ => unreachable!(),
+    }
+}
+
+async fn worktrees_cli(state: &std::path::Path, a: &Args) {
+    use seimei_core::workers::{ACTIVE, Record, worktree};
+    let workers_path = state.join("workers.json");
+    let mut recs: Vec<Record> = seimei_core::util::read_json(&workers_path)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let filter = a.wt_target.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let matches_filter = |st: &worktree::WorktreeStatus| -> bool {
+        let Some(f) = filter else { return true };
+        st.worker_id.as_deref() == Some(f)
+            || st.worker_name.as_deref() == Some(f)
+            || st.branch == f
+            || st.path == f
+            || std::path::Path::new(&st.path).file_name().and_then(|n| n.to_str()) == Some(f)
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for r in &recs {
+        let Some(wt) = r.worktree.as_ref().filter(|t| !t.removed) else { continue };
+        seen.insert(wt.path.clone());
+        let active = ACTIVE.contains(&r.state.as_str()) || matches!(r.state.as_str(), "starting" | "queued");
+        let st = worktree::inspect(
+            wt,
+            Some(r.id.clone()),
+            Some(r.name.clone()),
+            Some(r.state.clone()),
+            active,
+            a.wt_into.as_deref(),
+        )
+        .await;
+        if matches_filter(&st) {
+            items.push(st);
+        }
+    }
+    let wt_root = state.join("worktrees");
+    if let Ok(rd) = std::fs::read_dir(&wt_root) {
+        let mut dirs: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let pstr = dir.display().to_string();
+            if seen.contains(&pstr) {
+                continue;
+            }
+            if let Some(st) = worktree::inspect_orphan_dir(&dir, a.wt_into.as_deref()).await
+                && matches_filter(&st)
+            {
+                items.push(st);
+            }
+        }
+    }
+
+    if a.wt_action != "prune" {
+        println!("{}", worktree::format_list(&items));
+        return;
+    }
+
+    let mut changed = false;
+    let mut had_err = false;
+    for item in items {
+        let label = match (&item.worker_name, &item.worker_id) {
+            (Some(n), Some(id)) => format!("{n} ({id}, {})", item.branch),
+            _ => format!("{} ({})", item.path, item.branch),
+        };
+        if item.active_worker || (!item.prunable && !a.wt_force) {
+            println!("skip  {label}: {}", item.reason);
+            continue;
+        }
+        if a.wt_dry_run {
+            println!("would prune {label}: {} ({})", item.path, item.reason);
+            continue;
+        }
+        let wt = worktree::Worktree {
+            path: item.path.clone(),
+            repo: item.repo.clone(),
+            branch: item.branch.clone(),
+            removed: false,
+        };
+        match worktree::remove(&wt, a.wt_force).await {
+            Ok(()) => {
+                if let Some(wid) = item.worker_id.as_deref()
+                    && let Some(rec) = recs.iter_mut().find(|r| r.id == wid)
+                {
+                    if let Some(t) = rec.worktree.as_mut() {
+                        t.removed = true;
+                    }
+                    changed = true;
+                }
+                let mut note = format!("pruned {label}: {}", item.path);
+                if a.wt_delete_branch && !item.branch.is_empty() && item.branch != "HEAD" {
+                    match worktree::delete_branch(std::path::Path::new(&item.repo), &item.branch, a.wt_force).await {
+                        Ok(()) => note.push_str(&format!(" (deleted branch {})", item.branch)),
+                        Err(e) => note.push_str(&format!(" (branch kept: {e})")),
+                    }
+                }
+                println!("{note}");
+            }
+            Err(e) => {
+                eprintln!("error {label}: {e}");
+                had_err = true;
+            }
+        }
+    }
+    if changed {
+        seimei_core::util::save_json(&workers_path, &recs);
+    }
+    if had_err {
+        std::process::exit(1);
     }
 }
 
