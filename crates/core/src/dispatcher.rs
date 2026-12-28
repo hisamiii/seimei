@@ -900,6 +900,86 @@ mod tests {
         assert!(events.after(0).iter().any(|e| e["type"] == "assistant" && e["text"] == "held event reply"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn interrupted_compaction_resets_and_cid_deduplicates_retries() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("seimei-disp-sync-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: Arc::new(crate::cost::Cost::new(&dir)),
+            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            push,
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
+        let mut rx = d.rx.lock().unwrap().take().unwrap();
+
+        // Duplicate send with the same cid must not append a second user event or queue a second delivery.
+        d.send("retry me", &[], vec![], &[], Some("cid-dup-1"), None);
+        d.send("retry me", &[], vec![], &[], Some("cid-dup-1"), None);
+        let user_evs: Vec<_> = events.after(0).into_iter().filter(|e| e["type"] == "user").collect();
+        assert_eq!(user_evs.len(), 1);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+
+        // Interrupted compaction must clear compacting on same-id reconnect and preserve recall files on teardown.
+        let mut t = super::Turns::new(d);
+        t.set(Some(true), Some(true));
+        t.compacting = true;
+        std::fs::write(dir.join("compacted"), "").unwrap();
+        t.deferred_delivers.push_back(super::Cmd::Deliver {
+            text: "queued during compact".into(),
+            images: vec![],
+            src: Some(super::Source::User(1)),
+        });
+        t.requeue_deferred_offline();
+        assert!(!t.compacting);
+        assert!(dir.join("compacted").exists(), "teardown requeue must keep compacted file intact");
+        assert_eq!(t.pending.len(), 1);
+        assert_eq!(t.pending_raw_user.len(), 1);
+
+        // Same-id reconnect (`rolled(false)`) clears compacting even if teardown wasn't called first.
+        t.compacting = true;
+        t.rolled(false);
+        assert!(!t.compacting);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Lowercase, one space between words.
@@ -1192,6 +1272,8 @@ pub struct Dispatcher {
     pub drift: OnceLock<Text>,
     /// The open board items and running shikigami, for the block after a compaction; set by the wiring.
     pub recall: OnceLock<Text>,
+    /// Recent client send ids mapped to event ids so ambiguous-response retries do not double-post.
+    recent_cids: std::sync::Mutex<std::collections::VecDeque<(String, i64)>>,
 }
 
 impl crate::workers::Listener for Dispatcher {
@@ -1235,6 +1317,7 @@ impl Dispatcher {
             rx: std::sync::Mutex::new(Some(rx)),
             drift: OnceLock::new(),
             recall: OnceLock::new(),
+            recent_cids: std::sync::Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -1439,7 +1522,22 @@ impl Dispatcher {
                 ev["files"] = json!(shown);
             }
         }
+        let cid_key = cid.filter(|c| !c.is_empty());
+        let mut cid_guard = cid_key.map(|_| self.recent_cids.lock().unwrap());
+        if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref())
+            && let Some((_, existing_id)) = recent.iter().find(|(seen, _)| seen == c)
+        {
+            return *existing_id;
+        }
         let ev = self.events.add(ev);
+        let id = ev["id"].as_i64().unwrap_or(0);
+        if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref_mut()) {
+            if recent.len() >= 256 {
+                recent.pop_front();
+            }
+            recent.push_back((c.to_string(), id));
+        }
+        drop(cid_guard);
         let mut text = match voice {
             Some(("", false)) => format!("[voice] {text}"),
             Some(("", true)) => format!("[voice call] {text}"),
@@ -1489,7 +1587,6 @@ impl Dispatcher {
                 text += &listed.join("\n");
             }
         }
-        let id = ev["id"].as_i64().unwrap_or(0);
         let _ = self.tx.send(Cmd::Deliver { text, images, src: Some(Source::User(id)) });
         id
     }
@@ -1685,6 +1782,9 @@ impl Dispatcher {
                     (delay, failures) = (Duration::from_secs(1), 0);
                     let why = t.session(&mut *session, &mut rx).await;
                     t.route_held(false);
+                    t.compacting = false;
+                    // Mark disconnected before requeueing so deferred delivers stay raw offline without consuming recall state.
+                    t.set(Some(false), None);
                     t.requeue_deferred_offline();
                     self.takes_audio.store(false, Ordering::Relaxed);
                     session.close().await;
@@ -1928,9 +2028,10 @@ impl Turns {
 
     /// A session connected: when it is new in place of one that could not be resumed, its first message is seeded with the handoff and the After compaction block.
     fn rolled(&mut self, new: bool) {
-        // A handoff turn the last session did not finish: close its marker and release any waiter.
+        // A handoff or compaction turn the last session did not finish must not wedge or block the next session.
         self.route_held(false);
         self.cancel_handoff();
+        self.compacting = false;
         let handoff = self.d.state.join("handoff.md");
         if !new {
             let _ = std::fs::remove_file(&handoff);
@@ -1957,6 +2058,8 @@ impl Turns {
 
     /// Move any delivers held for an interrupted compaction turn back into the offline queue.
     fn requeue_deferred_offline(&mut self) {
+        self.compacting = false;
+        self.connected = false;
         while let Some(cmd) = self.deferred_delivers.pop_front() {
             self.offline(cmd);
         }
@@ -2129,7 +2232,7 @@ impl Turns {
                         }
                     },
                 },
-                _ = sleep_until(notes_due.unwrap_or_else(crate::util::far)), if notes_due.is_some() => {
+                _ = sleep_until(notes_due.unwrap_or_else(crate::util::far)), if notes_due.is_some() && !self.compacting => {
                     // Notes waited HOLD with no turn to ride on: they go now, as a turn of their own.
                     self.notes_due = None;
                     if !self.notes.is_empty() {
@@ -2259,7 +2362,6 @@ impl Turns {
             self.direct_tools = 0;
         }
         self.just_compacted = false;
-        self.compacting = false;
         let content = Content { text, images };
         self.set(None, Some(true));
         if let Some(s) = src {
@@ -2338,6 +2440,8 @@ impl Turns {
         }
         let text = format!("Compacting context at {}k tokens (cap {}k).", used / 1000, cap / 1000);
         self.events.add(json!({"type": "system", "lane": "t", "text": text}));
+        let prev_just = self.just_compacted;
+        let prev_ctx = self.last_compact_ctx;
         self.just_compacted = true;
         self.last_compact_ctx = Some(used);
         self.compacting = true;
@@ -2345,8 +2449,16 @@ impl Turns {
         self.set(None, Some(true));
         if let Err(e) = h.compact().await {
             eprintln!("seimei: cap compaction failed: {e}");
+            self.just_compacted = prev_just;
+            self.last_compact_ctx = prev_ctx;
             self.compacting = false;
             self.set(None, Some(false));
+            self.events.add(json!({
+                "type": "system",
+                "level": "error",
+                "lane": "t",
+                "text": format!("Context compaction failed: {e}")
+            }));
         }
     }
 
@@ -2369,13 +2481,21 @@ impl Turns {
         }
         let text = format!("Compacting older context while idle ({}k tokens).", used / 1000);
         self.events.add(json!({"type": "system", "lane": "t", "text": text}));
+        let prev_just = self.just_compacted;
         self.just_compacted = true;
         self.compacting = true;
         self.set(None, Some(true));
         if let Err(e) = h.compact().await {
             eprintln!("seimei: idle compaction failed: {e}");
+            self.just_compacted = prev_just;
             self.compacting = false;
             self.set(None, Some(false));
+            self.events.add(json!({
+                "type": "system",
+                "level": "error",
+                "lane": "t",
+                "text": format!("Idle compaction failed: {e}")
+            }));
         }
     }
 
