@@ -538,7 +538,11 @@ pub fn whole_window(
         format!("{head}\nIts last message (chars {start}..{end} of {total}):\n{slice}")
     };
     if end < total {
-        out += &format!("\n[... {} more characters left out; pass offset={end} or read {full}]", total - end);
+        if start == 0 {
+            out += &format!("\n[... {} more characters left out; all of it is in {full}]", total - end);
+        } else {
+            out += &format!("\n[... {} more characters left out; pass offset={end} or read {full}]", total - end);
+        }
     }
     out
 }
@@ -2361,7 +2365,7 @@ mod tests {
         // Reports larger than PEEK_FULL_MAX paginate cleanly via offset and tail_chars.
         let huge = format!("{}END_MARKER", "a".repeat(PEEK_FULL_MAX + 50));
         let page1 = whole_window("w1", Some(&huge), "w1.jsonl", None, None);
-        assert!(page1.contains(&format!("60 more characters left out; pass offset={PEEK_FULL_MAX}")), "{page1}");
+        assert!(page1.contains("60 more characters left out; all of it is in w1.jsonl"), "{page1}");
         let page2 = whole_window("w1", Some(&huge), "w1.jsonl", Some(PEEK_FULL_MAX), None);
         assert!(page2.contains("END_MARKER") && !page2.contains("more characters left out"), "{page2}");
         let tail = whole_window("w1", Some(&huge), "w1.jsonl", None, Some(25));
