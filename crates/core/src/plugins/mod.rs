@@ -797,6 +797,8 @@ impl Plugins {
     }
 
     /// Binds the plugin Unix socket before spawning the accept loop, so sessions started next can connect immediately.
+    /// Windows has no Unix peer credentials or `/proc` process trees for socket grants; built-in MCP runs over localhost `/_mcp/` instead.
+    #[cfg(unix)]
     pub fn bind_socket(&self) -> Option<seimei_proto::local::LocalListener> {
         let _ = std::fs::remove_file(&self.socket);
         let listener = match seimei_proto::local::LocalListener::bind(&self.socket) {
@@ -808,6 +810,12 @@ impl Plugins {
         };
         let _ = crate::util::set_mode(&self.socket, 0o600);
         Some(listener)
+    }
+
+    #[cfg(not(unix))]
+    pub fn bind_socket(&self) -> Option<seimei_proto::local::LocalListener> {
+        let _ = std::fs::remove_file(&self.socket);
+        None
     }
 
     /// The socket plugins raise cards through and forward calls to: one JSON line in, one out. {token, op: "card", card} gets {outcome}; {token, op: "call", plugin, tool, args} runs a hosted plugin's tool and gets its result.
@@ -1297,6 +1305,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_root_is_its_process_not_its_pid() {
         let me = std::process::id();

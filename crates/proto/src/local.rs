@@ -1,9 +1,5 @@
 //! Local (same-machine) sockets.
-//!
-//! On Unix these are Unix domain sockets. Windows has no Unix domain sockets in tokio, so a
-//! Windows listener binds a loopback TCP port and writes the port number to the socket's path;
-//! connecting reads that file back. Callers only ever name a path, so the API can stay the same
-//! on both platforms.
+//! Unix uses Unix domain sockets; Windows binds a loopback TCP port and writes the port number to the socket path so callers use the same path-based API.
 
 #[cfg(unix)]
 pub use tokio::net::{UnixListener as LocalListener, UnixStream as LocalStream};

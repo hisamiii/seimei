@@ -1,7 +1,5 @@
 //! Small OS shims: the numeric user id, signal names and ending a process.
-//!
-//! Unix sends real POSIX signals. Windows has no signals or process groups: every signal ends
-//! the process (and its children) through `taskkill`.
+//! Unix sends real POSIX signals; Windows has no signals or process groups, so every signal ends the process tree through `taskkill`.
 
 #[cfg(unix)]
 pub use libc::{SIGHUP, SIGINT, SIGKILL, SIGTERM};

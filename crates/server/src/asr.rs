@@ -1,8 +1,10 @@
 //! Dictation routes (docs/asr.md): `POST /api/asr` takes a 16 kHz mono WAV and the client's hint in `X-Seimei-Asr`, adds the context seimei knows and returns the text.
 //! `GET /api/asr/ws` streams 16 kHz mono PCM16 frames to `gemini-transcribe-live-1` and sends back live partial and final transcript events.
-//! A local client posts the same to `<state>/asr.sock` (mode 600 in the 700 state dir: this user only, no login), which also takes `/edit`.
+//! A local client posts the same to `<state>/asr.sock` (mode 600 in the 700 state dir on Unix; loopback TCP with a per-boot bearer token in `<state>/asr.token` on Windows), which also takes `/edit`.
 
 use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,6 +12,7 @@ use axum::Router;
 use axum::extract::ws::{Message, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use seimei_core::asr::google::LiveEvent;
@@ -409,18 +412,36 @@ async fn local_transcribe(State(app): Shared, req: Request) -> Response {
     run(app, req, "dictate").await
 }
 
-/// The local socket: no login (the file's mode keeps other users out), no Host or Origin checks.
+/// Rejects requests that do not carry the per-boot bearer token used on Windows loopback sockets.
+async fn require_local_token(State(expected): State<Arc<String>>, req: Request, next: Next) -> Response {
+    let valid = Auth::bearer_str(req.headers())
+        .is_some_and(|got| seimei_core::util::same(got.as_bytes(), expected.as_bytes()));
+    if !valid {
+        return text(StatusCode::UNAUTHORIZED, "Unauthorized.");
+    }
+    next.run(req).await
+}
+
+/// The local socket router: no Host or Origin checks; Unix relies on the socket's mode 0600, while Windows wraps it with a per-boot bearer token.
 pub fn local_router(app: Arc<App>) -> Router {
-    Router::new()
+    local_router_with_token(app, None)
+}
+
+/// Local dictation routes, optionally guarded by a per-boot bearer token.
+pub(crate) fn local_router_with_token(app: Arc<App>, token: Option<String>) -> Router {
+    let router = Router::new()
         .route("/asr", post(local_transcribe))
         .route("/edit", post(edited))
         .route("/context", post(local_context))
         .route("/status", get(status))
-        .with_state(app)
+        .with_state(app);
+    match token {
+        Some(tok) => router.layer(middleware::from_fn_with_state(Arc::new(tok), require_local_token)),
+        None => router,
+    }
 }
 
-/// The local socket listener as an axum `Listener`: `LocalListener` is a Unix socket on Unix and
-/// a loopback TCP socket on Windows, so the wrapper gives both one type axum can serve.
+/// The local socket listener as an axum `Listener`: Unix domain socket on Unix, loopback TCP on Windows.
 struct LocalIncoming(seimei_proto::local::LocalListener);
 
 impl axum::serve::Listener for LocalIncoming {
@@ -444,6 +465,16 @@ impl axum::serve::Listener for LocalIncoming {
     }
 }
 
+#[cfg(not(unix))]
+struct RemoveOnDrop(PathBuf);
+
+#[cfg(not(unix))]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Serve `<state>/asr.sock` until the process ends.
 pub async fn serve_socket(app: Arc<App>, state: &Path) {
     let path = state.join("asr.sock");
@@ -453,7 +484,19 @@ pub async fn serve_socket(app: Arc<App>, state: &Path) {
         Err(e) => return eprintln!("seimei: asr: {}: {e}", path.display()),
     };
     let _ = seimei_core::util::set_mode(&path, 0o600);
-    if let Err(e) = axum::serve(LocalIncoming(l), local_router(app)).await {
+    #[cfg(unix)]
+    let router = local_router(app);
+    #[cfg(not(unix))]
+    let (_token_guard, router) = {
+        // Loopback TCP on Windows has no mode bits, so clients present a per-boot bearer token from `<state>/asr.token`.
+        let token = seimei_core::util::token_urlsafe(32);
+        let token_path = state.join("asr.token");
+        if let Err(e) = seimei_core::util::write_file(&token_path, token.as_bytes()) {
+            return eprintln!("seimei: asr: {}: {e}", token_path.display());
+        }
+        (RemoveOnDrop(token_path), local_router_with_token(app, Some(token)))
+    };
+    if let Err(e) = axum::serve(LocalIncoming(l), router).await {
         eprintln!("seimei: asr: {}: {e}", path.display());
     }
 }

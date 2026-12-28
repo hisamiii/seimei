@@ -34,8 +34,8 @@ fn clock(id: libc::clockid_t) -> f64 {
     t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
 }
 
-/// (boot clock, monotonic clock) in seconds. On Windows the wall clock stands in for the boot
-/// clock and the process-wide monotonic Instant for the other, so a suspend shows as a gap.
+/// (boot clock, monotonic clock) in seconds.
+/// On Windows the wall clock stands in for the boot clock and a process-wide monotonic Instant for the other, so a suspend shows as a gap.
 #[cfg(unix)]
 fn clocks() -> (f64, f64) {
     (clock(libc::CLOCK_BOOTTIME), clock(libc::CLOCK_MONOTONIC))

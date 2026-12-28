@@ -1,9 +1,5 @@
 //! Windows process inspection: the parts of the `/proc` module the rest of seimei asks for.
-//!
-//! Windows has no `/proc` and no process trees to walk without Toolhelp APIs. Liveness and ending
-//! a process are implemented through the Win32 process API; the tree inspection helpers
-//! (cmdline, environ, children) return empty, so the features built on them — Claude Code session
-//! discovery, adoption and session grants — stay dormant on Windows.
+//! Liveness and ending a process use Win32 APIs; tree inspection helpers return empty, so session discovery, adoption and socket grants stay dormant on Windows.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -27,7 +23,7 @@ mod win {
         if pid <= 0 || pid > u32::MAX as i64 {
             return false;
         }
-        // SAFETY: plain Win32 calls on a handle we close right away.
+        // SAFETY: plain Win32 calls on a handle that is closed right away.
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
             if h.is_null() {
@@ -62,8 +58,8 @@ pub fn alive(pid: i64) -> bool {
     win::alive(pid)
 }
 
-/// Whether `pid` is still the same living process recorded with `start`. Windows has no start
-/// tick here, so any living process with that pid counts.
+/// Whether `pid` is still the same living process recorded with `start`.
+/// Windows has no start tick here, so any living process with that pid counts.
 pub fn alive_with_start_in(root: &Path, pid: i64, _start: u64) -> bool {
     stat_in(root, pid).is_some()
 }

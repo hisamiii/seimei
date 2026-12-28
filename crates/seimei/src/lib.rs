@@ -9,8 +9,8 @@ use seimei_plugin_browser::Browser;
 #[cfg(unix)]
 use seimei_plugin_desktop::DesktopPlugin;
 
-/// In the order setup offers them. The desktop, music and queue plugins drive Linux-only
-/// things (compositors, MPRIS players, the claude-queue shim), so Windows builds without them.
+/// In the order setup offers them.
+/// The desktop, music and queue plugins drive Linux-only tools (compositors, MPRIS players and the queue shim), so Windows builds without them.
 #[cfg(unix)]
 pub const BUILTINS: [Factory; 6] = [
     seimei_plugin_desktop::PLUGIN,

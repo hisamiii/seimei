@@ -4,7 +4,7 @@ Install seimei from a signed release, or build it from source, then run `seimei 
 
 ## Requirements
 
-seimei needs Linux on x86_64 (Windows x86_64 works too, see [windows.md](windows.md)) and at least one logged-in agent CLI (Claude Code, Antigravity CLI, Codex, Mistral Vibe, or dsh). The phone needs HTTPS in front of seimei.
+seimei runs on x86_64 Linux or Windows with at least one logged-in agent CLI, and the phone needs HTTPS in front of seimei. See [windows.md](windows.md) for Windows limits.
 
 - At least one supported agent CLI is installed and logged in as the user seimei runs as: Claude Code, `agy`, Codex, Mistral Vibe, or `dsh`. seimei drives those tools with their own logins and settings, so it needs no API key.
 - HTTPS in front of seimei lets the phone reach it. [reach.md](reach.md) has recipes for Tailscale and a Cloudflare tunnel. Without it, seimei works only in the server's own browser.
