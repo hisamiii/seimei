@@ -1347,7 +1347,9 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     };
     let limit = limit.clamp(0, 1000) as usize;
     let ev = app.events.clone();
-    let events: Vec<Event> = tokio::task::spawn_blocking(move || ev.before(before, limit)).await.unwrap_or_default();
+    let (events, last) = tokio::task::spawn_blocking(move || ev.before_with_last(before, limit))
+        .await
+        .unwrap_or_default();
     let events: Vec<Cow<Value>> = events.iter().map(|e| app.sized(e)).collect();
     let mut buf = Vec::with_capacity(events.len() * 256 + 1024);
     buf.extend_from_slice(b"{\"events\":[");
@@ -1358,7 +1360,7 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
         let _ = serde_json::to_writer(&mut buf, e.as_ref());
     }
     buf.extend_from_slice(b"],\"last\":");
-    let _ = serde_json::to_writer(&mut buf, &app.events.last_id());
+    let _ = serde_json::to_writer(&mut buf, &last);
     buf.extend_from_slice(b",\"state\":");
     let _ = serde_json::to_writer(&mut buf, &app.dispatcher.state());
     buf.extend_from_slice(b",\"workers\":");
@@ -1514,24 +1516,25 @@ async fn stream_events(
 ) {
     let mut shut = app.shutdown_rx();
     let ev = app.events.clone();
-    let missed = tokio::task::spawn_blocking(move || {
-        if last <= 0 || ev.last_id().saturating_sub(last) > STREAM_REPLAY_CAP as i64 {
-            let mut tail = ev.before(None, STREAM_REPLAY_CAP);
-            if last > 0 {
-                tail.retain(|e| e["id"].as_i64().is_some_and(|id| id > last));
-            }
-            tail
-        } else {
-            ev.after(last)
+    let (missed, reset, head_last) =
+        tokio::task::spawn_blocking(move || ev.after_bounded(last, STREAM_REPLAY_CAP))
+            .await
+            .unwrap_or_else(|_| (vec![], false, last));
+    if reset {
+        // Reset browser Last-Event-ID and tell clients to clear their timeline before replaying the bounded tail.
+        if !send_sse(tx, &mut shut, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n")).await {
+            return;
         }
-    })
-    .await
-    .unwrap_or_default();
+        last = 0;
+    }
     for ev in missed {
         if !send_sse(tx, &mut shut, sse(&app.sized(&ev))).await {
             return;
         }
         last = ev["id"].as_i64().unwrap_or(last);
+    }
+    if reset && last == 0 {
+        last = head_last;
     }
     let snaps = [
         app.dispatcher.state(),
@@ -2026,19 +2029,15 @@ const PAGE: usize = 400;
 
 /// Loads up to `PAGE` events from a worker or thread log, incrementally after `after` when still in range.
 pub(crate) async fn log_page(w: Arc<workers::Worker>, after: Option<i64>) -> (Vec<Event>, bool) {
-    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
-        Some(a) if a > 0 && a <= w.log.last_id() && w.log.last_id().saturating_sub(a) <= PAGE as i64 => {
-            (w.log.after(a), false)
+    tokio::task::spawn_blocking(move || match after {
+        Some(a) if a > 0 => {
+            let (events, reset, _) = w.log.after_bounded(a, PAGE);
+            (events, reset)
         }
         _ => (w.log.before(None, PAGE), true),
     })
     .await
-    .unwrap_or_else(|_| (vec![], true));
-    if events.len() > PAGE {
-        events.drain(..events.len() - PAGE);
-        reset = true;
-    }
-    (events, reset)
+    .unwrap_or_else(|_| (vec![], true))
 }
 
 /// A shikigami's row and its log: the last PAGE events, or those after ?after= (a page's cached copy).
@@ -3189,6 +3188,39 @@ surface = "#fafbff"
         assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(CSP));
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_events_emits_reset_when_cursor_overflows_or_exceeds_head() {
+        let (app, dir) = test_app("sse-reset", None, Default::default(), |_, events, _| {
+            for i in 1..=(STREAM_REPLAY_CAP as i64 + 5) {
+                events.add(json!({"type": "user", "text": format!("msg {i}")}));
+            }
+        });
+        let (tx, mut rx) = mpsc::channel(STREAM_REPLAY_CAP + 32);
+        let mut sub = app.events.subscribe_client();
+        let app_clone = app.clone();
+        let task = tokio::spawn(async move {
+            stream_events(&app_clone, &HeaderMap::new(), &mut sub, &tx, 1).await;
+        });
+        let first = rx.recv().await.unwrap().unwrap();
+        assert_eq!(first, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
+        let second = rx.recv().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&second).starts_with("id: 6\n"), "got: {:?}", second);
+        task.abort();
+
+        // Cursor ahead of log head also emits reset before replaying the head tail.
+        let (tx2, mut rx2) = mpsc::channel(STREAM_REPLAY_CAP + 32);
+        let mut sub2 = app.events.subscribe_client();
+        let app_clone2 = app.clone();
+        let task2 = tokio::spawn(async move {
+            stream_events(&app_clone2, &HeaderMap::new(), &mut sub2, &tx2, 999_999).await;
+        });
+        let first2 = rx2.recv().await.unwrap().unwrap();
+        assert_eq!(first2, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
+        task2.abort();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

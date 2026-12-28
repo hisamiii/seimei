@@ -701,31 +701,37 @@ impl EventLog {
 
     /// Up to `limit` stored events before id `first` (the newest when None), oldest first: the page's scrollback.
     pub fn before(&self, first: Option<i64>, limit: usize) -> Vec<Event> {
-        if limit == 0 {
-            return vec![];
-        }
+        self.before_with_last(first, limit).0
+    }
+
+    /// Like `before`, returning the log's `last_id` captured atomically with the snapshot so callers never miss events.
+    pub fn before_with_last(&self, first: Option<i64>, limit: usize) -> (Vec<Event>, i64) {
         let g = self.inner.lock().unwrap();
+        let snap_last = g.last_id;
+        if limit == 0 {
+            return (vec![], snap_last);
+        }
         let end = match first {
             None => g.events.len(),
             Some(f) => g.events.partition_point(|(e, _)| id(e) < f),
         };
         if !g.has_older || end >= limit {
-            return g.events.range(end.saturating_sub(limit)..end).map(|(e, _)| e.clone()).collect();
+            let out = g.events.range(end.saturating_sub(limit)..end).map(|(e, _)| e.clone()).collect();
+            return (out, snap_last);
         }
         drop(g);
-        let Ok(mut file) = File::open(&self.path) else { return vec![] };
-        let Ok(len) = file.metadata().map(|m| m.len()) else { return vec![] };
+        let Ok(mut file) = File::open(&self.path) else { return (vec![], snap_last) };
+        let Ok(len) = file.metadata().map(|m| m.len()) else { return (vec![], snap_last) };
         if len == 0 {
-            return vec![];
+            return (vec![], snap_last);
         }
+        let upper = first.map_or(snap_last.saturating_add(1), |f| f.min(snap_last.saturating_add(1)));
         // Full-log reads (`usize::MAX`) scan forward once instead of reversing the whole file.
         if limit >= 100_000 {
             let mut out = Vec::new();
             scan_disk_from(&self.path, None, |trimmed| {
                 let Ok(ev) = serde_json::from_slice::<Value>(trimmed) else { return true };
-                if let Some(f) = first
-                    && id(&ev) >= f
-                {
+                if id(&ev) >= upper {
                     return false;
                 }
                 out.push(Arc::new(ev));
@@ -734,7 +740,7 @@ impl EventLog {
             if out.len() > limit {
                 out.drain(..out.len() - limit);
             }
-            return out;
+            return (out, snap_last);
         }
         let stop_at = match first {
             None => len,
@@ -742,15 +748,11 @@ impl EventLog {
         };
         let mut rev = Vec::with_capacity(limit.min(4096));
         let _ = visit_lines_rev(&mut file, 0, stop_at, |line| {
-            if let Some(f) = first
-                && parse_id(line).is_some_and(|eid| eid >= f)
-            {
+            if parse_id(line).is_some_and(|eid| eid >= upper) {
                 return true;
             }
             if let Ok(ev) = serde_json::from_slice::<Value>(line) {
-                if let Some(f) = first
-                    && id(&ev) >= f
-                {
+                if id(&ev) >= upper {
                     return true;
                 }
                 rev.push(Arc::new(ev));
@@ -761,7 +763,45 @@ impl EventLog {
             true
         });
         rev.reverse();
-        rev
+        (rev, snap_last)
+    }
+
+    /// Up to `limit` events with `id > last`, plus `reset = true` when events were skipped or `last` is ahead of head.
+    pub fn after_bounded(&self, last: i64, limit: usize) -> (Vec<Event>, bool, i64) {
+        let g = self.inner.lock().unwrap();
+        let head = g.last_id;
+        if last > head {
+            drop(g);
+            let (evs, snap_last) = self.before_with_last(None, limit);
+            return (evs, true, snap_last);
+        }
+        if last == head {
+            return (vec![], false, head);
+        }
+        if last <= 0 {
+            drop(g);
+            let (evs, snap_last) = self.before_with_last(None, limit);
+            return (evs, false, snap_last);
+        }
+        if !g.has_older || g.events.front().is_some_and(|(e, _)| id(e) <= last) {
+            let start = g.events.partition_point(|(e, _)| id(e) <= last);
+            let avail = g.events.len().saturating_sub(start);
+            if avail > limit {
+                let from = g.events.len() - limit;
+                let out = g.events.range(from..).map(|(e, _)| e.clone()).collect();
+                return (out, true, head);
+            }
+            let out = g.events.range(start..).map(|(e, _)| e.clone()).collect();
+            return (out, false, head);
+        }
+        drop(g);
+        let (mut tail, snap_last) = self.before_with_last(None, limit.saturating_add(1));
+        tail.retain(|e| id(e) > last);
+        if tail.len() > limit {
+            tail.drain(..tail.len() - limit);
+            return (tail, true, snap_last);
+        }
+        (tail, false, snap_last)
     }
 }
 
@@ -1124,6 +1164,49 @@ mod tests {
             assert_eq!(cur, prev + 1);
             prev = cur;
         }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn before_with_last_and_after_bounded_detect_gaps_and_resets() {
+        let (l, p) = log("bounded");
+        for i in 1..=15 {
+            l.add(json!({"type": "user", "text": format!("m{i}")}));
+        }
+        let (snap, last) = l.before_with_last(None, 5);
+        assert_eq!(last, 15);
+        assert_eq!(snap.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![11, 12, 13, 14, 15]);
+        let (empty, head) = l.before_with_last(None, 0);
+        assert!(empty.is_empty());
+        assert_eq!(head, 15);
+
+        // Exact fit within cap does not signal reset.
+        let (evs, reset, h) = l.after_bounded(10, 5);
+        assert!(!reset);
+        assert_eq!(h, 15);
+        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![11, 12, 13, 14, 15]);
+
+        // Overflow beyond cap returns newest `limit` with reset = true.
+        let (evs, reset, h) = l.after_bounded(5, 4);
+        assert!(reset);
+        assert_eq!(h, 15);
+        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![12, 13, 14, 15]);
+
+        // Cursor ahead of head (e.g. log replaced) signals reset = true with tail.
+        let (evs, reset, h) = l.after_bounded(99, 3);
+        assert!(reset);
+        assert_eq!(h, 15);
+        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![13, 14, 15]);
+
+        // Disk-fallback path behaves identically when cache is smaller than the replay window.
+        l.set_cache(2);
+        let (evs, reset, _) = l.after_bounded(10, 5);
+        assert!(!reset);
+        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![11, 12, 13, 14, 15]);
+        let (evs, reset, _) = l.after_bounded(5, 4);
+        assert!(reset);
+        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![12, 13, 14, 15]);
+
         let _ = std::fs::remove_file(&p);
     }
 }
