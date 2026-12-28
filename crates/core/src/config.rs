@@ -2451,4 +2451,66 @@ description = "Bob"
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+
+    #[test]
+    fn validate_usage_and_locks_tables() {
+        let good: toml::Table = toml::from_str(
+            r#"
+            [agents.helper]
+            command = "helper-acp"
+            usage = false
+            usage_command = ["/usr/local/bin/helper-usage", "--json"]
+            usage_timeout_secs = 15
+            usage_ttl_secs = 90
+
+            [usage]
+            harnesses = ["claude", "billing"]
+            timeout_secs = 20
+            ttl_secs = 120
+
+            [usage.custom.billing]
+            label = "API Budget"
+            usage_command = "/usr/local/bin/budget-usage --json"
+            timeout_secs = 10
+            ttl_secs = 60
+
+            [locks.deploy]
+            check_command = ["/usr/local/bin/check-deploy.sh"]
+            timeout_secs = 45
+            "#,
+        )
+        .unwrap();
+        assert!(validate_table(&good).is_ok(), "{:?}", validate_table(&good));
+
+        let bad: toml::Table = toml::from_str(
+            r#"
+            [agents.helper]
+            command = "helper-acp"
+            usage = "nope"
+            usage_command = ""
+            usage_timeout_secs = 999
+
+            [usage]
+            harnesses = "not-an-array"
+            ttl_secs = 1
+
+            [usage.custom.broken]
+            label = "Missing command"
+
+            [locks.deploy]
+            check_command = []
+            timeout_secs = 0
+            "#,
+        )
+        .unwrap();
+        let errs = validate_table(&bad).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("usage must be a boolean")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("usage_command")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("usage_timeout_secs")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[usage] harnesses")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[usage] ttl_secs")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[usage.custom.broken]")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[locks.deploy] check_command")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[locks.deploy] timeout_secs")), "{errs:?}");
+    }
 }

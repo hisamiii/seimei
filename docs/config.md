@@ -15,6 +15,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `name` | `seimei` | user-facing name shown in the web UI, apps and notifications |
 | | `web` | `true` | `false` runs only the plugins, without the phone server |
 | | `adb` | 5590 | the watch's adb relay ([watch-adb.md](watch-adb.md)); 0 is off |
+| | `restart_command` | none | detached command run by the `restart` tool; unset exits 75 |
 | `[theme]` | `preset` | `catppuccin` | `catppuccin`, `rose-pine`, `gruvbox`, `nord`, `material-you`, or `oled` |
 | | `mode` | `system` | default color mode: `system`, `light` or `dark` |
 | | `accent` | `mauve` | Catppuccin accent name, or `#RGB`/`#RRGGBB` hex accent |
@@ -40,11 +41,25 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `deny_paths` | `[]` | extra paths no agent may read or edit |
 | `[plugins]` | `enabled` | `[]` | the plugins to load |
 | `[workers]` | `harness` | `claude` | default shikigami harness when summon names none |
+| | `brief_prefix` | empty | optional rules prepended to every worker prompt |
 | `[agents.<name>]` | `command`, `args`, `env` | none | an ACP or Codex agent for sessions |
 | | `protocol` | `acp` | `codex` for `codex app-server` |
 | | `model` | none | default ACP model id set on session open |
 | | `models` | `[]` | ACP model ids summon and tune may pick |
 | | `account_command` | none | a helper that picks the login account per session |
+| | `usage` | `true` | set `false` to opt this agent out of usage tracking |
+| | `usage_command` | none | external command (string or argv array) returning usage JSON |
+| | `usage_timeout_secs` | `[usage] timeout_secs` | per-agent timeout for `usage_command` (1 to 120 s) |
+| | `usage_ttl_secs` | `[usage] ttl_secs` | per-agent cache TTL for `usage_command` (5 to 3600 s) |
+| `[usage]` | `harnesses` | derived from config | explicit ordered list of active usage harnesses |
+| | `timeout_secs` | 20 | default timeout for `usage_command` hooks (1 to 120 s) |
+| | `ttl_secs` | 120 | default cache TTL for `usage_command` hooks (5 to 3600 s) |
+| `[usage.custom.<name>]` | `usage_command` | required | external command (string or argv array) returning usage JSON |
+| | `label` | `<name>` | display title in the Usage tab |
+| | `usage` | `true` | set `false` to disable this custom usage source |
+| | `timeout_secs`, `ttl_secs` | `[usage]` defaults | per-source timeout and cache TTL overrides |
+| `[locks.<name>]` | `check_command` | none | gate command run after a lock holder exits before handoff |
+| | `timeout_secs` | 30 | timeout for `check_command` (1 to 300 s) |
 | `[asr]` | `mode` | `transcribe` | `transcribe` for text, or `voice_note` for native WAV |
 | | `google_key_file` | none | direct Gemini API key for live streaming (`gemini-transcribe-live-1`) |
 | | `google_model` | `gemini-transcribe-live-1` | direct Google live transcription model |
@@ -110,7 +125,31 @@ Notes on the keys:
 - An ACP agent is one `[agents.<name>]` entry, picked as `harness = "acp:<name>"`. Examples are `command = "vibe-acp"` for Mistral Vibe or `command = "agy"` with `args = ["acp"]` for Antigravity CLI. It keeps its own login, and its permission requests become cards. The first entry that runs `agy` is also where the user's own `agy` sessions go on when adopted.
 - Setting `model` on `[agents.<name>]` (or `[dispatcher] model`) calls ACP `session/set_model` on open. Setting `models` lets summon and tune pick among those model ids for shikigami on that agent.
 - `account_command` on `[agents.<name>]` runs a helper each time a session opens, as `<cmd> env --account <auto|name> --json`. The helper answers the environment to inject and the variables to drop, so one agent config can draw on several logins. Summon's `account` option picks `auto` or an account name. The pick is saved on the worker's record, so a reconnect resumes on the same login. A helper that fails fails the session rather than silently using the default login; with no accounts enrolled, the default login applies.
-- `[workers] harness` sets the default shikigami harness when summon leaves `harness` unset.
+- `[usage]` controls which harnesses appear in the Usage tab and `/api/usage`, `/api/usage/today`, and `/api/cost`. By default, seimei derives active harnesses from `[dispatcher] harness`, `[workers] harness`, `[agents.*]` entries without `usage = false`, and `[usage.custom.*]` entries instead of scanning unrelated harness folders on disk. Setting `[usage] harnesses = [...]` overrides both membership and display order.
+- `usage_command` on `[agents.<name>]` or `[usage.custom.<name>]` accepts a command string or argv array and runs with timeout, TTL caching, and per-source failure isolation. A failing hook surfaces its error for that source without clearing cached readings or affecting other harnesses. The script prints JSON to stdout:
+
+```json
+{
+  "label": "API Budget",
+  "windows": [
+    { "name": "5-hour", "pct": 12.5, "resets_at": "2026-12-29T05:00:00Z", "detail": "25 / 200 req" },
+    { "name": "Weekly", "pct": 34.5, "resets_at": 1798848000, "detail": "$34.50 / $100" }
+  ],
+  "accounts": [
+    {
+      "name": "primary",
+      "detail": "active",
+      "windows": [
+        { "name": "Weekly", "pct": 40.0, "resets_at": "2026-12-29T05:00:00Z" }
+      ]
+    }
+  ]
+}
+```
+
+- `accounts`, `label`, `resets_at`, and `detail` are optional; `resets_at` accepts an RFC3339 timestamp or Unix epoch seconds.
+- `[locks.<name>]` configures an optional `check_command` for shikigami summoned with `lock = "<name>"`. Only one running shikigami holds a given lock name at a time; others queue FIFO and auto-start when released. When `check_command` is set, seimei runs it after a holder exits with `SEIMEI_LOCK_NAME`, `SEIMEI_PREV_WORKER_ID`, `SEIMEI_PREV_WORKER_NAME`, `SEIMEI_PREV_WORKER_STATE`, `SEIMEI_NEXT_WORKER_ID`, and `SEIMEI_NEXT_WORKER_NAME` in its environment. A non-zero exit or timeout fails closed, marks ready waiters `blocked`, and wakes the dispatcher.
+- `[workers] harness` sets the default shikigami harness when summon leaves `harness` unset. `[workers] brief_prefix` prepends global rules to every worker prompt alongside any per-project `.seimei/workers.md` or `WORKERS.md`.
 - `harness` takes the same values as summon's harness option. A Codex dispatcher is an `[agents.<name>]` entry with `protocol = "codex"`.
 - On an ACP agent or Codex, `[approvals] dispatcher` works as for an ACP shikigami: seimei applies the mode, and what is left becomes a card. The agent uses its own auto-compaction window, so `compact_window` applies to Claude Code only. `model` sets `--model` on Claude Code, the thread model on Codex, or `session/set_model` on ACP. Idle and manual compaction work on Claude Code and Antigravity CLI.
 - A changed `harness` starts a fresh session on the next start, seeded with the last handoff and the After compaction block.
@@ -163,6 +202,7 @@ seimei devices [--revoke ID] list or unpair phones
 seimei logout-all            end every session
 seimei lockdown              end every session, remove every passkey, unpair every phone
 seimei screen-password [--clear]  the screen lock password the desktop plugin types
+seimei worktrees [list|prune]     list or safely prune merged/stale seimei worktrees (--into REF --target NAME --dry-run --force --delete-branch)
 seimei mcp                   an MCP server for your own sessions: show_image, send_file and show_artifact to the chat
 ```
 

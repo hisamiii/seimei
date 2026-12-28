@@ -13,6 +13,7 @@ Start with [install.md](install.md), then [reach.md](reach.md) to bring seimei t
 - [voice-direct.md](voice-direct.md): direct voice mode, where the dispatcher is the voice: turn taking, pre-think, speech and its latency.
 - [watch-adb.md](watch-adb.md): adb on the server reaching the watch's adbd through the watch app, with its wifi off.
 - [dispatcher-harness.md](dispatcher-harness.md): architecture and capability matrix for running the dispatcher on Claude Code, ACP or Codex.
+- [multi-project.md](multi-project.md): conventions, 3-tier memory templates, and `triggers.toml` cues for juggling multiple projects in one stream.
 - [troubleshooting.md](troubleshooting.md): logs, a page that does not load, logins, failed turns, notifications, a leak.
 
 To contribute, read [CONTRIBUTING.md](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md). Report security problems as [SECURITY.md](../SECURITY.md) says.

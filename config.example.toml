@@ -125,6 +125,29 @@ enabled = []
 # model = "mistral-5-0-flash"        # default model via ACP session/set_model
 # models = ["mistral-5-0-flash"]     # model ids summon and tune may pick
 # account_command = "/path/to/account-helper"   # optional login helper: each session runs as the account it picks, auto or the summon account option
+# usage = true                       # set false to exclude this agent from Usage tab and quota polling
+# usage_command = ["/path/to/usage-helper", "--json"]   # optional external multi-window usage hook (string or argv array)
+# usage_timeout_secs = 20            # optional per-agent timeout for usage_command (1-120s)
+# usage_ttl_secs = 120               # optional per-agent cache TTL for usage_command (5-3600s)
+
+# Usage tab harness order and optional external usage hooks.
+# By default, active harnesses come from [dispatcher].harness, [workers].harness, [agents.*] (unless usage = false), and [usage.custom.*].
+# [usage]
+# harnesses = ["claude", "codex", "billing"]   # optional explicit ordered override
+# timeout_secs = 20                            # default timeout for usage_command hooks (1-120s)
+# ttl_secs = 120                               # default cache TTL for usage_command hooks (5-3600s)
+#
+# [usage.custom.billing]
+# label = "API Budget"
+# usage_command = ["/path/to/usage-script", "--json"]
+# timeout_secs = 15
+# ttl_secs = 300
+
+# Optional named mutex checks for summon lock = "<name>".
+# Runs after a lock holder exits and before handing the lock to the next queued waiter; non-zero exit fails closed and marks waiters blocked.
+# [locks.deploy]
+# check_command = ["/path/to/check-clean-deploy.sh"]
+# timeout_secs = 30
 
 [asr]
 # Dictation (docs/asr.md): the app's and the page's mic, and a local dictate tool through <state>/asr.sock.
