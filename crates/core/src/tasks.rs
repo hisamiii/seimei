@@ -24,7 +24,9 @@ const ARCHIVE_KEEP: usize = 5000;
 /// A paused item (or one of a paused project) untouched this long may be dead: seimei asks the user, once.
 pub const PAUSED_STALE: f64 = 3.0 * 86400.0;
 /// A linked task's state for each shikigami state: it works, waits on a question, or finished and waits for seimei's check (failed ones too: seimei looks at those first); a stop or a restart parks it; given to the user, it is theirs to carry on (release makes them its owner).
-const FOLLOW: [(&str, &str); 9] = [
+const FOLLOW: [(&str, &str); 11] = [
+    ("queued", "open"),
+    ("blocked", "paused"),
     ("starting", "running"),
     ("running", "running"),
     ("laptop", "running"),

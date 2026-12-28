@@ -480,6 +480,7 @@ fn main() {
         let _ = app.pool.brief_prefix.set(prefix);
     }
     let _ = app.pool.deny_paths.set(seimei_core::permissions::deny_paths(&cfg.approvals));
+    let _ = app.pool.locks.set(seimei_core::workers::locks_from(cfg.locks.as_ref()));
     let _ = app.watches.detach.set(detach());
     let restart_cmd = cfg.server.restart_command.clone().filter(|c| !c.trim().is_empty());
     wire(&app);

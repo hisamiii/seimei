@@ -159,6 +159,21 @@
       "minimum": 1,
       "maximum": 50,
       "description": "optional shared message cap per channel before rejecting and escalating to you (default 20, hard cap 50)"
+     },
+     "lock": {
+      "type": "string",
+      "description": "optional named mutex (e.g. deploy, db, gpu); only one running worker may hold a given lock name at a time, and others queue FIFO and auto-start when released"
+     },
+     "after": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "optional list of upstream shikigami names or ids that must finish cleanly (done) before this worker auto-starts; if any upstream fails or stops, this worker is marked blocked"
+     },
+     "after_handoff": {
+      "type": "boolean",
+      "description": "with after: whether to auto-attach upstream final summaries and edited file lists on launch (default true)"
      }
     },
     "required": [

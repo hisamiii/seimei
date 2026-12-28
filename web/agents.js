@@ -14,6 +14,7 @@ function stateText(w) {
   const at = atTime(w.updated);
   const since = at.replace(/^at /, '').replace(/^on /, '');
   return {
+    queued: 'Queued', blocked: `Blocked ${at}`,
     starting: 'Starting', running: `Working since ${since}`, asking: 'Needs you', done: `Finished ${at}`,
     failed: `Failed ${at}`, stopped: `Stopped ${at}`, interrupted: `Interrupted ${at}`,
     laptop: `In a terminal on the server since ${since}`, released: `Your session since ${since}`,
@@ -127,12 +128,12 @@ function sessionDisplayName(raw, project, kind) {
 }
 
 export function fromWorker(w) {
-  const state = w.state === 'asking' ? 'ask' : ACTIVE.has(w.state) ? 'work' : 'done';
+  const state = w.state === 'asking' ? 'ask' : ACTIVE.has(w.state) ? 'work' : w.state === 'queued' ? 'idle' : 'done';
   return {
     kind: 'worker', id: w.id, name: w.name, project: w.project, context: w.context, state, since: w.updated,
-    line: state === 'ask' ? (w.question || '') : state === 'work' ? workerLine(w) : (w.summary || stateText(w)),
-    bad: w.state === 'failed', end: w.state, archived: !!w.archived, quiet: !!w.quiet, peers: w.can_message || [],
-    find: [w.name, w.task, w.summary, w.now && `${w.now.id} ${w.now.title}`],
+    line: state === 'ask' ? (w.question || '') : state === 'work' ? workerLine(w) : (w.blocked_reason || w.summary || stateText(w)),
+    bad: w.state === 'failed' || w.state === 'blocked', end: w.state, archived: !!w.archived, quiet: !!w.quiet, peers: w.can_message || [],
+    find: [w.name, w.task, w.summary, w.lock, w.blocked_reason, w.now && `${w.now.id} ${w.now.title}`],
   };
 }
 

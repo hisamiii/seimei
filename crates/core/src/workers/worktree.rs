@@ -32,27 +32,31 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Makes a worktree at `path` for the checkout that holds `cwd`: on `branch`, from `base_ref` (or HEAD) when the branch is new.
-/// Returns it, and the folder in it that stands for `cwd` (the same subfolder).
-pub async fn add(cwd: &Path, branch: &str, base_ref: Option<&str>, path: &Path) -> Result<(Worktree, PathBuf), String> {
+/// Validates that `cwd` is inside a git checkout and that `branch` and optional `base_ref` are valid.
+/// Returns the repository top-level path.
+pub async fn validate_add(cwd: &Path, branch: &str, base_ref: Option<&str>) -> Result<PathBuf, String> {
     let none = |_| format!("worktree needs a git checkout, and {} is in none", cwd.display());
     let top = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"]).await.map_err(none)?);
     if git(&top, &["check-ref-format", "--branch", branch]).await.is_err() || branch.starts_with('-') {
         return Err(format!("worktree: \"{branch}\" is not a branch name git takes"));
     }
-    let base = match base_ref.map(str::trim).filter(|b| !b.is_empty()) {
-        Some(b) => {
-            if b.starts_with('-') {
-                return Err(format!("worktree: invalid base_ref \"{b}\""));
-            }
-            let verify = format!("{b}^{{commit}}");
-            git(&top, &["rev-parse", "--verify", "--quiet", &verify])
-                .await
-                .map_err(|_| format!("worktree: base_ref \"{b}\" does not exist in {}", top.display()))?;
-            Some(b)
+    if let Some(b) = base_ref.map(str::trim).filter(|b| !b.is_empty()) {
+        if b.starts_with('-') {
+            return Err(format!("worktree: invalid base_ref \"{b}\""));
         }
-        None => None,
-    };
+        let verify = format!("{b}^{{commit}}");
+        git(&top, &["rev-parse", "--verify", "--quiet", &verify])
+            .await
+            .map_err(|_| format!("worktree: base_ref \"{b}\" does not exist in {}", top.display()))?;
+    }
+    Ok(top)
+}
+
+/// Makes a worktree at `path` for the checkout that holds `cwd`: on `branch`, from `base_ref` (or HEAD) when the branch is new.
+/// Returns it, and the folder in it that stands for `cwd` (the same subfolder).
+pub async fn add(cwd: &Path, branch: &str, base_ref: Option<&str>, path: &Path) -> Result<(Worktree, PathBuf), String> {
+    let top = validate_add(cwd, branch, base_ref).await?;
+    let base = base_ref.map(str::trim).filter(|b| !b.is_empty());
     if path.exists() {
         return Err(format!("worktree: {} is there already", path.display()));
     }

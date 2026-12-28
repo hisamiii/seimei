@@ -100,6 +100,7 @@ async fn acp_own_tools() {
             max_peer_turns: None,
             channels: vec![],
             max_channel_messages: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -263,6 +264,7 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
         max_peer_turns,
         channels: vec![],
         max_channel_messages: None,
+        ..Default::default()
     };
 
     // Unlinked worker does not see message_peer in tools/list over stdio MCP.
@@ -473,6 +475,7 @@ async fn acp_group_channel_broadcast_direct_tune_and_cap_escalation() {
         max_peer_turns: None,
         channels,
         max_channel_messages,
+        ..Default::default()
     };
 
     // alpha and beta join #team-x on summon (cap 2); gamma starts outside any channel.

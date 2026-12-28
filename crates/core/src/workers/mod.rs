@@ -183,7 +183,40 @@ const CHANNEL_DEDUPE_SECS: f64 = 60.0;
 
 /// Whether a worker or side thread in `state` can be stopped.
 pub fn stoppable(state: &str) -> bool {
-    ACTIVE.contains(&state) || state == "starting"
+    ACTIVE.contains(&state) || matches!(state, "starting" | "queued")
+}
+
+/// Default timeout for `[locks.<name>] check_command` hooks.
+const DEFAULT_LOCK_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Configuration for a named worker mutex from `[locks.<name>]` in `config.toml`.
+#[derive(Clone, Debug)]
+pub struct LockSpec {
+    pub check_command: Option<Vec<String>>,
+    pub timeout: Duration,
+}
+
+/// Parses `[locks.<name>]` entries from `config.toml`.
+pub fn locks_from(cfg: Option<&toml::Table>) -> BTreeMap<String, LockSpec> {
+    let mut out = BTreeMap::new();
+    for (name, val) in cfg.into_iter().flatten() {
+        let Some(sub) = val.as_table() else { continue };
+        let check_command = sub.get("check_command").and_then(|v| match crate::config::parse_command_argv(v) {
+            Ok(argv) => Some(argv),
+            Err(e) => {
+                eprintln!("seimei: [locks.{name}] check_command ignored: {e}");
+                None
+            }
+        });
+        let timeout = sub
+            .get("timeout_secs")
+            .and_then(|v| v.as_integer())
+            .filter(|&n| n > 0)
+            .map(|n| Duration::from_secs(n as u64))
+            .unwrap_or(DEFAULT_LOCK_CHECK_TIMEOUT);
+        out.insert(name.clone(), LockSpec { check_command, timeout });
+    }
+    out
 }
 
 /// How long stop waits for a cancelled turn to end before closing a hung session.
@@ -545,6 +578,30 @@ pub struct Record {
     pub adopted: Option<String>,
     /// The git worktree summon made for it; cwd is in it.
     pub worktree: Option<Worktree>,
+    /// Optional named mutex held by this worker while running (FIFO queue on contention).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<String>,
+    /// Whether this worker currently holds its named mutex.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lock_held: bool,
+    /// Upstream worker IDs that must finish cleanly ("done") before this worker launches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    /// When true, final summaries and edited files from `after` upstreams are prepended on launch.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub after_handoff: bool,
+    /// Explanation when a queued worker transitions to "blocked" (upstream failed or lock check failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    /// Base task prompt saved while waiting in "queued" state until launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_task: Option<String>,
+    /// Deferred worktree branch to create when launching from "queued".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_worktree: Option<String>,
+    /// Deferred worktree base_ref to branch from when launching from "queued".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_base_ref: Option<String>,
     /// A side thread's own fields; None for a shikigami.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<Thread>,
@@ -1045,7 +1102,19 @@ impl Worker {
     }
 
     /// Interrupts its turn and ends its process; returns once that is done.
+    /// A queued or blocked worker has no process yet and transitions directly to stopped.
     pub async fn stop(self: &Arc<Self>) {
+        if matches!(self.state().as_str(), "queued" | "blocked") {
+            self.set("stopped", |r| {
+                r.lock_held = false;
+                r.queued_task = None;
+                r.queued_worktree = None;
+                r.queued_base_ref = None;
+                r.summary = "Stopped while queued".into();
+            });
+            self.pool().report(self, "stopped", "");
+            return;
+        }
         let (done, rx) = oneshot::channel();
         self.cmd(Cmd::Stop { done });
         let _ = rx.await;
@@ -3076,6 +3145,7 @@ enum PeerRotateErr {
 }
 
 /// What summon gets: every pick, made for this task.
+#[derive(Default)]
 pub struct Summon {
     pub name: String,
     pub task: String,
@@ -3114,6 +3184,12 @@ pub struct Summon {
     pub channels: Vec<String>,
     /// Optional cap on total broadcasts per shared channel (default 20, hard cap 50).
     pub max_channel_messages: Option<u32>,
+    /// Optional named mutex; only one running worker holds a given lock name at a time (FIFO queue).
+    pub lock: Option<String>,
+    /// Optional upstream worker names or ids that must finish cleanly ("done") before launching.
+    pub after: Vec<String>,
+    /// Whether to auto-attach upstream final summaries when `after` upstreams finish (default true).
+    pub after_handoff: Option<bool>,
 }
 
 struct PeerState {
@@ -3293,6 +3369,10 @@ pub struct Pool {
     pub thread_model: OnceLock<String>,
     /// The paths no agent may read or edit (config [approvals] deny_paths), set once at startup.
     pub deny_paths: OnceLock<Vec<String>>,
+    /// Configured named lock checks (`[locks.<name>]`), set once at startup.
+    pub locks: OnceLock<BTreeMap<String, LockSpec>>,
+    /// Serializes named-lock acquisition, check_command hooks, and DAG queued-worker promotion.
+    sched_lock: tokio::sync::Mutex<()>,
     /// Set once a clean server restart has been scheduled via the `restart` tool.
     pub restart_pending: AtomicBool,
     /// Callback wired by the binary to perform a deferred restart once the current dispatcher turn finishes.
@@ -3350,6 +3430,8 @@ impl Pool {
                 thread_harness: OnceLock::new(),
                 thread_model: OnceLock::new(),
                 deny_paths: OnceLock::new(),
+                locks: OnceLock::new(),
+                sched_lock: tokio::sync::Mutex::new(()),
                 restart_pending: AtomicBool::new(false),
                 on_restart: OnceLock::new(),
                 batch: Mutex::new(vec![]),
@@ -3547,6 +3629,16 @@ impl Pool {
         if !r.channel_turns.is_empty() {
             out["channel_turns"] = json!(r.channel_turns);
         }
+        if let Some(lock) = &r.lock {
+            out["lock"] = json!(lock);
+            out["lock_held"] = json!(r.lock_held);
+        }
+        if !r.after.is_empty() {
+            out["after"] = json!(r.after);
+        }
+        if let Some(reason) = &r.blocked_reason {
+            out["blocked_reason"] = json!(reason);
+        }
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
             out["now"] = json!({"id": id, "title": title});
@@ -3574,7 +3666,12 @@ impl Pool {
         let at = now();
         let list: Vec<Value> = (self.all().iter())
             .map(|w| w.rec())
-            .filter(|r| r.state != "released" && (ACTIVE.contains(&r.state.as_str()) || at - r.updated < RECENT))
+            .filter(|r| {
+                r.state != "released"
+                    && (ACTIVE.contains(&r.state.as_str())
+                        || matches!(r.state.as_str(), "queued" | "blocked")
+                        || at - r.updated < RECENT)
+            })
             .map(|r| {
                 let mut row = self.info(&r);
                 for (k, v) in brief_of(&r).as_object().into_iter().flatten() {
@@ -3931,6 +4028,9 @@ impl Pool {
             && self.watches.get().is_some_and(|ws| ws.bundles_worker(&w.id));
         // Everything but a stop the user asked for (or an end covered by a bundled watch) wakes the dispatcher.
         self.tell(&w.id, &line, event != "stopped" && !bundled, Some(&format!("report:{}", w.id)));
+        if matches!(event, "done" | "failed" | "stopped" | "interrupted" | "blocked") {
+            self.schedule_after_end(&w.id, event);
+        }
     }
 
     /// Passive note after a worker finishes a turn that handed off to a linked peer (no full report card, no wakeup).
@@ -3945,6 +4045,330 @@ impl Pool {
             format!("handed off to peer: {summary}")
         };
         self.tell(&w.id, &note, false, Some(&format!("report:{}", w.id)));
+        self.schedule_after_end(&w.id, "done");
+    }
+
+    /// Returns whether a summon with `lock` and `after` would enter `"queued"` instead of launching immediately.
+    pub fn will_queue(&self, lock: Option<&str>, after: &[String]) -> bool {
+        let lock = lock.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(l) = lock
+            && self.lock_is_busy(l, None)
+        {
+            return true;
+        }
+        for key in after {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(up) = self.find(key)
+                && up.state() != "done"
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn lock_spec(&self, name: &str) -> Option<&LockSpec> {
+        self.locks.get().and_then(|m| m.get(name))
+    }
+
+    fn lock_is_busy(&self, lock_name: &str, ignore_id: Option<&str>) -> bool {
+        self.all().iter().any(|w| {
+            if ignore_id == Some(w.id.as_str()) {
+                return false;
+            }
+            let r = w.rec();
+            r.lock.as_deref() == Some(lock_name)
+                && (r.lock_held || matches!(r.state.as_str(), "starting" | "running" | "asking"))
+        })
+    }
+
+    fn build_after_handoff(&self, after_ids: &[String], base_task: &str) -> String {
+        let mut blocks = Vec::new();
+        for up_id in after_ids {
+            let Some(up) = self.get(up_id) else { continue };
+            let pr = up.rec();
+            let fb = if !pr.result.trim().is_empty() {
+                Some(pr.result)
+            } else if !pr.summary.trim().is_empty() {
+                Some(pr.summary)
+            } else {
+                None
+            };
+            let log_path = up.log.path().to_path_buf();
+            let summary = crate::tools::peek_log_last_assistant(&log_path).or(fb);
+            let (files, extra) = crate::tools::edited_files_from_log(&log_path, crate::tools::HANDOFF_FILES_MAX);
+            blocks.push(crate::tools::format_handoff(&pr.name, &up.id, summary.as_deref(), &files, extra));
+        }
+        if blocks.is_empty() {
+            base_task.to_string()
+        } else {
+            format!("{}\n\n---\n\n{base_task}", blocks.join("\n\n"))
+        }
+    }
+
+    fn schedule_after_end(&self, ended_id: &str, ended_state: &str) {
+        let Some(pool) = self.me.upgrade() else { return };
+        let id = ended_id.to_string();
+        let st = ended_state.to_string();
+        tokio::spawn(async move {
+            pool.process_queues(Some(id), Some(st)).await;
+        });
+    }
+
+    /// Marks `w` blocked with `reason`, emits a worker card + urgent dispatcher wakeup, and returns its id.
+    fn mark_blocked(&self, w: &Arc<Worker>, reason: &str) {
+        w.set("blocked", |r| {
+            r.lock_held = false;
+            r.blocked_reason = Some(reason.to_string());
+            r.summary = first_line(reason, 160);
+            r.queued_task = None;
+            r.queued_worktree = None;
+            r.queued_base_ref = None;
+        });
+        let _ = self.events.add(json!({
+            "type": "worker",
+            "worker": w.id,
+            "name": w.name(),
+            "event": "blocked",
+            "text": chars(reason, 4000),
+        }));
+        self.tell(&w.id, &format!("blocked: {reason}"), true, Some(&format!("blocked:{}", w.id)));
+    }
+
+    /// Propagates upstream failure/stop/block to all transitive `"queued"` dependents so none hang forever.
+    fn propagate_blocked(&self, roots: Vec<(String, String, String)>) {
+        let mut queue = std::collections::VecDeque::from(roots);
+        let mut seen = HashSet::new();
+        while let Some((bad_id, bad_name, bad_state)) = queue.pop_front() {
+            if !seen.insert(bad_id.clone()) {
+                continue;
+            }
+            for w in self.all() {
+                let r = w.rec();
+                if r.state != "queued" || !r.after.contains(&bad_id) {
+                    continue;
+                }
+                let reason = format!("upstream {bad_name} ({bad_id}) {bad_state}");
+                self.mark_blocked(&w, &reason);
+                queue.push_back((w.id.clone(), r.name, "blocked".into()));
+            }
+        }
+    }
+
+    async fn run_lock_check(&self, lock_name: &str, prev: &Record, next: &Record) -> Result<(), String> {
+        let Some(spec) = self.lock_spec(lock_name) else { return Ok(()) };
+        let Some(argv) = spec.check_command.as_ref() else { return Ok(()) };
+        let Some((prog, args)) = argv.split_first() else { return Ok(()) };
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(args)
+            .env("SEIMEI_LOCK_NAME", lock_name)
+            .env("SEIMEI_PREV_WORKER_ID", &prev.id)
+            .env("SEIMEI_PREV_WORKER_NAME", &prev.name)
+            .env("SEIMEI_PREV_WORKER_STATE", &prev.state)
+            .env("SEIMEI_NEXT_WORKER_ID", &next.id)
+            .env("SEIMEI_NEXT_WORKER_NAME", &next.name)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(spec.timeout, cmd.output())
+            .await
+            .map_err(|_| format!("check_command timed out after {}s", spec.timeout.as_secs()))?
+            .map_err(|e| format!("could not run check_command {prog:?}: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("exit {}", out.status)
+            };
+            Err(detail)
+        }
+    }
+
+    /// Serializes lock handoffs (`check_command`), DAG upstream failure propagation, and FIFO promotion of ready `"queued"` workers.
+    pub async fn process_queues(self: Arc<Self>, ended_id: Option<String>, ended_state: Option<String>) {
+        let _sched = self.sched_lock.lock().await;
+
+        let mut released_lock: Option<(String, Record)> = None;
+        if let Some(eid) = ended_id.as_deref()
+            && let Some(ended_w) = self.get(eid)
+        {
+            let prev_rec = ended_w.rec();
+            if prev_rec.lock_held
+                && let Some(lname) = prev_rec.lock.clone()
+            {
+                ended_w.edit(|r| r.lock_held = false);
+                let mut updated_prev = prev_rec.clone();
+                if let Some(st) = ended_state.as_deref() {
+                    updated_prev.state = st.to_string();
+                }
+                released_lock = Some((lname, updated_prev));
+            }
+            if let Some(st) = ended_state.as_deref()
+                && matches!(st, "failed" | "stopped" | "interrupted" | "blocked")
+            {
+                self.propagate_blocked(vec![(eid.to_string(), prev_rec.name, st.to_string())]);
+            }
+        }
+
+        // Sweep any queued worker whose upstream already ended non-done (e.g. after restart).
+        let mut stale_bad = Vec::new();
+        for w in self.all() {
+            let r = w.rec();
+            if r.state != "queued" || r.after.is_empty() {
+                continue;
+            }
+            for up_id in &r.after {
+                match self.get(up_id) {
+                    Some(up) => {
+                        let ust = up.state();
+                        if matches!(ust.as_str(), "failed" | "stopped" | "interrupted" | "blocked") {
+                            stale_bad.push((up_id.clone(), up.name(), ust));
+                            break;
+                        }
+                    }
+                    None => {
+                        self.mark_blocked(&w, &format!("upstream worker {up_id} no longer exists"));
+                        stale_bad.push((w.id.clone(), r.name.clone(), "blocked".into()));
+                        break;
+                    }
+                }
+            }
+        }
+        if !stale_bad.is_empty() {
+            self.propagate_blocked(stale_bad);
+        }
+
+        // If a lock was just released and has a ready FIFO waiter, run its configured check_command before handoff.
+        if let Some((lname, prev_rec)) = released_lock {
+            let mut waiters: Vec<(f64, String, Arc<Worker>)> = self
+                .all()
+                .into_iter()
+                .filter_map(|w| {
+                    let r = w.rec();
+                    if r.state != "queued" || r.lock.as_deref() != Some(lname.as_str()) {
+                        return None;
+                    }
+                    let deps_done = r.after.iter().all(|id| self.get(id).is_some_and(|u| u.state() == "done"));
+                    deps_done.then(|| (r.created, r.id, w))
+                })
+                .collect();
+            waiters.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            if let Some((_, _, first_waiter)) = waiters.first() {
+                let next_rec = first_waiter.rec();
+                if let Err(err) = self.run_lock_check(&lname, &prev_rec, &next_rec).await {
+                    let reason = format!("lock \"{lname}\" check_command failed: {err}");
+                    let mut blocked_roots = Vec::new();
+                    for (_, _, w) in waiters {
+                        let name = w.name();
+                        self.mark_blocked(&w, &reason);
+                        blocked_roots.push((w.id.clone(), name, "blocked".into()));
+                    }
+                    self.propagate_blocked(blocked_roots);
+                }
+            }
+        }
+
+        // Promote ready queued workers in strict FIFO order (created, id).
+        let mut queued: Vec<(f64, String, Arc<Worker>)> = self
+            .all()
+            .into_iter()
+            .filter_map(|w| {
+                let r = w.rec();
+                (r.state == "queued").then(|| (r.created, r.id, w))
+            })
+            .collect();
+        queued.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (_, _, w) in queued {
+            let r = w.rec();
+            if r.state != "queued" {
+                continue;
+            }
+            let deps_done = r.after.iter().all(|id| self.get(id).is_some_and(|u| u.state() == "done"));
+            if !deps_done {
+                continue;
+            }
+            if let Some(lname) = r.lock.as_deref()
+                && self.lock_is_busy(lname, Some(&w.id))
+            {
+                continue;
+            }
+            if self.running() >= crate::tools::MAX_RUNNING {
+                continue;
+            }
+
+            // Prepare deferred worktree (if any) and assemble upstream handoff summaries at launch time.
+            let mut created_wt: Option<Worktree> = None;
+            if let Some(branch) = r.queued_worktree.as_deref() {
+                let wt_at = self.state.join("worktrees").join(format!("{}-{}", w.id, r.name));
+                match worktree::add(Path::new(&r.cwd), branch, r.queued_base_ref.as_deref(), &wt_at).await {
+                    Ok((wt, inner)) => {
+                        w.edit(|rec| {
+                            rec.cwd = inner.display().to_string();
+                            rec.worktree = Some(wt.clone());
+                        });
+                        created_wt = Some(wt);
+                    }
+                    Err(e) => {
+                        let reason = format!("worktree setup failed on launch: {e}");
+                        self.mark_blocked(&w, &reason);
+                        self.propagate_blocked(vec![(w.id.clone(), r.name.clone(), "blocked".into())]);
+                        continue;
+                    }
+                }
+            }
+
+            let base_task = r.queued_task.clone().unwrap_or_else(|| r.task.clone());
+            let launch_prompt = if !r.after.is_empty() && r.after_handoff {
+                self.build_after_handoff(&r.after, &base_task)
+            } else {
+                base_task
+            };
+            let holds_lock = r.lock.is_some();
+            w.set("starting", |rec| {
+                rec.task = launch_prompt.clone();
+                rec.lock_held = holds_lock;
+                rec.summary.clear();
+                rec.queued_task = None;
+                rec.queued_worktree = None;
+                rec.queued_base_ref = None;
+            });
+            self.summoned(&w, &launch_prompt);
+            if let Err(e) = w.send(&launch_prompt, None, vec![]).await {
+                if let Some(wt) = &created_wt {
+                    w.close().await;
+                    let _ = worktree::remove(wt, true).await;
+                }
+                self.plugins.forget(&w.name(), Some(&w.id));
+                w.set("failed", |rec| {
+                    rec.lock_held = false;
+                    rec.summary = first_line(&e, 160);
+                    if let Some(wt) = &created_wt {
+                        rec.worktree = Some(Worktree { removed: true, ..wt.clone() });
+                        rec.cwd = wt.repo.clone();
+                    }
+                });
+                let _ = self.events.add(json!({
+                    "type": "worker",
+                    "worker": w.id,
+                    "name": w.name(),
+                    "event": "failed",
+                    "text": chars(&e, 4000),
+                }));
+                self.tell(&w.id, &format!("failed to start from queue: {e}"), true, Some(&format!("report:{}", w.id)));
+                self.propagate_blocked(vec![(w.id.clone(), w.name(), "failed".into())]);
+            }
+        }
     }
 
     /// Its task on the board: the one seimei named, or a new one (project from its folder unless given).
@@ -4128,6 +4552,7 @@ impl Pool {
             max_peer_turns: rec.max_peer_turns,
             channels: rec.channels.clone(),
             max_channel_messages: rec.max_channel_messages,
+            ..Summon::default()
         };
         let inherited = (!rec.can_message.is_empty()
             || !rec.peer_turns.is_empty()
@@ -4340,23 +4765,78 @@ impl Pool {
                 (None, ids, BTreeMap::new(), BTreeMap::new())
             }
         };
+        let lock = match s.lock.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+            None => None,
+            Some(l) if l.chars().count() > 64 || l.chars().any(|c| c.is_control()) => {
+                return Err("lock must be 64 characters or fewer without control characters".into());
+            }
+            Some(l) => Some(l.to_string()),
+        };
+        let mut after_ids: Vec<String> = Vec::new();
+        for key in &s.after {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let Some(up) = self.find(key) else {
+                return Err(format!("no shikigami \"{key}\" for after dependency"));
+            };
+            if up.is_thread() {
+                return Err(format!("cannot depend on side thread \"{key}\""));
+            }
+            let up_rec = up.rec();
+            if up_rec.state == "released" {
+                return Err(format!("cannot depend on released shikigami \"{}\"", up_rec.name));
+            }
+            if matches!(up_rec.state.as_str(), "failed" | "stopped" | "interrupted" | "blocked") {
+                return Err(format!(
+                    "cannot depend on {} ({}): already {}",
+                    up_rec.name, up.id, up_rec.state
+                ));
+            }
+            if !after_ids.contains(&up.id) {
+                after_ids.push(up.id.clone());
+            }
+        }
+        let after_handoff = s.after_handoff.unwrap_or(true);
+
+        // Serialize lock/DAG scheduling checks so concurrent summons for the same lock never race.
+        let sched = self.sched_lock.lock().await;
+        let deps_done = after_ids.iter().all(|id| self.get(id).is_some_and(|u| u.state() == "done"));
+        let lock_busy = lock.as_deref().is_some_and(|l| {
+            self.lock_is_busy(l, None)
+                || self.all().iter().any(|w| {
+                    let r = w.rec();
+                    r.state == "queued" && r.lock.as_deref() == Some(l)
+                })
+        });
+        let should_queue = !deps_done || lock_busy;
+
         let id = hex(&random_bytes(4));
-        let created_new_wt = existing_wt.is_none();
+        let created_new_wt = existing_wt.is_none() && !should_queue;
         let base_ref = s.base_ref.as_deref().map(str::trim).filter(|b| !b.is_empty());
-        let (cwd, tree) = match existing_wt {
-            Some(wt) => (path.display().to_string(), Some(wt)),
-            None => match s.worktree.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        let wt_branch = s.worktree.as_deref().map(str::trim).filter(|b| !b.is_empty());
+        if wt_branch.is_none() && base_ref.is_some() {
+            return Err("base_ref requires worktree".into());
+        }
+        let (cwd, tree, queued_worktree, queued_base_ref) = match existing_wt {
+            Some(wt) => (path.display().to_string(), Some(wt), None, None),
+            None => match wt_branch {
+                Some(branch) if should_queue => {
+                    worktree::validate_add(&path, branch, base_ref).await?;
+                    (
+                        path.display().to_string(),
+                        None,
+                        Some(branch.to_string()),
+                        base_ref.map(String::from),
+                    )
+                }
                 Some(branch) => {
                     let at = self.state.join("worktrees").join(format!("{id}-{name}"));
                     let (wt, inner) = worktree::add(&path, branch, base_ref, &at).await?;
-                    (inner.display().to_string(), Some(wt))
+                    (inner.display().to_string(), Some(wt), None, None)
                 }
-                None => {
-                    if base_ref.is_some() {
-                        return Err("base_ref requires worktree".into());
-                    }
-                    (path.display().to_string(), None)
-                }
+                None => (path.display().to_string(), None, None, None),
             },
         };
         let mut tools: Vec<String> = vec![];
@@ -4365,19 +4845,47 @@ impl Pool {
                 tools.push(t.clone());
             }
         }
+        let launch_prompt = if !should_queue && !after_ids.is_empty() && after_handoff {
+            self.build_after_handoff(&after_ids, &task_prompt)
+        } else {
+            task_prompt.clone()
+        };
+        let queued_summary = if should_queue {
+            let mut reasons = Vec::new();
+            if !deps_done {
+                let pending: Vec<String> = after_ids
+                    .iter()
+                    .filter_map(|uid| self.get(uid))
+                    .filter(|u| u.state() != "done")
+                    .map(|u| u.name())
+                    .collect();
+                if !pending.is_empty() {
+                    reasons.push(format!("after {}", pending.join(", ")));
+                }
+            }
+            if lock_busy
+                && let Some(l) = &lock
+            {
+                reasons.push(format!("lock \"{l}\""));
+            }
+            format!("Queued ({})", reasons.join("; "))
+        } else {
+            String::new()
+        };
         let rec = Record {
             id,
             name: name.clone(),
-            task: task_prompt.clone(),
+            task: launch_prompt.clone(),
             cwd: cwd.clone(),
             model,
             effort: s.effort.clone(),
             context_cap: s.context.clone(),
             subagents,
             session_id: uuid4(),
-            state: "starting".into(),
+            state: if should_queue { "queued".into() } else { "starting".into() },
             created: at,
             updated: at,
+            summary: queued_summary,
             mode: s.mode.clone(),
             quiet: s.quiet,
             ephemeral: s.ephemeral,
@@ -4394,6 +4902,14 @@ impl Pool {
             account: s.account.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(String::from),
             tools,
             worktree: tree.clone(),
+            lock: lock.clone(),
+            lock_held: !should_queue && lock.is_some(),
+            after: after_ids,
+            after_handoff,
+            blocked_reason: None,
+            queued_task: should_queue.then_some(task_prompt.clone()),
+            queued_worktree,
+            queued_base_ref,
             ..Record::default()
         };
         // Never started: no record and no newly created worktree stay behind.
@@ -4490,8 +5006,26 @@ impl Pool {
                 peer.evict_idle().await;
             }
         }
-        self.summoned(&w, &task_prompt);
-        if let Err(e) = w.send(&task_prompt, None, vec![]).await {
+        // Release scheduling lock before sending or returning queued.
+        drop(sched);
+        if should_queue {
+            self.changed_workers();
+            let r = w.rec();
+            let _ = self.events.add(json!({
+                "type": "worker",
+                "worker": w.id,
+                "name": r.name,
+                "event": "queued",
+                "text": r.summary,
+                "cwd": r.cwd,
+                "model": r.model,
+                "lock": r.lock,
+                "after": r.after,
+            }));
+            return Ok(w);
+        }
+        self.summoned(&w, &launch_prompt);
+        if let Err(e) = w.send(&launch_prompt, None, vec![]).await {
             rollback_peers(true);
             if touched_peers {
                 self.changed_workers();
@@ -4506,6 +5040,7 @@ impl Pool {
             // Its card is in the chat already: it shows as failed, not as starting for good.
             self.plugins.forget(&w.name(), Some(&w.id));
             w.set("failed", |r| {
+                r.lock_held = false;
                 r.summary = first_line(&e, 160);
                 if created_new_wt
                     && let Some(wt) = &tree
@@ -4518,6 +5053,7 @@ impl Pool {
             });
             let _ = self.events.add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
                 "text": chars(&e, 4000)}));
+            self.schedule_after_end(&w.id, "failed");
             return Err(e);
         }
         Ok(w)
@@ -4762,6 +5298,10 @@ impl Pool {
         let names = resumed.iter().map(|w| w.name()).collect();
         if !resumed.is_empty() {
             tokio::spawn(self.clone().resume_all(resumed));
+        }
+        // Re-evaluate any persisted queued workers (lock waiters or DAG dependents) after restart.
+        if self.all().iter().any(|w| w.state() == "queued") {
+            tokio::spawn(self.clone().process_queues(None, None));
         }
         names
     }
@@ -5767,6 +6307,7 @@ mod tests {
                 max_peer_turns: None,
                 channels: vec![],
                 max_channel_messages: None,
+                ..Default::default()
             })
             .await
             .err()
@@ -6131,6 +6672,7 @@ mod tests {
                 max_peer_turns: None,
                 channels: vec![],
                 max_channel_messages: None,
+                ..Default::default()
             })
             .await
             .err()
@@ -6172,6 +6714,7 @@ mod tests {
                 max_peer_turns: None,
                 channels: vec![],
                 max_channel_messages: None,
+                ..Default::default()
             })
             .await
             .err()
@@ -6259,6 +6802,7 @@ mod tests {
             max_peer_turns: None,
             channels: vec![],
             max_channel_messages: None,
+            ..Default::default()
         };
 
         assert!(pool.summon(mk("w1")).await.is_err());
@@ -6320,6 +6864,7 @@ mod tests {
                 max_peer_turns: None,
                 channels: vec![],
                 max_channel_messages: None,
+                ..Default::default()
             })
             .await
             .err()

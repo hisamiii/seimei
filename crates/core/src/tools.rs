@@ -1145,8 +1145,17 @@ impl Tools {
         if !bad.is_empty() {
             return text(&bad, true);
         }
+        let lock = opt("lock");
+        let after: Vec<String> = match a.get("after") {
+            None | Some(Value::Null) => vec![],
+            Some(Value::Array(items)) => items.iter().map(as_text).filter(|s| !s.trim().is_empty()).collect(),
+            Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+            Some(_) => return text("Could not summon: after must be a list of worker names or ids.", true),
+        };
+        let after_handoff = a.get("after_handoff").and_then(Value::as_bool);
         let running = self.pool.running();
-        if running >= MAX_RUNNING && a["confirmed"] != true {
+        let will_queue = self.pool.will_queue(lock.as_deref(), &after);
+        if !will_queue && running >= MAX_RUNNING && a["confirmed"] != true {
             return text(
                 &format!(
                     "{running} shikigami are already running. Ask the user before starting more, then call again with \
@@ -1224,6 +1233,9 @@ impl Tools {
             max_peer_turns,
             channels,
             max_channel_messages,
+            lock,
+            after,
+            after_handoff,
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -1232,8 +1244,9 @@ impl Tools {
         let r = w.rec();
         let effort = r.effort.as_deref().filter(|e| !e.is_empty()).unwrap_or("default");
         let sub_note = if r.subagents.is_empty() { String::new() } else { format!(", subagents on {}", r.subagents) };
+        let verb = if r.state == "queued" { "Queued" } else { "Summoned" };
         let mut said = format!(
-            "Summoned {} ({}) in {} on {}, effort {effort}, mode {}, context {}{sub_note}.",
+            "{verb} {} ({}) in {} on {}, effort {effort}, mode {}, context {}{sub_note}.",
             r.name,
             w.id,
             r.cwd,
@@ -1241,6 +1254,25 @@ impl Tools {
             w.mode(),
             r.context_cap,
         );
+        if let Some(l) = r.lock.as_deref() {
+            if r.lock_held {
+                said += &format!(" Holds lock \"{l}\".");
+            } else {
+                said += &format!(" Waiting on lock \"{l}\".");
+            }
+        }
+        if !r.after.is_empty() {
+            let deps: Vec<String> = r
+                .after
+                .iter()
+                .map(|id| match self.pool.get(id) {
+                    Some(u) => format!("{} ({id})", u.name()),
+                    None => id.clone(),
+                })
+                .collect();
+            let handoff_note = if r.after_handoff { " with auto-handoff" } else { "" };
+            said += &format!(" After: {}{handoff_note}.", deps.join(", "));
+        }
         if let Some(role) = r.role.as_deref() {
             said += &format!(" Role: {role}.");
         }
@@ -2042,13 +2074,23 @@ impl Tools {
                 if let Some(t) = w["worktree"].as_object().filter(|t| t["removed"] != true) {
                     line += &format!(" (worktree on {} of {})", as_text(&t["branch"]), as_text(&t["repo"]));
                 }
+                if let Some(l) = w["lock"].as_str().filter(|s| !s.is_empty()) {
+                    let held = if w["lock_held"] == true { "holding" } else { "waiting" };
+                    line += &format!(", lock {l} ({held})");
+                }
+                if let Some(after) = w["after"].as_array().filter(|a| !a.is_empty()) {
+                    let ids: Vec<String> = after.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                    line += &format!(", after [{}]", ids.join(", "));
+                }
                 if w["quiet"] == true {
                     line += ", quiet";
                 }
                 if w["ephemeral"] == true {
                     line += ", ephemeral";
                 }
-                if !s("summary").is_empty() {
+                if !s("blocked_reason").is_empty() {
+                    line += &format!(": blocked ({})", s("blocked_reason"));
+                } else if !s("summary").is_empty() {
                     line += &format!(": {}", s("summary"));
                 }
                 line

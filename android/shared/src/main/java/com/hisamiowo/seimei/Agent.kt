@@ -23,6 +23,8 @@ fun stateText(w: JSONObject): String {
     val at = atTime(w.optDouble("updated", 0.0))
     val since = at.removePrefix("at ").removePrefix("on ")
     return when (w.str("state")) {
+        "queued" -> "Queued"
+        "blocked" -> "Blocked $at"
         "starting" -> "Starting"
         "running" -> "Working since $since"
         "asking" -> "Needs you"
@@ -115,7 +117,12 @@ fun JSONObject.context(): Int? = if (has("context") && !isNull("context")) optIn
 
 fun fromWorker(w: JSONObject): Agent {
     val st = w.str("state")
-    val state = if (st == "asking") "ask" else if (st in ACTIVE) "work" else "done"
+    val state = when {
+        st == "asking" -> "ask"
+        st in ACTIVE -> "work"
+        st == "queued" -> "idle"
+        else -> "done"
+    }
     val peers = w.optJSONArray("can_message")?.let { arr ->
         List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
     }.orEmpty()
@@ -124,10 +131,10 @@ fun fromWorker(w: JSONObject): Agent {
         when (state) {
             "ask" -> w.str("question")
             "work" -> workerLine(w)
-            else -> w.str("summary").ifEmpty { stateText(w) }
+            else -> w.str("blocked_reason").ifEmpty { w.str("summary").ifEmpty { stateText(w) } }
         },
-        bad = st == "failed", end = st, archived = w.optBoolean("archived"), quiet = w.optBoolean("quiet"),
-        find = listOf(w.str("name"), w.str("task"), w.str("summary"),
+        bad = st == "failed" || st == "blocked", end = st, archived = w.optBoolean("archived"), quiet = w.optBoolean("quiet"),
+        find = listOf(w.str("name"), w.str("task"), w.str("summary"), w.str("lock"), w.str("blocked_reason"),
             w.optJSONObject("now")?.let { "${it.str("id")} ${it.str("title")}" } ?: ""),
         peers = peers,
     )
