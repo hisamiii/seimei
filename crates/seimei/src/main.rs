@@ -319,7 +319,7 @@ fn account(auth: &Auth, a: &Args, state: &std::path::Path) {
         }
         "worktrees" => {
             let rt = stdio_runtime();
-            rt.block_on(worktrees_cli(&state, a));
+            rt.block_on(worktrees_cli(state, a));
         }
         _ => unreachable!(),
     }

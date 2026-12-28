@@ -675,10 +675,10 @@ impl Usage {
         } else {
             h["accounts"] = Value::Array(accounts);
         }
-        h.as_object_mut().map(|m| {
+        if let Some(m) = h.as_object_mut() {
             m.shift_remove("error");
             m.shift_remove("error_at");
-        });
+        }
         h["source"] = json!("command");
         h["status"] = json!("allowed");
         h["updated"] = json!(now());

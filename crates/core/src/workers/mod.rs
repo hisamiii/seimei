@@ -4399,7 +4399,7 @@ impl Pool {
                         return None;
                     }
                     let deps_done = r.after.iter().all(|id| self.get(id).is_some_and(|u| u.state() == "done"));
-                    deps_done.then(|| (r.created, r.id, w))
+                    deps_done.then_some((r.created, r.id, w))
                 })
                 .collect();
             waiters.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -4424,7 +4424,7 @@ impl Pool {
             .into_iter()
             .filter_map(|w| {
                 let r = w.rec();
-                (r.state == "queued").then(|| (r.created, r.id, w))
+                (r.state == "queued").then_some((r.created, r.id, w))
             })
             .collect();
         queued.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
