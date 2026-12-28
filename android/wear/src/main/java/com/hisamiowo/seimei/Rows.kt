@@ -170,6 +170,10 @@ fun ItemRow(it: Item, vm: Model, lane: String, onFold: (String) -> Unit = {}) {
         is Item.Shown -> Picture(it.file, it.caption, vm)
         is Item.Sent -> Chip(it.file.name, Icons.doc)
         is Item.Artifact -> Chip(it.artifact.title.ifEmpty { "Artifact" }, Icons.code)
+        is Item.Hop -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            T("${it.from} -> ${it.to}", size = LABEL, color = t.text3, weight = FontWeight.Medium, lines = 1)
+            if (it.text.isNotEmpty()) T(it.text, size = SMALL, color = t.text2, lines = 3)
+        }
     }
 }
 
