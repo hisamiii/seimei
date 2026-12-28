@@ -163,6 +163,7 @@ impl Session {
         let fallback_model = if a.protocol == "codex" { "codex".to_string() } else { agent_name };
         let model = model
             .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
+            .or_else(|| acp::current_config_model(&client.session))
             .or_else(|| client.session["model"].as_str().map(String::from))
             .unwrap_or(fallback_model);
         let agy_checkpoints = if is_agy {

@@ -970,15 +970,72 @@ async fn open_session(
         init: init.clone(),
         session,
     };
-    if let Some(m) = opts.model.as_deref().filter(|m| !m.is_empty())
-        && client.session["models"].is_object()
-        && client.session["models"]["currentModelId"].as_str() != Some(m)
-        && let Err(e) = client.set_model(m).await
-    {
-        client.close().await;
-        return Err(e);
+    if let Some(m) = opts.model.as_deref().filter(|m| !m.is_empty()) {
+        if client.session["models"].is_object() {
+            if client.session["models"]["currentModelId"].as_str() != Some(m)
+                && let Err(e) = client.set_model(m).await
+            {
+                client.close().await;
+                return Err(e);
+            }
+        } else if let Some((id, val, current)) = resolve_config_model(&client.session, m)
+            && current.as_deref() != Some(val.as_str())
+            && let Err(e) = client.set_config_option(&id, &val).await
+        {
+            client.close().await;
+            return Err(e);
+        }
     }
     Ok(client)
+}
+
+/// Return the active model id advertised through ACP `configOptions`, decoding `["provider","model"]` values.
+pub fn current_config_model(session: &Value) -> Option<String> {
+    let opt = find_model_config_option(session)?;
+    let raw = opt["currentValue"].as_str()?;
+    Some(decode_config_model(raw))
+}
+
+fn find_model_config_option(session: &Value) -> Option<&Value> {
+    session["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|o| o["category"].as_str() == Some("model") || o["id"].as_str() == Some("model"))
+}
+
+fn decode_config_model(raw: &str) -> String {
+    if let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(raw)
+        && parts.len() == 2
+        && let Some(model) = parts[1].as_str()
+    {
+        return model.to_string();
+    }
+    raw.to_string()
+}
+
+/// Find `(config_id, value, current_value)` for a requested model in ACP `configOptions` (flat or grouped).
+fn resolve_config_model(session: &Value, want: &str) -> Option<(String, String, Option<String>)> {
+    let opt = find_model_config_option(session)?;
+    let id = opt["id"].as_str()?.to_string();
+    let current = opt["currentValue"].as_str().map(String::from);
+    let matches = |v: &str| v == want || decode_config_model(v) == want;
+    for entry in opt["options"].as_array()? {
+        if let Some(v) = entry["value"].as_str()
+            && matches(v)
+        {
+            return Some((id, v.to_string(), current));
+        }
+        if let Some(group) = entry["options"].as_array() {
+            for item in group {
+                if let Some(v) = item["value"].as_str()
+                    && matches(v)
+                {
+                    return Some((id, v.to_string(), current));
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn rpc_request(rpc: &Rpc, method: &str, params: Value) -> Result<Value, Error> {
@@ -1154,9 +1211,24 @@ impl Client {
         self.request("session/set_mode", json!({"sessionId": self.session_id, "modeId": mode})).await.map(|_| ())
     }
 
-    /// Switch an ACP session to one of the models it offered.
+    /// Switch an ACP session to one of the models it offered (`session/set_model` or `session/set_config_option`).
     pub async fn set_model(&self, model: &str) -> Result<(), Error> {
+        if !self.session["models"].is_object()
+            && let Some((id, val, _)) = resolve_config_model(&self.session, model)
+        {
+            return self.set_config_option(&id, &val).await;
+        }
         self.request("session/set_model", json!({"sessionId": self.session_id, "modelId": model})).await.map(|_| ())
+    }
+
+    /// Update an ACP session configuration option (`session/set_config_option`).
+    pub async fn set_config_option(&self, config_id: &str, value: &str) -> Result<(), Error> {
+        self.request(
+            "session/set_config_option",
+            json!({"sessionId": self.session_id, "configId": config_id, "value": value}),
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
@@ -1707,5 +1779,35 @@ for line in sys.stdin:
         let opts = Options { program: "true".into(), cwd: dir.clone(), ..Options::default() };
         assert!(matches!(pool.connect(opts, Arc::new(Quiet)).await, Err(Error::Closed)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_model_from_config_options() {
+        let session = json!({
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "[\"fortytwo\",\"deepseek/deepseek-v4.1-flash-1214\"]",
+                "options": [{
+                    "group": "fortytwo",
+                    "name": "Fortytwo",
+                    "options": [
+                        {"value": "[\"fortytwo\",\"deepseek/deepseek-v4.1-flash-1214\"]", "name": "DeepSeek V4.1 Flash"},
+                        {"value": "[\"fortytwo\",\"fortytwo/laser-blue\"]", "name": "Fortytwo Laser Blue"}
+                    ]
+                }]
+            }]
+        });
+        assert_eq!(current_config_model(&session).as_deref(), Some("deepseek/deepseek-v4.1-flash-1214"));
+        assert_eq!(
+            resolve_config_model(&session, "fortytwo/laser-blue"),
+            Some((
+                "model".into(),
+                "[\"fortytwo\",\"fortytwo/laser-blue\"]".into(),
+                Some("[\"fortytwo\",\"deepseek/deepseek-v4.1-flash-1214\"]".into()),
+            ))
+        );
+        assert_eq!(resolve_config_model(&session, "missing/model"), None);
     }
 }
