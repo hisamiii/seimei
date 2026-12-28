@@ -1,6 +1,6 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, getJSON, setHello } from './util.js';
-import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
+import { render, onDelta, clearLive, addEvent, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
@@ -50,6 +50,7 @@ function show(tab) {
   } else SHOW[tab]?.();
   chrome();
   lift();
+  if (was && was !== tab && S.online) sendPresence();
 }
 
 // The top bar fills with surface-container once its screen has moved off its rest (M3 app bars on scroll).
@@ -238,6 +239,12 @@ function handle(ev) {
       S.unread = (S.unread || 0) + 1;
     }
     renderSoon();
+  } else if (ev.type === 'reset') {
+    lastId = 0;
+    raw = [];
+    resetChat();
+    saveChat();
+    render();
   } else if (ev.type === 'state') {
     S.session = ev;
     if (!ev.busy) clearLive();
@@ -372,6 +379,7 @@ function connect() {
     S.awaySince = null;
     lastSeen = Date.now();
     resetWatchdog();
+    sendPresence();
     render();
   };
   es.onmessage = (e) => {
@@ -422,17 +430,21 @@ function resume() {
     }
   }, GRACE);
 }
+function sendPresence() {
+  const view = document.hidden ? 'hidden' : (pageOpen() ? 'agents' : S.tab);
+  fetch('api/presence', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ view }),
+    keepalive: document.hidden,
+  }).catch(() => null);
+}
 const syncHidden = () => document.documentElement.classList.toggle('doc-hidden', document.hidden);
 syncHidden();
 document.addEventListener('visibilitychange', () => {
   syncHidden();
   // A hidden page is away: this browser's notifications (if on) take over until it shows again.
-  fetch('api/presence', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ view: document.hidden ? 'hidden' : 'chat' }),
-    keepalive: document.hidden,
-  }).catch(() => null);
+  sendPresence();
   if (document.hidden) {
     keep.flush();
     clearWatchdog();

@@ -806,17 +806,28 @@ async function submit(e) {
   autosize();
   tray();
   const answering = P.kind === 'session' && P.ask?.answerable;
-  const sent = !answering ? pend(text || files.map((a) => a.name).join(', ')) : null;
+  const sent = !answering ? pend(text || files.map((a) => a.name).join(', '), !text && files.length > 0) : null;
   stick(true);
   await Promise.all(files.map((a) => a.upload).filter(Boolean));
+  const failedUpload = files.some((a) => !a.id);
   const ids = files.filter((a) => a.id).map((a) => a.id);
   const p = P;
-  if (!text && !ids.length) {
-    files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+  if (failedUpload || (!text && !ids.length)) {
     if (sent) unpend(sent);
     if (P === p) {
+      if (!P.input.value && text) P.input.value = text;
+      const kept = [];
+      for (const a of files) {
+        if (a.id) kept.push(a);
+        else if (a.url) URL.revokeObjectURL(a.url);
+      }
+      P.files.unshift(...kept);
+      tray();
+      autosize();
       note("Couldn't upload the attached file");
       composerState();
+    } else {
+      files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
     }
     return;
   }
@@ -867,8 +878,9 @@ async function submit(e) {
 }
 
 // A sent message shows dimmed at the end until the transcript has it.
-function pend(text) {
+function pend(text, filesOnly = false) {
   const node = el('div', 'msg user pending', text);
+  if (filesOnly) node.dataset.files = '1';
   P.pending.push(node);
   P.thread.append(node);
   return node;
@@ -994,11 +1006,15 @@ function add(events, reset = false) {
       }
     }
   }
-  for (const ev of fresh) {
-    // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
-    if (ev.type === 'user' && !ev.from_worker && P.pending.length) {
-      const i = P.pending.findIndex((n) => n.textContent === ev.text);
-      P.pending.splice(Math.max(i, 0), 1)[0].remove();
+  if (!reset) {
+    for (const ev of fresh) {
+      // Remove a pending bubble only when a matching user echo arrives (never on peer turns or unrelated replays).
+      if (ev.type === 'user' && !ev.from_worker && P.pending.length) {
+        const i = ev.text
+          ? P.pending.findIndex((n) => n.textContent === ev.text)
+          : (ev.files?.length ? P.pending.findIndex((n) => n.dataset.files === '1') : -1);
+        if (i >= 0) P.pending.splice(i, 1)[0].remove();
+      }
     }
   }
   if (fresh.length || updated || reset) {
@@ -1111,6 +1127,10 @@ export function sessionEvent(ev) {
 }
 
 export function sheetEvent(ev) {
+  if (openingPage && openingPage.id === ev.worker) {
+    if (ev.ev) openingPage.events.push(ev.ev);
+    return;
+  }
   if ((P?.kind !== 'worker' && P?.kind !== 'thread') || P.id !== ev.worker) return;
   const id = ev.ev?.id;
   const prev = P.last;
@@ -1497,6 +1517,7 @@ function build(kind, id, row) {
 }
 
 let openGen = 0;
+let openingPage = null;
 
 export async function openPage(kind, id) {
   const gen = ++openGen;
@@ -1511,12 +1532,18 @@ export async function openPage(kind, id) {
   const listedNow = () => (kind === 'worker' ? S.workers.find((x) => x.id === id)
     : kind === 'thread' ? S.threads.find((x) => x.id === id)
     : S.sessions.find((x) => String(x.pid) === String(id)));
+  const prevList = kind === 'worker' ? S.workers : kind === 'thread' ? S.threads : null;
   const live = listedNow();
   if (kept?.events) {
+    openingPage = null;
     build(kind, id, { ...kept.row, ...live });
     P.next = kept.next ?? null;
     add(kept.events);
     shown(reopen);
+  } else if (kind === 'worker' || kind === 'thread') {
+    openingPage = { kind, id, events: [] };
+  } else {
+    openingPage = null;
   }
   const p = P;
   const path = kind === 'worker' || kind === 'thread'
@@ -1525,6 +1552,8 @@ export async function openPage(kind, id) {
   let gone = false;
   let r = await getJSON(path, () => { gone = true; });
   if (gen !== openGen) return;
+  const buffered = openingPage && openingPage.kind === kind && openingPage.id === id ? openingPage.events : [];
+  openingPage = null;
   // A pid given to another session, or a transcript that shrank: load it fresh from the server.
   const sidChanged = r && kind === 'session' && kept?.next != null && kept.row?.session_id && r.session.session_id !== kept.row.session_id;
   const shrunk = r && kind === 'session' && kept?.next != null && typeof r.next === 'number' && r.next < kept.next;
@@ -1541,12 +1570,19 @@ export async function openPage(kind, id) {
     return snack(kept ? 'Offline: this is the last copy' : "Couldn't reach the server");
   }
   // Drawn anew when there was no copy; an existing page resets in place so any draft stays intact.
+  const curList = kind === 'worker' ? S.workers : kind === 'thread' ? S.threads : null;
   const freshLive = listedNow();
   const rec = r.worker || r.thread;
-  if (!kept) build(kind, id, kind !== 'session' ? { ...freshLive, ...rec } : { ...freshLive, ...r.session, reach: r.reach, via: r.via });
-  else P.row = kind !== 'session' ? { ...P.row, ...freshLive, ...rec } : { ...P.row, ...freshLive, ...r.session, reach: r.reach, via: r.via };
-  if (kind !== 'session') add(r.events, !!r.reset);
-  else {
+  const sseNewer = prevList && curList !== prevList && freshLive;
+  const mergedRow = kind !== 'session'
+    ? (sseNewer ? { ...rec, ...freshLive } : { ...freshLive, ...rec })
+    : { ...freshLive, ...r.session, reach: r.reach, via: r.via };
+  if (!kept) build(kind, id, mergedRow);
+  else P.row = { ...P.row, ...mergedRow };
+  if (kind !== 'session') {
+    add(r.events, !!r.reset);
+    if (buffered.length) add(buffered, false);
+  } else {
     // A poll still on its way read from the old offset.
     pollRun++;
     pollBackoff = 4000;
@@ -1600,11 +1636,15 @@ export async function refreshPage(after = null) {
   if (!P) return;
   const p = P;
   if (!p.id) return;
+  const prevList = p.kind === 'worker' ? S.workers : S.threads;
   const r = await getJSON(`api/${p.kind}s/${encodeURIComponent(p.id)}?after=${after ?? p.last}`);
   if (!r || P !== p) return;
-  p.row = p.kind === 'thread'
-    ? { ...p.row, ...r.thread }
-    : { ...p.row, ...S.workers.find((x) => x.id === p.id), ...r.worker };
+  const curList = p.kind === 'worker' ? S.workers : S.threads;
+  const liveRow = curList.find((x) => x.id === p.id);
+  const rec = p.kind === 'thread' ? r.thread : r.worker;
+  p.row = curList !== prevList && liveRow
+    ? { ...p.row, ...rec, ...liveRow }
+    : { ...p.row, ...liveRow, ...rec };
   add(r.events, !!r.reset);
   head();
   stick();
@@ -1623,6 +1663,7 @@ export const openThread = (id) => openPage('thread', id);
 // A new side thread, from the top bar or about a message of seimei's (quote: its event id and text): a page with no thread yet.
 export function openDraft(quote = null) {
   openGen++;
+  openingPage = null;
   build('thread', null, { name: '', model: '', state: 'new', quote });
   shown(false);
   requestAnimationFrame(() => P?.input.focus());
@@ -1632,6 +1673,7 @@ export const activePage = () => (P ? { kind: P.kind, id: P.id } : null);
 
 export function closePage() {
   openGen++;
+  openingPage = null;
   clearTimeout(pollTimer);
   pollTimer = 0;
   pollRun++;

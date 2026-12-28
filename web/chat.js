@@ -1107,6 +1107,26 @@ export class Renderer {
     this.spoken = new Set();
   }
 
+  reset() {
+    this.day = null;
+    this.activity = null;
+    this.liveAct = null;
+    this.tools.clear();
+    this.notes.clear();
+    this.byId.clear();
+    this.folded = null;
+    this.lastUser = null;
+    this.between = false;
+    this.users = [];
+    this.maxAnsweredRe = 0;
+    this.turn = null;
+    this.from = null;
+    this.cur = null;
+    this.card = null;
+    this.said = null;
+    this.spoken.clear();
+  }
+
   put(node, before = this.before) {
     // The last thing drawn, when it is an approval card (add sets it after this)
     this.card = null;
@@ -1522,7 +1542,9 @@ export function onDelta(text, lane, re = null) {
     if (lane === 't') {
       traj.append(live);
     } else {
-      const before = liveRe ? (main.hoistTarget(liveRe)?.start || (pending.size ? thread.querySelector(':scope > .msg.user.pending') : null)) : null;
+      const before = liveRe
+        ? (main.hoistTarget(liveRe)?.start || (pending.size && main.lastUser === liveRe ? thread.querySelector(':scope > .msg.user.pending') : null))
+        : null;
       thread.insertBefore(live, before);
     }
     syncWorking();
@@ -1590,6 +1612,10 @@ function trimLiveDom() {
 export function addEvent(ev) {
   // The user's own message always comes into view, even sent while scrolled up.
   const stick = nearBottom() || ev.type === 'user';
+  if (ev.id && firstId === null) {
+    firstId = ev.id;
+    older.hidden = olderT.hidden = firstId <= 1;
+  }
   if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
     const p = pending.get(ev.cid);
     for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
@@ -1606,8 +1632,10 @@ export function addEvent(ev) {
   } finally {
     if (firstPending) main.before = null;
   }
-  // Keep an active turn's streaming bubble above a newer user message sent mid-turn.
-  if (live && !(live.parentNode === thread && liveRe && main.hoistTarget(liveRe))) live.parentNode.append(live);
+  // Keep an active turn's streaming bubble above a newer user message sent mid-turn (even while still pending).
+  const liveHoisted = live && live.parentNode === thread && liveRe
+    && (main.hoistTarget(liveRe) || (pending.size > 0 && main.lastUser === liveRe));
+  if (live && !liveHoisted) live.parentNode.append(live);
   hello();
   if (stick) {
     trimLiveDom();
@@ -1753,13 +1781,51 @@ $('lt-tasks').addEventListener('click', () => showLane('k'));
 let firstId = null;
 let loadingOlder = false;
 
+export function resetChat() {
+  clearLive();
+  asks.clear();
+  approvals.clear();
+  outcomes.clear();
+  said.clear();
+  quotable.clear();
+  for (const box of [thread, traj]) {
+    let cur = box.firstElementChild;
+    while (cur) {
+      const next = cur.nextElementSibling;
+      const keep = cur === older || cur === olderT || cur.classList.contains('traj-empty') || cur.classList.contains('pending');
+      if (!keep) {
+        unobserveClips(cur);
+        cur.remove();
+      }
+      cur = next;
+    }
+  }
+  main.reset();
+  trail.reset();
+  if (pending.size) thread.append(...pending.values());
+  firstId = null;
+  missed = 0;
+  older.hidden = olderT.hidden = true;
+  jumpState();
+  hello();
+}
+
 export function loadHistory(r) {
   batching = true;
   try {
-    r.events.forEach((ev) => route(ev));
+    r.events.forEach((ev) => {
+      if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
+        const p = pending.get(ev.cid);
+        for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+        p.remove();
+        pending.delete(ev.cid);
+      }
+      route(ev);
+    });
   } finally {
     batching = false;
   }
+  if (pending.size) thread.append(...pending.values());
   firstId = r.events[0]?.id ?? null;
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
   hello();
@@ -1772,7 +1838,11 @@ async function loadOlder(limit = 200) {
   older.disabled = olderT.disabled = true;
   try {
     const r = await fetch(`api/history?before=${firstId}&limit=${limit}`).then((x) => x.json()).catch(() => null);
-    if (!r || !r.events.length) return;
+    if (!r || !Array.isArray(r.events)) return;
+    if (!r.events.length) {
+      older.hidden = olderT.hidden = true;
+      return;
+    }
     const height = log.scrollHeight;
     const anchor = older.nextSibling;
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
@@ -1932,8 +2002,8 @@ function pendingBubble(cid, text, sending, reply) {
   return node;
 }
 
-async function deliver(text, sending, reply = null) {
-  const cid = Math.random().toString(36).slice(2, 12);
+async function deliver(text, sending, reply = null, retryCid = null) {
+  const cid = retryCid || Math.random().toString(36).slice(2, 12);
   const node = pendingBubble(cid, text, sending, reply);
   pending.set(cid, node);
   if (S.lane !== 'c') showLane('c');
@@ -1959,8 +2029,8 @@ async function deliver(text, sending, reply = null) {
     again.addEventListener('click', () => {
       pending.delete(cid);
       node.remove();
-      // A file whose upload failed is gone; the rest go again.
-      deliver(text, sending.filter((a) => a.kind !== 'file' || a.id), reply);
+      // Reuse cid so server-side idempotency prevents double-posting after a lost response.
+      deliver(text, sending.filter((a) => a.kind !== 'file' || a.id), reply, cid);
     });
     edit.addEventListener('click', () => {
       pending.delete(cid);
