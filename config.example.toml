@@ -113,6 +113,7 @@ enabled = []
 # models = ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-3.8-flash-high"]
 # [workers]
 # harness = "acp:agy"                  # default shikigami harness when summon leaves harness unset
+# brief_prefix = ""                    # optional global rules prepended to every worker prompt (also auto-reads .seimei/workers.md or WORKERS.md)
 # Codex runs through its own app-server protocol instead (protocol = "codex"); its sandbox and MCP servers come from its own config, and seimei adds the shikigami's.
 # [agents.codex]
 # command = "codex"

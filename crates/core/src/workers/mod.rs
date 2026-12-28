@@ -87,6 +87,85 @@ pub const MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 /// 200k where the plan's models hold no more (crate::plan says which it offers).
 pub const CONTEXTS: [(&str, f64); 4] =
     [("200k", 200_000.0), ("256k", 256_000.0), ("400k", 400_000.0), ("1m", 1_000_000.0)];
+/// Maximum characters kept from auto-injected project worker rules (`.seimei/workers.md`, `WORKERS.md`, or `brief_prefix`).
+pub const PROJECT_WORKER_RULES_MAX: usize = 4096;
+
+/// Walks `dir` ancestors to locate the enclosing git checkout root (`.git` directory or worktree pointer file).
+fn git_root_of(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find(|p| p.join(".git").exists()).map(Path::to_path_buf)
+}
+
+/// Reads the first non-empty, non-denied candidate file from `candidates`.
+fn read_first_rules_file(candidates: &[PathBuf], denied: &[String]) -> Option<String> {
+    for cand in candidates {
+        if !cand.is_file() {
+            continue;
+        }
+        if crate::permissions::path_denied(cand, denied) {
+            continue;
+        }
+        let canon = std::fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
+        if crate::permissions::path_denied(&canon, denied) {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&canon) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Loads optional per-project worker rules from `[workers] brief_prefix` and `<cwd>/.seimei/workers.md`
+/// (falling back to `<cwd>/WORKERS.md`, enclosing git root, or worktree repo root), capped at 4 KiB.
+pub fn load_project_worker_rules(
+    cwd: &Path,
+    fallback_repo: Option<&Path>,
+    denied: &[String],
+    brief_prefix: Option<&str>,
+) -> Option<String> {
+    let mut candidates: Vec<PathBuf> = vec![cwd.join(".seimei").join("workers.md"), cwd.join("WORKERS.md")];
+    if let Some(root) = git_root_of(cwd)
+        && root != cwd
+    {
+        candidates.push(root.join(".seimei").join("workers.md"));
+        candidates.push(root.join("WORKERS.md"));
+    }
+    if let Some(repo) = fallback_repo
+        && repo != cwd
+    {
+        let c1 = repo.join(".seimei").join("workers.md");
+        if !candidates.contains(&c1) {
+            candidates.push(c1);
+        }
+        let c2 = repo.join("WORKERS.md");
+        if !candidates.contains(&c2) {
+            candidates.push(c2);
+        }
+    }
+    let mut parts: Vec<String> = vec![];
+    if let Some(prefix) = brief_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(prefix.to_string());
+    }
+    if let Some(file_rules) = read_first_rules_file(&candidates, denied) {
+        parts.push(file_rules);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let combined = parts.join("\n\n");
+    if combined.chars().count() > PROJECT_WORKER_RULES_MAX {
+        Some(format!(
+            "{}\n[... truncated at {PROJECT_WORKER_RULES_MAX} chars]",
+            chars(&combined, PROJECT_WORKER_RULES_MAX).trim_end()
+        ))
+    } else {
+        Some(combined)
+    }
+}
+
 /// The states in which a shikigami counts as working.
 pub const ACTIVE: [&str; 2] = ["running", "asking"];
 /// Default cap on total peer-to-peer hops per linked pair before escalating to the dispatcher.
@@ -782,6 +861,15 @@ impl Worker {
                 groups.join(", "),
                 pool.plugins.prompt(Some(&groups))
             );
+        }
+        let fallback_repo = r.worktree.as_ref().map(|t| Path::new(t.repo.as_str()));
+        if let Some(rules) = load_project_worker_rules(
+            Path::new(&r.cwd),
+            fallback_repo,
+            &pool.denied(),
+            pool.brief_prefix.get().map(String::as_str),
+        ) {
+            text = format!("[project worker rules]\n{rules}\n\n{text}");
         }
         text
     }
@@ -3156,6 +3244,8 @@ pub struct Pool {
     pub agents: OnceLock<BTreeMap<String, Agent>>,
     /// The default harness for shikigami when summon names none (config [workers] harness), set once at startup.
     pub default_harness: OnceLock<String>,
+    /// Optional global worker prompt prefix from config `[workers] brief_prefix`, set once at startup.
+    pub brief_prefix: OnceLock<String>,
     /// The dispatcher's ACP harness and explicit model, for side threads; set once at startup.
     pub thread_harness: OnceLock<String>,
     pub thread_model: OnceLock<String>,
@@ -3214,6 +3304,7 @@ impl Pool {
                 acp: Arc::new(acp::Pool::new()),
                 agents: OnceLock::new(),
                 default_harness: OnceLock::new(),
+                brief_prefix: OnceLock::new(),
                 thread_harness: OnceLock::new(),
                 thread_model: OnceLock::new(),
                 deny_paths: OnceLock::new(),
@@ -6190,6 +6281,87 @@ mod tests {
             .err()
             .expect("base_ref without worktree must fail");
         assert!(err.contains("base_ref requires worktree"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_worker_rules_auto_inject_from_cwd_repo_root_worktree_and_cap_4k() {
+        let base = std::env::temp_dir().join(format!("seimei-worker-rules-{}", uuid4()));
+        let repo = base.join("repo");
+        let sub = repo.join("crates").join("sub");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".seimei")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // Repo-root .seimei/workers.md is discovered from nested subfolder.
+        std::fs::write(repo.join(".seimei").join("workers.md"), "Use cargo test -p foo.\n").unwrap();
+        let got = load_project_worker_rules(&sub, None, &[], None).unwrap();
+        assert_eq!(got, "Use cargo test -p foo.");
+
+        // Closer cwd/.seimei/workers.md overrides repo-root rules.
+        std::fs::create_dir_all(sub.join(".seimei")).unwrap();
+        std::fs::write(sub.join(".seimei").join("workers.md"), "Subfolder rule.").unwrap();
+        let sub_got = load_project_worker_rules(&sub, None, &[], Some("Global rule.")).unwrap();
+        assert_eq!(sub_got, "Global rule.\n\nSubfolder rule.");
+
+        // Worktree fallback discovers gitignored repo-root rules when absent in worktree.
+        let wt = base.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt_got = load_project_worker_rules(&wt, Some(&repo), &[], None).unwrap();
+        assert_eq!(wt_got, "Use cargo test -p foo.");
+
+        // WORKERS.md fallback works when .seimei/workers.md does not exist.
+        let alt = base.join("alt");
+        std::fs::create_dir_all(&alt).unwrap();
+        std::fs::write(alt.join("WORKERS.md"), "Fallback WORKERS.md rule.").unwrap();
+        assert_eq!(load_project_worker_rules(&alt, None, &[], None).as_deref(), Some("Fallback WORKERS.md rule."));
+
+        // Content exceeding 4 KiB is capped cleanly.
+        let long_rules = "R".repeat(PROJECT_WORKER_RULES_MAX + 500);
+        std::fs::write(alt.join("WORKERS.md"), &long_rules).unwrap();
+        let capped = load_project_worker_rules(&alt, None, &[], None).unwrap();
+        assert!(capped.ends_with(&format!("[... truncated at {PROJECT_WORKER_RULES_MAX} chars]")), "{capped}");
+        assert!(capped.len() < PROJECT_WORKER_RULES_MAX + 80);
+
+        // Denied paths are never injected.
+        let denied = vec![format!("{}/", alt.display())];
+        assert_eq!(load_project_worker_rules(&alt, None, &denied, None), None);
+
+        // Worker::prompt() prepends `[project worker rules]` without altering Record::task.
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let workers_json = json!([{
+            "id": "wr1",
+            "name": "scout",
+            "task": "short task",
+            "cwd": sub.display().to_string(),
+            "model": "opus",
+            "context_cap": "256k",
+            "session_id": "s1",
+            "state": "done",
+            "created": 1.0,
+            "updated": 1.0
+        }]);
+        std::fs::write(state.join("workers.json"), workers_json.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &state, &[]));
+        let parts = Parts {
+            events: events.clone(),
+            board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
+            usage: Arc::new(Usage::new(&state, Some(events.clone()))),
+            approvals,
+            audit: Arc::new(Audit::new(&state)),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = Pool::new(&state, "default", "test", parts).unwrap();
+        let _ = pool.brief_prefix.set("Org prefix.".into());
+        let w = pool.find("wr1").unwrap();
+        let prompt = w.prompt();
+        assert!(prompt.starts_with("[project worker rules]\nOrg prefix.\n\nSubfolder rule.\n\n# You are a shikigami"), "{prompt}");
+        assert_eq!(w.rec().task, "short task");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -427,7 +427,13 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
             "deny_paths": str_vec(Some(&cfg.approvals), "deny_paths"),
         }),
     );
-    root.insert("workers".into(), json!({ "harness": str_opt(cfg.workers.as_ref(), "harness") }));
+    root.insert(
+        "workers".into(),
+        json!({
+            "harness": str_opt(cfg.workers.as_ref(), "harness"),
+            "brief_prefix": str_opt(cfg.workers.as_ref(), "brief_prefix"),
+        }),
+    );
     root.insert("agents".into(), Value::Object(agents_map));
     root.insert(
         "plugins".into(),
@@ -1226,7 +1232,7 @@ fn is_clearable_empty(sec: &str, key: &str, v: &Value) -> bool {
         ("server", "name" | "origin" | "restart_command")
             | ("sessions", "terminal")
             | ("dispatcher", "model" | "effort" | "name" | "harness")
-            | ("workers", "harness")
+            | ("workers", "harness" | "brief_prefix")
             | ("theme", "accent" | "primary" | "seed" | "name")
             | ("voice", "voice" | "memory" | "heygen_voice" | "tts_instructions" | "google_tts_instructions")
     )

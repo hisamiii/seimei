@@ -450,6 +450,14 @@ fn main() {
         .and_then(|v| v.as_str())
         .filter(|h| !h.is_empty())
         .map(String::from);
+    let worker_brief_prefix = cfg
+        .workers
+        .as_ref()
+        .and_then(|w| w.get("brief_prefix"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     app.usage.set_primary(&seimei_core::usage::harness_key(Some(&disp_harness), Some(&agents)));
     if let Some(poll) = seimei_core::agy::quota_config(&disp_harness, &disp_model, worker_harness.as_deref(), &agents) {
         app.usage.enable_agy(poll);
@@ -457,6 +465,9 @@ fn main() {
     let _ = app.pool.agents.set(agents);
     if let Some(h) = worker_harness {
         let _ = app.pool.default_harness.set(h);
+    }
+    if let Some(prefix) = worker_brief_prefix {
+        let _ = app.pool.brief_prefix.set(prefix);
     }
     let _ = app.pool.deny_paths.set(seimei_core::permissions::deny_paths(&cfg.approvals));
     let _ = app.watches.detach.set(detach());
