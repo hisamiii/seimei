@@ -153,13 +153,24 @@ impl StyleCadence {
 }
 
 /// Whether a dispatcher tool call is direct non-MCP work that should delegate to a shikigami on long turns.
+/// Pure `mcp__seimei__*` coordination calls (stop, message, tasks, workers, peek, etc.) never count toward the nudge.
 fn is_direct_tool(name: &str) -> bool {
+    if name.starts_with("mcp__seimei__")
+        || name.starts_with("mcp_seimei_")
+        || name.starts_with("seimei:")
+        || name.starts_with("seimei.")
+        || name.starts_with("seimei/")
+    {
+        return false;
+    }
     matches!(
         name,
         "Bash"
             | "Read"
             | "Write"
             | "Edit"
+            | "MultiEdit"
+            | "NotebookEdit"
             | "Grep"
             | "Glob"
             | "WebSearch"
@@ -171,6 +182,13 @@ fn is_direct_tool(name: &str) -> bool {
             | "grep_search"
             | "find_by_name"
             | "search_web"
+            | "execute"
+            | "edit"
+            | "delete"
+            | "move"
+            | "read"
+            | "search"
+            | "fetch"
     ) || name.starts_with("browser_")
         || name.starts_with("mcp__browser__")
 }
@@ -329,7 +347,18 @@ mod tests {
         ] {
             assert!(super::is_direct_tool(tool), "expected direct tool: {tool}");
         }
-        for tool in ["mcp__seimei__summon", "mcp__seimei__peek", "mcp__seimei__tasks", "mcp__seimei__recall"] {
+        for tool in [
+            "mcp__seimei__summon",
+            "mcp__seimei__stop",
+            "mcp__seimei__message",
+            "mcp__seimei__workers",
+            "mcp__seimei__peek",
+            "mcp__seimei__tasks",
+            "mcp__seimei__recall",
+            "mcp__seimei__restart",
+            "mcp_seimei_stop",
+            "seimei:peek",
+        ] {
             assert!(!super::is_direct_tool(tool), "expected non-direct tool: {tool}");
         }
         assert_eq!(super::direct_tool_steer(5), None);
@@ -350,6 +379,126 @@ mod tests {
         assert_eq!(super::idle_compact_min(220_000), 154_000);
         assert_eq!(super::idle_compact_min(200_000), 140_000);
         assert_eq!(super::idle_compact_min(160_000), 140_000);
+    }
+
+    #[tokio::test]
+    async fn coordination_tools_do_not_increment_direct_tools_nudge_in_turns() {
+        let dir = std::env::temp_dir().join(format!("seimei-nudge-turn-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = std::sync::Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = std::sync::Arc::new(std::sync::Mutex::new(crate::tasks::Board::open(
+            &dir.join("tasks.json"),
+            Some(events.clone()),
+        )));
+        let usage = std::sync::Arc::new(crate::usage::Usage::new(&dir, Some(events.clone())));
+        let approvals = std::sync::Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = std::sync::Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = std::sync::Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let tools = std::sync::Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: std::sync::Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: std::sync::Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: std::sync::Arc::new(crate::cost::Cost::new(&dir)),
+            secrets: std::sync::Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            push,
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events, &dir, usage, approvals, audit, tools);
+        let mut t = super::Turns::new(d);
+
+        // 10 pure coordination MCP calls must never increment direct_tools or trigger the nudge.
+        for (i, name) in [
+            "mcp__seimei__workers",
+            "mcp__seimei__peek",
+            "mcp__seimei__tasks",
+            "mcp__seimei__stop",
+            "mcp__seimei__message",
+            "mcp__seimei__summon",
+            "mcp__seimei__watch",
+            "mcp__seimei__recall",
+            "mcp__seimei__restart",
+            "mcp_seimei_peek",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let after = t
+                .handle(super::Ev::Tool {
+                    id: format!("c{i}"),
+                    name: (*name).into(),
+                    input: serde_json::json!({}),
+                    display: None,
+                    agent: None,
+                })
+                .await;
+            assert!(matches!(after, super::After::Nothing), "coordination tool {name} triggered steer");
+        }
+        assert_eq!(t.direct_tools, 0);
+
+        // 5 direct tools + more coordination tools still do not trigger the 6-call nudge.
+        for (i, name) in ["Bash", "Read", "Edit", "Grep", "run_command"].iter().enumerate() {
+            let after = t
+                .handle(super::Ev::Tool {
+                    id: format!("d{i}"),
+                    name: (*name).into(),
+                    input: serde_json::json!({}),
+                    display: None,
+                    agent: None,
+                })
+                .await;
+            assert!(matches!(after, super::After::Nothing));
+        }
+        let _ = t
+            .handle(super::Ev::Tool {
+                id: "c_mid".into(),
+                name: "mcp__seimei__stop".into(),
+                input: serde_json::json!({}),
+                display: None,
+                agent: None,
+            })
+            .await;
+        assert_eq!(t.direct_tools, 5);
+
+        // 6th actual direct tool fires the delegation steer.
+        let sixth = t
+            .handle(super::Ev::Tool {
+                id: "d5".into(),
+                name: "write_file".into(),
+                input: serde_json::json!({}),
+                display: None,
+                agent: None,
+            })
+            .await;
+        assert_eq!(t.direct_tools, 6);
+        assert!(matches!(sixth, super::After::Steer(ref m) if m.contains("6 direct tool calls")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct FailingHarness {

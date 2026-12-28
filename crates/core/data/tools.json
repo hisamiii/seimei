@@ -237,12 +237,19 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Send a shikigami a message: an answer to its question, new instructions, or 'continue'. It folds into a running turn or wakes a finished worker with its full context.",
+   "description": "Send one or more shikigami a message (pass worker or workers): an answer to a question, new instructions, or 'continue'. It folds into a running turn or wakes a finished worker with its full context.",
    "inputSchema": {
     "properties": {
      "worker": {
       "type": "string",
-      "description": "id or name"
+      "description": "id or name of one shikigami"
+     },
+     "workers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "ids or names of multiple shikigami to message in one call (not compatible with task_id or rotate)"
      },
      "text": {
       "type": "string"
@@ -262,7 +269,6 @@
      }
     },
     "required": [
-     "worker",
      "text"
     ],
     "type": "object"
@@ -273,16 +279,22 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Stop a running shikigami. Its session is kept; a later message resumes it.",
+   "description": "Stop one or more running shikigami (pass worker or workers). Their sessions are kept; a later message resumes them.",
    "inputSchema": {
     "properties": {
      "worker": {
-      "type": "string"
+      "type": "string",
+      "description": "id or name of one shikigami"
+     },
+     "workers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "ids or names of multiple shikigami to stop in one call"
      }
     },
-    "required": [
-     "worker"
-    ],
+    "required": [],
     "type": "object"
    },
    "name": "stop"

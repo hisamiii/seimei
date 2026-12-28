@@ -648,6 +648,34 @@ pub fn shikigami_spec(has_peers: bool, has_channels: bool) -> Value {
     spec
 }
 
+/// Parses single `worker` and/or batch `workers` arguments, returning `(targets, is_batch)`.
+fn parse_worker_targets(a: &Value) -> Result<(Vec<String>, bool), String> {
+    let mut out: Vec<String> = vec![];
+    let single = arg(a, "worker");
+    if !single.trim().is_empty() {
+        out.push(single.trim().to_string());
+    }
+    let has_list = match a.get("workers") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => {
+            for item in items {
+                let s = as_text(item);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                    out.push(trimmed.to_string());
+                }
+            }
+            true
+        }
+        Some(_) => return Err("workers must be a list of shikigami ids or names.".into()),
+    };
+    if out.is_empty() {
+        return Err("pass worker or workers.".into());
+    }
+    let is_batch = has_list || out.len() > 1;
+    Ok((out, is_batch))
+}
+
 /// Parses optional `channels` (array) and/or `channel` (single string shorthand) tool arguments.
 fn parse_channels_arg(a: &Value) -> Result<Option<Vec<String>>, String> {
     let mut provided = false;
@@ -854,69 +882,142 @@ impl Tools {
             "secret" => self.secrets.tool(a).await,
             "threads" => self.threads(a).await,
             "message" => {
-                let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
+                let (targets, is_batch) = match parse_worker_targets(a) {
+                    Ok(v) => v,
+                    Err(e) => return text(&e, true),
+                };
                 let tid = arg(a, "task_id");
                 let msg_text = arg(a, "text");
-                if flag(&a["rotate"]) {
-                    let prev_name = w.name();
-                    let prev_id = w.id.clone();
-                    return match self
-                        .pool
-                        .rotate(&w, msg_text, (!tid.is_empty()).then_some(tid), MAX_RUNNING, flag(&a["confirmed"]))
-                        .await
-                    {
-                        Ok(fresh) => {
-                            let r = fresh.rec();
-                            text(
-                                &format!(
-                                    "Rotated {} ({}) -> fresh {} ({}) in {} with handoff.",
-                                    prev_name, prev_id, r.name, fresh.id, r.cwd
-                                ),
-                                false,
-                            )
+                if is_batch && targets.len() > 1 && (flag(&a["rotate"]) || !tid.is_empty()) {
+                    return text("Batch message (multiple workers) does not support task_id or rotate.", true);
+                }
+                if !is_batch || (targets.len() == 1 && (flag(&a["rotate"]) || !tid.is_empty())) {
+                    let Some(w) = self.pool.find(&targets[0]) else { return text("No such shikigami.", true) };
+                    if flag(&a["rotate"]) {
+                        let prev_name = w.name();
+                        let prev_id = w.id.clone();
+                        return match self
+                            .pool
+                            .rotate(&w, msg_text, (!tid.is_empty()).then_some(tid), MAX_RUNNING, flag(&a["confirmed"]))
+                            .await
+                        {
+                            Ok(fresh) => {
+                                let r = fresh.rec();
+                                text(
+                                    &format!(
+                                        "Rotated {} ({}) -> fresh {} ({}) in {} with handoff.",
+                                        prev_name, prev_id, r.name, fresh.id, r.cwd
+                                    ),
+                                    false,
+                                )
+                            }
+                            Err(e) => text(&format!("Could not rotate {prev_name}: {e}"), true),
+                        };
+                    }
+                    let prev_task = self.pool.current(&w.id).map(|(id, _)| id);
+                    let switching_task = !tid.is_empty() && prev_task.as_deref() != Some(tid.as_str());
+                    // The board moves before the message goes, so the turn it starts follows the new item.
+                    let mut on = String::new();
+                    if !tid.is_empty() {
+                        match self.board.lock().unwrap().give(&w.id, &w.name(), &tid) {
+                            Ok(t) => on = format!(" {} {} runs on it.", t.id, t.title),
+                            Err(e) => return text(&format!("Not sent: {e}"), true),
                         }
-                        Err(e) => text(&format!("Could not rotate {prev_name}: {e}"), true),
+                    }
+                    let w_stats = w.clone();
+                    let (ctx_used, compactions) =
+                        tokio::task::spawn_blocking(move || w_stats.freshness_stats()).await.unwrap_or((0, 0));
+                    let asked = w.state() == "asking";
+                    return match w.send(&msg_text, None, vec![]).await {
+                        Ok(()) => {
+                            // A message to a shikigami that asks answers it: its open card in the chat settles.
+                            if asked {
+                                let _ = self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
+                            }
+                            let mut said = format!("Sent to {}.{on}", w.name());
+                            if let Some(notice) =
+                                freshness_notice(&w.name(), &w.id, switching_task, ctx_used, compactions)
+                            {
+                                said += &format!("\n\n{notice}");
+                            }
+                            text(&said, false)
+                        }
+                        Err(e) => text(&e, true),
                     };
                 }
-                let prev_task = self.pool.current(&w.id).map(|(id, _)| id);
-                let switching_task = !tid.is_empty() && prev_task.as_deref() != Some(tid.as_str());
-                // The board moves before the message goes, so the turn it starts follows the new item.
-                let mut on = String::new();
-                if !tid.is_empty() {
-                    match self.board.lock().unwrap().give(&w.id, &w.name(), &tid) {
-                        Ok(t) => on = format!(" {} {} runs on it.", t.id, t.title),
-                        Err(e) => return text(&format!("Not sent: {e}"), true),
+                let mut seen = std::collections::HashSet::new();
+                let mut lines = vec![];
+                let (mut sent, mut had_err) = (0usize, false);
+                for key in targets {
+                    let Some(w) = self.pool.find(&key) else {
+                        lines.push(format!("{key}: no such shikigami"));
+                        had_err = true;
+                        continue;
+                    };
+                    if !seen.insert(w.id.clone()) {
+                        continue;
+                    }
+                    let w_stats = w.clone();
+                    let (ctx_used, compactions) =
+                        tokio::task::spawn_blocking(move || w_stats.freshness_stats()).await.unwrap_or((0, 0));
+                    let asked = w.state() == "asking";
+                    match w.send(&msg_text, None, vec![]).await {
+                        Ok(()) => {
+                            if asked {
+                                let _ = self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
+                            }
+                            let mut line = format!("{}: sent", w.name());
+                            if let Some(notice) = freshness_notice(&w.name(), &w.id, false, ctx_used, compactions) {
+                                line.push_str(&format!(" ({notice})"));
+                            }
+                            lines.push(line);
+                            sent += 1;
+                        }
+                        Err(e) => {
+                            lines.push(format!("{}: {e}", w.name()));
+                            had_err = true;
+                        }
                     }
                 }
-                let w_stats = w.clone();
-                let (ctx_used, compactions) =
-                    tokio::task::spawn_blocking(move || w_stats.freshness_stats()).await.unwrap_or((0, 0));
-                let asked = w.state() == "asking";
-                match w.send(&msg_text, None, vec![]).await {
-                    Ok(()) => {
-                        // A message to a shikigami that asks answers it: its open card in the chat settles.
-                        if asked {
-                            let _ = self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
-                        }
-                        let mut said = format!("Sent to {}.{on}", w.name());
-                        if let Some(notice) =
-                            freshness_notice(&w.name(), &w.id, switching_task, ctx_used, compactions)
-                        {
-                            said += &format!("\n\n{notice}");
-                        }
-                        text(&said, false)
-                    }
-                    Err(e) => text(&e, true),
-                }
+                text(&lines.join("\n"), sent == 0 && had_err)
             }
             "stop" => {
-                let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
-                let state = w.state();
-                if !crate::workers::stoppable(&state) {
-                    return text(&format!("{} is not running ({state}).", w.name()), false);
+                let (targets, is_batch) = match parse_worker_targets(a) {
+                    Ok(v) => v,
+                    Err(e) => return text(&e, true),
+                };
+                if !is_batch {
+                    let Some(w) = self.pool.find(&targets[0]) else { return text("No such shikigami.", true) };
+                    let state = w.state();
+                    if !crate::workers::stoppable(&state) {
+                        return text(&format!("{} is not running ({state}).", w.name()), false);
+                    }
+                    w.stop().await;
+                    return text(&format!("Stopping {}.", w.name()), false);
                 }
-                w.stop().await;
-                text(&format!("Stopping {}.", w.name()), false)
+                let mut seen = std::collections::HashSet::new();
+                let mut lines = vec![];
+                let (mut ok_count, mut had_err) = (0usize, false);
+                for key in targets {
+                    let Some(w) = self.pool.find(&key) else {
+                        lines.push(format!("{key}: no such shikigami"));
+                        had_err = true;
+                        continue;
+                    };
+                    if !seen.insert(w.id.clone()) {
+                        continue;
+                    }
+                    let state = w.state();
+                    if !crate::workers::stoppable(&state) {
+                        lines.push(format!("{}: not running ({state})", w.name()));
+                        ok_count += 1;
+                        continue;
+                    }
+                    w.stop().await;
+                    lines.push(format!("{}: stopping", w.name()));
+                    ok_count += 1;
+                }
+                text(&lines.join("\n"), ok_count == 0 && had_err)
             }
             "adopt" => {
                 let contexts = crate::plan::get().contexts();
@@ -2365,6 +2466,66 @@ mod tests {
         assert_eq!(clean["isError"], false, "{clean}");
         assert_eq!(triggered.load(Ordering::SeqCst), 2);
         assert_eq!(crate::watches::take_after_restart_note(&dir).as_deref(), Some("all quiet"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batch_stop_and_message_handle_multiple_workers_dedup_and_validation() {
+        let dir = std::env::temp_dir().join(format!("seimei-batch-tools-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let workers_json = json!([
+            {"id": "w1", "name": "alpha", "task": "a", "cwd": dir.display().to_string(), "model": "opus", "context_cap": "256k", "session_id": "s1", "state": "running", "created": 1.0, "updated": 1.0},
+            {"id": "w2", "name": "beta", "task": "b", "cwd": dir.display().to_string(), "model": "opus", "context_cap": "256k", "session_id": "s2", "state": "running", "created": 1.0, "updated": 1.0},
+            {"id": "w3", "name": "gamma", "task": "c", "cwd": dir.display().to_string(), "model": "opus", "context_cap": "256k", "session_id": "s3", "state": "done", "created": 1.0, "updated": 1.0}
+        ]);
+        std::fs::write(dir.join("workers.json"), workers_json.to_string()).unwrap();
+        let tools = make_test_tools(&dir);
+
+        // Empty targets fail cleanly.
+        let empty_stop = tools.clone().call("stop", &json!({})).await;
+        assert_eq!(empty_stop["isError"], true, "{empty_stop}");
+
+        // Batch stop stops multiple running workers in one call, dedups name/id aliases, and reports done/missing cleanly.
+        let res = tools
+            .clone()
+            .call("stop", &json!({"workers": ["alpha", "w1", "beta", "gamma", "ghost"]}))
+            .await;
+        assert_eq!(res["isError"], false, "{res}");
+        let body = res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(body.matches("alpha: stopping").count(), 1, "duplicate alias must be deduped: {body}");
+        assert!(body.contains("beta: stopping"), "{body}");
+        assert!(body.contains("gamma: not running (done)"), "{body}");
+        assert!(body.contains("ghost: no such shikigami"), "{body}");
+        assert_eq!(tools.pool.find("w1").unwrap().state(), "stopped");
+        assert_eq!(tools.pool.find("w2").unwrap().state(), "stopped");
+
+        // Batch stop with only missing workers returns isError: true.
+        let miss = tools.clone().call("stop", &json!({"workers": ["nope1", "nope2"]})).await;
+        assert_eq!(miss["isError"], true, "{miss}");
+
+        // Batch message rejects rotate or task_id when targeting multiple workers.
+        let bad_rot = tools
+            .clone()
+            .call("message", &json!({"workers": ["alpha", "beta"], "text": "go", "rotate": true}))
+            .await;
+        assert_eq!(bad_rot["isError"], true, "{bad_rot}");
+        assert!(bad_rot["content"][0]["text"].as_str().unwrap().contains("does not support task_id or rotate"));
+
+        let bad_tid = tools
+            .clone()
+            .call("message", &json!({"workers": ["alpha", "beta"], "text": "go", "task_id": "#1"}))
+            .await;
+        assert_eq!(bad_tid["isError"], true, "{bad_tid}");
+
+        // Batch message with only missing targets returns per-target errors and isError: true.
+        let miss_msg = tools
+            .clone()
+            .call("message", &json!({"workers": ["ghost1", "ghost2"], "text": "ping"}))
+            .await;
+        assert_eq!(miss_msg["isError"], true, "{miss_msg}");
+        let mbody = miss_msg["content"][0]["text"].as_str().unwrap();
+        assert!(mbody.contains("ghost1: no such shikigami") && mbody.contains("ghost2: no such shikigami"), "{mbody}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
