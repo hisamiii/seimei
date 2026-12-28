@@ -401,8 +401,11 @@ pub fn share(
     } else {
         format!("Sent {} to the user.", as_text(&ev["name"]))
     };
-    events.add(ev);
-    text(&said, false)
+    // The user saw it only if the event persisted and fanned out: a failed append says so instead of claiming success.
+    match events.add(ev) {
+        Ok(_) => text(&said, false),
+        Err(e) => text(&format!("Could not show it: the event log is not writable ({e})"), true),
+    }
 }
 
 /// show_artifact for whoever calls it: validates kind, size, UTF-8, and denied paths, stores mode 0600, and emits an artifact event.
@@ -463,8 +466,10 @@ pub fn share_artifact(
     for (k, v) in from.as_object().into_iter().flatten() {
         ev[k] = v.clone();
     }
-    events.add(ev);
-    text(&format!("Shown artifact \"{title}\" to the user."), false)
+    match events.add(ev) {
+        Ok(_) => text(&format!("Shown artifact \"{title}\" to the user."), false),
+        Err(e) => text(&format!("Could not show the artifact: the event log is not writable ({e})"), true),
+    }
 }
 
 /// head, then as many of the newest lines as fit in PEEK_MAX, saying where the rest is when some are left out.
@@ -856,7 +861,7 @@ impl Tools {
                     Ok(()) => {
                         // A message to a shikigami that asks answers it: its open card in the chat settles.
                         if asked {
-                            self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
+                            let _ = self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
                         }
                         let mut said = format!("Sent to {}.{on}", w.name());
                         if let Some(notice) =
@@ -1268,7 +1273,7 @@ impl Tools {
                 if summary.is_empty() {
                     return text("Not written: the text is empty.", true);
                 }
-                self.events.add(json!({"type": "voice_summary", "call": call, "summary": summary}));
+                let _ = self.events.add(json!({"type": "voice_summary", "call": call, "summary": summary}));
                 text("Written onto the call's card.", false)
             }
             "end_call" | "mute_call" | "unmute_call" => {
@@ -1495,7 +1500,7 @@ impl Tools {
                 .find(|e| e["type"] == "assistant" && e["lane"] != "t")
                 .ok_or("No reply of yours in the chat yet.")?,
         };
-        self.events.add(json!({"type": "offer", "re": ev["id"], "lane": "c"}));
+        let _ = self.events.add(json!({"type": "offer", "re": ev["id"], "lane": "c"}));
         Ok(())
     }
 

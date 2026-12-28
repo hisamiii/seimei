@@ -657,7 +657,7 @@ impl Usage {
             let text = format!("{label} {:.0}% used, resets {when}.", used * 100.0);
             let clock = resets.map_or_else(|| json!([]), |r| json!([[r, when]]));
             if let Some(ev) = &self.events {
-                ev.add(json!({"type": "system", "level": "warn", "text": text, "clock": clock}));
+                let _ = ev.add(json!({"type": "system", "level": "warn", "text": text, "clock": clock}));
             }
         }
         h["warned"][wkey] = warned;

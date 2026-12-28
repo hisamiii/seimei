@@ -73,11 +73,11 @@ fn a_restart_closes_old_open_cards() {
     let dir = std::env::temp_dir().join(format!("seimei-approvals-old-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    events.add(json!({"type": "approval", "aid": "old"}));
-    events.add(json!({"type": "approval", "aid": "done"}));
-    events.add(json!({"type": "approval_done", "aid": "done", "outcome": "allow"}));
+    let _ = events.add(json!({"type": "approval", "aid": "old"}));
+    let _ = events.add(json!({"type": "approval", "aid": "done"}));
+    let _ = events.add(json!({"type": "approval_done", "aid": "done", "outcome": "allow"}));
     for i in 0..2500 {
-        events.add(json!({"type": "assistant", "text": format!("line {i}")}));
+        let _ = events.add(json!({"type": "assistant", "text": format!("line {i}")}));
     }
     Approvals::new(events.clone()).startup();
     let closed: Vec<Value> =

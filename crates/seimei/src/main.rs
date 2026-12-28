@@ -490,7 +490,7 @@ fn main() {
                 // A reply cut off mid-stream would vanish without a word.
                 if app.dispatcher.busy() {
                     let text = format!("{} restarted mid-reply; that turn was cut off.", app.brand);
-                    app.events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
+                    let _ = app.events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
                 }
                 // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
                 app.shutdown_streams();
@@ -569,7 +569,7 @@ fn main() {
                 let halted = plugins.halt();
                 let halted = if halted.is_empty() { halted } else { format!(" {halted}") };
                 d.interrupt();
-                ev.add(serde_json::json!({"type": "system", "level": "warn", "text": "Stopped with the stop key."}));
+                let _ = ev.add(serde_json::json!({"type": "system", "level": "warn", "text": "Stopped with the stop key."}));
                 d.note(&format!("The user pressed the stop key: your turn was interrupted.{halted}"), None);
             }
         });
@@ -618,7 +618,7 @@ fn main() {
             async move |version: &str| {
                 d2.handoff().await;
                 let text = format!("Restarting on {update_brand} {version}.");
-                ev.add(serde_json::json!({"type": "system", "text": text}));
+                let _ = ev.add(serde_json::json!({"type": "system", "text": text}));
                 ev.close();
             },
         ));

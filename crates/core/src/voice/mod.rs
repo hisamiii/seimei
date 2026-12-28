@@ -451,7 +451,14 @@ impl Voice {
         if lines.is_empty() {
             return;
         }
-        let ev = self.events.add(json!({"type": "voice_end", "secs": secs}));
+        // The summary names the persisted call event; a failed append has no id to name, so it is skipped.
+        let ev = match self.events.add(json!({"type": "voice_end", "secs": secs})) {
+            Ok(ev) => ev,
+            Err(e) => {
+                eprintln!("seimei: events: {e}");
+                return;
+            }
+        };
         if !summary {
             return;
         }
@@ -976,7 +983,7 @@ impl Call {
         if cut {
             ev["cut"] = json!(true);
         }
-        self.s.v.events.add(ev);
+        let _ = self.s.v.events.add(ev);
         self.s.said(who, text);
         if let Some(t) = self.conv.turn.as_mut().filter(|_| who == "user") {
             t.words = chars(text, 80);

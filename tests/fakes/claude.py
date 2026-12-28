@@ -369,7 +369,7 @@ async def dispatcher(self: Fake, text: str, images: int):
                   "compact_metadata": {"trigger": "manual", "pre_tokens": self.usage["inputTokens"]}})
         self.record({"type": "system", "subtype": "compact_boundary"})
     elif t == "mark":
-        await self.say("trajectory: Filed away.")
+        await self.say("trajectory:\nFiled away.")
     elif t == "md":
         await self.say(MD)
     elif t == "long":

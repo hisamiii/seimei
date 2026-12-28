@@ -55,7 +55,7 @@ impl Approvals {
             if is_done {
                 done.insert(aid);
             } else if !done.contains(&aid) {
-                self.events.add(json!({"type": "approval_done", "aid": aid, "outcome": "restart"}));
+                let _ = self.events.add(json!({"type": "approval_done", "aid": aid, "outcome": "restart"}));
             }
         }
     }
@@ -121,7 +121,7 @@ impl Approvals {
             };
         }
         ev["expires"] = json!(wait.map(|w| now() + w.as_secs_f64()));
-        self.events.add(ev);
+        let _ = self.events.add(ev);
         // Ends the card however the wait ends, also when the future is dropped.
         let mut guard = CardEnd { cards: self, aid: aid.clone(), what: &what, answer: None };
         // An answer before the reminder is the answer.
@@ -184,6 +184,6 @@ impl Drop for CardEnd<'_> {
         if option.as_deref() == Some("chat") {
             ev["by"] = json!("chat");
         }
-        self.cards.events.add(ev);
+        let _ = self.cards.events.add(ev);
     }
 }

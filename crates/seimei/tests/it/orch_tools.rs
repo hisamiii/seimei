@@ -237,7 +237,7 @@ async fn run(state: PathBuf, work: PathBuf) {
     assert!(!error && got.contains("[user] check status") && got.contains("[assistant] Recovered full report"), "{got}");
 
     // If a known worker's latest assistant entry is an upstream 404 stub, peek(full=true) recovers the prior report.
-    w.log.add(json!({"type": "assistant", "text": "⚠ NOT_FOUND (code 404)"}));
+    let _ = w.log.add(json!({"type": "assistant", "text": "⚠ NOT_FOUND (code 404)"}));
     let (got, error) = call(&app, "peek", json!({"worker": "reporter", "full": true})).await;
     assert!(!error && got.contains(&report), "{got}");
 

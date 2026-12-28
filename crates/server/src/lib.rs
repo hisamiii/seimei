@@ -369,7 +369,7 @@ impl App {
 
     /// Urgent: a phone paired, a passkey added, login data forged on the server.
     pub fn alarm(events: &EventLog, push: &Arc<Push>, title: &str, text: &str) {
-        events.add(json!({"type": "system", "level": "error", "text": format!("{title}. {text}")}));
+        let _ = events.add(json!({"type": "system", "level": "error", "text": format!("{title}. {text}")}));
         push.ping(title, text, "urgent", None, false);
     }
 
@@ -2292,12 +2292,17 @@ async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
         return Err(bad_request());
     }
     let asked = w.state() == "asking";
-    if let Err(e) = w.send(&said, Some(&shown), chips).await {
+    let mut extra = serde_json::Map::new();
+    let cid = as_text(&b["cid"]);
+    if !cid.is_empty() {
+        extra.insert("cid".into(), json!(cid));
+    }
+    if let Err(e) = w.send_with(&said, Some(&shown), chips, extra).await {
         return Err(conflict(e));
     }
     // The main chat says the user answered or messaged it; an open "asks" card settles on it.
     let quote = if shown.is_empty() { "(files)".to_string() } else { seimei_core::util::chars(&shown, 200) };
-    app.events.add(json!({"type": "worker", "event": "replied", "worker": w.id, "name": w.name(), "asked": asked,
+    let _ = app.events.add(json!({"type": "worker", "event": "replied", "worker": w.id, "name": w.name(), "asked": asked,
         "text": quote}));
     let line = format!(
         "the user messaged shikigami {} ({}) directly: {}",
@@ -2312,7 +2317,7 @@ async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
 /// The user marks a shikigami's question done without an answer: its open card in the chat settles, and nothing reaches the shikigami.
 async fn worker_settle(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let w = worker_of(&app, &id)?;
-    app.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "user"}));
+    let _ = app.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "user"}));
     Ok(ok(json!({"ok": true})))
 }
 
@@ -2680,7 +2685,7 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
 async fn worker_laptop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let w = worker_of(&app, &id)?;
     let win = w.hand_over().await.map_err(conflict)?;
-    app.events.add(json!({"type": "system", "text": format!("{} is open in a terminal on the server", w.name())}));
+    let _ = app.events.add(json!({"type": "system", "text": format!("{} is open in a terminal on the server", w.name())}));
     let line = format!(
         "the user opened shikigami {} ({}) on the server: its session now runs in a terminal window there, so message \
          it only after that window is closed.",
@@ -2870,8 +2875,8 @@ mod tests {
             let wdir = dir.join("workers");
             std::fs::create_dir_all(&wdir).unwrap();
             let wlog = EventLog::open(&wdir.join("w1.jsonl")).unwrap();
-            wlog.add(json!({"type": "user", "text": "one"}));
-            wlog.add(json!({"type": "assistant", "text": "two"}));
+            let _ = wlog.add(json!({"type": "user", "text": "one"}));
+            let _ = wlog.add(json!({"type": "assistant", "text": "two"}));
             std::fs::write(
                 dir.join("workers.json"),
                 json!([{
@@ -2903,9 +2908,9 @@ mod tests {
     async fn history_and_gallery_serve_disk_fallback_events() {
         let (app, dir) = test_app("hist", None, Default::default(), |_, events, _| {
             // Seed more than CACHE (64) events so history and gallery hit the disk-fallback scan via spawn_blocking.
-            events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+            let _ = events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
             for i in 0..80 {
-                events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
+                let _ = events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
             }
         });
         let v = body_json(history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await).await;
@@ -2963,7 +2968,7 @@ mod tests {
     async fn branding_defaults_to_seimei_and_applies_custom_name() {
         let make = |brand: Option<&str>| {
             test_app("brand", brand, Default::default(), |_, events, _| {
-                events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+                let _ = events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
             })
         };
 
@@ -3195,7 +3200,7 @@ surface = "#fafbff"
     async fn stream_events_emits_reset_when_cursor_overflows_or_exceeds_head() {
         let (app, dir) = test_app("sse-reset", None, Default::default(), |_, events, _| {
             for i in 1..=(STREAM_REPLAY_CAP as i64 + 5) {
-                events.add(json!({"type": "user", "text": format!("msg {i}")}));
+                let _ = events.add(json!({"type": "user", "text": format!("msg {i}")}));
             }
         });
         let (tx, mut rx) = mpsc::channel(STREAM_REPLAY_CAP + 32);

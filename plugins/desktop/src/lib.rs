@@ -227,7 +227,7 @@ impl Desktop {
 
     fn system(&self, ev: Value, note: Option<&str>) {
         if let Some(h) = self.hooks.get() {
-            h.events.add(ev);
+            let _ = h.events.add(ev);
             if let Some(n) = note {
                 (h.note)(n);
             }

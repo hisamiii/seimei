@@ -420,8 +420,9 @@ impl EventLog {
         subs.retain(|q| q.try_send(ev.clone()).is_ok());
     }
 
-    /// Persist an event and send it to every client.
-    pub fn add(&self, ev: Value) -> Event {
+    /// Persist an event and send it to every client. A failed append publishes nothing, caches nothing and advances no id.
+    /// The next event reuses the id, which no client has seen, so nothing is skipped.
+    pub fn add(&self, ev: Value) -> Result<Event, String> {
         let mut g = self.inner.lock().unwrap();
         let Value::Object(mut ev) = ev else { panic!("an event is an object") };
         g.apply_lane(&mut ev);
@@ -430,33 +431,33 @@ impl EventLog {
         ev.insert("t".into(), json!(now()));
         let ev = Arc::new(Value::Object(ev));
         if g.file.is_none() {
-            match open_append(&self.path) {
-                Ok(f) => {
-                    g.file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    g.file = Some(f);
-                }
-                Err(e) => eprintln!("seimei: {}: {e}", self.path.display()),
-            }
+            let f = open_append(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+            g.file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            g.file = Some(f);
         }
-        let Inner { file, file_len, write_buf, .. } = &mut *g;
-        let mut ev_bytes = 0usize;
-        if let Some(file) = file.as_mut() {
+        let ev_bytes = {
+            let Inner { file, file_len, write_buf, .. } = &mut *g;
+            // The lazy open above leaves a handle or has returned an error already.
+            let file = file.as_mut().ok_or_else(|| format!("{}: no open log file", self.path.display()))?;
             write_buf.clear();
             let _ = serde_json::to_writer(&mut *write_buf, &*ev);
-            ev_bytes = write_buf.len();
+            let ev_bytes = write_buf.len();
             write_buf.push(b'\n');
             let prev = *file_len;
             if let Err(e) = file.write_all(write_buf) {
-                eprintln!("seimei: {}: {e}", self.path.display());
                 // No half line: the next event must start on a line of its own.
                 let _ = file.set_len(prev);
-            } else {
-                *file_len = prev + write_buf.len() as u64;
+                if write_buf.capacity() > 64 * 1024 {
+                    write_buf.shrink_to(4096);
+                }
+                return Err(format!("{}: {e}", self.path.display()));
             }
+            *file_len = prev + write_buf.len() as u64;
             if write_buf.capacity() > 64 * 1024 {
                 write_buf.shrink_to(4096);
             }
-        }
+            ev_bytes
+        };
         g.last_id = next;
         if g.cache_cap == 0 {
             g.has_older = true;
@@ -474,7 +475,7 @@ impl EventLog {
         }
         // Hold inner across fanout (strict inner -> subs lock order) so concurrent adds deliver rising ids.
         self.fanout(&ev);
-        ev
+        Ok(ev)
     }
 
     /// Send a transient event (text deltas, state) that is never stored or replayed.
@@ -562,10 +563,14 @@ impl EventLog {
             }
             true
         });
+        let mut closed = 0usize;
         for tid in open.iter().rev() {
-            self.add(json!({"type": "tool_result", "tool_id": tid, "error": true, "text": why}));
+            // Only a persisted result closes a tool: a failed append leaves it open for the next restart.
+            if self.add(json!({"type": "tool_result", "tool_id": tid, "error": true, "text": why})).is_ok() {
+                closed += 1;
+            }
         }
-        open.len()
+        closed
     }
 
     /// The event with this id.
@@ -858,7 +863,7 @@ mod tests {
     fn broken_lines_are_left_out_and_replay_spans_the_gap() {
         let (l, p) = log("broken");
         for n in 0..4 {
-            l.add(json!({"type": "user", "text": format!("m{n}")}));
+            let _ = l.add(json!({"type": "user", "text": format!("m{n}")})).unwrap();
         }
         drop(l);
         // Event 2 lost its end to a full disk, and the last write stopped mid-character.
@@ -875,7 +880,7 @@ mod tests {
         assert!(l.get(2).is_none());
         assert_eq!(l.get(4).unwrap()["text"], "m3");
         assert_eq!(l.before(Some(4), 10).len(), 1);
-        assert_eq!(l.add(json!({"type": "user", "text": "next"}))["id"], 5);
+        assert_eq!(l.add(json!({"type": "user", "text": "next"})).unwrap()["id"], 5);
         drop(l);
         let mut aside = p.as_os_str().to_owned();
         aside.push(".bad");
@@ -888,21 +893,21 @@ mod tests {
     #[test]
     fn ids_lanes_and_replay() {
         let (l, p) = log("lanes");
-        l.add(json!({"type": "user", "text": "hi"}));
+        let _ = l.add(json!({"type": "user", "text": "hi"})).unwrap();
         l.set_turn(Map::from_iter([("lane".into(), json!("c")), ("re".into(), json!(1))]));
-        let a = l.add(json!({"type": "assistant", "text": "yo"}));
+        let a = l.add(json!({"type": "assistant", "text": "yo"})).unwrap();
         assert_eq!((a["id"].as_i64(), &a["lane"], &a["re"]), (Some(2), &json!("c"), &json!(1)));
-        let t = l.add(json!({"type": "tool", "tool_id": "x"}));
+        let t = l.add(json!({"type": "tool", "tool_id": "x"})).unwrap();
         assert!(t.get("re").is_none());
-        assert_eq!(l.add(json!({"type": "worker", "event": "done"}))["lane"], "t");
-        assert!(l.add(json!({"type": "worker", "event": "asking"})).get("lane").is_none());
-        assert_eq!(l.add(json!({"type": "rate_limit", "status": "allowed"}))["lane"], "t");
+        assert_eq!(l.add(json!({"type": "worker", "event": "done"})).unwrap()["lane"], "t");
+        assert!(l.add(json!({"type": "worker", "event": "asking"})).unwrap().get("lane").is_none());
+        assert_eq!(l.add(json!({"type": "rate_limit", "status": "allowed"})).unwrap()["lane"], "t");
         l.set_turn(Map::from_iter([
             ("lane".into(), json!("t")),
             ("turn".into(), json!(9)),
             ("why".into(), json!("w")),
         ]));
-        assert_eq!(l.add(json!({"type": "image", "file": "a.png"}))["from"], 9);
+        assert_eq!(l.add(json!({"type": "image", "file": "a.png"})).unwrap()["from"], 9);
         assert_eq!(l.after(5).len(), 2);
         assert_eq!(l.before(Some(3), 10).len(), 2);
         assert_eq!(l.close_open_tools("cut"), 1);
@@ -919,8 +924,8 @@ mod tests {
         let (_, p) = log("later");
         std::fs::write(&p, "{\"id\":14282,\"type\":\"system\",\"text\":\"cleared\",\"lane\":\"t\"}\n").unwrap();
         let l = EventLog::open(&p).unwrap();
-        assert_eq!(l.add(json!({"type": "user", "text": "hi"}))["id"], 14283);
-        l.add(json!({"type": "assistant", "text": "yo"}));
+        assert_eq!(l.add(json!({"type": "user", "text": "hi"})).unwrap()["id"], 14283);
+        let _ = l.add(json!({"type": "assistant", "text": "yo"})).unwrap();
         assert_eq!(l.after(14282).len(), 2);
         assert_eq!(l.after(14283)[0]["text"], "yo");
         assert_eq!(l.after(0).len(), 3);
@@ -948,7 +953,7 @@ mod tests {
     async fn subscribers_get_events_and_flashes() {
         let (l, p) = log("subs");
         let mut rx = l.subscribe();
-        l.add(json!({"type": "user", "text": "a"}));
+        let _ = l.add(json!({"type": "user", "text": "a"})).unwrap();
         l.flash(json!({"type": "state"}));
         assert_eq!(rx.recv().await.unwrap()["id"], 1);
         assert_eq!(rx.recv().await.unwrap()["type"], "state");
@@ -962,7 +967,7 @@ mod tests {
         let (l, p) = log("evict");
         let n = (CACHE as i64) + 30;
         for i in 1..=n {
-            l.add(json!({"type": "user", "text": format!("m{i}")}));
+            let _ = l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
         }
         assert_eq!(l.inner.lock().unwrap().events.len(), CACHE);
         assert_eq!(l.last_id(), n);
@@ -983,7 +988,7 @@ mod tests {
     fn cold_log_serves_from_disk_without_caching() {
         let (l, p) = log("cold");
         for i in 1..=5 {
-            l.add(json!({"type": "user", "text": format!("m{i}")}));
+            let _ = l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
         }
         l.set_cache(0);
         assert_eq!(l.inner.lock().unwrap().events.len(), 0);
@@ -991,7 +996,7 @@ mod tests {
         assert_eq!(l.get(3).unwrap()["text"], "m3");
         assert_eq!(l.after(2).len(), 3);
         assert_eq!(l.before(Some(4), 2).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![2, 3]);
-        assert_eq!(l.add(json!({"type": "user", "text": "m6"}))["id"], 6);
+        assert_eq!(l.add(json!({"type": "user", "text": "m6"})).unwrap()["id"], 6);
         assert_eq!(l.inner.lock().unwrap().events.len(), 0);
         drop(l);
         let cold = EventLog::open_cold(&p).unwrap();
@@ -1007,10 +1012,10 @@ mod tests {
     #[test]
     fn streaming_scans_filter_without_loading_other_events() {
         let (l, p) = log("stream");
-        l.add(json!({"type": "user", "text": "first"}));
-        l.add(json!({"type": "tool_result", "text": "contains \"type\":\"user\" in output"}));
-        l.add(json!({"type": "worker", "worker": "w1", "event": "done", "text": "big report"}));
-        l.add(json!({"type": "user", "text": "second"}));
+        let _ = l.add(json!({"type": "user", "text": "first"})).unwrap();
+        let _ = l.add(json!({"type": "tool_result", "text": "contains \"type\":\"user\" in output"})).unwrap();
+        let _ = l.add(json!({"type": "worker", "worker": "w1", "event": "done", "text": "big report"})).unwrap();
+        let _ = l.add(json!({"type": "user", "text": "second"})).unwrap();
         let hot: Vec<String> = l.scan_user_events().iter().map(|e| e["text"].as_str().unwrap().into()).collect();
         assert_eq!(hot, vec!["first", "second"]);
         drop(l);
@@ -1043,7 +1048,7 @@ mod tests {
         assert!(!l.inner.lock().unwrap().has_older);
         assert!(l.inner.lock().unwrap().file.is_none());
         assert!(!missing.exists());
-        assert_eq!(l.add(json!({"type": "user", "text": "a"}))["id"], 1);
+        assert_eq!(l.add(json!({"type": "user", "text": "a"})).unwrap()["id"], 1);
         assert!(l.inner.lock().unwrap().file.is_some());
         assert!(missing.exists());
 
@@ -1069,13 +1074,13 @@ mod tests {
         assert!(l.inner.lock().unwrap().has_older);
         assert!(l.inner.lock().unwrap().file.is_none());
         assert_eq!(l.get(21).unwrap()["text"], big);
-        assert_eq!(l.add(json!({"type": "user", "text": "after"}))["id"], 22);
+        assert_eq!(l.add(json!({"type": "user", "text": "after"})).unwrap()["id"], 22);
         assert!(l.inner.lock().unwrap().file.is_some());
         l.set_cache(0);
         assert!(l.inner.lock().unwrap().file.is_none());
         // Restoring the cache cap lets resumed/unarchived logs cache new events again.
         l.set_cache(CACHE);
-        assert_eq!(l.add(json!({"type": "user", "text": "warm"}))["id"], 23);
+        assert_eq!(l.add(json!({"type": "user", "text": "warm"})).unwrap()["id"], 23);
         assert_eq!(l.inner.lock().unwrap().events.len(), 1);
         assert_eq!(l.get(23).unwrap()["text"], "warm");
 
@@ -1088,7 +1093,7 @@ mod tests {
         assert!(l.inner.lock().unwrap().has_older);
         assert!(l.inner.lock().unwrap().file.is_none());
         assert!(base.join("broken.jsonl.bad").exists());
-        assert_eq!(l.add(json!({"type": "user", "text": "next"}))["id"], 2);
+        assert_eq!(l.add(json!({"type": "user", "text": "next"})).unwrap()["id"], 2);
         assert_eq!(EventLog::open_cold(&broken).unwrap().last_id(), 2);
 
         let _ = std::fs::remove_dir_all(&base);
@@ -1099,7 +1104,7 @@ mod tests {
         let (l, p) = log("max");
         let n = (CACHE as i64) + 10;
         for i in 1..=n {
-            l.add(json!({"type": "user", "text": format!("m{i}")}));
+            let _ = l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
         }
         assert!(l.inner.lock().unwrap().has_older);
         let all = l.before(None, usize::MAX);
@@ -1126,7 +1131,7 @@ mod tests {
         let mut client = l.subscribe_client();
         assert!(l.has_subscribers());
         waiter.await.unwrap();
-        l.add(json!({"type": "user", "text": "hi"}));
+        let _ = l.add(json!({"type": "user", "text": "hi"})).unwrap();
         assert_eq!(client.recv().await.unwrap()["text"], "hi");
         drop(client);
         assert!(!l.has_subscribers());
@@ -1149,7 +1154,7 @@ mod tests {
                 let l = l.clone();
                 std::thread::spawn(move || {
                     for i in 0..50 {
-                        l.add(json!({"type": "user", "text": format!("{t}-{i}")}));
+                        let _ = l.add(json!({"type": "user", "text": format!("{t}-{i}")})).unwrap();
                     }
                 })
             })
@@ -1171,7 +1176,7 @@ mod tests {
     fn before_with_last_and_after_bounded_detect_gaps_and_resets() {
         let (l, p) = log("bounded");
         for i in 1..=15 {
-            l.add(json!({"type": "user", "text": format!("m{i}")}));
+            let _ = l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
         }
         let (snap, last) = l.before_with_last(None, 5);
         assert_eq!(last, 15);
@@ -1207,6 +1212,46 @@ mod tests {
         assert!(reset);
         assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![12, 13, 14, 15]);
 
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_failed_append_publishes_nothing_caches_nothing_and_advances_no_id() {
+        let (l, p) = log("append-fail");
+        l.add(json!({"type": "user", "text": "m1"})).unwrap();
+        assert_eq!(l.last_id(), 1);
+        let mut rx = l.subscribe();
+        // Cold, so the next add opens the path itself, and the path is now a directory: the open fails.
+        l.set_cache(0);
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        let err = l.add(json!({"type": "user", "text": "m2"})).unwrap_err();
+        assert!(err.contains("events"), "{err}");
+        assert_eq!(l.last_id(), 1, "a failed append advances no id");
+        assert!(rx.try_recv().is_err(), "a failed append fans out nothing");
+        // The path works again: the next event takes the id the failed one never published, so no client skips it.
+        std::fs::remove_dir(&p).unwrap();
+        let ev = l.add(json!({"type": "user", "text": "m2"})).unwrap();
+        assert_eq!(ev["id"], 2, "the failed append left no gap: {ev}");
+        assert_eq!(rx.try_recv().unwrap()["id"], 2);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_failed_write_appends_nothing_and_keeps_the_cache_and_id() {
+        let (l, p) = log("write-fail");
+        l.add(json!({"type": "user", "text": "m1"})).unwrap();
+        // Cold, then the path is a symlink to /dev/full: the open succeeds and the write fails with ENOSPC.
+        l.set_cache(0);
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink("/dev/full", &p).unwrap();
+        let mut rx = l.subscribe();
+        let cached = l.inner.lock().unwrap().events.len();
+        let err = l.add(json!({"type": "user", "text": "m2"})).unwrap_err();
+        assert!(!err.is_empty(), "the write failure is reported");
+        assert_eq!(l.last_id(), 1, "a failed write advances no id");
+        assert_eq!(l.inner.lock().unwrap().events.len(), cached, "a failed write caches nothing");
+        assert!(rx.try_recv().is_err(), "a failed write fans out nothing");
         let _ = std::fs::remove_file(&p);
     }
 }

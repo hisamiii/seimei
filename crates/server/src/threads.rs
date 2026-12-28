@@ -79,7 +79,12 @@ pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
     if said.is_empty() {
         return Err(text(StatusCode::BAD_REQUEST, "400: Bad Request"));
     }
-    app.pool.thread_say(&w, &said, Some(&shown), files, false, Map::new()).await.map_err(conflict)?;
+    let mut extra = Map::new();
+    let cid = as_text(&b["cid"]);
+    if !cid.is_empty() {
+        extra.insert("cid".into(), json!(cid));
+    }
+    app.pool.thread_say(&w, &said, Some(&shown), files, false, extra).await.map_err(conflict)?;
     Ok(ok(json!({"ok": true})))
 }
 

@@ -412,7 +412,7 @@ impl Adopter {
             }
         }
         let win = w.release().await?;
-        self.pool
+        let _ = self.pool
             .events
             .add(json!({"type": "system", "text": format!("You took over {name}.")}));
         let place =

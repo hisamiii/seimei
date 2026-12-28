@@ -494,6 +494,8 @@ pub struct Worker {
     tools_stale: AtomicBool,
     /// Serializes worktree removal against concurrent follow-up sends.
     worktree_lock: tokio::sync::RwLock<()>,
+    /// Serializes a worker event's append and its flash, so clients see rising ids.
+    flash_lock: Mutex<()>,
 }
 
 impl Worker {
@@ -512,6 +514,7 @@ impl Worker {
             handoff_gen: AtomicU64::new(0),
             tools_stale: AtomicBool::new(false),
             worktree_lock: tokio::sync::RwLock::new(()),
+            flash_lock: Mutex::new(()),
         })
     }
 
@@ -629,8 +632,14 @@ impl Worker {
     }
 
     fn add(&self, ev: Value) {
-        let ev = self.log.add(ev);
-        self.pool().events.flash(json!({"type": "w", "worker": self.id, "ev": &*ev}));
+        // Add and flash under one lock: two producers racing here would flash a higher id before a lower one.
+        // A client that drops late lower ids would miss the event until a refresh.
+        let _guard = self.flash_lock.lock().unwrap();
+        // A failed append publishes nothing: no flash of an event the log does not have.
+        match self.log.add(ev) {
+            Ok(ev) => self.pool().events.flash(json!({"type": "w", "worker": self.id, "ev": &*ev})),
+            Err(e) => eprintln!("seimei: worker {} log: {e}", self.name()),
+        }
     }
 
     /// The latest step, for the Agents page; the next listing write carries it to disk.
@@ -870,7 +879,7 @@ impl Worker {
     }
 
     /// send, with more fields for its user event in the log.
-    async fn send_with(
+    pub async fn send_with(
         self: &Arc<Self>,
         text: &str,
         shown: Option<&str>,
@@ -1322,7 +1331,7 @@ impl Worker {
             }
             let res = target.send_locked(&body, Some(&shown), vec![], extra, &target_wt).await.map(|()| {
                 if asked {
-                    pool.events.add(json!({
+                    let _ = pool.events.add(json!({
                         "type": "worker",
                         "event": "settled",
                         "worker": target.id,
@@ -1361,7 +1370,7 @@ impl Worker {
                     ev["channel"] = json!(ch);
                 }
                 self.add(ev.clone());
-                pool.events.add(ev);
+                let _ = pool.events.add(ev);
                 // Passive note only: intermediate peer hops must not wake the dispatcher.
                 pool.tell(
                     &self.id,
@@ -1460,7 +1469,7 @@ impl Worker {
                     "hit max_channel_messages ({used}/{cap}) in #{channel} - escalating to seimei"
                 );
                 self.add(json!({"type": "system", "level": "warn", "text": notice}));
-                pool.events.add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
+                let _ = pool.events.add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
                 let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
                 // Always wake the dispatcher on circuit-breaker escalation, even for quiet workers.
                 pool.notify(&wake_line, true, Some(&format!("channel_cap:{channel}")));
@@ -1498,7 +1507,7 @@ impl Worker {
             match target.send_with(&body, Some(&shown), vec![], extra).await {
                 Ok(()) => {
                     if asked {
-                        pool.events.add(json!({
+                        let _ = pool.events.add(json!({
                             "type": "worker",
                             "event": "settled",
                             "worker": target.id,
@@ -1544,7 +1553,7 @@ impl Worker {
             "text": chars(msg_text, 4000),
         });
         self.add(ev.clone());
-        pool.events.add(ev);
+        let _ = pool.events.add(ev);
         // Passive note only: intermediate channel broadcasts must not wake the dispatcher.
         pool.tell(
             &self.id,
@@ -1592,7 +1601,7 @@ impl Worker {
             let notice =
                 format!("hit max_peer_turns ({used}/{cap}) messaging {target_name} ({target_id}) - escalating to seimei");
             self.add(json!({"type": "system", "level": "warn", "text": notice}));
-            pool.events.add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
+            let _ = pool.events.add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
             let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
             // Always wake the dispatcher on circuit-breaker escalation, even for quiet workers.
             pool.notify(&wake_line, true, Some(&format!("peer_cap:{}:{}", self.id, target_id)));
@@ -3735,7 +3744,7 @@ impl Pool {
             return;
         }
         let name = w.name();
-        self.events
+        let _ = self.events
             .add(json!({"type": "worker", "worker": w.id, "name": name, "event": event, "text": chars(text, 4000)}));
         let line = match event {
             "done" => format_end_wakeup("finished", text, w.log.path()),
@@ -3895,7 +3904,7 @@ impl Pool {
         check_archived()?;
         if state == "asking" {
             prev.stop().await;
-            self.events.add(json!({
+            let _ = self.events.add(json!({
                 "type": "worker",
                 "event": "settled",
                 "worker": prev.id,
@@ -4326,7 +4335,7 @@ impl Pool {
                     r.worktree = None;
                 }
             });
-            self.events.add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
+            let _ = self.events.add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
                 "text": chars(&e, 4000)}));
             return Err(e);
         }
@@ -4336,7 +4345,7 @@ impl Pool {
     /// Its card in the conversation: how it starts out.
     fn summoned(&self, w: &Worker, text: &str) {
         let r = w.rec();
-        self.events.add(json!({"type": "worker", "worker": w.id, "name": r.name, "event": "summoned", "text": text,
+        let _ = self.events.add(json!({"type": "worker", "worker": w.id, "name": r.name, "event": "summoned", "text": text,
             "cwd": r.cwd, "model": r.model, "effort": r.effort, "context_cap": r.context_cap,
             "subagents": r.subagents}));
     }
@@ -4587,7 +4596,7 @@ impl Pool {
         }
         if !names.is_empty() {
             let names = names.join(", ");
-            self.events.add(json!({"type": "system", "text": format!("Resumed after the restart: {names}")}));
+            let _ = self.events.add(json!({"type": "system", "text": format!("Resumed after the restart: {names}")}));
             self.notify(
                 &format!("seimei restarted; resumed shikigami {names} (told to check their state first)"),
                 false,
