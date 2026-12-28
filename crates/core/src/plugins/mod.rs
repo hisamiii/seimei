@@ -182,6 +182,9 @@ pub struct Plugins {
     /// In-flight HTTP MCP calls keyed by (token, plugin, requestId) so notifications/cancelled aborts them.
     http_inflight: Mutex<HttpInflight>,
     http_seq: AtomicU64,
+    /// Counts dispatcher `seimei` MCP handshakes/listings so startup can detect tool-less sessions.
+    seimei_mcp_attaches: AtomicU64,
+    seimei_mcp_notify: tokio::sync::Notify,
     /// The shikigami's own tools, for a session that reaches them through the socket; set by the worker pool.
     pub own: OnceLock<OwnTools>,
     /// Per-worker shikigami MCP spec builder; set by the worker pool.
@@ -286,6 +289,8 @@ impl Plugins {
             tokens: Mutex::default(),
             http_inflight: Mutex::default(),
             http_seq: AtomicU64::new(0),
+            seimei_mcp_attaches: AtomicU64::new(0),
+            seimei_mcp_notify: tokio::sync::Notify::new(),
             own: OnceLock::new(),
             own_spec: OnceLock::new(),
             seimei: OnceLock::new(),
@@ -636,6 +641,38 @@ impl Plugins {
         .await
     }
 
+    /// Current count of dispatcher `seimei` MCP attach handshakes (`initialize` / `tools/list` / `tools/call`).
+    pub fn seimei_mcp_attaches(&self) -> u64 {
+        self.seimei_mcp_attaches.load(Ordering::Acquire)
+    }
+
+    /// Records that the dispatcher's harness reached the `seimei` MCP server.
+    pub fn record_seimei_mcp_attach(&self) {
+        self.seimei_mcp_attaches.fetch_add(1, Ordering::Release);
+        self.seimei_mcp_notify.notify_waiters();
+    }
+
+    /// Waits up to `timeout` for a new `seimei` MCP attach beyond `after`; returns true when attached.
+    pub async fn wait_seimei_mcp_attach(&self, after: u64, timeout: std::time::Duration) -> bool {
+        if self.seimei_mcp_attaches() > after {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.seimei_mcp_notify.notified();
+            if self.seimei_mcp_attaches() > after {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return self.seimei_mcp_attaches() > after;
+            }
+            if tokio::time::timeout(left, notified).await.is_err() {
+                return self.seimei_mcp_attaches() > after;
+            }
+        }
+    }
+
     /// Handle one Streamable HTTP MCP JSON-RPC message in-process, authenticated by the session's bearer token.
     /// Returns Ok(Some(reply)) for requests, Ok(None) for notifications, or Err(McpError) on auth/plugin failure.
     pub async fn handle_http_mcp(
@@ -662,6 +699,9 @@ impl Plugins {
             }
             if self.seimei.get().is_none() {
                 return Err(McpError::NotFound);
+            }
+            if matches!(msg["method"].as_str(), Some("initialize" | "tools/list" | "tools/call")) {
+                self.record_seimei_mcp_attach();
             }
         } else if plugin == "shikigami" {
             if grant.worker.is_none() {
@@ -868,6 +908,9 @@ impl Plugins {
                                 let _ = wr.write_all(b"{\"error\": \"this session has no seimei tools\"}\n").await;
                                 return;
                             };
+                            if matches!(req["message"]["method"].as_str(), Some("initialize" | "tools/list" | "tools/call")) {
+                                me.record_seimei_mcp_attach();
+                            }
                             // The call went away (cancelled, or its session ended): drop it, cards and all.
                             tokio::select! {
                                 r = tools(req["message"].clone()) => json!({"result": r}),
@@ -1456,6 +1499,40 @@ mod tests {
         let bad_cfg: toml::Table = "enabled = [\"../escape\", \"a/b\"]\n".parse().unwrap();
         let p_bad = Plugins::load_at(&bad_cfg, &dir, "seimei", &[]);
         assert!(p_bad.names().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn seimei_mcp_attach_detects_missing_and_attached_dispatcher_tools() {
+        let dir = std::env::temp_dir().join(format!("seimei-mcp-attach-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let approvals = Arc::new(Approvals::new(events));
+        let plugins = Arc::new(Plugins::load_at(&toml::Table::new(), &dir, "seimei", &[]));
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+        let _ = plugins.seimei.set(Box::new(|msg| {
+            Box::pin(async move {
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                Some(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}}))
+            })
+        }));
+
+        let before = plugins.seimei_mcp_attaches();
+        // Without any MCP handshake, wait_seimei_mcp_attach times out and returns false.
+        assert!(!plugins.wait_seimei_mcp_attach(before, std::time::Duration::from_millis(40)).await);
+
+        let own = plugins.own_server("seimei", None);
+        let token = own["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
+        let p2 = plugins.clone();
+        let a2 = approvals.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = p2
+                .handle_http_mcp("seimei", &token, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), &a2)
+                .await;
+        });
+        assert!(plugins.wait_seimei_mcp_attach(before, std::time::Duration::from_secs(2)).await);
+        assert!(plugins.seimei_mcp_attaches() > before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

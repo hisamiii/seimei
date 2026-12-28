@@ -6,6 +6,7 @@ origin = "http://localhost:8417"    # where the app and the web reach seimei (a 
 # name = "seimei"                   # user-facing name in the web UI, apps and notifications
 # web = false                       # no phone server: the plugins only
 # adb = 5590                        # port on 127.0.0.1 for the watch's adb relay (docs/watch-adb.md); 0 is off
+# restart_command = "systemctl --user restart seimei"   # optional command run detached for the restart tool; unset exits 75 for the supervisor
 
 # Default theme and optional custom color overrides for the web UI and apps.
 # [theme]

@@ -81,11 +81,13 @@ pub struct Server {
     pub web: bool,
     /// The watch's adb relay on 127.0.0.1 (docs/watch-adb.md); 0 turns it off.
     pub adb: u16,
+    /// Optional supervisor command to restart seimei cleanly outside its cgroup; unset exits with 75 for the supervisor.
+    pub restart_command: Option<String>,
 }
 
 impl Default for Server {
     fn default() -> Self {
-        Server { port: 8417, origin: None, name: None, web: true, adb: 5590 }
+        Server { port: 8417, origin: None, name: None, web: true, adb: 5590, restart_command: None }
     }
 }
 
@@ -378,6 +380,7 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
             "name": cfg.server.name.clone().unwrap_or_default(),
             "web": cfg.server.web,
             "adb": cfg.server.adb,
+            "restart_command": cfg.server.restart_command.clone().unwrap_or_default(),
         }),
     );
     root.insert(
@@ -1220,7 +1223,7 @@ fn is_clearable_empty(sec: &str, key: &str, v: &Value) -> bool {
     }
     matches!(
         (sec, key),
-        ("server", "name" | "origin")
+        ("server", "name" | "origin" | "restart_command")
             | ("sessions", "terminal")
             | ("dispatcher", "model" | "effort" | "name" | "harness")
             | ("workers", "harness")

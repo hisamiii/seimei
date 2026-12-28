@@ -753,6 +753,8 @@ pub struct Client {
     pub init: Value,
     /// What opening the session answered: ACP's modes (currentModeId, availableModes) if the agent has any, Codex's thread settings without the thread (model, modelProvider, sandbox, ...).
     pub session: Value,
+    /// True when this session passed at least one HTTP MCP server to an HTTP-capable agent.
+    uses_http_mcp: bool,
 }
 
 impl Drop for Client {
@@ -896,6 +898,7 @@ async fn open_session(
     timeout: Duration,
 ) -> Result<Client, Error> {
     let http_ok = supports_http_mcp_init(init);
+    let uses_http_mcp = http_ok && opts.mcp_http_servers.iter().any(|s| matches!(s, McpServer::Http { .. }));
     let servers =
         if !opts.mcp_http_servers.is_empty() && http_ok { &opts.mcp_http_servers } else { &opts.mcp_servers };
     let mcp: Vec<Value> = servers
@@ -969,6 +972,7 @@ async fn open_session(
         session_id,
         init: init.clone(),
         session,
+        uses_http_mcp,
     };
     if let Some(m) = opts.model.as_deref().filter(|m| !m.is_empty()) {
         if client.session["models"].is_object() {
@@ -1109,6 +1113,7 @@ impl Client {
             session_id: String::new(),
             init: Value::Null,
             session: Value::Null,
+            uses_http_mcp: false,
         };
         Ok((c, stdout, ev_tx))
     }
@@ -1166,6 +1171,34 @@ impl Client {
             .values()
             .map(|c| if !c.name.is_empty() { c.name.clone() } else { c.title.clone() })
             .collect()
+    }
+
+    /// Whether this session configured HTTP MCP servers for an HTTP-capable agent.
+    pub fn uses_http_mcp(&self) -> bool {
+        self.uses_http_mcp
+    }
+
+    /// Close this session and evict any shared daemon behind it so the next connect spawns a fresh process.
+    pub async fn evict_daemon(&mut self) {
+        let shared = match &self.owner {
+            Owner::Shared { daemon, .. } => Some(daemon.clone()),
+            Owner::Solo(_) => None,
+        };
+        let _ = self.close().await;
+        if let Some(daemon) = shared {
+            daemon.state.mark_dead();
+            if let Some(inner) = daemon.pool.upgrade() {
+                let slot = { inner.slots.lock().unwrap().get(&daemon.key).cloned() };
+                if let Some(slot) = slot {
+                    let mut cur = slot.lock().await;
+                    if cur.as_ref().is_some_and(|live| Arc::ptr_eq(live, &daemon)) {
+                        *cur = None;
+                        inner.forget(&daemon.key, &slot);
+                    }
+                }
+            }
+            daemon.shutdown().await;
+        }
     }
 
     /// Whether the ACP agent supports `session/close`.

@@ -3161,6 +3161,10 @@ pub struct Pool {
     pub thread_model: OnceLock<String>,
     /// The paths no agent may read or edit (config [approvals] deny_paths), set once at startup.
     pub deny_paths: OnceLock<Vec<String>>,
+    /// Set once a clean server restart has been scheduled via the `restart` tool.
+    pub restart_pending: AtomicBool,
+    /// Callback wired by the binary to perform a deferred restart once the current dispatcher turn finishes.
+    pub on_restart: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     batch: Mutex<Batch>,
     flushing: AtomicBool,
     hidden: Mutex<HashSet<String>>,
@@ -3213,6 +3217,8 @@ impl Pool {
                 thread_harness: OnceLock::new(),
                 thread_model: OnceLock::new(),
                 deny_paths: OnceLock::new(),
+                restart_pending: AtomicBool::new(false),
+                on_restart: OnceLock::new(),
                 batch: Mutex::new(vec![]),
                 flushing: AtomicBool::new(false),
                 hidden: Mutex::new(HashSet::new()),

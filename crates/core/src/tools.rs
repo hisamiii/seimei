@@ -1000,6 +1000,7 @@ impl Tools {
                 }
             }
             "recall" => self.recall(a).await,
+            "restart" => self.restart(a),
             "usage" => {
                 let _ = self.usage.refresh_agy(60.0).await;
                 let me = self.clone();
@@ -1411,6 +1412,50 @@ impl Tools {
             "session_close" => self.session_close(a),
             _ => text(&format!("Tool '{name}' not found"), true),
         }
+    }
+
+    /// Schedules a clean server restart once the current dispatcher turn finishes, refusing active workers unless forced.
+    fn restart(&self, a: &Value) -> Value {
+        let force = flag(&a["force"]);
+        let note = arg(a, "note");
+        let active: Vec<String> = self
+            .pool
+            .all()
+            .iter()
+            .filter(|w| !w.is_thread() && crate::workers::stoppable(&w.state()))
+            .map(|w| format!("{} ({})", w.name(), w.state()))
+            .collect();
+        if !active.is_empty() && !force {
+            return text(
+                &format!(
+                    "Refused: {} shikigami active ({}). Stop them or wait for them to finish, or call restart with \
+                     force=true.",
+                    active.len(),
+                    active.join(", ")
+                ),
+                true,
+            );
+        }
+        if self.pool.restart_pending.swap(true, Ordering::SeqCst) {
+            return text("Restart is already scheduled once this turn ends.", false);
+        }
+        if !note.trim().is_empty()
+            && let Err(e) = crate::watches::save_after_restart_note(self.pool.state(), &note)
+        {
+            self.pool.restart_pending.store(false, Ordering::SeqCst);
+            return text(&format!("Could not save after_restart note: {e}"), true);
+        }
+        if let Some(trigger) = self.pool.on_restart.get() {
+            trigger();
+        }
+        let mut msg = "Restart scheduled: seimei will restart once this turn finishes.".to_string();
+        if !note.trim().is_empty() {
+            msg.push_str(" Saved after_restart note.");
+        }
+        if !active.is_empty() {
+            msg.push_str(&format!(" Active shikigami ({}) will be resumed after restart.", active.join(", ")));
+        }
+        text(&msg, false)
     }
 
     /// Ranked BM25 search over local memory files, tasks, and conversational events.
@@ -2222,5 +2267,105 @@ mod tests {
         assert!(tail.contains("tail 25 of") && tail.ends_with("END_MARKER"), "{tail}");
         let past = whole_window("w1", Some(&huge), "w1.jsonl", Some(PEEK_FULL_MAX + 500), None);
         assert!(past.contains("past the end"), "{past}");
+    }
+
+    fn make_test_tools(dir: &Path) -> Arc<Tools> {
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), Some(events.clone()))));
+        let usage = Arc::new(Usage::new(dir, Some(events.clone())));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit,
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = Pool::new(dir, "default", "test", parts).unwrap();
+        let push = Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        Arc::new(Tools {
+            line: Default::default(),
+            adopter: Adopter::new(pool.clone(), approvals.clone(), dir),
+            watches: Arc::new(Watches::new(&dir.join("watches.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: Arc::new(WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage,
+            cost: Arc::new(Cost::new(dir)),
+            secrets: Arc::new(crate::secrets::Secrets::new(dir, events, approvals)),
+            push,
+            ask: false,
+            offer: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn restart_refuses_active_workers_unless_forced_and_saves_note() {
+        let dir = std::env::temp_dir().join(format!("seimei-restart-tool-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Seed one running worker record before loading Pool.
+        let workers_json = json!([{
+            "id": "wrun",
+            "name": "builder",
+            "task": "compile",
+            "cwd": dir.display().to_string(),
+            "model": "opus",
+            "context_cap": "256k",
+            "session_id": "s1",
+            "state": "running",
+            "created": 1.0,
+            "updated": 1.0
+        }]);
+        std::fs::write(dir.join("workers.json"), workers_json.to_string()).unwrap();
+
+        let tools = make_test_tools(&dir);
+        let triggered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t2 = triggered.clone();
+        let _ = tools.pool.on_restart.set(Arc::new(move || {
+            t2.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Refused without force: no note saved and restart hook not triggered.
+        let refused = tools.clone().call("restart", &json!({"note": "check logs"})).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused["content"][0]["text"].as_str().unwrap().contains("Refused: 1 shikigami active"), "{refused}");
+        assert_eq!(triggered.load(Ordering::SeqCst), 0);
+        assert_eq!(crate::watches::take_after_restart_note(&dir), None);
+
+        // Allowed with force=true: saves after_restart note and fires hook once.
+        let forced = tools.clone().call("restart", &json!({"force": true, "note": "resume check"})).await;
+        assert_eq!(forced["isError"], false, "{forced}");
+        assert!(forced["content"][0]["text"].as_str().unwrap().contains("Restart scheduled"), "{forced}");
+        assert_eq!(triggered.load(Ordering::SeqCst), 1);
+        assert_eq!(crate::watches::take_after_restart_note(&dir).as_deref(), Some("resume check"));
+
+        // Duplicate call while restart is already scheduled does not re-trigger the hook.
+        let dup = tools.clone().call("restart", &json!({"force": true})).await;
+        assert_eq!(dup["isError"], false, "{dup}");
+        assert!(dup["content"][0]["text"].as_str().unwrap().contains("already scheduled"), "{dup}");
+        assert_eq!(triggered.load(Ordering::SeqCst), 1);
+
+        // With no active workers (after stopping wrun), restart succeeds without force.
+        tools.pool.restart_pending.store(false, Ordering::SeqCst);
+        tools.pool.find("wrun").unwrap().stop().await;
+        let clean = tools.clone().call("restart", &json!({"note": "all quiet"})).await;
+        assert_eq!(clean["isError"], false, "{clean}");
+        assert_eq!(triggered.load(Ordering::SeqCst), 2);
+        assert_eq!(crate::watches::take_after_restart_note(&dir).as_deref(), Some("all quiet"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

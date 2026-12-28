@@ -460,6 +460,7 @@ fn main() {
     }
     let _ = app.pool.deny_paths.set(seimei_core::permissions::deny_paths(&cfg.approvals));
     let _ = app.watches.detach.set(detach());
+    let restart_cmd = cfg.server.restart_command.clone().filter(|c| !c.trim().is_empty());
     wire(&app);
 
     rt.block_on(async move {
@@ -622,6 +623,15 @@ fn main() {
                 ev.close();
             },
         ));
+        let restart_app = app.clone();
+        let restart_handle = tokio::runtime::Handle::current();
+        let _ = app.pool.on_restart.set(Arc::new(move || {
+            let app = restart_app.clone();
+            let cmd = restart_cmd.clone();
+            restart_handle.spawn(async move {
+                deferred_restart(app, cmd).await;
+            });
+        }));
         server.await.unwrap();
     });
     // A plain drop waits for every blocking thread, and a plugin's socket reader blocks until the plugin hangs up, so seimei would never exit.
@@ -705,6 +715,72 @@ async fn deploy_note(
     if woken == 0 && file_note.is_none() && !deploy.is_empty() {
         dispatcher.note(&deploy, Some("deploy"));
     }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::build_restart_argv;
+
+    #[test]
+    fn restart_argv_prepends_detach_prefix_before_shell_command() {
+        let detach = vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--".into()];
+        let argv = build_restart_argv("systemctl --user restart seimei", &detach);
+        assert_eq!(
+            argv,
+            vec!["systemd-run", "--user", "--scope", "--", "sh", "-c", "systemctl --user restart seimei"]
+        );
+        let bare = build_restart_argv("rc-service seimei restart", &[]);
+        assert_eq!(bare, vec!["sh", "-c", "rc-service seimei restart"]);
+    }
+}
+
+/// Builds the argv to invoke a configured restart command detached outside seimei's cgroup.
+fn build_restart_argv(cmd: &str, detach: &[String]) -> Vec<String> {
+    let mut argv = detach.to_vec();
+    argv.extend(["sh".into(), "-c".into(), cmd.to_string()]);
+    argv
+}
+
+/// Waits for the current dispatcher turn to finish delivering its reply, then triggers a clean server restart.
+async fn deferred_restart(app: Arc<seimei_server::App>, restart_cmd: Option<String>) {
+    // Allow the restart tool's response to reach the dispatcher before polling idle.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while app.dispatcher.busy() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Brief flush window so SSE streams deliver the dispatcher's closing reply.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    app.dispatcher.handoff().await;
+    let text = format!("Restarting {}.", app.brand);
+    app.events.add(serde_json::json!({"type": "system", "text": text}));
+    if let Some(cmd) = restart_cmd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        let detach = seimei_core::util::detach_argv("seimei-restart");
+        let argv = build_restart_argv(cmd, &detach);
+        if let Some((prog, args)) = argv.split_first() {
+            let mut proc = std::process::Command::new(prog);
+            proc.args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            match proc.spawn() {
+                Ok(_) => return,
+                Err(e) => eprintln!("seimei: restart_command failed ({e}); falling back to supervisor exit"),
+            }
+        }
+    }
+    app.shutdown_streams();
+    let sessions_budget = Duration::from_secs(7);
+    let acp_budget = AGENTS_CLOSE.saturating_sub(sessions_budget);
+    let _ = tokio::time::timeout(
+        sessions_budget,
+        async { tokio::join!(app.dispatcher.close(), app.pool.close_all()) },
+    )
+    .await;
+    let _ = tokio::time::timeout(acp_budget, app.pool.acp.close_all()).await;
+    app.events.close();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::process::exit(75);
 }
 
 #[cfg(all(test, target_os = "linux"))]

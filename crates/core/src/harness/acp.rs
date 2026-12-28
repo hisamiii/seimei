@@ -101,6 +101,40 @@ async fn account_env(cmd: &str, want: &str) -> Result<AccountEnv, String> {
     Ok(picked)
 }
 
+/// Whether an ACP session/load refusal looks like a transient boot, network or MCP error rather than a missing session.
+pub(crate) fn is_transient_load_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    [
+        "network",
+        "offline",
+        "enotfound",
+        "eai_again",
+        "enetunreach",
+        "ehostunreach",
+        "econnrefused",
+        "econnreset",
+        "etimedout",
+        "dns",
+        "connection refused",
+        "connection reset",
+        "timed out",
+        "timeout",
+        "temporarily unavailable",
+        "service unavailable",
+        "unavailable",
+        "unreachable",
+        "502",
+        "503",
+        "504",
+        "mcp",
+        "fetch failed",
+        "socket hang up",
+        "broken pipe",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
 impl Session {
     /// Load the session it had, or start a new one when fresh (or when `fallback_fresh` permits).
     pub async fn connect(spec: Spec) -> Result<Session, String> {
@@ -170,8 +204,14 @@ impl Session {
         };
         let mut client = match open(&opts).await {
             Ok(c) => c,
-            // Only the dispatcher starts a new session when the agent refuses to load; a timeout or crash keeps it for retry.
-            Err(e @ (acp::Error::Refused(_) | acp::Error::Unsupported(_))) if is_dispatcher && opts.load.is_some() => {
+            // Only fall back to a new session when the agent says it cannot load or the saved session is gone.
+            // Transient network, boot, timeout, MCP or crash errors keep the saved session id for reconnect retry.
+            Err(acp::Error::Unsupported(e)) if is_dispatcher && opts.load.is_some() => {
+                eprintln!("seimei: {}: session {} unsupported ({e}); starting a new one", spec.label, spec.session);
+                opts.load = None;
+                open(&opts).await.map_err(|e| e.to_string())?
+            }
+            Err(acp::Error::Refused(e)) if is_dispatcher && opts.load.is_some() && !is_transient_load_error(&e) => {
                 eprintln!("seimei: {}: session {} did not load ({e}); starting a new one", spec.label, spec.session);
                 opts.load = None;
                 open(&opts).await.map_err(|e| e.to_string())?
@@ -697,6 +737,16 @@ impl Harness for Session {
             self.client.set_model(&model).await.map_err(|e| e.to_string())?;
             self.model = model;
             Ok(())
+        })
+    }
+
+    fn uses_http_mcp(&self) -> bool {
+        self.client.uses_http_mcp()
+    }
+
+    fn recycle_daemon(&mut self) -> Fut<'_, ()> {
+        Box::pin(async move {
+            self.client.evict_daemon().await;
         })
     }
 
@@ -1815,5 +1865,22 @@ mod tests {
 
         sess.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_load_error_classifier_protects_saved_sessions_during_boot() {
+        for err in [
+            "fetch failed: EAI_AGAIN",
+            "network unreachable",
+            "HTTP 503 Service Unavailable",
+            "connection refused on MCP server",
+            "DNS lookup timed out",
+            "ECONNREFUSED 127.0.0.1:8417",
+        ] {
+            assert!(is_transient_load_error(err), "expected transient: {err}");
+        }
+        for err in ["no session abc-123", "unknown session id", "session not found", "invalid session format"] {
+            assert!(!is_transient_load_error(err), "expected non-transient: {err}");
+        }
     }
 }

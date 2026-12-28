@@ -1113,6 +1113,27 @@
     "type": "object"
    },
    "name": "recall"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Restart the seimei server cleanly once your current turn finishes delivering its reply. Refuses while any shikigami is running unless force: true. Optional note is saved as a one-shot after_restart wake-up note delivered once seimei comes back up.",
+   "inputSchema": {
+    "properties": {
+     "note": {
+      "type": "string",
+      "description": "optional one-shot after_restart note delivered to you once seimei comes back up"
+     },
+     "force": {
+      "type": "boolean",
+      "default": false,
+      "description": "restart even while shikigami are running (interrupted workers are resumed after restart)"
+     }
+    },
+    "type": "object"
+   },
+   "name": "restart"
   }
  ],
  "shikigami": {

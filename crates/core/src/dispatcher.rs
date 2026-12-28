@@ -59,6 +59,12 @@ const CHECKLIST: &str = include_str!("checklist.md");
 /// A planned restart waits this long, at most, for the handoff.
 const HANDOFF_WAIT: Duration = Duration::from_secs(4 * 60);
 
+/// How long an HTTP-MCP dispatcher session gets after connect to attach `seimei` tools before recycling.
+fn mcp_attach_grace() -> Duration {
+    let ms = std::env::var("SEIMEI_MCP_ATTACH_GRACE_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(5_000);
+    Duration::from_millis(ms.max(10))
+}
+
 /// The markers a reply starts with: (lane markers, re: quote, the text after them). While streaming (`last` false)
 /// None means the start could still turn out to be a marker.
 pub fn head(text: &str, last: bool) -> Option<(Vec<&'static str>, Option<String>, String)> {
@@ -1838,6 +1844,7 @@ impl Dispatcher {
                 calls: calls.clone(),
             });
             let before = self.saved_session().map(|(_, id)| id);
+            let mcp_before = self.tools.pool.plugins.seimei_mcp_attaches();
             let session = match self.spec(handler) {
                 Ok(spec) => {
                     let connect = harness::connect(spec);
@@ -1861,38 +1868,72 @@ impl Dispatcher {
             };
             let why = match session {
                 Ok(mut session) => {
-                    // An ACP agent names its sessions itself.
-                    let id = session.session_id();
-                    save_json(&self.state.join("session.json"), &json!({"harness": self.cfg.harness, "session": id}));
-                    t.rolled(before.as_deref().is_some_and(|b| b != id));
-                    if before.as_deref() == Some(id.as_str()) {
-                        let (usage, key, sid) = (self.usage.clone(), self.harness_key(), id.clone());
-                        let _ = tokio::task::spawn_blocking(move || usage.on_session_resume(&key, &sid)).await;
+                    // Verify HTTP-MCP harnesses actually attached `seimei` tools so boot-before-network never runs tool-less.
+                    let mut mcp_ok = true;
+                    if session.uses_http_mcp() {
+                        let wait = self.tools.pool.plugins.wait_seimei_mcp_attach(mcp_before, mcp_attach_grace());
+                        tokio::pin!(wait);
+                        mcp_ok = loop {
+                            tokio::select! {
+                                ok = &mut wait => break ok,
+                                cmd = rx.recv() => match cmd {
+                                    Some(Cmd::Close(done)) => {
+                                        session.close().await;
+                                        t.set(Some(false), Some(false));
+                                        let _ = done.send(());
+                                        return;
+                                    }
+                                    Some(cmd) => t.offline(cmd),
+                                    None => {
+                                        session.close().await;
+                                        return;
+                                    }
+                                },
+                            }
+                        };
                     }
-                    t.session = id;
-                    // Its plugins run under this process: their session token is good only from there.
-                    self.tools.pool.plugins.root("seimei", None, session.pid());
-                    self.takes_audio.store(session.takes_audio(), Ordering::Relaxed);
-                    t.set(Some(true), None);
-                    if failures > 0 {
-                        let _ = self.events.add(json!({"type": "system", "text": "Session is back"}));
+                    if !mcp_ok {
+                        eprintln!(
+                            "seimei: dispatcher session {} connected without attaching seimei MCP tools; recycling and retrying",
+                            session.session_id()
+                        );
+                        session.recycle_daemon().await;
+                        session.close().await;
+                        "seimei MCP tools did not attach".into()
+                    } else {
+                        // An ACP agent names its sessions itself.
+                        let id = session.session_id();
+                        save_json(&self.state.join("session.json"), &json!({"harness": self.cfg.harness, "session": id}));
+                        t.rolled(before.as_deref().is_some_and(|b| b != id));
+                        if before.as_deref() == Some(id.as_str()) {
+                            let (usage, key, sid) = (self.usage.clone(), self.harness_key(), id.clone());
+                            let _ = tokio::task::spawn_blocking(move || usage.on_session_resume(&key, &sid)).await;
+                        }
+                        t.session = id;
+                        // Its plugins run under this process: their session token is good only from there.
+                        self.tools.pool.plugins.root("seimei", None, session.pid());
+                        self.takes_audio.store(session.takes_audio(), Ordering::Relaxed);
+                        t.set(Some(true), None);
+                        if failures > 0 {
+                            let _ = self.events.add(json!({"type": "system", "text": "Session is back"}));
+                        }
+                        (delay, failures) = (Duration::from_secs(1), 0);
+                        let why = t.session(&mut *session, &mut rx).await;
+                        t.route_held(false);
+                        t.compacting = false;
+                        // Mark disconnected before requeueing so deferred delivers stay raw offline without consuming recall state.
+                        t.set(Some(false), None);
+                        t.requeue_deferred_offline();
+                        self.takes_audio.store(false, Ordering::Relaxed);
+                        session.close().await;
+                        t.cancel_handoff();
+                        if let Some(done) = t.closing.take() {
+                            t.set(Some(false), Some(false));
+                            let _ = done.send(());
+                            return;
+                        }
+                        why
                     }
-                    (delay, failures) = (Duration::from_secs(1), 0);
-                    let why = t.session(&mut *session, &mut rx).await;
-                    t.route_held(false);
-                    t.compacting = false;
-                    // Mark disconnected before requeueing so deferred delivers stay raw offline without consuming recall state.
-                    t.set(Some(false), None);
-                    t.requeue_deferred_offline();
-                    self.takes_audio.store(false, Ordering::Relaxed);
-                    session.close().await;
-                    t.cancel_handoff();
-                    if let Some(done) = t.closing.take() {
-                        t.set(Some(false), Some(false));
-                        let _ = done.send(());
-                        return;
-                    }
-                    why
                 }
                 Err(e) => e,
             };

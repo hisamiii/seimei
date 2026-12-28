@@ -189,6 +189,14 @@ pub trait Harness: Send {
     fn set_effort(&mut self, _effort: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Whether this session configured HTTP MCP servers on an HTTP-capable agent.
+    fn uses_http_mcp(&self) -> bool {
+        false
+    }
+    /// Evict any pooled agent daemon behind this session so the next connect spawns a fresh process.
+    fn recycle_daemon(&mut self) -> Fut<'_, ()> {
+        Box::pin(async {})
+    }
     /// Drop any messages queued behind a running turn and return how many were dropped.
     fn clear_queued(&mut self) -> usize {
         0
