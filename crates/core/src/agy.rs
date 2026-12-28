@@ -71,6 +71,7 @@ struct CachedBrief {
     status: String,
     brief: Value,
     model: Option<String>,
+    settled_planner: Option<(u64, String)>,
 }
 
 impl CachedBrief {
@@ -720,10 +721,11 @@ fn brief_tail_slice(steps: &[Value]) -> Vec<Value> {
             let mut trimmed = s.clone();
             if let Some(obj) = trimmed.as_object_mut() {
                 obj.shift_remove("thinking");
-                if let Some(c) = obj.get("content").and_then(Value::as_str)
-                    && c.len() > 300
-                {
-                    obj.insert("content".into(), json!(chars(c, 300)));
+                if let Some(c) = obj.get("content").and_then(Value::as_str) {
+                    let trimmed_c = c.trim();
+                    if trimmed_c.len() > 300 || c.len() > 300 {
+                        obj.insert("content".into(), json!(chars(trimmed_c, 300)));
+                    }
                 }
             }
             trimmed
@@ -918,6 +920,7 @@ fn read_brief(path: &Path, db: Option<&Path>) -> Result<CachedBrief, String> {
         .rev()
         .find_map(|s| s["model"].as_str().filter(|m| !m.is_empty()).map(String::from))
         .or_else(|| base_model.clone());
+    let settled_planner = settled_planner_of(&merged);
     let entry = CachedBrief {
         tr_stamp,
         db_stamp,
@@ -931,6 +934,7 @@ fn read_brief(path: &Path, db: Option<&Path>) -> Result<CachedBrief, String> {
         status: st,
         brief: b,
         model,
+        settled_planner,
     };
     let mut cache = SESSION_CACHE.lock().unwrap();
     cache_put(&mut cache, path, BRIEF_CACHE_CAP, |e| &mut e.brief, entry.clone());
@@ -1850,6 +1854,47 @@ fn cursor_for(root: Option<&Path>, sid: &str) -> Option<TranscriptCursor> {
     }
     let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
     cursor_update(&transcript_path(&base, sid))
+}
+
+/// Step index and leading content of a completed, tool-free `PLANNER_RESPONSE` at the end of `steps`.
+fn settled_planner_of(steps: &[Value]) -> Option<(u64, String)> {
+    let last = steps.last()?;
+    if last["type"] != "PLANNER_RESPONSE" || last["status"] != "DONE" {
+        return None;
+    }
+    if !last["tool_calls"].as_array().is_none_or(|a| a.is_empty()) || !open_calls(steps).is_empty() {
+        return None;
+    }
+    let idx = last["step_index"].as_u64()?;
+    let head: String = last["content"].as_str().unwrap_or("").trim().chars().take(200).collect();
+    (!head.is_empty()).then_some((idx, head))
+}
+
+/// Latest settled (DONE, tool-free) `PLANNER_RESPONSE` step index when its content matches `reply`.
+pub fn settled_planner_step(root: Option<&Path>, sid: &str, reply: &str) -> Option<u64> {
+    if sid.is_empty() {
+        return None;
+    }
+    let want: String = reply.trim().chars().take(200).collect();
+    if want.is_empty() {
+        return None;
+    }
+    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
+    let path = view_transcript_path(&base, sid);
+    let db = db_path(&base, sid);
+    let (idx, got) = read_brief(&path, Some(&db)).ok()?.settled_planner?;
+    (got == want).then_some(idx)
+}
+
+/// Step index of the latest settled `PLANNER_RESPONSE` regardless of content, to advance the watermark on turn end.
+pub fn last_settled_planner_step(root: Option<&Path>, sid: &str) -> Option<u64> {
+    if sid.is_empty() {
+        return None;
+    }
+    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
+    let path = view_transcript_path(&base, sid);
+    let db = db_path(&base, sid);
+    read_brief(&path, Some(&db)).ok()?.settled_planner.map(|(idx, _)| idx)
 }
 
 /// Number of `CHECKPOINT` compaction steps recorded in an Antigravity transcript.
