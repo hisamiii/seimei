@@ -3376,15 +3376,18 @@ mod tests {
         assert_eq!(context_used(Some(&dir), sid), 1000);
 
         // Atomic replacement via rename (new inode, longer file): cursor resets to 0 and rescans cleanly.
-        let tmp = path.with_extension("tmp");
-        let replaced = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
-            "input_tokens": 9000, "cache_read_tokens": 1000, "output_tokens": 500, "content": "padding to exceed prior len"})
-            .to_string()
-            + "\n";
-        std::fs::write(&tmp, &replaced).unwrap();
-        std::fs::rename(&tmp, &path).unwrap();
-        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 9000);
-        assert_eq!(context_used(Some(&dir), sid), 10_000);
+        #[cfg(unix)]
+        {
+            let tmp = path.with_extension("tmp");
+            let replaced = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                "input_tokens": 9000, "cache_read_tokens": 1000, "output_tokens": 500, "content": "padding to exceed prior len"})
+                .to_string()
+                + "\n";
+            std::fs::write(&tmp, &replaced).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+            assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 9000);
+            assert_eq!(context_used(Some(&dir), sid), 10_000);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

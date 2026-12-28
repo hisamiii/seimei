@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -135,10 +134,7 @@ fn open_db(api: &SqliteApi, path: &Path) -> Result<SqliteGuard, (i32, String)> {
     }
     unsafe { (api.busy_timeout)(guard.ptr, DB_BUSY_TIMEOUT_MS) };
     api.exec_sql(guard.ptr, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    let _ = crate::util::set_mode(path, 0o600);
     Ok(guard)
 }
 
@@ -242,7 +238,8 @@ fn load_file_states(api: &SqliteApi, db: *mut std::ffi::c_void) -> Result<FileSt
 }
 
 fn file_mtime_ns(meta: &std::fs::Metadata) -> i64 {
-    meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec())
+    let (_, _, secs, nsec) = crate::util::file_sig(meta);
+    secs.saturating_mul(1_000_000_000).saturating_add(nsec)
 }
 
 fn collect_md_dir(dir: &Path, source: &'static str, out: &mut Vec<(&'static str, PathBuf)>) {
@@ -531,7 +528,7 @@ fn index_events(
     // fstat the opened handle so inode and size match the file being read.
     let Ok(meta) = file.metadata() else { return Ok(0) };
     let size = meta.len();
-    let ino = meta.ino();
+    let ino = crate::util::dev_ino(&meta).1;
     let saved_offset = get_meta(api, db, "events_offset")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let saved_ino = get_meta(api, db, "events_ino")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let saved_line = get_meta(api, db, "events_line")?.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
@@ -962,7 +959,7 @@ pub fn format_hits(hits: &[Hit]) -> String {
     lines.join("\n")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Write;

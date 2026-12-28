@@ -65,17 +65,20 @@ impl Proc {
         if status.is_none() {
             signal(self.pid, SIGKILL);
             status = child.wait().await.ok();
-        } else if let Some(pid) = self.pid {
-            // Leader exited on stdin EOF; escalate to SIGKILL if a group member trapped SIGTERM.
-            for _ in 0..20 {
-                // SAFETY: signal 0 only probes whether the child's process group still has live members.
-                if unsafe { libc::killpg(pid as i32, 0) } != 0 {
-                    break;
+        } else {
+            #[cfg(unix)]
+            if let Some(pid) = self.pid {
+                // Leader exited on stdin EOF; escalate to SIGKILL if a group member trapped SIGTERM.
+                for _ in 0..20 {
+                    // SAFETY: signal 0 only probes whether the child's process group still has live members.
+                    if unsafe { libc::killpg(pid as i32, 0) } != 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            if unsafe { libc::killpg(pid as i32, 0) } == 0 {
-                signal(self.pid, libc::SIGKILL);
+                if unsafe { libc::killpg(pid as i32, 0) } == 0 {
+                    signal(self.pid, libc::SIGKILL);
+                }
             }
         }
         self.child = None;

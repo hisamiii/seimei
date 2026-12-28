@@ -584,6 +584,7 @@ mod tests {
         assert_eq!(b64url_decode("YQ==").unwrap(), b"a");
     }
 
+    #[cfg(unix)]
     #[test]
     fn detach_argv_handles_systemd_sibling_cgroup_and_fallback() {
         let dir = std::env::temp_dir().join(format!("seimei-detach-{}", uuid4()));

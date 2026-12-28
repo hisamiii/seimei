@@ -1237,6 +1237,7 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_write_appends_nothing_and_keeps_the_cache_and_id() {
         let (l, p) = log("write-fail");
