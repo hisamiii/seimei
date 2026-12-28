@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.draw.alpha
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -656,9 +657,22 @@ fun AppScreen(vm: Seimei) {
     Column(Modifier.fillMaxSize().imePadding()) {
         // Under a page the header can still take a key press: the drawer opens only on the pages themselves
         Header(vm) { if (vm.page == null) drawer.open() }
-        // The page sheet: surface-low under the header, 28 corners on top
+        // Lane tabs sit directly below the header on the same bar fill so the sheet's rounded corners never clip them.
+        if (vm.tab == "chat") LaneTabs(vm)
+        val bar = barColor(vm)
+        val sheetCorner by animateDpAsState(
+            if (vm.lifted && vm.page == null) 0.dp else 28.dp,
+            if (still) snap() else ExpressiveMotion.defaultEffects(),
+            label = "sheetCorner",
+        )
+        // The page sheet: surface-low under the header/tabs, backed by barColor so rounded top corners never expose a darker gap.
         androidx.compose.runtime.CompositionLocalProvider(LocalTabVisible provides (vm.page == null)) {
-        Box(Modifier.weight(1f).clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)) {
+        Box(
+            Modifier.weight(1f)
+                .background(bar)
+                .clip(RoundedCornerShape(topStart = sheetCorner, topEnd = sheetCorner))
+                .background(MaterialTheme.colorScheme.surfaceContainerLow),
+        ) {
             // Top level between nav destinations: expressive effects fade.
             AnimatedContent(vm.tab, transitionSpec = {
                 if (still) EnterTransition.None togetherWith ExitTransition.None
@@ -740,15 +754,12 @@ fun AppScreen(vm: Seimei) {
 @Composable
 private fun Lanes(vm: Seimei, still: Boolean) {
     val order = "ctk"
-    Column(Modifier.fillMaxSize()) {
-    LaneTabs(vm)
-    AnimatedContent(vm.lane, transitionSpec = {
+    AnimatedContent(vm.lane, Modifier.fillMaxSize(), transitionSpec = {
         val dir = if (order.indexOf(targetState) > order.indexOf(initialState)) 1 else -1
         if (still) EnterTransition.None togetherWith ExitTransition.None
         else slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it * dir } togetherWith
             slideOutHorizontally(ExpressiveMotion.defaultSpatial()) { -it * dir }
     }, label = "lane") { l -> if (l == "k") TasksTab(vm) else ChatTab(vm, l) }
-    }
 }
 
 /** Predictive back for a screen: during the gesture it shrinks toward 90% and leans to the swipe edge (8dp margin, rounded corners).
