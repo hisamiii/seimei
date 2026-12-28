@@ -459,7 +459,17 @@ fn main() {
         .filter(|s| !s.is_empty())
         .map(String::from);
     app.usage.set_primary(&seimei_core::usage::harness_key(Some(&disp_harness), Some(&agents)));
-    if let Some(poll) = seimei_core::agy::quota_config(&disp_harness, &disp_model, worker_harness.as_deref(), &agents) {
+    let usage_cfg = seimei_core::usage::usage_config_from(
+        &disp_harness,
+        worker_harness.as_deref(),
+        &agents,
+        cfg.usage.as_ref(),
+    );
+    app.usage.configure(usage_cfg);
+    if app.usage.is_harness_active(seimei_core::agy::KIND)
+        && !app.usage.has_command(seimei_core::agy::KIND)
+        && let Some(poll) = seimei_core::agy::quota_config(&disp_harness, &disp_model, worker_harness.as_deref(), &agents)
+    {
         app.usage.enable_agy(poll);
     }
     let _ = app.pool.agents.set(agents);
@@ -764,7 +774,7 @@ async fn deferred_restart(app: Arc<seimei_server::App>, restart_cmd: Option<Stri
     tokio::time::sleep(Duration::from_millis(400)).await;
     app.dispatcher.handoff().await;
     let text = format!("Restarting {}.", app.brand);
-    app.events.add(serde_json::json!({"type": "system", "text": text}));
+    let _ = app.events.add(serde_json::json!({"type": "system", "text": text}));
     if let Some(cmd) = restart_cmd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         let detach = seimei_core::util::detach_argv("seimei-restart");
         let argv = build_restart_argv(cmd, &detach);

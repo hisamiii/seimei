@@ -15,7 +15,10 @@ use crate::agy::{self, QuotaPoll};
 use crate::cost::{Cost, Spend};
 use crate::events::EventLog;
 use crate::sessions::Own;
-use crate::usage_cache::{HarnessCache, HarnessRollup, SessionSummary};
+use crate::usage_cache::{
+    CommandUsage, CommandUsageRunner, DEFAULT_USAGE_CMD_TIMEOUT, DEFAULT_USAGE_CMD_TTL, HarnessCache, HarnessRollup,
+    SessionSummary, UsageCommandSpec,
+};
 use crate::util::{append_line, local_time, now, read_json, save_json};
 use crate::workers::{Agent, harness};
 
@@ -257,6 +260,159 @@ impl AgyState {
     }
 }
 
+/// Config-derived usage settings: ordered active harnesses, custom display titles, and external usage_command hooks.
+#[derive(Clone, Debug, Default)]
+pub struct UsageConfig {
+    pub active_harnesses: Vec<String>,
+    pub custom_titles: HashMap<String, String>,
+    pub commands: Vec<UsageCommandSpec>,
+}
+
+/// Derives active usage harnesses and external `usage_command` specs from `config.toml`.
+/// By default, active harnesses come from `[dispatcher].harness`, `[workers].harness`, `[agents.*]` (unless `usage = false`), and `[usage.custom.*]`.
+/// When `[usage] harnesses = [...]` is set, it overrides both membership and display order.
+pub fn usage_config_from(
+    dispatcher_harness: &str,
+    worker_harness: Option<&str>,
+    agents: &BTreeMap<String, Agent>,
+    usage_tbl: Option<&toml::Table>,
+) -> UsageConfig {
+    let default_timeout = usage_tbl
+        .and_then(|u| u.get("timeout_secs"))
+        .and_then(|v| v.as_integer())
+        .filter(|&n| n > 0)
+        .map(|n| Duration::from_secs(n as u64))
+        .unwrap_or(DEFAULT_USAGE_CMD_TIMEOUT);
+    let default_ttl = usage_tbl
+        .and_then(|u| u.get("ttl_secs"))
+        .and_then(|v| v.as_integer())
+        .filter(|&n| n > 0)
+        .map(|n| Duration::from_secs(n as u64))
+        .unwrap_or(DEFAULT_USAGE_CMD_TTL);
+
+    let mut all_commands: BTreeMap<String, UsageCommandSpec> = BTreeMap::new();
+    let mut custom_titles: HashMap<String, String> = HashMap::new();
+    let mut custom_active: Vec<String> = Vec::new();
+
+    // Agent-scoped usage_command hooks.
+    for (name, agent) in agents {
+        let key = harness_key(Some(&format!("acp:{name}")), Some(agents));
+        if let Some(argv) = &agent.usage_command
+            && agent.usage
+        {
+            all_commands.insert(
+                key.clone(),
+                UsageCommandSpec {
+                    key,
+                    label: None,
+                    argv: argv.clone(),
+                    timeout: agent.usage_timeout_secs.map(Duration::from_secs).unwrap_or(default_timeout),
+                    ttl: agent.usage_ttl_secs.map(Duration::from_secs).unwrap_or(default_ttl),
+                },
+            );
+        }
+    }
+
+    // Custom [usage.custom.<name>] hooks.
+    if let Some(custom_tbl) = usage_tbl.and_then(|u| u.get("custom")).and_then(|v| v.as_table()) {
+        for (name, val) in custom_tbl {
+            let Some(sub) = val.as_table() else { continue };
+            let enabled = sub
+                .get("usage")
+                .or_else(|| sub.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !enabled {
+                continue;
+            }
+            let Some(cmd_val) = sub.get("usage_command").or_else(|| sub.get("command")) else { continue };
+            let argv = match crate::config::parse_command_argv(cmd_val) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("seimei: [usage.custom.{name}] usage_command ignored: {e}");
+                    continue;
+                }
+            };
+            let label = sub
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(l) = &label {
+                custom_titles.insert(name.clone(), l.clone());
+            }
+            let timeout = sub
+                .get("timeout_secs")
+                .and_then(|v| v.as_integer())
+                .filter(|&n| n > 0)
+                .map(|n| Duration::from_secs(n as u64))
+                .unwrap_or(default_timeout);
+            let ttl = sub
+                .get("ttl_secs")
+                .and_then(|v| v.as_integer())
+                .filter(|&n| n > 0)
+                .map(|n| Duration::from_secs(n as u64))
+                .unwrap_or(default_ttl);
+            all_commands.insert(name.clone(), UsageCommandSpec { key: name.clone(), label, argv, timeout, ttl });
+            custom_active.push(name.clone());
+        }
+    }
+
+    let mut active: Vec<String> = Vec::new();
+    let mut push_unique = |k: String| {
+        if !k.is_empty() && !active.iter().any(|existing| existing == &k) {
+            active.push(k);
+        }
+    };
+
+    if let Some(explicit) = usage_tbl.and_then(|u| u.get("harnesses")).and_then(|v| v.as_array()) {
+        for item in explicit {
+            let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            let key = if raw.starts_with("acp:") {
+                harness_key(Some(raw), Some(agents))
+            } else if agents.get(raw).is_some_and(|a| agy::is_binary(Path::new(&a.command))) {
+                agy::KIND.into()
+            } else {
+                raw.to_string()
+            };
+            push_unique(key);
+        }
+    } else {
+        let allowed_setting = |setting: &str| -> Option<String> {
+            if let Some(aname) = setting.strip_prefix("acp:")
+                && agents.get(aname).is_some_and(|a| !a.usage)
+            {
+                return None;
+            }
+            Some(harness_key(Some(setting), Some(agents)))
+        };
+        if let Some(k) = allowed_setting(dispatcher_harness) {
+            push_unique(k);
+        }
+        if let Some(wh) = worker_harness
+            && let Some(k) = allowed_setting(wh)
+        {
+            push_unique(k);
+        }
+        for (name, agent) in agents {
+            if agent.usage {
+                push_unique(harness_key(Some(&format!("acp:{name}")), Some(agents)));
+            }
+        }
+        for cname in custom_active {
+            push_unique(cname);
+        }
+    }
+
+    let commands: Vec<UsageCommandSpec> = active
+        .iter()
+        .filter_map(|k| all_commands.get(k).cloned())
+        .collect();
+
+    UsageConfig { active_harnesses: active, custom_titles, commands }
+}
+
 /// usage.json: per harness, its windows as last read, the warnings given and the 5-hour history; and today's tokens per session.
 /// Each harness keeps its own windows: one harness's reading never replaces another's.
 pub struct Usage {
@@ -267,6 +423,13 @@ pub struct Usage {
     data: Mutex<Value>,
     /// The dispatcher's harness: the top-level windows older clients read are its own.
     primary: OnceLock<String>,
+    /// Ordered list of active harnesses derived from config (or `[usage] harnesses`). Unset in standalone unit tests.
+    active: OnceLock<Vec<String>>,
+    /// Configured or command-reported custom titles by harness key.
+    titles: Mutex<HashMap<String, String>>,
+    /// External `usage_command` runners, one per configured command source.
+    commands: OnceLock<Vec<Arc<CommandUsageRunner>>>,
+    cmd_wake: Arc<Notify>,
     agy: AgyState,
     codex: Mutex<HarnessCache>,
 }
@@ -314,6 +477,10 @@ impl Usage {
             events,
             data: Mutex::new(data),
             primary: OnceLock::new(),
+            active: OnceLock::new(),
+            titles: Mutex::new(HashMap::new()),
+            commands: OnceLock::new(),
+            cmd_wake: Arc::new(Notify::new()),
             agy: AgyState::new(state),
             codex: Mutex::new(HarnessCache::codex(state.join("codex-usage-cache.json"))),
         }
@@ -347,16 +514,56 @@ impl Usage {
         let _ = self.primary.set(key.into());
     }
 
+    /// Apply config-driven active harnesses, custom display titles, and external `usage_command` hooks.
+    pub fn configure(&self, cfg: UsageConfig) {
+        let _ = self.active.set(cfg.active_harnesses);
+        if !cfg.custom_titles.is_empty() {
+            let mut titles = self.titles.lock().unwrap();
+            for (k, v) in cfg.custom_titles {
+                titles.insert(k, v);
+            }
+        }
+        let runners: Vec<Arc<CommandUsageRunner>> =
+            cfg.commands.into_iter().map(|spec| Arc::new(CommandUsageRunner::new(spec))).collect();
+        let _ = self.commands.set(runners);
+    }
+
+    /// Whether `key` is included in the configured active harnesses (defaults to true when unconfigured).
+    pub fn is_harness_active(&self, key: &str) -> bool {
+        match self.active.get() {
+            Some(list) => list.iter().any(|k| k == key),
+            None => true,
+        }
+    }
+
+    /// Whether `key` is backed by a configured external `usage_command`.
+    pub fn has_command(&self, key: &str) -> bool {
+        self.commands.get().is_some_and(|list| list.iter().any(|r| r.spec.key == key))
+    }
+
+    fn display_title(&self, key: &str, h: &Value) -> String {
+        if let Some(t) = h["title"].as_str().filter(|s| !s.is_empty()) {
+            return t.to_string();
+        }
+        if let Some(t) = self.titles.lock().unwrap().get(key) {
+            return t.clone();
+        }
+        harness_title(key)
+    }
+
     /// Enable Antigravity quota polling via `agy -p /usage --output-format json`.
     pub fn enable_agy(&self, cfg: QuotaPoll) {
         let _ = self.agy.poll.set(cfg);
     }
 
-    /// Ask any polled harness quota tracker to refresh soon (debounced by `AGY_MIN_GAP`).
+    /// Ask any polled harness quota tracker to refresh soon (debounced by `AGY_MIN_GAP` / command TTL).
     pub fn nudge(&self) {
         if self.agy.poll.get().is_some() {
             self.agy.dirty.store(true, Ordering::Release);
             self.agy.wake.notify_one();
+        }
+        if self.commands.get().is_some_and(|c| !c.is_empty()) {
+            self.cmd_wake.notify_one();
         }
     }
 
@@ -367,25 +574,168 @@ impl Usage {
         Ok(true)
     }
 
-    /// Background task: poll Antigravity quota on startup, periodically, and after turns end.
-    pub async fn poll_loop(self: Arc<Self>) {
-        if self.agy.poll.get().is_none() {
+    /// Refresh all configured external `usage_command` sources concurrently with failure isolation.
+    pub async fn refresh_commands(&self, force: bool) {
+        let Some(runners) = self.commands.get() else { return };
+        if runners.is_empty() {
             return;
         }
-        if let Err(e) = self.refresh_agy(0.0).await {
+        let futs = runners.iter().map(|runner| async move {
+            let key = runner.spec.key.clone();
+            match runner.fetch_if_due(force).await {
+                Ok(Some(cu)) => self.set_command_usage(&key, cu),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("seimei: usage ({key}): {e}");
+                    self.set_command_error(&key, &e);
+                }
+            }
+        });
+        futures_util::future::join_all(futs).await;
+    }
+
+    /// Store one external `usage_command` snapshot (windows + optional per-account rows) and clear any prior error.
+    pub fn set_command_usage(&self, key: &str, cu: CommandUsage) {
+        let mut windows = Map::new();
+        for (idx, w) in cu.windows.iter().enumerate() {
+            let mut obj = Map::new();
+            obj.insert("label".into(), json!(w.name));
+            obj.insert("utilization".into(), json!(w.utilization));
+            if let Some(r) = w.resets_at {
+                obj.insert("resets_at".into(), json!(r));
+            }
+            if let Some(detail) = &w.detail {
+                obj.insert("detail".into(), json!(detail));
+            }
+            if let Some(group) = &w.group {
+                obj.insert("group".into(), json!(group));
+            }
+            obj.insert("order".into(), json!(idx));
+            windows.insert(w.key.clone(), Value::Object(obj));
+        }
+        let accounts: Vec<Value> = cu
+            .accounts
+            .iter()
+            .map(|acct| {
+                let awins: Vec<Value> = acct
+                    .windows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, w)| {
+                        let mut obj = Map::new();
+                        obj.insert("key".into(), json!(w.key));
+                        obj.insert("label".into(), json!(w.name));
+                        obj.insert("utilization".into(), json!(w.utilization));
+                        if let Some(r) = w.resets_at {
+                            obj.insert("resets_at".into(), json!(r));
+                        }
+                        if let Some(detail) = &w.detail {
+                            obj.insert("detail".into(), json!(detail));
+                        }
+                        obj.insert("order".into(), json!(idx));
+                        Value::Object(obj)
+                    })
+                    .collect();
+                let mut aobj = Map::new();
+                aobj.insert("name".into(), json!(acct.name));
+                if let Some(detail) = &acct.detail {
+                    aobj.insert("detail".into(), json!(detail));
+                }
+                aobj.insert("windows".into(), Value::Array(awins));
+                Value::Object(aobj)
+            })
+            .collect();
+
+        if let Some(label) = &cu.label {
+            self.titles.lock().unwrap().insert(key.to_string(), label.clone());
+        }
+
+        let line = json!({"t": (now() * 10.0).round() / 10.0, "from": "command", "harness": key, "status": "allowed", "windows": windows});
+        if let Err(e) = append_line(&self.log, &line.to_string()) {
+            eprintln!("seimei: usage: {}: {e}", self.log.display());
+        }
+
+        let mut d = self.data.lock().unwrap();
+        Usage::entry(&mut d, key)["windows"] = Value::Object(windows.clone());
+        for (wkey, w) in &windows {
+            let Some(used) = w["utilization"].as_f64() else { continue };
+            let resets = w["resets_at"].as_f64().filter(|&r| r > 0.0);
+            if let Some(r) = resets.filter(|_| wkey == "five_hour") {
+                peak(&mut Usage::entry(&mut d, key)["history"], r, used);
+            }
+            let label = Usage::warn_label(&d, key, window_label(wkey, w));
+            self.warn(&mut d, key, wkey, &label, used, resets);
+        }
+        let h = Usage::entry(&mut d, key);
+        if let Some(label) = cu.label {
+            h["title"] = json!(label);
+        }
+        if accounts.is_empty() {
+            h.as_object_mut().map(|m| m.shift_remove("accounts"));
+        } else {
+            h["accounts"] = Value::Array(accounts);
+        }
+        h.as_object_mut().map(|m| {
+            m.shift_remove("error");
+            m.shift_remove("error_at");
+        });
+        h["source"] = json!("command");
+        h["status"] = json!("allowed");
+        h["updated"] = json!(now());
+        self.changed(&mut d);
+    }
+
+    /// Record a command hook failure without clobbering any previously cached reading for `key`.
+    pub fn set_command_error(&self, key: &str, err: &str) {
+        let mut d = self.data.lock().unwrap();
+        let h = Usage::entry(&mut d, key);
+        h["source"] = json!("command");
+        h["error"] = json!(err);
+        h["error_at"] = json!(now());
+        self.changed(&mut d);
+    }
+
+    /// Background task: poll Antigravity and configured external `usage_command` sources on startup, periodically, and on nudge.
+    pub async fn poll_loop(self: Arc<Self>) {
+        let has_agy = self.agy.poll.get().is_some();
+        let has_cmds = self.commands.get().is_some_and(|c| !c.is_empty());
+        if !has_agy && !has_cmds {
+            return;
+        }
+        let cmd_tick = self
+            .commands
+            .get()
+            .and_then(|list| list.iter().map(|r| r.spec.ttl).min())
+            .map(|d| d.max(Duration::from_secs(30)))
+            .unwrap_or(AGY_POLL);
+        let tick = if has_agy { AGY_POLL.min(cmd_tick) } else { cmd_tick };
+
+        if has_agy && let Err(e) = self.refresh_agy(0.0).await {
             eprintln!("seimei: usage: {e}");
+        }
+        if has_cmds {
+            self.refresh_commands(false).await;
         }
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(AGY_POLL) => {
-                    if !self.agy.is_dirty() {
-                        continue;
+                _ = tokio::time::sleep(tick) => {
+                    if has_agy && self.agy.is_dirty()
+                        && let Err(e) = self.refresh_agy(AGY_MIN_GAP).await
+                    {
+                        eprintln!("seimei: usage: {e}");
+                    }
+                    if has_cmds {
+                        self.refresh_commands(false).await;
                     }
                 }
-                _ = self.agy.wake.notified() => {}
-            }
-            if let Err(e) = self.refresh_agy(AGY_MIN_GAP).await {
-                eprintln!("seimei: usage: {e}");
+                _ = self.agy.wake.notified(), if has_agy => {
+                    if let Err(e) = self.refresh_agy(AGY_MIN_GAP).await {
+                        eprintln!("seimei: usage: {e}");
+                    }
+                }
+                _ = self.cmd_wake.notified(), if has_cmds => {
+                    self.refresh_commands(false).await;
+                }
             }
         }
     }
@@ -407,16 +757,31 @@ impl Usage {
         h
     }
 
-    /// The harness the top-level windows show: the primary once it has a reading, else the one read last.
+    /// The harness the top-level windows show: the primary once it has a reading, else the first active or most recently read one.
     fn main_key(&self, d: &Value) -> Option<String> {
         let by = d["by_harness"].as_object()?;
-        let read = |h: &Value| h["windows"].as_object().is_some_and(|w| !w.is_empty());
+        let has_data = |h: &Value| {
+            h["windows"].as_object().is_some_and(|w| !w.is_empty())
+                || h["accounts"].as_array().is_some_and(|a| !a.is_empty())
+        };
         let primary = self.primary.get().map_or(harness::KIND, String::as_str);
-        if by.get(primary).is_some_and(read) {
+        if self.is_harness_active(primary) && by.get(primary).is_some_and(has_data) {
             return Some(primary.into());
         }
+        if let Some(active) = self.active.get() {
+            if let Some(k) = active.iter().find(|k| by.get(k.as_str()).is_some_and(has_data)) {
+                return Some(k.clone());
+            }
+            if let Some(k) = active.iter().find(|k| self.has_command(k)) {
+                return Some(k.clone());
+            }
+            return None;
+        }
         let updated = |h: &Value| h["updated"].as_f64().unwrap_or(0.0);
-        by.iter().filter(|(_, h)| read(h)).max_by(|a, b| updated(a.1).total_cmp(&updated(b.1))).map(|(k, _)| k.clone())
+        by.iter()
+            .filter(|(_, h)| has_data(h))
+            .max_by(|a, b| updated(a.1).total_cmp(&updated(b.1)))
+            .map(|(k, _)| k.clone())
     }
 
     fn snap(&self, d: &mut Value) -> Value {
@@ -424,25 +789,37 @@ impl Usage {
         let at = now();
         let main = self.main_key(d);
         let primary = self.primary.get().map_or(harness::KIND, String::as_str);
-        let mut keys: Vec<String> = main.iter().cloned().collect();
-        keys.extend(
-            d["by_harness"]
-                .as_object()
-                .into_iter()
-                .flat_map(|m| m.keys())
-                .filter(|k| main.as_ref() != Some(k))
-                .cloned(),
-        );
+        let keys: Vec<String> = if let Some(active) = self.active.get() {
+            active.clone()
+        } else {
+            let mut ks: Vec<String> = main.iter().cloned().collect();
+            ks.extend(
+                d["by_harness"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|m| m.keys())
+                    .filter(|k| main.as_ref() != Some(k))
+                    .cloned(),
+            );
+            ks
+        };
         let mut by = Map::new();
         for k in keys {
             let h = &d["by_harness"][&k];
             let mut windows = h["windows"].clone();
-            if windows.as_object().is_none_or(|w| w.is_empty()) {
+            if !windows.is_object() {
+                windows = json!({});
+            }
+            let has_windows = windows.as_object().is_some_and(|w| !w.is_empty());
+            let raw_accounts = h["accounts"].as_array().cloned().unwrap_or_default();
+            let has_accounts = !raw_accounts.is_empty();
+            let has_error = h["error"].as_str().is_some_and(|e| !e.is_empty());
+            let is_cmd = self.has_command(&k);
+            if !has_windows && !has_accounts && !has_error && !is_cmd {
                 continue;
             }
-            // Hide a non-primary harness whose every window has a known, passed reset and whose reading is over a day old.
-            // A window without a resets_at has no known expiry, so its harness stays: sub-pools like agy's 3p-5h read 0% until first touched, not stale.
-            if k != primary && main.as_deref() != Some(k.as_str()) {
+            // Hide an unconfigured/legacy non-primary harness whose every window has expired and whose reading is over a day old.
+            if self.active.get().is_none() && k != primary && main.as_deref() != Some(k.as_str()) && has_windows {
                 let mut all_expired = true;
                 for w in windows.as_object().into_iter().flat_map(|m| m.values()) {
                     match w["resets_at"].as_f64() {
@@ -472,16 +849,53 @@ impl Usage {
                 }
             }
             let pools = group_quota_pools(windows.as_object().expect("windows is an object"));
+            let accounts: Vec<Value> = raw_accounts
+                .into_iter()
+                .map(|mut acct| {
+                    if let Some(awins) = acct["windows"].as_array_mut() {
+                        for w in awins.iter_mut() {
+                            let wkey = w["key"].as_str().unwrap_or("").to_string();
+                            if w["resets_at"].as_f64().is_some_and(|r| r > 0.0 && r <= at) {
+                                w["utilization"] = json!(0.0);
+                                w["stale"] = json!(true);
+                            }
+                            if let Some(used) = w["utilization"].as_f64() {
+                                let span = window_span_sec(&wkey, w);
+                                w["tone"] = json!(tone_hi(used, 0.8, 0.9));
+                                w["span_sec"] = json!(span as u64);
+                                w["projection"] =
+                                    burn_projection(used, w["resets_at"].as_f64().unwrap_or(0.0), span, at)
+                                        .unwrap_or(Value::Null);
+                            }
+                        }
+                    }
+                    acct
+                })
+                .collect();
             let has_wk = windows["seven_day"]["resets_at"].as_f64().is_some_and(|r| r > 0.0);
-            let title = harness_title(&k);
-            by.insert(
-                k,
-                json!({
-                    "title": title, "source": h["source"], "windows": windows, "status": h["status"],
-                    "updated": h["updated"], "pools": pools, "week_label": week_label(has_wk),
-                }),
-            );
+            let title = self.display_title(&k, h);
+            let mut entry = Map::new();
+            entry.insert("title".into(), json!(title));
+            entry.insert("source".into(), if is_cmd && h["source"].is_null() { json!("command") } else { h["source"].clone() });
+            entry.insert("windows".into(), windows);
+            entry.insert("status".into(), h["status"].clone());
+            entry.insert("updated".into(), h["updated"].clone());
+            entry.insert("pools".into(), json!(pools));
+            entry.insert("week_label".into(), json!(week_label(has_wk)));
+            if !accounts.is_empty() {
+                entry.insert("accounts".into(), Value::Array(accounts));
+            }
+            if has_error {
+                entry.insert("error".into(), h["error"].clone());
+                entry.insert("error_at".into(), h["error_at"].clone());
+            }
+            by.insert(k, Value::Object(entry));
         }
+        let order: Vec<String> = if let Some(active) = self.active.get() {
+            active.clone()
+        } else {
+            by.keys().cloned().collect()
+        };
         let top = main
             .as_ref()
             .and_then(|k| by.get(k))
@@ -490,9 +904,12 @@ impl Usage {
         json!({
             "type": "usage",
             "harness": main,
+            "order": order,
             "source": top["source"],
             "windows": top["windows"],
             "pools": top["pools"],
+            "accounts": top.get("accounts").cloned().unwrap_or(Value::Null),
+            "error": top.get("error").cloned().unwrap_or(Value::Null),
             "week_label": top["week_label"],
             "status": top["status"],
             "updated": top["updated"],
@@ -800,20 +1217,24 @@ impl Usage {
         notices
     }
 
-    /// Every session's tokens today, largest output first: seimei's and the user's own, from each harness's transcripts on this server.
+    /// Every session's tokens today, largest output first: seimei's and the user's own, from each active harness's transcripts on this server.
     /// A harness with no transcripts here counts from the turns seimei saw. agy_root: Antigravity's data folder. Blocking: it reads files.
     fn today_rows(&self, cost: &Cost, agy_root: &Path, own: &Own) -> Vec<Row> {
         let day = crate::cost::day_start(now());
-        cost.refresh();
         let mut rows = vec![];
-        push_summary_rows(harness::KIND, &cost.rollup(day, day).sessions_day, own, None, &mut rows);
-        push_summary_rows(
-            agy::KIND,
-            &self.agy.tally.lock().unwrap().rollup(agy_root, day, day).sessions_day,
-            own,
-            Some(agy_root),
-            &mut rows,
-        );
+        if self.is_harness_active(harness::KIND) {
+            cost.refresh();
+            push_summary_rows(harness::KIND, &cost.rollup(day, day).sessions_day, own, None, &mut rows);
+        }
+        if self.is_harness_active(agy::KIND) {
+            push_summary_rows(
+                agy::KIND,
+                &self.agy.tally.lock().unwrap().rollup(agy_root, day, day).sessions_day,
+                own,
+                Some(agy_root),
+                &mut rows,
+            );
+        }
         self.collect_other_today(&mut rows);
         rows.sort_by_key(|r| std::cmp::Reverse(r.spend.output));
         rows
@@ -823,7 +1244,11 @@ impl Usage {
         let today = self.snapshot()["today"]["sessions"].clone();
         for (slot, t) in today.as_object().into_iter().flatten() {
             let key = entry_harness(t);
-            if key == harness::KIND || key == agy::KIND || rows.iter().any(|r| r.harness == key) {
+            if !self.is_harness_active(key)
+                || key == harness::KIND
+                || key == agy::KIND
+                || rows.iter().any(|r| r.harness == key)
+            {
                 continue;
             }
             let n = |k: &str| t[k].as_u64().unwrap_or(0);
@@ -849,7 +1274,7 @@ impl Usage {
         }
     }
 
-    /// Collect rollups and weekly window metadata for all transcript-backed harnesses.
+    /// Collect rollups and weekly window metadata for configured active transcript-backed harnesses.
     fn harness_rollups(
         &self,
         cost: &Cost,
@@ -857,25 +1282,47 @@ impl Usage {
         codex_root: &Path,
         at: f64,
         day: f64,
-    ) -> [HarnessWindow; 3] {
-        cost.refresh();
+    ) -> Vec<HarnessWindow> {
         let make = |key: &'static str, explicit_ttl: bool, rollup: HarnessRollup| {
             let (week, has_wk, wk_util) = self.harness_week_window(key, at);
             HarnessWindow { key, week, has_wk, wk_util, explicit_ttl, rollup }
         };
-        let (b_wk, _, _) = self.harness_week_window(harness::KIND, at);
-        let (a_wk, _, _) = self.harness_week_window(agy::KIND, at);
-        let (c_wk, _, _) = self.harness_week_window(CODEX_KIND, at);
-        let codex_rollup = if codex_root.as_os_str().is_empty() {
-            HarnessRollup::default()
+        let keys: Vec<&'static str> = if let Some(active) = self.active.get() {
+            active
+                .iter()
+                .filter_map(|k| match k.as_str() {
+                    k if k == harness::KIND => Some(harness::KIND),
+                    k if k == agy::KIND => Some(agy::KIND),
+                    CODEX_KIND => Some(CODEX_KIND),
+                    _ => None,
+                })
+                .collect()
         } else {
-            self.codex.lock().unwrap().rollup(codex_root, day, c_wk)
+            vec![harness::KIND, agy::KIND, CODEX_KIND]
         };
-        [
-            make(harness::KIND, true, cost.rollup(day, b_wk)),
-            make(agy::KIND, false, self.agy.tally.lock().unwrap().rollup(agy_root, day, a_wk)),
-            make(CODEX_KIND, false, codex_rollup),
-        ]
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let (wk, _, _) = self.harness_week_window(key, at);
+            match key {
+                k if k == harness::KIND => {
+                    cost.refresh();
+                    out.push(make(harness::KIND, true, cost.rollup(day, wk)));
+                }
+                k if k == agy::KIND => {
+                    out.push(make(agy::KIND, false, self.agy.tally.lock().unwrap().rollup(agy_root, day, wk)));
+                }
+                CODEX_KIND => {
+                    let codex_rollup = if codex_root.as_os_str().is_empty() {
+                        HarnessRollup::default()
+                    } else {
+                        self.codex.lock().unwrap().rollup(codex_root, day, wk)
+                    };
+                    out.push(make(CODEX_KIND, false, codex_rollup));
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Today per harness and per session, for the Usage tab. own: seimei's sessions by id. Blocking: it reads files.
@@ -959,9 +1406,15 @@ impl Usage {
         }
 
         let sessions: Vec<Value> = rows.iter().map(Row::json).collect();
+        let order: Vec<String> = self
+            .active
+            .get()
+            .cloned()
+            .unwrap_or_else(|| by_harness.keys().cloned().collect());
         json!({
             "type": "usage_today",
             "day_start": day,
+            "order": order,
             "harnesses": harnesses,
             "sessions": sessions,
             "by_harness": by_harness,
@@ -969,12 +1422,20 @@ impl Usage {
     }
 
     /// Multi-harness API-equivalent cost and cache telemetry payload for `/api/cost`.
-    /// Preserves top-level built-in fields for older clients and adds `by_harness` for all harnesses.
+    /// Preserves top-level built-in fields for older clients and adds `by_harness` for all active harnesses.
     pub fn cost_all(&self, cost: &Cost, agy_root: &Path, codex_root: &Path, own: &Own) -> Value {
         let at = now();
         let day = crate::cost::day_start(at);
         let rollups = self.harness_rollups(cost, agy_root, codex_root, at, day);
-        let mut doc = cost.summary(self.week_resets());
+        let mut doc = if self.is_harness_active(harness::KIND) {
+            cost.summary(self.week_resets())
+        } else {
+            json!({
+                "harness": null,
+                "day_start": day,
+                "all": {"usd": 0.0, "messages": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0},
+            })
+        };
         let mut by_harness = Map::new();
         for h in &rollups {
             if !h.rollup.has_data() {
@@ -983,6 +1444,12 @@ impl Usage {
             let agy = (h.key == agy::KIND).then_some(agy_root);
             by_harness.insert(h.key.into(), rollup_cost_json(h, day, own, agy));
         }
+        let order: Vec<String> = self
+            .active
+            .get()
+            .cloned()
+            .unwrap_or_else(|| by_harness.keys().cloned().collect());
+        doc["order"] = json!(order);
         doc["by_harness"] = Value::Object(by_harness);
         doc
     }
@@ -994,9 +1461,12 @@ impl Usage {
         let several = by.len() > 1;
         let mut lines = vec![];
         for (key, h) in &by {
-            let title = harness_title(key);
+            let title = h["title"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| harness_title(key));
             if several {
                 lines.push(format!("{title} quota:"));
+            }
+            if let Some(err) = h["error"].as_str().filter(|s| !s.is_empty()) {
+                lines.push(format!("Error: {err}"));
             }
             for (wkey, w) in h["windows"].as_object().into_iter().flatten() {
                 let label = window_label(wkey, w);
@@ -1006,7 +1476,30 @@ impl Usage {
                     Some(r) => format!(", resets {}", local_time(r, "%a %H:%M")),
                     None => String::new(),
                 };
-                lines.push(format!("{label} window: {used}% used{reset_part}{stale}"));
+                let detail_part = match w["detail"].as_str().filter(|s| !s.is_empty()) {
+                    Some(d) => format!(" ({d})"),
+                    None => String::new(),
+                };
+                lines.push(format!("{label} window: {used}% used{reset_part}{detail_part}{stale}"));
+            }
+            for acct in h["accounts"].as_array().into_iter().flatten() {
+                let aname = acct["name"].as_str().unwrap_or("account");
+                let parts: Vec<String> = acct["windows"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|w| {
+                        let wlabel = w["label"].as_str().unwrap_or("window");
+                        let used = pct(w["utilization"].as_f64().unwrap_or(0.0));
+                        match w["detail"].as_str().filter(|s| !s.is_empty()) {
+                            Some(d) => format!("{wlabel} {used}% ({d})"),
+                            None => format!("{wlabel} {used}%"),
+                        }
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    lines.push(format!("  {aname}: {}", parts.join(", ")));
+                }
             }
             match h["updated"].as_f64() {
                 Some(t) if h["source"].is_string() => {
@@ -1667,11 +2160,16 @@ fn group_quota_pools(windows: &Map<String, Value>) -> Vec<Value> {
     let multi = groups.len() > 1;
     let primary_idx = groups.iter().position(|(_, l)| l.iter().any(|(k, _)| k == "five_hour")).unwrap_or(0);
     let build = |g: String, mut list: Vec<(String, &Value)>, is_primary: bool| {
-        list.sort_by_key(|(k, w)| match (k.as_str(), w["window"].as_str().unwrap_or("")) {
-            ("five_hour", _) | (_, "5h") => 0u8,
-            ("seven_day", _) | (_, "weekly") => 1,
-            _ => 2,
-        });
+        let has_explicit_order = list.iter().any(|(_, w)| w["order"].as_u64().is_some());
+        if has_explicit_order {
+            list.sort_by_key(|(_, w)| w["order"].as_u64().unwrap_or(u64::MAX));
+        } else {
+            list.sort_by_key(|(k, w)| match (k.as_str(), w["window"].as_str().unwrap_or("")) {
+                ("five_hour", _) | (_, "5h") => 0u8,
+                ("seven_day", _) | (_, "weekly") => 1,
+                _ => 2,
+            });
+        }
         let name = if is_primary {
             if multi && !g.is_empty() { g } else { String::new() }
         } else if g.is_empty() {
@@ -1682,12 +2180,19 @@ fn group_quota_pools(windows: &Map<String, Value>) -> Vec<Value> {
         let wins: Vec<Value> = list
             .into_iter()
             .map(|(k, w)| {
-                json!({
-                    "key": k, "label": card_window_label(&k, w, &name),
-                    "utilization": w["utilization"], "resets_at": w["resets_at"],
-                    "stale": w["stale"].as_bool().unwrap_or(false), "tone": w["tone"],
-                    "span_sec": w["span_sec"], "projection": w["projection"],
-                })
+                let mut obj = Map::new();
+                obj.insert("key".into(), json!(k));
+                obj.insert("label".into(), json!(card_window_label(&k, w, &name)));
+                obj.insert("utilization".into(), w["utilization"].clone());
+                obj.insert("resets_at".into(), w["resets_at"].clone());
+                obj.insert("stale".into(), json!(w["stale"].as_bool().unwrap_or(false)));
+                obj.insert("tone".into(), w["tone"].clone());
+                obj.insert("span_sec".into(), w["span_sec"].clone());
+                obj.insert("projection".into(), w["projection"].clone());
+                if let Some(detail) = w["detail"].as_str().filter(|s| !s.is_empty()) {
+                    obj.insert("detail".into(), json!(detail));
+                }
+                Value::Object(obj)
             })
             .collect();
         json!({"name": name, "primary": is_primary, "windows": wins})
@@ -2632,6 +3137,147 @@ mod tests {
         assert_eq!(by["agy"]["windows"]["five_hour"]["stale"], true);
         // The other active harness is kept too.
         assert!(by.contains_key("codex"), "codex missing: {by:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_driven_harnesses_derive_opt_out_and_override_order() {
+        let mut agents = BTreeMap::new();
+        agents.insert("alpha".into(), Agent { command: "alpha-acp".into(), usage: true, ..Agent::default() });
+        agents.insert("silent".into(), Agent { command: "silent-acp".into(), usage: false, ..Agent::default() });
+        agents.insert(
+            "custom_agent".into(),
+            Agent {
+                command: "ca-acp".into(),
+                usage: true,
+                usage_command: Some(vec!["/bin/true".into()]),
+                ..Agent::default()
+            },
+        );
+        let usage_tbl: toml::Table = toml::from_str(
+            r#"
+            [custom.billing]
+            label = "Cloud Budget"
+            usage_command = ["/bin/echo", "{}"]
+            "#,
+        )
+        .unwrap();
+
+        // Default derivation: dispatcher + worker + non-opted-out agents + custom sources.
+        let cfg = usage_config_from("claude", Some("acp:alpha"), &agents, Some(&usage_tbl));
+        assert_eq!(cfg.active_harnesses, vec!["claude", "alpha", "custom_agent", "billing"]);
+        assert!(!cfg.active_harnesses.contains(&"silent".to_string()));
+        assert_eq!(cfg.custom_titles.get("billing").map(String::as_str), Some("Cloud Budget"));
+        assert_eq!(cfg.commands.len(), 2);
+
+        // Explicit `[usage] harnesses = [...]` overrides both membership and order.
+        let override_tbl: toml::Table = toml::from_str(
+            r#"
+            harnesses = ["billing", "acp:alpha"]
+            [custom.billing]
+            usage_command = ["/bin/echo", "{}"]
+            "#,
+        )
+        .unwrap();
+        let cfg2 = usage_config_from("claude", None, &agents, Some(&override_tbl));
+        assert_eq!(cfg2.active_harnesses, vec!["billing", "alpha"]);
+        assert_eq!(cfg2.commands.len(), 1);
+        assert_eq!(cfg2.commands[0].key, "billing");
+    }
+
+    #[tokio::test]
+    async fn usage_command_hook_multi_window_accounts_ttl_and_failure_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("seimei-usage-cmd-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_script = dir.join("ok.sh");
+        let bad_script = dir.join("bad.sh");
+        let count_file = dir.join("runs.txt");
+
+        std::fs::write(
+            &ok_script,
+            format!(
+                r#"#!/bin/sh
+echo x >> "{}"
+cat <<'EOF'
+{{
+  "label": "Acme API",
+  "windows": [
+    {{ "name": "5-hour", "pct": 12.5, "resets_at": "2030-01-01T05:00:00Z", "detail": "25 / 200 req" }},
+    {{ "name": "Weekly", "pct": 34.5, "resets_at": "2030-01-07T00:00:00Z", "detail": "$34.50 / $100" }},
+    {{ "name": "Monthly Budget", "pct": 82.0, "detail": "$82 / $100" }}
+  ],
+  "accounts": [
+    {{
+      "name": "primary",
+      "detail": "active",
+      "windows": [
+        {{ "name": "5-hour", "pct": 10.0, "detail": "20 / 200" }},
+        {{ "name": "Weekly", "pct": 40.0 }}
+      ]
+    }}
+  ]
+}}
+EOF
+"#,
+                count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(&bad_script, "#!/bin/sh\necho 'auth expired' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&bad_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let usage_tbl: toml::Table = toml::from_str(&format!(
+            r#"
+            harnesses = ["acme", "broken"]
+            ttl_secs = 60
+            [custom.acme]
+            usage_command = ["{}"]
+            [custom.broken]
+            usage_command = "{}"
+            "#,
+            ok_script.display(),
+            bad_script.display()
+        ))
+        .unwrap();
+
+        let u = Usage::new(&dir, None);
+        // Seed a stale legacy harness in usage.json; config must exclude it.
+        u.set_windows("legacy_unused", Map::from_iter([("five_hour".into(), json!({"utilization": 0.5}))]), "allowed", "test");
+        let cfg = usage_config_from("claude", None, &BTreeMap::new(), Some(&usage_tbl));
+        u.configure(cfg);
+
+        // First refresh runs both scripts concurrently; broken fails without affecting acme.
+        u.refresh_commands(false).await;
+        let snap = u.snapshot();
+        assert_eq!(snap["order"], json!(["acme", "broken"]));
+        let by = snap["by_harness"].as_object().unwrap();
+        assert!(!by.contains_key("legacy_unused"), "unconfigured harness leaked: {by:?}");
+        assert_eq!(by["acme"]["title"], "Acme API");
+        assert!(by["acme"].get("error").is_none());
+        let wins = by["acme"]["pools"][0]["windows"].as_array().unwrap();
+        assert_eq!(wins.len(), 3);
+        assert_eq!(wins[0]["label"], "5-hour");
+        assert_eq!(wins[0]["detail"], "25 / 200 req");
+        assert_eq!(wins[1]["label"], "Weekly");
+        assert!((wins[1]["utilization"].as_f64().unwrap() - 0.345).abs() < 1e-6);
+        assert_eq!(wins[2]["label"], "Monthly Budget");
+        assert_eq!(wins[2]["tone"], "warn");
+        let accts = by["acme"]["accounts"].as_array().unwrap();
+        assert_eq!(accts.len(), 1);
+        assert_eq!(accts[0]["name"], "primary");
+        assert_eq!(accts[0]["windows"].as_array().unwrap().len(), 2);
+
+        // Broken source reports isolated error without failing snapshot.
+        assert!(by["broken"]["error"].as_str().unwrap_or("").contains("auth expired"));
+
+        // Second non-forced refresh hits TTL cache and does not re-execute ok.sh.
+        u.refresh_commands(false).await;
+        let runs = std::fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(runs, 1, "TTL cache should avoid redundant execution");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,7 +12,7 @@ use crate::workers::{CONTEXTS, EFFORTS, MODELS, harness};
 
 /// Managed top-level sections exposed through the config API.
 /// Unknown sections stay untouched on disk and are never returned.
-pub const SECTIONS: [&str; 12] = [
+pub const SECTIONS: [&str; 14] = [
     "server",
     "theme",
     "host",
@@ -22,6 +22,8 @@ pub const SECTIONS: [&str; 12] = [
     "approvals",
     "workers",
     "agents",
+    "usage",
+    "locks",
     "plugins",
     "asr",
     "voice",
@@ -31,7 +33,7 @@ pub const SECTIONS: [&str; 12] = [
 pub const LIVE_SECTIONS: [&str; 1] = ["theme"];
 
 /// Sections that require a server restart to take effect.
-pub const RESTART_SECTIONS: [&str; 11] = [
+pub const RESTART_SECTIONS: [&str; 13] = [
     "server",
     "host",
     "sessions",
@@ -40,6 +42,8 @@ pub const RESTART_SECTIONS: [&str; 11] = [
     "approvals",
     "workers",
     "agents",
+    "usage",
+    "locks",
     "plugins",
     "asr",
     "voice",
@@ -66,6 +70,8 @@ pub struct Config {
     pub plugins: toml::Table,
     pub models: Option<toml::Table>,
     pub agents: Option<toml::Table>,
+    pub usage: Option<toml::Table>,
+    pub locks: Option<toml::Table>,
     pub asr: Option<toml::Value>,
     pub voice: Option<toml::Value>,
     pub theme: Option<toml::Table>,
@@ -282,6 +288,16 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
             );
             obj.insert("model".into(), json!(str_opt(Some(sub), "model")));
             obj.insert("models".into(), json!(str_vec(Some(sub), "models")));
+            obj.insert("usage".into(), json!(sub.get("usage").and_then(|v| v.as_bool()).unwrap_or(true)));
+            if let Some(uc) = sub.get("usage_command").and_then(|v| serde_json::to_value(v).ok()) {
+                obj.insert("usage_command".into(), uc);
+            }
+            if let Some(t) = sub.get("usage_timeout_secs").and_then(|v| v.as_integer()) {
+                obj.insert("usage_timeout_secs".into(), json!(t));
+            }
+            if let Some(t) = sub.get("usage_ttl_secs").and_then(|v| v.as_integer()) {
+                obj.insert("usage_ttl_secs".into(), json!(t));
+            }
             agents_map.insert(name.clone(), Value::Object(obj));
         }
     }
@@ -436,6 +452,20 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
     );
     root.insert("agents".into(), Value::Object(agents_map));
     root.insert(
+        "usage".into(),
+        cfg.usage
+            .as_ref()
+            .and_then(|t| serde_json::to_value(t).ok())
+            .unwrap_or_else(|| json!({})),
+    );
+    root.insert(
+        "locks".into(),
+        cfg.locks
+            .as_ref()
+            .and_then(|t| serde_json::to_value(t).ok())
+            .unwrap_or_else(|| json!({})),
+    );
+    root.insert(
         "plugins".into(),
         json!({
             "enabled": str_vec(Some(&cfg.plugins), "enabled"),
@@ -539,7 +569,37 @@ pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
             {
                 errors.push(format!("[agents.{name}] models must be a list of strings"));
             }
+            if let Some(v) = sub.get("usage")
+                && !v.is_bool()
+            {
+                errors.push(format!("[agents.{name}] usage must be a boolean"));
+            }
+            if let Some(v) = sub.get("usage_command")
+                && let Err(e) = parse_command_argv(v)
+            {
+                errors.push(format!("[agents.{name}] usage_command: {e}"));
+            }
+            if let Some(v) = sub.get("usage_timeout_secs")
+                && !matches!(v.as_integer(), Some(n) if (1..=120).contains(&n))
+            {
+                errors.push(format!("[agents.{name}] usage_timeout_secs must be between 1 and 120"));
+            }
+            if let Some(v) = sub.get("usage_ttl_secs")
+                && !matches!(v.as_integer(), Some(n) if (5..=3600).contains(&n))
+            {
+                errors.push(format!("[agents.{name}] usage_ttl_secs must be between 5 and 3600"));
+            }
         }
+    }
+
+    // [usage]
+    if let Some(u) = parsed.usage.as_ref() {
+        validate_usage(u, &mut errors);
+    }
+
+    // [locks]
+    if let Some(l) = parsed.locks.as_ref() {
+        validate_locks(l, &mut errors);
     }
 
     // [dispatcher]
@@ -660,6 +720,116 @@ pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
 
 fn is_string_array(v: &toml::Value) -> bool {
     v.as_array().is_some_and(|a| a.iter().all(|x| x.is_str()))
+}
+
+/// Parses a command configured as either a string (shlex-split) or a non-empty array of strings, expanding `~` on argv[0].
+pub fn parse_command_argv(v: &toml::Value) -> Result<Vec<String>, String> {
+    let mut parts = match v {
+        toml::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("command must not be empty".into());
+            }
+            shlex::split(trimmed).ok_or_else(|| "unterminated quote in command".to_string())?
+        }
+        toml::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| "command array must contain only strings".to_string())?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        _ => return Err("command must be a string or an array of strings".into()),
+    };
+    if parts.is_empty() || parts[0].trim().is_empty() {
+        return Err("command must not be empty".into());
+    }
+    parts[0] = crate::paths::expand(&parts[0]);
+    Ok(parts)
+}
+
+fn validate_usage(u: &toml::Table, errors: &mut Vec<String>) {
+    if let Some(v) = u.get("harnesses")
+        && !is_string_array(v)
+    {
+        errors.push("[usage] harnesses must be a list of strings".into());
+    }
+    if let Some(v) = u.get("timeout_secs")
+        && !matches!(v.as_integer(), Some(n) if (1..=120).contains(&n))
+    {
+        errors.push("[usage] timeout_secs must be between 1 and 120".into());
+    }
+    if let Some(v) = u.get("ttl_secs")
+        && !matches!(v.as_integer(), Some(n) if (5..=3600).contains(&n))
+    {
+        errors.push("[usage] ttl_secs must be between 5 and 3600".into());
+    }
+    if let Some(custom_val) = u.get("custom") {
+        let Some(custom) = custom_val.as_table() else {
+            errors.push("[usage.custom] must be a table".into());
+            return;
+        };
+        for (name, val) in custom {
+            let Some(sub) = val.as_table() else {
+                errors.push(format!("[usage.custom.{name}] must be a table"));
+                continue;
+            };
+            if name.trim().is_empty() || name.contains(':') || name.chars().any(|c| c.is_whitespace()) {
+                errors.push(format!("[usage.custom.{name}] name must not be empty or contain spaces or ':'"));
+            }
+            match sub.get("usage_command").or_else(|| sub.get("command")) {
+                Some(cmd) => {
+                    if let Err(e) = parse_command_argv(cmd) {
+                        errors.push(format!("[usage.custom.{name}] usage_command: {e}"));
+                    }
+                }
+                None => errors.push(format!("[usage.custom.{name}] usage_command is required")),
+            }
+            if let Some(v) = sub.get("label")
+                && !v.is_str()
+            {
+                errors.push(format!("[usage.custom.{name}] label must be a string"));
+            }
+            if let Some(v) = sub.get("usage").or_else(|| sub.get("enabled"))
+                && !v.is_bool()
+            {
+                errors.push(format!("[usage.custom.{name}] usage must be a boolean"));
+            }
+            if let Some(v) = sub.get("timeout_secs")
+                && !matches!(v.as_integer(), Some(n) if (1..=120).contains(&n))
+            {
+                errors.push(format!("[usage.custom.{name}] timeout_secs must be between 1 and 120"));
+            }
+            if let Some(v) = sub.get("ttl_secs")
+                && !matches!(v.as_integer(), Some(n) if (5..=3600).contains(&n))
+            {
+                errors.push(format!("[usage.custom.{name}] ttl_secs must be between 5 and 3600"));
+            }
+        }
+    }
+}
+
+fn validate_locks(l: &toml::Table, errors: &mut Vec<String>) {
+    for (name, val) in l {
+        let Some(sub) = val.as_table() else {
+            errors.push(format!("[locks.{name}] must be a table"));
+            continue;
+        };
+        if name.trim().is_empty() || name.chars().any(|c| c.is_control()) {
+            errors.push(format!("[locks.{name}] name must not be empty or contain control characters"));
+        }
+        if let Some(cmd) = sub.get("check_command")
+            && let Err(e) = parse_command_argv(cmd)
+        {
+            errors.push(format!("[locks.{name}] check_command: {e}"));
+        }
+        if let Some(v) = sub.get("timeout_secs")
+            && !matches!(v.as_integer(), Some(n) if (1..=300).contains(&n))
+        {
+            errors.push(format!("[locks.{name}] timeout_secs must be between 1 and 300"));
+        }
+    }
 }
 
 fn validate_harness(val: Option<&toml::Value>, field: &str, agents: &BTreeSet<String>, errors: &mut Vec<String>) {

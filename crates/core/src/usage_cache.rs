@@ -844,6 +844,256 @@ fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
     ParsedFile { sid, sessions, turns }
 }
 
+/// Default timeout for external `usage_command` hooks.
+pub const DEFAULT_USAGE_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default TTL cache window for external `usage_command` hooks.
+pub const DEFAULT_USAGE_CMD_TTL: Duration = Duration::from_secs(120);
+
+/// Configuration for one external `usage_command` hook (from `[agents.<name>]` or `[usage.custom.<name>]`).
+#[derive(Clone, Debug)]
+pub struct UsageCommandSpec {
+    pub key: String,
+    pub label: Option<String>,
+    pub argv: Vec<String>,
+    pub timeout: Duration,
+    pub ttl: Duration,
+}
+
+/// Normalized window parsed from an external `usage_command` JSON payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandWindow {
+    pub key: String,
+    pub name: String,
+    pub utilization: f64,
+    pub resets_at: Option<f64>,
+    pub detail: Option<String>,
+    pub group: Option<String>,
+}
+
+/// Optional per-account breakdown returned by an external `usage_command` script.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandAccount {
+    pub name: String,
+    pub detail: Option<String>,
+    pub windows: Vec<CommandWindow>,
+}
+
+/// Normalized result from executing an external `usage_command` hook.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandUsage {
+    pub label: Option<String>,
+    pub windows: Vec<CommandWindow>,
+    pub accounts: Vec<CommandAccount>,
+}
+
+fn window_key_slug(raw: &str, idx: usize, used: &mut HashSet<String>) -> String {
+    let mut slug = String::new();
+    let mut prev_us = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !slug.is_empty() {
+            slug.push('_');
+            prev_us = true;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug = format!("window_{idx}");
+    }
+    let mut candidate = slug.clone();
+    let mut n = 2usize;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{slug}_{n}");
+        n += 1;
+    }
+    candidate
+}
+
+fn parse_resets_at(v: &Value) -> Result<Option<f64>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let f = n.as_f64().ok_or_else(|| "resets_at must be a finite number".to_string())?;
+            if !f.is_finite() || f <= 0.0 {
+                return Ok(None);
+            }
+            // Accept both Unix seconds and milliseconds.
+            Ok(Some(if f > 1e12 { f / 1000.0 } else { f }))
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if let Some(ts) = parse_rfc3339(trimmed) {
+                return Ok(Some(ts));
+            }
+            if let Ok(num) = trimmed.parse::<f64>()
+                && num.is_finite()
+                && num > 0.0
+            {
+                return Ok(Some(if num > 1e12 { num / 1000.0 } else { num }));
+            }
+            Err(format!("invalid resets_at timestamp {trimmed:?}"))
+        }
+        _ => Err("resets_at must be an RFC3339 string or unix timestamp".into()),
+    }
+}
+
+fn parse_command_windows(arr: &[Value], ctx: &str) -> Result<Vec<CommandWindow>, String> {
+    let mut out = Vec::with_capacity(arr.len());
+    let mut used = HashSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!("{ctx}[{idx}] must be an object"));
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{ctx}[{idx}].name must be a non-empty string"))?;
+        let pct_val = obj
+            .get("pct")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("{ctx}[{idx}].pct must be a finite number (0-100)"))?;
+        let utilization = (pct_val / 100.0).clamp(0.0, 1.0);
+        let resets_at = match obj.get("resets_at") {
+            Some(v) => parse_resets_at(v)?,
+            None => None,
+        };
+        let detail = obj
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let group = obj
+            .get("group")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let key = window_key_slug(name, idx, &mut used);
+        out.push(CommandWindow { key, name: name.to_string(), utilization, resets_at, detail, group });
+    }
+    Ok(out)
+}
+
+/// Parses the generic JSON payload emitted by an external `usage_command` script.
+pub fn parse_command_usage(raw: &str) -> Result<CommandUsage, String> {
+    let doc: Value = serde_json::from_str(raw.trim()).map_err(|e| format!("invalid JSON: {e}"))?;
+    let Some(obj) = doc.as_object() else {
+        return Err("top-level JSON value must be an object".into());
+    };
+    if let Some(err) = obj.get("error").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return Err(err.to_string());
+    }
+    let label = obj
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let windows = match obj.get("windows") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => parse_command_windows(arr, "windows")?,
+        Some(_) => return Err("windows must be an array".into()),
+    };
+    let accounts = match obj.get("accounts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(aobj) = item.as_object() else {
+                    return Err(format!("accounts[{idx}] must be an object"));
+                };
+                let name = aobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("accounts[{idx}].name must be a non-empty string"))?;
+                let detail = aobj
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let awins = match aobj.get("windows") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(warr)) => parse_command_windows(warr, &format!("accounts[{idx}].windows"))?,
+                    Some(_) => return Err(format!("accounts[{idx}].windows must be an array")),
+                };
+                out.push(CommandAccount { name: name.to_string(), detail, windows: awins });
+            }
+            out
+        }
+        Some(_) => return Err("accounts must be an array".into()),
+    };
+    if windows.is_empty() && accounts.is_empty() {
+        return Err("payload must include at least one window or account".into());
+    }
+    Ok(CommandUsage { label, windows, accounts })
+}
+
+/// Runs one configured external `usage_command` with per-source TTL caching, timeout, and failure isolation.
+pub struct CommandUsageRunner {
+    pub spec: UsageCommandSpec,
+    last_fetch: tokio::sync::Mutex<f64>,
+}
+
+impl CommandUsageRunner {
+    pub fn new(spec: UsageCommandSpec) -> Self {
+        CommandUsageRunner { spec, last_fetch: tokio::sync::Mutex::new(0.0) }
+    }
+
+    /// Executes the hook if the TTL has expired (or `force` is true); returns `Ok(None)` when cached.
+    pub async fn fetch_if_due(&self, force: bool) -> Result<Option<CommandUsage>, String> {
+        let mut last = self.last_fetch.lock().await;
+        let ttl_sec = self.spec.ttl.as_secs_f64();
+        let elapsed = now() - *last;
+        if !force && *last > 0.0 && elapsed < ttl_sec {
+            return Ok(None);
+        }
+        // On forced refresh, keep a small 2s floor so burst clicks never stampede the subprocess.
+        if force && *last > 0.0 && elapsed < 2.0 {
+            return Ok(None);
+        }
+        let res = run_usage_command(&self.spec.argv, self.spec.timeout).await;
+        *last = now();
+        res.map(Some)
+    }
+}
+
+async fn run_usage_command(argv: &[String], timeout: Duration) -> Result<CommandUsage, String> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Err("usage_command is empty".into());
+    };
+    let mut cmd = tokio::process::Command::new(prog);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| format!("usage_command timed out after {}s", timeout.as_secs()))?
+        .map_err(|e| format!("could not run usage_command {prog:?}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() { format!("exit {}", out.status) } else { stderr };
+        return Err(format!("usage_command failed: {detail}"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_command_usage(&stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

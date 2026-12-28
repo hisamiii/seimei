@@ -1944,7 +1944,10 @@ async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response 
         .into_response()
 }
 
-async fn usage_view(State(app): Shared) -> Response {
+async fn usage_view(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
+    if matches!(q.get("refresh").map(String::as_str), Some("1" | "true")) {
+        app.usage.refresh_commands(true).await;
+    }
     app.usage.nudge();
     let resp = ok(app.usage.snapshot());
     seimei_core::util::trim_heap();

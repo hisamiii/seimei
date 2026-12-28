@@ -243,7 +243,7 @@ const NUDGE_AFTER: u64 = 25;
 static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Task #(\w+)").unwrap());
 /// An agent a shikigami can run on (config [agents.<name>]: command, args, env, protocol, model, models). It uses its own login:
 /// seimei never handles its keys.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Agent {
     pub command: String,
     pub args: Vec<String>,
@@ -257,6 +257,32 @@ pub struct Agent {
     /// A helper that names the login account a new process runs as (config key account_command):
     /// run as `<cmd> env --account <auto|name> --json`, it answers the env to inject and the vars to drop.
     pub account_command: Option<String>,
+    /// Whether this agent participates in usage/quota tracking by default (set `usage = false` to opt out).
+    pub usage: bool,
+    /// Optional external command returning multi-window usage JSON for this agent.
+    pub usage_command: Option<Vec<String>>,
+    /// Optional per-agent timeout in seconds for `usage_command`.
+    pub usage_timeout_secs: Option<u64>,
+    /// Optional per-agent cache TTL in seconds for `usage_command`.
+    pub usage_ttl_secs: Option<u64>,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Agent {
+            command: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            protocol: String::new(),
+            model: None,
+            models: Vec::new(),
+            account_command: None,
+            usage: true,
+            usage_command: None,
+            usage_timeout_secs: None,
+            usage_ttl_secs: None,
+        }
+    }
 }
 
 /// The [agents] table: each entry with a command.
@@ -275,6 +301,18 @@ pub fn agents_from(cfg: Option<&toml::Table>) -> BTreeMap<String, Agent> {
         let models = strs(a.get("models"));
         let account_command =
             a.get("account_command").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(expand);
+        let usage = a.get("usage").and_then(|v| v.as_bool()).unwrap_or(true);
+        let usage_command = a.get("usage_command").and_then(|v| match crate::config::parse_command_argv(v) {
+            Ok(argv) => Some(argv),
+            Err(e) => {
+                eprintln!("seimei: [agents.{name}] usage_command ignored: {e}");
+                None
+            }
+        });
+        let usage_timeout_secs =
+            a.get("usage_timeout_secs").and_then(|v| v.as_integer()).filter(|&n| n > 0).map(|n| n as u64);
+        let usage_ttl_secs =
+            a.get("usage_ttl_secs").and_then(|v| v.as_integer()).filter(|&n| n > 0).map(|n| n as u64);
         out.insert(
             name.clone(),
             Agent {
@@ -285,6 +323,10 @@ pub fn agents_from(cfg: Option<&toml::Table>) -> BTreeMap<String, Agent> {
                 model,
                 models,
                 account_command,
+                usage,
+                usage_command,
+                usage_timeout_secs,
+                usage_ttl_secs,
             },
         );
     }
@@ -6042,6 +6084,7 @@ mod tests {
                 model: Some("m1".into()),
                 models: vec!["m1".into()],
                 account_command: Some(helper.display().to_string()),
+                ..Agent::default()
             },
         )]));
 
@@ -6186,6 +6229,7 @@ mod tests {
                 model: None,
                 models: vec![],
                 account_command: None,
+                ..Agent::default()
             },
         );
         let _ = pool.agents.set(agents);

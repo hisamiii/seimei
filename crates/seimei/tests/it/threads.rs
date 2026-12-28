@@ -220,6 +220,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
             protocol: "acp".into(),
             model: Some("agent-default".into()),
             models: vec!["agent-default".into(), "opus".into()],
+            ..Agent::default()
         };
         app.pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
         app.pool.deny_paths.set(vec![denied.display().to_string()]).unwrap();
