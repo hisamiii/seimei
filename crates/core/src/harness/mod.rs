@@ -177,6 +177,14 @@ pub trait Harness: Send {
     /// The tokens of context in use.
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>>;
     fn close(&mut self) -> Fut<'_, ()>;
+    /// The model currently active on this live session, when the harness reports one.
+    fn active_model(&self) -> Option<String> {
+        None
+    }
+    /// Model ids advertised by this live session (from ACP `models` or `configOptions`).
+    fn available_models(&self) -> Vec<String> {
+        vec![]
+    }
     /// Switch the model on a live session.
     fn set_model(&mut self, _model: &str) -> Fut<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })

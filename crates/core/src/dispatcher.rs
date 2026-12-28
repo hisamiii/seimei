@@ -411,8 +411,31 @@ mod tests {
     struct MockHarness {
         sent: Vec<String>,
         interrupted: usize,
+        compacted: usize,
+        fail_compact: bool,
+        auto_finish_compact: bool,
+        models_set: Vec<String>,
+        efforts_set: Vec<String>,
+        modes_set: Vec<String>,
         rx: tokio::sync::mpsc::UnboundedReceiver<super::Ev>,
         tx: tokio::sync::mpsc::UnboundedSender<super::Ev>,
+    }
+
+    impl MockHarness {
+        fn new(rx: tokio::sync::mpsc::UnboundedReceiver<super::Ev>, tx: tokio::sync::mpsc::UnboundedSender<super::Ev>) -> Self {
+            Self {
+                sent: vec![],
+                interrupted: 0,
+                compacted: 0,
+                fail_compact: false,
+                auto_finish_compact: false,
+                models_set: vec![],
+                efforts_set: vec![],
+                modes_set: vec![],
+                rx,
+                tx,
+            }
+        }
     }
 
     impl super::Harness for MockHarness {
@@ -441,7 +464,30 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
         fn compact(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            self.compacted += 1;
+            if self.fail_compact {
+                self.fail_compact = false;
+                return Box::pin(async { Err("compact boom".into()) });
+            }
+            if self.auto_finish_compact {
+                let _ = self.tx.send(super::Ev::Text("leaked manual compact text".into()));
+                let _ = self.tx.send(super::Ev::Reply("leaked manual compact reply".into()));
+                let _ = self.tx.send(super::Ev::Compacted);
+                let _ = self.tx.send(super::Ev::End(crate::harness::TurnEnd::default()));
+            }
             Box::pin(async { Ok(()) })
+        }
+        fn set_model(&mut self, model: &str) -> crate::harness::Fut<'_, Result<(), String>> {
+            self.models_set.push(model.into());
+            Box::pin(async { Ok(()) })
+        }
+        fn set_mode(&mut self, mode: &str) -> crate::harness::Fut<'_, Result<(), String>> {
+            self.modes_set.push(mode.into());
+            Box::pin(async { Ok(()) })
+        }
+        fn set_effort(&mut self, effort: &str) -> Result<(), String> {
+            self.efforts_set.push(effort.into());
+            Ok(())
         }
         fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
             Box::pin(async { Ok(0) })
@@ -512,7 +558,7 @@ mod tests {
 
         // Online: Interrupt clears any queued pending item and settles the cancelled turn as Stopped.
         let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut h = MockHarness { sent: vec![], interrupted: 0, rx: ev_rx, tx: ev_tx };
+        let mut h = MockHarness::new(ev_rx, ev_tx);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         t.set(Some(true), Some(false));
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -1048,6 +1094,190 @@ mod tests {
         assert_eq!(ev2["text"], "Filed away.");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn manual_compact_guards_rollback_and_tune_on_connected_session() {
+        let (dir, events, d, mut t) = test_fixture("cmd-live");
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut h = MockHarness::new(ev_rx, ev_tx.clone());
+        h.fail_compact = true;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let due_before = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+        t.idle_due = Some(due_before);
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            (t.compacting, t.just_compacted, t.busy, h.compacted, h.sent, h.models_set, h.efforts_set, h.modes_set)
+        });
+
+        // Failed manual compact rolls back compacting, just_compacted, busy, and logs error in trajectory.
+        let (tx_fail, rx_fail) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Compact(tx_fail)).unwrap();
+        assert_eq!(rx_fail.await.unwrap().unwrap_err(), "compact boom");
+        assert!(!d.busy());
+        assert!(events.after(0).iter().any(|e| e["level"] == "error" && e["text"] == "Context compaction failed: compact boom"));
+
+        // Second manual compact succeeds: holds compacting=true, rejects re-entrant /compact, defers incoming deliver.
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Compact(tx1)).unwrap();
+        assert!(rx1.await.unwrap().is_ok());
+
+        let (tx_dup, rx_dup) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Compact(tx_dup)).unwrap();
+        assert!(rx_dup.await.unwrap().unwrap_err().contains("already in progress"));
+
+        // Effort switch rejected while busy/compacting.
+        let (tx_eff_busy, rx_eff_busy) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(super::Cmd::Tune { model: None, effort: Some("high".into()), mode: None, done: tx_eff_busy })
+            .unwrap();
+        assert!(rx_eff_busy.await.unwrap().unwrap_err().contains("turn is running"));
+
+        // Incoming deliver during compaction is deferred until compaction turn ends, and compaction text never leaks.
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: "after compact msg".into(),
+                images: vec![],
+                src: Some(super::Source::User(1)),
+            })
+            .unwrap();
+        ev_tx.send(super::Ev::Text("secret summary".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("secret summary".into())).unwrap();
+        ev_tx.send(super::Ev::Compacted).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(!events.after(0).iter().any(|e| e["type"] == "assistant"), "compaction reply leaked");
+
+        // Settle the deferred user turn back to idle, then tune model, effort, and mode.
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(super::Cmd::Tune {
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                mode: Some("acceptEdits".into()),
+                done: tx2,
+            })
+            .unwrap();
+        let res2 = rx2.await.unwrap();
+        assert!(res2.is_ok(), "{res2:?}");
+        assert_eq!(d.current_model(), ("sonnet".into(), Some("high".into())));
+        assert_eq!(d.current_mode(), "acceptEdits");
+        assert_eq!(d.state()["model"], "sonnet");
+        assert_eq!(d.state()["effort"], "high");
+        assert_eq!(d.state()["mode"], "acceptEdits");
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let (compacting, _just, busy, compacted, sent, models, efforts, modes) = handle.await.unwrap();
+        assert!(!compacting && !busy);
+        assert_eq!(compacted, 2);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("after compact msg"), "deferred deliver was not flushed: {sent:?}");
+        assert!(sent[0].contains("After compaction"), "deferred deliver missed recall: {sent:?}");
+        assert_eq!(models, vec!["sonnet"]);
+        assert_eq!(efforts, vec!["high"]);
+        assert_eq!(modes, vec!["acceptEdits"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_command_event_dedups_cids_across_restart_and_fails_closed() {
+        let (dir, events, d1, _t1) = test_fixture("cmd-cid");
+
+        // Fresh command event is logged and recorded in recent_cids.
+        let first = d1
+            .record_command_event(serde_json::json!({"type": "user", "text": "/task Milk", "lane": "c", "cid": "c1"}), Some("c1"))
+            .unwrap();
+        let uid = match first {
+            super::CommandEvent::Fresh(ev) => ev["id"].as_i64().unwrap(),
+            super::CommandEvent::Duplicate { .. } => panic!("expected Fresh"),
+        };
+        let rep = events
+            .add(serde_json::json!({"type": "assistant", "text": "Added task #1", "lane": "c", "re": uid, "command": "task"}))
+            .unwrap();
+
+        // Retry with the same cid returns Duplicate with the original event and reply.
+        match d1
+            .record_command_event(serde_json::json!({"type": "user", "text": "/task Milk", "lane": "c", "cid": "c1"}), Some("c1"))
+            .unwrap()
+        {
+            super::CommandEvent::Duplicate { id, event, reply } => {
+                assert_eq!(id, uid);
+                assert_eq!(event.unwrap()["id"], uid);
+                assert_eq!(reply.unwrap()["id"], rep["id"]);
+            }
+            super::CommandEvent::Fresh(_) => panic!("expected Duplicate"),
+        }
+        assert_eq!(events.after(0).iter().filter(|e| e["type"] == "user").count(), 1);
+
+        // Fresh Dispatcher (simulated restart) hydrates recent_cids and still deduplicates.
+        let d2 = super::Dispatcher::new(
+            super::Config::new(&toml::Table::new(), "default", "computer", false),
+            events.clone(),
+            &dir,
+            d1.usage.clone(),
+            d1.approvals.clone(),
+            d1.audit.clone(),
+            d1.tools.clone(),
+        );
+        assert!(matches!(
+            d2.record_command_event(
+                serde_json::json!({"type": "user", "text": "/task Milk", "lane": "c", "cid": "c1"}),
+                Some("c1"),
+            )
+            .unwrap(),
+            super::CommandEvent::Duplicate { id, .. } if id == uid
+        ));
+
+        // Fail-closed: disk append failure returns Err and does not poison recent_cids.
+        let log_path = dir.join("events.jsonl");
+        events.set_cache(0);
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::create_dir(&log_path).unwrap();
+        let err = d2.record_command_event(
+            serde_json::json!({"type": "user", "text": "/task Fail", "lane": "c", "cid": "c-fail"}),
+            Some("c-fail"),
+        );
+        assert!(err.is_err());
+
+        // Once disk recovers, retrying the same cid succeeds as Fresh.
+        std::fs::remove_dir(&log_path).unwrap();
+        assert!(matches!(
+            d2.record_command_event(
+                serde_json::json!({"type": "user", "text": "/task Fail", "lane": "c", "cid": "c-fail"}),
+                Some("c-fail"),
+            )
+            .unwrap(),
+            super::CommandEvent::Fresh(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_session_models_merge_with_config_and_active_model() {
+        let (dir, events, d1, _t1) = test_fixture("acp-models");
+        let disp: toml::Table = "harness = \"acp:helper\"".parse().unwrap();
+        let cfg = super::Config::new(&disp, "default", "test", false);
+        let d = super::Dispatcher::new(
+            cfg,
+            events,
+            &dir,
+            d1.usage.clone(),
+            d1.approvals.clone(),
+            d1.audit.clone(),
+            d1.tools.clone(),
+        );
+        *d.session_model.lock().unwrap() = Some("model-alpha".into());
+        *d.session_models.lock().unwrap() = vec!["model-alpha".into(), "model-beta".into()];
+        assert_eq!(d.current_model().0, "model-alpha");
+        assert_eq!(d.available_models(), vec!["model-alpha", "model-beta"]);
+        assert!(d.available_efforts().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Lowercase, one space between words.
@@ -1252,12 +1482,33 @@ enum Cmd {
         key: Option<String>,
     },
     Interrupt,
+    /// Trigger an immediate context compaction while idle.
+    Compact(oneshot::Sender<Result<String, String>>),
+    /// Switch the dispatcher's model, effort level, and/or permission mode at runtime.
+    Tune {
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
+        done: oneshot::Sender<Result<String, String>>,
+    },
     /// A planned restart: a session the harness cannot resume writes its handoff, then the sender hears back.
     Handoff(oneshot::Sender<()>),
     /// A shikigami's rate limit event (info, harness key, from, session): each harness keeps its own windows.
     RateLimit(Value, String, String, String),
     /// seimei stops: the session closes for good, then the sender hears back.
     Close(oneshot::Sender<()>),
+}
+
+/// Result of recording a slash command's user event with atomic `cid` deduplication.
+pub enum CommandEvent {
+    /// Newly appended user event; the caller should run the command and log its reply.
+    Fresh(crate::events::Event),
+    /// Duplicate `cid` already recorded; includes the original event id and any stored events.
+    Duplicate {
+        id: i64,
+        event: Option<crate::events::Event>,
+        reply: Option<crate::events::Event>,
+    },
 }
 
 /// The dispatcher's settings from config.toml ([dispatcher], [approvals] dispatcher, [host] about).
@@ -1334,6 +1585,16 @@ pub struct Dispatcher {
     busy: AtomicBool,
     /// Whether the connected harness accepts inline `audio/*` prompt blocks.
     takes_audio: AtomicBool,
+    /// Runtime model override set by /model; None uses config or harness default.
+    runtime_model: std::sync::Mutex<Option<String>>,
+    /// Runtime effort level, initialized from config and updated by /model.
+    runtime_effort: std::sync::Mutex<Option<String>>,
+    /// Runtime permission mode, shared with the live callback handler and updated by /model.
+    runtime_mode: Arc<std::sync::Mutex<String>>,
+    /// Active model reported by the connected session (for ACP sessions without explicit config).
+    session_model: std::sync::Mutex<Option<String>>,
+    /// Model ids advertised by the connected session (from ACP `models` or `configOptions`).
+    session_models: std::sync::Mutex<Vec<String>>,
     tx: mpsc::UnboundedSender<Cmd>,
     rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
     /// Where the task board and the shikigami disagree, and paused items that may be dead; set by the wiring.
@@ -1383,6 +1644,8 @@ impl Dispatcher {
                 recent_cids.push_back((cid.to_string(), id));
             }
         }
+        let effort = cfg.effort.clone();
+        let mode = cfg.mode.clone();
         Arc::new(Dispatcher {
             cfg,
             events,
@@ -1394,6 +1657,11 @@ impl Dispatcher {
             connected: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             takes_audio: AtomicBool::new(false),
+            runtime_model: std::sync::Mutex::new(None),
+            runtime_effort: std::sync::Mutex::new(effort),
+            runtime_mode: Arc::new(std::sync::Mutex::new(mode)),
+            session_model: std::sync::Mutex::new(None),
+            session_models: std::sync::Mutex::new(vec![]),
             tx,
             rx: std::sync::Mutex::new(Some(rx)),
             drift: OnceLock::new(),
@@ -1402,9 +1670,24 @@ impl Dispatcher {
         })
     }
 
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
     pub fn state(&self) -> Value {
-        json!({"type": "state", "connected": self.connected.load(Ordering::Relaxed),
-               "busy": self.busy.load(Ordering::Relaxed), "harness": self.cfg.harness})
+        let (model, effort) = self.current_model();
+        let mut s = json!({
+            "type": "state",
+            "connected": self.connected.load(Ordering::Relaxed),
+            "busy": self.busy.load(Ordering::Relaxed),
+            "harness": self.cfg.harness,
+            "model": model,
+            "mode": self.current_mode(),
+        });
+        if let Some(e) = effort {
+            s["effort"] = json!(e);
+        }
+        s
     }
 
     pub fn busy(&self) -> bool {
@@ -1712,8 +1995,151 @@ impl Dispatcher {
         &self.cfg.mode
     }
 
+    /// Current dispatcher permission mode, reflecting any runtime switch.
+    pub fn current_mode(&self) -> String {
+        self.runtime_mode.lock().unwrap().clone()
+    }
+
     pub fn interrupt(&self) {
         let _ = self.tx.send(Cmd::Interrupt);
+    }
+
+    /// Atomically deduplicates a slash command by `cid` and records its user event, failing closed on write error.
+    pub fn record_command_event(&self, ev: Value, cid: Option<&str>) -> Result<CommandEvent, String> {
+        let cid_key = cid.filter(|c| !c.is_empty());
+        let mut cid_guard = cid_key.map(|_| self.recent_cids.lock().unwrap());
+        if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref())
+            && let Some((_, existing_id)) = recent.iter().find(|(seen, _)| seen == c)
+        {
+            let id = *existing_id;
+            drop(cid_guard);
+            let event = self.events.get(id);
+            let reply = self
+                .events
+                .after(id)
+                .into_iter()
+                .find(|e| e["type"] == "assistant" && e["re"].as_i64() == Some(id) && e.get("command").is_some());
+            return Ok(CommandEvent::Duplicate { id, event, reply });
+        }
+        let added = self.events.add(ev)?;
+        let id = added["id"].as_i64().unwrap_or(0);
+        if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref_mut()) {
+            if recent.len() >= 256 {
+                recent.pop_front();
+            }
+            recent.push_back((c.to_string(), id));
+        }
+        Ok(CommandEvent::Fresh(added))
+    }
+
+    /// Current dispatcher model name and effort level.
+    pub fn current_model(&self) -> (String, Option<String>) {
+        let override_model = self.runtime_model.lock().unwrap().clone();
+        let model = if let Some(m) = override_model {
+            m
+        } else if let Some(name) = self.cfg.harness.strip_prefix("acp:") {
+            self.cfg
+                .explicit_model
+                .clone()
+                .or_else(|| self.session_model.lock().unwrap().clone())
+                .or_else(|| self.tools.pool.agents.get().and_then(|m| m.get(name)).and_then(|a| a.model.clone()))
+                .unwrap_or_else(|| self.cfg.model.clone())
+        } else {
+            self.cfg.model.clone()
+        };
+        let effort = self.runtime_effort.lock().unwrap().clone();
+        (model, effort)
+    }
+
+    /// Valid model choices for the dispatcher's active harness (configured plus live ACP session choices).
+    pub fn available_models(&self) -> Vec<String> {
+        if let Some(name) = self.cfg.harness.strip_prefix("acp:") {
+            let mut out = self
+                .tools
+                .pool
+                .agents
+                .get()
+                .and_then(|m| m.get(name))
+                .map(|a| a.models.clone())
+                .unwrap_or_default();
+            for m in self.session_models.lock().unwrap().iter() {
+                if !out.iter().any(|x| x == m) {
+                    out.push(m.clone());
+                }
+            }
+            out
+        } else {
+            crate::workers::MODELS.iter().map(|s| (*s).to_string()).collect()
+        }
+    }
+
+    /// Valid effort choices for the dispatcher's active harness.
+    pub fn available_efforts(&self) -> &'static [&'static str] {
+        if self.cfg.on_acp() { &[] } else { &crate::workers::EFFORTS }
+    }
+
+    /// Trigger an immediate context compaction on the running dispatcher session.
+    pub async fn compact(&self) -> Result<String, String> {
+        if !self.connected.load(Ordering::Relaxed) {
+            return Err("dispatcher is not connected".into());
+        }
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Cmd::Compact(tx)).is_err() {
+            return Err("dispatcher is not running".into());
+        }
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("dispatcher closed before compacting".into()),
+            Err(_) => Err("compaction request timed out".into()),
+        }
+    }
+
+    /// Switch the dispatcher's model, effort level, and/or permission mode; applies live when connected or on next connect.
+    pub async fn tune(
+        &self,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
+    ) -> Result<String, String> {
+        if model.is_none() && effort.is_none() && mode.is_none() {
+            return Err("nothing to change".into());
+        }
+        if let Some(md) = mode.as_deref()
+            && !crate::permissions::MODES.contains(&md)
+        {
+            return Err(format!("unknown permission mode `{md}`"));
+        }
+        if !self.connected.load(Ordering::Relaxed) {
+            return Ok(self.store_offline_tune(model, effort, mode));
+        }
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Cmd::Tune { model, effort, mode, done: tx }).is_err() {
+            return Err("dispatcher is not running".into());
+        }
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("dispatcher closed before switching".into()),
+            Err(_) => Err("model switch timed out".into()),
+        }
+    }
+
+    /// Applies runtime tune overrides while disconnected so the next session picks them up.
+    fn store_offline_tune(&self, model: Option<String>, effort: Option<String>, mode: Option<String>) -> String {
+        let mut parts = vec![];
+        if let Some(m) = model {
+            *self.runtime_model.lock().unwrap() = Some(m.clone());
+            parts.push(format!("model to `{m}`"));
+        }
+        if let Some(e) = effort {
+            *self.runtime_effort.lock().unwrap() = Some(e.clone());
+            parts.push(format!("effort to `{e}`"));
+        }
+        if let Some(md) = mode {
+            *self.runtime_mode.lock().unwrap() = md.clone();
+            parts.push(format!("mode to `{md}`"));
+        }
+        self.events.flash(self.state());
+        format!("Updated dispatcher {} (will apply when connected).", parts.join(" and "))
     }
 
     /// Its session id, once it has one.
@@ -1791,6 +2217,15 @@ impl Dispatcher {
         let fresh = saved.is_none();
         let session = saved.unwrap_or_else(crate::util::uuid4);
         let plugins = &self.tools.pool.plugins;
+        let override_model = self.runtime_model.lock().unwrap().clone();
+        let spec_model = match override_model.as_deref() {
+            Some(m) if !self.cfg.on_acp() => crate::plan::get().model_id(m),
+            Some(m) => m.to_string(),
+            None => self.cfg.model.clone(),
+        };
+        let explicit_model = override_model.or_else(|| self.cfg.explicit_model.clone());
+        let effort = self.runtime_effort.lock().unwrap().clone();
+        let mode = self.current_mode();
         Ok(Spec {
             role: Role::Dispatcher {
                 name: self.cfg.name.clone(),
@@ -1799,10 +2234,10 @@ impl Dispatcher {
             },
             label: "dispatcher".into(),
             cwd: self.cfg.cwd.clone(),
-            model: self.cfg.model.clone(),
-            explicit_model: self.cfg.explicit_model.clone(),
-            effort: self.cfg.effort.clone(),
-            mode: self.cfg.mode.clone(),
+            model: spec_model,
+            explicit_model,
+            effort,
+            mode,
             prompt: self.prompt(),
             env: plugins.env("seimei"),
             session,
@@ -1833,7 +2268,7 @@ impl Dispatcher {
                 approvals: self.approvals.clone(),
                 audit: self.audit.clone(),
                 tools: self.tools.clone(),
-                mode: self.cfg.mode.clone(),
+                mode: self.runtime_mode.clone(),
                 state: self.state.clone(),
                 calls: calls.clone(),
             });
@@ -1873,6 +2308,8 @@ impl Dispatcher {
                     // Its plugins run under this process: their session token is good only from there.
                     self.tools.pool.plugins.root("seimei", None, session.pid());
                     self.takes_audio.store(session.takes_audio(), Ordering::Relaxed);
+                    *self.session_model.lock().unwrap() = session.active_model();
+                    *self.session_models.lock().unwrap() = session.available_models();
                     t.set(Some(true), None);
                     if failures > 0 {
                         let _ = self.events.add(json!({"type": "system", "text": "Session is back"}));
@@ -1885,6 +2322,8 @@ impl Dispatcher {
                     t.set(Some(false), None);
                     t.requeue_deferred_offline();
                     self.takes_audio.store(false, Ordering::Relaxed);
+                    *self.session_model.lock().unwrap() = None;
+                    self.session_models.lock().unwrap().clear();
                     session.close().await;
                     t.cancel_handoff();
                     if let Some(done) = t.closing.take() {
@@ -1929,7 +2368,7 @@ pub struct Seimei {
     approvals: Arc<Approvals>,
     audit: Arc<Audit>,
     tools: Arc<Tools>,
-    mode: String,
+    mode: Arc<std::sync::Mutex<String>>,
     state: PathBuf,
     /// Its own tool calls (not its subagents'): every style::EVERY of them hears the user's style again.
     calls: Arc<std::sync::atomic::AtomicU64>,
@@ -1937,15 +2376,14 @@ pub struct Seimei {
 
 impl Callbacks for Seimei {
     fn mode(&self) -> String {
-        self.mode.clone()
+        self.mode.lock().unwrap().clone()
     }
 
     fn acp_card(&self, req: PermissionRequest) -> Fut<'_, Permission> {
         // acp_mode already applied the session's mode; what is left is a card ("default").
+        let mode = self.mode.lock().unwrap().clone();
         Box::pin(async move {
-            crate::permissions::can_use(&self.approvals, "seimei", None, &req, &self.mode, "default", None)
-                .await
-                .permission
+            crate::permissions::can_use(&self.approvals, "seimei", None, &req, &mode, "default", None).await.permission
         })
     }
 
@@ -1960,7 +2398,7 @@ impl Callbacks for Seimei {
 
 impl Handler for Seimei {
     fn can_use_tool(&self, req: PermissionRequest) -> BoxFuture<Permission> {
-        let (approvals, mode) = (self.approvals.clone(), self.mode.clone());
+        let (approvals, mode) = (self.approvals.clone(), self.mode.lock().unwrap().clone());
         Box::pin(async move {
             crate::permissions::can_use(&approvals, "seimei", None, &req, &mode, &mode, None).await.permission
         })
@@ -2271,9 +2709,30 @@ impl Turns {
                         } else if self.busy {
                             self.inputs.clear();
                             self.stopping = false;
+                            self.compacting = false;
                             self.events.set_turn(Map::new());
                             self.set(None, Some(false));
                         }
+                    }
+                    Some(Cmd::Compact(done)) => {
+                        let res = if !self.connected {
+                            Err("dispatcher is not connected".into())
+                        } else if self.compacting {
+                            Err("compaction is already in progress".into())
+                        } else if self.busy {
+                            Err("dispatcher is busy; wait for the current turn or run /stop first".into())
+                        } else if self.handoff.is_some() {
+                            Err("handoff is in progress".into())
+                        } else {
+                            self.start_compact(h, "Compacting context on request.".into(), "manual", None)
+                                .await
+                                .map(|()| "Compacting dispatcher context now.".into())
+                        };
+                        let _ = done.send(res);
+                    }
+                    Some(Cmd::Tune { model, effort, mode, done }) => {
+                        let res = self.apply_tune(h, model, effort, mode).await;
+                        let _ = done.send(res);
                     }
                     Some(Cmd::Handoff(tx)) => {
                         if let Err(e) = self.ask_handoff(tx, h) {
@@ -2353,21 +2812,31 @@ impl Turns {
 
     /// A command while there is no session: messages wait for the next one.
     fn offline(&mut self, cmd: Cmd) {
-        if matches!(cmd, Cmd::Interrupt) {
-            self.pending.clear();
-            self.pending_raw_user.clear();
-            self.deferred_delivers.clear();
-            self.inputs.clear();
-            self.stopping = false;
-            if self.busy {
-                let _ = self.events.add(json!({"type": "system", "text": "Stopped", "lane": "c"}));
-                self.events.set_turn(Map::new());
-                self.set(None, Some(false));
+        match cmd {
+            Cmd::Interrupt => {
+                self.pending.clear();
+                self.pending_raw_user.clear();
+                self.deferred_delivers.clear();
+                self.inputs.clear();
+                self.stopping = false;
+                self.compacting = false;
+                if self.busy {
+                    let _ = self.events.add(json!({"type": "system", "text": "Stopped", "lane": "c"}));
+                    self.events.set_turn(Map::new());
+                    self.set(None, Some(false));
+                }
             }
-            return;
-        }
-        if let Some(c) = self.command(cmd) {
-            self.pending.push(c);
+            Cmd::Compact(done) => {
+                let _ = done.send(Err("dispatcher is not connected".into()));
+            }
+            Cmd::Tune { model, effort, mode, done } => {
+                let _ = done.send(Ok(self.d.store_offline_tune(model, effort, mode)));
+            }
+            cmd => {
+                if let Some(c) = self.command(cmd) {
+                    self.pending.push(c);
+                }
+            }
         }
     }
 
@@ -2394,7 +2863,7 @@ impl Turns {
                 None
             }
             // No session to hand off.
-            Cmd::Interrupt | Cmd::Handoff(_) | Cmd::Close(_) => None,
+            Cmd::Interrupt | Cmd::Compact(_) | Cmd::Tune { .. } | Cmd::Handoff(_) | Cmd::Close(_) => None,
             Cmd::RateLimit(info, harness, from, session) => {
                 self.rate_limit(&info, &harness, &from, &session);
                 None
@@ -2537,27 +3006,7 @@ impl Turns {
             return;
         }
         let text = format!("Compacting context at {}k tokens (cap {}k).", used / 1000, cap / 1000);
-        let _ = self.events.add(json!({"type": "system", "lane": "t", "text": text}));
-        let prev_just = self.just_compacted;
-        let prev_ctx = self.last_compact_ctx;
-        self.just_compacted = true;
-        self.last_compact_ctx = Some(used);
-        self.compacting = true;
-        self.idle_due = None;
-        self.set(None, Some(true));
-        if let Err(e) = h.compact().await {
-            eprintln!("seimei: cap compaction failed: {e}");
-            self.just_compacted = prev_just;
-            self.last_compact_ctx = prev_ctx;
-            self.compacting = false;
-            self.set(None, Some(false));
-            let _ = self.events.add(json!({
-                "type": "system",
-                "level": "error",
-                "lane": "t",
-                "text": format!("Context compaction failed: {e}")
-            }));
-        }
+        let _ = self.start_compact(h, text, "cap", Some(used)).await;
     }
 
     /// Idle with a big context and a warm cache: compact now.
@@ -2578,23 +3027,77 @@ impl Turns {
             return;
         }
         let text = format!("Compacting older context while idle ({}k tokens).", used / 1000);
+        let _ = self.start_compact(h, text, "idle", None).await;
+    }
+
+    /// Starts a compaction turn while guarding `compacting` and rolling back state if `h.compact()` fails.
+    async fn start_compact(
+        &mut self,
+        h: &mut dyn Harness,
+        text: String,
+        label: &str,
+        cap_used: Option<i64>,
+    ) -> Result<(), String> {
         let _ = self.events.add(json!({"type": "system", "lane": "t", "text": text}));
         let prev_just = self.just_compacted;
+        let prev_ctx = self.last_compact_ctx;
+        let prev_idle = self.idle_due.take();
         self.just_compacted = true;
+        if let Some(used) = cap_used {
+            self.last_compact_ctx = Some(used);
+        }
         self.compacting = true;
         self.set(None, Some(true));
         if let Err(e) = h.compact().await {
-            eprintln!("seimei: idle compaction failed: {e}");
+            eprintln!("seimei: {label} compaction failed: {e}");
             self.just_compacted = prev_just;
+            self.last_compact_ctx = prev_ctx;
+            self.idle_due = prev_idle;
             self.compacting = false;
             self.set(None, Some(false));
+            let kind = if label == "idle" { "Idle" } else { "Context" };
             let _ = self.events.add(json!({
                 "type": "system",
                 "level": "error",
                 "lane": "t",
-                "text": format!("Idle compaction failed: {e}")
+                "text": format!("{kind} compaction failed: {e}")
             }));
+            return Err(e);
         }
+        self.inputs.push(Source::Event("compacting context".into(), Class::Noise));
+        Ok(())
+    }
+
+    /// Switches the connected dispatcher's model, effort level, and/or permission mode.
+    async fn apply_tune(
+        &mut self,
+        h: &mut dyn Harness,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
+    ) -> Result<String, String> {
+        if effort.is_some() && (self.busy || self.compacting) {
+            return Err("cannot switch effort while a turn is running; wait or run /stop first".into());
+        }
+        let mut parts = vec![];
+        if let Some(m) = model {
+            h.set_model(&m).await?;
+            *self.d.runtime_model.lock().unwrap() = Some(m.clone());
+            *self.d.session_model.lock().unwrap() = Some(m.clone());
+            parts.push(format!("model to `{m}`"));
+        }
+        if let Some(e) = effort {
+            h.set_effort(&e)?;
+            *self.d.runtime_effort.lock().unwrap() = Some(e.clone());
+            parts.push(format!("effort to `{e}`"));
+        }
+        if let Some(md) = mode {
+            h.set_mode(&md).await?;
+            *self.d.runtime_mode.lock().unwrap() = md.clone();
+            parts.push(format!("mode to `{md}`"));
+        }
+        self.events.flash(self.d.state());
+        Ok(format!("Switched dispatcher {}.", parts.join(" and ")))
     }
 
     async fn handle(&mut self, ev: Ev) -> After {
