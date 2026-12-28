@@ -846,7 +846,10 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 #usage .uqrow.warn .ubar .urest { background: color-mix(in srgb, var(--on-warn-container) 20%, transparent); }
 #usage .uqrow.bad .ubar .urest { background: color-mix(in srgb, var(--on-error-container) 20%, transparent); }
 #usage .uqsub { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums; }
-#usage .uqrow.warn .uqsub, #usage .uqrow.bad .uqsub { color: inherit; opacity: .88; }
+#usage .uqdetail { font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums; margin-top: -6px; }
+#usage .uqerr { padding: 14px 20px; display: flex; flex-direction: column; gap: 4px; background: var(--error-container); color: var(--on-error-container); font-size: 13px; line-height: 18px; }
+#usage .uqerr b { font-weight: var(--w-emph); }
+#usage .uqrow.warn .uqsub, #usage .uqrow.bad .uqsub, #usage .uqrow.warn .uqdetail, #usage .uqrow.bad .uqdetail { color: inherit; opacity: .88; }
 #usage .upool-btn {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 12px 16px 12px 20px; border: 0; background: none; color: var(--text);
   text-align: left;

@@ -95,16 +95,32 @@ private fun EmptySeg(text: String) {
     }
 }
 
-/** Every harness with quota, session, or cost data, primary first. */
+/** Every harness with quota, session, or cost data, honoring configured server order. */
 private fun usageHarnesses(u: JSONObject?, today: JSONObject?, cost: JSONObject?): List<Pair<String, String>> {
-    val out = linkedMapOf<String, String>()
-    for (src in listOf(
+    val sources = listOfNotNull(
         u?.optJSONObject("by_harness"),
         today?.optJSONObject("by_harness"),
         cost?.optJSONObject("by_harness"),
         today?.optJSONObject("harnesses"),
-    )) {
-        if (src == null) continue
+    )
+    fun titleFor(k: String): String {
+        for (src in sources) {
+            val t = src.optJSONObject(k)?.str("title").orEmpty()
+            if (t.isNotEmpty()) return t
+        }
+        return k
+    }
+    fun present(k: String): Boolean = sources.any { it.has(k) }
+
+    val out = linkedMapOf<String, String>()
+    for (ord in listOf(u?.optJSONArray("order"), today?.optJSONArray("order"), cost?.optJSONArray("order"))) {
+        if (ord == null) continue
+        for (i in 0 until ord.length()) {
+            val k = ord.optString(i)
+            if (k.isNotEmpty() && present(k) && k !in out) out[k] = titleFor(k)
+        }
+    }
+    for (src in sources) {
         for (k in src.keys()) if (k !in out) out[k] = src.optJSONObject(k)?.str("title")?.ifEmpty { null } ?: k
     }
     val c = cost?.str("harness").orEmpty()
@@ -330,12 +346,15 @@ private fun QuotaSection(
 ) {
     val tk = LocalTokens.current
     val pools = remember(hUsage) { hUsage?.optJSONArray("pools").objects() }
+    val accounts = remember(hUsage) { hUsage?.optJSONArray("accounts").objects() }
+    val errMsg = hUsage?.str("error").orEmpty()
     val primaryPool = pools.firstOrNull { it.optBoolean("primary") } ?: pools.firstOrNull()
     val primaryLabel = primaryPool?.str("name").orEmpty()
     val primary = primaryPool?.optJSONArray("windows").objects()
     val extras = pools.filter { it !== primaryPool }
-    val totalItems = primary.size + extras.size
-    val expandedIndex = if (openPoolIdx >= 0) primary.size + openPoolIdx else -1
+    val errOffset = if (errMsg.isNotEmpty()) 1 else 0
+    val totalItems = errOffset + primary.size + extras.size + accounts.size
+    val expandedIndex = if (openPoolIdx >= 0) errOffset + primary.size + openPoolIdx else -1
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (primaryLabel.isNotEmpty()) {
@@ -352,18 +371,29 @@ private fun QuotaSection(
             if (totalItems == 0) {
                 EmptySeg(if (loaded) "No quota readings for this harness yet" else "Loading quota…")
             } else {
+                if (errMsg.isNotEmpty()) {
+                    SegmentedItem(0, totalItems, expandedIndex, containerColor = tk.errorContainer) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text("Usage hook failed", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = tk.onErrorContainer)
+                            Text(errMsg, style = MaterialTheme.typography.bodySmall, color = tk.onErrorContainer)
+                        }
+                    }
+                }
                 primary.forEachIndexed { idx, w ->
                     val bg = when (w.str("tone")) {
                         "bad" -> tk.errorContainer
                         "warn" -> tk.warnContainer
                         else -> tk.container
                     }
-                    SegmentedItem(idx, totalItems, expandedIndex, containerColor = bg) {
+                    SegmentedItem(errOffset + idx, totalItems, expandedIndex, containerColor = bg) {
                         QuotaCardBody(w, compact = idx > 0)
                     }
                 }
                 extras.forEachIndexed { pIdx, pool ->
-                    val segIdx = primary.size + pIdx
+                    val segIdx = errOffset + primary.size + pIdx
                     val isOpen = openPoolIdx == pIdx
                     val pWindows = pool.optJSONArray("windows").objects()
                     SegmentedItem(segIdx, totalItems, expandedIndex) {
@@ -395,6 +425,64 @@ private fun QuotaSection(
                             }
                             if (isOpen) {
                                 pWindows.forEachIndexed { wi, wv ->
+                                    HorizontalDivider(color = tk.outline.copy(alpha = if (wi == 0) 0.22f else 0.16f))
+                                    val subBg = when (wv.str("tone")) {
+                                        "bad" -> tk.errorContainer
+                                        "warn" -> tk.warnContainer
+                                        else -> Color.Transparent
+                                    }
+                                    Box(Modifier.fillMaxWidth().background(subBg)) {
+                                        QuotaCardBody(wv, compact = true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                accounts.forEachIndexed { aIdx, acct ->
+                    val toggleIdx = extras.size + aIdx
+                    val segIdx = errOffset + primary.size + toggleIdx
+                    val isOpen = openPoolIdx == toggleIdx
+                    val aWindows = acct.optJSONArray("windows").objects()
+                    val acctDetail = acct.str("detail")
+                    SegmentedItem(segIdx, totalItems, expandedIndex) {
+                        Column {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .clickable(enabled = aWindows.isNotEmpty()) { onTogglePool(toggleIdx) }
+                                    .padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        acct.str("name").ifEmpty { "Account" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = tk.text2,
+                                    )
+                                    if (!isOpen) {
+                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            for (wv in aWindows) {
+                                                val wlabel = wv.str("label").ifEmpty { wv.str("name") }.lowercase(Locale.US)
+                                                Text(
+                                                    "${pct(wv.optDouble("utilization", 0.0))} $wlabel",
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                                    color = toneTextColor(wv.str("tone"), tk.text3),
+                                                )
+                                            }
+                                            if (acctDetail.isNotEmpty()) {
+                                                Text(acctDetail, style = MaterialTheme.typography.labelMedium, color = tk.text3)
+                                            }
+                                        }
+                                    }
+                                }
+                                if (aWindows.isNotEmpty()) ExpandChevron(isOpen)
+                            }
+                            if (isOpen) {
+                                aWindows.forEachIndexed { wi, wv ->
                                     HorizontalDivider(color = tk.outline.copy(alpha = if (wi == 0) 0.22f else 0.16f))
                                     val subBg = when (wv.str("tone")) {
                                         "bad" -> tk.errorContainer
@@ -474,12 +562,19 @@ private fun QuotaCardBody(w: JSONObject, compact: Boolean) {
 
     val resets = w.optDouble("resets_at", 0.0)
     val remSec = resets - System.currentTimeMillis() / 1000.0
+    val detail = w.str("detail")
     val leftFoot = when {
         resets > 0.0 && remSec > 0.0 -> "Resets in ${fmtDur(remSec)}"
         resets > 0.0 || w.optBoolean("stale") -> "Window reset, awaiting update"
+        detail.isNotEmpty() -> detail
         else -> "No active window"
     }
-    val rightFoot = if (resets > 0.0 && remSec > 0.0) resetClock(resets) else ""
+    val rightFoot = when {
+        resets > 0.0 && remSec > 0.0 -> detail.ifEmpty { resetClock(resets) }
+        (resets > 0.0 || w.optBoolean("stale")) && detail.isNotEmpty() -> detail
+        else -> ""
+    }
+    val extraClock = if (resets > 0.0 && remSec > 0.0 && detail.isNotEmpty()) resetClock(resets) else ""
 
     Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -530,6 +625,9 @@ private fun QuotaCardBody(w: JSONObject, compact: Boolean) {
                 color = subFg, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (rightFoot.isNotEmpty()) Text(rightFoot, Modifier.padding(start = 8.dp),
                 style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = subFg)
+        }
+        if (extraClock.isNotEmpty()) {
+            Text(extraClock, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"), color = subFg)
         }
     }
 }

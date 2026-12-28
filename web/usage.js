@@ -55,7 +55,7 @@ function resetClock(t) {
   return `${d.toLocaleDateString([], { weekday: 'short' })} ${clock(t)}`;
 }
 
-// Primary quota window for the drawer ring: five_hour when present, else primary pool's first window.
+// Primary quota window for the drawer ring: five_hour when present, else primary pool's or first account's first window.
 export function primaryUsageWindow(u) {
   if (!u) return null;
   if (u.windows?.five_hour) return u.windows.five_hour;
@@ -63,7 +63,9 @@ export function primaryUsageWindow(u) {
   const p = pools.find((x) => x.primary) || pools[0];
   if (p?.windows?.length) return p.windows[0];
   const vals = Object.values(u.windows || {}).filter((w) => w && typeof w.utilization === 'number');
-  return vals.sort((a, b) => b.utilization - a.utilization)[0] || null;
+  if (vals.length) return vals.sort((a, b) => b.utilization - a.utilization)[0];
+  const acctWin = (u.accounts || []).flatMap((a) => a.windows || []).find((w) => w && typeof w.utilization === 'number');
+  return acctWin || null;
 }
 
 const sinceDayLabel = (ts) => (ts ? `Since ${resetClock(ts)}` : 'Since midnight');
@@ -112,7 +114,16 @@ try {
 
 function harnessMap() {
   const out = new Map();
-  for (const src of [S.usage?.by_harness, todayData?.by_harness, costData?.by_harness, todayData?.harnesses]) {
+  const sources = [S.usage?.by_harness, todayData?.by_harness, costData?.by_harness, todayData?.harnesses];
+  const titleFor = (k) => {
+    for (const src of sources) if (src?.[k]?.title) return src[k].title;
+    return k;
+  };
+  const present = (k) => sources.some((src) => src && Object.prototype.hasOwnProperty.call(src, k));
+  for (const ord of [S.usage?.order, todayData?.order, costData?.order]) {
+    for (const k of ord || []) if (present(k) && !out.has(k)) out.set(k, titleFor(k));
+  }
+  for (const src of sources) {
     for (const [k, v] of Object.entries(src || {})) if (!out.has(k)) out.set(k, v.title || k);
   }
   if (costData?.harness && costData.all?.messages && !out.has(costData.harness)) out.set(costData.harness, costData.harness);
@@ -143,7 +154,7 @@ async function fetchCached(key, url, force, accept) {
   if (r) accept(r);
 }
 
-const loadUsage = (f = false) => fetchCached('usage', 'api/usage', f, (r) => { if (r.type === 'usage') setUsage(r); });
+const loadUsage = (f = false) => fetchCached('usage', f ? 'api/usage?refresh=1' : 'api/usage', f, (r) => { if (r.type === 'usage') setUsage(r); });
 const loadToday = (f = false) => fetchCached('today', 'api/usage/today', f, (r) => {
   if (r.type !== 'usage_today') return;
   todayData = r;
@@ -294,9 +305,18 @@ function quotaRowEl(w, compact, insideSeg) {
 
   const resets = Number(w.resets_at || 0);
   const rem = resets - Date.now() / 1000;
-  const sub = resets > 0 && rem > 0
-    ? h('div', 'uqsub', el('span', null, `Resets in ${fmtDur(rem)}`), el('span', null, resetClock(resets)))
-    : h('div', 'uqsub', el('span', null, resets > 0 || w.stale ? 'Window reset, awaiting update' : 'No active window'), el('span'));
+  const detail = typeof w.detail === 'string' ? w.detail.trim() : '';
+  let sub;
+  if (resets > 0 && rem > 0) {
+    sub = h('div', 'uqsub', el('span', null, `Resets in ${fmtDur(rem)}`), el('span', null, detail || resetClock(resets)));
+  } else if (resets > 0 || w.stale) {
+    sub = h('div', 'uqsub', el('span', null, 'Window reset, awaiting update'), el('span', null, detail));
+  } else if (detail) {
+    sub = h('div', 'uqsub', el('span', null, detail), el('span'));
+  } else {
+    sub = h('div', 'uqsub', el('span', null, 'No active window'), el('span'));
+  }
+  const extraDetail = resets > 0 && rem > 0 && detail ? el('div', 'uqdetail', resetClock(resets)) : null;
 
   const pTone = w.projection?.tone && w.projection.tone !== 'ok' ? ` ${w.projection.tone}` : '';
   return h(
@@ -306,6 +326,7 @@ function quotaRowEl(w, compact, insideSeg) {
     h('div', 'uqpct', el('strong', null, fmtPct(used)), el('span', null, 'used')),
     bar,
     sub,
+    extraDetail,
   );
 }
 
@@ -314,12 +335,17 @@ function renderQuota(hkey) {
   const by = usage?.by_harness || (usage?.windows ? { [usage.harness || '']: usage } : {});
   const info = by[hkey];
   const pools = info?.pools || [];
+  const accounts = Array.isArray(info?.accounts) ? info.accounts : [];
+  const errMsg = typeof info?.error === 'string' ? info.error.trim() : '';
   const primaryPool = pools.find((p) => p.primary) || pools[0];
   const primary = primaryPool?.windows || [];
   const extras = pools.filter((p) => p !== primaryPool);
 
   const grp = el('div', 'ugrp');
-  if (!primary.length) {
+  if (errMsg) {
+    grp.append(h('div', 'useg uqerr', el('b', null, 'Usage hook failed'), el('span', null, errMsg)));
+  }
+  if (!primary.length && !accounts.length && !errMsg) {
     grp.append(h('div', 'useg uempty', el('span', null, usage ? 'No quota readings for this harness yet' : 'Loading quota…')));
   } else {
     primary.forEach((w, idx) => grp.append(quotaRowEl(w, idx > 0, true)));
@@ -336,6 +362,24 @@ function renderQuota(hkey) {
         bodyCls: 'upool-body',
         head: [tx],
         buildBody: (body) => body.replaceChildren(...pool.windows.map((w) => quotaRowEl(w, true, false))),
+      }));
+    }
+    for (const acct of accounts) {
+      const awins = Array.isArray(acct.windows) ? acct.windows : [];
+      const summaries = awins.map((w) => {
+        const wt = w.tone && w.tone !== 'ok' ? w.tone : null;
+        return el('span', wt, `${fmtPct(w.utilization)} ${(w.label || w.name || '').toLowerCase()}`);
+      });
+      if (acct.detail) summaries.push(el('span', null, acct.detail));
+      const tx = h('span', 'uptx', el('b', null, acct.name || 'Account'), h('span', 'upsums', ...summaries));
+      grp.append(toggleSeg({
+        key: `${hkey}:acct:${acct.name}`,
+        openSet: ui.openPools,
+        btnCls: 'upool-btn',
+        bodyCls: 'upool-body',
+        head: [tx],
+        expandable: awins.length > 0,
+        buildBody: (body) => body.replaceChildren(...awins.map((w) => quotaRowEl(w, true, false))),
       }));
     }
   }

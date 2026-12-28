@@ -22,10 +22,26 @@ fun pct(u: Double): String {
     return "$s%"
 }
 
-/** Usage windows to display, in order: all provider-labeled buckets for Antigravity, or the standard pair plus any labeled window. */
+/** Usage windows to display, in order: pool order when present, else all labeled windows. */
 fun usageWindows(u: JSONObject?): List<Triple<String, String, JSONObject>> {
-    val win = u?.optJSONObject("windows") ?: return emptyList()
-    if (u.optString("source") == "agy") {
+    if (u == null) return emptyList()
+    val pools = u.optJSONArray("pools")
+    if (pools != null && pools.length() > 0) {
+        val out = mutableListOf<Triple<String, String, JSONObject>>()
+        for (i in 0 until pools.length()) {
+            val p = pools.optJSONObject(i) ?: continue
+            val wins = p.optJSONArray("windows") ?: continue
+            for (j in 0 until wins.length()) {
+                val w = wins.optJSONObject(j) ?: continue
+                val k = w.optString("key").ifEmpty { "w_${i}_$j" }
+                val label = w.optString("label").ifEmpty { WINDOW_NAMES[k] ?: k }
+                out += Triple(k, label, w)
+            }
+        }
+        if (out.isNotEmpty()) return out
+    }
+    val win = u.optJSONObject("windows") ?: return emptyList()
+    if (u.optString("source") == "agy" || u.optString("source") == "command") {
         val out = mutableListOf<Triple<String, String, JSONObject>>()
         for (k in win.keys()) {
             val w = win.optJSONObject(k) ?: continue
@@ -146,13 +162,23 @@ fun primaryUsageWindow(u: JSONObject?): JSONObject? {
         }
         chosen?.optJSONArray("windows")?.optJSONObject(0)?.let { return it }
     }
-    val win = u.optJSONObject("windows") ?: return null
-    var best: JSONObject? = null
-    for (k in win.keys()) {
-        val w = win.optJSONObject(k) ?: continue
-        if (best == null || w.optDouble("utilization", 0.0) > best.optDouble("utilization", 0.0)) best = w
+    val win = u.optJSONObject("windows")
+    if (win != null) {
+        var best: JSONObject? = null
+        for (k in win.keys()) {
+            val w = win.optJSONObject(k) ?: continue
+            if (best == null || w.optDouble("utilization", 0.0) > best.optDouble("utilization", 0.0)) best = w
+        }
+        if (best != null) return best
     }
-    return best
+    val accounts = u.optJSONArray("accounts")
+    if (accounts != null) {
+        for (i in 0 until accounts.length()) {
+            val a = accounts.optJSONObject(i) ?: continue
+            a.optJSONArray("windows")?.optJSONObject(0)?.let { return it }
+        }
+    }
+    return null
 }
 
 /** "Since HH:MM" today, "Since EEE HH:MM" earlier, or "Since midnight" when unset. */

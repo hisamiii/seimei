@@ -1077,7 +1077,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     fun refreshCost(force: Boolean = false) = throttledCost(force = force) {
         coroutineScope {
-            val uJob = async { runCatching { api.get("api/usage") }.getOrNull() }
+            val uJob = async { runCatching { api.get(if (force) "api/usage?refresh=1" else "api/usage") }.getOrNull() }
             val cJob = async { runCatching { api.get("api/cost") }.getOrNull() }
             val tJob = async { runCatching { api.get("api/usage/today") }.getOrNull() }
             uJob.await()?.let { if (it.optString("type") == "usage") usage = it }

@@ -72,4 +72,33 @@ class NumbersTest {
         )
         assertEquals("seven_day", primaryUsageWindow(monthlyOnly)?.optString("key"))
     }
+
+    @Test fun usageWindowsPreservesGenericPoolOrderAndAccountsFallback() {
+        val custom = org.json.JSONObject()
+            .put("source", "command")
+            .put(
+                "pools",
+                org.json.JSONArray().put(
+                    org.json.JSONObject().put("primary", true).put(
+                        "windows",
+                        org.json.JSONArray()
+                            .put(org.json.JSONObject().put("key", "monthly").put("label", "Monthly Budget").put("utilization", 0.4))
+                            .put(org.json.JSONObject().put("key", "daily").put("label", "Daily").put("utilization", 0.1))
+                            .put(org.json.JSONObject().put("key", "weekly").put("label", "Weekly").put("utilization", 0.25)),
+                    ),
+                ),
+            )
+        assertEquals(listOf("Monthly Budget", "Daily", "Weekly"), usageWindows(custom).map { it.second })
+
+        val acctOnly = org.json.JSONObject().put(
+            "accounts",
+            org.json.JSONArray().put(
+                org.json.JSONObject().put("name", "work").put(
+                    "windows",
+                    org.json.JSONArray().put(org.json.JSONObject().put("key", "budget").put("utilization", 0.62)),
+                ),
+            ),
+        )
+        assertEquals("budget", primaryUsageWindow(acctOnly)?.optString("key"))
+    }
 }
