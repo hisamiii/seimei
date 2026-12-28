@@ -45,6 +45,7 @@ async fn asking(app: &seimei_server::App, name: &str, work: &Path) -> Arc<Worker
         mode: None,
         harness: None,
         worktree: None,
+        base_ref: None,
         quiet: false,
         ephemeral: false,
         timeout_mins: None,

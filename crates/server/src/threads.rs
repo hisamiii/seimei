@@ -190,6 +190,7 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
         harness: rec.harness,
         account: None,
         worktree: None,
+        base_ref: None,
         quiet: false,
         ephemeral: false,
         timeout_mins: None,

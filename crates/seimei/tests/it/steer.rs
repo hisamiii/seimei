@@ -43,6 +43,7 @@ async fn run(state: PathBuf, work: PathBuf) {
         mode: None,
         harness: None,
         worktree: None,
+        base_ref: None,
         quiet: false,
         ephemeral: false,
         timeout_mins: None,

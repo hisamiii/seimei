@@ -32,14 +32,27 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Makes a worktree at `path` for the checkout that holds `cwd`: on `branch`, from the checkout's HEAD when the branch is new.
+/// Makes a worktree at `path` for the checkout that holds `cwd`: on `branch`, from `base_ref` (or HEAD) when the branch is new.
 /// Returns it, and the folder in it that stands for `cwd` (the same subfolder).
-pub async fn add(cwd: &Path, branch: &str, path: &Path) -> Result<(Worktree, PathBuf), String> {
+pub async fn add(cwd: &Path, branch: &str, base_ref: Option<&str>, path: &Path) -> Result<(Worktree, PathBuf), String> {
     let none = |_| format!("worktree needs a git checkout, and {} is in none", cwd.display());
     let top = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"]).await.map_err(none)?);
     if git(&top, &["check-ref-format", "--branch", branch]).await.is_err() || branch.starts_with('-') {
         return Err(format!("worktree: \"{branch}\" is not a branch name git takes"));
     }
+    let base = match base_ref.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => {
+            if b.starts_with('-') {
+                return Err(format!("worktree: invalid base_ref \"{b}\""));
+            }
+            let verify = format!("{b}^{{commit}}");
+            git(&top, &["rev-parse", "--verify", "--quiet", &verify])
+                .await
+                .map_err(|_| format!("worktree: base_ref \"{b}\" does not exist in {}", top.display()))?;
+            Some(b)
+        }
+        None => None,
+    };
     if path.exists() {
         return Err(format!("worktree: {} is there already", path.display()));
     }
@@ -50,8 +63,11 @@ pub async fn add(cwd: &Path, branch: &str, path: &Path) -> Result<(Worktree, Pat
     let p = p.as_str();
     // An existing branch is checked out as it is: never reset, so its commits stay.
     let known = git(&top, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await.is_ok();
-    let args =
-        if known { vec!["worktree", "add", p, branch] } else { vec!["worktree", "add", "-b", branch, p, "HEAD"] };
+    let args = if known {
+        vec!["worktree", "add", p, branch]
+    } else {
+        vec!["worktree", "add", "-b", branch, p, base.unwrap_or("HEAD")]
+    };
     git(&top, &args).await.map_err(|e| format!("git worktree add: {e}"))?;
     let inner = path.join(cwd.strip_prefix(&top).unwrap_or(Path::new("")));
     let wt = Worktree { path: p.into(), repo: top.display().to_string(), branch: branch.into(), removed: false };
@@ -76,4 +92,63 @@ pub async fn remove(wt: &Worktree, force: bool) -> Result<(), String> {
     }
     args.push(&wt.path);
     git(repo, &args).await.map(|_| ()).map_err(|e| format!("git worktree remove: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn init_repo(dir: &Path) -> (String, String) {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-b", "main"]).await.unwrap();
+        git(dir, &["config", "user.email", "test@example.com"]).await.unwrap();
+        git(dir, &["config", "user.name", "Test"]).await.unwrap();
+        std::fs::write(dir.join("a.txt"), "first\n").unwrap();
+        git(dir, &["add", "a.txt"]).await.unwrap();
+        git(dir, &["commit", "-m", "first"]).await.unwrap();
+        let first = git(dir, &["rev-parse", "HEAD"]).await.unwrap();
+        // Simulate a remote-tracking ref pointing to the first commit while HEAD advances.
+        git(dir, &["update-ref", "refs/remotes/origin/main", &first]).await.unwrap();
+        std::fs::write(dir.join("b.txt"), "second\n").unwrap();
+        git(dir, &["add", "b.txt"]).await.unwrap();
+        git(dir, &["commit", "-m", "second"]).await.unwrap();
+        let second = git(dir, &["rev-parse", "HEAD"]).await.unwrap();
+        (first, second)
+    }
+
+    #[tokio::test]
+    async fn add_with_base_ref_branches_from_target_ref_and_validates() {
+        let base = std::env::temp_dir().join(format!("seimei-wt-base-{}", crate::util::uuid4()));
+        let repo = base.join("repo");
+        let (first, second) = init_repo(&repo).await;
+        assert_ne!(first, second);
+
+        // With base_ref="origin/main", the new worktree branch starts at the first commit, not HEAD.
+        let wt_from_ref = base.join("wt-ref");
+        let (wt, inner) = add(&repo, "feat/from-base", Some("origin/main"), &wt_from_ref).await.unwrap();
+        assert_eq!(inner, wt_from_ref);
+        assert_eq!(git(&wt_from_ref, &["rev-parse", "HEAD"]).await.unwrap(), first);
+        assert!(!wt_from_ref.join("b.txt").exists());
+        remove(&wt, true).await.unwrap();
+
+        // Without base_ref, the new worktree branch defaults to HEAD (second commit).
+        let wt_head = base.join("wt-head");
+        let (wt2, _) = add(&repo, "feat/from-head", None, &wt_head).await.unwrap();
+        assert_eq!(git(&wt_head, &["rev-parse", "HEAD"]).await.unwrap(), second);
+        remove(&wt2, true).await.unwrap();
+
+        // Nonexistent base_ref fails loudly without creating the worktree directory.
+        let wt_missing = base.join("wt-missing");
+        let err = add(&repo, "feat/missing", Some("origin/does-not-exist"), &wt_missing).await.unwrap_err();
+        assert!(err.contains("base_ref") && err.contains("does not exist"), "{err}");
+        assert!(!wt_missing.exists());
+
+        // Leading-dash base_ref is rejected before invoking git.
+        let wt_dash = base.join("wt-dash");
+        let err = add(&repo, "feat/dash", Some("--detach"), &wt_dash).await.unwrap_err();
+        assert!(err.contains("invalid base_ref"), "{err}");
+        assert!(!wt_dash.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

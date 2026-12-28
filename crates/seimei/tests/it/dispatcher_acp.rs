@@ -461,6 +461,7 @@ async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf
         mode: None,
         harness: Some("acp:mux".into()),
         worktree: None,
+        base_ref: None,
         quiet: false,
         ephemeral: false,
         timeout_mins: None,

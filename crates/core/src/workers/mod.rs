@@ -2940,6 +2940,8 @@ pub struct Summon {
     pub account: Option<String>,
     /// A branch: it works in a git worktree of its own on it, made from cwd's checkout.
     pub worktree: Option<String>,
+    /// Optional git ref to branch from when creating a new worktree branch instead of HEAD.
+    pub base_ref: Option<String>,
     /// When true, its events do not wake the dispatcher.
     pub quiet: bool,
     /// When true, no board item is filed for it and it never triggers board drift.
@@ -3944,6 +3946,7 @@ impl Pool {
             harness: rec.harness.clone(),
             account: rec.account.clone(),
             worktree: None,
+            base_ref: None,
             quiet: rec.quiet,
             ephemeral: rec.ephemeral && link.is_none(),
             timeout_mins: rec.timeout_mins,
@@ -4167,15 +4170,21 @@ impl Pool {
         };
         let id = hex(&random_bytes(4));
         let created_new_wt = existing_wt.is_none();
+        let base_ref = s.base_ref.as_deref().map(str::trim).filter(|b| !b.is_empty());
         let (cwd, tree) = match existing_wt {
             Some(wt) => (path.display().to_string(), Some(wt)),
             None => match s.worktree.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
                 Some(branch) => {
                     let at = self.state.join("worktrees").join(format!("{id}-{name}"));
-                    let (wt, inner) = worktree::add(&path, branch, &at).await?;
+                    let (wt, inner) = worktree::add(&path, branch, base_ref, &at).await?;
                     (inner.display().to_string(), Some(wt))
                 }
-                None => (path.display().to_string(), None),
+                None => {
+                    if base_ref.is_some() {
+                        return Err("base_ref requires worktree".into());
+                    }
+                    (path.display().to_string(), None)
+                }
             },
         };
         let mut tools: Vec<String> = vec![];
@@ -5565,6 +5574,7 @@ mod tests {
                 harness: None,
                 account: None,
                 worktree: None,
+                base_ref: None,
                 quiet: false,
                 ephemeral: true,
                 timeout_mins: None,
@@ -5927,6 +5937,7 @@ mod tests {
                 harness: Some("acp:mock".into()),
                 account: Some(" acct3 ".into()),
                 worktree: None,
+                base_ref: None,
                 quiet: false,
                 ephemeral: false,
                 timeout_mins: None,
@@ -5967,6 +5978,7 @@ mod tests {
                 harness: Some("acp:mock".into()),
                 account: Some("  ".into()),
                 worktree: None,
+                base_ref: None,
                 quiet: false,
                 ephemeral: true,
                 timeout_mins: None,
@@ -6052,6 +6064,7 @@ mod tests {
             harness: Some("acp:broken".into()),
             account: None,
             worktree: Some("feat-retry".into()),
+            base_ref: None,
             quiet: false,
             ephemeral: true,
             timeout_mins: None,
@@ -6075,5 +6088,58 @@ mod tests {
         assert!(!err.contains("already used by worktree"), "branch lock leaked: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn summon_rejects_base_ref_without_worktree() {
+        let base = std::env::temp_dir().join(format!("seimei-wt-baseref-{}", uuid4()));
+        let (state, work) = (base.join("state"), base.join("work"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &state, &[]));
+        let parts = Parts {
+            events: events.clone(),
+            board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
+            usage: Arc::new(Usage::new(&state, Some(events.clone()))),
+            approvals,
+            audit: Arc::new(Audit::new(&state)),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = Pool::new(&state, "default", "test", parts).unwrap();
+        let err = pool
+            .summon(Summon {
+                name: "nobase".into(),
+                task: "test".into(),
+                cwd: work.display().to_string(),
+                model: "opus".into(),
+                effort: Some("low".into()),
+                context: "256k".into(),
+                subagents: String::new(),
+                project: None,
+                link: None,
+                tools: vec![],
+                mode: None,
+                harness: None,
+                account: None,
+                worktree: None,
+                base_ref: Some("origin/main".into()),
+                quiet: false,
+                ephemeral: true,
+                timeout_mins: None,
+                handoff_from: None,
+                role: None,
+                can_message: vec![],
+                max_peer_turns: None,
+                channels: vec![],
+                max_channel_messages: None,
+            })
+            .await
+            .err()
+            .expect("base_ref without worktree must fail");
+        assert!(err.contains("base_ref requires worktree"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

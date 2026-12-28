@@ -99,7 +99,11 @@
      },
      "worktree": {
       "type": "string",
-      "description": "a branch name, like feat/foo: it works in a git worktree of its own on that branch (made from the HEAD of cwd's checkout when new), so it never shares a checkout. For code changes while another writer works in the same repo."
+      "description": "a branch name, like feat/foo: it works in a git worktree of its own on that branch (made from base_ref or the HEAD of cwd's checkout when new), so it never shares a checkout. For code changes while another writer works in the same repo."
+     },
+     "base_ref": {
+      "type": "string",
+      "description": "with worktree: optional git ref (e.g. origin/main, a tag, or a commit) to branch from when creating a new worktree branch instead of HEAD; fails if the ref does not exist"
      },
      "quiet": {
       "type": "boolean",

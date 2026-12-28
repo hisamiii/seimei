@@ -89,6 +89,7 @@ async fn codex_shikigami() {
         harness: Some("acp:codex".into()),
         account: None,
         worktree: None,
+        base_ref: None,
         quiet: false,
         ephemeral: false,
         timeout_mins: None,

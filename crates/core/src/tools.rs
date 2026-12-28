@@ -1073,6 +1073,7 @@ impl Tools {
             harness: opt("harness"),
             account: opt("account"),
             worktree: opt("worktree"),
+            base_ref: opt("base_ref"),
             quiet: flag(&a["quiet"]),
             ephemeral: flag(&a["ephemeral"]),
             timeout_mins,
@@ -1128,7 +1129,8 @@ impl Tools {
             said += &format!(" Channels: {} (max {cap} msgs).", chs.join(", "));
         }
         if let Some(t) = &r.worktree {
-            said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);
+            let from_ref = opt("base_ref").map(|b| format!(" (base {b})")).unwrap_or_default();
+            said += &format!(" It works in its own worktree on branch {}{from_ref}, made from {}.", t.branch, t.repo);
         }
         if let Some((t, _)) = self.pool.current(&w.id) {
             said += &format!(" On the board as {t}.");
