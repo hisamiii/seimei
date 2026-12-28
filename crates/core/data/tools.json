@@ -199,7 +199,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Read a shikigami's recent messages and tool calls, each message cut at 1500 characters. full: true gives its last message whole instead (up to 12000 characters), like a long report.",
+   "description": "Read a shikigami's recent messages and tool calls, each message cut at 1500 characters. full: true gives its last message untruncated up to 131072 characters (128 KiB), with optional offset or tail_chars for paging longer reports.",
    "inputSchema": {
     "properties": {
      "worker": {
@@ -213,7 +213,17 @@
      "full": {
       "type": "boolean",
       "default": false,
-      "description": "only its last message, whole"
+      "description": "only its last message, whole (up to 131072 chars)"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "with full: character offset into the last message (default 0)"
+     },
+     "tail_chars": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "with full: return only the last N characters of the last message (capped at 131072)"
      }
     },
     "required": [

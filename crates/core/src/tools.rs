@@ -36,8 +36,8 @@ pub(crate) static SERVER: LazyLock<Value> =
 pub(crate) const MAX_RUNNING: usize = 5;
 /// A peek's text, at most: it lands in the dispatcher's context and stays there until a compaction.
 const PEEK_MAX: usize = 4000;
-/// A full peek's last message, at most: a whole report, still bounded.
-pub const PEEK_FULL_MAX: usize = 12_000;
+/// A full peek's last message, at most: 128 KiB of characters so long reports fit in one call.
+pub const PEEK_FULL_MAX: usize = 128 * 1024;
 /// Soft warning threshold for `summon` task briefs; longer briefs raise resume rate and turn count.
 const BRIEF_SOFT_MAX: usize = 4_500;
 /// Context size above which switching a worker to a new board task emits a freshness rotation notice.
@@ -499,11 +499,46 @@ pub fn capped(head: &str, lines: &[String], full: &str) -> String {
 
 /// head, then a shikigami's last message whole up to PEEK_FULL_MAX, saying where the rest is when it is longer.
 pub fn whole(head: &str, last: Option<&str>, full: &str) -> String {
+    whole_window(head, last, full, None, None)
+}
+
+/// head, then a slice of a shikigami's last message up to PEEK_FULL_MAX, supporting optional `offset` or `tail_chars`.
+pub fn whole_window(
+    head: &str,
+    last: Option<&str>,
+    full: &str,
+    offset: Option<usize>,
+    tail_chars: Option<usize>,
+) -> String {
     let Some(last) = last else { return format!("{head}\nIt has sent no message yet.") };
-    let n = last.chars().count();
-    let mut out = format!("{head}\nIts last message, in full:\n{}", chars(last, PEEK_FULL_MAX));
-    if n > PEEK_FULL_MAX {
-        out += &format!("\n[... {} more characters left out; all of it is in {full}]", n - PEEK_FULL_MAX);
+    let total = last.chars().count();
+    if let Some(tail) = tail_chars.filter(|&n| n > 0) {
+        let take = tail.min(PEEK_FULL_MAX);
+        let start = total.saturating_sub(take);
+        let slice: String = last.chars().skip(start).collect();
+        if start == 0 {
+            return format!("{head}\nIts last message, in full:\n{slice}");
+        }
+        return format!(
+            "{head}\nIts last message (tail {take} of {total} chars):\n\
+             [... {start} earlier characters omitted; pass offset=0 or read {full}]\n{slice}"
+        );
+    }
+    let start = offset.unwrap_or(0);
+    if start > 0 && start >= total {
+        return format!(
+            "{head}\nIts last message has {total} characters (offset {start} is past the end; all of it is in {full})."
+        );
+    }
+    let end = start.saturating_add(PEEK_FULL_MAX).min(total);
+    let slice: String = last.chars().skip(start).take(end - start).collect();
+    let mut out = if start == 0 {
+        format!("{head}\nIts last message, in full:\n{slice}")
+    } else {
+        format!("{head}\nIts last message (chars {start}..{end} of {total}):\n{slice}")
+    };
+    if end < total {
+        out += &format!("\n[... {} more characters left out; pass offset={end} or read {full}]", total - end);
     }
     out
 }
@@ -1198,6 +1233,13 @@ impl Tools {
             "peek" => {
                 let key = s("worker");
                 let count = a["count"].as_i64().or_else(|| s("count").parse().ok()).unwrap_or(30).max(0) as usize;
+                let parse_usize = |k: &str| {
+                    a.get(k)
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse::<u64>().ok())))
+                        .map(|n| n as usize)
+                };
+                let offset = parse_usize("offset");
+                let tail_chars = parse_usize("tail_chars").filter(|&n| n > 0);
                 let Some(w) = self.pool.find(&key) else {
                     let Some(log_path) = safe_worker_log(self.pool.state(), &key) else {
                         return text("No such shikigami.", true);
@@ -1206,7 +1248,7 @@ impl Tools {
                     let head = format!("{} (from local log).", key.trim());
                     if flag(&a["full"]) {
                         let last = peek_log_last_assistant(&log_path);
-                        return text(&whole(&head, last.as_deref(), &full), false);
+                        return text(&whole_window(&head, last.as_deref(), &full, offset, tail_chars), false);
                     }
                     let lines = peek_log_recent(&log_path, count);
                     return text(&capped(&head, &lines, &full), false);
@@ -1239,7 +1281,7 @@ impl Tools {
                             .or(fallback)
                             .or_else(|| (!r.result.trim().is_empty()).then_some(r.result)),
                     };
-                    return text(&whole(&head, last.as_deref(), &full), false);
+                    return text(&whole_window(&head, last.as_deref(), &full, offset, tail_chars), false);
                 }
                 let mut lines: Vec<String> = w.log.before(None, count).iter().filter_map(|ev| format_peek_event(ev)).collect();
                 if lines.is_empty() && count > 0 && log_path.is_file() {
@@ -2160,5 +2202,25 @@ mod tests {
         assert_eq!(props["channels"]["type"], "array");
         assert_eq!(props["max_channel_messages"]["minimum"], 1);
         assert_eq!(props["max_channel_messages"]["maximum"], crate::workers::HARD_MAX_CHANNEL_MESSAGES);
+    }
+
+    #[test]
+    fn whole_window_supports_128k_untruncated_offset_and_tail() {
+        // A 30k-char forensic report fits untruncated in one peek(full=true) call.
+        let report_30k = format!("HEADER\n{}\nFOOTER", "x".repeat(30_000));
+        let got = whole("w1 is done.", Some(&report_30k), "its log: w1.jsonl");
+        assert!(got.contains("HEADER\n") && got.ends_with("\nFOOTER"), "30k report must not be truncated");
+        assert!(!got.contains("more characters left out"), "{got}");
+
+        // Reports larger than PEEK_FULL_MAX paginate cleanly via offset and tail_chars.
+        let huge = format!("{}END_MARKER", "a".repeat(PEEK_FULL_MAX + 50));
+        let page1 = whole_window("w1", Some(&huge), "w1.jsonl", None, None);
+        assert!(page1.contains(&format!("60 more characters left out; pass offset={PEEK_FULL_MAX}")), "{page1}");
+        let page2 = whole_window("w1", Some(&huge), "w1.jsonl", Some(PEEK_FULL_MAX), None);
+        assert!(page2.contains("END_MARKER") && !page2.contains("more characters left out"), "{page2}");
+        let tail = whole_window("w1", Some(&huge), "w1.jsonl", None, Some(25));
+        assert!(tail.contains("tail 25 of") && tail.ends_with("END_MARKER"), "{tail}");
+        let past = whole_window("w1", Some(&huge), "w1.jsonl", Some(PEEK_FULL_MAX + 500), None);
+        assert!(past.contains("past the end"), "{past}");
     }
 }

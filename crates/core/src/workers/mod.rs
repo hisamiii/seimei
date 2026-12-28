@@ -1870,8 +1870,29 @@ fn rotated_name(name: &str) -> String {
     slug(&format!("{}{suffix}", head.trim_end_matches('-')))
 }
 
-/// Formats a worker's `done`/`failed` wakeup with up to 1500 chars of its report plus compact edited file paths.
-fn format_end_wakeup(verb: &str, text: &str, log_path: &Path) -> String {
+/// Writes `<workers_dir>/<id>.report.md` when a worker's final message exceeds `END_WAKEUP_CHARS`.
+/// Clears any stale report file when the new message fits inline.
+pub fn write_long_report(workers_dir: &Path, id: &str, text: &str) -> Option<PathBuf> {
+    let path = workers_dir.join(format!("{id}.report.md"));
+    if text.trim().chars().count() <= END_WAKEUP_CHARS {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    if let Err(e) = std::fs::create_dir_all(workers_dir) {
+        eprintln!("seimei: creating {}: {e}", workers_dir.display());
+        return None;
+    }
+    match crate::util::write_file(&path, text.as_bytes()) {
+        Ok(()) => Some(path),
+        Err(e) => {
+            eprintln!("seimei: writing {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Formats a worker's `done`/`failed` wakeup with up to 1500 chars of its report, edited file paths, and optional full-report path.
+fn format_end_wakeup(verb: &str, text: &str, log_path: &Path, report_path: Option<&Path>) -> String {
     let summary = chars(text.trim(), END_WAKEUP_CHARS);
     let mut out = format!("{verb}: {summary}");
     let (files, overflow) = crate::tools::edited_files_from_log(log_path, END_WAKEUP_FILES);
@@ -1881,6 +1902,9 @@ fn format_end_wakeup(verb: &str, text: &str, log_path: &Path) -> String {
             line.push_str(&format!(" (+{overflow} more)"));
         }
         out.push_str(&format!("\nedited files: {line}"));
+    }
+    if let Some(rp) = report_path {
+        out.push_str(&format!("\nfull report: {}", rp.display()));
     }
     out
 }
@@ -3746,11 +3770,20 @@ impl Pool {
             return;
         }
         let name = w.name();
-        let _ = self.events
-            .add(json!({"type": "worker", "worker": w.id, "name": name, "event": event, "text": chars(text, 4000)}));
+        let report_path =
+            matches!(event, "done" | "failed").then(|| write_long_report(&self.dir, &w.id, text)).flatten();
+        let mut card_text = chars(text, 4000);
+        if let Some(rp) = &report_path
+            && text.chars().count() > 4000
+        {
+            card_text.push_str(&format!("\n\n[full report: {}]", rp.display()));
+        }
+        let _ = self
+            .events
+            .add(json!({"type": "worker", "worker": w.id, "name": name, "event": event, "text": card_text}));
         let line = match event {
-            "done" => format_end_wakeup("finished", text, w.log.path()),
-            "failed" => format_end_wakeup("failed", text, w.log.path()),
+            "done" => format_end_wakeup("finished", text, w.log.path(), report_path.as_deref()),
+            "failed" => format_end_wakeup("failed", text, w.log.path(), report_path.as_deref()),
             "asking" => format!("asks: {}", chars(text, 1000)),
             "stopped" => "was stopped".into(),
             _ => "was interrupted by a restart".into(),
@@ -5164,11 +5197,22 @@ mod tests {
         ];
         std::fs::write(&log, lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
         let body = format!("summary line\nsecond line\n{}", "a".repeat(2000));
-        let got = format_end_wakeup("finished", &body, &log);
+        let got = format_end_wakeup("finished", &body, &log, None);
         assert!(got.starts_with("finished: summary line\nsecond line\n"), "{got}");
         assert!(got.contains("\nedited files: crates/core/src/cost.rs, crates/core/src/recall.rs"), "{got}");
         let report_part = got.split("\nedited files:").next().unwrap().strip_prefix("finished: ").unwrap();
         assert_eq!(report_part.chars().count(), END_WAKEUP_CHARS);
+
+        // Long reports write <state>/workers/<id>.report.md and include its exact path in the finish notice.
+        let rp = write_long_report(&dir, "w1", &body).expect("report file written");
+        assert_eq!(rp, dir.join("w1.report.md"));
+        assert_eq!(std::fs::read_to_string(&rp).unwrap(), body);
+        let with_path = format_end_wakeup("finished", &body, &log, Some(&rp));
+        assert!(with_path.ends_with(&format!("\nfull report: {}", rp.display())), "{with_path}");
+
+        // A subsequent short finish writes no report file and removes the stale one.
+        assert_eq!(write_long_report(&dir, "w1", "short ok"), None);
+        assert!(!rp.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
