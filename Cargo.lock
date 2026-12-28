@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "seimei"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "futures-util",
@@ -1939,7 +1939,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1970,7 +1970,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-plugin-browser"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "regex",
  "seimei-core",
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-plugin-desktop"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "image",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-plugin-music"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "seimei-core",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-plugin-peers"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "http",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-plugin-queue"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "regex",
@@ -2031,7 +2031,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-plugin-watch"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "seimei-core",
  "serde_json",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-proto"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agent-client-protocol-schema",
  "libc",
@@ -2053,7 +2053,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-server"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "flate2",

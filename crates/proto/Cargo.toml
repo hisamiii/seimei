@@ -1,6 +1,6 @@
 [package]
 name = "seimei-proto"
-version = "0.3.1"
+version = "0.3.2"
 description = "Clients for Claude Code's stream-json control protocol, ACP agents and codex app-server, and the peer socket"
 edition.workspace = true
 license.workspace = true
