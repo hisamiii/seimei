@@ -388,6 +388,56 @@ class ChatTest {
         assertEquals("e7", a[0].goto)
     }
 
+    @Test fun dayKeysStayUniqueOnBackwardClockJump() {
+        val c = Chat(utc)
+        val day2 = 1_800_000_000.0 + 86_400
+        val day1 = 1_800_000_000.0
+        c.add(ev("user", day2, "text" to "before reboot"))
+        c.add(ev("user", day1, "text" to "pre-ntp clock"))
+        c.add(ev("user", day2 + 60, "text" to "after ntp sync"))
+        val days = c.items.filterIsInstance<Item.Day>()
+        assertEquals(3, days.size)
+        assertEquals(3, days.map { it.key }.toSet().size)
+    }
+
+    @Test fun liveInsertIndexHoistsAboveNewerUserAndPending() {
+        val c = Chat(utc)
+        val u1 = ev("user", kv = arrayOf("text" to "first"))
+        val u1Id = u1.getLong("id")
+        c.add(u1)
+        assertEquals(-1, c.liveInsertIndex(u1Id, hasPending = false))
+        assertEquals(0, c.liveInsertIndex(u1Id, hasPending = true))
+
+        val u2 = ev("user", kv = arrayOf("text" to "second"))
+        val u2Id = u2.getLong("id")
+        c.add(u2)
+        // Reversed list has [User 2, User 1, Day]; split=1 puts live above User 2 and below User 1.
+        assertEquals(1, c.liveInsertIndex(u1Id, hasPending = false))
+
+        // Once User 2 has an answer, late deltas for User 1 no longer hoist past User 2.
+        c.add(ev("assistant", kv = arrayOf("text" to "reply 2", "re" to u2Id)))
+        assertEquals(-1, c.liveInsertIndex(u1Id, hasPending = false))
+    }
+
+    @Test fun missedSinceCountsHoistedRepliesAndIgnoresOlderPrepends() {
+        val c = Chat(utc)
+        val u1 = ev("user", kv = arrayOf("text" to "first"))
+        val u1Id = u1.getLong("id")
+        c.add(u1)
+        val u2 = ev("user", kv = arrayOf("text" to "second"))
+        c.add(u2)
+        val leftMax = maxEventId(c.items.asReversed())
+        assertEquals(u2.getLong("id"), leftMax)
+
+        // A late reply to u1 hoists above u2, so rows[0] stays u2, yet missedSince still counts it.
+        c.add(ev("assistant", kv = arrayOf("text" to "late reply 1", "re" to u1Id)))
+        assertEquals(1, missedSince(c.items.asReversed(), leftMax))
+
+        // Older history prepended with smaller ids must not inflate missed count.
+        val withOlder = listOf(Item.Msg("e0", "user", "old", emptyList(), 0.0)) + c.items
+        assertEquals(1, missedSince(withOlder.asReversed(), leftMax))
+    }
+
     @Test fun headerNamesActiveHarness() {
         assertEquals("on codex", harnessLabel("acp:codex"))
         assertEquals("on agy", harnessLabel("acp:agy"))

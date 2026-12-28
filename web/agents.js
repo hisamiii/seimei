@@ -806,7 +806,10 @@ async function submit(e) {
   autosize();
   tray();
   const answering = P.kind === 'session' && P.ask?.answerable;
-  const sent = !answering ? pend(text || files.map((a) => a.name).join(', '), !text && files.length > 0) : null;
+  const cid = !answering && (P.kind === 'worker' || P.kind === 'thread')
+    ? (crypto.randomUUID ? crypto.randomUUID().slice(0, 12) : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`)
+    : null;
+  const sent = !answering ? pend(text || files.map((a) => a.name).join(', '), !text && files.length > 0, cid) : null;
   stick(true);
   await Promise.all(files.map((a) => a.upload).filter(Boolean));
   const failedUpload = files.some((a) => !a.id);
@@ -832,9 +835,9 @@ async function submit(e) {
     return;
   }
   let r;
-  if (p.kind === 'thread' && !p.id) r = await postJSON('api/threads', { text, files: ids, quote: p.row.quote?.id });
-  else if (p.kind === 'thread') r = await postJSON(`api/threads/${p.id}/send`, { text, files: ids });
-  else if (p.kind === 'worker') r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids });
+  if (p.kind === 'thread' && !p.id) r = await postJSON('api/threads', { text, files: ids, quote: p.row.quote?.id, cid });
+  else if (p.kind === 'thread') r = await postJSON(`api/threads/${p.id}/send`, { text, files: ids, cid });
+  else if (p.kind === 'worker') r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids, cid });
   else if (answering) r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, text, files: ids });
   else r = await postJSON(`api/sessions/${p.id}/send`, { text, files: ids });
   if (!r.ok) {
@@ -878,9 +881,10 @@ async function submit(e) {
 }
 
 // A sent message shows dimmed at the end until the transcript has it.
-function pend(text, filesOnly = false) {
+function pend(text, filesOnly = false, cid = null) {
   const node = el('div', 'msg user pending', text);
   if (filesOnly) node.dataset.files = '1';
+  if (cid) node.dataset.cid = cid;
   P.pending.push(node);
   P.thread.append(node);
   return node;
@@ -1006,15 +1010,16 @@ function add(events, reset = false) {
       }
     }
   }
-  if (!reset) {
-    for (const ev of fresh) {
-      // Remove a pending bubble only when a matching user echo arrives (never on peer turns or unrelated replays).
-      if (ev.type === 'user' && !ev.from_worker && P.pending.length) {
-        const i = ev.text
+  for (const ev of (reset ? P.raw : fresh)) {
+    // Remove a pending bubble when a matching user echo arrives (by cid, or by exact non-peer text/files), including after a reset catch-up.
+    if (ev.type === 'user' && !ev.from_worker && P.pending.length) {
+      let i = ev.cid ? P.pending.findIndex((n) => n.dataset.cid === ev.cid) : -1;
+      if (i < 0) {
+        i = ev.text
           ? P.pending.findIndex((n) => n.textContent === ev.text)
           : (ev.files?.length ? P.pending.findIndex((n) => n.dataset.files === '1') : -1);
-        if (i >= 0) P.pending.splice(i, 1)[0].remove();
       }
+      if (i >= 0) P.pending.splice(i, 1)[0].remove();
     }
   }
   if (fresh.length || updated || reset) {

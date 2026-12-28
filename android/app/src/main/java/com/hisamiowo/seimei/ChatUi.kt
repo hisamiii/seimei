@@ -300,7 +300,7 @@ fun ChatTab(vm: Seimei, lane: String) {
                     scope.launch {
                         val open = rows.indexOfFirst { (it is Item.Approval && it.outcome == null) || (it is Item.Worker && it.event == "asking" && it.settled == null) }
                         val last = state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                        if (open >= 0 && lead + open > last) state.animateScrollToItem(lead + open)
+                        if (open >= 0 && rowIndex(open) > last) state.animateScrollToItem(rowIndex(open))
                         else {
                             state.animateScrollToItem(0)
                             follow = true

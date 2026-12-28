@@ -1608,8 +1608,13 @@ function trimLiveDom() {
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
 }
 
+export function finishReplay() {
+  trimLiveDom();
+  if (pinned || nearBottom()) toBottom();
+}
+
 // A logged event: draw it, keep the streaming reply last, and follow the bottom.
-export function addEvent(ev) {
+export function addEvent(ev, replaying = false) {
   // The user's own message always comes into view, even sent while scrolled up.
   const stick = nearBottom() || ev.type === 'user';
   if (ev.id && firstId === null) {
@@ -1638,14 +1643,14 @@ export function addEvent(ev) {
   if (live && !liveHoisted) live.parentNode.append(live);
   hello();
   if (stick) {
-    trimLiveDom();
+    if (!replaying) trimLiveDom();
     toBottom();
   }
-  else if (/^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
+  else if (!replaying && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
     missed++;
     jumpState();
   }
-  say(spoken(ev));
+  if (!replaying) say(spoken(ev));
 }
 
 // The line the live region reads for an event: a card that arrives, a reply, a card that settles

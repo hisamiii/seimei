@@ -180,18 +180,17 @@ class Page(val kind: String, id: String) {
     }
 
     private fun finish(added: List<JSONObject>, reset: Boolean = false): Boolean {
-        if (!reset) {
-            // Remove a pending bubble only when a matching user echo arrives (never on peer turns or unrelated replays).
-            for (e in added) {
-                if (e.str("type") == "user" && e.str("from_worker").isEmpty() && sent.isNotEmpty()) {
-                    val txt = e.str("text")
-                    val hit = if (txt.isNotEmpty()) {
-                        sent.firstOrNull { it.text == txt }
-                    } else if ((e.optJSONArray("files")?.length() ?: 0) > 0) {
-                        sent.firstOrNull { it.sending.isNotEmpty() }
-                    } else null
-                    if (hit != null) sent.remove(hit)
-                }
+        // Remove a pending bubble when a matching user echo arrives (by cid or exact non-peer text/files), including after a reset catch-up.
+        val source = if (reset) raw else added
+        for (e in source) {
+            if (e.str("type") == "user" && e.str("from_worker").isEmpty() && sent.isNotEmpty()) {
+                val cid = e.str("cid")
+                val txt = e.str("text")
+                val hit = (if (cid.isNotEmpty()) sent.firstOrNull { it.cid == cid } else null)
+                    ?: if (txt.isNotEmpty()) sent.firstOrNull { it.text == txt }
+                    else if ((e.optJSONArray("files")?.length() ?: 0) > 0) sent.firstOrNull { it.sending.isNotEmpty() }
+                    else null
+                if (hit != null) sent.remove(hit)
             }
         }
         for (e in added) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
@@ -769,6 +768,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         } ?: JSONObject()
         val prevList = when (kind) { "worker" -> workers; "thread" -> threads; else -> null }
         val immediate = if (policy.showPageBeforeFetch) Page(kind, id).also { it.row = listedNow(); page = it } else null
+        // Buffer live worker/thread flashes before the async disk read starts so nothing emitted during store.read is dropped.
+        if (immediate == null && (kind == "worker" || kind == "thread")) {
+            openingTargetId = id
+        }
         viewModelScope.launch {
             val kept = withContext(Dispatchers.IO) { store.read(Store.pageKey(kind, id)) }
                 ?.takeIf { kind != "session" || it.optInt("shape") == Store.SESSION_SHAPE }
@@ -783,13 +786,16 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     pg.row = (kept.optJSONObject("row") ?: JSONObject()).merged(listedNow())
                     cached = pg
                 }
-                if (immediate == null) { page = pg; presence() }
+                if (immediate == null) {
+                    val early = if (openingTargetId == id) ArrayList(openingBuffer) else emptyList()
+                    openingTargetId = null
+                    openingBuffer.clear()
+                    if (early.isNotEmpty()) pg.take(early, reset = false)
+                    page = pg
+                    presence()
+                }
             }
             var activePg = cached ?: immediate
-            if (activePg == null && (kind == "worker" || kind == "thread")) {
-                openingTargetId = id
-                openingBuffer.clear()
-            }
             try {
                 val r = if (kind == "session") fetchSession(id, cached?.next, cached?.row?.str("session_id").orEmpty(), dropOnReset = false)
                 else api.get("api/${kind}s/$id" + if (cached != null && cached.last > 0) "?after=${cached.last}" else "")
@@ -803,7 +809,13 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                 val freshListed = listedNow()
                 val prevNext = pg.next
                 val prevRow = pg.row.toString()
+                // On Wear (showPageBeforeFetch), preserve live flashes newer than the initial HTTP snapshot instead of wiping them on reset.
+                val liveBeforeFetch = if (immediate != null && cached == null && !r.optBoolean("reset") && (kind == "worker" || kind == "thread")) pg.raw else emptyList()
                 var changed = pg.take(r.getJSONArray("events").objects(), reset = cached == null || r.optBoolean("reset"))
+                if (liveBeforeFetch.isNotEmpty()) {
+                    val newer = liveBeforeFetch.filter { it.opt("id") is Number && it.getLong("id") > pg.last }
+                    if (newer.isNotEmpty() && pg.take(newer, reset = false)) changed = true
+                }
                 if (buffered.isNotEmpty() && pg.take(buffered, reset = false)) changed = true
                 when (kind) {
                     "worker", "thread" -> {
@@ -954,6 +966,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     return@launch
                 }
                 val body = JSONObject().put("text", text).put("files", JSONArray(ready))
+                if (shown != null && (pg.kind == "worker" || pg.kind == "thread")) body.put("cid", shown.cid)
                 when {
                     pg.kind == "worker" -> {
                         api.post("api/workers/${pg.id}/send", body)

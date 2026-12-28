@@ -1,6 +1,6 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, getJSON, setHello } from './util.js';
-import { render, onDelta, clearLive, addEvent, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
+import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
@@ -17,6 +17,7 @@ import { init as initTheme, phone as phoneTheme, applyServerTheme } from './them
 import { initLoader } from './loader.js';
 
 let lastId = 0;
+let replayingReset = false;
 // The chat's events as they came (the last KEEP_CHAT), kept in this browser for the next visit.
 let raw = [];
 const KEEP_CHAT = 300;
@@ -230,22 +231,27 @@ function handle(ev) {
   if (ev.id) {
     if (ev.id <= lastId) return;
     lastId = ev.id;
-    addEvent(ev);
+    addEvent(ev, replayingReset);
     raw.push(ev);
     if (raw.length > 2 * KEEP_CHAT) raw = raw.slice(-KEEP_CHAT);
     saveChat();
     // seimei's count is for the conversation; the trajectory keeps its own.
-    if (!chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
+    if (!replayingReset && !chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
       S.unread = (S.unread || 0) + 1;
     }
     renderSoon();
   } else if (ev.type === 'reset') {
+    replayingReset = true;
     lastId = 0;
     raw = [];
     resetChat();
     saveChat();
     render();
   } else if (ev.type === 'state') {
+    if (replayingReset) {
+      replayingReset = false;
+      finishReplay();
+    }
     S.session = ev;
     if (!ev.busy) clearLive();
     render();
@@ -284,6 +290,7 @@ let ready = false;
 let awayTimer = 0;
 let lastSeen = 0;
 const SILENT = 40000;
+const RESUME_STALE = 20000;
 const GRACE = 8000;
 const HIDE_SSE_MS = 15000;
 const MAX_RETRY_MS = 60000;
@@ -370,6 +377,7 @@ function connect() {
   resetWatchdog();
   es.onopen = () => {
     if (gen !== connGen) return;
+    replayingReset = false;
     retryDelay = 2000;
     // The board's changes while away went by on the stream: refresh now if visible, else when the Tasks lane opens.
     tasksStale = true;
@@ -412,7 +420,7 @@ function connect() {
 
 // Back in front: reconnect quietly, and show the away card only if the server does not answer.
 function resume() {
-  if (S.online && source && Date.now() - lastSeen < SILENT) {
+  if (S.online && source && Date.now() - lastSeen < RESUME_STALE) {
     resetWatchdog();
     return;
   }
