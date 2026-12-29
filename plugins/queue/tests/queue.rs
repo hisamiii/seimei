@@ -1,26 +1,15 @@
 #![cfg(unix)]
 //! tests/cases.json: the queue tool's text, wrap, env and the queue_wait target check.
-
 #[path = "../../../crates/core/tests/it/env.rs"]
 mod env;
-
-use std::collections::HashMap;
-use std::path::Path;
-
 use seimei_plugin_queue::{Queue, describe};
 use serde_json::Value;
-
-fn report(fails: &[String], total: usize) {
-    for f in fails {
-        eprintln!("FAIL {f}");
-    }
-    assert!(fails.is_empty(), "queue.json: {} of {total} failed", fails.len());
-}
-
+use std::collections::HashMap;
+use std::path::Path;
 #[test]
 fn queue_cases() {
-    let mut env = crate::env::Env::lock();
-    env.set("TZ", "UTC");
+    let mut e = env::Env::lock();
+    e.set("TZ", "UTC");
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases.json");
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let names: HashMap<String, String> = serde_json::from_value(doc["names"].clone()).unwrap();
@@ -35,12 +24,10 @@ fn queue_cases() {
         let got = describe(&c["snap"], &names);
         check(c["name"].to_string(), got == c["want"], got);
     }
-
     let d = std::env::temp_dir().join(format!("seimei-queue-{}", std::process::id()));
     let run = d.join("run");
-    env.set("XDG_RUNTIME_DIR", &run);
-    // An agent's shell has it set; it would win over XDG_RUNTIME_DIR.
-    env.remove("CLAUDE_QUEUE_DIR");
+    e.set("XDG_RUNTIME_DIR", &run);
+    e.remove("CLAUDE_QUEUE_DIR");
     let queue = |lib: &Path| Queue::new(&toml::Table::from_iter([("lib".into(), lib.display().to_string().into())]));
     for c in doc["wrap"].as_array().unwrap() {
         let argv: Vec<String> = serde_json::from_value(c["argv"].clone()).unwrap();
@@ -70,5 +57,8 @@ fn queue_cases() {
         check(format!("trigger {} {}", c["trigger"], c["target"]), ok == c["ok"], ok.to_string());
     }
     let _ = std::fs::remove_dir_all(&d);
-    report(&fails, total);
+    for f in &fails {
+        eprintln!("FAIL {f}");
+    }
+    assert!(fails.is_empty(), "queue.json: {} of {total} failed", fails.len());
 }

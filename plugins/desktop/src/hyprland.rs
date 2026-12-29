@@ -1,235 +1,180 @@
-//! Hyprland, through its sockets: requests on .socket.sock (what hyprctl sends), events on .socket2.sock.
-//! Window ids are Hyprland's addresses as numbers.
-use super::backend::{
-    Backend, Ctx, Emit, Meta, Ours, Window, digits, hit_exec, hit_exit, listening, one_of, output, rect_shot,
-    script_file,
-};
+use super::backend::*;
 use regex::Regex;
-use seimei_core::plugins::ipc;
-use seimei_core::util::as_text;
-use seimei_core::util::truthy;
-use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
-const QUERIES: [&str; 7] = ["clients", "workspaces", "monitors", "activewindow", "devices", "layers", "version"];
+use seimei_core::util::*;
+use serde_json::{Value, Value::Null, json};
+use std::sync::LazyLock;
+const QS: [&str; 7] = ["clients", "workspaces", "monitors", "activewindow", "devices", "layers", "version"];
 const CLOSE: [&str; 5] = ["killactive", "forcekillactive", "closewindow", "killwindow", "forcekillwindow"];
-const WINDOW_EVENTS: [&str; 8] = [
-    "openwindow",
-    "closewindow",
-    "windowtitle",
-    "windowtitlev2",
-    "movewindow",
-    "movewindowv2",
-    "changefloatingmode",
-    "activewindowv2",
-];
-static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"address:(0x[0-9a-fA-F]+)").unwrap());
-pub struct Hyprland {
-    ctx: Ctx,
-    urgent: Mutex<HashSet<i64>>,
+static ADDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"address:(0x[0-9a-fA-F]+)").unwrap());
+pub struct Hyprland(Base);
+fn id(a: &str) -> i64 {
+    i64::from_str_radix(a.trim_start_matches("0x").trim_start_matches("0X"), 16).unwrap_or(0)
 }
-fn id(address: &str) -> i64 {
-    let a = address.trim_start_matches("0x").trim_start_matches("0X");
-    i64::from_str_radix(a, 16).unwrap_or(0)
+fn addr(w: i64) -> String {
+    format!("address:0x{w:x}")
 }
-fn addr(wid: i64) -> String {
-    format!("address:0x{wid:x}")
+fn tv(a: &Value, b: Value) -> Value {
+    if truthy(a) { a.clone() } else { b }
 }
 impl Hyprland {
-    pub fn new(ctx: Ctx) -> Hyprland {
-        Hyprland { ctx, urgent: Mutex::default() }
+    pub fn new(c: Ctx) -> Hyprland {
+        Hyprland(Base::new(c, &META, None))
     }
-    fn dirs(&self) -> Vec<PathBuf> {
-        let roots = [self.ctx.run.join("hypr"), PathBuf::from("/tmp/hypr")];
-        if let Some(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().filter(|s| !s.is_empty()) {
-            return roots.iter().map(|r| r.join(&sig)).collect();
-        }
-        let mut found: Vec<(std::time::SystemTime, PathBuf)> = roots
-            .iter()
-            .flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten())
-            .filter_map(|d| Some((d.path().join(".socket.sock").metadata().ok()?.modified().ok()?, d.path())))
-            .collect();
-        found.sort_by_key(|f| std::cmp::Reverse(f.0));
-        found.into_iter().map(|(_, d)| d).collect()
+    fn en(&self) -> Result<Env, String> {
+        Ok(std::env::vars()
+            .filter(|(k, v)| {
+                !v.is_empty()
+                    && ["HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY"]
+                        .contains(&k.as_str())
+            })
+            .collect())
     }
-    fn find_dir(&self) -> Option<PathBuf> {
-        self.dirs().into_iter().find(|d| listening(&d.join(".socket.sock")))
+    fn hypr(&self, a: &[&str]) -> Result<String, String> {
+        let mut v = vec!["hyprctl"];
+        v.extend(a);
+        exec(&v, &self.en()?, None, 10.0)?.ok("hyprctl").map(|o| o.text())
     }
-    fn dir(&self) -> Result<PathBuf, String> {
-        self.find_dir().ok_or_else(|| "no desktop session (Hyprland is not running)".to_string())
+    fn get(&self, w: &str) -> Result<Value, String> {
+        serde_json::from_str(&self.hypr(&["-j", w])?).map_err(|e| e.to_string())
     }
-    fn request(&self, cmd: &str) -> Result<String, String> {
-        let buf = ipc::request_raw(&self.dir()?.join(".socket.sock"), cmd.as_bytes(), Duration::from_secs(5))?;
-        Ok(String::from_utf8_lossy(&buf).into_owned())
-    }
-    fn get(&self, what: &str) -> Result<Value, String> {
-        serde_json::from_str(&self.request(&format!("j/{what}"))?)
-            .map_err(|e| format!("hyprctl {what} is not JSON: {e}"))
-    }
-    fn dispatch(&self, args: &[&str]) -> Result<String, String> {
-        let out = self.request(&format!("dispatch {}", args.join(" ")))?;
-        let out = out.trim();
-        if !out.is_empty() && out != "ok" {
-            return Err(out.into());
+    fn disp(&self, a: &[&str]) -> Result<String, String> {
+        let out = self.hypr(&["dispatch", &a.join(" ")])?;
+        let o = out.trim();
+        if !o.is_empty() && o != "ok" {
+            return Err(o.into());
         }
         Ok(String::new())
     }
 }
 const META: Meta = Meta {
-    name: "hyprland",
-    label: "Hyprland",
+    n: "hyprland",
+    l: "Hyprland",
     cli: "`hyprctl`, grim or ydotool",
-    restarts: "Hyprland",
+    rs: "Hyprland",
     ends: "exiting Hyprland",
-    action_cmd: "hyprctl dispatch",
+    cmd: "hyprctl dispatch",
 };
 impl Backend for Hyprland {
-    crate::impl_backend! {
-        this, meta: META, ctx: &this.ctx, env: {
-            let d = this.dir()?; let name = d.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-            let mut e = vec![("HYPRLAND_INSTANCE_SIGNATURE".to_string(), name)];
-            let run = d.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
-            if run != Path::new("/tmp") { e.push(("XDG_RUNTIME_DIR".into(), run.display().to_string())); }
-            let lock = std::fs::read_to_string(d.join("hyprland.lock")).unwrap_or_default();
-            if let Some(wl) = lock.split_whitespace().nth(1) { e.push(("WAYLAND_DISPLAY".into(), wl.into())); }
-            Ok(e)
-        }, session: Some(this.find_dir()?.file_name()?.to_str()?.to_string()),
+    fn base(&self) -> &Base {
+        &self.0
     }
-    fn windows(&self) -> Result<Vec<Value>, String> {
-        let active = self.get("activewindow")?;
-        let focused = active.get("address").cloned().unwrap_or(Value::Null);
-        let urgent = self.urgent.lock().unwrap().clone();
-        let mut out = vec![];
-        for c in self.get("clients")?.as_array().into_iter().flatten() {
-            if c.get("mapped").is_some_and(|m| !truthy(m)) || truthy(&c["hidden"]) {
-                continue;
+    fn env(&self) -> Result<Env, String> {
+        self.en()
+    }
+    fn data(&self, what: &str) -> Result<Value, String> {
+        match what {
+            "windows" => {
+                let foc = self.get("activewindow")?.get("address").cloned().unwrap_or(Null);
+                let mut out = vec![];
+                for c in self.get("clients")?.as_array().into_iter().flatten() {
+                    if c.get("mapped").is_some_and(|m| !truthy(m)) || truthy(&c["hidden"]) {
+                        continue;
+                    }
+                    let w = id(c["address"].as_str().unwrap_or(""));
+                    let ws = &c["workspace"];
+                    let at = tv(&c["at"], json!([0, 0]));
+                    let mut pos = vec![tv(&ws["id"], json!(0))];
+                    pos.extend(at.as_array().cloned().unwrap_or_default());
+                    let mut v = window(
+                        json!(w),
+                        tv(&c["class"], tv(&c["initialClass"], json!(""))),
+                        tv(&c["title"], json!("")),
+                        c["pid"].clone(),
+                        ws["id"].clone(),
+                    );
+                    v["is_focused"] = json!(c["address"] == foc);
+                    v["is_urgent"] = json!(false);
+                    v["is_floating"] = json!(truthy(&c["floating"]));
+                    v["pos"] = json!(pos);
+                    v["rect"] =
+                        json!({"x": c["at"][0], "y": c["at"][1], "width": c["size"][0], "height": c["size"][1]});
+                    out.push(v);
+                }
+                Ok(Value::Array(out))
             }
-            let wid = id(c["address"].as_str().unwrap_or(""));
-            let ws = &c["workspace"];
-            let or = |a: &Value, b: &Value| if truthy(a) { a.clone() } else { b.clone() };
-            let at = if truthy(&c["at"]) { c["at"].clone() } else { json!([0, 0]) };
-            let mut pos = vec![or(&ws["id"], &json!(0))];
-            pos.extend(at.as_array().cloned().unwrap_or_default());
-            out.push(
-                Window::new(
-                    json!(wid),
-                    or(&c["class"], &or(&c["initialClass"], &json!(""))),
-                    or(&c["title"], &json!("")),
-                    c["pid"].clone(),
-                    ws["id"].clone(),
-                )
-                .set("is_focused", c["address"] == focused)
-                .set("is_urgent", urgent.contains(&wid))
-                .set("is_floating", truthy(&c["floating"]))
-                .set("pos", json!(pos))
-                .set("rect", json!({"x": c["at"][0], "y": c["at"][1], "width": c["size"][0], "height": c["size"][1]}))
-                .build(),
-            );
+            "workspaces" => {
+                let active: Vec<Value> = self
+                    .get("monitors")?
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| m["activeWorkspace"]["id"].clone())
+                    .collect();
+                Ok(Value::Array(
+                    self.get("workspaces")?
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|w| {
+                            let n = w["id"].as_i64().unwrap_or(0);
+                            let name =
+                                if w["name"].as_str() == Some(&n.to_string()) { Null } else { w["name"].clone() };
+                            let last = w["lastwindow"].as_str().filter(|l| !l.is_empty() && id(l) != 0);
+                            json!({"id": w["id"], "idx": json!((n > 0).then_some(n)), "name": name,
+                                   "output": w["monitor"], "is_active": active.contains(&w["id"]),
+                                   "active_window_id": last.map_or(Null, |l| json!(id(l)))})
+                        })
+                        .collect(),
+                ))
+            }
+            "outputs" => {
+                let mut m = serde_json::Map::new();
+                for x in self.get("monitors")?.as_array().into_iter().flatten() {
+                    let s = x["scale"].as_f64().filter(|s| *s != 0.0).unwrap_or(1.0);
+                    let port = x["transform"].as_i64().unwrap_or(0).rem_euclid(2) == 1;
+                    let (w, h) = (x["width"].as_f64().unwrap_or(0.0), x["height"].as_f64().unwrap_or(0.0));
+                    let (w, h) = if port { (h, w) } else { (w, h) };
+                    let r = |v: f64| (v / s).round_ties_even() as i64;
+                    m.insert(
+                        as_text(&x["name"]),
+                        output(x["x"].clone(), x["y"].clone(), r(w), r(h), tv(&x["scale"], json!(1))),
+                    );
+                }
+                Ok(Value::Object(m))
+            }
+            _ => Err(one_of(&["windows", "workspaces", "outputs"])),
         }
-        Ok(out)
     }
-    fn workspaces(&self) -> Result<Vec<Value>, String> {
-        let monitors = self.get("monitors")?;
-        let active: Vec<&Value> =
-            monitors.as_array().into_iter().flatten().map(|m| &m["activeWorkspace"]["id"]).collect();
-        let all = self.get("workspaces")?;
-        Ok(all
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|w| {
-                let n = w["id"].as_i64().unwrap_or(0);
-                let name = if w["name"].as_str() == Some(&n.to_string()) { Value::Null } else { w["name"].clone() };
-                let last = w["lastwindow"].as_str().filter(|l| !l.is_empty() && id(l) != 0);
-                json!({"id": w["id"], "idx": if n > 0 { json!(n) } else { Value::Null }, "name": name,
-                       "output": w["monitor"], "is_active": active.contains(&&w["id"]),
-                       "active_window_id": last.map_or(Value::Null, |l| json!(id(l)))})
-            })
-            .collect())
-    }
-    fn outputs(&self) -> Result<Vec<(String, Value)>, String> {
-        let mut out = vec![];
-        for m in self.get("monitors")?.as_array().into_iter().flatten() {
-            let s = m["scale"].as_f64().filter(|s| *s != 0.0).unwrap_or(1.0);
-            let portrait = m["transform"].as_i64().unwrap_or(0).rem_euclid(2) == 1;
-            let (w, h) = (m["width"].as_f64().unwrap_or(0.0), m["height"].as_f64().unwrap_or(0.0));
-            let (w, h) = if portrait { (h, w) } else { (w, h) };
-            let scale = if truthy(&m["scale"]) { m["scale"].clone() } else { json!(1) };
-            let r = |v: f64| (v / s).round_ties_even() as i64;
-            out.push((as_text(&m["name"]), output(m["x"].clone(), m["y"].clone(), r(w), r(h), scale)));
+    fn query(&self, w: &str) -> Result<String, String> {
+        if !QS.contains(&w) {
+            return Err(one_of(&QS));
         }
-        Ok(out)
+        Ok(self.get(w)?.to_string())
     }
-    fn query(&self, what: &str) -> Result<String, String> {
-        if !QUERIES.contains(&what) {
-            return Err(one_of(&QUERIES));
-        }
-        Ok(self.get(what)?.to_string())
+    fn act(&self, a: &[String]) -> Result<String, String> {
+        self.disp(&a.iter().map(String::as_str).collect::<Vec<_>>())
     }
-    fn action(&self, args: &[String]) -> Result<String, String> {
-        self.dispatch(&args.iter().map(String::as_str).collect::<Vec<_>>())
-    }
-    fn action_hit(&self, args: &[String], ours: &Ours) -> Option<String> {
-        let first = args.first()?.as_str();
-        if first == "exit" {
+    fn hit(&self, a: &[String], ours: &Ours) -> Option<String> {
+        let f = a.first()?.as_str();
+        if f == "exit" {
             return hit_exit("exit Hyprland");
         }
-        if first == "exec" || first == "execr" {
-            return hit_exec(&args[1..]);
+        if f == "exec" || f == "execr" {
+            return hit_exec(&a[1..]);
         }
-        if CLOSE.contains(&first) {
-            let rest = args[1..].join(" ");
-            if let Some(m) = ADDRESS.captures(&rest) {
+        if CLOSE.contains(&f) {
+            let rest = a[1..].join(" ");
+            if let Some(m) = ADDR.captures(&rest) {
                 return self.close_hit(Some(id(&m[1])), ours);
             }
-            if first == "killactive" || first == "forcekillactive" || rest.is_empty() {
+            if f == "killactive" || f == "forcekillactive" || rest.is_empty() {
                 return self.close_hit(None, ours);
             }
             return Some(format!("close the windows matching {rest}"));
         }
         None
     }
-    fn focus(&self, wid: i64) -> Result<(), String> {
-        self.dispatch(&["focuswindow", &addr(wid)]).map(drop)
-    }
-    fn move_to_workspace(&self, wid: i64, workspace: &str) -> Result<(), String> {
-        let ws = if digits(workspace) { workspace.to_string() } else { format!("name:{workspace}") };
-        self.dispatch(&["movetoworkspacesilent", &format!("{ws},{}", addr(wid))]).map(drop)
-    }
-    fn spawn_sh(&self, script: &str) -> Result<(), String> {
-        self.dispatch(&["exec", &format!("sh {}", script_file(script)?.display())]).map(drop)
-    }
-    fn window_shot(&self, wid: i64) -> Result<Vec<u8>, String> {
-        rect_shot(self, wid)
-    }
-    fn events(&self, emit: Emit) -> Result<(), String> {
-        let s = UnixStream::connect(self.dir()?.join(".socket2.sock")).map_err(|e| e.to_string())?;
-        emit("up", Value::Null);
-        emit("windows", Value::Array(self.windows()?));
-        for line in BufReader::new(s).lines() {
-            let line = line.map_err(|e| e.to_string())?;
-            let (kind, data) = line.split_once(">>").unwrap_or((&line, ""));
-            if kind == "urgent" {
-                let wid = id(data);
-                self.urgent.lock().unwrap().insert(wid);
-                emit("urgent", json!([wid, true]));
-            } else if WINDOW_EVENTS.contains(&kind) {
-                if kind == "activewindowv2" && !data.is_empty() && data != "," {
-                    let wid = id(data);
-                    if self.urgent.lock().unwrap().remove(&wid) {
-                        emit("urgent", json!([wid, false]));
-                    }
-                }
-                if kind == "closewindow" {
-                    self.urgent.lock().unwrap().remove(&id(data));
-                }
-                emit("windows", Value::Array(self.windows()?));
+    fn ctl(&self, op: &str, w: i64, arg: &str) -> Result<(), String> {
+        match op {
+            "focus" => self.disp(&["focuswindow", &addr(w)]).map(drop),
+            "move" | "named" => {
+                let ws = if digits(arg) { arg.to_string() } else { format!("name:{arg}") };
+                self.disp(&["movetoworkspacesilent", &format!("{ws},{}", addr(w))]).map(drop)
             }
+            _ => Err(op.into()),
         }
-        Ok(())
+    }
+    fn spawn_sh(&self, s: &str) -> Result<(), String> {
+        self.disp(&["exec", &format!("sh {}", script_file(s)?.display())]).map(drop)
     }
 }

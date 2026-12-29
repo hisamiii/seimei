@@ -1,171 +1,124 @@
 #![cfg(unix)]
-//! The music plugin: Quod Libet's library and player through its seimei bridge plugin (seimei_bridge.py here), and any MPRIS player through playerctl.
 use seimei_core::plugins::args::{mcp_result, opt_f64};
 use seimei_core::plugins::ipc;
-use seimei_core::util::{as_text, on_path, truthy};
-use serde_json::{Map, Value, json};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use seimei_core::util::{as_text as t, on_path, truthy as ty};
+use serde_json::{Value as V, json as j};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 seimei_core::builtin_factory! {
-    name: "music", what: "Quod Libet and the session's media players", needs: "quodlibet or an MPRIS player, playerctl",
-    found: || on_path("quodlibet") || on_path("playerctl"), hosted: false, prompt: "", make: |_, _| Ok(Arc::new(Music)),
+name:"music",what:"Quod Libet and the session's media players",
+needs:"quodlibet or an MPRIS player, playerctl",found:||on_path("quodlibet")||on_path("playerctl"),
+hosted:false,prompt:"",make:|_,_|Ok(Arc::new(Music)),
 }
 struct Music;
-seimei_core::plugin! {
-    Music, call: |_this, tool, args, _session| { call(tool, args).await },
+seimei_core::plugin! { Music, call: |_this, tool, args, _session| { call(tool, args).await } }
+type S = String;
+type R<T> = Result<T, S>;
+const F: &str = "{{playerName}}: {{status}} {{artist}} - {{title}} ({{album}}) {{duration(position)}}/{{duration(mpris:length)}} volume {{volume}}";
+fn ar<'a>(v: &'a V, k: &str) -> &'a [V] {
+    v[k].as_array().map_or(&[], Vec::as_slice)
 }
-const NO_BRIDGE: &str = "Quod Libet is not running, or its seimei bridge plugin is off (Quod Libet > Preferences > \
-                         Plugins > seimei bridge).";
 fn sock() -> PathBuf {
-    if let Some(s) = std::env::var_os("SEIMEI_QL_SOCK").filter(|s| !s.is_empty()) {
-        return s.into();
-    }
-    ipc::runtime_dir().join("seimei-ql.sock")
+    let s = std::env::var_os("SEIMEI_QL_SOCK").filter(|s| !s.is_empty());
+    s.map_or_else(|| ipc::runtime_dir().join("seimei-ql.sock"), PathBuf::from)
 }
-async fn bridge(cmd: &str, args: &Map<String, Value>) -> Result<Value, String> {
-    let mut req = args.clone();
-    req.insert("cmd".into(), json!(cmd));
-    let out = ipc::request(&sock(), &Value::Object(req), Some(Duration::from_secs(40))).await.map_err(|e| {
-        if e == "timeout" {
-            "Quod Libet did not answer in 40 s.".into()
-        } else if e.starts_with("connect:") {
-            NO_BRIDGE.into()
-        } else {
-            e
-        }
-    })?;
-    if let Some(e) = out.get("error") {
-        return Err(e.as_str().map_or(e.to_string(), String::from));
-    }
-    Ok(out.get("result").cloned().unwrap_or(out))
-}
-fn length(v: &Value) -> String {
+fn len(v: &V) -> S {
     let s = v.as_f64().unwrap_or(0.0) as i64;
     format!("{}:{:02}", s.div_euclid(60), s.rem_euclid(60))
 }
-fn song_line(s: &Value) -> String {
-    let or_q = |k: &str| if truthy(&s[k]) { as_text(&s[k]) } else { "?".into() };
-    let mut out = format!("{} - {}", or_q("artist"), or_q("title"));
-    if truthy(&s["album"]) {
-        let track = if truthy(&s["track"]) { format!(" #{}", as_text(&s["track"])) } else { String::new() };
-        out += &format!(" ({}{track})", as_text(&s["album"]));
-    }
-    out += &format!(" {}", length(&s["length"]));
-    if let Some(r) = s["rating"].as_f64() {
-        out += &format!(" rating {r:.2}");
-    }
-    out + &format!("\n    key: {}", as_text(&s["key"]))
+fn song(s: &V) -> S {
+    let q = |k: &str| if ty(&s[k]) { t(&s[k]) } else { "?".into() };
+    let tr = if ty(&s["track"]) { format!(" #{}", t(&s["track"])) } else { S::new() };
+    let al = if ty(&s["album"]) { format!(" ({}{tr})", t(&s["album"])) } else { S::new() };
+    let rt = s["rating"].as_f64().map_or(S::new(), |r| format!(" rating {r:.2}"));
+    format!("{} - {}{al} {}{rt}\n    key: {}", q("artist"), q("title"), len(&s["length"]), t(&s["key"]))
 }
-pub fn describe(cmd: &str, r: &Value) -> String {
-    if let Some(songs) = r["songs"].as_array() {
-        let total = r["total"].as_i64().unwrap_or(songs.len() as i64);
-        let mut head = format!("{total} songs");
-        if truthy(&r["name"]) {
-            head += &format!(" in {}", as_text(&r["name"]));
+async fn bridge(cmd: &str, mut a: V) -> R<V> {
+    a["cmd"] = j!(cmd);
+    let o = ipc::request(&sock(), &a, Some(Duration::from_secs(40))).await?;
+    if let Some(e) = o.get("error") {
+        return Err(e.as_str().map_or(e.to_string(), S::from));
+    }
+    Ok(o.get("result").cloned().unwrap_or(o))
+}
+async fn music(a: &V) -> R<S> {
+    let cmd = a["command"].as_str().unwrap_or("");
+    let mut args = a["args"].clone();
+    if cmd == "tags" {
+        let mut k = args["keys"].as_array().cloned().unwrap_or_default();
+        if k.is_empty() && ty(&args["query"]) {
+            let f = bridge("search", j!({"query": args["query"], "limit": 500})).await?;
+            k = ar(&f, "songs").iter().map(|s| s["key"].clone()).collect();
         }
-        let mut lines = vec![head];
-        lines.extend(songs.iter().map(song_line));
-        let more = r["total"].as_i64().unwrap_or(0) - songs.len() as i64;
-        if more > 0 {
-            lines.push(format!("... and {more} more"));
-        }
-        return lines.join("\n");
+        let tags = if ty(&args["tags"]) { args["tags"].clone() } else { j!({}) };
+        args = j!({"keys": k, "tags": tags});
+    }
+    Ok(describe(cmd, &bridge(cmd, args).await?))
+}
+async fn pc(v: Vec<S>) -> (i32, S, S) {
+    match ipc::run(&v, Duration::from_secs(20)).await {
+        Ok(o) => (o.code, o.text().trim().into(), o.err().trim().into()),
+        Err(e) => (127, S::new(), e),
+    }
+}
+async fn media(a: &V) -> R<S> {
+    let act = a["action"].as_str().unwrap_or("");
+    let v: Vec<S> = if act == "status" {
+        ["playerctl", "-a", "metadata", "--format", F].map(S::from).into()
+    } else {
+        let mut v: Vec<S> = vec!["playerctl".into()];
+        v.extend(ty(&a["player"]).then(|| ["-p".into(), t(&a["player"])]).into_iter().flatten());
+        let val = format!("{:.2}", opt_f64(a, "volume").unwrap_or(0.5));
+        v.extend(if act == "volume" { vec!["volume".into(), val] } else { vec![act.into()] });
+        v
+    };
+    match pc(v).await {
+        (_, o, _) if act == "status" => Ok(if o.is_empty() { "No media players are running.".into() } else { o }),
+        (0, o, _) => Ok(if o.is_empty() { "Done.".into() } else { o }),
+        (_, _, e) => Err(if e.is_empty() { "Failed.".into() } else { e }),
+    }
+}
+pub fn describe(cmd: &str, r: &V) -> S {
+    if let Some(ss) = r["songs"].as_array() {
+        let n = r["total"].as_i64().unwrap_or(ss.len() as i64);
+        let head = if ty(&r["name"]) { format!(" in {}", t(&r["name"])) } else { S::new() };
+        let mut l = vec![format!("{n} songs{head}")];
+        l.extend(ss.iter().map(song));
+        l.extend((n > ss.len() as i64).then(|| format!("... and {} more", n - ss.len() as i64)));
+        return l.join("\n");
     }
     match cmd {
         "status" => {
-            let now = if truthy(&r["song"]) { song_line(&r["song"]) } else { "nothing loaded".into() };
+            let n = if ty(&r["song"]) { song(&r["song"]) } else { "nothing loaded".into() };
+            let st = if ty(&r["paused"]) { "paused" } else { "playing" };
             format!(
-                "{}: {now}\nposition {}, volume {}, {} in the queue",
-                if truthy(&r["paused"]) { "paused" } else { "playing" },
-                length(&r["position"]),
-                as_text(&r["volume"]),
-                as_text(&r["queue"])
+                "{st}: {n}\nposition {}, volume {}, {} in the queue",
+                len(&r["position"]),
+                t(&r["volume"]),
+                t(&r["queue"])
             )
         }
         "plugins" => {
-            let mut rows: Vec<&Value> = r["plugins"].as_array().into_iter().flatten().collect();
-            rows.sort_by_key(|p| (!truthy(&p["enabled"]), as_text(&p["name"]).to_lowercase()));
-            let line = |p: &&Value| {
-                let on = if truthy(&p["enabled"]) { "[on] " } else { "" };
-                let about = if truthy(&p["description"]) {
-                    format!(" - {}", as_text(&p["description"]))
-                } else {
-                    String::new()
-                };
-                let other: Vec<String> = p["settings"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(as_text)
-                    .filter(|x| *x != as_text(&p["id"]))
-                    .collect();
-                let settings =
-                    if other.is_empty() { String::new() } else { format!(" (settings: {}_*)", other.join("_*, ")) };
-                format!("{on}{}: {}{about}{settings}", as_text(&p["id"]), as_text(&p["name"]))
-            };
-            rows.iter().map(line).collect::<Vec<_>>().join("\n")
+            let mut ps: Vec<&V> = ar(r, "plugins").iter().collect();
+            ps.sort_by_key(|p| (!ty(&p["enabled"]), t(&p["name"]).to_lowercase()));
+            let mut l = vec![];
+            for p in ps {
+                let (id, on) = (t(&p["id"]), if ty(&p["enabled"]) { "[on] " } else { "" });
+                let ab = if ty(&p["description"]) { format!(" - {}", t(&p["description"])) } else { S::new() };
+                let o: Vec<S> = ar(p, "settings").iter().map(t).filter(|x| *x != id).collect();
+                let set = if o.is_empty() { S::new() } else { format!(" (settings: {}_*)", o.join("_*, ")) };
+                l.push(format!("{on}{id}: {}{ab}{set}", t(&p["name"])));
+            }
+            l.join("\n")
         }
         "browse" => {
-            let mut lines = vec![format!("{} values", as_text(&r["total"]))];
-            let values = r["values"].as_array().into_iter().flatten();
-            lines.extend(values.map(|v| format!("{} ({})", as_text(&v["value"]), as_text(&v["songs"]))));
-            lines.join("\n")
+            let mut l = vec![format!("{} values", t(&r["total"]))];
+            l.extend(ar(r, "values").iter().map(|v| format!("{} ({})", t(&v["value"]), t(&v["songs"]))));
+            l.join("\n")
         }
         _ => r.to_string(),
     }
 }
-async fn resolve(cmd: &str, mut args: Map<String, Value>) -> Result<Map<String, Value>, String> {
-    if cmd == "tags" {
-        let mut keys: Vec<Value> = args.get("keys").and_then(|k| k.as_array()).cloned().unwrap_or_default();
-        if keys.is_empty() && args.get("query").is_some_and(truthy) {
-            let q = Map::from_iter([("query".into(), args["query"].clone()), ("limit".into(), json!(500))]);
-            let found = bridge("search", &q).await?;
-            keys = found["songs"].as_array().into_iter().flatten().map(|s| s["key"].clone()).collect();
-        }
-        let tags = args.get("tags").filter(|t| truthy(t)).cloned().unwrap_or(json!({}));
-        args = Map::from_iter([("keys".into(), json!(keys)), ("tags".into(), tags)]);
-    }
-    Ok(args)
-}
-async fn music(a: &Value) -> Result<String, String> {
-    let cmd = a["command"].as_str().unwrap_or("");
-    let args = resolve(cmd, a["args"].as_object().cloned().unwrap_or_default()).await?;
-    let r = bridge(cmd, &args).await?;
-    Ok(describe(cmd, &r))
-}
-async fn playerctl(args: &[String]) -> (i32, String, String) {
-    let mut argv = vec!["playerctl".to_string()];
-    argv.extend(args.iter().cloned());
-    match ipc::run(&argv, Duration::from_secs(20)).await {
-        Ok(o) => (o.code, o.text().trim().to_string(), o.err().trim().to_string()),
-        Err(e) if e.ends_with("timed out") => (124, String::new(), "playerctl timed out".into()),
-        Err(e) => (127, String::new(), e),
-    }
-}
-async fn media(a: &Value) -> Result<String, String> {
-    let act = a["action"].as_str().unwrap_or("");
-    if act == "status" {
-        let format = "{{playerName}}: {{status}} {{artist}} - {{title}} ({{album}}) \
-                      {{duration(position)}}/{{duration(mpris:length)}} volume {{volume}}";
-        let (_, out, _) = playerctl(&["-a".into(), "metadata".into(), "--format".into(), format.into()]).await;
-        return Ok(if out.is_empty() { "No media players are running.".into() } else { out });
-    }
-    let mut argv = vec![];
-    if truthy(&a["player"]) {
-        argv.extend(["-p".to_string(), as_text(&a["player"])]);
-    }
-    if act == "volume" {
-        argv.extend(["volume".to_string(), format!("{:.2}", opt_f64(a, "volume").unwrap_or(0.5))]);
-    } else {
-        argv.push(act.to_string());
-    }
-    match playerctl(&argv).await {
-        (0, out, _) => Ok(if out.is_empty() { "Done.".into() } else { out }),
-        (_, _, err) => Err(if err.is_empty() { "Failed.".into() } else { err }),
-    }
-}
-pub async fn call(tool: &str, a: &Value) -> Value {
+pub async fn call(tool: &str, a: &V) -> V {
     mcp_result(match tool {
         "music" => music(a).await,
         "media" => media(a).await,

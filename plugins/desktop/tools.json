@@ -23,12 +23,6 @@
    "query_desc": "Read-only Hyprland state as JSON (hyprctl -j <what>): clients, workspaces, monitors, activewindow, devices, layers or version. For details the desktop tool leaves out.",
    "queries": ["clients", "workspaces", "monitors", "activewindow", "devices", "layers", "version"]
   },
-  "x11": {
-   "wm": "X11",
-   "action_desc": "Run an xdotool command, as `xdotool <command> <args>` takes it (window ids in decimal). Common ones: windowactivate N, set_desktop 1, set_desktop_for_window N 2, windowclose N, windowminimize N, windowsize N 800 600, windowmove N 0 0. Closing a window seimei did not open waits for the user's OK on their phone.",
-   "query_desc": "Read-only X11 state as JSON: windows and workspaces (EWMH desktops, as the desktop tool sees them), outputs, or root (the window manager's EWMH properties). For details the desktop tool leaves out.",
-   "queries": ["windows", "workspaces", "outputs", "root"]
-  },
   "kde": {
    "wm": "KDE Plasma",
    "action_desc": "Run a KDE window action: activate, close, minimize, maximize, fullscreen or keep-above with a window id (and on or off to set instead of toggle), to-desktop with a window id and a desktop number or name, desktop with a number or name to switch to it, new-desktop with a name. Closing a window seimei did not open waits for the user's OK on their phone.",

@@ -1,17 +1,16 @@
-//! `seimei browser-host`: the extension's native-messaging host, which the browser starts and talks to on stdin and stdout (a 4-byte native-endian length, then JSON).
-//! It relays each message as one JSON line to seimei's browser socket and back.
-//! It outlives seimei restarts by reconnecting, and ends when the browser closes stdin.
-use seimei_core::plugins::ipc;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-fn socket() -> PathBuf {
+use seimei_core::plugins::{ipc, link::runtime_path};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+fn sock() -> PathBuf {
     std::env::var_os("SEIMEI_BROWSER_SOCK")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| seimei_core::plugins::link::runtime_path("browser", false))
+        .unwrap_or_else(|| runtime_path("browser", false))
 }
 fn to_browser(out: &Mutex<std::io::Stdout>, msg: &[u8]) -> std::io::Result<()> {
     let mut o = out.lock().unwrap();
@@ -20,7 +19,7 @@ fn to_browser(out: &Mutex<std::io::Stdout>, msg: &[u8]) -> std::io::Result<()> {
     o.flush()
 }
 fn from_server(conn: Arc<Mutex<Option<UnixStream>>>, out: Arc<Mutex<std::io::Stdout>>) {
-    let path = socket();
+    let path = sock();
     loop {
         let s = ipc::connect_retry(&path, Duration::from_secs(3));
         *conn.lock().unwrap() = s.try_clone().ok();

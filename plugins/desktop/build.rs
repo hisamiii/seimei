@@ -1,10 +1,6 @@
 //! The desktop's MCP spec, one per window manager, in `$OUT_DIR/tools.json`.
-//! Generates each WM's native action and query tool schemas from compact metadata in `tools.json`.
-
-use std::path::PathBuf;
-
 use serde_json::{Map, Value, json};
-
+use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=tools.json");
     let src: Value = serde_json::from_str(&std::fs::read_to_string("tools.json").unwrap()).expect("tools.json");
@@ -12,25 +8,8 @@ fn main() {
     let mut out = Map::new();
     for (wm, own) in src["wms"].as_object().unwrap() {
         let wm_tools = [
-            json!({
-                "name": wm,
-                "_meta": {"anthropic/alwaysLoad": true},
-                "description": own["action_desc"],
-                "inputSchema": {
-                    "properties": {"action": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}},
-                    "required": ["action"],
-                    "type": "object"
-                }
-            }),
-            json!({
-                "name": format!("{wm}_query"),
-                "description": own["query_desc"],
-                "inputSchema": {
-                    "properties": {"what": {"type": "string", "enum": own["queries"]}},
-                    "required": ["what"],
-                    "type": "object"
-                }
-            }),
+            json!({"name": wm, "_meta": {"anthropic/alwaysLoad": true}, "description": own["action_desc"], "inputSchema": {"properties": {"action": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}}, "required": ["action"], "type": "object"}}),
+            json!({"name": format!("{wm}_query"), "description": own["query_desc"], "inputSchema": {"properties": {"what": {"type": "string", "enum": own["queries"]}}, "required": ["what"], "type": "object"}}),
         ];
         let mut tools = vec![];
         for t in base {
@@ -52,6 +31,6 @@ fn main() {
         }
         out.insert(wm.clone(), json!({"initialize": src["initialize"], "tools": tools}));
     }
-    let dest = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("tools.json");
-    std::fs::write(dest, Value::Object(out).to_string()).unwrap();
+    std::fs::write(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("tools.json"), Value::Object(out).to_string())
+        .unwrap();
 }
