@@ -1,625 +1,393 @@
-// Shared state, API, SSE/WS helpers, viewer, formatting, and harness metadata.
-import { $, h, svg, ICON } from './dom.js';
-export { $ };
+// Core: DOM hyperscript, SVG icons, state, HTTP/SSE, storage, formatters, passkeys, and theme engine.
+export const $ = (id) => document.getElementById(id);
+export const enc = encodeURIComponent;
+export const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+export const finePointer = () => matchMedia('(pointer: fine)').matches;
 
-export const finePointer = matchMedia('(pointer: fine)').matches;
-const lessMotion = matchMedia('(prefers-reduced-motion: reduce)');
-export const reduced = () => lessMotion.matches;
-const EASE_IN =
-  'linear(0, .103, .3, .506, .684, .817, .907, .962, .994, 1.009, 1.014, 1.014, 1.012, 1.008, 1.006, 1.003, 1)';
-const EASE_OUT = 'linear(0, .269, .585, .788, .897, .951, .978, .99, .995, .998, 1)';
-export function enter(node, from, ms = 370) {
-  node._leave?.cancel();
-  if (reduced()) return node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150 });
-  return node.animate([{ transform: from }, { transform: 'none' }], { duration: ms, easing: EASE_IN });
+const NS = 'http://www.w3.org/2000/svg';
+const isObj = (x) => x && typeof x === 'object' && !(x instanceof Node) && !Array.isArray(x);
+const flat = (xs) => xs.flat(Infinity).filter((k) => k != null && k !== false && k !== true);
+export const setKids = (el, ...kids) => el.replaceChildren(...flat(kids));
+
+export function h(spec, first, ...rest) {
+  const [tag, ...cls] = spec.split('.');
+  const props = isObj(first) ? first : null;
+  const el = document.createElement(tag);
+  if (tag === 'button' && !(props && 'type' in props)) el.type = 'button';
+  if (cls.length) el.className = cls.join(' ');
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = `${el.className} ${v}`.trim();
+    else if (k === 'style') {
+      if (typeof v === 'string') el.style.cssText = v;
+      else Object.entries(v).forEach(([a, b]) => (a[0] === '-' ? el.style.setProperty(a, b) : (el.style[a] = b)));
+    } else if (k === 'dataset') Object.assign(el.dataset, v);
+    else if (k === 'html') el.innerHTML = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k in el && !/^(role|list|form|aria-|data-)/.test(k)) el[k] = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of flat(props ? rest : [first, ...rest])) el.append(k instanceof Node ? k : String(k));
+  return el;
 }
-export function leave(node, to, ms = 180) {
-  const opts = reduced()
-    ? [{ opacity: 1 }, { opacity: 0 }]
-    : [{ transform: 'none' }, { transform: to }];
-  node._leave = node.animate(opts, reduced() ? { duration: 100, fill: 'forwards' } : { duration: ms, easing: EASE_OUT,
-    fill: 'forwards' });
-  return node._leave;
+
+export const button = (cls, props, ...kids) => h('button', { class: cls, ...props }, ...kids);
+export const btn = (cls, label, onClick, props) => button(`btn ${cls} sl`.trim(), { onClick, ...props }, label);
+export const ibtn = (cls, ic, label, onClick, props, sz = 20) => button(
+  `icon-btn ${cls} sl`.trim(), { 'aria-label': label, onClick, ...props }, svg(ic, sz),
+);
+export const onActivate = (fn) => (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), fn(e));
+export function svgEl(tag, attrs = {}, ...kids) {
+  const el = document.createElementNS(NS, tag);
+  Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, v));
+  flat(kids).forEach((k) => el.append(k));
+  return el;
 }
-export function say(text) {
-  const r = $('say');
-  if (!r || !text) return;
-  r.textContent = '';
-  requestAnimationFrame(() => { r.textContent = text; });
-}
+export const svg = (path, size = 16, cls = '') => svgEl('svg', {
+  width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+  'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+  ...(cls ? { class: cls } : {}),
+}, svgEl('path', { d: path }));
+
+export const ICON = {
+  check: 'M5 12.5l4.5 4.5L19 7.5', chev: 'M9 6l6 6-6 6', down: 'M6 9l6 6 6-6', back: 'M15 5l-7 7 7 7',
+  send: 'M12 19V5M5.5 11.5 12 5l6.5 6.5', close: 'M6 6l12 12M18 6L6 18', menu: 'M4 7h16M4 12h16M4 17h16',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5',
+  save: 'M12 4v11M7 10.5l5 5 5-5M5 19.5h14',
+  arch: 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4',
+  tasks: 'M9 6h11M9 12h11M9 18h11M4 6.5l1.3 1.3L7.5 5.5M4 12.5l1.3 1.3L7.5 11.5M4 18.5l1.3 1.3L7.5 17.5',
+  files: 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18',
+  tune: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z',
+  spark: 'M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z', alert: 'M12 7v6M12 17v.01',
+  thread: 'M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-4 3V8a2 2 0 0 1 2-2z',
+  time: 'M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 8v4l2.5 2',
+  term: 'M4 5h16v14H4zM7.5 10l3 2.5-3 2.5M12.5 15h4', laptop: 'M5 6h14v9H5zM3 18h18',
+  reboot: 'M12 3v8M7 6.5a7 7 0 1 0 10 0', notify: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0',
+  ask: 'M4 5h16v11H9l-5 4zM10 9.5a2 2 0 1 1 2.5 1.8c-.4.2-.5.5-.5.9M12 14v.1',
+  lock: 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12v9H6z', plan: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
+  edit: 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4',
+  key: 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5z',
+  reply: 'M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11', copy: 'M10 8h9v11h-9zM16 8V5H5v11h3',
+  open: 'M5 12h14M13 6l6 6-6 6', channel: 'M4 9h16M4 15h16M10 3 8 21M16 3l-2 18',
+  think: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
+  tool: 'M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-2.4z',
+  bash: 'M4 17l5-5-5-5M11 19h9', doc: 'M6 3h9l4 4v14H6zM14 3v5h5M9 13h6M9 17h6',
+  web: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3c3 3.5 3 14.5 0 18',
+  artifact: 'M9 8l-4 4 4 4M15 8l4 4-4 4', trash: 'M5 7h14M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V4h6v3',
+  bot: 'M7 8h10v11H7zM12 4v4M9.5 13v.5M14.5 13v.5', end: 'M7.5 7.5h9v9h-9z',
+  interrupted: 'M4 12a8 8 0 1 0 2.4-5.7M4 4.5v4h4', review: 'M6 4h12v17H6zM9 13l2.5 2.5 4.5-4.5',
+  openDot: 'M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8z', info: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 7.5v.01',
+  mic: 'M9 3.5h6v8a3 3 0 0 1-6 0v-8zM5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5',
+  mute: 'M9 9v2.5a3 3 0 0 0 4.6 2.5M5.5 11.5a6.5 6.5 0 0 0 10.4 5.2M4 4l16 16',
+  attach: 'M20 11.5l-7.8 7.8a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5', phone: 'M8 3h8v18H8zM11 17.5h2',
+  theme: 'M12 21a9 9 0 1 1 0-18c5 0 9 3.6 9 8 0 2.8-2.2 4-4.5 4H15a2 2 0 0 0-1.5 3.3A1.6 1.6 0 0 1 12 21z',
+  server: 'M4 5h16v5H4zM4 14h16v5H4z', audit: 'M12 3 4.5 6v5.5c0 4.4 3.1 8.2 7.5 9.5 4.4-1.3 7.5-5.1 7.5-9.5V6zM9 12h6',
+  logout: 'M15 4h4v16h-4M10 17l-5-5 5-5M5 12h11',
+  passkey: 'M7 20c.6-1.6 1-3.6 1-6.5a4 4 0 0 1 8 0c0 1.2-.1 2.4-.3 3.5M4.5 16.5a7 7 0 0 1 12-4.9',
+  talk: 'M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4',
+  newthread: 'M12 4H6v16h13v-7M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5z',
+  hangup: 'M4 14c2.5-2.5 5.2-3.5 8-3.5s5.5 1 8 3.5v3l-4-.8v-2a10 10 0 0 0-8 0v2l-4 .8z',
+};
+
+export const ls = {
+  get(k, def = null) {
+    try { return JSON.parse(localStorage.getItem(k) || 'null') ?? def; } catch { return def; }
+  },
+  set(k, v) {
+    try { localStorage.setItem(k, JSON.stringify(v)); } catch {}
+  },
+};
+let keepT = 0;
+export const keep = {
+  get: (k) => ls.get(`seimei.keep.${k}`),
+  set: (k, v) => (clearTimeout(keepT), (keepT = setTimeout(() => ls.set(`seimei.keep.${k}`, v), 500))),
+};
 
 export const S = {
-  brand: document.querySelector('meta[name="application-name"]')?.content?.trim() || 'seimei',
-  online: false, awaySince: null,
-  session: { connected: false, busy: false },
-  status: { s: 'connecting', text: 'connecting' },
-  tab: 'chat', unread: 0,
-  threads: [], workers: [], workersTotal: 0, sessions: [], usage: null,
-  voice: false, onCall: false,
-  harnesses: {}, harnessList: [], defaultHarness: '', threadHarness: '',
-  tasksCount: 0, tasksNeeds: 0, filesCount: 0,
+  tab: 'chat', lane: 'c', session: {}, workers: [], workersTotal: 0, sessions: [],
+  threads: [], threadsArchived: 0, tasks: [], tasksProjects: [], tasksArchived: 0,
+  watches: [], usage: {}, harnesses: { default: 'claude', thread: 'claude', items: [], list: {} },
+  commands: [], auth: false, passkeys: 0, cwd: '', voice: false, asr: null, onCall: false,
+  connected: false, offlineSince: 0, unread: 0,
+  name: document.querySelector('meta[name="application-name"]')?.content || 'seimei',
 };
-export const hooks = { chrome: () => {} };
-export const brand = () => S.brand || 'seimei';
-export const whoName = (who) => (!who || who === 'seimei' ? brand() : who);
-export const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+export const hooks = Object.fromEntries(
+  'drawer status tasks agents threads watches usage settings workerEvent sessionNudge'
+    .split(' ').map((k) => [k, () => {}]),
+);
+export const brand = () => S.name || 'seimei';
+export const harnessList = () => (S.harnesses?.items?.length
+  ? S.harnesses.items : Object.values(S.harnesses?.list || {}));
+export const harnessOf = (id) => harnessList().find((x) => x.id === id)
+  || S.harnesses?.list?.[id] || harnessList()[0] || null;
 
-export function applyBrand(name) {
-  const next = typeof name === 'string' && name.trim() ? name.trim() : S.brand || 'seimei';
-  if (next === S.brand) return;
-  S.brand = next;
-  document.title = next;
-  const hello = $('hello-name');
-  if (hello) hello.textContent = next;
-  const input = $('input');
-  if (input) {
-    input.placeholder = `Message ${next}`;
-    input.setAttribute('aria-label', `Message ${next}`);
+export async function req(path, opts = {}) {
+  const init = { ...opts };
+  const raw = init.body instanceof ArrayBuffer || init.body instanceof Blob
+    || init.body instanceof Uint8Array || typeof init.body === 'string';
+  if (init.body != null && !raw) {
+    init.headers = { 'Content-Type': 'application/json', ...init.headers };
+    init.body = JSON.stringify(init.body);
   }
-  hooks.chrome();
+  const r = await fetch(path, init);
+  if (r.status === 401 && !opts.allow401) { location.reload(); throw new Error('Unauthorized'); }
+  return r;
 }
-
-export function flash(root, id) {
-  const node = root.querySelector(`[data-id="${id}"]:not(.day, .trig, .evline)`) || root.querySelector(
-    `[data-id="${id}"]`);
-  if (!node) return null;
-  node.scrollIntoView({ block: 'center' });
-  node.classList.remove('flash');
-  void node.offsetWidth;
-  node.classList.add('flash');
-  return node;
-}
-
-const CLOCK_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-const DAY_LONG_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
-const DAY_SHORT_FMT = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
-export const clock = (t) => CLOCK_FMT.format(new Date(t * 1000));
-export const dayKey = (t) => new Date(t * 1000).toDateString();
-export const home = (p) => (p || '').replace(/^\/home\/[^/]+/, '~');
-export const plural = (n, one, many) => (n === 1 ? one : `${n} ${many}`);
-export function dayLabel(t) {
-  const d = new Date(t * 1000), yesterday = new Date(Date.now() - 864e5);
-  if (d.toDateString() === new Date().toDateString()) return 'Today';
-  if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
-  return DAY_LONG_FMT.format(d);
-}
-export const short = (t) => {
-  const s = Math.max(0, Date.now() / 1000 - t);
-  return s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` :
-    `${Math.floor(s / 86400)}d`;
-};
-export const ago = (t) => {
-  const s = Math.max(0, Date.now() / 1000 - t);
-  return s < 60 ? 'just now' : `${short(t)} ago`;
-};
-export function duration(sec) {
-  const s = Math.max(0, Math.round(sec || 0));
-  if (s < 60) return `${s}s`;
-  const m = Math.round(s / 60);
-  if (m < 60) return `${m}m`;
-  if (m < 2880) {
-    const h = Math.floor(m / 60), rem = m % 60;
-    return rem ? `${h}h ${rem}m` : `${h}h`;
-  }
-  return `${Math.round(m / 1440)}d`;
-}
-export const fmtPct = (u) => `${Number(Math.max(0, Number(u || 0) * 100).toFixed(2))}%`;
-export const fmtUsd = (n) => {
-  const v = Number(n || 0);
-  return `$${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(2)}`;
-};
-export function formatBytes(n) {
-  const bytes = Number(n) || 0;
-  if (bytes >= 1 << 20) return `${(bytes / (1 << 20)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  return `${bytes} B`;
-}
-export function at(t) {
-  const d = new Date(t * 1000);
-  if (d.toDateString() === new Date().toDateString()) return `at ${clock(t)}`;
-  return `on ${DAY_SHORT_FMT.format(d)} at ${clock(t)}`;
-}
-export function when(t) {
-  const d = new Date(t * 1000);
-  return d.toDateString() === new Date().toDateString() ? clock(t) : DAY_SHORT_FMT.format(d);
-}
-
-export function autosizeField(inp, state, maxH = 168, onGrow = null) {
-  const len = inp.value.length;
-  if (!len) {
-    state.len = 0;
-    if (inp.style.height) {
-      inp.style.height = '';
-      state.h = state.base || inp.offsetHeight;
-      onGrow?.();
-    }
-    return;
-  }
-  if (!inp.offsetHeight) return;
-  if (!state.base) state.base = inp.offsetHeight;
-  if (!state.h) state.h = inp.offsetHeight;
-  let next = state.h;
-  if (inp.scrollHeight > state.h) next = Math.min(inp.scrollHeight, maxH);
-  else if (len <= (state.len || 0) && state.h > state.base) {
-    const field = inp.parentElement, lock = field ? field.offsetHeight : 0;
-    if (field && lock) field.style.minHeight = `${lock}px`;
-    inp.style.height = 'auto';
-    next = Math.max(state.base, Math.min(inp.scrollHeight, maxH));
-    inp.style.height = `${next}px`;
-    if (field) field.style.minHeight = '';
-  }
-  state.len = len;
-  if (next !== state.h) {
-    inp.style.height = `${next}px`;
-    state.h = next;
-    onGrow?.();
-  }
-}
-
-const SHAPES = ['cookie4', 'cookie12', 'cookie6', 'sunny', 'cookie9', 'flower', 'clover8', 'clover4', 'puffy-diamond',
-  'gem', 'pentagon'];
-function nameHash(name) {
-  let h = 0;
-  for (const c of name || '') h = (h * 101 + c.charCodeAt(0)) >>> 0;
-  return h;
-}
-const shapeOf = (name) => SHAPES[nameHash(name) % SHAPES.length];
-function phaseOf(name) {
-  let x = (nameHash(name) ^ 736562) >>> 0;
-  x = (x ^ (x >>> 16)) >>> 0;
-  x = Math.imul(x, 0x45d9f3b) >>> 0;
-  x = (x ^ (x >>> 16)) >>> 0;
-  return (x % 96) * 50;
-}
-export function wearShape(node, name) {
-  node.style.setProperty('--me', `var(--shape-${shapeOf(name)})`);
-  node.style.animationDelay = `-${phaseOf(name)}ms, 0ms`;
-}
-
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', default:
-  'Default' };
-export const humanEffort = (v) => EFFORT_LABELS[v] || (v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Default');
-export const humanModel = (v) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Default');
-
-function parseHarnesses(raw) {
-  const out = {}, list = [];
-  if (!raw || typeof raw !== 'object') return { out, list };
-  const entries = Array.isArray(raw)
-    ? raw.filter((v) => v && typeof v === 'object' && v.id).map((v) => [v.id, v])
-    : Object.entries(raw);
-  for (const [k, v] of entries) {
-    if (!v || typeof v !== 'object') continue;
-    const id = String(k).replace(/^acp:/, '');
-    const models = Array.isArray(v.models) ? v.models.filter((m) => typeof m === 'string' && m) : null;
-    const hasEfforts = Array.isArray(v.efforts);
-    const effort = hasEfforts ? v.efforts.length > 0
-      : typeof v.effort === 'boolean' ? v.effort
-      : typeof v.supports_effort === 'boolean' ? v.supports_effort : true;
-    const efforts = hasEfforts ? v.efforts.filter((e) => typeof e === 'string' && e) : (effort ? EFFORTS : []);
-    const item = {
-      id, label: v.label || id.charAt(0).toUpperCase() + id.slice(1), models,
-      default_model: v.default_model || '', default_effort: v.default_effort || '',
-      effort, efforts, capabilities: v.capabilities || null,
-    };
-    out[id] = item;
-    list.push(item);
-  }
-  return { out, list };
-}
-
-export function setHello(data) {
-  if (!data || typeof data !== 'object') return;
-  const h = data.harnesses;
-  if (h && typeof h === 'object') {
-    const src = Array.isArray(h.items) && h.items.length ? h.items : (h.list && typeof h.list === 'object' ? h.list :
-      h);
-    const parsed = parseHarnesses(src);
-    S.harnesses = parsed.out;
-    S.harnessList = parsed.list;
-    if (typeof h.default === 'string') S.defaultHarness = h.default.replace(/^acp:/, '');
-    if (typeof h.thread === 'string') S.threadHarness = h.thread.replace(/^acp:/, '');
-  }
-  if (typeof data.default_harness === 'string') S.defaultHarness = data.default_harness.replace(/^acp:/, '');
-  else if (!S.defaultHarness && typeof data.harness === 'string') S.defaultHarness = data.harness.replace(/^acp:/, '');
-}
-export const harnessItems = () => (S.harnessList?.length ? S.harnessList : Object.values(S.harnesses || {}));
-export function harnessLabel(raw) {
-  if (!raw) return '';
-  const id = String(raw).replace(/^acp:/, '');
-  const entry = (S.harnesses || {})[id];
-  return entry?.label || id.charAt(0).toUpperCase() + id.slice(1);
-}
-function lookupHarness(map, raw) {
-  if (!raw) return null;
-  const id = raw.replace(/^acp:/, '');
-  return map[id] || map[raw] || null;
-}
-function harnessEntry(r, kind) {
-  const map = S.harnesses || {}, keys = Object.keys(map);
-  if (!keys.length) return null;
-  const explicit = (r?.harness || '').trim();
-  const byExplicit = lookupHarness(map, explicit);
-  if (byExplicit) return byExplicit;
-  if (r?.model) for (const v of Object.values(map)) if (v.models?.includes(r.model)) return v;
-  const fallback = ((kind === 'thread' ? S.threadHarness : '') || S.defaultHarness || S.session?.harness || '').trim();
-  return lookupHarness(map, fallback) || map.default || map[keys[0]] || null;
-}
-export function harnessModels(r, kind) {
-  if (Array.isArray(r?.models) && r.models.length) return r.models;
-  const entry = harnessEntry(r, kind);
-  if (entry && Array.isArray(entry.models)) {
-    if (!entry.models.length) return [];
-    const base = [...entry.models];
-    if (r?.model && !base.includes(r.model)) base.unshift(r.model);
-    return base;
-  }
-  const base = ['opus', 'sonnet', 'haiku'];
-  if (r?.model && !base.includes(r.model)) base.unshift(r.model);
-  return base;
-}
-export function harnessEfforts(r, kind) {
-  if (r?.effort_supported === false || r?.supports_effort === false) return [];
-  if (Array.isArray(r?.efforts)) return r.efforts;
-  const entry = harnessEntry(r, kind);
-  if (entry) return entry.effort ? (entry.efforts.length ? entry.efforts : EFFORTS) : [];
-  return EFFORTS;
-}
-
-export const toLogin = () => location.reload();
-
-const KEEP = 'seimei.keep.', PAGES = 20, saves = {}, pendingSaves = {};
-export const keep = {
-  read(key) {
-    try { return JSON.parse(localStorage.getItem(KEEP + key)); } catch { return null; }
-  },
-  later(key, data, delay = 2500) {
-    clearTimeout(saves[key]);
-    pendingSaves[key] = data;
-    saves[key] = setTimeout(() => {
-      delete saves[key];
-      const fn = pendingSaves[key];
-      delete pendingSaves[key];
-      if (fn) keep.write(key, typeof fn === 'function' ? fn() : fn);
-    }, delay);
-  },
-  flush() {
-    for (const key of Object.keys(pendingSaves)) {
-      clearTimeout(saves[key]);
-      delete saves[key];
-      const fn = pendingSaves[key];
-      delete pendingSaves[key];
-      if (fn) keep.write(key, typeof fn === 'function' ? fn() : fn);
-    }
-  },
-  write(key, data) {
-    const index = keep.read('index') || {};
-    index[key] = Date.now();
-    const pages = Object.keys(index).filter((k) => k !== 'chat').sort((a, b) => index[b] - index[a]);
-    for (const k of pages.slice(PAGES)) keep.drop(k, index);
-    for (;;) {
-      try {
-        localStorage.setItem(KEEP + key, JSON.stringify(data));
-        localStorage.setItem(KEEP + 'index', JSON.stringify(index));
-        return;
-      } catch {
-        const old = Object.keys(index).filter((k) => k !== key && k !== 'chat').sort((a, b) => index[a] - index[b])[0];
-        if (!old) return;
-        keep.drop(old, index);
-      }
-    }
-  },
-  drop(key, index = null) {
-    try { localStorage.removeItem(KEEP + key); } catch {}
-    if (index) delete index[key];
-  },
-};
-
-export async function getJSON(path, gone) {
-  const r = await fetch(path).catch(() => null);
-  if (r?.status === 401) toLogin();
-  if (r?.status === 404) gone?.();
-  return r?.ok ? r.json() : null;
-}
-export async function post(path, body) {
-  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
-    body) });
-  if (r.status === 401) toLogin();
-  if (!r.ok) throw new Error(`${r.status}`);
-  return r.json();
-}
-export async function postJSON(path, body) {
-  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
-    body) }).catch(() => null);
-  if (r?.status === 401) toLogin();
-  const j = await r?.json().catch(() => null);
-  return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true }
-    : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
-}
-export async function putJSON(path, body) {
-  const r = await fetch(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
-    body) });
-  if (r.status === 401) { toLogin(); return null; }
-  const data = await r.json().catch(() => null);
-  if (!r.ok) throw new Error(data?.error || `Save failed (${r.status})`);
+export async function api(path, opts) {
+  const r = await req(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(data.error || `HTTP ${r.status}`), { status: r.status, data });
   return data;
 }
-export async function upload(file) {
-  const r = await fetch(`api/upload?name=${encodeURIComponent(file.name || 'file')}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
-  });
-  if (r.status === 401) toLogin();
-  const body = await r.json().catch(() => null);
-  if (!r.ok || !body?.id) throw new Error(body?.error || 'upload failed');
-  return body;
+export const post = (path, body = {}, opts = {}) => api(path, { method: 'POST', body, ...opts });
+export const put = (path, body = {}, opts = {}) => api(path, { method: 'PUT', body, ...opts });
+
+let lastPres = '';
+export function setPresence(view) {
+  const v = String(view || 'chat').slice(0, 20);
+  if (v === lastPres) return;
+  lastPres = v;
+  req('api/presence', { method: 'POST', body: { view: v }, keepalive: v === 'hidden', allow401: true }).catch(() => {});
 }
 
-export function wsUrl(path, params = {}) {
-  const url = new URL(path, location.href);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  for (const [k, v] of Object.entries(params)) if (v != null) url.searchParams.set(k, String(v));
-  return url;
-}
-export function openSocket(path, { params, binary = true, onOpen, onMessage, onClose, onError } = {}) {
-  const ws = new WebSocket(wsUrl(path, params));
-  if (binary) ws.binaryType = 'arraybuffer';
-  if (onOpen) ws.onopen = onOpen;
-  if (onMessage) ws.onmessage = onMessage;
-  if (onClose) ws.onclose = onClose;
-  if (onError) ws.onerror = onError;
-  return ws;
-}
-
-// SSE stream with reconnect, watchdog, suspend/resume, and visibility handling.
-export function createStream({ getAfter, onEvent, onOpen, onLost, onAway, onAuthFail, onHidden, onVisible,
-  onPageHide }) {
-  let source = null, retryTimer = 0, retryDelay = 2000, watchdogTimer = 0, hideTimer = 0, awayTimer = 0;
-  let connGen = 0, ready = false, lastSeen = 0, quietUntil = 0;
-  const SILENT = 75000, RESUME_STALE = 20000, GRACE = 8000, HIDE_SSE_MS = 15000, MAX_RETRY_MS = 60000;
-  const jitter = (ms) => Math.round(ms * (0.8 + Math.random() * 0.4));
-  function clearWatchdog() { clearTimeout(watchdogTimer); watchdogTimer = 0; }
-  function resetWatchdog() {
-    clearWatchdog();
-    if (document.hidden || !source) return;
-    watchdogTimer = setTimeout(() => {
-      watchdogTimer = 0;
-      if (document.hidden || !source) return;
-      if (Date.now() - lastSeen >= SILENT) { lost(); connect(); }
-      else resetWatchdog();
-    }, SILENT);
-  }
-  function suspend() {
-    hideTimer = 0;
-    if (!document.hidden || S.onCall || !source) return;
-    connGen++;
-    clearWatchdog();
-    clearTimeout(retryTimer);
-    retryTimer = 0;
-    source.close();
-    source = null;
-    S.online = false;
-  }
-  function lost() {
-    clearWatchdog();
-    if (S.online && !document.hidden && Date.now() > quietUntil) S.awaySince = Date.now();
-    S.online = false;
-    onLost?.();
-    clearTimeout(awayTimer);
-    awayTimer = setTimeout(() => onAway?.(), 4500);
-  }
-  function scheduleReconnect(gen) {
-    if (gen !== connGen || document.hidden || navigator.onLine === false) return;
-    clearTimeout(retryTimer);
-    const wait = jitter(retryDelay);
-    retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS);
-    retryTimer = setTimeout(connect, wait);
-  }
-  function connect() {
-    if (!ready) return;
-    if (document.hidden && !S.onCall) return;
-    if (navigator.onLine === false) { lost(); return; }
-    clearTimeout(retryTimer);
-    retryTimer = 0;
-    clearTimeout(hideTimer);
-    hideTimer = 0;
-    const gen = ++connGen;
-    source?.close();
-    lastSeen = Date.now();
-    const es = new EventSource(`api/stream?after=${getAfter()}&ping=45&cap=250`);
-    source = es;
-    resetWatchdog();
-    es.onopen = () => {
-      if (gen !== connGen) return;
-      retryDelay = 2000;
-      S.online = true;
-      S.awaySince = null;
-      lastSeen = Date.now();
-      resetWatchdog();
-      onOpen?.();
-    };
-    es.onmessage = (e) => {
-      if (gen !== connGen) return;
-      lastSeen = Date.now();
-      resetWatchdog();
-      try { onEvent(JSON.parse(e.data)); } catch {}
-    };
-    es.onerror = () => {
-      if (gen !== connGen) return;
-      lost();
-      if (document.hidden && !S.onCall) { source?.close(); source = null; return; }
-      if (es.readyState === EventSource.CLOSED) {
-        const again = () => scheduleReconnect(gen);
-        fetch('api/auth/me').then((r) => {
-          if (gen !== connGen) return;
-          if (r.status === 401) onAuthFail?.();
-          else again();
-        }).catch(again);
-      }
-    };
-  }
-  function resume() {
-    if (S.online && source && Date.now() - lastSeen < RESUME_STALE) { resetWatchdog(); return; }
-    retryDelay = 2000;
-    const since = Date.now();
-    quietUntil = since + GRACE;
-    S.awaySince = null;
-    S.online = false;
-    onLost?.();
-    connect();
-    setTimeout(() => {
-      if (!S.online && !S.awaySince && !document.hidden) { S.awaySince = since; onAway?.(); }
-    }, GRACE);
-  }
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      onHidden?.();
-      clearWatchdog();
-      clearTimeout(retryTimer);
-      retryTimer = 0;
-      if (!S.onCall && source && !hideTimer) hideTimer = setTimeout(suspend, HIDE_SSE_MS);
-      return;
-    }
-    clearTimeout(hideTimer);
-    hideTimer = 0;
-    resume();
-    onVisible?.();
-  });
-  window.addEventListener('online', () => {
-    if (!document.hidden && ready && !S.online) { retryDelay = 2000; connect(); }
-  });
-  window.addEventListener('pageshow', (e) => { if (e.persisted) resume(); });
-  window.addEventListener('pagehide', () => onPageHide?.());
-  return {
-    connect, suspend, resume, lost,
-    setReady: () => { ready = true; },
-    retryNow: () => { retryDelay = 2000; connect(); },
+export function createStream({ getAfter, onEvent, onStatus }) {
+  const s = { es: null, retry: 0, watch: 0, susp: 0, grace: 0, backoff: 2000, up: false };
+  const drop = () => (s.es?.close(), (s.es = null));
+  const mark = (up) => s.up !== up && ((s.up = S.connected = up),
+    up ? (clearTimeout(s.grace), (s.grace = 0), (S.offlineSince = 0)) : (S.offlineSince ||= Date.now()), onStatus(up));
+  const sched = () => !s.retry && (!document.hidden || S.onCall) && (
+    (s.retry = setTimeout(connect, s.backoff * (0.8 + Math.random() * 0.4))),
+    (s.backoff = Math.min(60000, s.backoff * 1.7))
+  );
+  const touch = (up = false) => {
+    if (up) ((s.backoff = 2000), mark(true));
+    clearTimeout(s.watch);
+    s.watch = setTimeout(() => (drop(), mark(false), sched()), 75000);
   };
+  const connect = () => {
+    clearTimeout(s.retry);
+    s.retry = 0;
+    drop();
+    s.es = Object.assign(new EventSource(`api/stream?after=${enc(getAfter())}&ping=45&cap=250`), {
+      onopen: () => touch(true),
+      onmessage(e) { touch(true); try { onEvent(JSON.parse(e.data)); } catch {} },
+      async onerror() {
+        if (s.es?.readyState === EventSource.CLOSED) {
+          drop();
+          clearTimeout(s.watch);
+          try { if ((await fetch('api/auth/me')).status === 401) return location.reload(); } catch {}
+          mark(false);
+          sched();
+        } else if (!s.grace) {
+          s.grace = setTimeout(() => ((s.grace = 0), (!s.es || s.es.readyState !== 1) && mark(false)), 8000);
+        }
+      },
+    });
+    touch(false);
+  };
+  const wake = () => {
+    clearTimeout(s.susp);
+    s.susp = 0;
+    navigator.serviceWorker?.ready?.then((r) => r.getNotifications?.())
+      .then((ns) => ns?.forEach((n) => n.close())).catch(() => {});
+    if (!s.es || s.es.readyState === EventSource.CLOSED) ((s.backoff = 2000), connect());
+  };
+  const doc = document.documentElement.classList;
+  document.addEventListener('visibilitychange', () => {
+    doc.toggle('doc-hidden', document.hidden);
+    if (!document.hidden) return wake();
+    setPresence('hidden');
+    if (!S.onCall) s.susp = setTimeout(() => document.hidden && !S.onCall && drop(), 15000);
+  });
+  addEventListener('blur', () => doc.add('doc-blur'));
+  addEventListener('focus', () => doc.remove('doc-blur'));
+  addEventListener('online', wake);
+  addEventListener('pageshow', (e) => e.persisted && wake());
+  return { start: connect, reconnect: () => ((s.backoff = 2000), connect()) };
 }
 
-// Full-screen picture viewer with zoom and pinch.
-const viewer = $('viewer'), vimg = $('viewer-img'), vsave = $('viewer-save');
-let zoom = { s: 1, x: 0, y: 0 }, vtoken = 0;
-function place() {
-  vimg.style.transform = `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})`;
-  viewer.classList.toggle('zoomed', zoom.s > 1);
+const toDate = (ts) => new Date(ts > 1e12 ? ts : ts * 1000);
+export const fmtTime = (ts) => (ts ? toDate(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '');
+export function fmtDay(ts) {
+  if (!ts) return '';
+  const [d, now] = [toDate(ts), new Date()];
+  if (d.toDateString() === now.toDateString()) return 'Today';
+  if (d.toDateString() === new Date(now - 86400000).toDateString()) return 'Yesterday';
+  return d.toLocaleDateString([], {
+    month: 'short', day: 'numeric', ...(d.getFullYear() !== now.getFullYear() && { year: 'numeric' }),
+  });
 }
-function zoomAt(f, px, py) {
-  const s = Math.min(8, Math.max(1, zoom.s * f));
-  const r = viewer.getBoundingClientRect();
-  const cx = px - r.left - r.width / 2, cy = py - r.top - r.height / 2, k = s / zoom.s;
-  zoom = s === 1 ? { s: 1, x: 0, y: 0 } : { s, x: cx - (cx - zoom.x) * k, y: cy - (cy - zoom.y) * k };
-  place();
-}
-export function view(src, { full = null, save = null } = {}) {
-  const mine = ++vtoken;
-  zoom = { s: 1, x: 0, y: 0 };
-  place();
-  vimg.src = src;
-  vsave.hidden = !save;
-  if (save) vsave.href = save;
-  if (viewer.hidden) history.pushState({ viewer: true }, '');
-  viewer.hidden = false;
-  if (full && full !== src) {
-    const big = new Image();
-    big.onload = () => { if (mine === vtoken && !viewer.hidden) vimg.src = full; };
-    big.src = full;
-  }
-}
-export const viewing = () => !viewer.hidden;
-export function closeView(fromHistory = false) {
-  if (viewer.hidden) return;
-  viewer.hidden = true;
-  vimg.removeAttribute('src');
-  vtoken++;
-  if (!fromHistory && history.state?.viewer) history.back();
-}
-const pts = new Map();
-let pinch = null, moved = false;
-vimg.addEventListener('pointerdown', (e) => {
-  vimg.setPointerCapture(e.pointerId);
-  pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  moved = false;
-  if (pts.size === 2) {
-    const [a, b] = [...pts.values()];
-    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), s: zoom.s };
-  }
-});
-vimg.addEventListener('pointermove', (e) => {
-  const was = pts.get(e.pointerId);
-  if (!was) return;
-  const now = { x: e.clientX, y: e.clientY };
-  pts.set(e.pointerId, now);
-  if (Math.hypot(now.x - was.x, now.y - was.y) > 2) moved = true;
-  if (pts.size === 2 && pinch) {
-    const [a, b] = [...pts.values()];
-    zoomAt(pinch.s * Math.hypot(a.x - b.x, a.y - b.y) / pinch.d / zoom.s, (a.x + b.x) / 2, (a.y + b.y) / 2);
-  } else if (pts.size === 1 && zoom.s > 1) {
-    zoom.x += now.x - was.x;
-    zoom.y += now.y - was.y;
-    place();
-  }
-});
-const lift = (e) => { pts.delete(e.pointerId); if (pts.size < 2) pinch = null; };
-vimg.addEventListener('pointerup', lift);
-vimg.addEventListener('pointercancel', lift);
-vimg.addEventListener('dblclick', (e) => zoomAt(zoom.s > 1 ? 1 / zoom.s : 2.5, e.clientX, e.clientY));
-viewer.addEventListener('wheel', (e) => { e.preventDefault(); zoomAt(Math.exp(-e.deltaY / 300), e.clientX, e.clientY);
-  }, { passive: false });
-viewer.addEventListener('click', (e) => {
-  if (e.target.closest('.viewer-bar')) return;
-  if (e.target === vimg && (zoom.s > 1 || moved)) return;
-  closeView();
-});
-$('viewer-close').addEventListener('click', () => closeView());
-vsave.append(svg(ICON.save, 20));
-$('viewer-close').append(svg(ICON.close, 20));
+export const when = (ts) => (!ts ? '' : toDate(ts).toDateString() === new Date().toDateString() ? fmtTime(ts)
+  : toDate(ts).toLocaleDateString([], Math.abs((Date.now() - toDate(ts).getTime()) / 86400000) < 7
+    ? { weekday: 'short' } : { month: 'short', day: 'numeric' }));
+export const groupBy = (items, keyFn) => {
+  const m = new Map();
+  items.forEach((it) => { const k = keyFn(it); (m.get(k) || m.set(k, []).get(k)).push(it); });
+  return [...m.entries()];
+};
+export const groupByDay = (items, tsFn) => groupBy(items, (it) => fmtDay(tsFn(it)) || 'Earlier');
+export const relTime = (ts) => {
+  if (!ts) return '';
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - (ts > 1e12 ? ts / 1000 : ts)));
+  return s < 45 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m`
+    : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
+};
+export const dur = (sec, s = Math.max(0, Math.round(sec || 0)), m = Math.floor(s / 60)) => (s < 60 ? `${s}s`
+  : m < 60 ? `${m}m` : (m % 60 && m < 720 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 60)}h`));
+export const formatBytes = (n, v = Number(n || 0)) => (v < 1024 ? `${v} B`
+  : v < 1048576 ? `${(v / 1024).toFixed(v < 10240 ? 1 : 0)} KB` : `${(v / 1048576).toFixed(1)} MB`);
+export const fmtPct = (v) => `${Math.round(Math.max(0, Number(v || 0)) * 100)}%`;
+export const fmtUsd = (v, n = Number(v || 0)) => `$${n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2)}`;
+export const fmtTok = (n, v = Number(n || 0)) => (v >= 1e6 ? `${(v / 1e6).toFixed(1).replace(/\.0$/, '')}M`
+  : v >= 1e3 ? `${Math.round(v / 1e3)}k` : String(Math.round(v)));
 
-// Shared relative-time cadence for Agents and Threads.
-export const pageFocused = () => !document.hidden && document.hasFocus();
-export function refreshRelativeTimes(root) {
-  for (const t of root.querySelectorAll('time[data-since]')) {
-    const since = Number(t.dataset.since);
-    if (!since) continue;
-    const text = t.dataset.fmt === 'when' ? when(since) : short(since);
-    if (t.textContent !== text) t.textContent = text;
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+export const unb64 = (s) => Uint8Array.from(
+  atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0),
+);
+const pkApi = async (path, body = {}) => {
+  const r = await req(path, { method: 'POST', body, allow401: true });
+  return { status: r.status, ok: r.ok, data: await r.json().catch(() => ({})) };
+};
+const credJSON = (c, r = c.response) => ({
+  id: c.id, rawId: b64(c.rawId), type: c.type, authenticatorAttachment: c.authenticatorAttachment ?? null,
+  clientExtensionResults: c.getClientExtensionResults?.() ?? {},
+  response: r.attestationObject
+    ? { clientDataJSON: b64(r.clientDataJSON), attestationObject: b64(r.attestationObject),
+      transports: r.getTransports?.() ?? [] }
+    : { clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.authenticatorData),
+      signature: b64(r.signature), userHandle: r.userHandle ? b64(r.userHandle) : null },
+});
+async function pkFlow(reg, name) {
+  const o = await pkApi(`api/auth/passkey/${reg ? 'register/' : ''}options`);
+  if (!o.ok) return { ok: false, status: o.status };
+  o.data.challenge = unb64(o.data.challenge);
+  const k = reg ? 'excludeCredentials' : 'allowCredentials';
+  if (reg) o.data.user.id = unb64(o.data.user.id);
+  o.data[k] = (o.data[k] || []).map((c) => ({ ...c, id: unb64(c.id) }));
+  try {
+    const cred = await navigator.credentials[reg ? 'create' : 'get']({ publicKey: o.data });
+    return await pkApi(`api/auth/passkey/${reg ? 'register' : 'login'}`,
+      reg ? { credential: credJSON(cred), name } : credJSON(cred));
+  } catch (e) {
+    return { ok: false, cancelled: !reg || e.name === 'NotAllowedError', exists: e.name === 'InvalidStateError' };
   }
 }
-export function nextRelativeDelay(root) {
-  const nowS = Date.now() / 1000;
-  let minAge = Infinity;
-  for (const t of root.querySelectorAll('time[data-since]')) {
-    const since = Number(t.dataset.since);
-    if (!since) continue;
-    const age = Math.max(0, nowS - since);
-    if (age < minAge) minAge = age;
-  }
-  if (!Number.isFinite(minAge) || minAge >= 86400) return 0;
-  return minAge < 3600 ? 30000 : 60000;
+export const passkey = {
+  supported: () => !!window.PublicKeyCredential,
+  api: pkApi, login: () => pkFlow(false), register: (name) => pkFlow(true, name),
+  deviceName: () => {
+    const m = navigator.userAgent.match(/Android|iPhone|iPad|Linux|Mac|Windows/);
+    return `${m ? (m[0] === 'iPad' ? 'iPhone' : m[0]) : 'Browser'}, ${new Date().toLocaleDateString()}`;
+  },
+};
+
+const THEMES = ['catppuccin', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
+const [themeFiles, darkMq, themeListeners] = [{}, matchMedia('(prefers-color-scheme: dark)'), new Set()];
+let [serverSeed, seedFetched, serverThemeCfg] = [ls.get('seimei.themeSeed'), false, null];
+try { serverThemeCfg = JSON.parse(document.querySelector('meta[name="seimei-theme"]')?.content || 'null'); } catch {}
+
+export const availableThemes = () => (serverThemeCfg?.custom ? ['custom', ...THEMES] : THEMES);
+export const phoneSeed = () => serverSeed;
+export const isDarkTheme = (p = themePrefs()) => p.mode === 'dark' || (p.mode === 'system' && darkMq.matches);
+export const seedOf = (p = themePrefs()) => serverSeed?.seed || p.seed || '#6750a4';
+export const onTheme = (f) => themeListeners.add(f);
+export const themeFile = (name) => (themeFiles[name]
+  ||= fetch(new URL(`./themes/${name}.json`, import.meta.url)).then((r) => r.json()));
+
+export function themePrefs() {
+  const [saved, cfg] = [ls.get('seimei.theme', {}), serverThemeCfg || {}];
+  const p = {
+    theme: saved.theme ?? cfg.preset ?? 'catppuccin', mode: saved.mode ?? cfg.mode ?? 'system',
+    accent: saved.accent ?? cfg.accent ?? null, seed: saved.seed ?? cfg.seed ?? null,
+  };
+  if (!availableThemes().includes(p.theme)) p.theme = 'catppuccin';
+  return p;
 }
-let relTimer = 0, relState = null;
-export function syncRelativeTimer(root, active) {
-  relState = { root, active };
-  clearTimeout(relTimer);
-  relTimer = 0;
-  if (!active()) return;
-  const delay = nextRelativeDelay(root);
-  if (!delay) return;
-  relTimer = setTimeout(() => {
-    relTimer = 0;
-    if (!active()) return;
-    refreshRelativeTimes(root);
-    syncRelativeTimer(root, active);
-  }, delay);
+
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const mix = (a, b, t) => '#' + rgb(a)
+  .map((v, i) => Math.round(v * t + rgb(b)[i] * (1 - t)).toString(16).padStart(2, '0')).join('');
+const MCU_PAIRS = (
+  'surface surface-low:surfaceContainerLow surface-lowest:surfaceContainerLowest container:surfaceContainer '
+  + 'container-high:surfaceContainerHigh container-highest:surfaceContainerHighest primary on-primary:onPrimary '
+  + 'primary-container:primaryContainer on-primary-container:onPrimaryContainer inverse-primary:inversePrimary '
+  + 'tonal:secondaryContainer on-tonal:onSecondaryContainer error on-error:onError error-container:errorContainer '
+  + 'on-error-container:onErrorContainer text:onSurface text-2:onSurfaceVariant outline'
+).split(' ').map((s) => s.split(':'));
+
+async function materialTokens(f, dark, seed) {
+  const { Hct, SchemeTonalSpot, argbFromHex, hexFromArgb } = await import('./mcu.js');
+  const m = new SchemeTonalSpot(Hct.fromInt(argbFromHex(seed)), dark, 0);
+  const t = Object.fromEntries(MCU_PAIRS.map(([k, mk]) => [k, hexFromArgb(m[mk || k])]));
+  const side = f[dark ? 'dark' : 'light'];
+  const box = (c) => mix(c, t.surface, dark ? 0.18 : 0.14);
+  const on = (c) => mix(c, dark ? '#ffffff' : '#000000', dark ? 0.46 : 0.5);
+  return Object.assign(t, {
+    tint: mix(t.primary, t.surface, 0.07), 'text-3': mix(t['text-2'], t.surface, dark ? 0.78 : 0.86),
+    ok: side.ok, warn: side.warn, 'warn-container': box(side.warn), 'on-warn-container': on(side.warn),
+    'ok-container': box(side.ok), 'on-ok-container': on(side.ok), tints: side.tints,
+    'on-warn': dark ? mix(side.warn, '#000000', 0.22) : '#ffffff',
+    'on-ok': dark ? mix(side.ok, '#000000', 0.18) : '#ffffff',
+  });
 }
-export function resyncRelativeTimer() {
-  if (relState) syncRelativeTimer(relState.root, relState.active);
+
+export async function themeTokens(name, dark, p = themePrefs()) {
+  const f = await themeFile(name);
+  if (f.dynamic) return materialTokens(f, dark, seedOf(p));
+  const [side, t] = [dark ? 'dark' : 'light', { ...f[dark ? 'dark' : 'light'] }];
+  const acc = f.accents && (p.accent || f.accent);
+  if (acc && f.accents[side]?.[acc]) Object.assign(t, f.accents[side][acc]);
+  t['on-error'] ||= dark ? mix(t.error, '#000000', 0.18) : '#ffffff';
+  t['on-ok'] ||= dark ? mix(t.ok, '#000000', 0.18) : '#ffffff';
+  return t;
 }
-window.addEventListener('blur', resyncRelativeTimer);
-window.addEventListener('focus', () => {
-  resyncRelativeTimer();
-  if (relState?.active()) refreshRelativeTimes(relState.root);
-});
-document.addEventListener('visibilitychange', () => {
-  resyncRelativeTimer();
-  if (!document.hidden && relState?.active()) refreshRelativeTimes(relState.root);
-});
+
+export const setThemeVars = (node, t) => Object.entries(t)
+  .forEach(([k, v]) => typeof v === 'string' && k !== 'label' && node.style.setProperty(`--${k}`, v));
+
+async function applyTheme(p = themePrefs()) {
+  const d = isDarkTheme(p);
+  const t = await themeTokens(availableThemes().includes(p.theme) ? p.theme : 'catppuccin', d, p);
+  setThemeVars(document.documentElement, t);
+  document.documentElement.style.colorScheme = d ? 'dark' : 'light';
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.surface);
+  const sig = `${document.querySelector('meta[name="seimei-theme"]')?.content || ''}|`
+    + `${document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || ''}`;
+  const vars = Object.fromEntries(Object.entries(t).filter(([k, v]) => typeof v === 'string' && k !== 'label'));
+  ls.set('seimei.themeVars', { dark: d, sig, vars });
+  themeListeners.forEach((f) => f(t));
+  return t;
+}
+const fetchSeed = () => !seedFetched && ((seedFetched = true),
+  fetch('api/theme').then((r) => (r.ok ? r.json() : null)).then(phoneTheme).catch(() => {}));
+export function setTheme(change) {
+  ls.set('seimei.theme', { ...ls.get('seimei.theme', {}), ...change });
+  const p = themePrefs();
+  if (p.theme === 'material-you') fetchSeed();
+  return applyTheme(p);
+}
+export function applyServerTheme(cfg) {
+  const next = cfg && typeof cfg === 'object' ? {
+    preset: cfg.preset || null, mode: cfg.mode || null, accent: cfg.accent || null,
+    seed: cfg.seed || null, custom: !!cfg.custom,
+  } : null;
+  if (cfg?.custom && typeof cfg.custom === 'object') themeFiles.custom = Promise.resolve(cfg.custom);
+  else if (!next?.custom) delete themeFiles.custom;
+  const same = JSON.stringify(serverThemeCfg) === JSON.stringify(next);
+  serverThemeCfg = next;
+  if (!same || (cfg?.custom && typeof cfg.custom === 'object')) applyTheme();
+}
+export function phoneTheme(rec) {
+  if (!rec?.seed || rec.seed === serverSeed?.seed) return;
+  serverSeed = rec;
+  ls.set('seimei.themeSeed', rec);
+  if (themePrefs().theme === 'material-you') applyTheme();
+}
+export async function initTheme(seed = true) {
+  darkMq.addEventListener('change', () => themePrefs().mode === 'system' && applyTheme());
+  await applyTheme();
+  if (seed && themePrefs().theme === 'material-you') fetchSeed();
+}

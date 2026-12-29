@@ -1,378 +1,892 @@
-// The page: the stream from the server, the destinations, and the header and navigation rail around them.
-import { $, h, button, svg, ICON } from './dom.js';
-import { S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, getJSON, setHello,
-  createStream } from './core.js';
-import { sheetOpen, closeSheet, sheetPop, segmented } from './ui.js';
-import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals,
-  toBottom, showLane, following, nearBottom, goToEvent, setCommands } from './chat.js';
-import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, sessionOpen, closePage,
-  archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
-import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
-import { showLibrary, setPanels, loadWatches } from './pages.js';
-import { showSearch } from './search.js';
-import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
-import { setUsage, renderUsage } from './usage.js';
-import { setTasks, loadTasks, renderTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
-import { account } from './account.js';
-import './local.js';
-import './voice.js';
-import { artifactOpen, closeArtifact } from './artifact.js';
-import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
+// App shell and views matching a79b697 1:1: drawer, Chat|Trajectory|Tasks, Watches, Files, Search, Usage, Settings.
+import {
+  $, h, setKids, button, btn, svg, onActivate, ICON, S, api, post, put, hooks, brand, createStream,
+  enc, ls, groupBy, groupByDay, harnessList, harnessOf, relTime, when, fmtDay, fmtTime, dur,
+  formatBytes, fmtPct, fmtUsd, fmtTok, passkey, unb64, initTheme, applyServerTheme, phoneTheme,
+  availableThemes, themeFile, themeTokens, setThemeVars, themePrefs, setTheme, isDarkTheme,
+  phoneSeed, seedOf, onTheme, setPresence,
+} from './core.js';
+import {
+  mdInline, imgEl, fileEl, overlay, ring, sheet, showSheet, closeSheet, sheetOpen, sheetPop,
+  sheetMenu, segmented, m3Switch, ask, snack, emptyCard, createArchiveView, wearShape, archRow,
+  viewing, viewPop, closeView, artifactOpen, artifactPop, closeArtifact, bootChat, handleChatSse,
+  getLastId, setOnlineState, syncFpCard, navCallbacks, dismissSlash, resizeInput, nearEnd, toEnd,
+  goToEvent, renderAgents, renderThreads, openThreadsArch, openDraftThread, openWorker, openSession,
+  openThread, pageOpen, activePage, subpagePop, agentsPop, closeActiveSubpage, tile, recentAgents,
+} from './chat.js';
+import { initMic, initVoice } from './voice.js';
 
-for (const [id, path, size] of [['drawer-btn', ICON.menu, 24], ['search-btn', ICON.search, 22], ['talk', ICON.talk, 22],
-  ['new-thread', ICON.newthread, 22], ['attach', ICON.attach, 22], ['send', ICON.send, 20]]) {
-  $(id).append(svg(path, size));
-}
-$('quote').prepend(svg(ICON.reply, 16));
-$('quote-x').append(svg(ICON.close, 16));
-document.querySelector('#fp-card .badge').append(svg(ICON.passkey, 22));
+const [tasksEl, watchEl, filesEl, searchEl, usageEl, setEl] = [
+  'tasks', 'watches', 'files', 'search', 'usage', 'settings',
+].map($);
+const WATCH_IC = { time: ICON.time, exits: ICON.term, reboot: ICON.reboot, ping: ICON.notify };
+const SLOT_IC = { ask: ICON.ask, review: ICON.review, run: ICON.spark, done: ICON.check };
+const T = { view: ls.get('seimei.tb.view', 'now'), more: false, paused: false, openDone: new Set() };
+const stOf = (t) => t.state || (t.done ? 'done' : t.status || 'open');
+const isDone = (t) => stOf(t) === 'done' || !!t.done;
+const isRun = (t) => ['running', 'in_progress'].includes(stOf(t));
+const stepDone = (s) => s.state === 'completed' || s.status === 'done';
+const stepCur = (s) => s.state === 'in_progress' || s.status === 'in_progress';
+const setDone = (t, done) => Object.assign(t, { done, state: done ? 'done' : 'open', status: done ? 'done' : 'open' });
+const sec = (title, cls, ...rows) => [
+  h(`h2.shd.tg${cls}`, title), h(`div.grp${cls === '.ask' ? '.needs' : ''}`, ...rows),
+];
 
-let lastId = 0, replayingReset = false, commandsLoaded = false, commandsInFlight = false;
-function loadCommands() {
-  if (commandsLoaded || commandsInFlight) return;
-  commandsInFlight = true;
-  getJSON('api/commands').then((data) => {
-    const list = Array.isArray(data) ? data : data?.commands;
-    if (Array.isArray(list)) { setCommands(list); commandsLoaded = true; }
-  }).finally(() => { commandsInFlight = false; });
-}
-let raw = [];
-const KEEP_CHAT = 300, KEPT_FOR = 4 * 3600e3;
-const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT), at: Date.now() }), S.session.busy ?
-  5000 : 2500);
-
-const TABS = ['chat', 'trajectory', 'tasks', 'search', 'threads', 'agents', 'library', 'usage', 'settings'];
-const TITLES = { trajectory: 'Trajectory', tasks: 'Tasks', search: 'Search', threads: 'Side threads', agents: 'Agents',
-  library: 'Library', usage: 'Usage', settings: 'Settings' };
-const titleFor = (tab) => (tab === 'chat' ? brand() : TITLES[tab]);
-const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t === 'tasks' ? 'tasks-page' : t)]));
-const SHOW = {
-  trajectory: () => showLane('t'),
-  tasks: () => { ensureTasks(); renderTasks(); },
-  search: showSearch, threads: showThreads, agents: showAgents,
-  library: () => showLibrary(),
-  usage: renderUsage,
-};
-
-const laneSeg = segmented({
-  values: ['c', 't'], value: 'c', labelOf: (v) => (v === 'c' ? 'Chat' : 'Trajectory'), ariaLabel: 'Chat lane', cls:
-    'lane-seg',
-  onChange: (v) => showLane(v),
-});
-$('lane-seg').append(laneSeg);
-function syncLaneSeg() {
-  const cur = S.tab === 'trajectory' || S.lane === 't' ? 't' : 'c';
-  for (const b of laneSeg.children) {
-    const on = b.textContent === (cur === 't' ? 'Trajectory' : 'Chat');
-    b.classList.toggle('on', on);
-    b.setAttribute('aria-checked', String(on));
-  }
-  $('lane-seg').hidden = !(S.tab === 'chat' || S.tab === 'trajectory');
-}
-
-function show(tab) {
-  if (tab === 'files' || tab === 'watches') { S.libraryView = tab; tab = 'library'; }
-  if (!TABS.includes(tab)) tab = 'chat';
-  if (pageOpen()) closePage();
-  const was = S.tab;
-  S.tab = tab;
-  S.lane = tab === 'trajectory' ? 't' : tab === 'tasks' ? 'k' : 'c';
-  for (const t of TABS) pages[t].hidden = t !== tab;
-  document.body.dataset.tab = tab;
-  document.body.dataset.lane = S.lane;
-  if (was && was !== tab && !reduced()) pages[tab].animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing:
-    'linear(0, .241, .548, .757, .876, .938, .97, .986, .993, .997, 1)' });
-  if (tab === 'chat') {
-    showLane('c');
-    if (was !== 'chat' && following()) requestAnimationFrame(toBottom);
-  } else SHOW[tab]?.();
-  chrome();
-  lift();
-  if (was && was !== tab && S.online) sendPresence();
-}
-
-let liftFrame = 0;
-function lift() {
-  const sc = pages[S.tab];
-  const off = S.tab === 'chat' || S.tab === 'trajectory' ? !nearBottom(sc) : sc.scrollTop > 0;
-  document.body.classList.toggle('lifted', off);
-}
-hooks.lift = lift;
-function liftSoon() {
-  if (!liftFrame) liftFrame = requestAnimationFrame(() => { liftFrame = 0; lift(); });
-}
-for (const t of TABS) pages[t].addEventListener('scroll', liftSoon, { passive: true });
-
-function go(tab) {
-  if (tab === S.tab) {
-    pages[tab].scrollTo({ top: tab === 'chat' || tab === 'trajectory' ? pages[tab].scrollHeight : 0, behavior: reduced(
-      ) ? 'auto' : 'smooth' });
-    return;
-  }
-  if (tab === 'chat') {
-    if (history.state?.tab) history.back();
-    else { history.replaceState(null, '', location.pathname); show('chat'); }
-    return;
-  }
-  if (S.tab === 'chat') history.pushState({ tab }, '', `#${tab}`);
-  else history.replaceState({ tab }, '', `#${tab}`);
-  show(tab);
-}
-hooks.goTab = go;
-
-let afterPop = null;
-function thenGo(run) { afterPop = run; history.back(); }
-nav.go = (tab) => (pageOpen() ? thenGo(() => go(tab)) : go(tab));
-nav.thread = openThread;
-nav.agent = openPage;
-nav.threadsArchive = () => {
-  const openArch = () => { go('threads'); openThreadsArch(); };
-  if (pageOpen()) thenGo(openArch);
-  else openArch();
-};
-nav.chatEvent = (lane, id) => {
-  const jump = () => requestAnimationFrame(() => goToEvent(lane, id));
-  if (history.state?.tab) return thenGo(jump);
-  go('chat');
-  jump();
-};
-hooks.home = () => (pageOpen() ? thenGo(() => go('chat')) : go('chat'));
-$('new-thread').addEventListener('click', () => openDraft());
-$('search-btn').addEventListener('click', () => go('search'));
-document.addEventListener('keydown', (e) => {
-  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
-  const t = e.target;
-  if (t && (t.matches?.('input, textarea, select, [contenteditable="true"]') || t.isContentEditable)) return;
-  if (sheetOpen() || drawerOpen() || artifactOpen() || viewing() || pageOpen()) return;
-  e.preventDefault();
-  go('search');
-  requestAnimationFrame(() => $('search').querySelector('input')?.focus());
+const archTasks = createArchiveView({
+  stateKey: 'tarch', title: 'Archived tasks', placeholder: 'Search archived tasks...',
+  async fetchItems() {
+    return ((await api('api/tasks/archive?limit=500')).tasks || []).map((t) => ({
+      ...t, _search: `${t.id || ''} ${t.title || ''} ${t.project || ''} ${t.owner || ''}`.toLowerCase(),
+    }));
+  },
+  renderItems(body, list) {
+    if (!list.length) return setKids(body, emptyCard(ICON.tasks, 'No archived tasks'));
+    setKids(body, ...groupByDay(list, (t) => t.done_at || t.updated || t.created).flatMap(([d, rs]) => sec(
+      d, '', ...rs.map((t) => taskRow(t, 'done', [t.project], { showTile: false, inList: true })),
+    )));
+  },
+  onExit: () => renderTasks(),
 });
 
-function openFromHash(hash) {
-  const th = hash.match(/^#thread=(.+)$/)?.[1];
-  if (th) { openThread(decodeURIComponent(th)); return true; }
-  const wk = hash.match(/^#worker\/(.+)$/)?.[1];
-  if (wk) { openPage('worker', decodeURIComponent(wk)); return true; }
-  const ss = hash.match(/^#session\/(.+)$/)?.[1];
-  if (ss) { openPage('session', decodeURIComponent(ss)); return true; }
-  return false;
+async function tickTask(t, done) {
+  const prev = isDone(t);
+  setDone(t, done);
+  renderTasks();
+  try {
+    await post(`api/tasks/${enc(String(t.id || '').replace(/^#/, ''))}/tick`, { done });
+    snack(done ? 'Task done' : 'Task reopened', { action: 'Undo', onAction: () => tickTask(t, prev) });
+  } catch { (setDone(t, prev), renderTasks(), snack('Could not update task')); }
 }
 
-window.addEventListener('popstate', () => {
-  const run = afterPop;
-  afterPop = null;
-  if (viewing()) closeView(true);
-  else if (artifactOpen()) closeArtifact(true);
-  else if (sheetPop()) {}
-  else if (sheetOpen()) closeSheet(true);
-  else if (drawerPop()) {}
-  else if (pageOpen() && !history.state?.spage) {
-    closePage();
-    if (!openFromHash(location.hash)) {
-      const tab = location.hash.slice(1) || 'chat';
-      if (TABS.includes(tab) && tab !== S.tab) show(tab);
+function taskRow(t, kind, parts, { showTile = true, run = false, inList = false } = {}) {
+  const [yours, done, steps] = [t.owner === 'you', isDone(t), t.steps || []];
+  const doneN = steps.filter(stepDone).length;
+  const pct = steps.length ? Math.round((doneN / steps.length) * 100) : 0;
+  const lead = showTile && (kind === 'ask' || kind === 'review')
+    ? h(`span.tt.${kind}`, { style: { '--me': wearShape(t.owner || t.id) } }, svg(SLOT_IC[kind], 20))
+    : yours ? button(`tt you${done ? ' done' : ''}`, {
+      role: 'checkbox', 'aria-checked': String(done), 'aria-label': `${done ? 'Reopen' : 'Tick off'} ${t.title}`,
+      onClick: (e) => (e.stopPropagation(), tickTask(t, !done)),
+    }, done && svg(ICON.check, 20))
+      : inList ? h(`span.tt.slot.${kind}`, svg(SLOT_IC[kind] || ICON.openDot, 18)) : null;
+  const bar = run && h('span.tb',
+    h(`span.prog${steps.length ? '' : '.ind'}`, h('i', { style: { width: steps.length ? `${pct}%` : '0%' } })),
+    steps.length > 0 && h('span.pn', `${doneN} of ${steps.length}`));
+  const row = h(`div.tr.k-${kind}${inList ? '.in' : ''}${t.worker ? '.go' : ''}`, t.worker ? {
+    role: 'button', tabIndex: 0, onClick: () => openWorker(t.worker), onKeydown: onActivate(() => openWorker(t.worker)),
+  } : {}, lead, h('span.tx', h('span.tl', t.title || 'Untitled'),
+    h('span.ts-row', h('span.ts', parts.filter(Boolean).join(', ')),
+      inList && String(t.id || '').startsWith('#') && h('span.ref', t.id)), bar));
+  if (yours && !done) {
+    let [sx, dx] = [0, 0];
+    row.addEventListener('touchstart', (e) => e.touches.length === 1 && (sx = e.touches[0].clientX), { passive: true });
+    row.addEventListener('touchmove', (e) => sx && ((dx = Math.max(0, e.touches[0].clientX - sx)),
+      dx > 12 && (row.style.transform = `translateX(${Math.min(120, dx)}px)`)), { passive: true });
+    row.addEventListener('touchend', () => ((row.style.transform = ''),
+      dx >= 96 && (navigator.vibrate?.(15), tickTask(t, true)), (sx = dx = 0)), { passive: true });
+  }
+  return row;
+}
+
+function renderTasks() {
+  if (archTasks.isOpen()) return setKids(tasksEl, archTasks.root);
+  const tasks = S.tasks || [];
+  if (!tasks.length && !S.tasksArchived) return setKids(tasksEl, emptyCard(ICON.tasks, 'No tasks'));
+  const parts = [segmented({
+    values: ['now', 'all'], value: T.view, labelOf: (v) => (v === 'now' ? 'Now' : 'All tasks'),
+    ariaLabel: 'Tasks view', onChange: (v) => ((T.view = v), ls.set('seimei.tb.view', v), renderTasks()),
+  })];
+  if (T.view === 'now') {
+    const held = new Set((S.tasksProjects || []).filter((p) => p.paused).map((p) => p.name));
+    const live = tasks.filter((t) => !isDone(t) && stOf(t) !== 'paused' && !held.has(t.project));
+    const [asks, rev, yours, run] = [
+      live.filter((t) => stOf(t) === 'asks'), live.filter((t) => stOf(t) === 'review'),
+      live.filter((t) => t.owner === 'you' && stOf(t) === 'open'), live.filter(isRun),
+    ];
+    const seen = new Set();
+    const next = live.filter((t) => stOf(t) === 'open' && t.owner !== 'you'
+      && !seen.has(t.owner || '') && seen.add(t.owner || ''));
+    const needsN = asks.length + rev.length + yours.length;
+    if (needsN) {
+      parts.push(...sec(['Needs you ', h('small', String(needsN))], '.ask',
+        ...asks.map((t) => taskRow(t, 'ask', [t.owner, 'question'])),
+        ...rev.map((t) => taskRow(t, 'review', [t.owner, 'review'])),
+        ...(T.more ? yours : yours.slice(0, 1)).map((t) => taskRow(t, 'you', ['your task'])),
+        yours.length > 1 && !T.more && button('tmore sl', { onClick: () => ((T.more = true), renderTasks()) },
+          `Show ${yours.length - 1} more`)));
+    } else {
+      const last = tasks.filter(isDone).sort((a, b) => (b.done_at || 0) - (a.done_at || 0))[0];
+      const since = last?.done_at ? `Since ${fmtTime(last.done_at)}` : 'Nothing waiting';
+      parts.push(h('div.allclear', h('span.shape', svg(ICON.check, 22)),
+        h('span', h('b', 'All clear'), h('span', since))));
     }
-  } else if (pageOpen()) {}
-  else if (archOpen() && !history.state?.arch) closeArch();
-  else if (tasksArchOpen() && !history.state?.tarch) closeTasksArch();
-  else if (threadsArchOpen() && !history.state?.tarchive) closeThreadsArch();
-  else if (!openFromHash(location.hash)) show(location.hash.slice(1) || 'chat');
-  chrome();
-  run?.();
-});
+    if (run.length) {
+      parts.push(...sec(['Running ', h('small', String(run.length))], '.run',
+        ...run.map((t) => taskRow(t, 'run', [t.owner, (t.steps || []).find(stepCur)?.title],
+          { showTile: false, run: true }))));
+    }
+    if (next.length) {
+      parts.push(...sec(['Up next ', h('small', String(next.length))], '',
+        ...next.map((t) => taskRow(t, 'open', [t.owner], { showTile: false }))));
+    }
+  } else {
+    const [openMap, pMeta] = [ls.get('seimei.tb.open', {}), new Map((S.tasksProjects || []).map((p) => [p.name, p]))];
+    const [act, paused] = [[], []];
+    groupBy(tasks, (t) => t.project || 'General')
+      .forEach(([n, l]) => (pMeta.get(n)?.paused ? paused : act).push([n, l, pMeta.get(n)]));
+    const pNodes = ([name, list, pm]) => {
+      const [openL, doneL, isOpen, showD] = [
+        list.filter((t) => !isDone(t)), list.filter(isDone), !!openMap[name], T.openDone.has(name),
+      ];
+      const out = [button(`prow sl${isOpen ? ' open' : ''}`, {
+        'aria-expanded': String(isOpen),
+        onClick: () => ((openMap[name] = !isOpen), ls.set('seimei.tb.open', openMap), renderTasks()),
+      }, h('span.tx', h('span.tl', name),
+        !isOpen && h('span.ts', `${openL.length} open${pm?.paused ? ', paused' : ''}`)), svg(ICON.down, 20))];
+      if (isOpen) {
+        if (doneL.length) {
+          out.push(button('tmore in sl', {
+            onClick: () => (showD ? T.openDone.delete(name) : T.openDone.add(name), renderTasks()),
+          }, svg(ICON.check, 18), showD ? 'Hide done' : `${doneL.length} done`));
+          if (showD) {
+            doneL.forEach((t) => out.push(taskRow(t, 'done', [t.owner !== 'you' && t.owner, 'done'],
+              { showTile: false, inList: true })));
+          }
+        }
+        openL.forEach((t) => out.push(taskRow(t, isRun(t) ? 'run' : stOf(t) === 'asks' ? 'ask' : 'open',
+          [t.owner === 'you' ? 'your task' : t.owner], { showTile: false, run: isRun(t), inList: true })));
+      }
+      return out;
+    };
+    if (act.length) parts.push(h('div.grp.board', ...act.flatMap(pNodes)));
+    if (paused.length) {
+      parts.push(button('tall sl', { onClick: () => ((T.paused = !T.paused), renderTasks()) },
+        h('span', h('b', `${paused.length} paused project${paused.length === 1 ? '' : 's'}`),
+          h('small', paused.map(([n]) => n).join(', '))), svg(ICON.down, 20)),
+        T.paused && h('div.grp.board', ...paused.flatMap(pNodes)));
+    }
+    const doneTotal = (S.tasksArchived || 0) + tasks.filter(isDone).length;
+    if (doneTotal) parts.push(archRow(`${doneTotal} done`, () => (archTasks.open(), renderTasks())));
+  }
+  setKids(tasksEl, ...parts);
+}
 
-document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
-  if (viewing()) closeView();
-  else if (artifactOpen()) closeArtifact();
-  else if (sheetOpen()) closeSheet();
-  else if (drawerOpen()) closeDrawer();
-});
+async function loadTasks() {
+  const d = await api('api/tasks').catch(() => null);
+  if (d) {
+    Object.assign(S, { tasks: d.tasks || [], tasksProjects: d.projects || [], tasksArchived: d.archived || 0 });
+    renderTasks();
+  }
+}
 
-const chatInView = () => S.tab === 'chat' && !pageOpen() && !document.hidden;
-hooks.seimeiNewsCount = () => (chatInView() ? 0 : (S.unread || 0) + waitingApprovals().length);
-hooks.seimeiAttnCount = () => (chatInView() ? 0 : waitingApprovals().length);
-hooks.seimeiNews = () => hooks.seimeiNewsCount() > 0;
-
-function chrome() {
-  const { asks, failed } = agentCounts();
-  let s = 'idle', text = '';
-  if (S.tab === 'chat') ({ s, text } = S.status);
-  if (S.tab !== 'chat' && !S.online && S.awaySince) { s = 'away'; text = `Offline since ${clock(S.awaySince / 1000)}`; }
-  if (chatInView()) S.unread = 0;
-  $('title').textContent = titleFor(S.tab);
-  $('talk').hidden = !(S.voice && !S.onCall && S.tab === 'chat');
-  $('status').dataset.s = s;
-  $('status-text').textContent = text;
-  $('status').hidden = !text || (S.tab === 'chat' && (s === 'idle' || s === 'working'));
-  syncLaneSeg();
+const dueClock = (t) => (!t ? '' : new Date(t * 1000).toDateString() === new Date().toDateString()
+  ? fmtTime(t) : `${new Date(t * 1000).toLocaleDateString([], { weekday: 'short' })} ${fmtTime(t)}`);
+function parseWatches(panels) {
+  const w = (panels || []).find((x) => x.id === 'watches');
+  return w ? (w.sections || []).flatMap((s) => (s.items || []).map((it) => ({
+    id: it.id, group: s.id, title: it.title, sub: it.subtitle, at: it.meta?.at, running: !!it.meta?.running,
+  }))) : null;
+}
+async function loadWatches() {
+  const d = await api('api/watches').catch(() => null);
+  if (Array.isArray(d?.watches)) S.watches = d.watches;
+  else {
+    const w = parseWatches((await api('api/panels').catch(() => null))?.panels);
+    if (w) S.watches = w;
+  }
+  if (S.tab === 'watches') renderWatches();
   renderDrawer();
 }
-hooks.chrome = chrome;
-
-let renderFrame = 0;
-function renderSoon() {
-  if (renderFrame) return;
-  renderFrame = requestAnimationFrame(() => { renderFrame = 0; render(); });
-}
-if (!finePointer) {
-  const composer = $('composer');
-  composer.addEventListener('focusin', () => document.body.classList.add('typing'));
-  composer.addEventListener('focusout', () => document.body.classList.remove('typing'));
-}
-
-function handle(ev) {
-  if (ev.id) {
-    if (ev.id <= lastId) return;
-    lastId = ev.id;
-    addEvent(ev, replayingReset);
-    raw.push(ev);
-    if (raw.length > 2 * KEEP_CHAT) raw = raw.slice(-KEEP_CHAT);
-    saveChat();
-    if (!replayingReset && !chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(
-      ev.type)) S.unread = (S.unread || 0) + 1;
-    renderSoon();
-  } else if (ev.type === 'reset') {
-    replayingReset = true;
-    lastId = 0;
-    raw = [];
-    resetChat();
-    saveChat();
-    render();
-  } else if (ev.type === 'state') {
-    if (replayingReset) { replayingReset = false; finishReplay(); }
-    S.session = ev;
-    if (!ev.busy) clearLive();
-    render();
-  } else if (ev.type === 'delta') onDelta(ev.text, ev.lane, ev.re);
-  else if (ev.type === 'workers') setWorkers(ev);
-  else if (ev.type === 'w') sheetEvent(ev);
-  else if (ev.type === 's') sessionEvent(ev);
-  else if (ev.type === 'usage') setUsage(ev);
-  else if (ev.type === 'sessions') setSessions(ev.list);
-  else if (ev.type === 'tasks') setTasks(ev);
-  else if (ev.type === 'threads') setThreads(ev);
-  else if (ev.type === 'panels') setPanels(ev.panels);
-  else if (ev.type === 'theme') phoneTheme(ev);
+function renderWatches() {
+  const parts = [['time', 'Timers'], ['exits', 'When it exits'], ['reboot', 'After reboot'], ['ping', 'Pings']]
+    .flatMap(([g, title]) => {
+      const rows = (S.watches || []).filter((w) => (w.group || 'ping') === g);
+      return rows.length ? sec(title, '', ...rows.map((w) => button(`agent sl ${w.running ? 'work' : 'done'}`, {
+        onClick: () => sheetMenu(w.title, [{
+          label: 'Remove', icon: ICON.trash, danger: true,
+          async onClick() {
+            const rm = () => post('api/panels/watches/remove', { id: w.id }).catch(() => snack('Failed'));
+            await post(`api/watches/${enc(w.id)}/remove`).catch(rm);
+            S.watches = S.watches.filter((x) => x.id !== w.id);
+            renderWatches();
+            renderDrawer();
+          },
+        }]),
+      }, h(`span.tile${w.running ? '.sh.work' : '.done'}`, svg(WATCH_IC[g] || ICON.notify, 20)),
+      h('span.tx', h('span.top', h('b', w.title), !!w.at && h('time', dueClock(w.at))),
+        h('span.sub', [w.sub, w.every && `Every ${w.every}`].filter(Boolean).join(', ')))))) : [];
+    });
+  setKids(watchEl, ...(parts.length ? parts
+    : [emptyCard(ICON.time, 'No watches', 'Timers and triggers appear here.')]));
 }
 
-let tasksStale = false;
-function ensureTasks() {
-  if (!tasksStale) return;
-  tasksStale = false;
-  loadTasks();
+let galleryCache = null;
+async function renderFiles() {
+  if (!galleryCache) {
+    setKids(filesEl, h('div.empty', h('span.loader', h('i')), h('span', 'Loading files...')));
+    galleryCache = await api('api/gallery').then((d) => d.items || []).catch(() => []);
+  }
+  if (!galleryCache.length) {
+    return setKids(filesEl, emptyCard(ICON.files, 'No files yet', 'Images and files shared in chat appear here.'));
+  }
+  setKids(filesEl, ...groupByDay(galleryCache, (it) => it.t).flatMap(([day, items]) => {
+    const [imgs, files] = [items.filter((x) => x.type === 'image'), items.filter((x) => x.type !== 'image')];
+    return [
+      h('h2.shd.tg', day),
+      imgs.length > 0 && h('div.fgrid', imgs.map((im) => imgEl(im.file, im.caption || 'image', ''))),
+      files.length > 0 && h('div.grp', files.map((f) => fileEl(f.file, f.name || f.file,
+        [formatBytes(f.bytes), f.from].filter(Boolean).join(', ')))),
+    ];
+  }));
 }
-hooks.ensureTasks = ensureTasks;
 
-function sendPresence() {
-  const view = document.hidden ? 'hidden' : (sessionOpen() ? 'session' : (pageOpen() ? 'agents' : S.tab));
-  fetch('api/presence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-    view }), keepalive: document.hidden }).catch(() => null);
+const SR = { q: '', hits: [], more: false, t: 0 };
+function renderSearch(focus = false) {
+  let [inp, res] = [searchEl.querySelector('input'), searchEl.querySelector('.search-res')];
+  if (!inp) {
+    inp = h('input', {
+      type: 'search', placeholder: 'Search messages, threads, and agents...', 'aria-label': 'Search', value: SR.q,
+      onInput: () => ((SR.q = inp.value), clearTimeout(SR.t), (SR.t = setTimeout(() => runSearch(), 250))),
+      onKeydown: (e) => e.key === 'Enter' && (clearTimeout(SR.t), runSearch()),
+    });
+    res = h('div.search-res');
+    setKids(searchEl, h('div.asearch', svg(ICON.search, 18), inp), res);
+  }
+  if (focus) requestAnimationFrame(() => inp.focus());
+  drawSearch(res);
 }
-hooks.presence = () => { if (S.online) sendPresence(); };
-const syncHidden = () => document.documentElement.classList.toggle('doc-hidden', document.hidden);
-const syncBlur = () => document.documentElement.classList.toggle('doc-blur', !document.hasFocus());
-syncHidden();
-syncBlur();
-window.addEventListener('blur', syncBlur);
-window.addEventListener('focus', syncBlur);
+async function runSearch(older = false) {
+  const [q, res] = [SR.q.trim(), searchEl.querySelector('.search-res')];
+  if (!q) return (Object.assign(SR, { hits: [], more: false }), drawSearch(res));
+  const before = older && SR.hits.length ? `&before=${enc(SR.hits.at(-1).t)}` : '';
+  const d = await api(`api/search?q=${enc(q)}${before}`).catch(() => null);
+  if (d) Object.assign(SR, { hits: older ? [...SR.hits, ...(d.hits || [])] : (d.hits || []), more: !!d.more });
+  else if (!older) Object.assign(SR, { hits: [], more: false });
+  drawSearch(res);
+}
+function drawSearch(res) {
+  if (!res) return;
+  const q = SR.q.trim();
+  if (!q) return setKids(res, emptyCard(ICON.search, 'Search everything', 'Press / anywhere to search.'));
+  if (!SR.hits.length) return setKids(res, emptyCard(ICON.search, 'No matches', `Nothing found for "${q}".`));
+  const open = (hit) => (hit.in === 'thread' ? openThread(hit.log, { targetEvent: hit.id })
+    : hit.in === 'worker' ? openWorker(hit.log, { targetEvent: hit.id }) : goToEvent(hit.id, hit.lane || 'c'));
+  setKids(res, ...groupByDay(SR.hits, (x) => x.t).flatMap(([day, hits]) => sec(day, '', ...hits.map((hit) => {
+    const snip = (hit.parts || []).map((p, i) => (i % 2 ? `<mark>${mdInline(p)}</mark>` : mdInline(p))).join('');
+    return button('agent sl', { onClick: () => open(hit) }, h('span.tx',
+      h('span.top', h('b', hit.name || 'Chat'), h('time', fmtTime(hit.t))),
+      h('span.sub', { html: `${hit.type === 'user' ? 'You: ' : ''}${snip}` })));
+  }))), SR.more && button('older sl', { onClick: () => runSearch(true) }, 'Older matches'));
+}
 
-const stream = createStream({
-  getAfter: () => lastId,
-  onEvent: handle,
-  onOpen: () => {
-    replayingReset = false;
-    tasksStale = true;
-    if (S.tab === 'tasks') ensureTasks();
-    refreshPage();
-    if (!commandsLoaded) loadCommands();
-    sendPresence();
-    hooks.flushPending?.();
-    render();
-  },
-  onLost: () => render(),
-  onAway: () => render(),
-  onAuthFail: () => location.reload(),
-  onHidden: () => { sendPresence(); keep.flush(); },
-  onVisible: () => {
-    sendPresence();
-    navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications()).then((ns) => ns?.forEach((n) =>
-      n.close())).catch(() => null);
-  },
-  onPageHide: () => keep.flush(),
-});
-navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.thread) openThread(e.data.thread); });
-$('retry').addEventListener('click', () => stream.retryNow());
+const U = {
+  h: ls.get('seimei.usage-harness', ''), scope: 'day', cacheScope: 'day',
+  cache: { t: 0, today: null, cost: null }, all: false, open: new Set(),
+};
+const tone = (u) => (Number(u || 0) >= 0.9 ? 'bad' : Number(u || 0) >= 0.8 ? 'warn' : 'ok');
+const winList = (o) => o?.pools?.[0]?.windows
+  || (Array.isArray(o?.windows) ? o.windows : Object.values(o?.windows || {}));
+const primaryUsageWindow = (u) => (!u ? null
+  : u.windows?.five_hour || winList((U.h && u.by_harness?.[U.h]) || u)[0] || null);
+async function loadUsage(refresh = false) {
+  if (!refresh && Date.now() - U.cache.t < 15000 && U.cache.today) return renderUsage();
+  const [u, today, cost] = await Promise.all([
+    api(`api/usage${refresh ? '?refresh=1' : ''}`).catch(() => S.usage),
+    api('api/usage/today').catch(() => U.cache.today),
+    api('api/cost').catch(() => U.cache.cost),
+  ]);
+  if (u) S.usage = u;
+  U.cache = { t: Date.now(), today, cost };
+  renderUsage();
+  renderDrawer();
+}
+const heroRow = (lbl, val, trLbl, trVal) => h('div.uybtn',
+  h('div.col', h('span.uylbl', lbl), h('span.uyval', val)),
+  h('div.ustrail', h('small', trLbl), h('b', trVal)));
 
-function waitToRetry(ms) {
-  return new Promise((ok) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(t);
-      document.removeEventListener('visibilitychange', onWake);
-      window.removeEventListener('online', onWake);
-      ok();
-    };
-    const onWake = () => { if (!document.hidden && navigator.onLine !== false) finish(); };
-    const t = setTimeout(finish, ms);
-    document.addEventListener('visibilitychange', onWake);
-    window.addEventListener('online', onWake);
+function renderUsage() {
+  const u = S.usage || {};
+  const hs = u.order?.length ? u.order
+    : Object.keys(u.by_harness || {}).length ? Object.keys(u.by_harness) : harnessList().map((x) => x.id);
+  if (!U.h || (hs.length && !hs.includes(U.h))) U.h = hs[0] || '';
+  const [hu, hCost, hToday] = [
+    (U.h && u.by_harness?.[U.h]) || u, (U.h && U.cache.cost?.by_harness?.[U.h]) || U.cache.cost || {},
+    (U.h && U.cache.today?.by_harness?.[U.h]) || U.cache.today || {},
+  ];
+  const wkLbl = hu.week_label || hToday.week_label || '7 days';
+  const scope = (val, lbl, fn) => segmented({
+    values: ['day', 'week'], value: val, labelOf: (v) => (v === 'day' ? 'Today' : wkLbl),
+    ariaLabel: lbl, cls: 'seg sm', onChange: fn,
+  });
+  const parts = [];
+  if (hs.length > 1) {
+    parts.push(segmented({
+      values: hs, value: U.h, labelOf: (id) => u.by_harness?.[id]?.title || harnessOf(id)?.label || id,
+      ariaLabel: 'Harness',
+      onChange: (v) => ((U.h = v), ls.set('seimei.usage-harness', v), renderUsage(), renderDrawer()),
+    }));
+  }
+  const qRows = winList(hu).map((w) => {
+    const [pct, rem, t] = [
+      Math.min(100, Math.round(Number(w.utilization || 0) * 100)),
+      w.resets_at ? Math.max(0, w.resets_at - Date.now() / 1000) : 0, tone(w.utilization),
+    ];
+    return h(`div.uqrow${t !== 'ok' ? `.${t}` : ''}`,
+      h('div.uqtitle', w.label || w.window || 'Window'),
+      h('div.uqpct', h('strong', `${pct}%`), h('span', 'used')),
+      h('div.ubar', h('span.ufill', { style: { width: `${pct}%` } }), h('span.urest')),
+      h('div.uqsub', h('span', rem ? `Resets in ${dur(rem)}` : ''), h('span', dueClock(w.resets_at))));
+  });
+  parts.push(h('section.usec', h('div.grp', ...qRows),
+    h('div.ufoot', h('span'), button('urefresh sl', { onClick: () => loadUsage(true) }, 'Refresh'))));
+
+  const sessions = hToday[U.scope] || hToday.sessions || [];
+  const agUsd = sessions.reduce((a, s) => a + Number(s.usd || 0), 0);
+  const sessRows = (U.all ? sessions : sessions.slice(0, 5)).map((s) => {
+    const [k, tok] = [s.id || s.name, s.tokens || {}];
+    const [open, tot] = [U.open.has(k), Number(tok.input || 0) + Number(tok.output || 0) + Number(tok.cache_read || 0)];
+    return h('div',
+      button('usbtn sl', { onClick: () => (open ? U.open.delete(k) : U.open.add(k), renderUsage()) },
+        h('span.tile.sh.ustile', { style: { '--me': wearShape(k) } }, svg(ICON.spark, 18)),
+        h('span.tx', h('span.usname.trunc', s.name || s.id || 'Session')),
+        h('span.ustrail', h('b', fmtUsd(s.usd)), h('small', `${fmtTok(tot)} tok`)), svg(ICON.down, 18)),
+      open && h('div.usdetail',
+        h('div.utok-grid', ...[['Input', tok.input], ['Cache read', tok.cache_read],
+          ['Cache write', tok.cache_write], ['Output', tok.output]].map(([l, v]) => h('div.utok-cell',
+          h('span', l), h('b', fmtTok(v))))),
+        s.worker && btn('tonal sm', 'Open agent', () => openWorker(s.worker)),
+        s.thread && btn('tonal sm', 'Open thread', () => openThread(s.thread))));
+  });
+  parts.push(h('section.usec',
+    h('div.usec-bar', h('h2.shd', 'Agents & sessions ', h('small', String(sessions.length))),
+      scope(U.scope, 'Sessions scope', (v) => ((U.scope = v), renderUsage()))),
+    h('div.usplit', h('span', '$0.00 yours'), h('span', `${fmtUsd(agUsd)} agents`)),
+    sessRows.length ? h('div.grp', ...sessRows) : emptyCard(ICON.time, 'No session usage yet')));
+
+  if (hCost.day || hCost.week || hCost.all) {
+    parts.push(h('section.usec', h('div.usec-head', h('h2.shd', 'API-equivalent')), h('div.grp',
+      ...[[wkLbl, hCost.week], ['Today', hCost.day], ['All time', hCost.all]]
+        .map(([l, o]) => heroRow(l, fmtUsd(o?.usd), 'Volume', `${fmtTok(o?.tokens || 0)} tok`)))));
+  }
+  const cache = hCost.cache?.[U.cacheScope] || hCost.cache?.today || hCost.cache;
+  if (cache && (cache.hit_rate != null || cache.saved_usd != null)) {
+    parts.push(h('section.usec',
+      h('div.usec-bar', h('h2.shd', 'Cache'),
+        scope(U.cacheScope, 'Cache scope', (v) => ((U.cacheScope = v), renderUsage()))),
+      h('div.grp', heroRow('Hit rate', fmtPct(cache.hit_rate), 'Saved', fmtUsd(cache.saved_usd)))));
+  }
+  setKids(usageEl, ...parts);
+}
+
+// Settings, Theme picker, Server config, Activity log, Phone pairing, Push, Secrets.
+const MODES = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']];
+const PLUGINS = ['desktop', 'browser', 'music', 'queue', 'watch', 'peers'];
+const ENUMS = {
+  'theme.preset': ['', 'catppuccin', 'rose-pine', 'gruvbox', 'nord', 'material-you'],
+  'theme.mode': ['', 'system', 'dark', 'light'],
+  'approvals.dispatcher': ['', 'default', 'acceptEdits', 'auto', 'bypassPermissions'],
+  'workers.permissions': ['auto', 'bypass', 'ask'],
+  'asr.mode': ['transcribe', 'voice_note'],
+};
+const shTitle = (t) => h('h2.sheet-title', t);
+const shSub = (t) => h('p.sheet-sub', t);
+const sheetLoad = (title, viewName, run) => {
+  setKids(sheet.body, shTitle(title), h('div.empty', h('span.loader', h('i'))));
+  showSheet(viewName, { scroll: true });
+  run().catch((e) => setKids(sheet.body, shTitle(title), h('p', e?.message || 'Could not load.')));
+};
+const confirmPost = async (q, url, next) => (await ask(q))
+  && (await post(url).catch(() => snack('Request failed')), next());
+const delList = (items, mapRow) => (items.length ? h('div.grp', ...items.map((x) => {
+  const [name, sub, act, q, url, next, cls = 'text'] = mapRow(x);
+  return h('div.mopt', h('span', h('b', name), sub && h('small', sub)),
+    btn(cls, act, () => confirmPost(q, url, next)));
+})) : shSub('None yet'));
+
+let themeGen = 0;
+async function themeTile(name, p) {
+  const [f, d] = [await themeFile(name), isDarkTheme(p)];
+  const prev = h('div.tprev.col',
+    h('div.tub', 'ship it'), h('div', 'Deployed ', h('b', '0ea1eca'), '. Tests pass.'),
+    h('div.tcard.col', h('div', 'Run ', h('code', 'deploy.sh'), '?'),
+      h('div.tbt', h('span', 'Deny'), h('span.on', 'Allow'))));
+  setThemeVars(prev, await themeTokens(name, d, p));
+  const ph = phoneSeed();
+  const from = ph?.from && !/^(sdk_|emulator|generic)/i.test(ph.from) ? ph.from : 'your phone';
+  const sub = f.dynamic ? (ph ? `From ${from}'s wallpaper` : 'Custom seed') : (f[d ? 'dark' : 'light']?.label || '');
+  return button(`ttile${p.theme === name ? ' sel' : ''}`, {
+    'aria-pressed': String(p.theme === name), onClick: () => setTheme({ theme: name }),
+  }, prev, h('div.tlbl.col', h('b', f.name), h('span', sub)));
+}
+const [modN, modL] = [MODES.map(([m]) => m), Object.fromEntries(MODES)];
+async function renderThemeSheet() {
+  const [gen, p] = [++themeGen, themePrefs()];
+  const [d, tiles] = [isDarkTheme(p), await Promise.all(availableThemes().map((n) => themeTile(n, p)))];
+  let extra = null;
+  if (p.theme === 'catppuccin') {
+    const cat = await themeFile('catppuccin');
+    const on = p.accent || cat.accent;
+    extra = h('div.col', h('span.lab', 'Accent'), h('div.row.wrap',
+      ...Object.entries(cat.accents[d ? 'dark' : 'light']).map(([n, t]) => button(`tdot${n === on ? ' on' : ''}`, {
+        title: n, 'aria-label': `Accent ${n}`, style: { background: t.primary }, onClick: () => setTheme({ accent: n }),
+      }))));
+  } else if (p.theme === 'material-you' && !phoneSeed()) {
+    const seed = seedOf(p);
+    const inp = h('input', {
+      type: 'color', value: seed, 'aria-label': 'Seed color',
+      onChange: () => setTheme({ theme: 'material-you', seed: inp.value }),
+    });
+    extra = h('div.row.between', h('span.lab', 'Seed color'),
+      h('label.tdot.tseed-dot.on', { style: { background: seed } }, inp));
+  }
+  if (gen !== themeGen || sheet.view !== 'theme') return;
+  setKids(sheet.body, shTitle('Theme'), segmented({
+    values: modN, value: p.mode, labelOf: (m) => modL[m], ariaLabel: 'Color mode',
+    onChange: (mode) => setTheme({ mode }),
+  }), h('div.tgrid', ...tiles), extra);
+}
+const openThemes = () => (showSheet('theme', { scroll: true }), renderThemeSheet());
+onTheme(() => sheet.view === 'theme' && renderThemeSheet());
+
+function renderFields(obj, pre, dirty) {
+  return Object.entries(obj || {}).flatMap(([k, v]) => {
+    const [path, lbl] = [pre ? `${pre}.${k}` : k, k.replace(/_/g, ' ')];
+    if (v && typeof v === 'object' && !Array.isArray(v)) return renderFields(v, path, dirty);
+    if (typeof v === 'boolean') {
+      return [h('div.row.between', h('span', lbl), m3Switch(v, (c) => ((obj[k] = c), dirty()), lbl))];
+    }
+    if (ENUMS[path]) {
+      const sel = h('select.sfield', { onChange: () => ((obj[k] = sel.value), dirty()) },
+        ...ENUMS[path].map((o) => h('option', { value: o, selected: String(v ?? '') === o }, o || '(default)')));
+      return [h('label.lab.col', lbl, sel)];
+    }
+    const [arr, num] = [Array.isArray(v), typeof v === 'number'];
+    const inp = h('input.sfield', {
+      type: num ? 'number' : 'text', value: arr ? v.join(', ') : (v ?? ''),
+      onInput: () => ((obj[k] = arr ? inp.value.split(',').map((s) => s.trim()).filter(Boolean)
+        : num ? (inp.value === '' ? null : Number(inp.value)) : inp.value), dirty()),
+    });
+    return [h('label.lab.col', lbl, inp)];
   });
 }
 
-async function start() {
-  const copy = keep.read('chat');
-  const kept = copy && Date.now() - (copy.at || 0) < KEPT_FOR ? copy.events : null;
-  if (kept?.length) {
-    raw = kept;
-    loadHistory({ events: kept });
-    lastId = kept.at(-1).id;
-    show(location.hash.slice(1) || 'chat');
-    render();
-  }
-  const url = kept?.length ? 'api/history?limit=0' : 'api/history?limit=200';
-  account();
-  getJSON('api/hello').then(setHello);
-  let res = await fetch(url).catch(() => null);
-  let startWait = 2000;
-  while (!kept?.length && !res?.ok && res?.status !== 401) {
-    stream.lost();
-    await waitToRetry(document.hidden || navigator.onLine === false ? 60000 : Math.round(startWait * (0.8 + Math.random(
-      ) * 0.4)));
-    startWait = Math.min(startWait * 2, 30000);
-    if (document.hidden || navigator.onLine === false) continue;
-    res = await fetch(url).catch(() => null);
-  }
-  if (res?.status === 401) return location.reload();
-  const r = res?.ok ? await res.json() : null;
-  if (r && kept?.length && (r.last < lastId || r.last - lastId > KEEP_CHAT)) {
-    keep.drop('chat');
-    return location.reload();
-  }
-  if (r) {
-    if (r.name) applyBrand(r.name);
-    if (Array.isArray(r.commands)) { setCommands(r.commands); commandsLoaded = true; }
-    if (r.harnesses) setHello(r);
-    applyServerTheme(r.theme || null);
-    if (!kept?.length) { loadHistory(r); lastId = r.last; raw = r.events; saveChat(); }
-    S.session = r.state;
-    setWorkers({ list: r.workers, total: r.workers.length });
-    if (r.threads) setThreads(r.threads);
-    if (Array.isArray(r.panels)) setPanels(r.panels);
-    else loadWatches();
-    loadTasks();
-  }
-  autosize();
-  const hash = location.hash, isDeep = /^#(thread=|worker\/|session\/)/.test(hash);
-  if (!kept?.length || isDeep) show(isDeep ? 'chat' : hash.slice(1) || 'chat');
-  if (isDeep) openFromHash(hash);
-  render();
-  stream.setReady();
-  stream.connect();
+function openConfigSheet() {
+  sheetLoad('Server config', 'config', async () => {
+    let data = await api('api/config');
+    const st = { mode: 'form', dirty: false, draft: structuredClone(data.config || {}), toml: data.toml || '' };
+    const [banner, body] = [h('div.sys', { hidden: true }), h('div.col')];
+    const dirty = () => (st.dirty = true);
+    const guard = () => !st.dirty || ask({ title: 'Discard unsaved changes?', ok: 'Discard', danger: true });
+    sheet.beforeClose = guard;
+    const draw = () => {
+      const seg = segmented({
+        values: ['form', 'toml'], value: st.mode, labelOf: (v) => (v === 'form' ? 'Form' : 'Raw TOML'),
+        async onChange(v) {
+          if (!(await guard())) return seg.setValue(st.mode);
+          Object.assign(st, { dirty: false, mode: v });
+          draw();
+        },
+      });
+      if (st.mode === 'toml') {
+        const ta = h('textarea.sfield.mono', {
+          rows: 18, value: st.toml, onInput: () => ((st.toml = ta.value), dirty()),
+        });
+        setKids(body, ta);
+      } else {
+        setKids(body, ...Object.entries(st.draft).map(([s, val], i) => {
+          if (s !== 'plugins') {
+            return h('details.box', { open: i === 0 }, h('summary', s[0].toUpperCase() + s.slice(1)),
+              h('div.cfg-fields.col', ...renderFields(val, s, dirty)));
+          }
+          const en = new Set(Array.isArray(val?.enabled) ? val.enabled : PLUGINS);
+          return h('details.box', h('summary', 'Plugins'), h('div.row.wrap', ...PLUGINS.map((p) => {
+            const b = button(`btn sm sl ${en.has(p) ? 'filled' : 'tonal'}`, {
+              onClick: () => (en.has(p) ? en.delete(p) : en.add(p),
+                (b.className = `btn sm sl ${en.has(p) ? 'filled' : 'tonal'}`), (val.enabled = [...en]), dirty()),
+            }, p);
+            return b;
+          })));
+        }));
+      }
+      const save = btn('filled morph', 'Save', async () => {
+        save.disabled = banner.hidden = true;
+        try {
+          data = await put('api/config', st.mode === 'toml' ? { toml: st.toml } : { config: st.draft });
+          Object.assign(st, { draft: structuredClone(data.config || {}), toml: data.toml || '', dirty: false });
+          Object.assign(banner, {
+            className: `sys${data.restart_required ? ' warn' : ''}`,
+            textContent: data.restart_required ? 'Saved. Restart server to apply.' : 'Saved live.',
+          });
+          api('api/auth/me').then((me) => me.theme && applyServerTheme(me.theme)).catch(() => {});
+        } catch (err) {
+          Object.assign(banner, {
+            className: 'sys error', textContent: err.data?.errors?.join(', ') || err.message || 'Save failed',
+          });
+        }
+        banner.hidden = save.disabled = false;
+      });
+      const red = data.meta?.redacted?.length;
+      setKids(sheet.body, h('div', shTitle('Server config'),
+        shSub([data.meta?.config_path, red && `${red} redacted`].filter(Boolean).join(', '))),
+      seg, banner, body, h('div.sheet-foot', btn('text', 'Close', () => closeSheet()), save));
+    };
+    draw();
+  });
 }
 
-initTheme();
-start();
+function openAuditSheet() {
+  sheetLoad('Activity log', 'audit', async () => {
+    const calls = (await api('api/audit?limit=300')).calls || [];
+    setKids(sheet.body, shTitle('Activity log'), ...(calls.length ? groupByDay(calls, (c) => c.t)
+      .flatMap(([day, rs]) => [
+        h('h3.shd', day),
+        h('div.grp', ...rs.map((c) => {
+          const det = h('pre.out', { hidden: true },
+            typeof c.input === 'string' ? c.input : JSON.stringify(c.input, null, 2));
+          return h('div.col', button('arow sl', { onClick: () => (det.hidden = !det.hidden) },
+            h('span.row', h('time', fmtTime(c.t)), h('b', c.who || ''), h('span', c.tool || 'tool'),
+              c.failed && h('span.tag.bad', 'Failed'))), det);
+        })),
+      ]) : [emptyCard(ICON.audit, 'Nothing yet')]));
+  });
+}
+
+function openPhoneSheet() {
+  sheetLoad('Phone app', 'phone', async () => {
+    const [appI, devI] = await Promise.all([api('api/app').catch(() => ({})), api('api/devices').catch(() => ({}))]);
+    const pairBox = h('div.col', { hidden: true });
+    let t = 0;
+    const pairBtn = btn('filled morph', 'Pair a phone', async () => {
+      clearInterval(t);
+      try {
+        const [r, tEl] = [await post('api/devices/pair'), h('small')];
+        const tick = () => {
+          const rem = Math.max(0, Math.round(r.expires - Date.now() / 1000));
+          tEl.textContent = rem ? `Expires in ${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, '0')}` : 'Expired';
+          if (!rem) clearInterval(t);
+        };
+        tick();
+        t = setInterval(tick, 1000);
+        setKids(pairBox, h('div.box.row.between', h('code', location.host), btn('text sm', 'Copy', () => (
+          navigator.clipboard?.writeText(location.host), snack('Copied')
+        ))), h('div.pcode', r.code || ''), tEl);
+        pairBox.hidden = false;
+      } catch (e) { snack(e.message || 'Pairing failed'); }
+    });
+    setKids(sheet.body, shTitle('Phone app'),
+      shSub(appI.available ? `Android ${appI.version || ''} (${formatBytes(appI.size)})` : 'APK not available.'),
+      h('div.row.wrap', appI.available && h('a.btn.tonal.sl', {
+        href: 'api/app/seimei.apk', download: 'seimei.apk',
+      }, 'Download the app'), pairBtn), pairBox, h('h3.shd', 'Paired phones'),
+      delList(devI.devices || [], (d) => [
+        d.name || d.id, d.used ? `Last seen ${fmtDay(d.used)}` : 'Paired', 'Unpair',
+        { title: `Unpair ${d.name || 'device'}?`, danger: true, ok: 'Unpair' },
+        `api/devices/${enc(d.id)}/revoke`, openPhoneSheet, 'text danger',
+      ]));
+  });
+}
+
+function openNotificationsSheet() {
+  sheetLoad('Notifications', 'notify', async () => {
+    const { on, vapid } = await api('api/push/web').catch(() => ({}));
+    const toggle = async () => {
+      try {
+        if (on) {
+          await post('api/push/web', { off: true });
+          const reg = await navigator.serviceWorker.getRegistration('./');
+          await (await reg?.pushManager?.getSubscription())?.unsubscribe();
+          snack('Notifications turned off');
+        } else if ((await Notification.requestPermission()) === 'granted') {
+          const reg = await navigator.serviceWorker.register('sw.js', { scope: './' });
+          await navigator.serviceWorker.ready;
+          const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(vapid) });
+          await post('api/push/web', sub.toJSON());
+          snack('Notifications enabled');
+        } else snack('Permission denied');
+      } catch (e) { snack(e.message || 'Push update failed'); }
+      openNotificationsSheet();
+    };
+    setKids(sheet.body, shTitle('Notifications'),
+      shSub(`${on ? 'This browser notifies' : 'Notify this browser'} when something needs attention.`),
+      Notification.permission === 'denied' ? shSub('Notifications are blocked in browser settings.')
+        : h('div.row', btn(on ? 'text' : 'filled morph', on ? 'Turn off' : 'Turn on', toggle)));
+  });
+}
+
+function openSecretsSheet() {
+  sheetLoad('Secrets', 'secrets', async () => setKids(sheet.body, shTitle('Secrets'),
+    shSub('Secrets are stored in private files on the server and never posted to chat.'),
+    delList((await api('api/secrets')).secrets || [], (sc) => [
+      sc.label ? `${sc.label} (${sc.name})` : sc.name, sc.t ? `Given ${fmtDay(sc.t)}` : '', 'Delete',
+      { title: `Delete ${sc.name}?`, danger: true, ok: 'Delete' },
+      `api/secrets/${enc(sc.name)}/delete`, openSecretsSheet,
+    ])));
+}
+
+const opt = (ic, lbl, onClick, chev = true, danger = false) => button(`mopt sl${danger ? ' danger' : ''}`, { onClick },
+  svg(ic, 22), h('span', lbl), chev && svg(ICON.chev, 20, 'chev'));
+const grp = (title, items) => h('section', title && h('h2.shd', title), h('div.grp', ...items));
+
+function renderSettings() {
+  const canPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  setKids(setEl,
+    grp('Appearance', [opt(ICON.theme, 'Theme', openThemes)]),
+    grp('Server', [
+      opt(ICON.server, 'Server config', openConfigSheet),
+      opt(ICON.audit, 'Activity log', openAuditSheet),
+    ]),
+    S.auth && grp('Device', [
+      opt(ICON.phone, 'Phone app', openPhoneSheet),
+      canPush && opt(ICON.notify, 'Notifications', openNotificationsSheet),
+    ]),
+    grp('Security', [
+      S.auth && passkey.supported() && opt(ICON.passkey, 'Add passkey', async () => {
+        const r = await passkey.register(passkey.deviceName());
+        if (r.ok) (S.passkeys++, snack('Passkey added'));
+        else if (!r.cancelled) snack(r.exists ? 'Passkey already exists' : 'Could not add passkey');
+      }, false),
+      opt(ICON.key, 'Secrets', openSecretsSheet),
+    ]),
+    S.auth && grp(null, [opt(ICON.logout, 'Log out', () => confirmPost(
+      { title: 'Log out?', body: 'Sign back in with password or passkey.', ok: 'Log out', danger: true },
+      'api/auth/logout', () => location.reload()), false, true)]));
+}
+
+// App shell: 280px permanent/modal drawer, Chat|Trajectory|Tasks tabs, routing, SSE, boot.
+const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
+const PAGES = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
+const TITLES = {
+  search: 'Search', threads: 'Side threads', agents: 'Agents',
+  watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings',
+};
+const onBadge = (n) => (n > 99 ? '99+' : String(n));
+const railMq = matchMedia('(min-width: 1080px)');
+const isRail = () => railMq.matches;
+const drawerOv = overlay({ wrap: $('drawer'), panel: $('drawer-nav'), stateKey: 'drawer', animOut: true });
+const drawerOpen = () => !isRail() && drawerOv.isOpen();
+let afterDrawer = null;
+
+$('drawer-btn').prepend(svg(ICON.menu, 24));
+setKids($('new-thread'), svg(ICON.newthread, 22));
+
+function renderDrawer() {
+  if (!drawerOpen() && !isRail()) return;
+  const open = activePage();
+  const pick = (run) => (isRail() ? run() : ((afterDrawer = run), closeDrawer()));
+  const item = (ic, label, { on = false, cls = '', trail = null, badge = 0, run }) => button(
+    `ditem sl${on ? ' on' : ''}${cls ? ` ${cls}` : ''}`, {
+      'aria-current': on ? 'page' : undefined, onClick: () => pick(run),
+    }, ic, h('span.lbl', ...(Array.isArray(label) ? label : [label])),
+    badge > 0 && h('i.nbadge', onBadge(badge)), trail,
+  );
+  const head = (label, tab) => button(`dhd sl${S.tab === tab && !open ? ' on' : ''}`, {
+    onClick: () => pick(() => goTab(tab)),
+  }, h('span', label), svg(ICON.chev, 18));
+
+  const tabItem = (ic, label, tab, extra = {}) => item(ic, label, {
+    on: S.tab === tab && !open, run: () => goTab(tab), ...extra,
+  });
+  setKids($('drawer-list'),
+    tabItem(h('i.glyph', { 'aria-hidden': 'true' }), brand(), 'chat', { badge: S.unread }),
+    tabItem(svg(ICON.search, 22), 'Search', 'search'),
+    h('hr'), head('Side threads', 'threads'),
+    ...S.threads.filter((t) => !t.archived).slice(0, 3).map((t) => item(svg(ICON.thread, 22), t.name || 'Thread', {
+      on: open?.kind === 'thread' && open.id === t.id,
+      badge: Number(t.unread || t.attn || 0), run: () => openThread(t.id),
+    })),
+    S.threadsArchived > 0 && item(svg(ICON.arch, 22), 'Archived', {
+      cls: 'darch', run: () => (goTab('threads'), openThreadsArch()),
+    }),
+    h('hr'), head('Agents', 'agents'),
+    ...recentAgents(4).map((x) => {
+      const proj = x.project && x.project !== x.name ? x.project : '';
+      return item(tile(x, true), [h('b', x.name), proj && h('small', proj)], {
+        cls: `ag ${x.state}`, on: open?.kind === x.kind && String(open.id) === String(x.id),
+        trail: h('time', x.state === 'done' ? when(x.since) : relTime(x.since)),
+        run: () => (x.kind === 'session' ? openSession(x.id) : openWorker(x.id)),
+      });
+    }),
+    h('hr'), head('Watches', 'watches'),
+    ...(S.watches || []).slice(0, 3).map((w) => item(svg(WATCH_IC[w.group] || ICON.notify, 22), w.title, {
+      trail: w.group === 'time' && w.at && h('time', dueClock(w.at)), run: () => goTab('watches'),
+    })),
+    h('hr'), tabItem(svg(ICON.files, 22), 'Files', 'files'));
+
+  const w = primaryUsageWindow(S.usage);
+  const pct = w ? Math.min(100, Math.max(0, Number(w.utilization || 0) * 100)) : 0;
+  const uBtn = tabItem(ring(pct, 24), 'Usage', 'usage', { trail: w && h('time', fmtPct(w.utilization)) });
+  uBtn.dataset.tone = !w ? '' : S.usage.status === 'rejected' ? 'bad' : tone(w.utilization);
+  setKids($('drawer-foot'), uBtn, tabItem(svg(ICON.tune, 22), 'Settings', 'settings'));
+}
+hooks.drawer = renderDrawer;
+
+const openDrawer = () => !isRail() && !pageOpen() && !sheetOpen() && !drawerOv.isOpen()
+  && (drawerOv.open(), renderDrawer(), loadWatches());
+const runAfter = () => { const fn = afterDrawer; afterDrawer = null; fn?.(); };
+const closeDrawer = () => {
+  if (isRail() || !drawerOv.isOpen()) return;
+  const had = !!history.state?.drawer;
+  drawerOv.close();
+  if (!had) runAfter();
+};
+$('drawer-btn').onclick = openDrawer;
+$('drawer-scrim').onclick = closeDrawer;
+railMq.addEventListener('change', () => isRail() && ((afterDrawer = null), drawerOv.finishClose(), renderDrawer()));
+
+let swipe = null;
+document.addEventListener('touchstart', (e) => {
+  const ok = drawerOpen() || (!pageOpen() && !sheetOpen() && !viewing() && !artifactOpen());
+  swipe = !isRail() && e.touches.length === 1 && ok
+    ? { x: e.touches[0].clientX, y: e.touches[0].clientY, open: drawerOpen() } : null;
+}, { passive: true });
+document.addEventListener('touchmove', (e) => {
+  if (!swipe || e.touches.length !== 1) return;
+  const [dx, dy] = [e.touches[0].clientX - swipe.x, e.touches[0].clientY - swipe.y];
+  if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 12) return (swipe = null);
+  if (!swipe.open && dx > 56) ((swipe = null), openDrawer());
+  else if (swipe.open && dx < -56) ((swipe = null), closeDrawer());
+}, { passive: true });
+
+const LANES = [['c', 'lt-chat', 'thread'], ['t', 'lt-traj', 'traj'], ['k', 'lt-tasks', 'tasks']]
+  .map(([k, b, p]) => [k, $(b), $(p)]);
+function showLane(lane) {
+  if (S.tab !== 'chat') goTab('chat');
+  S.lane = LANES.some(([k]) => k === lane) ? lane : 'c';
+  document.body.dataset.lane = S.lane;
+  LANES.forEach(([k, b, p]) => {
+    p.hidden = k !== S.lane;
+    b.classList.toggle('on', k === S.lane);
+    b.setAttribute('aria-selected', String(k === S.lane));
+  });
+  if (S.lane === 'k') (renderTasks(), loadTasks());
+  else requestAnimationFrame(toEnd);
+  updateLift();
+}
+LANES.forEach(([k, b]) => (b.onclick = () => showLane(k)));
+
+const updateLift = () => document.body.classList.toggle('lifted',
+  S.tab === 'chat' && S.lane !== 'k' ? !nearEnd() : PAGES[S.tab].scrollTop > 0);
+TABS.forEach((t) => PAGES[t].addEventListener('scroll', updateLift, { passive: true }));
+
+function updateTopBar() {
+  const tab = S.tab;
+  $('title').textContent = tab === 'chat' ? brand() : (TITLES[tab] || brand());
+  $('talk').hidden = !(S.voice && !S.onCall && tab === 'chat');
+  const st = $('status');
+  const mode = !S.connected && S.offlineSince ? ['offline', 'offline']
+    : S.session.starting ? ['starting', 'Session starting...'] : null;
+  st.hidden = !mode;
+  if (mode) ((st.dataset.s = mode[0]), ($('status-text').textContent = mode[1]));
+  const asks = S.workers.filter((w) => w.state === 'asking' && !w.archived).length;
+  const n = asks + S.threads.reduce((a, t) => a + Number(t.unread || 0), 0) + (tab !== 'chat' ? S.unread : 0);
+  const badge = $('drawer-badge');
+  badge.hidden = !n;
+  badge.textContent = onBadge(n);
+  badge.classList.toggle('attn', asks > 0);
+  renderDrawer();
+}
+hooks.status = updateTopBar;
+
+const TAB_SHOW = {
+  search: () => renderSearch(true), threads: renderThreads, agents: renderAgents,
+  watches: () => (renderWatches(), loadWatches()), files: renderFiles,
+  usage: () => loadUsage(), settings: renderSettings,
+};
+
+function goTab(tab, { push = true } = {}) {
+  if (!TABS.includes(tab)) tab = 'chat';
+  if (pageOpen()) closeActiveSubpage(true);
+  document.body.dataset.tab = S.tab = tab;
+  TABS.forEach((k) => (PAGES[k].hidden = k !== tab));
+  updateTopBar();
+  updateLift();
+  setPresence(tab);
+  if (push && location.hash !== `#${tab}`) {
+    history.pushState({ tab }, '', tab === 'chat' ? location.pathname : `#${tab}`);
+  }
+  TAB_SHOW[tab]?.();
+}
+
+$('new-thread').onclick = () => openDraftThread();
+navCallbacks.openLane = showLane;
+
+addEventListener('popstate', () => {
+  if (viewPop() || artifactPop() || sheetPop()) return;
+  if (drawerOv.pop()) return !drawerOv.isOpen() && runAfter();
+  if (subpagePop() || agentsPop() || archTasks.pop()) return;
+  applyHash(false);
+});
+
+function applyHash(push = false) {
+  const s = location.hash.slice(1);
+  const hit = [['thread=', 'threads', openThread], ['worker/', 'agents', openWorker],
+    ['session/', 'agents', openSession]].find(([p]) => s.startsWith(p));
+  if (hit) (goTab(hit[1], { push }), hit[2](decodeURIComponent(s.slice(hit[0].length))));
+  else goTab(s || 'chat', { push });
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (dismissSlash()) return;
+    if (viewing()) closeView();
+    else if (artifactOpen()) closeArtifact();
+    else if (sheetOpen()) closeSheet();
+    else if (drawerOpen()) closeDrawer();
+  }
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const tag = document.activeElement?.tagName;
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || document.activeElement?.isContentEditable) return;
+    if (!pageOpen() && !sheetOpen() && !viewing() && !artifactOpen()) (e.preventDefault(), goTab('search'));
+  }
+});
+
+setInterval(() => !document.hidden && document.querySelectorAll('time.rel[data-ts]').forEach((el) => {
+  const ts = Number(el.dataset.ts || 0);
+  if (ts) el.textContent = el.dataset.fmt === 'when' ? when(ts) : relTime(ts);
+}), 30000);
+navigator.serviceWorker?.addEventListener('message', (e) => e.data?.thread && openThread(e.data.thread));
+
+const SSE_MAP = {
+  ping: () => {},
+  workers: (ev) => (Object.assign(S, { workers: ev.list || [], workersTotal: ev.total || (ev.list || []).length }),
+    renderAgents(), updateTopBar()),
+  sessions: (ev) => ((S.sessions = ev.list || []), renderAgents(), updateTopBar()),
+  threads: (ev) => (Object.assign(S, { threads: ev.list || [], threadsArchived: ev.archived || 0 }),
+    renderThreads(), updateTopBar()),
+  tasks: (ev) => (Object.assign(S, { tasks: ev.tasks || [], tasksProjects: ev.projects || [],
+    tasksArchived: ev.archived || 0 }), renderTasks()),
+  usage: (ev) => ((S.usage = ev), renderUsage(), renderDrawer()),
+  panels: (ev) => {
+    const w = parseWatches(ev.panels);
+    if (w) ((S.watches = w), renderWatches(), renderDrawer());
+  },
+  theme: phoneTheme,
+  w: (ev) => hooks.workerEvent(ev),
+  s: (ev) => hooks.sessionNudge(ev),
+};
+
+const stream = createStream({
+  getAfter: getLastId,
+  onStatus: (up) => (setOnlineState(up, () => stream.reconnect()), updateTopBar()),
+  onEvent: (ev) => (SSE_MAP[ev.type] || handleChatSse)(ev),
+});
+
+async function boot() {
+  await initTheme(true);
+  const [me, hData] = await Promise.all([api('api/auth/me').catch(() => ({})), bootChat()]);
+  Object.assign(S, {
+    ...(me?.auth != null && { auth: !!me.auth }),
+    ...(me?.passkeys != null && { passkeys: Number(me.passkeys || 0) }),
+    ...(me?.name && { name: me.name }),
+  });
+  if (me?.theme || hData?.theme) applyServerTheme(me?.theme || hData?.theme);
+  syncFpCard();
+  applyHash(false);
+  renderDrawer();
+  stream.start();
+  loadTasks();
+  loadWatches();
+  initMic({ input: $('input'), onResize: resizeInput });
+  initVoice({ onCallChange: updateTopBar });
+}
+boot();

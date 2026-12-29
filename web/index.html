@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport"
-  content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <meta name="theme-color" content="#1e1e2e">
 <meta name="application-name" content="seimei">
 <title>seimei</title>
@@ -11,53 +11,49 @@
 <link rel="apple-touch-icon" href="static/apple-touch-icon.png">
 <link rel="manifest" href="static/manifest.webmanifest">
 <link rel="preload" href="static/fonts/google-sans-flex-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="static/loading.css">
 <link rel="stylesheet" href="static/style.css">
 <script src="static/theme-boot.js"></script>
-<link rel="modulepreload" href="static/dom.js">
-<link rel="modulepreload" href="static/core.js">
-<link rel="modulepreload" href="static/ui.js">
-<link rel="modulepreload" href="static/chat.js">
-<link rel="modulepreload" href="static/agents.js">
-<link rel="modulepreload" href="static/drawer.js">
-<link rel="modulepreload" href="static/tasks.js">
-<link rel="modulepreload" href="static/threads.js">
-<link rel="modulepreload" href="static/theme.js">
 <script type="module" src="static/app.js"></script>
 </head>
-<body>
-<header class="bar">
-  <div class="bar-inner">
-    <button class="icon-btn lead sl" id="drawer-btn" type="button" aria-label="Open menu"
-      aria-haspopup="dialog"></button>
-    <div class="titles">
+<body data-tab="chat" data-lane="c">
+<header class="bar" id="bar">
+  <div class="bar-inner row">
+    <button class="icon-btn lead sl" id="drawer-btn" type="button" aria-label="Open menu" aria-haspopup="dialog">
+      <i class="nbadge" id="drawer-badge" hidden></i>
+    </button>
+    <div class="tx">
       <h1 id="title">seimei</h1>
-      <span class="status" id="status" data-s="connecting">
-        <span class="dot"></span>
-        <span id="status-text">connecting</span>
-      </span>
+      <span class="status" id="status" data-s="connecting" hidden><span id="status-text"></span></span>
     </div>
-    <div class="lane-seg" id="lane-seg" hidden></div>
-    <button class="icon-btn sl" id="search-btn" type="button" aria-label="Search" title="Search"></button>
-    <button class="icon-btn sl" id="talk" type="button" aria-label="Voice call" title="Voice call" hidden></button>
-    <button class="icon-btn sl" id="new-thread" type="button" aria-label="New side thread"
-      title="New side thread"></button>
+    <button class="icon-btn sl" id="talk" type="button" aria-label="Voice call" hidden></button>
+    <button class="icon-btn sl" id="new-thread" type="button" aria-label="New side thread"></button>
   </div>
 </header>
+<nav class="ltabs" id="ltabs" role="tablist" aria-label="Chat, trajectory, or tasks">
+  <div class="ltabs-inner">
+    <button class="ltab sl on" type="button" role="tab" id="lt-chat" aria-selected="true">Chat</button>
+    <button class="ltab sl" type="button" role="tab" id="lt-traj" aria-selected="false">Trajectory</button>
+    <button class="ltab sl" type="button" role="tab" id="lt-tasks" aria-selected="false">Tasks</button>
+  </div>
+</nav>
 <main class="log" id="log" aria-label="Chat">
-  <div class="thread" id="thread"><button class="older sl" id="older" hidden>Load earlier</button></div>
+  <div class="thread" id="thread"><button class="older sl" id="older" type="button" hidden>Load earlier</button></div>
+  <div class="thread" id="traj" hidden>
+    <button class="older sl" id="older-t" type="button" hidden>Load earlier</button>
+    <p class="traj-empty" id="traj-empty">Nothing yet</p>
+  </div>
+  <div class="tasks" id="tasks" hidden></div>
   <div class="hello" id="hello" hidden>
     <span class="hello-mark"><i class="glyph g40" aria-hidden="true"></i></span>
     <b id="hello-name">seimei</b>
     <p>Ask anything, or hand off a task</p>
   </div>
-  <div class="connecting-loader" id="connecting" hidden>
-    <span class="loader"><i></i></span>
-    <span>Connecting…</span>
+  <div class="hello" id="connecting" hidden>
+    <span class="loader"><i></i></span><span>Connecting...</span>
   </div>
-  <div class="working" id="working" hidden><span class="loader"><i></i></span><span>Working…</span></div>
+  <div class="working" id="working" hidden><span class="loader"><i></i></span><span>Working...</span></div>
   <section class="card" id="fp-card" hidden>
-    <span class="badge"></span>
+    <span class="badge" id="fp-badge"></span>
     <div>
       <h3>Sign in with a passkey next time?</h3>
       <div class="actions">
@@ -70,60 +66,53 @@
     <span class="badge"><i class="glyph g48" aria-hidden="true"></i></span>
     <h2>Can't reach the server</h2>
     <p id="away-since">Reconnects on its own</p>
-    <button class="sl" id="retry">Try now</button>
+    <button class="sl" id="retry" type="button">Try now</button>
   </section>
 </main>
-<main class="log" id="trajectory" aria-label="Trajectory" hidden>
-  <div class="thread" id="traj">
-    <button class="older sl" id="older-t" hidden>Load earlier</button>
-    <p class="traj-empty" id="traj-empty">Nothing yet</p>
-  </div>
-</main>
-<main class="page" id="tasks-page" aria-label="Tasks" hidden><div class="tasks" id="tasks"></div></main>
 <main class="page" id="search" aria-label="Search" hidden></main>
 <main class="page" id="threads" aria-label="Side threads" hidden></main>
 <main class="page" id="agents" aria-label="Agents" hidden></main>
-<main class="page" id="library" aria-label="Library" hidden></main>
+<main class="page" id="watches" aria-label="Watches" hidden></main>
+<main class="page" id="files" aria-label="Files" hidden></main>
 <main class="page" id="usage" aria-label="Usage" hidden></main>
 <main class="page" id="settings" aria-label="Settings" hidden></main>
-<div class="bottom">
-<form class="composer" id="composer">
-  <div class="slash-menu" id="slash-menu" role="listbox" aria-label="Slash commands" hidden></div>
-  <div class="attachments" id="attachments" hidden></div>
-  <div class="quote" id="quote" hidden>
-    <span id="quote-text"></span>
-    <button class="sl" type="button" id="quote-x" aria-label="Cancel reply"></button>
-  </div>
-  <div class="composer-inner">
-    <div class="field">
-      <button class="attach sl" type="button" id="attach" aria-label="Attach photos or files"></button>
-      <div class="live" id="mic-live" hidden></div>
-      <button class="attach sl" type="button" id="mic-drop" aria-label="Discard recording" hidden></button>
-      <textarea id="input" rows="1" placeholder="Message seimei" aria-label="Message seimei"
-        enterkeyhint="send" autocomplete="off"></textarea>
-      <div class="level" id="mic-level" aria-hidden="true" hidden></div>
-      <span class="time" id="mic-time" hidden></span>
-      <button class="mic sl" type="button" id="mic" aria-label="Dictate" hidden></button>
+<div class="bottom" id="bottom">
+  <form class="composer" id="composer">
+    <div class="attachments" id="attachments" hidden></div>
+    <div class="quote" id="quote" hidden>
+      <span id="quote-ic"></span><span id="quote-text"></span>
+      <button class="sl" type="button" id="quote-x" aria-label="Cancel reply"></button>
     </div>
-    <input type="file" id="file" multiple hidden>
-    <button class="fab sl" type="submit" id="send" aria-label="Send"></button>
-    <button class="fab tonal sl morph" type="button" id="stop" aria-label="Stop" hidden>
-      <span class="square"></span>
-    </button>
+    <div class="slash-menu col" id="slash-menu" role="listbox" hidden></div>
+    <div class="composer-inner">
+      <div class="field">
+        <button class="icon-btn sl" type="button" id="attach" aria-label="Attach files"></button>
+        <div class="live" id="mic-live" hidden></div>
+        <button class="icon-btn sl" type="button" id="mic-drop" aria-label="Discard" hidden></button>
+        <textarea id="input" rows="1" placeholder="Message seimei" aria-label="Message seimei"
+          enterkeyhint="send" autocomplete="off"></textarea>
+        <div class="lvl" id="mic-level" aria-hidden="true" hidden></div>
+        <span class="time" id="mic-time" hidden></span>
+        <button class="icon-btn sl" type="button" id="mic" aria-label="Dictate" hidden></button>
+      </div>
+      <input type="file" id="file" multiple hidden>
+      <button class="fab sl" type="submit" id="send" aria-label="Send" disabled></button>
+      <button class="fab tonal sl morph" type="button" id="stop" aria-label="Stop" hidden>
+        <span class="square"></span>
+      </button>
+    </div>
+  </form>
+  <div class="callbar" id="callbar" hidden>
+    <button class="fab mute sl" type="button" id="call-mute" aria-label="Mute"></button>
+    <div class="pill" id="call-pill">
+      <span class="who" id="call-who"></span>
+      <span class="lvl" id="call-level" aria-hidden="true"></span>
+      <span class="t" id="call-time"></span>
+    </div>
+    <button class="fab speed sl" type="button" id="call-speed">1x</button>
+    <button class="fab end sl" type="button" id="call-end" aria-label="Hang up"></button>
   </div>
-</form>
-<div class="callbar" id="callbar" hidden>
-  <button class="fab mute sl" type="button" id="call-mute" aria-label="Mute"></button>
-  <div class="pill" id="call-pill">
-    <span class="who" id="call-who"></span>
-    <span class="lvl" id="call-level" aria-hidden="true"></span>
-    <span class="t" id="call-time"></span>
-  </div>
-  <button class="fab speed sl" type="button" id="call-speed"></button>
-  <button class="fab end sl" type="button" id="call-end" aria-label="Hang up"></button>
 </div>
-</div>
-<div class="sr" id="say" role="status"></div>
 <div class="snack" id="snack" role="status" hidden></div>
 <section class="spage" id="spage" aria-label="Agent" hidden></section>
 <div class="dwrap" id="drawer" hidden>
@@ -135,7 +124,7 @@
 </div>
 <div class="viewer" id="viewer" hidden>
   <div class="viewer-bar">
-    <a class="icon-btn" id="viewer-save" download aria-label="Download original" title="Download original"></a>
+    <a class="icon-btn" id="viewer-save" download aria-label="Download"></a>
     <button class="icon-btn" id="viewer-close" type="button" aria-label="Close"></button>
   </div>
   <img id="viewer-img" alt="" draggable="false">

@@ -1,13 +1,17 @@
-// The page's service worker: shows seimei's pushes while the page is closed or hidden, and a tap opens the page.
+// Service worker: shows pushes when the page is hidden or closed, and focuses or opens on tap.
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 
 self.addEventListener('push', (e) => {
   let d = {};
-  try { d = e.data?.json() || {}; } catch {}
+  try {
+    d = e.data?.json() || {};
+  } catch {}
   const tag = d.tag || d.kind || 'seimei';
   e.waitUntil(self.registration.showNotification(d.title || 'seimei', {
-    body: d.body || '', tag, renotify: d.alert === '1',
+    body: d.body || '',
+    tag,
+    renotify: d.alert === '1',
     icon: 'static/apple-touch-icon.png',
     data: { tab: d.tab || 'chat', thread: d.thread || null },
   }));

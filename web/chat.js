@@ -1,1948 +1,1544 @@
-// The conversation with seimei: rendering events, live text, approval cards, and the composer.
-import { $, h, svg, ICON } from './dom.js';
-import { S, hooks, brand, whoName, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post,
-  postJSON, getJSON, view, finePointer, toLogin, wearShape, say, reduced, flash, autosizeField } from './core.js';
-import { sheet, showSheet, closeSheet, snack, sheetMenu } from './ui.js';
-import { md, mdBlocks, mdInline } from './md.js';
-import { openWorker, openThread, openDraft } from './agents.js';
-import { THR } from './threads.js';
-import { artifactCard } from './artifact.js';
-import { sentDictated } from './mic.js';
+// Markdown/math, UI primitives, Chat, Trajectory, Approvals, Composer, Agents, Threads, and Subpages.
+import {
+  $, h, setKids, button, btn, ibtn, svg, svgEl, onActivate, ICON, S, api, post, req, keep, brand,
+  hooks, enc, ls, harnessList, harnessOf, relTime, when, fmtTime, dur, formatBytes, fmtUsd, fmtTok,
+  reduced, finePointer, passkey, setPresence,
+} from './core.js';
+import { reportDictationEdit } from './voice.js';
 
-const log = $('log'), trajLog = $('trajectory'), thread = $('thread'), traj = $('traj');
-const older = $('older'), olderT = $('older-t'), working = $('working');
-const input = $('input'), sendBtn = $('send'), stopBtn = $('stop');
+const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ESC[c]);
+const SYM = Object.fromEntries((
+  'alpha:α beta:β gamma:γ delta:δ epsilon:ε zeta:ζ eta:η theta:θ lambda:λ mu:μ nu:ν xi:ξ pi:π rho:ρ '
+  + 'sigma:σ tau:τ phi:φ chi:χ psi:ψ omega:ω Gamma:Γ Delta:Δ Theta:Θ Lambda:Λ Pi:Π Sigma:Σ Phi:Φ Psi:Ψ '
+  + 'Omega:Ω infty:∞ partial:∂ nabla:∇ emptyset:∅ pm:± times:× div:÷ cdot:∙ dots:... ldots:... le:≤ '
+  + 'leq:≤ ge:≥ geq:≥ ne:≠ neq:≠ approx:≈ equiv:≡ subset:⊂ in:∈ notin:∉ forall:∀ exists:∃ neg:¬ '
+  + 'land:∧ lor:∨ to:→ rightarrow:→ leftarrow:← leftrightarrow:↔ Rightarrow:⇒ sum:∑ prod:∏ int:∫ sqrt:√'
+).split(' ').map((p) => p.split(':')));
 
-let live = null, liveText = '', liveFrozenNodes = 0, liveRe = null;
-const activeLog = () => (S.lane === 't' ? trajLog : log);
-export const nearBottom = (sc = activeLog()) => sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
-let pinned = true, pinnedT = true;
-export const toBottom = () => {
-  if (S.lane === 'k') return;
-  const sc = activeLog();
-  sc.scrollTop = sc.scrollHeight;
-  if (S.lane === 't') pinnedT = true; else pinned = true;
-  jumpState();
-};
-export const following = () => (S.lane === 't' ? pinnedT : S.lane === 'c' && pinned);
-let lastTop = 0, lastTopT = 0;
-log.addEventListener('scroll', () => {
-  const sh = log.scrollHeight, st = log.scrollTop, ch = log.clientHeight;
-  pinned = (sh - st - ch < 120) || (pinned && st >= lastTop);
-  lastTop = st;
-  if (S.lane === 'c') jumpState(sh, st, ch);
-}, { passive: true });
-trajLog.addEventListener('scroll', () => {
-  const sh = trajLog.scrollHeight, st = trajLog.scrollTop, ch = trajLog.clientHeight;
-  pinnedT = (sh - st - ch < 120) || (pinnedT && st >= lastTopT);
-  lastTopT = st;
-  if (S.lane === 't') jumpState(sh, st, ch);
-}, { passive: true });
-
-let missed = 0;
-const jump = h('button', { class: 'jump sl', type: 'button', hidden: true }, svg('M12 5v14M6 13l6 6 6-6', 20), h('span',
-  null, 'Latest'), h('b'));
-document.body.append(jump);
-function positionJump() {
-  const c = document.getElementById('composer')?.getBoundingClientRect();
-  if (S.tab === 'chat' && c?.height) jump.style.bottom = `${Math.round(innerHeight - c.top + 28)}px`;
-  else jump.style.bottom = '24px';
+function renderMath(src, display = false) {
+  const out = esc(String(src || '').trim()
+    .replace(/\\(?:left|right|bigl|bigr)\s*/g, '')
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
+    .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')
+    .replace(/\\text\{([^{}]*)\}/g, '$1')
+    .replace(/\\([A-Za-z]+)\b/g, (m, n) => (Object.hasOwn(SYM, n) ? SYM[n] : m))
+    .replace(/\\([{}%$&_#])/g, '$1'))
+    .replace(/\^\{([^{}]+)\}|\^([A-Za-z0-9])/g, (_, a, b) => `<sup>${a || b}</sup>`)
+    .replace(/_\{([^{}]+)\}|_([A-Za-z0-9])/g, (_, a, b) => `<sub>${a || b}</sub>`);
+  return display ? `<div class="math-block">${out}</div>` : `<span class="math-i">${out}</span>`;
 }
-function jumpState(sh, st, ch) {
-  const isPinned = S.lane === 't' ? pinnedT : pinned;
-  if (isPinned || (S.tab !== 'chat' && S.tab !== 'trajectory')) {
-    if (isPinned) missed = 0;
-    if (!jump.hidden) jump.hidden = true;
+const link = (href, txt) => `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${txt}</a>`;
+function fileRef(label, raw, isImg) {
+  const [body, frag = ''] = raw.split('#');
+  let p = body.replace(/^file:\/\//, '');
+  try { p = decodeURIComponent(p); } catch {}
+  if (isImg && /\.(png|jpe?g|webp|gif)$/i.test(p)) {
+    const src = `api/local?raw=1&w=thumb&path=${enc(p)}`;
+    return `<img class="pic local-pic" src="${esc(src)}" data-local-path="${esc(p)}"`
+      + ` alt="${esc(label)}" loading="lazy">`;
+  }
+  const m = frag.match(/^L(\d+)(?:-L?(\d+))?$/i);
+  const [st, en] = [m ? +m[1] : 0, m ? +(m[2] || m[1]) : 0];
+  const shown = st && !/[:#]L?\d/.test(label) ? `${label}:${st}${en > st ? `-${en}` : ''}` : label;
+  const rng = st ? ` data-file-start="${st}" data-file-end="${en}"` : '';
+  return `<a class="file-link" href="#file" data-file-path="${esc(p)}"${rng} title="${esc(p)}">${esc(shown)}</a>`;
+}
+export function mdInline(src) {
+  const slots = [];
+  const put = (html) => `\u0000${slots.push(html) - 1}\u0000`;
+  let s = String(src || '').replace(/\u0000/g, '').replace(/`([^`\n]+)`/g, (_, c) => put(`<code>${esc(c)}</code>`));
+  s = s.replace(/(?<!\\)\$\$((?:\\\$|[^\n$])+?)(?<!\\)\$\$/g, (_, m) => put(renderMath(m)))
+    .replace(/\\\(((?:[^\\\n]|\\[^)\n])+?)\\\)/g, (_, m) => put(renderMath(m)))
+    .replace(/(?<![\\$])\$(?!\s)((?:\\\$|[^\n$])+?)(?<![\s\\])\$(?![0-9$])/g, (_, m) => put(renderMath(m)))
+    .replace(/!\[([^\]\n]*)\]\((file:\/\/\/[^\s)]+)\)/g, (_, a, u) => put(fileRef(a, u, true)))
+    .replace(/\[([^\]\n]+)\]\((file:\/\/\/[^\s)]+)\)/g, (_, t, u) => put(fileRef(t, u, false)))
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => put(link(u, esc(t))))
+    .replace(/https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"]/g, (u) => put(link(u, esc(u))));
+  s = esc(s)
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^\w*])\*([^*\s](?:[^*\n]*[^*\s])?)\*(?![\w*])/g, '$1<em>$2</em>')
+    .replace(/(^|\W)_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>')
+    .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  const res = (t) => t.replace(/\u0000(\d+)\u0000/g, (_, i) => res(slots[i]));
+  return res(s);
+}
+const FENCE = /^\s*(```|~~~)/;
+const ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
+const TSEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const ind = (l) => l.match(/^\s*/)[0].length;
+const isTable = (ls, i) => ls[i].includes('|') && i + 1 < ls.length && TSEP.test(ls[i + 1]);
+const isMath = (l) => /^\s*(\$\$|\\\[)/.test(l);
+const cells = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => mdInline(c.trim()));
+
+function md(src) {
+  const ls = String(src || '').replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  let [i, m] = [0, null];
+  while (i < ls.length) {
+    const l = ls[i];
+    if (!l.trim()) i++;
+    else if ((m = l.match(FENCE))) {
+      const b = [];
+      for (i++; i < ls.length && !ls[i].trim().startsWith(m[1]); i++) b.push(ls[i]);
+      i++;
+      out.push(`<pre><code>${esc(b.join('\n'))}</code></pre>`);
+    } else if (isMath(l)) {
+      const [t, close, b] = [l.trim(), l.trim().startsWith('$$') ? '$$' : '\\]', []];
+      const rest = t.slice(2).trim();
+      if (rest.endsWith(close) && rest.length > close.length) {
+        b.push(rest.slice(0, -close.length));
+        i++;
+      } else {
+        if (rest) b.push(rest);
+        for (i++; i < ls.length; i++) {
+          const cur = ls[i].trim();
+          if (cur.endsWith(close)) {
+            if (cur.length > close.length) b.push(cur.slice(0, -close.length).trim());
+            i++;
+            break;
+          }
+          b.push(ls[i]);
+        }
+      }
+      out.push(`<div class="math">${renderMath(b.join('\n'), true)}</div>`);
+    } else if ((m = l.match(/^(#{1,6})\s+(.*)$/))) {
+      const lv = Math.min(m[1].length + 2, 6);
+      out.push(`<h${lv}>${mdInline(m[2])}</h${lv}>`);
+      i++;
+    } else if (RULE.test(l)) {
+      out.push('<hr>');
+      i++;
+    } else if (l.startsWith('>')) {
+      const b = [];
+      while (i < ls.length && ls[i].startsWith('>')) b.push(ls[i++].replace(/^>\s?/, ''));
+      out.push(`<blockquote>${md(b.join('\n'))}</blockquote>`);
+    } else if (isTable(ls, i)) {
+      const [head, rows] = [cells(ls[i]), []];
+      for (i += 2; i < ls.length && ls[i].includes('|') && ls[i].trim(); i++) rows.push(cells(ls[i]));
+      const tr = (cs, t) => `<tr>${cs.map((c) => `<${t}>${c}</${t}>`).join('')}</tr>`;
+      out.push(`<div class="table"><table><thead>${tr(head, 'th')}</thead>`
+        + `<tbody>${rows.map((r) => tr(r, 'td')).join('')}</tbody></table></div>`);
+    } else if (ITEM.test(l)) {
+      const [base, tag] = [ind(l), /^\s*\d/.test(l) ? 'ol' : 'ul'];
+      const [start, items] = [tag === 'ol' ? parseInt(l.trim(), 10) : 1, []];
+      while (i < ls.length) {
+        const [cur, im] = [ls[i], ls[i].match(ITEM)];
+        if (im && im[1].length === base && (/^\s*\d/.test(cur)) === (tag === 'ol')) items.push([im[3]]);
+        else if (!cur.trim()) { if (i + 1 >= ls.length || ind(ls[i + 1]) < base) break; }
+        else if (ind(cur) > base && items.length) items[items.length - 1].push(cur.slice(Math.min(ind(cur), base + 4)));
+        else break;
+        i++;
+      }
+      const lis = items.map(([hd, ...rs]) => `<li>${mdInline(hd)}${rs.length ? md(rs.join('\n')) : ''}</li>`);
+      out.push(`<${tag}${start > 1 ? ` start="${start}"` : ''}>${lis.join('')}</${tag}>`);
+    } else {
+      const p = [l];
+      for (i++; i < ls.length && ls[i].trim() && !FENCE.test(ls[i]) && !isMath(ls[i])
+        && !/^#{1,6}\s/.test(ls[i]) && !ls[i].startsWith('>') && !ITEM.test(ls[i])
+        && !RULE.test(ls[i]) && !isTable(ls, i); i++) p.push(ls[i]);
+      out.push(`<p>${p.map(mdInline).join('<br>')}</p>`);
+    }
+  }
+  return out.join('');
+}
+
+const SHAPES = ['cookie9', 'clover4', 'sunny', 'flower'];
+const on = (el, map) => Object.entries(map).forEach(
+  ([k, fn]) => el.addEventListener(k, fn, k.startsWith('touch') ? { passive: true } : undefined),
+);
+const copyBtn = (label, getText) => {
+  const b = btn('tonal sm', label, async () => {
+    try { await navigator.clipboard.writeText(await getText()); b.textContent = 'Copied'; }
+    catch { b.textContent = 'Failed'; }
+    setTimeout(() => (b.textContent = label), 1400);
+  });
+  return b;
+};
+export const imgEl = (file, alt = 'image', cls = 'pic') => {
+  const full = `api/files/${enc(file)}`;
+  return h(`img${cls ? `.${cls}` : ''}`, {
+    src: `${full}?w=thumb`, alt, loading: 'lazy',
+    onClick: () => view(`${full}?w=thumb`, { full, save: `${full}?download=1` }),
+  });
+};
+export const fileEl = (id, name, meta = '', ds = {}) => h('a.fchip.sl', {
+  href: `api/uploads/${enc(id)}`, download: name || id, dataset: ds,
+}, h('span.ic', svg(ICON.doc, 18)), h('span.col.grow', h('b.trunc', name || id),
+  meta && h('small.trunc', meta)), meta && svg(ICON.save, 18));
+
+export function wearShape(seed) {
+  let n = 0;
+  for (const c of String(seed || '0')) n = ((n << 5) - n + c.charCodeAt(0)) | 0;
+  return `var(--shape-${SHAPES[Math.abs(n) % 4]})`;
+}
+function flash(el) {
+  if (!el) return;
+  el.classList.remove('flash');
+  void el.offsetWidth;
+  el.classList.add('flash');
+  setTimeout(() => el.classList.remove('flash'), 1200);
+}
+function bindLongPress(el, fn, sel = null) {
+  const hit = (t) => (sel ? t.closest?.(sel) : el);
+  let t = 0;
+  const clr = () => clearTimeout(t);
+  on(el, {
+    contextmenu: (e) => { const x = hit(e.target); if (x && finePointer()) (e.preventDefault(), fn(x)); },
+    touchstart: (e) => { const x = hit(e.target); if (x) t = setTimeout(() => (navigator.vibrate?.(15), fn(x)), 500); },
+    touchend: clr, touchmove: clr, touchcancel: clr,
+  });
+}
+
+export function overlay({ wrap, panel, stateKey, animOut, onClosed }) {
+  let [open, closing] = [false, false];
+  const finishClose = () => {
+    closing = open = false;
+    wrap.classList.remove('closing');
+    wrap.hidden = true;
+    onClosed?.();
+  };
+  const close = (h0 = false) => {
+    if (!open || closing) return;
+    if (!h0 && stateKey && history.state?.[stateKey]) return history.back();
+    if (reduced() || !animOut) return finishClose();
+    closing = true;
+    wrap.classList.add('closing');
+    setTimeout(() => closing && finishClose(), 260);
+  };
+  panel?.addEventListener('animationend', () => closing && finishClose());
+  return {
+    isOpen: () => open && !closing, close, finishClose,
+    open() {
+      closing = false;
+      open = true;
+      wrap.classList.remove('closing');
+      wrap.hidden = false;
+      if (stateKey && !history.state?.[stateKey]) history.pushState({ [stateKey]: true }, '');
+    },
+    pop: () => (open && !(stateKey && history.state?.[stateKey]) ? (close(true), true) : false),
+  };
+}
+
+const [shPanel, shBody] = [$('sheet'), $('sheet-body')];
+const sh = { focus: null, scroll: false, y: null };
+export const sheet = { view: '', body: shBody, beforeClose: null };
+const sheetOv = overlay({
+  wrap: $('sheet-wrap'), panel: shPanel, stateKey: 'sheet', animOut: true,
+  onClosed() {
+    Object.assign(sheet, { view: '', beforeClose: null });
+    shBody.classList.remove('scroll');
+    shBody.replaceChildren();
+    sh.focus?.focus?.({ preventScroll: true });
+    sh.focus = null;
+  },
+});
+export const sheetOpen = () => sheetOv.isOpen();
+export function showSheet(view, { scroll = false } = {}) {
+  if (!sheetOpen()) sh.focus = document.activeElement;
+  Object.assign(sheet, { view, beforeClose: null });
+  sh.scroll = scroll;
+  shBody.classList.toggle('scroll', scroll);
+  sheetOv.open();
+  shPanel.setAttribute('tabindex', '-1');
+  requestAnimationFrame(() => (shBody.querySelector(
+    'input:not([hidden]),textarea:not([hidden]),button:not([disabled])',
+  ) || shPanel).focus({ preventScroll: true }));
+}
+export async function closeSheet(fromHist = false) {
+  if (!sheetOpen()) return;
+  if (sheet.beforeClose && !(await sheet.beforeClose())) {
+    if (fromHist && !history.state?.sheet) history.pushState({ sheet: true }, '');
     return;
   }
-  const sc = activeLog();
-  if (sh === undefined) { sh = sc.scrollHeight; st = sc.scrollTop; ch = sc.clientHeight; }
-  const show = sh - st - ch > ch / 2;
-  const revealed = show && jump.hidden;
-  if (jump.hidden === show) jump.hidden = !show;
-  if (!show) return;
-  const b = jump.querySelector('b');
-  b.hidden = !missed;
-  b.textContent = String(missed);
-  jump.setAttribute('aria-label', missed ? `Jump to latest, ${missed} new` : 'Jump to latest');
-  if (revealed) positionJump();
+  sheet.beforeClose = null;
+  sheetOv.close(fromHist);
 }
-jump.addEventListener('click', () => {
-  const sc = activeLog();
-  const viewRect = sc.getBoundingClientRect();
-  const behavior = reduced() ? 'auto' : 'smooth';
-  const open = [...(S.lane === 't' ? traj : thread).querySelectorAll(
-    '.wcard.approval:not(.settled), .wcard.asking')].pop();
-  if (open && open.getBoundingClientRect().bottom < viewRect.top) { open.scrollIntoView({ block: 'center', behavior });
-    return; }
-  sc.scrollTo({ top: sc.scrollHeight, behavior });
-});
-addEventListener('resize', () => { jumpState(); if (!jump.hidden) positionJump(); });
-new ResizeObserver(() => { if (pinned && S.tab === 'chat') log.scrollTop = log.scrollHeight; }).observe(thread);
-new ResizeObserver(() => { if (pinnedT && S.tab === 'trajectory') trajLog.scrollTop = trajLog.scrollHeight; }).observe(
-  traj);
+export const sheetPop = () => (!sheetOpen() || history.state?.sheet ? false : (closeSheet(true), true));
 
-// ---------- tool activity ----------
-const ICONS = {
-  Bash: ICON.bash, Read: ICON.read, Edit: ICON.edit, Search: ICON.search, Web: ICON.web, Tool: ICON.tool,
-  Think: ICON.think, Peer: ICON.peer, Channel: ICON.channel,
+$('scrim').onclick = () => closeSheet();
+on(shPanel, {
+  keydown(e) {
+    if (e.key !== 'Tab' || !sheetOpen()) return;
+    const els = [...shPanel.querySelectorAll('a[href],button,input,textarea,select')]
+      .filter((el) => !el.disabled && el.offsetParent !== null);
+    if (!els.length || document.activeElement !== els[e.shiftKey ? 0 : els.length - 1]) return;
+    e.preventDefault();
+    els[e.shiftKey ? els.length - 1 : 0].focus();
+  },
+  touchstart: (e) => !matchMedia('(min-width: 720px)').matches && e.touches.length === 1
+    && (!sh.scroll || shBody.scrollTop <= 0) && (sh.y = e.touches[0].clientY),
+  touchmove: (e) => sh.y != null && (
+    shPanel.style.transform = Math.max(0, e.touches[0].clientY - sh.y)
+      ? `translateY(${Math.max(0, e.touches[0].clientY - sh.y)}px)` : ''),
+  touchend(e) {
+    if (sh.y == null) return;
+    const dy = e.changedTouches[0].clientY - sh.y;
+    sh.y = null;
+    shPanel.style.transform = '';
+    if (dy > 72) closeSheet();
+  },
+});
+
+export function segmented({ values, value, onChange, labelOf = (v) => v, ariaLabel = '', cls = 'seg' }) {
+  let cur = value;
+  const wrap = h(`div.${cls}`, { role: 'radiogroup', 'aria-label': ariaLabel || undefined });
+  const sync = () => btns.forEach((b, i) => (b.classList.toggle('on', values[i] === cur),
+    b.setAttribute('aria-checked', String(values[i] === cur))));
+  const btns = values.map((v) => button(`sl${v === cur ? ' on' : ''}`, {
+    role: 'radio', 'aria-checked': String(v === cur), onClick: () => v !== cur && ((cur = v), sync(), onChange(v)),
+  }, labelOf(v)));
+  wrap.append(...btns);
+  wrap.setValue = (v) => ((cur = v), sync());
+  return wrap;
+}
+export function sheetMenu(title, items) {
+  setKids(shBody, title && h('div.sheet-sub', title),
+    h('div.grp', items.map((it) => button(`mopt sl${it.danger ? ' danger' : ''}`, {
+      onClick: () => (closeSheet(), it.onClick()),
+    }, it.icon && svg(it.icon, 22), h('span', it.label, it.sub && h('small', it.sub))))));
+  showSheet('menu');
+}
+function sheetSeg({ title, sub, values, value, labelOf, onPick }) {
+  setKids(shBody, h('h2.sheet-title', title), sub && h('p.sheet-sub', sub), segmented({
+    values, value, labelOf, ariaLabel: title, onChange: (v) => (closeSheet(), onPick(v)),
+  }));
+  showSheet('seg');
+}
+const kvRow = (label, val, onClick = null) => h(onClick ? 'button' : 'div', {
+  class: `mopt row between${onClick ? ' sl' : ''}`, onClick,
+}, h('span.kv-k', label), h('span.kv-v', String(val || '')), onClick && svg(ICON.chev, 18, 'chev'));
+export const archRow = (sub, onClick) => button('archrow sl', { onClick },
+  h('span.tile.done', svg(ICON.arch, 20)), h('span.tx', h('b', 'Archived'), h('span', sub)), svg(ICON.chev, 20));
+export function m3Switch(checked, onChange, ariaLabel = '') {
+  const inp = h('input', {
+    type: 'checkbox', checked, role: 'switch', 'aria-label': ariaLabel || undefined,
+    onChange: () => onChange(inp.checked),
+  });
+  return h('label.m3sw', inp, h('span.m3sw-track', h('span.m3sw-thumb')));
+}
+export const ring = (pct = 0, size = 24) => svgEl('svg', {
+  class: 'ring-ico', width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': 'true',
+}, svgEl('circle', { class: 't', cx: 12, cy: 12, r: 8.5 }), svgEl('circle', {
+  class: 'f', cx: 12, cy: 12, r: 8.5, pathLength: 100,
+  'stroke-dasharray': `${Math.max(0, Math.min(100, Number(pct || 0))).toFixed(2)} 100`,
+}));
+export const emptyCard = (icon, title, sub = '') => h('div.empty',
+  icon && svg(icon, 28), h('b', title), sub && h('span', sub));
+
+export const ask = ({ title, body = '', ok = 'Confirm', cancel = 'Cancel', danger = false }) => new Promise((res) => {
+  let done = false;
+  const fin = (v) => !done && ((done = true), dlg.close(), dlg.remove(), res(v));
+  const dlg = h('dialog.dlg', h('h3', title), body && h('p', body),
+    h('div.dlg-acts.row', btn('text', cancel, () => fin(false)),
+      btn(`text${danger ? ' danger' : ''}`, ok, () => fin(true))));
+  dlg.oncancel = (e) => (e.preventDefault(), fin(false));
+  dlg.onclick = (e) => e.target === dlg && fin(false);
+  document.body.append(dlg);
+  dlg.showModal();
+});
+
+const snackEl = $('snack');
+let snackT = 0;
+export function snack(text, { action, onAction, ms = 4000 } = {}) {
+  clearTimeout(snackT);
+  setKids(snackEl, h('span', text), action && button('sl', {
+    onClick: () => ((snackEl.hidden = true), clearTimeout(snackT), onAction?.()),
+  }, action));
+  snackEl.hidden = false;
+  snackT = setTimeout(() => (snackEl.hidden = true), action ? Math.max(ms, 6000) : ms);
+}
+
+const [viewer, vImg, vSave, vClose] = ['viewer', 'viewer-img', 'viewer-save', 'viewer-close'].map($);
+setKids(vSave, svg(ICON.save, 20));
+setKids(vClose, svg(ICON.close, 20));
+const vst = { s: 1, x: 0, y: 0, drag: null, pinch: null };
+const viewOv = overlay({ wrap: viewer, stateKey: 'viewer', onClosed: () => vImg.removeAttribute('src') });
+const zoom = () => {
+  if (vst.s <= 1.02) Object.assign(vst, { s: 1, x: 0, y: 0 });
+  vImg.style.transform = `translate(${vst.x}px,${vst.y}px) scale(${vst.s})`;
 };
-const ours = (name) => name.replace(/^mcp__(desktop|browser|music|queue|watch)__/, 'mcp__seimei__');
-function phrase(name, n) {
-  name = ours(name);
-  if (name === 'Bash') return `ran ${plural(n, 'a command', 'commands')}`;
-  if (name === 'Read') return `read ${plural(n, 'a file', 'files')}`;
-  if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(name)) return `edited ${plural(n, 'a file', 'files')}`;
-  if (/^(Grep|Glob)$/.test(name)) return n === 1 ? 'searched the files' : `searched ${n} times`;
-  if (name === 'WebSearch') return 'searched the web';
-  if (name === 'WebFetch') return `opened ${plural(n, 'a page', 'pages')}`;
-  if (/^(Agent|Task)$/.test(name)) return `started ${plural(n, 'a subagent', 'subagents')}`;
-  if (/^(TodoWrite|TaskCreate|TaskUpdate|TaskList|TaskGet)$/.test(name)) return 'updated its steps';
-  if (name === 'ToolSearch') return 'loaded tools';
-  if (name === 'AskUserQuestion' || name === 'mcp__seimei__ask') return n === 1 ? 'asked you a question' :
-    `asked you ${n} questions`;
-  if (name === 'mcp__seimei__workers') return 'checked the shikigami';
-  if (name === 'mcp__seimei__peek') return n === 1 ? 'checked a shikigami' : `checked shikigami ${n} times`;
-  if (name === 'mcp__seimei__session_peek') return n === 1 ? 'checked a session' : `checked sessions ${n} times`;
-  if (name === 'mcp__seimei__screenshot') return n === 1 ? 'took a screenshot' : `took ${n} screenshots`;
-  if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
-  if (name === 'mcp__shikigami__message_peer') return n === 1 ? 'messaged a peer' : `sent ${n} peer messages`;
-  if (name === 'mcp__shikigami__broadcast_channel') return n === 1 ? 'broadcast to a channel' :
-    `sent ${n} channel broadcasts`;
-  if (name === 'mcp__seimei__stop') return 'stopped a shikigami';
-  if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
-  if (name === 'mcp__seimei__show_image') return n === 1 ? 'showed you an image' : `showed you ${n} images`;
-  if (name === 'mcp__seimei__send_file') return n === 1 ? 'sent you a file' : `sent you ${n} files`;
-  if (name === 'mcp__seimei__show_artifact') return n === 1 ? 'showed you an artifact' : `showed you ${n} artifacts`;
-  if (name === 'mcp__seimei__browser_tabs') return 'looked at your tabs';
-  if (name === 'mcp__seimei__browser_read') return n === 1 ? 'read a page' : `read ${n} page parts`;
-  if (name === 'mcp__seimei__browser_open') return n === 1 ? 'opened a tab' : `opened ${n} tabs`;
-  if (name === 'mcp__seimei__browser_switch') return 'switched tabs';
-  if (name === 'mcp__seimei__browser_close') return 'closed tabs';
-  if (name === 'mcp__seimei__browser_download') return n === 1 ? 'started a download' : `started ${n} downloads`;
-  if (name === 'mcp__seimei__browser_downloads') return 'checked the downloads';
-  const short = name.startsWith('mcp__') ? name.split('__').pop().replace(/_/g, ' ') : name;
-  return n === 1 ? `used ${short}` : `used ${short} ${n} times`;
+export const viewing = () => viewOv.isOpen();
+export const closeView = (h0) => viewOv.close(h0);
+export const viewPop = () => viewOv.pop();
+function view(src, { full, save } = {}) {
+  Object.assign(vst, { s: 1, x: 0, y: 0 });
+  zoom();
+  vImg.src = src;
+  if (full && full !== src) Object.assign(new Image(), { onload: () => viewing() && (vImg.src = full), src: full });
+  vSave.href = save || full || src;
+  viewOv.open();
+  vClose.focus({ preventScroll: true });
 }
-export function doing(name) {
-  if (name === 'Bash') return 'running a command';
-  if (name === 'Read') return 'reading a file';
-  if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(name)) return 'editing a file';
-  if (/^(Grep|Glob)$/.test(name)) return 'searching the files';
-  if (name === 'WebSearch') return 'searching the web';
-  if (name === 'WebFetch') return 'opening a page';
-  if (/^(Agent|Task)$/.test(name)) return 'running a subagent';
-  if (name === 'mcp__shikigami__message_peer') return 'messaging a peer';
-  if (name === 'mcp__shikigami__broadcast_channel') return 'broadcasting to a channel';
-  const short = name.startsWith('mcp__') ? name.split('__').pop().replace(/_/g, ' ') : name;
-  return `using ${short}`;
-}
-export function elapsed(since) {
-  const s = Math.max(0, Math.floor(Date.now() / 1000 - since));
-  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` :
-    `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
-}
-function iconFor(name) {
-  if (name === 'Bash') return ICONS.Bash;
-  if (name === 'Read') return ICONS.Read;
-  if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(name)) return ICONS.Edit;
-  if (/^(Grep|Glob)$/.test(name)) return ICONS.Search;
-  if (/^Web/.test(name)) return ICONS.Web;
-  return ICONS.Tool;
-}
-const loader = (cls = '') => h('span', { class: `loader ${cls}`.trim() }, h('i'));
+const [vEv, pdist] = [
+  { click: (e) => e.target === viewer && vst.s <= 1.02 && closeView() },
+  (e) => Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY),
+];
+vClose.onclick = () => closeView();
+vImg.ondblclick = () => ((vst.s = vst.s > 1.5 ? 1 : 2.5), zoom());
+on(viewer, {
+  ...vEv,
+  pointerdown: (e) => e.target === vImg && vst.s > 1.02 && (vst.drag = { x: e.clientX - vst.x, y: e.clientY - vst.y }),
+  pointermove: (e) => vst.drag && (
+    Object.assign(vst, { x: e.clientX - vst.drag.x, y: e.clientY - vst.drag.y }), zoom()),
+  pointerup: () => (vst.drag = null),
+  touchstart: (e) => e.touches.length === 2 && (vst.pinch = { d: pdist(e), s: vst.s }),
+  touchmove: (e) => e.touches.length === 2 && vst.pinch
+    && ((vst.s = Math.max(1, Math.min(8, (vst.pinch.s * pdist(e)) / vst.pinch.d))), zoom()),
+  touchend: () => (vst.pinch = null),
+});
+viewer.addEventListener('wheel', (e) => viewing() && (e.preventDefault(),
+  (vst.s = Math.max(1, Math.min(8, vst.s * (e.deltaY < 0 ? 1.18 : 0.85)))), zoom()), { passive: false });
 
-class Run {
-  constructor(compact = false) {
-    this.compact = compact;
-    this.node = h('div', { class: compact ? 'run-pill' : 'activity' });
-    this.btn = h('button', { class: compact ? 'run-btn sl' : 'chip sl', type: 'button' });
-    this.lbl = h('span', { class: compact ? 'run-lbl' : null });
-    this.clockEl = h('span', { class: 'clock', hidden: true });
-    this.chev = svg(ICON.down, 16, 'chev');
-    this.btn.append(this.lbl, this.clockEl, this.chev);
-    this.body = h('div', { class: compact ? 'run-drawer' : 'calls', hidden: true });
-    this.list = compact ? h('div', { class: 'run-list' }) : this.body;
-    if (compact) {
-      this.trajBtn = h('button', { class: 'run-traj sl', type: 'button', hidden: true, dataset: { lane: 't' } }, h(
-        'span', null, 'Open in Trajectory'), svg(ICON.chev, 16));
-      this.body.append(this.list, this.trajBtn);
-    } else this.chip = this.btn;
-    this.node.append(this.btn, this.body);
-    this.counts = new Map();
-    this.rows = new Map();
-    this.running = 0; this.failed = 0; this.first = null; this.thoughts = 0;
-    this.doneAgents = new Set(); this.failedAgents = new Set(); this.startedAgents = new Set(); this.otherAgents =
-      new Set();
-    this.toolsTotal = 0; this.toolsRunning = 0; this.toolsFailed = 0; this.hops = 0; this.notes = []; this.trajReplies =
-      0; this.firstTrajId = null;
-    this.btn.addEventListener('click', () => {
-      const open = this.body.hidden;
-      this.body.hidden = !open;
-      this.node.classList.toggle('open', open);
-      this.btn.setAttribute('aria-expanded', String(open));
+const artId = (ev) => String(ev.artifact || String(ev.url || '').split('/').pop() || '');
+const artUrl = (ev) => (artId(ev) ? `api/artifacts/${enc(artId(ev))}` : '');
+const ast = { ov: null, title: null, pill: null, dl: null, stage: null, frame: null, active: null };
+const dropArt = () => ast.frame && ((ast.frame.src = 'about:blank'), ast.frame.remove(), (ast.frame = null));
+const mountArt = () => ast.active && ast.stage && !document.hidden && (dropArt(),
+  ast.stage.replaceChildren(ast.frame = h('iframe.art-frame', {
+    sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', title: ast.active.title, src: artUrl(ast.active),
+  })));
+export const artifactOpen = () => !!ast.ov?.isOpen();
+export const closeArtifact = (h0) => ast.ov?.close(h0);
+export const artifactPop = () => !!ast.ov?.pop();
+function openArtifact(ev) {
+  const url = artUrl(ev);
+  if (!url) return;
+  if (!ast.ov) {
+    Object.assign(ast, {
+      title: h('h2.trunc'), pill: h('span.tag'), dl: h('a.btn.tonal.sm.sl', 'Download'), stage: h('div.art-stage'),
     });
+    const modal = h('div.art-modal', { hidden: true, role: 'dialog', 'aria-modal': 'true' },
+      button('scrim', { 'aria-label': 'Close', onClick: () => closeArtifact() }),
+      h('section.art-panel.col', h('header.art-head.row.between', h('div.row', ast.title, ast.pill),
+        h('div.row', copyBtn('Copy', () => fetch(artUrl(ast.active)).then((r) => r.text())), ast.dl,
+          ibtn('', ICON.close, 'Close', () => closeArtifact()))), ast.stage));
+    document.body.append(modal);
+    ast.ov = overlay({ wrap: modal, stateKey: 'artifact', onClosed: () => (dropArt(), (ast.active = null)) });
   }
-  noteTraj(id) {
-    if (id && !this.firstTrajId) {
-      this.firstTrajId = id;
-      this.trajBtn.dataset.goto = String(id);
-      this.trajBtn.hidden = false;
-    }
-  }
-  addTool(ev) {
-    if (this.compact) {
-      this.toolsTotal++; this.toolsRunning++;
-      const name = ev.name.startsWith('mcp__') ? ev.name.split('__').pop().replace(/_/g, ' ') : ev.name;
-      const row = h('div', { class: 'run-row run-tool' }, svg(iconFor(ev.name), 15), h('b', null, name), h('span', null,
-        ev.summary || ''));
-      this.list.append(row);
-      if (ev.tool_id) this.rows.set(ev.tool_id, { row, running: true });
-      this.update();
-      return;
-    }
-    this.first ??= ev.name;
-    this.counts.set(ev.name, (this.counts.get(ev.name) || 0) + 1);
-    const row = h('button', { class: 'call sl run', type: 'button' }, h('b', null, ev.name.startsWith('mcp__') ?
-      ev.name.split('__').pop() : ev.name), h('span', null, ev.summary));
-    const detail = h('div', { class: 'call-detail', hidden: true });
-    let cmd = null;
-    if (ev.command) { cmd = h('pre', { class: 'cmd-full' }, `$ ${ev.command}`); detail.append(cmd); }
-    const out = h('pre', { class: 'out', hidden: true });
-    detail.append(out);
-    row.addEventListener('click', () => { if (cmd || !out.hidden) { detail.hidden = !detail.hidden;
-      row.classList.toggle('open', !detail.hidden); } });
-    this.list.append(row, detail);
-    this.rows.set(ev.tool_id, { row, detail, cmd, out, name: ev.name });
-    this.running++;
-    this.label();
-  }
-  toolResult(ev) {
-    if (this.compact) {
-      const rec = ev.tool_id && this.rows.get(ev.tool_id);
-      if (!rec || !rec.running) return;
-      rec.running = false;
-      this.toolsRunning = Math.max(0, this.toolsRunning - 1);
-      if (ev.error) { this.toolsFailed++; rec.row.classList.add('err'); }
-      this.update();
-      return;
-    }
-    this.result(ev);
-  }
-  result(ev) {
-    const r = this.rows.get(ev.tool_id);
-    if (ev.tool_id === this.live_) this.unlive();
-    if (!r || !r.row.classList.contains('run')) return;
-    r.row.classList.remove('run');
-    r.row.classList.toggle('err', ev.error);
-    const text = ev.text || '';
-    if (text || !r.cmd) { r.out.textContent = text || 'No output'; r.out.hidden = false; }
-    this.running--;
-    if (ev.error) this.failed++;
-    this.label();
-  }
-  addThought(text) {
-    if (this.compact) {
-      this.thoughts++;
-      const span = h('span', null, text);
-      this.list.append(h('div', { class: 'run-row run-thought' }, svg(ICONS.Think, 15), span));
-      this.update();
-      return span;
-    }
-    this.thoughts++;
-    const span = h('span', null, text);
-    const row = h('button', { class: 'thought-row sl', type: 'button' }, svg(ICONS.Think, 16), span);
-    row.addEventListener('click', () => row.classList.toggle('open'));
-    this.list.append(row);
-    this.label();
-    return span;
-  }
-  addWorker(ev) {
-    const key = ev.worker || ev.name || String(ev.id || Math.random());
-    if (ev.event === 'done') this.doneAgents.add(key);
-    else if (ev.event === 'failed') this.failedAgents.add(key);
-    else if (ev.event === 'summoned') this.startedAgents.add(key);
-    else this.otherAgents.add(key);
-    const status = ev.event === 'done' ? 'finished' : ev.event === 'failed' ? 'failed' : ev.event === 'summoned' ?
-      'started' : (ENDED[ev.event] || ev.event);
-    const detail = ev.event === 'summoned' ? model(ev) : oneSentence(firstLine(ev.text || ''));
-    this.list.append(h('button', { class: `run-row run-agent sl${ev.event === 'failed' ? ' err' : ''}`, type: 'button',
-      dataset: ev.worker ? { worker: ev.worker } : {} },
-      h('b', null, ev.name || 'Agent'), h('span', null, detail ? `${status}: ${detail}` : status), svg(ICON.chev, 15)));
-    this.update();
-  }
-  addHop(ev) {
-    this.hops++;
-    const isChan = ev.type === 'channel_message' || !!ev.channel;
-    const from = ev.from_name || ev.from_worker || 'agent';
-    const to = isChan ? `#${ev.channel}` : (ev.to_name || ev.to_worker || 'agent');
-    this.list.append(h('div', { class: 'run-row' }, svg(isChan ? ICONS.Channel : ICONS.Peer, 15), h('b', null,
-      `${from} -> ${to}`), h('span', null, firstLine(ev.text || ''))));
-    this.update();
-  }
-  addNote(text, err = false) {
-    if (!text) return;
-    if (!this.notes.includes(text)) this.notes.push(text);
-    this.list.append(h('div', { class: `run-row${err ? ' err' : ''}` }, h('span', null, text)));
-    this.update();
-  }
-  addTrajReply(ev) {
-    this.trajReplies++;
-    const line = firstLine(ev.text || '');
-    if (line) this.list.append(h('div', { class: 'run-row' }, h('span', null, line)));
-    this.update();
-  }
-  update() {
-    const parts = [];
-    if (this.doneAgents.size) parts.push(`${plural(this.doneAgents.size, '1 agent', 'agents')} finished`);
-    if (this.failedAgents.size) parts.push(`${plural(this.failedAgents.size, '1 agent', 'agents')} failed`);
-    if (this.startedAgents.size) parts.push(`${plural(this.startedAgents.size, '1 agent', 'agents')} started`);
-    if (this.otherAgents.size && !this.doneAgents.size && !this.failedAgents.size) parts.push(
-      `${plural(this.otherAgents.size, '1 agent', 'agents')} updated`);
-    if (this.toolsTotal) parts.push(plural(this.toolsTotal, '1 tool', 'tools'));
-    if (this.thoughts && !this.toolsTotal && !parts.length) parts.push(plural(this.thoughts, '1 thought', 'thoughts'));
-    if (this.hops) parts.push(plural(this.hops, '1 handoff', 'handoffs'));
-    if (!parts.length && this.notes.length) parts.push(this.notes[0]);
-    if (!parts.length && this.trajReplies) parts.push(plural(this.trajReplies, '1 update', 'updates'));
-    if (this.toolsFailed && !this.failedAgents.size) parts.push(`${this.toolsFailed} failed`);
-    const err = this.failedAgents.size > 0 || this.toolsFailed > 0;
-    this.btn.classList.toggle('err', err);
-    const nextKey = this.toolsRunning ? 'run' : (this.toolsTotal ? 'tool' : 'note');
-    if (nextKey !== this.leadKey) {
-      const ico = this.toolsRunning ? loader('bare small') : svg(this.toolsTotal ? ICONS.Tool : ICONS.Think, 15);
-      if (this.lead) this.lead.replaceWith(ico); else this.btn.prepend(ico);
-      this.lead = ico; this.leadKey = nextKey;
-    }
-    const text = parts.join(', ') || 'Activity';
-    this.lbl.textContent = this.toolsRunning ? `Working, ${text}` : text;
-  }
-  live(id, info) {
-    if (this.compact) return false;
-    const r = this.rows.get(id);
-    if (!r || !r.row.classList.contains('run')) return false;
-    if (!this.box) {
-      this.cmd = h('code', { class: 'cmd' });
-      this.tail = h('pre', { class: 'tail' });
-      this.box = h('div', { class: 'livebox' }, this.cmd, this.tail);
-      this.chip.after(this.box);
-    }
-    const changed = this.live_ !== id;
-    this.live_ = id; this.liveName = info.tool; this.since = info.since;
-    this.cmd.textContent = info.what || '';
-    this.tail.textContent = (info.output || []).join('\n');
-    this.tail.hidden = !info.output?.length;
-    this.node.classList.add('running');
-    if (changed) this.label();
-    this.tick();
-    return true;
-  }
-  tick() { if (this.clock && this.since) this.clock.textContent = elapsed(this.since); }
-  unlive() { this.box?.remove(); this.box = null; this.live_ = null; this.node.classList.remove('running'); this.label(
-    ); }
-  finish() { if (this.live_) this.unlive(); if (!this.running) return; for (const r of this.rows.values(
-    )) r.row.classList.remove('run'); this.running = 0; this.label(); }
-  label() {
-    if (this.compact) return this.update();
-    const thoughtOnly = this.counts.size === 0;
-    this.node.classList.toggle('thought-only', thoughtOnly);
-    let text;
-    if (thoughtOnly) text = 'Thought';
-    else {
-      const now = this.live_ ? this.liveName : [...this.rows.values()].reverse().find((r) => r.row.classList.contains(
-        'run'))?.name;
-      const counts = new Map(this.counts);
-      if (now) counts.set(now, counts.get(now) - 1);
-      const parts = [...counts].filter(([, n]) => n > 0).map(([name, n]) => phrase(name, n));
-      if (now) parts.push(`${doing(now)}…`);
-      text = parts.join(', ') + (this.failed ? `, ${this.failed} failed` : '');
-    }
-    this.chip.classList.toggle('err', this.failed > 0);
-    const nextKey = this.running ? 'run' : (thoughtOnly ? 'think' : iconFor(this.first));
-    if (nextKey !== this.leadKey) {
-      const nextLead = this.running ? loader('bare small') : svg(thoughtOnly ? ICONS.Think : iconFor(this.first));
-      if (this.lead) this.lead.replaceWith(nextLead); else this.chip.prepend(nextLead);
-      this.lead = nextLead; this.leadKey = nextKey;
-    }
-    this.lbl.textContent = text.charAt(0).toUpperCase() + text.slice(1);
-    this.clock = this.live_ ? this.clockEl : null;
-    this.clockEl.hidden = !this.live_;
-    this.tick();
-  }
+  const kind = ev.kind === 'svg' ? 'svg' : 'html';
+  const raw = String(ev.title || 'artifact').trim().replace(/[^a-zA-Z0-9._ -]+/g, '_') || 'artifact';
+  ast.active = { artifact: artId(ev), title: ev.title || 'Artifact', kind };
+  ast.title.textContent = ast.active.title;
+  ast.pill.textContent = kind.toUpperCase();
+  ast.dl.href = `${url}?download=1&name=${enc(ast.active.title)}`;
+  ast.dl.download = raw.toLowerCase().endsWith(`.${kind}`) ? raw : `${raw}.${kind}`;
+  ast.ov.open();
+  mountArt();
 }
+document.addEventListener('visibilitychange', () => (document.hidden
+  ? dropArt() : ast.active && artifactOpen() && !ast.frame && mountArt()));
+const artifactCard = (ev) => h('div.fchip.sl', {
+  role: 'button', tabIndex: 0, onClick: () => openArtifact(ev), onKeydown: onActivate(() => openArtifact(ev)),
+}, h('span.ic', svg(ICON.artifact, 20)),
+h('span.col.grow', h('b.trunc', ev.title || 'Artifact'),
+  h('span.row', h('span.tag', ev.kind === 'svg' ? 'SVG' : 'HTML'), h('small', formatBytes(ev.size)))),
+btn('tonal sm', 'Open', (e) => (e.stopPropagation(), openArtifact(ev))));
 
-// ---------- cards ----------
-const ASK = ICON.ask, CHEV = ICON.chev;
-const model = (ev) => [ev.model && humanModel(ev.model), ev.effort && humanEffort(ev.effort)].filter(Boolean).join(
-  ', ');
-const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
-
-function richLive() {
-  if (!live) return;
-  const { norm, blocks } = mdBlocks(liveText);
-  let freezeCount = Math.max(0, blocks.length - 1);
-  if (freezeCount > 0 && blocks[freezeCount - 1].isList) freezeCount--;
-  const tpl = document.createElement('template');
-  while (live.childNodes.length > liveFrozenNodes) live.lastChild.remove();
-  if (freezeCount > 0) {
-    let frozenHtml = '';
-    for (let i = 0; i < freezeCount; i++) frozenHtml += blocks[i].html;
-    tpl.innerHTML = frozenHtml;
-    const frag = tpl.content;
-    const added = frag.childNodes.length;
-    live.append(frag);
-    liveFrozenNodes += added;
-    liveText = norm.slice(blocks[freezeCount - 1].endChar);
+const localUrl = (p, dl = false) => `api/local?raw=1${dl ? '&download=1' : ''}&path=${enc(p)}`;
+async function openLocalFile(path, start = 0, end = 0) {
+  if (!path) return;
+  const leaf = path.split('/').pop() || 'file';
+  const err = (m) => (setKids(shBody, h('h2.sheet-title', leaf), h('p', m)), showSheet('file'));
+  const res = await fetch(`api/local?path=${enc(path)}`).catch(() => null);
+  if (!res) return err('Server unreachable.');
+  if (!res.ok) return err((await res.text().catch(() => '')) || `Error ${res.status}`);
+  const info = await res.json();
+  const [u, dl] = [localUrl(info.path), localUrl(info.path, true)];
+  if (info.kind === 'image') return view(u, { full: u, save: dl });
+  if (info.kind !== 'text') return h('a', { href: dl, download: info.name || leaf }).click();
+  let target = null;
+  const [lo, hi] = [start || 0, Math.max(start || 0, end || 0)];
+  const code = h('div.local-code', (info.lines || []).map((line, i) => {
+    const hit = lo > 0 && i + 1 >= lo && i + 1 <= hi;
+    const row = h(`div.local-line.row${hit ? '.hl' : ''}`, h('span.local-ln', String(i + 1)), h('span', line || ' '));
+    return (hit && !target && (target = row), row);
+  }));
+  setKids(shBody, h('div.row.between.wrap',
+    h('div', h('h2.sheet-title', info.name), h('div.sheet-sub', info.path)),
+    h('div.row', copyBtn('Copy path', () => info.path),
+      h('a.btn.tonal.sm.sl', { href: dl, download: info.name }, 'Download'))),
+  code, info.truncated && h('p.sheet-sub', 'Showing first 512 KB. Use Download for full file.'));
+  showSheet('file', { scroll: true });
+  if (target) requestAnimationFrame(() => target.scrollIntoView({ block: 'center' }));
+}
+document.addEventListener('click', (e) => {
+  const link = e.target.closest('a.file-link');
+  if (link) {
+    e.preventDefault();
+    return openLocalFile(link.dataset.filePath, +(link.dataset.fileStart || 0), +(link.dataset.fileEnd || 0));
   }
-  let liveHtml = '';
-  for (let i = freezeCount; i < blocks.length; i++) liveHtml += blocks[i].html;
-  if (liveHtml) { tpl.innerHTML = liveHtml; live.append(tpl.content); }
-}
-function evline(ev, cls, ...parts) {
-  return h('button', { class: `evline ${cls}sl`, type: 'button', dataset: { worker: ev.worker } }, h('span', null,
-    ...parts), svg(CHEV, 20));
-}
-function threadLine(ev) {
-  return h('button', { class: 'evline sl', type: 'button', dataset: { thread: ev.thread } },
-    h('span', null, h('b', null, ev.thread_name || 'Side thread'), h('small', null, 'Side thread')), svg(CHEV, 20));
-}
-function workerCard(ev) {
-  const name = h('b', null, ev.name);
-  if (ev.event === 'replied' || ev.event === 'settled') return null;
-  if (ev.event === 'summoned') return evline(ev, '', name, h('small', null, model(ev)));
-  if (ev.event === 'failed') return evline(ev, 'failed ', name, ' failed', h('small', null, oneSentence(firstLine(
-    ev.text))));
-  if (ev.event === 'done') {
-    const report = h('div', { class: 'report', dataset: { worker: ev.worker } }, evline(ev, '', name, ' finished'));
-    if (ev.text) {
-      const body = h('div', { class: 'rbody', html: md(ev.text) });
-      report.append(body);
-      clipWatch.observe(body);
-    }
-    return report;
-  }
-  if (ev.event !== 'asking') return h('div', { class: 'note' },
-    `${ev.name} ${ev.event === 'stopped' ? 'was stopped' : 'was interrupted by a restart'}`);
-  const badge = h('span', { class: 'badge' }, svg(ASK, 22));
-  wearShape(badge, ev.name);
-  const done = h('button', { class: 'btn icon settle', type: 'button', title: 'Mark done', 'aria-label': 'Mark done',
-    dataset: { settle: ev.worker } }, svg(ICON.check, 18));
-  const card = h('div', { class: 'wcard asking', dataset: { worker: ev.worker } },
-    h('div', { class: 'head' }, badge, h('div', { class: 'title' }, name), done));
-  if (ev.text) {
-    const body = h('div', { class: 'body', html: md(ev.text) });
-    card.append(body);
-    clipWatch.observe(body);
-  }
-  card.append(h('div', { class: 'foot' },
-    h('button', { class: 'btn tonal sl morph', type: 'button', 'aria-label': `Open ${ev.name}` }, 'Open'),
-    h('button', { class: 'btn filled sl morph', type: 'button', dataset: { answer: '1' } }, 'Answer')));
-  return card;
-}
-export function unobserveClips(root) {
-  if (!root) return;
-  if (root.matches?.('.rbody, .body')) clipWatch.unobserve(root);
-  for (const b of root.querySelectorAll('.rbody, .body')) clipWatch.unobserve(b);
-}
-const clipWatch = new ResizeObserver((entries) => {
-  const updates = [];
-  for (const { target: body } of entries) {
-    if (!body.isConnected) { clipWatch.unobserve(body); continue; }
-    const card = body.parentElement;
-    if (!card || !body.clientHeight || card.classList.contains('open')) continue;
-    updates.push([card, body, body.scrollHeight > body.clientHeight + 4]);
-  }
-  for (const [card, body, clipped] of updates) {
-    card.classList.toggle('clipped', clipped);
-    let more = card.querySelector(':scope > .more');
-    if (clipped && !more) {
-      more = h('button', { class: 'more sl', type: 'button' }, 'Show more');
-      more.addEventListener('click', () => {
-        card.classList.toggle('open');
-        more.textContent = card.classList.contains('open') ? 'Show less' : 'Show more';
-      });
-      body.after(more);
-    }
-    if (more) more.hidden = !clipped;
+  const pic = e.target.closest('img.local-pic');
+  if (pic?.dataset.localPath) {
+    e.preventDefault();
+    const u = localUrl(pic.dataset.localPath);
+    view(u, { full: u, save: localUrl(pic.dataset.localPath, true) });
   }
 });
-function capMap(map, limit, keep = null) {
-  if (map.size <= limit) return;
-  for (const k of map.keys()) {
-    if (map.size <= limit) break;
-    if (keep && keep(k)) continue;
-    map.delete(k);
-  }
-}
-function capSet(set, limit) { while (set.size > limit) set.delete(set.values().next().value); }
 
-const approvals = new Map(), outcomes = new Map();
-const LOCK = ICON.lock, PLAN = ICON.plan, PEN = ICON.pen, KEY = ICON.key;
-const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled (server restarted)', cancelled:
-  'Canceled' };
-const SUB = { desktop: 'Desktop action', browser: 'Browser action' };
-function approvalSub(ev) {
-  if (ev.options) return ev.sub || (ev.action === 'edit' ? home((ev.detail || '').split('\n')[0]).split('/').pop() :
-    '');
-  if (ev.action === 'edit') return home((ev.detail || '').split('\n')[0]);
-  if (ev.action !== 'command') return SUB[ev.action] || '';
-  const words = new Set((ev.detail || '').split(/[\s'"=]+/));
-  const s = (S.sessions || []).find((x) => x.name && words.has(x.name));
-  return s ? `session ${s.name}${s.project ? ` (${s.project})` : ''}` : '';
-}
-function diffBody(detail) {
-  const body = h('div', { class: 'body cmd' });
-  const [path, ...rest] = (detail || '').split('\n');
-  body.append(h('span', { class: 'path' }, home(path)), '\n');
-  for (const line of rest.slice(rest[0] === '' ? 1 : 0)) {
-    const cls = line.startsWith('-') ? 'del' : line.startsWith('+') ? 'add' : null;
-    body.append(cls ? h('span', { class: cls }, line) : line, '\n');
-  }
-  return body;
-}
-function choice(o) {
-  const b = h('button', { class: 'choice sl', type: 'button' });
-  if (o.kind === 'rule' && o.rule) {
-    b.append(o.label.startsWith('Always') ? 'Always allow ' : 'Allow ', h('code', null, o.rule), ' ', h('small', null,
-      o.where || ''));
-    if (o.broad) b.append(' ', h('small', { class: 'warn' }, 'Allows arbitrary commands'));
-  } else if (o.kind === 'choice') {
-    b.append(h('b', null, o.label));
-    if (o.sub) b.append(h('small', null, o.sub));
-  } else if (o.where && o.label.endsWith(o.where)) {
-    b.append(o.label.slice(0, -o.where.length).trim(), ' ', h('small', null, o.where));
-  } else b.textContent = o.label;
-  return b;
-}
-function secretCard(ev) {
-  const s = ev.secret || {};
-  const card = h('div', { class: 'wcard approval secret', dataset: { name: s.name || '' } });
-  const title = h('div', { class: 'title' }, h('b', null, `${whoName(ev.who)} requested a secret`), h('span', { class:
-    'sub' }, s.name ? `saved as ${s.name}` : ''));
-  const head = h('div', { class: 'head' }, h('span', { class: 'badge' }, svg(KEY, 18)), title);
-  const body = h('div', { class: 'body task' });
-  if (s.label) body.append(h('b', null, s.label));
-  if (s.reason) body.append(h('div', { class: 'md-body', html: md(s.reason) }));
-  const field = h(s.multiline ? 'textarea' : 'input', {
-    class: 'secret-value', autocomplete: 'new-password', spellcheck: false, autocapitalize: 'off',
-    'aria-label': s.label || 'Secret', placeholder: s.multiline ? 'Paste secret' : 'Enter or paste secret',
-    ...(s.multiline ? { rows: 4 } : { type: 'password' }),
-    'data-1p-ignore': '', 'data-lpignore': 'true', 'data-bwignore': '', 'data-form-type': 'other',
-  });
-  const err = h('p', { class: 'err', hidden: true });
-  const box = h('div', { class: 'secret-box' });
-  if (s.replaces) box.append(h('p', { class: 'warn' }, `Replaces existing secret ${s.name}.`));
-  box.append(field, h('small', null, 'Stored in a private file on the server and never posted to chat.'), err);
-  const refuse = h('button', { class: 'btn tonal sl morph', type: 'button' }, 'Refuse');
-  const give = h('button', { class: 'btn filled sl morph', type: 'button', disabled: true }, svg(ICON.check, 20),
-    'Give');
-  const foot = h('div', { class: 'foot' }, h('span', { class: 'left' }), refuse, give);
-  card.append(head, body, box, foot);
-  const buttons = [refuse, give];
-  let inFlight = false;
-  const busy = (on) => {
-    inFlight = on;
-    field.disabled = on;
-    buttons.forEach((b) => { b.disabled = on || (b === give && !field.value.trim()); });
+export function createArchiveView({ stateKey, title, placeholder, fetchItems, renderItems, onExit }) {
+  const st = { open: false, q: '', items: [], loading: false };
+  const [body, sIn] = [h('div'), h('input', {
+    type: 'search', placeholder, 'aria-label': placeholder, onInput: () => ((st.q = sIn.value), draw()),
+  })];
+  const close = (h0 = false) => st.open && ((st.open = false),
+    (!h0 && history.state?.[stateKey] && history.back()), onExit());
+  const root = h('div', h('div.arch-bar', ibtn('', ICON.back, 'Back', () => close()), h('h2', title)),
+    h('div.asearch', svg(ICON.search, 18), sIn), body);
+  const draw = () => {
+    if (st.loading) return setKids(body, h('div.empty', h('span.loader', h('i'))));
+    const q = st.q.trim().toLowerCase();
+    renderItems(body, q ? st.items.filter((it) => it._search?.includes(q)) : st.items, st.q);
   };
-  field.addEventListener('input', () => { err.hidden = true; if (!inFlight) busy(false); });
-  const send = async (url, payload, what) => {
-    if (inFlight) return;
-    busy(true);
-    try {
-      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body:
-        JSON.stringify(payload) });
-      if (r.status === 401) return toLogin();
-      if (r.ok || r.status === 409) { field.value = ''; return; }
-      const said = await r.json().catch(() => ({}));
-      if (said.error) { err.textContent = said.error; err.hidden = false; }
-      else snack(`Couldn't ${what}`);
-    } catch { snack(`Couldn't ${what}`); }
-    busy(false);
+  const load = async () => ((st.items = await fetchItems().catch(() => [])), (st.loading = false), draw());
+  return {
+    root, isOpen: () => st.open, close,
+    open: () => (Object.assign(st, { open: true, loading: true, q: '' }), (sIn.value = ''),
+      (!history.state?.[stateKey] && history.pushState({ [stateKey]: true }, '')), draw(), load()),
+    pop: () => (st.open && !history.state?.[stateKey] ? (close(true), true) : false),
+    refresh: () => st.open && load(),
   };
-  give.addEventListener('click', () => field.value.trim() && send(`api/approvals/${ev.aid}/secret`, { value:
-    field.value }, 'send it'));
-  refuse.addEventListener('click', () => send(`api/approvals/${ev.aid}`, { decision: 'deny' }, 'send your answer'));
-  field.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !s.multiline && !e.isComposing) { e.preventDefault(); give.click(); }
-  });
-  card.expires = ev.expires || 0;
-  approvals.set(ev.aid, card);
-  capMap(approvals, 256, (k) => openApprovals.has(k));
-  if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid)); else openApprovals.add(ev.aid);
-  return card;
 }
-function approvalCard(ev) {
-  if (ev.action === 'secret') return secretCard(ev);
-  const perm = Array.isArray(ev.options);
-  const question = ev.action === 'question';
-  const card = h('div', { class:
-    `wcard approval${perm ? ' perm' : ''}${ev.action === 'plan' ? ' plan' : ''}${question ? ' question' : ''}` });
-  const badge = h('span', { class: 'badge' }, svg(ev.action === 'plan' ? PLAN : question ? ASK : LOCK, 18));
-  const actor = whoName(ev.who);
-  const who = ev.subagent ? `${actor}'s subagent` : actor;
-  const title = h('div', { class: 'title' }, h('b', null, question ? `${who} asked a question` :
-    `${who} wants to ${ev.target}`));
-  const sub = approvalSub(ev);
-  if (sub) title.append(h('span', { class: 'sub' }, sub));
-  card.append(h('div', { class: 'head' }, badge, title));
-  let body;
-  if (perm && ev.action === 'edit') body = diffBody(ev.detail);
-  else if (perm && ev.action === 'plan') body = h('div', { class: 'body plan', html: md(ev.detail || '') });
-  else if (question) body = h('div', { class: 'body task md-body', html: md(ev.detail || '') });
-  else body = h('div', { class: 'body cmd' }, ev.detail);
-  card.append(body);
-  const opts = perm ? ev.options : [{ id: 'deny', label: 'Deny' }, { id: 'once', label: 'Allow' }];
-  const once = opts.find((o) => o.id === 'once'), denyOpt = opts.find((o) => o.id === 'deny');
-  const buttons = [];
-  const answer = async (decision, option, noteText, btn) => {
-    buttons.forEach((b) => { b.disabled = true; b.classList.toggle('held', b !== btn); });
-    const slow = setTimeout(() => { if (!btn) return; btn.classList.add('busy'); btn.append(loader('bare')); }, 200);
-    try {
-      await post(`api/approvals/${ev.aid}`, { decision, ...(perm ? { option } : {}), ...(noteText ? { note: noteText } :
-        {}) });
-    } catch (e) {
-      if (e.message === '409' || outcomes.has(ev.aid)) return;
-      buttons.forEach((b) => { b.disabled = false; b.classList.remove('held'); });
-      snack("Couldn't send your answer", { label: 'Retry', run: () => answer(decision, option, noteText, btn) });
-    } finally {
-      clearTimeout(slow);
-      btn?.classList.remove('busy');
-      btn?.querySelector('.loader')?.remove();
-    }
-  };
-  const extra = opts.filter((o) => o.id !== 'once' && o.id !== 'deny');
-  if (extra.length) {
-    const list = h('div', { class: 'choices m3x-seg' });
-    for (const o of extra) {
-      const b = choice(o);
-      b.addEventListener('click', () => answer('approve', o.id, '', b));
-      buttons.push(b);
-      list.append(b);
-    }
-    card.append(list);
-  }
-  const foot = h('div', { class: 'foot' }, h('span', { class: 'left' }));
-  const deny = h('button', { class: 'btn tonal sl morph', type: 'button' }, denyOpt?.label || 'Deny');
-  const ok = h('button', { class: 'btn filled sl morph', type: 'button' }, svg(ICON.check, 20), once?.label || 'Allow');
-  deny.addEventListener('click', () => answer('deny', 'deny', '', deny));
-  ok.addEventListener('click', () => answer('approve', 'once', '', ok));
-  buttons.push(deny, ok);
-  if (perm) {
-    const pen = h('button', { class: 'btn icon sl morph', type: 'button', title: question ? 'Write an answer' :
-      'Add a note', 'aria-label': question ? 'Write an answer' : 'Add a note' }, svg(PEN, 18));
-    buttons.push(pen);
-    pen.addEventListener('click', () => {
-      const field = h('textarea', { class: 'note', rows: 2, placeholder: question ? `Answer ${actor}` :
-        `Note for ${actor}` });
-      const cancel = h('button', { class: 'btn text sl', type: 'button' }, 'Cancel');
-      const send = h('button', { class: 'btn filled sl', type: 'button' }, question ? 'Answer' : ev.action === 'plan' ?
-        'Keep planning' : 'Deny with note');
-      const noteFoot = h('div', { class: 'foot' }, h('span', { class: 'left' }), cancel, send);
-      buttons.push(cancel, send);
-      cancel.addEventListener('click', () => { field.remove(); noteFoot.remove(); foot.hidden = false; });
-      send.addEventListener('click', () => (question ? answer('approve', 'other', field.value.trim(), send) : answer(
-        'deny', 'deny', field.value.trim(), send)));
-      foot.hidden = true;
-      card.append(field, noteFoot);
-      field.focus();
-    });
-    foot.append(pen);
-  }
-  foot.append(deny);
-  if (!question) foot.append(ok);
-  card.append(foot);
-  card.expires = ev.expires || 0;
-  approvals.set(ev.aid, card);
-  capMap(approvals, 256, (k) => openApprovals.has(k));
-  if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid)); else openApprovals.add(ev.aid);
-  return card;
-}
-const openApprovals = new Set();
-let batching = false;
-function settle(done) {
-  outcomes.set(done.aid, done);
-  capMap(outcomes, 512);
-  openApprovals.delete(done.aid);
-  const card = approvals.get(done.aid);
-  if (!card) return;
-  const outcome = done.outcome;
-  card.classList.add('settled', outcome);
-  card.querySelectorAll('.secret-value').forEach((f) => { f.value = ''; });
-  card.querySelectorAll('.foot, .choices, textarea.note, .secret-box').forEach((n) => n !== card.querySelector(
-    '.foot') && n.remove());
-  const foot = card.querySelector('.foot');
-  foot.hidden = false;
-  const had = card.contains(document.activeElement);
-  foot.querySelectorAll('button').forEach((b) => b.remove());
-  let text = OUTCOME[outcome] || outcome;
-  if (outcome === 'expired') text = card.expires ? 'Timed out (denied)' : 'No answer (denied)';
-  if (outcome === 'approved' && card.classList.contains('plan')) text = 'Approved';
-  if (outcome === 'approved' && done.chosen === 'Allow') text = 'Allowed once';
-  else if (outcome === 'approved' && done.chosen) text = done.chosen.replace(/^Always allow/, 'Always allowed').replace(
-    /^Allow /, 'Allowed ');
-  if (outcome === 'denied' && done.by === 'chat') text = 'Denied (replied in chat)';
-  else if (outcome === 'denied' && done.note) text = `Denied: “${done.note}”`;
-  if (card.classList.contains('question')) {
-    text = { approved: `Answered: ${done.chosen || `“${done.note || ''}”`}`, expired: 'Timed out', denied:
-      done.by === 'chat' ? 'Answered in chat' : 'Skipped' }[outcome] || text;
-    card.querySelector('.head')?.remove();
-  }
-  if (card.classList.contains('secret')) text = { approved: `Saved as ${card.dataset.name}`, denied: 'Refused', expired:
-    'Timed out (not given)' }[outcome] || text;
-  const left = foot.querySelector('.left');
-  left.textContent = text;
-  left.tabIndex = -1;
-  if (had) left.focus();
-  if (!batching) render();
-}
-export const waitingApprovals = () => [...openApprovals].map((aid) => [aid, approvals.get(aid)]);
 
-function pic(name, size) {
-  const img = h('img', { class: 'pic', src: `api/files/${name}?w=thumb`, loading: 'lazy', alt: '', dataset: { name } });
-  if (size?.[0] && size?.[1]) img.style.aspectRatio = `${size[0]} / ${size[1]}`;
-  return img;
+const TOOL_IC = [['bash', ICON.bash], ['shell', ICON.bash], ['read', ICON.doc], ['edit', ICON.edit],
+  ['write', ICON.edit], ['web', ICON.web], ['search', ICON.search]];
+const toolIcon = (n = '') => TOOL_IC.find(([k]) => String(n).toLowerCase().includes(k))?.[1] || ICON.tool;
+const wcard = (cls, ds, badge, title, sub, trail, ...rest) => h(`section.wcard.${cls}.replyable`, { dataset: ds },
+  h('div.head', badge, h('div.tx', title, sub && h('span.sub', sub)), trail), ...rest);
+const quoteChip = (txt, onClick) => button('re sl', { onClick }, svg(ICON.reply, 13), h('span.trunc', txt));
+const mdEl = (t) => h('div.md', { html: md(t || '') });
+const pl = (n, w) => n && `${n} ${w}${n > 1 ? 's' : ''}`;
+const postSnack = (url, msg, close = false) => () => post(url)
+  .then(() => (snack(msg), close && closeSheet())).catch(() => snack('Failed'));
+const shFoot = (...bs) => h('div.sheet-foot.row.wrap', ...bs);
+
+export const navCallbacks = { openLane: null };
+
+function createRun(compact = false) {
+  const s = { tools: 0, thoughts: 0, workers: [], hops: 0, open: false, err: false, firstId: 0 };
+  const [calls, body, lbl] = [new Map(), h('div.col'), h('span')];
+  const drawer = h('div.calls.col', { hidden: true }, body, compact && btn('text sm', 'Trajectory', (e) => {
+    e.stopPropagation();
+    s.firstId ? goToEvent(s.firstId, 't') : navCallbacks.openLane?.('t');
+  }));
+  const toggle = button('chip sl', {
+    'aria-expanded': 'false',
+    onClick: () => (toggle.setAttribute('aria-expanded', String(s.open = !s.open)), (drawer.hidden = !s.open)),
+  }, svg(ICON.tool, 16), lbl, svg(ICON.down, 16));
+  return {
+    el: h('div.col', toggle, drawer),
+    feed(ev) {
+      if (!s.firstId && ev.id) s.firstId = ev.id;
+      const t = ev.type;
+      if (t === 'tool') {
+        s.tools++;
+        const out = h('pre.out', { hidden: true });
+        const det = h('div.col', { hidden: true }, ev.command && h('pre.out', `$ ${ev.command}`), out);
+        const row = h('div.col', button('call sl', { onClick: () => (det.hidden = !det.hidden) },
+          svg(toolIcon(ev.name), 15), h('b', ev.name || 'tool'), h('span.trunc', ev.summary || '')), det);
+        if (ev.tool_id) calls.set(ev.tool_id, { row, out });
+        body.append(row);
+      } else if (t === 'tool_result') {
+        const c = ev.tool_id && calls.get(ev.tool_id);
+        if (ev.error) s.err = true;
+        if (c) {
+          c.row.firstElementChild.classList.toggle('err', !!ev.error);
+          if (ev.text) Object.assign(c.out, { textContent: ev.text, hidden: false });
+        }
+      } else if (t === 'update' || t === 'reasoning') (s.thoughts++, body.append(h('div.row', svg(ICON.think, 14),
+        mdEl(ev.text))));
+      else if (t === 'worker') {
+        const n = ev.name || ev.worker || 'agent';
+        if (!s.workers.includes(n)) s.workers.push(n);
+        if (ev.event === 'failed') s.err = true;
+        body.append(button(`call sl${ev.event === 'failed' ? ' err' : ''}`, {
+          onClick: () => ev.worker && openWorker(ev.worker),
+        }, svg(ICON.bot, 15), h('b', n), h('span', ev.event || ''),
+          ev.text && h('span.trunc', ev.text.slice(0, 100))));
+      } else if (t === 'peer_message' || t === 'channel_message') (s.hops++, body.append(hopCard(ev)));
+      lbl.textContent = [pl(s.workers.length, 'agent'), pl(s.tools, 'tool'),
+        pl(s.thoughts, 'thought'), pl(s.hops, 'handoff')].filter(Boolean).join(', ') || 'Activity';
+      toggle.classList.toggle('err', s.err);
+    },
+  };
 }
-const FILE_ICON = { archive: ICON.archive, audio: ICON.audio, video: ICON.video, image: ICON.image, code: ICON.code,
-  doc: ICON.doc };
-const fileIcon = (kind) => FILE_ICON[kind] || FILE_ICON.doc;
-const size = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
-const KIND_LABEL = { pdf: 'PDF', archive: 'Zip', audio: 'Audio', video: 'Video', image: 'Image', code: 'Code', text:
-  'Text', file: 'File' };
-const KEEP = 30 * 86400;
-export function fileChip(f, t, from = null) {
-  const expired = t && Date.now() / 1000 - t > KEEP;
-  const a = h(expired ? 'div' : 'a', { class: `fchip${expired ? ' expired' : ' sl'}`, ...(expired ? {} : { href:
-    `api/uploads/${f.id}`, download: f.name }) });
-  const what = from ? `${from}, ${size(f.size)}` : `${size(f.size)} ${KIND_LABEL[f.kind] || 'File'}`;
-  chipBody(a, f.kind, f.name, expired ? `${what} (Expired)` : what, !expired);
-  return a;
-}
-function chipBody(a, kind, name, what, arrow) {
-  a.append(h('span', { class: 'ic' }, svg(fileIcon(kind), 20)), h('span', { class: 'txt' }, h('b', null, name), h(
-    'small', null, what)));
-  if (arrow) a.append(svg(ICON.download, 18));
-}
-function localChip(f) {
-  const a = h(f.path ? 'a' : 'div', { class: `fchip${f.path ? ' sl file-link' : ' expired'}`, ...(f.path ? { href:
-    '#file', dataset: { filePath: f.path }, title: f.path } : {}) });
-  const label = KIND_LABEL[f.kind] || 'File';
-  const what = f.denied ? 'Denied path' : f.size != null ? `${size(f.size)} ${label}` : `${label} (Missing)`;
-  chipBody(a, f.kind, f.name || 'file', what, !!f.path);
-  return a;
-}
-function localPic(f) {
-  return h('img', { class: 'local-pic', src: `api/local?raw=1&w=thumb&path=${encodeURIComponent(f.path)}`, dataset: {
-    localPath: f.path }, loading: 'lazy', alt: f.name || '' });
-}
-function sharer(ev, what) {
-  if (!ev.from) return [];
-  if (ev.worker) return [evline(ev, '', h('b', null, ev.from), ` ${what}`)];
-  return [h('small', { class: 'from' }, `${ev.from} ${what}`)];
-}
-function sentFile(ev) {
-  const fig = h('figure', { class: 'shown file' }, ...sharer(ev, 'sent you a file'), fileChip({ ...ev, id: ev.file },
-    ev.t));
-  if (ev.caption) fig.append(h('figcaption', null, ev.caption));
-  return fig;
-}
-function shownArtifact(ev) {
-  return h('figure', { class: 'shown artifact' }, ...sharer(ev, 'showed you an artifact'), artifactCard(ev));
-}
-const PEER_PREFIX = /^\[from peer [^\]]+\]\s*\n?/;
-function message(ev) {
-  if (ev.type === 'user' && ev.from_worker) {
-    const head = h('button', { class: 'peer-head sl', type: 'button', dataset: { worker: ev.from_worker } },
-      h('b', null, ev.from_name || ev.from_worker),
-      ev.peer_cap > 0 && ev.peer_hop > 0 ? h('span', { class: 'peer-hop' }, `Hop ${ev.peer_hop}/${ev.peer_cap}`) : null,
-      svg(ICON.chev, 14));
-    return h('div', { class: 'msg peer', dataset: { t: ev.t } }, head, h('div', { class: 'peer-body', html: md(String(
-      ev.text || '').replace(PEER_PREFIX, '')) }));
-  }
-  const node = h('div', { class: `msg ${ev.type}`, dataset: { t: ev.t } });
-  if (ev.type === 'assistant') node.innerHTML = md(ev.text);
-  else {
-    if (ev.quote) node.append(anchor(ev.quote, ev.quote_id, ev.quote_lane || 't'));
-    const local = ev.attachments || [];
-    const shots = local.filter((f) => f.kind === 'image' && f.path);
-    const docs = local.filter((f) => !shots.includes(f));
-    if (ev.images?.length || shots.length) {
-      const n = (ev.images?.length || 0) + shots.length;
-      const pics = h('div', { class: `pics n${Math.min(n, 3)}${ev.text ? '' : ' only'}` });
-      (ev.images || []).forEach((name, i) => pics.append(pic(name, ev.sizes?.[i])));
-      shots.forEach((f) => pics.append(localPic(f)));
-      node.append(pics);
-    }
-    if (ev.files?.length || docs.length) {
-      const box = h('div', { class: 'files' });
-      (ev.files || []).forEach((f) => box.append(fileChip(f, ev.t)));
-      docs.forEach((f) => box.append(localChip(f)));
-      node.append(box);
-    }
-    if (ev.text) node.append(h('div', { class: 'ubody', html: md(ev.text) }));
-  }
-  return node;
-}
-function shown(ev) {
-  const img = pic(ev.file, ev.w && [ev.w, ev.h]);
-  if (ev.w && ev.h) img.style.width = `min(100%, ${ev.w}px, calc(60vh * ${(ev.w / ev.h).toFixed(4)}))`;
-  const fig = h('figure', { class: 'shown' }, ...sharer(ev, 'showed you an image'), img);
-  if (ev.caption) fig.append(h('figcaption', null, ev.caption));
-  return fig;
-}
-function limitText(ev) {
-  const name = { five_hour: '5-hour', seven_day: 'Weekly' }[ev.window] || ev.window;
-  const used = typeof ev.utilization === 'number' ? `${fmtPct(ev.utilization)} used, ` : '';
-  const what = ev.status === 'rejected' ? 'limit reached' : ev.status === 'allowed' ? 'limit cleared' :
-    `${used}ahead of pace`;
-  return `${name} ${what}${ev.resets_at && ev.status !== 'allowed' ? `. Resets ${resets(ev.resets_at)}` : ''}`;
-}
-function resets(t) {
-  const d = new Date(t * 1000);
-  if (d.toDateString() === new Date().toDateString()) return clock(t);
-  return `${d.toLocaleDateString('en', { weekday: 'short' })} ${clock(t)}`;
-}
-const REPEAT = 900;
-const inTraj = (ev) => ev.lane === 't';
-const said = new Map();
-const REPLY = ICON.reply;
-const ENDED = { done: 'finished', failed: 'failed', stopped: 'was stopped', interrupted: 'was interrupted' };
-function noteText(ev) {
-  let text = ev.text;
-  for (const [t, was] of ev.clock || []) text = text.replace(was, clock(t));
-  return text;
-}
-function stripPeerHeader(text) { return String(text || '').replace(/^\[from (?:peer|#)[^\]]*\]\n?/, ''); }
+
 function hopCard(ev) {
-  const isChan = ev.type === 'channel_message' || (ev.type === 'user' && !!ev.channel);
-  const from = ev.from_name || ev.from_worker || 'peer';
-  const to = isChan ? `#${ev.channel}` : (ev.to_name || ev.to_worker || 'peer');
-  const hop = ev.hop ?? ev.peer_hop ?? 0, cap = ev.cap ?? ev.peer_cap ?? 0;
-  const rawText = ev.type === 'user' ? stripPeerHeader(ev.text) : (ev.text || '');
-  const body = h('div', { class: 'hop-body', hidden: true });
-  if (isChan && Array.isArray(ev.recipients) && ev.recipients.length) body.append(h('div', { class: 'hop-sub' },
-    `To: ${ev.recipients.join(', ')}`));
-  else if (!isChan && ev.channel) body.append(h('div', { class: 'hop-sub' }, `via #${ev.channel}`));
-  body.append(h('div', { class: 'hop-text', html: md(rawText) }));
-  const chip = h('button', { class: 'hop-chip sl', type: 'button', 'aria-expanded': 'false' },
-    h('span', { class: 'hop-ico' }, svg(isChan ? ICONS.Channel : ICONS.Peer, 15)),
-    h('span', { class: 'hop-route' }, h('b', null, from), h('span', { class: 'hop-arrow' }, '→'), h('b', { class:
-      'hop-dst' }, to)),
-    ev.rotated ? h('span', { class: 'hop-tag' }, 'rotated') : null,
-    hop > 0 && cap > 0 ? h('span', { class: 'hop-meta' }, `${hop}/${cap}`) : null,
-    svg(ICON.down, 16, 'chev'));
-  const node = h('div', { class: `hop ${isChan ? 'channel' : 'peer'}` }, chip);
-  const snippet = firstLine(rawText);
-  if (snippet) node.append(h('div', { class: 'hop-preview' }, snippet));
-  node.append(body);
-  chip.addEventListener('click', () => {
-    const open = body.hidden;
-    body.hidden = !open;
-    node.classList.toggle('open', open);
-    chip.setAttribute('aria-expanded', String(open));
-  });
-  return node;
+  const to = ev.channel ? `#${ev.channel}` : (ev.to_name || ev.to_worker || '');
+  const meta = [ev.hop && ev.cap && `${ev.hop}/${ev.cap}`, ev.rotated && 'rotated',
+    Array.isArray(ev.recipients) && ev.recipients.join(', ')].filter(Boolean).join(', ');
+  const det = h('div.hop-body.md', { hidden: true, html: md(ev.text || '') });
+  return h('div.hop', button('hop-chip sl', { onClick: () => (det.hidden = !det.hidden) },
+    svg(ev.channel ? ICON.channel : ICON.open, 16),
+    button('sl', { onClick: (e) => (e.stopPropagation(), ev.from_worker && openWorker(ev.from_worker)) },
+      h('b', ev.from_name || ev.from_worker || 'agent')),
+    h('span', '->'), h('b', to), meta && h('span.tag', meta), svg(ICON.down, 16)), det);
 }
-function foldLabel(ev) {
-  if (ev.type === 'worker') return `${ev.name} ${ENDED[ev.event] || ev.event}`;
-  if (ev.type === 'peer_message') return `${ev.from_name || ev.from_worker} → ${ev.to_name || ev.to_worker}`;
-  if (ev.type === 'channel_message') return `${ev.from_name || ev.from_worker} → #${ev.channel}`;
-  if (ev.type === 'system') return noteText(ev).replace(/\.$/, '');
-  if (ev.type === 'rate_limit') return limitText(ev);
-  if (ev.type === 'assistant' && ev.re) return 'a reply to you';
-  return '';
-}
-const quotable = new Map();
-const VERB = { done: 'finished' };
-function replyable(node, ev, text) {
-  quotable.set(ev.id, { text, lane: ev.lane === 't' ? 't' : 'c', type: ev.type });
-  capMap(quotable, 600);
-  node.classList.add('replyable');
-  node.dataset.rid = ev.id;
-  node.append(h('button', { class: 'rbtn sl', type: 'button', title: 'Reply', 'aria-label': 'Reply', dataset: { reply:
-    ev.id } }, svg(REPLY, 16)));
-}
-const firstLine = (t) => ((t || '').split('\n').find((x) => x.trim()) || '').replace(/^[#>*\-\s]+/, '').trim();
-function anchor(text, id, lane) {
-  const flat = text.replace(/\s+/g, ' ').trim();
-  return h('button', { class: 're sl', type: 'button', dataset: { goto: id, lane } },
-    svg(REPLY, 14), h('span', null, flat.length > 60 ? `${flat.slice(0, 60)}…` : flat));
-}
-const AFTER_CARD = 300;
 
-export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map(), global = false } = {}) {
-    this.target = target;
-    this.before = before;
-    this.lane = lane;
-    this.global = global;
-    this.day = null;
-    this.activity = null;
-    this.tools = new Map();
-    this.notes = new Map();
-    this.byId = new Map();
-    this.asks = asks;
-    this.runPill = null;
-    this.lastUser = null;
-    this.between = false;
-    this.users = [];
-    this.maxAnsweredRe = 0;
-    this.turn = null;
-    this.cur = null;
-    this.spoken = new Set();
+const OUTCOME = { expired: 'Timed out (denied)', cancelled: 'Cancelled', restart: 'Server restarted' };
+const outcomeText = (ev) => (ev.outcome === 'approved' ? (ev.chosen ? `Allowed (${ev.chosen})` : 'Allowed')
+  : ev.outcome === 'denied' ? (ev.note ? `Denied: "${ev.note}"` : 'Denied')
+    : (OUTCOME[ev.outcome] || ev.note || ev.outcome || 'Settled'));
+const NO_AF = {
+  autocomplete: 'new-password', 'data-1p-ignore': 'true', 'data-lpignore': 'true',
+  'data-bwignore': 'true', 'data-form-type': 'other',
+};
+const ACT_IC = { secret: ICON.key, edit: ICON.lock, plan: ICON.plan, question: ICON.ask, command: ICON.bash };
+
+function renderApproval(ev, reg) {
+  const { aid, action: act = 'command' } = ev;
+  const body = !ev.detail ? null
+    : act === 'edit' ? h('pre.out', String(ev.detail).split('\n')
+      .map((l) => h('span', { class: l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : '' }, `${l}\n`)))
+      : act === 'plan' || act === 'question' ? mdEl(ev.detail) : h('pre.out', ev.detail);
+  const foot = h('div.col');
+  const who = [ev.who || brand(), ev.subagent].filter(Boolean).join(' / ');
+  const title = act === 'secret' ? (ev.target || 'Secret requested') : `${who} wants to ${ev.target || act}`;
+  const card = wcard(`approval.${act}`, { aid, id: ev.id || '' },
+    h('span.badge', svg(ACT_IC[act] || ICON.lock, 20)), h('b', title), ev.sub, null, body, foot);
+  const settle = (d) => (card.classList.add('settled'), setKids(foot, h('span.settled-txt', outcomeText(d))));
+  const decide = async (decision, extra = {}) => {
+    const bs = [...foot.querySelectorAll('button')];
+    bs.forEach((b) => (b.disabled = true));
+    try {
+      await post(`api/approvals/${enc(aid)}`, { decision, ...extra });
+      settle({ outcome: decision === 'approve' ? 'approved' : 'denied', chosen: extra.option, note: extra.note });
+    } catch (e) {
+      if (e.status === 409) return settle({ outcome: 'cancelled', note: 'Already answered' });
+      bs.forEach((b) => (b.disabled = false));
+      snack(e.message || 'Request failed', { action: 'Retry', onAction: () => decide(decision, extra) });
+    }
+  };
+  if (act === 'secret') {
+    const sc = ev.secret || {};
+    const inp = h(`${sc.multiline ? 'textarea' : 'input'}.sfield`, {
+      ...NO_AF, placeholder: sc.label || 'Secret value', ...(sc.multiline ? { rows: 4 } : { type: 'password' }),
+    });
+    const give = async () => {
+      if (!inp.value) return;
+      inp.disabled = true;
+      try {
+        await post(`api/approvals/${enc(aid)}/secret`, { value: inp.value });
+        inp.value = '';
+        settle({ outcome: 'approved', note: sc.name ? `Saved as ${sc.name}` : 'Saved' });
+      } catch (e) { (inp.disabled = false, snack(e.message || 'Could not save secret')); }
+    };
+    if (!sc.multiline) inp.onkeydown = (e) => e.key === 'Enter' && (e.preventDefault(), give());
+    setKids(foot, sc.reason && h('span.sub', sc.reason),
+      sc.replaces && h('p.sec-warn', `Replaces ${sc.name || 'existing secret'}`), inp,
+      h('div.foot', btn('tonal morph', 'Refuse', () => decide('deny', { note: 'Refused' })),
+        btn('filled morph', 'Give', give)));
+  } else {
+    const noteIn = h('textarea.sfield', { rows: 2, placeholder: 'Add a note or answer...' });
+    const nLbl = { question: 'Answer', plan: 'Keep planning' }[act] || 'Deny with note';
+    const noteWrap = h('div.col', { hidden: true }, noteIn, btn('filled sm', nLbl,
+      () => decide(act === 'question' ? 'approve' : 'deny', { note: noteIn.value.trim() })));
+    const opts = (ev.options || []).map((o) => button('choice sl', {
+      title: o.where || o.rule || '', onClick: () => decide(o.kind === 'deny' ? 'deny' : 'approve', { option: o.id }),
+    }, o.label || o.id));
+    setKids(foot, opts.length > 0 && h('div.choices', ...opts), h('div.foot',
+      button('btn icon sl', {
+        'aria-label': 'Add note', onClick: () => (!(noteWrap.hidden = !noteWrap.hidden) && noteIn.focus()),
+      }, svg(ICON.edit, 18)),
+      btn('tonal morph', act === 'question' ? 'Skip' : 'Deny', () => decide('deny')),
+      button('btn filled sl morph', { onClick: () => decide('approve') },
+        svg(ICON.check, 18), act === 'plan' ? 'Approve' : 'Allow')), noteWrap);
   }
-  reset() {
-    this.day = null; this.activity = null; this.liveAct = null;
-    this.tools.clear(); this.notes.clear(); this.byId.clear();
-    this.runPill = null; this.lastUser = null; this.between = false; this.users = []; this.maxAnsweredRe = 0;
-    this.turn = null; this.from = null; this.cur = null; this.card = null; this.said = null; this.spoken.clear();
+  reg?.set(aid, { card, settle });
+  return card;
+}
+
+function renderEvent(ev, { approvals, onReply, onQuoteClick, showTrajReply = false } = {}) {
+  const [t, ds] = [ev.type, { id: ev.id || '' }];
+  if (t === 'user') {
+    const [imgs, files] = [ev.images || [], ev.files || ev.attachments || []];
+    const att = (imgs.length || files.length) && h('div.row.wrap',
+      ...imgs.map((im) => imgEl(typeof im === 'string' ? im : im.file || im.name, 'attachment')),
+      ...files.map((f) => fileEl(typeof f === 'string' ? f : f.id || f.file,
+        typeof f === 'string' ? f : f.name || f.file || 'file')));
+    return h('article.msg.user', { dataset: { ...ds, cid: ev.cid || '' } },
+      ev.quote && quoteChip(ev.quote, () => ev.quote_id && onQuoteClick?.(ev.quote_id, ev.quote_lane)),
+      att, ev.text || '', !!ev.t && h('time.time', fmtTime(ev.t)));
   }
-  put(node, before = this.before) {
-    this.card = null;
-    if (this.cur && !node.dataset.id) node.dataset.id = this.cur;
-    this.target.insertBefore(node, before);
-    this.said = node.dataset.said || null;
-    return node;
+  if (t === 'assistant') {
+    return h('article.msg.assistant.replyable', {
+      dataset: { ...ds, text: (ev.text || '').slice(0, 160), kind: 'assistant' },
+    }, ev.re_text && quoteChip(ev.re_text, () => ev.re && onQuoteClick?.(ev.re)), mdEl(ev.text),
+    onReply && button('rbtn sl', {
+      'aria-label': 'Reply', onClick: (e) => (e.stopPropagation(), onReply(ev, showTrajReply)),
+    }, svg(ICON.reply, 16)), !!ev.t && h('time.time', fmtTime(ev.t)));
   }
-  hoistTarget(re) {
-    if (this.lane !== 'c' || !(re > 0)) return null;
-    this.users = this.users.filter((u) => u.start.isConnected);
-    const u = this.users.find((x) => x.id > re);
-    return u && this.maxAnsweredRe < u.id ? u : null;
+  if (t === 'approval') return renderApproval(ev, approvals);
+  if (t === 'worker' && ev.event === 'asking') {
+    const id = ev.worker;
+    const card = wcard('asking', { ...ds, worker: id || '' },
+      h('span.badge', { style: { '--me': wearShape(ev.name || id) } }, svg(ICON.ask, 20)),
+      h('b', ev.name || id || 'Agent'), null,
+      button('settle icon-btn sl', {
+        'aria-label': 'Mark settled',
+        onClick: () => post(`api/workers/${enc(id)}/settle`).then(() => card.classList.add('settled'))
+          .catch(() => snack('Failed')),
+      }, svg(ICON.check, 18)), mdEl(ev.text || 'Needs your input'),
+      h('div.foot', btn('tonal morph', 'Open', () => openWorker(id)),
+        btn('filled morph', 'Answer', () => openWorker(id, { focus: true }))));
+    return card;
   }
-  trig(ev) {
-    const label = foldLabel(ev);
-    if (ev.why && (ev.why === this.said || ev.why === label)) return;
-    const text = ev.why ? `after ${ev.why}` : 'on its own';
-    const prev = this.before ? this.before.previousElementSibling : this.target.lastElementChild;
-    if (prev?.classList.contains('trig') && prev.textContent === text) return;
-    this.put(h('div', { class: 'trig' }, text));
+  if (t === 'worker' && ev.event === 'done' && ev.text) {
+    return wcard('done', { ...ds, worker: ev.worker || '', text: ev.text.slice(0, 160) },
+      h('span.badge', svg(ICON.check, 20)),
+      button('sl', { onClick: () => ev.worker && openWorker(ev.worker) }, h('b', ev.name || ev.worker)),
+      'Finished', null, mdEl(ev.text));
   }
-  daily(ev) {
-    if (ev.t && dayKey(ev.t) !== this.day) {
-      this.day = dayKey(ev.t);
-      this.put(h('div', { class: 'note day' }, dayLabel(ev.t)));
+  const simple = {
+    image: () => h('figure.col', { dataset: ds }, imgEl(ev.file, ev.caption || 'image'),
+      ev.caption && h('figcaption', ev.caption)),
+    file: () => fileEl(ev.file, ev.name || ev.file, [formatBytes(ev.size), ev.caption].filter(Boolean).join(', '), ds),
+    artifact: () => h('div', { dataset: ds }, artifactCard(ev)),
+    system: () => h(`div.sys${ev.level ? `.${ev.level}` : ''}`, { dataset: ds },
+      h('span', { html: mdInline(ev.text || '') })),
+    rate_limit: () => h('div.sys.warn', { dataset: ds },
+      `${ev.window || 'Quota'} ${Math.round((ev.utilization || 0) * 100)}% (${ev.status || 'limited'})`),
+    peer_message: () => hopCard(ev),
+    channel_message: () => hopCard(ev),
+    offer: () => button('btn tonal sm sl', { dataset: ds, onClick: () => openDraftThread(ev.re) },
+      svg(ICON.thread, 15), 'Ask on the side'),
+  };
+  return simple[t]?.() || null;
+}
+
+async function uploadFile(file) {
+  if (file.size > 50 * 1024 * 1024) throw new Error(`${file.name} exceeds 50 MB`);
+  const r = await req(`api/upload?name=${enc(file.name)}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+  });
+  if (!r.ok) throw new Error(`Upload failed (${r.status})`);
+  return r.json();
+}
+async function resizeImage(file) {
+  let url;
+  if (file.type === 'image/gif' && file.size <= 5 * 1024 * 1024) {
+    url = await new Promise((res, rej) => Object.assign(new FileReader(), { onload: (e) => res(e.target.result),
+      onerror: rej }).readAsDataURL(file));
+  } else {
+    const bmp = await createImageBitmap(file);
+    const sc = Math.min(1, 1568 / Math.max(bmp.width, bmp.height));
+    const cv = Object.assign(document.createElement('canvas'), {
+      width: Math.round(bmp.width * sc), height: Math.round(bmp.height * sc),
+    });
+    cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+    bmp.close?.();
+    url = cv.toDataURL('image/jpeg', 0.85);
+  }
+  return { name: file.name, data: String(url).split(',')[1], preview: url };
+}
+
+function wireComposer({ form, input, fileInput, attBar, sendBtn, stopBtn, allowImages, isBusy, onInput, onSubmit }) {
+  let [images, files] = [[], []];
+  const sync = () => {
+    const has = !!input.value.trim() || images.length > 0 || files.length > 0;
+    const stop = !!isBusy() && !has;
+    stopBtn.hidden = !stop;
+    sendBtn.hidden = stop;
+    sendBtn.disabled = !has;
+  };
+  const resize = () => (
+    (input.style.height = 'auto'),
+    (input.style.height = `${Math.min(168, input.scrollHeight)}px`),
+    sync()
+  );
+  const rm = (a, i) => button('att-x', { 'aria-label': 'Remove', onClick: () => (a.splice(i, 1), drawAtt()) },
+    svg(ICON.close, 12));
+  const drawAtt = () => {
+    setKids(attBar,
+      ...images.map((im, i) => h('div.att-item.img', h('img', { src: im.preview, alt: im.name }), rm(images, i))),
+      ...files.map((f, i) => h('div.chip.att-item', svg(ICON.doc, 14), h('span', f.name), rm(files, i))));
+    attBar.hidden = !images.length && !files.length;
+    sync();
+  };
+  const addFiles = async (list) => {
+    for (const f of [...list]) {
+      const isImg = allowImages && /^image\/(jpeg|png|webp|gif)$/.test(f.type);
+      if (isImg ? images.length >= 6 : files.length >= 10) snack(`Up to ${isImg ? '6 images' : '10 files'}`);
+      else try { (isImg ? images : files).push(await (isImg ? resizeImage : uploadFile)(f)); } catch (e) {
+        snack(e.message || `Could not attach ${f.name}`);
+      }
+    }
+    drawAtt();
+  };
+  fileInput.onchange = () => (addFiles(fileInput.files), (fileInput.value = ''));
+  input.onpaste = (e) => e.clipboardData?.files?.length && addFiles(e.clipboardData.files);
+  input.oninput = () => (resize(), onInput?.());
+  input.addEventListener('keydown', (e) => e.key === 'Enter' && !e.shiftKey && !e.isComposing
+    && finePointer() && !e.defaultPrevented && (e.preventDefault(), form.requestSubmit()));
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text && !images.length && !files.length) return;
+    const payload = { text, images, files };
+    [images, files, input.value] = [[], [], ''];
+    drawAtt();
+    resize();
+    await onSubmit(payload);
+  };
+  return { resize, sync, addFiles };
+}
+
+const [logEl, threadEl, trajEl, olderBtn, olderTBtn, input, slashMenu, helloEl, trajEmpty,
+  workEl, awayEl, connEl, quoteEl, fpCard, agEl, thrEl, spage] = [
+  'log', 'thread', 'traj', 'older', 'older-t', 'input', 'slash-menu', 'hello', 'traj-empty',
+  'working', 'away', 'connecting', 'quote', 'fp-card', 'agents', 'threads', 'spage',
+].map($);
+const C = {
+  lastId: 0, firstId: 0, hasMore: false, replay: false, chatRun: null, trajRun: null,
+  stream: null, delta: null, deltaT: 0, reply: null, slashIdx: 0, unread: 0, awayT: 0,
+  cached: [], approvals: new Map(),
+};
+const jumpBtn = button('jump row sl', { hidden: true, onClick: jumpToLatest }, svg(ICON.down, 18), h('b.jcnt'));
+document.body.append(jumpBtn);
+export const nearEnd = () => logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 96;
+export const toEnd = () => { logEl.scrollTop = logEl.scrollHeight; };
+
+function updateJump() {
+  const show = S.tab === 'chat' && S.lane !== 'k'
+    && logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight >= logEl.clientHeight * 0.5;
+  jumpBtn.hidden = !show;
+  if (!show) C.unread = 0;
+  const cnt = jumpBtn.querySelector('.jcnt');
+  cnt.textContent = C.unread ? String(C.unread) : '';
+  cnt.hidden = !C.unread;
+}
+function jumpToLatest() {
+  const open = [...threadEl.querySelectorAll('.approval:not(.settled), .asking:not(.settled)')]
+    .find((c) => c.getBoundingClientRect().top < 0);
+  if (S.lane === 'c' && open) return open.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  logEl.scrollTo({ top: logEl.scrollHeight, behavior: 'smooth' });
+  C.unread = 0;
+  updateJump();
+}
+logEl.addEventListener('scroll', updateJump, { passive: true });
+
+const clearStream = () => (clearTimeout(C.deltaT), C.stream?.node.remove(),
+  Object.assign(C, { deltaT: 0, delta: null, stream: null }));
+const resetChat = () => {
+  clearStream();
+  C.approvals.clear();
+  Object.assign(C, { chatRun: null, trajRun: null, cached: [], lastId: 0, firstId: 0 });
+  setKids(threadEl, olderBtn);
+  setKids(trajEl, olderTBtn, trajEmpty);
+  trajEmpty.hidden = false;
+};
+const feedRun = (o, k, box, compact, ev) => (o[k] || box.append((o[k] = createRun(compact)).el), o[k].feed(ev));
+function flushDelta() {
+  C.deltaT = 0;
+  if (!C.delta) return;
+  const [{ text, lane, re }, stick] = [C.delta, nearEnd()];
+  if (!C.stream || C.stream.lane !== lane) {
+    C.chatRun = null;
+    if (lane === 't') C.trajRun = null;
+    const body = h('div.md');
+    C.stream = { lane, body, node: h('article.msg.assistant.streaming', { dataset: { re: re || '' } }, body) };
+    (lane === 't' ? trajEl : threadEl).append(C.stream.node);
+  }
+  C.stream.body.innerHTML = md(text);
+  if (stick) toEnd();
+}
+
+const rmPending = (box, cid) => cid && box.querySelector(`.msg.user.pending[data-cid="${CSS.escape(cid)}"]`)?.remove();
+const ACT_EVS = new Set(['tool', 'tool_result', 'update', 'reasoning', 'peer_message', 'channel_message']);
+function appendEvent(ev, { prepend = false, save = true } = {}) {
+  if (ev.id) {
+    C.lastId = Math.max(C.lastId, ev.id);
+    if (!C.firstId || ev.id < C.firstId) C.firstId = ev.id;
+    if (save) {
+      C.cached.push(ev);
+      if (C.cached.length > 300) C.cached.splice(0, C.cached.length - 300);
+      keep.set('chat', { t: Date.now(), lastId: C.lastId, firstId: C.firstId, events: C.cached });
     }
   }
-  ensureRunPill(ev) {
-    if (!this.runPill?.node.isConnected) {
-      this.cur = ev.id;
-      this.daily(ev);
-      this.runPill = new Run(true);
-      this.put(this.runPill.node);
-      this.activity = null;
-      this.between = true;
+  if (ev.type === 'approval_done') return C.approvals.get(ev.aid)?.settle(ev);
+  if (ev.type === 'assistant') clearStream();
+  if (ev.type === 'user') rmPending(threadEl, ev.cid);
+  const [isTraj, stick] = [ev.lane === 't', nearEnd()];
+  if (ACT_EVS.has(ev.type) || (ev.type === 'worker' && ev.event !== 'asking' && ev.event !== 'done')) {
+    if (!prepend) {
+      if (!isTraj) feedRun(C, 'chatRun', threadEl, true, ev);
+      feedRun(C, 'trajRun', trajEl, false, ev);
+      trajEmpty.hidden = true;
     }
-    return this.runPill;
+    return stick && toEnd();
   }
-  fold(ev) {
-    if (ev.type === 'approval_done') return;
-    if (this.card?.done && (ev.t || 0) - this.card.done <= AFTER_CARD) return;
-    if (ev.type === 'tool_result') { this.tools.get(ev.tool_id)?.toolResult?.(ev); return; }
-    if (ev.type === 'tool') {
-      if (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask') return;
-      const p = this.ensureRunPill(ev);
-      p.noteTraj(ev.id);
-      p.addTool(ev);
-      if (ev.tool_id) { this.tools.set(ev.tool_id, p); capMap(this.tools, 512); }
-      return;
+  const opts = {
+    approvals: C.approvals, onReply: setReply, onQuoteClick: goToEvent, showTrajReply: isTraj,
+  };
+  if (!isTraj) {
+    C.chatRun = null;
+    const node = renderEvent(ev, opts);
+    if (node) {
+      prepend ? olderBtn.after(node) : threadEl.append(node);
+      helloEl.hidden = true;
+      if (!prepend) stick ? toEnd() : C.unread++;
     }
-    if (ev.type === 'reasoning' || ev.type === 'update') {
-      const text = (ev.text || '').trim();
-      if (!text) return;
-      const p = this.ensureRunPill(ev);
-      p.noteTraj(ev.id);
-      const span = p.addThought(text);
-      if (ev.id != null) { this.byId.set(String(ev.id), { type: ev.type, span }); capMap(this.byId, 512); }
-      return;
-    }
-    if (ev.type === 'worker') {
-      if (ev.event === 'replied' || ev.event === 'settled') return;
-      const p = this.ensureRunPill(ev);
-      p.noteTraj(ev.id);
-      p.addWorker(ev);
-      return;
-    }
-    if (ev.type === 'peer_message' || ev.type === 'channel_message') {
-      const p = this.ensureRunPill(ev);
-      p.noteTraj(ev.id);
-      p.addHop(ev);
-      return;
-    }
-    if (ev.type === 'system' || ev.type === 'rate_limit') {
-      const l = foldLabel(ev);
-      if (!l) return;
-      const p = this.ensureRunPill(ev);
-      p.noteTraj(ev.id);
-      p.addNote(l, ev.level === 'error' || ev.status === 'rejected');
-      return;
-    }
-    if (ev.type === 'assistant' && ev.re) {
-      const p = this.ensureRunPill(ev);
-      p.noteTraj(ev.id);
-      p.addTrajReply(ev);
-    }
+  } else if (!prepend && (ev.type === 'assistant' || ev.type === 'user')) {
+    feedRun(C, 'chatRun', threadEl, true, { type: 'update', id: ev.id, text: ev.text || '' });
   }
-  note(ev) {
-    const seen = this.notes.get(ev.text);
-    if (seen && seen.node.isConnected && (ev.t || 0) - seen.t < REPEAT) {
-      seen.n++;
-      seen.t = ev.t || seen.t;
-      seen.node.dataset.n = `×${seen.n}`;
-      return;
-    }
-    const node = this.put(h('div', { class: `note ${ev.level || ''}` }, noteText(ev)));
-    this.notes.set(ev.text, { node, t: ev.t || 0, n: 1 });
-    capMap(this.notes, 256);
+  C.trajRun = null;
+  const tNode = renderEvent(ev, { ...opts, showTrajReply: true });
+  if (tNode) {
+    trajEmpty.hidden = true;
+    prepend ? olderTBtn.after(tNode) : trajEl.append(tNode);
+    if (!prepend && stick && S.lane === 't') toEnd();
   }
-  live(info) {
-    const a = info && this.tools.get(info.tool_id);
-    if (this.liveAct && this.liveAct !== a) this.liveAct.unlive();
-    this.liveAct = a && a.live(info.tool_id, info) ? a : null;
-    return !!this.liveAct;
+  updateJump();
+}
+
+function setReply(ev, switchToChat = false) {
+  C.reply = { id: ev.id, text: String(ev.text || ev.target || '').replace(/\s+/g, ' ').slice(0, 120) };
+  $('quote-text').textContent = C.reply.text || 'Message';
+  quoteEl.hidden = false;
+  if (switchToChat) navCallbacks.openLane?.('c');
+  input.focus();
+}
+[['quote-ic', ICON.reply, 16], ['quote-x', ICON.close, 16], ['fp-badge', ICON.passkey, 22],
+  ['attach', ICON.attach, 22], ['send', ICON.send, 20]].forEach(([id, ic, sz]) => setKids($(id), svg(ic, sz)));
+$('quote-x').onclick = () => ((C.reply = null), (quoteEl.hidden = true));
+$('attach').onclick = () => $('file').click();
+bindLongPress(threadEl, (el) => {
+  const [id, text] = [Number(el.dataset.id || 0), el.dataset.text || el.innerText?.slice(0, 160) || ''];
+  sheetMenu('Message', [
+    { label: 'Reply', icon: ICON.reply, onClick: () => setReply({ id, text }) },
+    ...(el.dataset.kind === 'assistant'
+      ? [{ label: 'Ask on the side', icon: ICON.thread, onClick: () => openDraftThread(id) }] : []),
+    {
+      label: 'Copy', icon: ICON.copy,
+      onClick: () => (navigator.clipboard?.writeText(el.querySelector('.md')?.innerText || text), snack('Copied')),
+    },
+  ]);
+}, '.replyable');
+threadEl.onclick = (e) => {
+  const msg = e.target.closest('.msg');
+  if (msg && !e.target.closest('a,button,img,pre')) msg.classList.toggle('show-time');
+};
+
+export async function goToEvent(id, lane = 'c') {
+  navCallbacks.openLane?.(lane === 't' ? 't' : 'c');
+  const box = lane === 't' ? trajEl : threadEl;
+  let el = box.querySelector(`[data-id="${id}"]`);
+  for (let i = 0; !el && C.hasMore && i < 5; i++) {
+    await loadOlder();
+    el = box.querySelector(`[data-id="${id}"]`);
   }
-  tick() { this.liveAct?.tick(); }
-  update(ev) {
-    const hit = ev.id != null && this.byId.get(String(ev.id));
-    if (!hit) return false;
-    if ((ev.type === 'reasoning' || ev.type === 'update') && hit.span) {
-      const text = (ev.text || '').trim();
-      if (text) hit.span.textContent = text;
-      return true;
-    }
-    if (ev.type === 'assistant' && hit.node) {
-      if (ev.text) said.set(ev.id, ev.text);
-      const re = hit.node.querySelector(':scope > .re');
-      const rbtn = hit.node.querySelector(':scope > .rbtn');
-      const replyBtn = hit.node.querySelector(':scope > .reply-btn');
-      hit.node.innerHTML = md(ev.text || '');
-      if (re) hit.node.prepend(re);
-      if (rbtn) hit.node.append(rbtn);
-      if (replyBtn) hit.node.append(replyBtn);
-      if (quotable.has(ev.id)) quotable.get(ev.id).text = ev.text || '';
-      return true;
-    }
+  if (el) (el.scrollIntoView({ behavior: 'smooth', block: 'center' }), flash(el));
+}
+async function loadOlder() {
+  if (!C.firstId) return;
+  olderBtn.disabled = olderTBtn.disabled = true;
+  try {
+    const list = (await api(`api/history?before=${C.firstId}&limit=200`)).events || [];
+    C.hasMore = list.length >= 200;
+    olderBtn.hidden = olderTBtn.hidden = !C.hasMore;
+    for (let i = list.length - 1; i >= 0; i--) appendEvent(list[i], { prepend: true, save: false });
+  } catch { snack('Could not load earlier messages'); }
+  olderBtn.disabled = olderTBtn.disabled = false;
+}
+olderBtn.onclick = olderTBtn.onclick = loadOlder;
+
+function renderSlashMenu() {
+  const val = input.value;
+  const list = /^\/[^\s]*$/.test(val)
+    ? S.commands.filter((c) => c.name.toLowerCase().startsWith(val.slice(1).toLowerCase())) : [];
+  if (!list.length) return (slashMenu.hidden = true);
+  C.slashIdx = Math.max(0, Math.min(C.slashIdx, list.length - 1));
+  setKids(slashMenu, ...list.map((c, i) => button(`slash-item row sl${i === C.slashIdx ? ' on' : ''}`, {
+    role: 'option', 'aria-selected': String(i === C.slashIdx),
+    onMouseDown(e) {
+      e.preventDefault();
+      slashMenu.hidden = true;
+      input.value = c.args ? `/${c.name} ` : `/${c.name}`;
+      if (!c.args) return $('composer').requestSubmit();
+      mainComp.resize();
+      input.focus();
+    },
+  }, h('b', `/${c.name}`), c.args && h('code', c.args), h('span', c.summary || ''))));
+  slashMenu.hidden = false;
+}
+input.addEventListener('keydown', (e) => {
+  if (slashMenu.hidden) return;
+  const items = slashMenu.querySelectorAll('.slash-item');
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    C.slashIdx = (C.slashIdx + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+    renderSlashMenu();
+  } else if (e.key === 'Tab' || e.key === 'Enter') {
+    e.preventDefault();
+    items[C.slashIdx]?.dispatchEvent(new MouseEvent('mousedown'));
+  } else if (e.key === 'Escape') slashMenu.hidden = true;
+});
+
+async function sendPayload(payload, pending) {
+  try {
+    const r = await post('api/send', payload);
+    if (r.mode === 'command' && r.reply) (pending?.remove(), r.event && appendEvent(r.event), appendEvent(r.reply));
+    return true;
+  } catch {
+    if (!pending) return false;
+    pending.classList.add('failed');
+    pending.append(h('div.row',
+      btn('text sm', 'Retry', () => (pending.classList.remove('failed'), sendPayload(payload, pending))),
+      btn('text sm', 'Edit', () => ((input.value = payload.text || ''), mainComp.resize(),
+        pending.remove(), input.focus())),
+      btn('text sm danger', 'Delete', () => pending.remove())));
     return false;
   }
-  offer(ev) {
-    const at = this.target.querySelector(`[data-id="${ev.re}"]`);
-    if (!at || at.nextElementSibling?.dataset.ask) return;
-    const b = h('button', { class: 'btn tonal sl offerbtn', type: 'button', dataset: { ask: ev.re } }, svg(THR, 20), h(
-      'span', null, 'Ask on the side'));
-    at.after(b);
-  }
-  add(ev) {
-    if (ev.type === 'approval_done') {
-      if (this.card?.aid === ev.aid) this.card.done = ev.t || Date.now() / 1000;
-      return settle(ev);
-    }
-    if (ev.type === 'offer') return this.offer(ev);
-    this.cur = ev.id;
-    const compactChat = this.global && this.lane === 'c';
-    const hoist = ev.type === 'assistant' && !ev.re_pin && ev.re ? this.hoistTarget(ev.re) : null;
-    if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' ||
-      ev.name === 'mcp__seimei__ask')) return;
-    if (compactChat) {
-      if (ev.type === 'tool') {
-        const p = this.ensureRunPill(ev);
-        p.addTool(ev);
-        if (ev.tool_id) { this.tools.set(ev.tool_id, p); capMap(this.tools, 512); }
-        return;
-      }
-      if (ev.type === 'tool_result') {
-        const t = this.tools.get(ev.tool_id);
-        if (t?.toolResult) t.toolResult(ev); else t?.result?.(ev);
-        return;
-      }
-      if (ev.type === 'update' || ev.type === 'reasoning') {
-        const text = (ev.text || '').trim();
-        if (!text) return;
-        const p = this.ensureRunPill(ev);
-        const span = p.addThought(text);
-        if (ev.id != null) { this.byId.set(String(ev.id), { type: ev.type, span }); capMap(this.byId, 512); }
-        return;
-      }
-      if (ev.type === 'peer_message' || ev.type === 'channel_message') { this.ensureRunPill(ev).addHop(ev); return; }
-      if (ev.type === 'worker' && ev.event !== 'asking') {
-        const open = this.asks.get(ev.worker);
-        if (open && ev.event !== 'summoned') {
-          open.classList.replace('asking', 'asked');
-          open.querySelector('.foot')?.remove();
-          open.querySelector('.settle')?.remove();
-          const word = ev.event === 'settled' && ev.by === 'user' ? 'Done' : ['replied', 'done', 'settled'].includes(
-            ev.event) ? 'Answered' : 'Closed';
-          open.querySelector('.title').append(h('span', { class: 'meta' }, word));
-          this.asks.delete(ev.worker);
-        }
-        if (ev.event === 'replied' || ev.event === 'settled') return;
-        this.ensureRunPill(ev).addWorker(ev);
-        return;
-      }
-    }
-    if (ev.type !== 'tool_result' && !hoist) this.runPill = null;
-    if (!hoist) this.daily(ev);
-    if (this.lane === 't' && ev.turn && ev.turn !== this.turn && ev.type !== 'tool_result') {
-      this.turn = ev.turn;
-      this.activity?.finish();
-      this.activity = null;
-      this.trig(ev);
-    } else if (this.lane === 't' && !ev.turn) this.turn = null;
-    if (ev.type === 'tool') {
-      if (!this.activity) { this.activity = new Run(false); this.put(this.activity.node); }
-      this.activity.addTool(ev);
-      this.tools.set(ev.tool_id, this.activity);
-      capMap(this.tools, 512);
-      return;
-    }
-    if (ev.type === 'tool_result') { this.tools.get(ev.tool_id)?.result?.(ev); return; }
-    if (ev.type === 'update' || ev.type === 'reasoning') {
-      const text = (ev.text || '').trim();
-      if (!text) return;
-      if (!this.activity) { this.activity = new Run(false); this.put(this.activity.node); }
-      const span = this.activity.addThought(text);
-      if (ev.id != null) { this.byId.set(String(ev.id), { type: ev.type, span }); capMap(this.byId, 512); }
-      return;
-    }
-    if (!hoist && !ev.command) this.activity = null;
-    if (ev.type === 'voice_end' || ev.type === 'voice_summary') return;
-    if (ev.type === 'user' && ev.from_worker) { this.put(hopCard(ev)); return; }
-    if (ev.type === 'user' || ev.type === 'assistant') {
-      if (this.global && ev.text) { said.set(ev.id, ev.text); capMap(said, 600); }
-      let userStart = null;
-      if (ev.type === 'user' && ev.thread) userStart = this.put(threadLine(ev));
-      if (ev.type === 'user' && ev.from) {
-        const trig = this.put(h('div', { class: 'trig sender' }, ev.from === 'seimei' ? brand() : ev.from));
-        userStart ??= trig;
-      }
-      const node = this.put(message(ev), hoist ? hoist.start : this.before);
-      userStart ??= node;
-      if (ev.type === 'assistant' && ev.id != null) { this.byId.set(String(ev.id), { type: 'assistant', node }); capMap(
-        this.byId, 512); }
-      if (ev.type === 'user' && ev.voice) { this.spoken.add(ev.id); capSet(this.spoken, 512); }
-      if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
-      if (ev.type === 'user') {
-        if (this.lane === 'c' && ev.id) {
-          this.users.push({ id: ev.id, start: userStart, prevUser: this.lastUser, prevBetween: this.between });
-          if (this.users.length > 64) this.users.shift();
-        }
-        this.lastUser = ev.id;
-        this.between = false;
-      } else if (hoist) {
-        if (ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
-        if ((hoist.prevUser !== ev.re || hoist.prevBetween) && ((this.global && said.has(ev.re)) || ev.re_text)) {
-          node.prepend(anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
-        }
-        hoist.prevBetween = false;
-      } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && ((this.global && said.has(ev.re)) ||
-        ev.re_text)) {
-        if (ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
-        node.prepend(anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
-        this.between = false;
-      } else if (ev.re && ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
-      if (this.global && ev.type === 'assistant') replyable(node, ev, ev.text || '');
-      if (this.lane === 't' && ev.type === 'assistant') {
-        node.append(h('button', { class: 'reply-btn sl', type: 'button', dataset: { reply: ev.id } }, 'Reply in chat'));
-      }
-      return;
-    }
-    if (ev.lane !== 'c') this.between = true;
-    if (ev.type === 'system') this.note(ev);
-    else if (ev.type === 'peer_message' || ev.type === 'channel_message') this.put(hopCard(ev));
-    else if (ev.type === 'worker') {
-      const open = this.asks.get(ev.worker);
-      if (open && ev.event !== 'summoned') {
-        open.classList.replace('asking', 'asked');
-        open.querySelector('.foot')?.remove();
-        open.querySelector('.settle')?.remove();
-        const word = ev.event === 'settled' && ev.by === 'user' ? 'Done' : ['replied', 'done', 'settled'].includes(
-          ev.event) ? 'Answered' : 'Closed';
-        open.querySelector('.title').append(h('span', { class: 'meta' }, word));
-        this.asks.delete(ev.worker);
-      }
-      const node = workerCard(ev);
-      if (!node) return;
-      const saidLabel = foldLabel(ev);
-      node.dataset.said = saidLabel;
-      const prev = this.before ? this.before.previousElementSibling : this.target.lastElementChild;
-      if (saidLabel && prev?.classList.contains('trig') && prev.textContent === `after ${saidLabel}`) prev.remove();
-      const card = this.put(node);
-      if (ev.event === 'asking') this.asks.set(ev.worker, card);
-      if (VERB[ev.event]) replyable(card, ev, `${ev.name} ${VERB[ev.event]}: ${firstLine(ev.text)}`);
-    } else if (ev.type === 'image') this.put(shown(ev));
-    else if (ev.type === 'file') this.put(sentFile(ev));
-    else if (ev.type === 'artifact') this.put(shownArtifact(ev));
-    else if (ev.type === 'approval') {
-      const label = ev.action === 'question' ? `${whoName(ev.who)} asked a question` : ev.action === 'secret' ?
-        `${whoName(ev.who)} requested a secret` : `${whoName(ev.who)} wants to ${ev.target}`;
-      replyable(this.put(approvalCard(ev)), ev, label);
-      this.card = { aid: ev.aid, done: outcomes.get(ev.aid)?.t ?? null };
-    } else if (ev.type === 'rate_limit') this.put(h('div', { class:
-      `note ${ev.status === 'rejected' ? 'error' : 'warn'}` }, limitText(ev)));
-  }
 }
 
-const asks = new Map();
-export const main = new Renderer(thread, null, { asks, global: true });
-const trail = new Renderer(traj, null, { lane: 't', asks, global: true });
-function route(ev, chat = main, t = trail) {
-  if (inTraj(ev)) { t.add(ev); chat.fold(ev); }
-  else chat.add(ev);
-}
-
-// ---------- live state ----------
-let lastComposer = '', stopping = false, stopTimer = 0;
-function clearStopping() { stopping = false; clearTimeout(stopTimer); stopTimer = 0; }
-function updateComposer() {
-  if (!S.session.busy && stopping) clearStopping();
-  const typing = input.value.trim() !== '' || attachments.length > 0;
-  const stop = !!(S.session.busy && !typing);
-  const send = !stop;
-  const key = `${typing}:${stop}:${send}:${stopping}`;
-  if (key === lastComposer) return;
-  lastComposer = key;
-  stopBtn.hidden = !stop;
-  stopBtn.disabled = stopping;
-  stopBtn.classList.toggle('stopping', stopping);
-  stopBtn.setAttribute('aria-label', stopping ? 'Stopping' : 'Stop');
-  sendBtn.hidden = !send;
-  sendBtn.disabled = !typing;
-}
-function syncWorking() {
-  const waiting = waitingApprovals().length > 0;
-  const liveHere = !!(live && live.parentNode === (S.lane === 't' ? traj : thread));
-  const hide = !(S.online && S.session.busy && !liveHere) || waiting;
-  if (working.hidden === hide) return;
-  working.hidden = hide;
-  if (!hide && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
-}
-export function render() {
-  const s = !S.online ? (S.awaySince ? 'away' : 'connecting') : !S.session.connected ? 'starting' : waitingApprovals(
-    ).length ? 'waiting' : S.session.busy ? 'working' : 'idle';
-  const text = { away: '', connecting: 'Connecting…', starting: 'Session starting…', waiting: '', working: 'Working',
-    idle: '' }[s];
-  S.status = { s, text };
-  document.body.classList.toggle('offline', !S.online && !!S.awaySince);
-  const away = !!(S.awaySince && Date.now() - S.awaySince > 4000 && !S.online);
-  if (away && $('away').hidden) requestAnimationFrame(toBottom);
-  $('away').hidden = !away;
-  if (S.awaySince) $('away-since').textContent = `Since ${clock(S.awaySince / 1000)}. Reconnects on its own.`;
-  syncWorking();
-  hello();
-  updateComposer();
-  hooks.chrome();
-}
-
-const STREAM_FLUSH_MS = 50;
-let frame = 0, liveTimer = 0, liveDirty = false, liveLastFlush = 0, stickLive = false;
-function flushLive() {
-  frame = 0; liveTimer = 0; liveDirty = false; liveLastFlush = performance.now();
-  const stick = stickLive || pinned;
-  stickLive = false;
-  if (live) richLive();
-  if (stick) toBottom();
-}
-function scheduleLive() {
-  liveDirty = true;
-  if (document.hidden || frame || liveTimer) return;
-  const wait = Math.max(0, STREAM_FLUSH_MS - (performance.now() - liveLastFlush));
-  if (wait <= 4) frame = requestAnimationFrame(flushLive);
-  else liveTimer = setTimeout(() => { liveTimer = 0; if (!document.hidden && liveDirty && !frame) frame =
-    requestAnimationFrame(flushLive); }, wait);
-}
-document.addEventListener('visibilitychange', () => { if (!document.hidden && live && liveDirty) scheduleLive(); });
-export function clearLive() {
-  if (frame) { cancelAnimationFrame(frame); frame = 0; }
-  if (liveTimer) { clearTimeout(liveTimer); liveTimer = 0; }
-  liveDirty = false; stickLive = false;
-  if (live) { unobserveClips(live); live.remove(); }
-  live = null; liveText = ''; liveFrozenNodes = 0; liveRe = null;
-}
-export function onDelta(text, lane, re = null) {
-  liveText += text;
-  if (!live) {
-    stickLive = pinned;
-    live = h('div', { class: 'msg assistant live', hidden: lane !== (S.lane === 't' ? 't' : 'c') });
-    liveFrozenNodes = 0;
-    liveRe = typeof re === 'number' && re > 0 ? re : null;
-    if (lane === 't') traj.append(live);
-    else {
-      const before = liveRe ? (main.hoistTarget(liveRe)?.start || (pending.size && main.lastUser === liveRe ?
-        thread.querySelector(':scope > .msg.user.pending') : null)) : null;
-      thread.insertBefore(live, before);
+let draftT = 0;
+const mainComp = wireComposer({
+  form: $('composer'), input, fileInput: $('file'), attBar: $('attachments'),
+  sendBtn: $('send'), stopBtn: $('stop'), allowImages: true, isBusy: () => S.session.busy,
+  onInput: () => (renderSlashMenu(), clearTimeout(draftT),
+    (draftT = setTimeout(() => ls.set('seimei.draft', input.value), 300))),
+  async onSubmit({ text, images, files }) {
+    slashMenu.hidden = true;
+    const cid = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const payload = {
+      text, cid, ...(C.reply && { reply: C.reply.id }),
+      ...(images.length && { images: images.map((im) => ({ data: im.data })) }),
+      ...(files.length && { files: files.map((f) => f.id) }),
+    };
+    reportDictationEdit(text);
+    const pending = h('article.msg.user.pending', { dataset: { cid } }, text || '(attachment)');
+    threadEl.append(pending);
+    helloEl.hidden = quoteEl.hidden = true;
+    C.reply = null;
+    toEnd();
+    ls.set('seimei.draft', '');
+    if (!S.connected && !payload.images && !payload.files) {
+      ls.set('seimei.outbox', [...ls.get('seimei.outbox', []), payload]);
+      return snack('Queued until reconnected');
     }
-    syncWorking();
-    if (document.hidden) liveDirty = true; else flushLive();
-    return;
-  }
-  scheduleLive();
-}
+    await sendPayload(payload, pending);
+  },
+});
 
-const MAX_DOM = 600, TRIM_TO = 450, HARD_MAX_DOM = 1600, HARD_TRIM_TO = 1200;
-function trimLane(box, maxDom = MAX_DOM, trimTo = TRIM_TO) {
-  if (box.childElementCount <= maxDom) return false;
-  const kids = box.children;
-  let cutId = 0;
-  for (let i = Math.max(0, kids.length - trimTo); i < kids.length; i++) {
-    const id = Number(kids[i].dataset.id);
-    if (id > 0) { cutId = id; break; }
-  }
-  if (!cutId) return false;
-  let removed = false, cur = box.firstElementChild;
-  while (cur) {
-    const next = cur.nextElementSibling;
-    const id = Number(cur.dataset.id);
-    if (id >= cutId) break;
-    const keep = cur.classList.contains('older') || cur.classList.contains('empty') || cur.classList.contains(
-      'traj-empty') || cur.classList.contains('live')
-      || cur.classList.contains('asking') || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
-    if (!keep) { unobserveClips(cur); cur.remove(); removed = true; }
-    cur = next;
-  }
-  return removed;
-}
-function trimLiveDom(hard = false) {
-  const maxDom = hard ? HARD_MAX_DOM : MAX_DOM, trimTo = hard ? HARD_TRIM_TO : TRIM_TO;
-  const trimmed = trimLane(thread, maxDom, trimTo) | trimLane(traj, maxDom, trimTo);
-  if (!trimmed) return;
-  let minId = Infinity;
-  for (const box of [thread, traj]) {
-    for (let cur = box.firstElementChild; cur; cur = cur.nextElementSibling) {
-      const id = Number(cur.dataset.id);
-      if (id > 0) { if (id < minId) minId = id; break; }
+const savedDraft = ls.get('seimei.draft', '');
+if (savedDraft) ((input.value = savedDraft), mainComp.resize());
+logEl.ondragover = (e) => e.preventDefault();
+logEl.ondrop = (e) => (e.preventDefault(), e.dataTransfer?.files?.length && mainComp.addFiles(e.dataTransfer.files));
+window.addEventListener('seimei:voice-note', (e) => e.detail && mainComp.addFiles([e.detail]));
+
+$('stop').onclick = async () => {
+  const b = $('stop');
+  const end = () => (b.classList.remove('stopping'), (b.disabled = false));
+  b.classList.add('stopping');
+  b.disabled = true;
+  const t = setTimeout(end, 3000);
+  try { await post('api/interrupt'); } catch { snack('Could not stop'); } finally { clearTimeout(t); end(); }
+};
+$('fp-yes').onclick = async () => {
+  const r = await passkey.register(passkey.deviceName());
+  if (r.ok) ((fpCard.hidden = true), S.passkeys++, snack('Passkey added'));
+  else if (!r.cancelled) snack(r.exists ? 'Passkey already exists' : 'Could not add passkey');
+};
+$('fp-no').onclick = () => ((fpCard.hidden = true), ls.set('seimei.fp-card', 'no'));
+export const syncFpCard = () => {
+  fpCard.hidden = !(S.auth && S.passkeys === 0 && passkey.supported() && ls.get('seimei.fp-card') !== 'no');
+};
+
+export function setOnlineState(up, reconnectFn) {
+  clearTimeout(C.awayT);
+  if (up) {
+    awayEl.hidden = connEl.hidden = true;
+    const list = ls.get('seimei.outbox', []);
+    if (list.length) {
+      ls.set('seimei.outbox', []);
+      list.forEach((it) => sendPayload(it, threadEl.querySelector(`.msg.user.pending[data-cid="${it.cid}"]`)));
     }
-  }
-  if (Number.isFinite(minId) && (!firstId || minId > firstId)) firstId = minId;
-  older.hidden = olderT.hidden = !firstId || firstId <= 1;
-}
-export function finishReplay() {
-  trimLiveDom();
-  if (pinned || nearBottom()) toBottom();
-}
-export function addEvent(ev, replaying = false) {
-  const stick = pinned || nearBottom() || ev.type === 'user';
-  if (ev.id && firstId === null) { firstId = ev.id; older.hidden = olderT.hidden = firstId <= 1; }
-  if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) removePending(ev.cid);
-  if (ev.type === 'assistant' && !ev.command) clearLive();
-  const firstPending = ev.type === 'assistant' && !ev.re_pin && ev.re && !inTraj(ev) && pending.size > 0 &&
-    main.lastUser === ev.re
-    ? thread.querySelector(':scope > .msg.user.pending') : null;
-  if (firstPending) main.before = firstPending;
-  try { route(ev); } finally { if (firstPending) main.before = null; }
-  const liveHoisted = live && live.parentNode === thread && liveRe && (main.hoistTarget(liveRe) || (pending.size > 0 &&
-    main.lastUser === liveRe));
-  if (live && !liveHoisted) live.parentNode.append(live);
-  hello();
-  if (stick) {
-    if (!replaying) trimLiveDom(false);
-    toBottom();
   } else {
-    if (!replaying && (thread.childElementCount > HARD_MAX_DOM || traj.childElementCount > HARD_MAX_DOM)) trimLiveDom(
-      true);
-    if (!replaying && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(
-      ev.event) && inTraj(ev) === (S.lane === 't')) {
-      missed++;
-      jumpState();
-    }
+    C.awayT = setTimeout(() => {
+      if (S.connected) return;
+      const msg = S.offlineSince ? `Offline since ${fmtTime(S.offlineSince)}` : 'Reconnects on its own';
+      $('away-since').textContent = msg;
+      awayEl.hidden = false;
+    }, 4000);
   }
-  if (!replaying) say(spoken(ev));
+  $('retry').onclick = () => ((awayEl.hidden = true), (connEl.hidden = false), reconnectFn?.());
 }
-function spoken(ev) {
-  if (ev.type === 'assistant') return `${brand()} replied`;
-  if (ev.type === 'approval') return `${whoName(ev.who)} wants to ${ev.target || ev.action}`;
-  if (ev.type === 'approval_done') return approvals.get(ev.aid)?.querySelector('.foot .left')?.textContent || '';
-  if (ev.type === 'worker' && ev.event === 'asking') return `${ev.name} asks: ${oneSentence(ev.text || '')}`;
-  if (ev.type === 'worker' && ev.event === 'done') return `${ev.name} finished`;
-  if (ev.type === 'worker' && ev.event === 'failed') return `${ev.name} failed`;
-  return '';
+
+export function handleChatSse(ev) {
+  if (ev.type === 'reset') return ((C.replay = true), resetChat());
+  if (ev.type === 'delta') return ((C.delta = ev), !C.deltaT && (C.deltaT = setTimeout(flushDelta, 60)));
+  if (ev.type === 'state') {
+    C.replay = false;
+    S.session = ev;
+    if (ev.cwd) S.cwd = ev.cwd;
+    workEl.hidden = !S.session.busy || !!C.stream;
+    mainComp.sync();
+    return hooks.status();
+  }
+  appendEvent(ev, { save: !C.replay });
 }
-function hello() {
-  const empty = (t) => {
-    for (let c = t.firstElementChild; c; c = c.nextElementSibling) if (!c.matches(
-      '.older, .note.day, .traj-empty, [hidden]')) return false;
-    return true;
+
+export function bootChat() {
+  const cached = keep.get('chat');
+  const fresh = cached && Date.now() - cached.t < 4 * 3600 * 1000 && cached.events?.length;
+  if (fresh) (cached.events.forEach((ev) => appendEvent(ev, { save: false })),
+    (C.cached = cached.events.slice(-300)), toEnd());
+  else connEl.hidden = false;
+  return api('api/history?limit=200').then((d) => {
+    connEl.hidden = true;
+    Object.assign(S, {
+      ...(d.name && { name: d.name }), ...(d.harnesses && { harnesses: d.harnesses }),
+      ...(Array.isArray(d.commands) && { commands: d.commands }),
+      ...(Array.isArray(d.workers) && { workers: d.workers }),
+      ...(d.state && { session: d.state, ...(d.state.cwd && { cwd: d.state.cwd }) }),
+      ...(d.threads?.list && { threads: d.threads.list, threadsArchived: d.threads.archived || 0 }),
+    });
+    if (!fresh || Number(d.last || 0) < C.lastId || Number(d.last || 0) - C.lastId > 300) {
+      resetChat();
+      const evs = d.events || [];
+      olderBtn.hidden = olderTBtn.hidden = !(C.hasMore = evs.length >= 200);
+      evs.forEach((ev) => appendEvent(ev));
+      if (!evs.length) helloEl.hidden = false;
+      toEnd();
+    }
+    workEl.hidden = !S.session.busy || !!C.stream;
+    mainComp.sync();
+    return d;
+  }).catch(() => ((connEl.hidden = true), null));
+}
+
+export const getLastId = () => C.lastId;
+export const resizeInput = () => mainComp.resize();
+export const dismissSlash = () => (slashMenu.hidden ? false : ((slashMenu.hidden = true), true));
+
+// Agents, Side threads, full-screen conversation subpages, and Info/Promote/Send sheets.
+const BASE = { worker: 'api/workers', thread: 'api/threads', session: 'api/sessions' };
+const ACT = new Set(['running', 'working', 'starting', 'asking']);
+const LBL = {
+  asking: 'Needs you', running: 'Running', working: 'Running', starting: 'Starting', failed: 'Failed',
+  stopped: 'Stopped', interrupted: 'Interrupted', done: 'Done', idle: 'Idle',
+  released: 'In terminal', laptop: 'In terminal',
+};
+const stLbl = (s) => LBL[s] || s || 'Idle';
+const nameOf = (it) => {
+  const n = it.name || it.title || '';
+  return n && !/^(vibe|dsh|\d+)$/i.test(n) ? n : (it.project || it.cwd?.split('/').pop() || it.id || `PID ${it.pid}`);
+};
+function norm(x, kind) {
+  const isS = kind === 'session';
+  const state = isS
+    ? (x.question || x.ask || x.status === 'waiting' ? 'ask' : x.status === 'busy' || x.busy ? 'work' : 'idle')
+    : (x.state === 'asking' ? 'ask' : ACT.has(x.state) ? 'work' : 'done');
+  const line = isS ? (x.line || (state === 'idle' ? 'Idle in terminal' : 'Working'))
+    : state === 'ask' ? (x.question || x.line || '')
+      : state === 'work' ? (x.doing?.summary || x.doing?.text || x.line || 'Working')
+        : (x.summary || x.line || stLbl(x.state));
+  return {
+    kind, id: isS ? x.pid : x.id, name: nameOf(x), project: x.project || '', state,
+    since: isS ? (x.since || x.active || 0) : (x.updated || x.started || 0), line,
+    bad: !isS && x.state === 'failed', end: isS ? '' : x.state, archived: !!x.archived, quiet: !isS && !!x.quiet,
   };
-  const isEmpty = empty(thread);
-  const connecting = $('connecting');
-  const showConnecting = S.lane === 'c' && isEmpty && !S.online && !S.awaySince;
-  if (connecting) connecting.hidden = !showConnecting;
-  $('hello').hidden = S.lane !== 'c' || !isEmpty || showConnecting;
-  $('traj-empty').hidden = !empty(traj);
+}
+export function recentAgents(limit = 4) {
+  const list = [
+    ...S.workers.filter((w) => w.state !== 'released').map((w) => norm(w, 'worker')),
+    ...S.sessions.map((s) => norm(s, 'session')),
+  ].filter((x) => !x.archived);
+  const r = { ask: 0, work: 1 };
+  return list.sort((a, b) => (r[a.state] ?? 2) - (r[b.state] ?? 2) || b.since - a.since).slice(0, limit);
+}
+export function tile(x, mini = false) {
+  const live = x.state !== 'done';
+  const ic = x.icon || { work: ICON.spark, ask: ICON.ask, idle: ICON.time }[x.state]
+    || (x.bad ? ICON.alert : { stopped: ICON.end, interrupted: ICON.interrupted }[x.end] || ICON.check);
+  return h(`span.tile${live ? '.sh' : ''}.${x.state}${x.bad ? '.bad' : ''}${mini ? '.mini' : ''}`, {
+    style: live ? { '--me': wearShape(x.name || x.id) } : undefined,
+  }, svg(ic, mini ? 16 : 20));
 }
 
-S.lane = 'c';
-export function showLane(lane, goto = null) {
-  const targetTab = lane === 't' ? 'trajectory' : lane === 'k' ? 'tasks' : 'chat';
-  if (S.tab !== targetTab) { S.lane = lane; hooks.goTab?.(targetTab); }
-  else { S.lane = lane; document.body.dataset.lane = lane; }
-  if (live) live.hidden = live.parentNode !== (lane === 't' ? traj : thread);
-  syncWorking();
-  hello();
-  if (goto) {
-    requestAnimationFrame(() => {
-      const sc = lane === 't' ? trajLog : log;
-      if (flash(lane === 't' ? traj : thread, goto)) {
-        if (lane === 't') pinnedT = nearBottom(sc); else pinned = nearBottom(sc);
-      }
-      jumpState();
-      hooks.lift?.();
-    });
-  } else if (lane === 't' && pinnedT) {
-    requestAnimationFrame(() => { trajLog.scrollTop = trajLog.scrollHeight; jumpState(); hooks.lift?.(); });
-  } else { jumpState(); hooks.lift?.(); }
+const A = { showAll: false, sub: null, pollT: 0, backoff: 4000, seenT: 0 };
+export const pageOpen = () => !!A.sub;
+export const activePage = () => A.sub;
+const mkArch = (stateKey, title, url, key, fields, rowFn, onExit) => createArchiveView({
+  stateKey, title, placeholder: `Filter ${title.toLowerCase()}...`,
+  async fetchItems() {
+    return ((await api(url))[key] || []).filter((x) => x.archived).map((x) => ({
+      ...x, _search: fields.map((f) => x[f] || '').join(' ').toLowerCase(),
+    }));
+  },
+  renderItems: (body, list) => setKids(body, list.length
+    ? h('div.grp.done', ...list.map(rowFn)) : emptyCard(ICON.arch, `No ${title.toLowerCase()}`)),
+  onExit,
+});
+const archAgents = mkArch('arch', 'Archived agents', 'api/workers', 'workers',
+  ['name', 'project', 'task', 'summary'], (w) => agentRow(norm(w, 'worker'), true), () => renderAgents());
+const archThreads = mkArch('tarchive', 'Archived threads', 'api/threads', 'threads',
+  ['name', 'preview', 'last'], (t) => threadRow(t), () => renderThreads());
+export const openThreadsArch = () => (archThreads.open(), renderThreads());
+export const agentsPop = () => archAgents.pop() || archThreads.pop();
+
+function agentRow(x, isArch = false) {
+  const open = () => (x.kind === 'session' ? openSession(x.id) : openWorker(x.id));
+  const sub = x.project && x.project !== x.name
+    ? [h('span.proj', x.project), x.line && ' - ', h('span.line', x.line || '')] : [h('span.line', x.line || '')];
+  const row = button(`agent sl ${x.state}${x.bad ? ' bad' : ''}`, { onClick: open }, tile(x),
+    h('span.tx', h('span.top', h('b', x.name), x.quiet && h('span.tag', 'Quiet'),
+      h('time.rel', { dataset: { ts: x.since, fmt: x.state === 'done' ? 'when' : 'rel' } },
+        x.state === 'done' ? when(x.since) : relTime(x.since))), h('span.sub', ...sub)));
+  if (x.state === 'done' || x.state === 'idle') {
+    const path = `${BASE[x.kind]}/${enc(x.id)}/archive`;
+    bindLongPress(row, () => sheetMenu(x.name, [
+      { label: 'Open', icon: ICON.open, onClick: open },
+      {
+        label: isArch ? 'Unarchive' : 'Archive', icon: ICON.arch,
+        async onClick() {
+          await post(path, { archived: !isArch }).catch(() => {});
+          snack(`${isArch ? 'Unarchived' : 'Archived'} ${x.name}`, {
+            action: 'Undo',
+            onAction: () => post(path, { archived: isArch })
+              .then(() => (isArch ? archAgents.refresh() : renderAgents())),
+          });
+          if (isArch) archAgents.refresh();
+        },
+      },
+    ]));
+  }
+  return row;
 }
 
-let firstId = null, loadingOlder = false;
-export function resetChat() {
-  clearLive();
-  asks.clear(); approvals.clear(); openApprovals.clear(); outcomes.clear(); said.clear(); quotable.clear();
-  for (const box of [thread, traj]) {
-    let cur = box.firstElementChild;
-    while (cur) {
-      const next = cur.nextElementSibling;
-      const keep = cur === older || cur === olderT || cur.classList.contains('traj-empty') || cur.classList.contains(
-        'pending');
-      if (!keep) { unobserveClips(cur); cur.remove(); }
-      cur = next;
-    }
+export function renderAgents() {
+  if (archAgents.isOpen()) return setKids(agEl, archAgents.root);
+  const live = [
+    ...S.workers.filter((w) => ACT.has(w.state)).map((w) => norm(w, 'worker')),
+    ...S.sessions.map((s) => norm(s, 'session')),
+  ].filter((x) => !x.archived);
+  const by = (st) => live.filter((x) => x.state === st).sort((a, b) => b.since - a.since);
+  const done = S.workers.filter((w) => !ACT.has(w.state) && !w.archived && w.state !== 'released')
+    .sort((a, b) => (b.updated || 0) - (a.updated || 0)).map((w) => norm(w, 'worker'));
+  const parts = [];
+  const sec = (title, cls, items) => items.length && parts.push(
+    h(`h2.shd.tg${cls === 'ask' ? '.ask' : cls === 'work' ? '.run' : ''}`, title),
+    h(`div.grp${cls === 'ask' ? '.needs' : cls === 'done' ? '.done' : ''}`, ...items.map((x) => agentRow(x))),
+  );
+  [['Needs you', 'ask'], ['Working', 'work'], ['Idle', 'idle']].forEach(([t, k]) => sec(t, k, by(k)));
+  const shown = A.showAll ? done : done.slice(0, 15);
+  sec('Finished', 'done', shown);
+  if (done.length > shown.length) {
+    parts.push(button('older sl', { onClick: () => ((A.showAll = true), renderAgents()) }, `Show all ${done.length}`));
   }
-  main.reset(); trail.reset();
-  if (pending.size) thread.append(...pending.values());
-  firstId = null; missed = 0;
-  older.hidden = olderT.hidden = true;
-  jumpState(); hello();
-}
-export function loadHistory(r) {
-  restoreOutbox(r.events);
-  batching = true;
-  try {
-    r.events.forEach((ev) => {
-      if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) removePending(ev.cid);
-      route(ev);
-    });
-  } finally { batching = false; }
-  if (pending.size) thread.append(...pending.values());
-  firstId = r.events[0]?.id ?? null;
-  older.hidden = olderT.hidden = !firstId || firstId <= 1;
-  hello();
-  toBottom();
-}
-async function loadOlder(limit = 200) {
-  if (loadingOlder || !firstId) return;
-  loadingOlder = true;
-  older.disabled = olderT.disabled = true;
-  try {
-    const r = await getJSON(`api/history?before=${firstId}&limit=${limit}`);
-    if (!r || !Array.isArray(r.events)) return;
-    if (!r.events.length) { older.hidden = olderT.hidden = true; return; }
-    const height = log.scrollHeight, heightT = trajLog.scrollHeight;
-    const anchor = older.nextSibling;
-    const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
-    const frag = document.createDocumentFragment(), fragT = document.createDocumentFragment();
-    const page = new Renderer(frag, null, { asks, global: true });
-    const pageT = new Renderer(fragT, null, { lane: 't', asks, global: true });
-    batching = true;
-    try { r.events.forEach((ev) => route(ev, page, pageT)); } finally { batching = false; }
-    thread.insertBefore(frag, anchor);
-    traj.insertBefore(fragT, anchorT);
-    for (const a of [anchor, anchorT]) if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(
-      -1).t)) a.remove();
-    firstId = r.events[0].id;
-    older.hidden = olderT.hidden = firstId <= 1;
-    log.scrollTop += log.scrollHeight - height;
-    trajLog.scrollTop += trajLog.scrollHeight - heightT;
-  } finally {
-    loadingOlder = false;
-    older.disabled = olderT.disabled = false;
+  const archN = S.workers.filter((w) => w.archived).length + S.sessions.filter((s) => s.archived).length;
+  if (archN) {
+    parts.push(archRow(`${archN} archived agent${archN === 1 ? '' : 's'}`, () => (archAgents.open(), renderAgents())));
   }
-}
-older.addEventListener('click', () => loadOlder());
-olderT.addEventListener('click', () => loadOlder());
-export async function goToEvent(lane, id) {
-  while (firstId > id) {
-    const was = firstId;
-    await loadOlder(Math.min(firstId - id + 20, 1000));
-    if (firstId === was) break;
-  }
-  showLane(lane, id);
+  setKids(agEl, ...(parts.length ? parts : [emptyCard(ICON.bot, 'No shikigami or sessions yet')]));
 }
 
-// ---------- composer ----------
-const inputSize = { base: 0, h: 0, len: 0 };
-export function autosize() {
-  autosizeField(input, inputSize, 168, () => {
-    if (pinned) log.scrollTop = log.scrollHeight;
-    if (!jump.hidden) positionJump();
-  });
-}
-const DRAFT = 'seimei.draft';
-let draftTimer = 0;
-function saveDraft(now = false) {
-  const flush = () => {
-    draftTimer = 0;
-    try { if (input.value) localStorage.setItem(DRAFT, input.value); else localStorage.removeItem(DRAFT); } catch {}
+function threadRow(t) {
+  const [work, unread] = [ACT.has(t.state), Number(t.unread || t.attn || 0)];
+  const x = {
+    kind: 'thread', id: t.id, name: t.name || 'Side thread', state: work ? 'work' : 'idle',
+    since: t.updated || t.started || 0, line: t.last || t.preview || (work ? 'Working' : ''), icon: ICON.thread,
   };
-  if (now) { if (draftTimer) clearTimeout(draftTimer); flush(); }
-  else if (!draftTimer) draftTimer = setTimeout(flush, 300);
+  return button(`agent sl ${x.state}`, { onClick: () => openThread(t.id) }, tile(x),
+    h('span.tx', h('span.top', h('b', x.name),
+      h('time.rel', { dataset: { ts: x.since, fmt: 'rel' } }, relTime(x.since)),
+      unread > 0 && h('i.nbadge', unread > 99 ? '99+' : String(unread))), h('span.sub', h('span.line', x.line))));
 }
-try { input.value = localStorage.getItem(DRAFT) || ''; } catch {}
 
-$('composer').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const text = input.value.trim();
-  const sending = attachments.splice(0);
-  if (!text && !sending.length) return;
-  if (!S.online && sending.length) { attachments.push(...sending); snack("You're offline. Draft saved."); return; }
-  sentDictated(text);
-  closeSlashMenu();
-  slashDismissed = null;
-  input.value = '';
-  autosize();
-  renderAttachments();
-  for (const a of sending) if (a.kind === 'file' && a.url) URL.revokeObjectURL(a.url);
-  saveDraft(true);
-  const reply = replyTo;
-  quoteOff();
-  if (!S.online) queueOffline(text, reply); else deliver(text, sending, reply);
-});
+export function renderThreads() {
+  if (archThreads.isOpen()) return setKids(thrEl, archThreads.root);
+  const live = S.threads.filter((t) => !t.archived);
+  const [work, idle] = [live.filter((t) => ACT.has(t.state)), live.filter((t) => !ACT.has(t.state))];
+  const parts = [];
+  if (work.length) parts.push(h('h2.shd.tg.run', 'Working'), h('div.grp', ...work.map(threadRow)));
+  if (idle.length) parts.push(h('h2.shd.tg', 'Idle'), h('div.grp', ...idle.map(threadRow)));
+  if (!live.length) parts.push(emptyCard(ICON.thread, 'No side threads', 'Explore a question without crowding chat.'));
+  if (S.threadsArchived) parts.push(archRow(`${S.threadsArchived} archived`, openThreadsArch));
+  setKids(thrEl, ...parts);
+}
 
-let replyTo = null;
-function replyIn(id) {
-  replyTo = { id, ...(quotable.get(id) || { text: said.get(id) || '', lane: 't' }) };
-  $('quote-text').textContent = `Replying to: ${replyTo.text.replace(/\s+/g, ' ').trim()}`;
-  $('quote').hidden = false;
-  showLane('c');
-  input.focus();
+export function closeActiveSubpage(fromHist = false) {
+  if (!A.sub) return;
+  clearTimeout(A.pollT);
+  clearTimeout(A.seenT);
+  A.sub = null;
+  spage.hidden = true;
+  spage.replaceChildren();
+  setPresence(S.tab);
+  hooks.drawer();
+  if (!fromHist && history.state?.spage) history.back();
+  else if (/^#(thread=|worker\/|session\/)/.test(location.hash)) history.replaceState(null, '', `#${S.tab}`);
 }
-function quoteOff() { replyTo = null; $('quote').hidden = true; }
-$('quote-x').addEventListener('click', quoteOff);
+export const subpagePop = () => (!A.sub || history.state?.spage ? false : (closeActiveSubpage(true), true));
+export const openDraftThread = (quoteId = null) => mountSub({ kind: 'draft', id: 'new', quoteId });
+export const openWorker = (id, opts = {}) => mountSub({ kind: 'worker', id, ...opts });
+export const openSession = (pid, opts = {}) => mountSub({ kind: 'session', id: String(pid), ...opts });
+export const openThread = (id, opts = {}) => mountSub({ kind: 'thread', id, ...opts });
 
-const pending = new Map(), outbox = new Map();
-const OUTBOX_KEY = 'seimei.outbox';
-let outboxRestored = false, flushingOutbox = false;
-function saveOutbox() {
-  try {
-    const items = [];
-    for (const item of outbox.values()) if ((item.queued || item.failed) && !item.sending.length) items.push({ cid:
-      item.cid, text: item.text, reply: item.reply });
-    if (items.length) localStorage.setItem(OUTBOX_KEY, JSON.stringify(items)); else localStorage.removeItem(OUTBOX_KEY);
-  } catch {}
-}
-function removePending(cid) {
-  const p = pending.get(cid);
-  if (p) {
-    for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
-    p.remove();
-    pending.delete(cid);
-  }
-  if (outbox.delete(cid)) saveOutbox();
-}
-function pendingBubble(cid, text, sending, reply) {
-  const node = h('div', { class: 'msg user pending', dataset: { cid } });
-  if (reply) node.append(anchor(reply.text, reply.id, reply.lane || 't'));
-  const imgs = sending.filter((a) => a.kind === 'image');
-  if (imgs.length) node.append(h('div', { class: `pics n${Math.min(imgs.length, 3)}${text ? '' : ' only'}` },
-    ...imgs.map((a) => h('img', { class: 'pic', src: a.url }))));
-  const docs = sending.filter((a) => a.kind === 'file');
-  if (docs.length) node.append(h('div', { class: 'files' }, ...docs.map((a) => h('div', { class: 'fchip' }, a.name))));
-  if (text) node.append(document.createTextNode(text));
-  return node;
-}
-function attachPendingActions(item, label, showRetry) {
-  item.node.querySelector('.failed-acts')?.remove();
-  const row = h('div', { class: 'failed-acts' }, h('span', null, label));
-  const edit = h('button', { class: 'retry sl', type: 'button' }, 'Edit');
-  const del = h('button', { class: 'retry sl', type: 'button' }, 'Delete');
-  if (showRetry) {
-    const again = h('button', { class: 'retry sl', type: 'button' }, 'Retry');
-    again.addEventListener('click', () => {
-      const { cid, text, sending, reply } = item;
-      removePending(cid);
-      deliver(text, sending.filter((a) => a.kind !== 'file' || a.id), reply, cid);
-    });
-    row.append(again);
-  }
-  row.append(edit, del);
-  edit.addEventListener('click', () => {
-    const { cid, text, reply } = item;
-    removePending(cid);
-    if (text) { input.value = input.value ? `${text}\n${input.value}` : text; autosize(); updateComposer(); saveDraft(
-      true); }
-    if (reply) replyIn(reply.id); else input.focus();
-    hello();
+async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent = 0 }) {
+  clearTimeout(A.pollT);
+  clearTimeout(A.seenT);
+  const [approvals, url, isDraft, st] = [new Map(), BASE[kind] ? `${BASE[kind]}/${enc(id)}` : '',
+    kind === 'draft', { meta: {}, lastEv: 0, run: null, next: 0 }];
+  const [titleEl, subEl, actBtn] = [
+    h('h1.trunc', isDraft ? 'New side thread' : 'Loading...'), h('span.sub.trunc'),
+    button('btn tonal sm sl', { hidden: true }),
+  ];
+  const infoBtn = ibtn('', ICON.info, 'Details', () => openInfoSheet(kind, id, st.meta, (u) => {
+    Object.assign(st.meta, u);
+    syncHead();
+  }), { hidden: isDraft });
+  const [banner, tl, qWrap, attBar, fileIn] = [
+    h('div.sbanner.row.between', { hidden: true }), h('div.stl'), h('div', { hidden: true }),
+    h('div.attachments', { hidden: true }), h('input', { type: 'file', multiple: true, hidden: true }),
+  ];
+  const inp = h('textarea', {
+    rows: 1, placeholder: isDraft ? 'Ask a side question...' : 'Send a message...', autocomplete: 'off',
   });
-  del.addEventListener('click', () => { removePending(item.cid); hello(); });
-  item.node.append(row);
-}
-function queueOffline(text, reply = null, existingCid = null, scroll = true) {
-  const cid = existingCid || Math.random().toString(36).slice(2, 12);
-  if (pending.has(cid)) return;
-  const node = pendingBubble(cid, text, [], reply);
-  node.classList.add('queued');
-  const item = { cid, text, sending: [], reply, node, queued: true, failed: false, inflight: false };
-  pending.set(cid, node);
-  outbox.set(cid, item);
-  attachPendingActions(item, 'Queued. Sends when online.', false);
-  saveOutbox();
-  if (scroll) {
-    if (S.lane !== 'c') showLane('c');
-    thread.append(node);
-    if (live?.parentNode === thread && !liveRe) thread.append(live);
-    hello();
-    toBottom();
-  }
-}
-function restoreOutbox(events = []) {
-  if (outboxRestored) return;
-  outboxRestored = true;
-  let saved;
-  try { saved = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch { saved = []; }
-  if (!Array.isArray(saved) || !saved.length) return;
-  const echoed = new Set(events.filter((e) => e.type === 'user' && e.cid).map((e) => e.cid));
-  for (const s of saved) if (s?.cid && s?.text && !echoed.has(s.cid)) queueOffline(s.text, s.reply || null, s.cid,
-    false);
-  saveOutbox();
-}
-async function flushPending() {
-  if (flushingOutbox || !S.online) return;
-  flushingOutbox = true;
-  try {
-    const todo = [...outbox.values()].filter((it) => !it.inflight && (it.queued || it.failed));
-    for (const it of todo) {
-      if (!S.online) break;
-      if (!outbox.has(it.cid)) continue;
-      const ready = it.sending.filter((a) => a.kind !== 'file' || a.id);
-      if (it.sending.some((a) => a.kind === 'file' && !a.id)) continue;
-      removePending(it.cid);
-      await deliver(it.text, ready, it.reply, it.cid);
-    }
-  } finally { flushingOutbox = false; }
-}
-hooks.flushPending = flushPending;
-async function deliver(text, sending, reply = null, retryCid = null) {
-  const cid = retryCid || Math.random().toString(36).slice(2, 12);
-  const node = pendingBubble(cid, text, sending, reply);
-  const item = { cid, text, sending, reply, node, queued: false, failed: false, inflight: true };
-  pending.set(cid, node);
-  outbox.set(cid, item);
-  if (S.lane !== 'c') showLane('c');
-  thread.append(node);
-  if (live?.parentNode === thread && !liveRe) thread.append(live);
-  hello();
-  toBottom();
-  try {
-    await Promise.all(sending.map((a) => a.upload).filter(Boolean));
-    if (sending.some((a) => a.kind === 'file' && !a.id)) throw new Error('upload');
-    await post('api/send', { text, cid, reply: reply?.id, images: sending.filter((a) => a.kind === 'image').map((a) => (
-      { data: a.data })), files: sending.filter((a) => a.kind === 'file').map((a) => a.id) });
-    item.inflight = false;
-  } catch {
-    item.inflight = false;
-    if (!pending.has(cid)) return;
-    item.failed = true;
-    node.classList.add('failed');
-    attachPendingActions(item, 'Failed to send.', true);
-    saveOutbox();
-  }
-}
+  const sendB = button('fab sl', { type: 'submit', 'aria-label': 'Send', disabled: true }, svg(ICON.send, 20));
+  const stopB = button('fab tonal sl morph', {
+    'aria-label': 'Stop', hidden: true, onClick: postSnack(`${url}/stop`, 'Stopped'),
+  }, h('span.square'));
+  const form = h('form.composer', attBar, h('div.composer-inner',
+    h('div.field', button('icon-btn sl', { 'aria-label': 'Attach', onClick: () => fileIn.click() },
+      svg(ICON.attach, 20)), inp), fileIn, sendB, stopB));
 
-// ---------- slash commands ----------
-const slashMenu = $('slash-menu');
-let slashCommands = [], slashItems = [], slashActive = 0, slashDismissed = null;
-export function setCommands(list) {
-  slashCommands = Array.isArray(list) ? list.filter((c) => c && typeof c.name === 'string' && c.name.trim()) : [];
-  updateSlashMenu();
-}
-function closeSlashMenu() {
-  if (!slashMenu) return;
-  slashMenu.hidden = true;
-  slashMenu.replaceChildren();
-  slashItems = [];
-  slashActive = 0;
-}
-function renderSlashMenu() {
-  if (!slashMenu) return;
-  if (!slashItems.length) return closeSlashMenu();
-  slashMenu.replaceChildren();
-  slashItems.forEach((cmd, idx) => {
-    const row = h('button', { class: `slash-item sl${idx === slashActive ? ' on' : ''}`, type: 'button', role: 'option',
-      'aria-selected': idx === slashActive ? 'true' : 'false' },
-      h('span', { class: 'slash-head' }, h('span', { class: 'slash-name' }, `/${cmd.name}`), cmd.args ? h('span', {
-        class: 'slash-args' }, cmd.args) : null),
-      cmd.summary ? h('span', { class: 'slash-summary' }, cmd.summary) : null);
-    row.addEventListener('mousedown', (e) => e.preventDefault());
-    row.addEventListener('mouseenter', () => {
-      if (slashActive === idx) return;
-      slashActive = idx;
-      for (let i = 0; i < slashMenu.children.length; i++) {
-        slashMenu.children[i].classList.toggle('on', i === slashActive);
-        slashMenu.children[i].setAttribute('aria-selected', i === slashActive ? 'true' : 'false');
+  setKids(spage, h('header.sbar', ibtn('', ICON.back, 'Back', () => closeActiveSubpage()),
+    h('div.tx', titleEl, subEl), actBtn, infoBtn), banner, tl, h('div.bottom', qWrap, form));
+  spage.hidden = false;
+  if (!history.state?.spage) history.pushState({ spage: true }, '');
+  if (!isDraft) {
+    history.replaceState({ spage: true }, '', kind === 'thread' ? `#thread=${enc(id)}` : `#${kind}/${enc(id)}`);
+  }
+  A.sub = {
+    kind, id,
+    onWorkerEvent: (ev) => (kind === 'worker' || kind === 'thread') && push(ev),
+    onSessionNudge: () => kind === 'session' && poll(),
+  };
+  setPresence(kind);
+  hooks.drawer();
+
+  const comp = wireComposer({
+    form, input: inp, fileInput: fileIn, attBar, sendBtn: sendB, stopBtn: stopB,
+    isBusy: () => !isDraft && (ACT.has(st.meta.state) || !!st.meta.busy),
+    async onSubmit({ text, files }) {
+      const [cid, fids] = [`s_${Date.now().toString(36)}`, files.map((f) => f.id)];
+      if (isDraft) {
+        return post('api/threads', { text, files: fids, ...(quoteId && { quote: quoteId }), cid })
+          .then((r) => r.thread?.id && openThread(r.thread.id))
+          .catch((e) => snack(e.message || 'Could not start thread'));
       }
-    });
-    row.addEventListener('click', () => pickSlashCommand(cmd, true));
-    slashMenu.append(row);
+      tl.append(h('article.msg.user.pending', { dataset: { cid } }, text));
+      tl.scrollTop = tl.scrollHeight;
+      await post(`${url}/send`, { text, files: fids, cid }).catch((e) => snack(e.message || 'Send failed'));
+    },
   });
-  slashMenu.hidden = false;
-  slashMenu.children[slashActive]?.scrollIntoView?.({ block: 'nearest' });
-}
-function updateSlashMenu() {
-  if (!slashMenu || !slashCommands.length) return closeSlashMenu();
-  const val = input.value;
-  if (slashDismissed != null && val !== slashDismissed) slashDismissed = null;
-  if (slashDismissed != null || !/^\/[^\s]*$/.test(val)) return closeSlashMenu();
-  const prefix = val.slice(1).toLowerCase();
-  const prevName = slashItems[slashActive]?.name;
-  slashItems = slashCommands.filter((c) => c.name.toLowerCase().startsWith(prefix));
-  if (!slashItems.length) return closeSlashMenu();
-  const kept = prevName ? slashItems.findIndex((c) => c.name === prevName) : -1;
-  slashActive = kept >= 0 ? kept : 0;
-  renderSlashMenu();
-}
-function pickSlashCommand(cmd, runIfNoArgs) {
-  closeSlashMenu();
-  slashDismissed = null;
-  if (!cmd.args && runIfNoArgs) {
-    input.value = `/${cmd.name}`;
-    autosize(); updateComposer(); saveDraft(true);
-    $('composer').requestSubmit();
-    return;
-  }
-  input.value = `/${cmd.name}${cmd.args ? ' ' : ''}`;
-  autosize(); updateComposer(); saveDraft();
-  input.focus();
-  input.setSelectionRange?.(input.value.length, input.value.length);
-}
-input.addEventListener('input', () => { autosize(); updateComposer(); saveDraft(); updateSlashMenu(); });
-input.addEventListener('blur', () => { closeSlashMenu(); });
-input.addEventListener('keydown', (e) => {
-  if (slashMenu && !slashMenu.hidden && slashItems.length && !e.isComposing) {
-    if (e.key === 'ArrowDown') { e.preventDefault(); slashActive = (slashActive + 1) % slashItems.length;
-      renderSlashMenu(); return; }
-    if (e.key === 'ArrowUp') { e.preventDefault(); slashActive = (slashActive - 1 +
-      slashItems.length) % slashItems.length; renderSlashMenu(); return; }
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); slashDismissed = input.value; closeSlashMenu();
-      return; }
-    if (e.key === 'Tab') { e.preventDefault(); pickSlashCommand(slashItems[slashActive], false); return; }
-    if (e.key === 'Enter' && !e.shiftKey) {
-      const active = slashItems[slashActive];
-      const exact = input.value.toLowerCase() === `/${active.name.toLowerCase()}`;
-      if (!exact || (active.args || '').startsWith('<')) { e.preventDefault(); pickSlashCommand(active, true); return; }
-      closeSlashMenu();
-      e.preventDefault();
-      $('composer').requestSubmit();
-      return;
+
+  function push(ev) {
+    if (ev.id && ev.id <= st.lastEv) return;
+    if (ev.id) st.lastEv = ev.id;
+    const stick = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 96;
+    if (ev.type === 'approval_done') return approvals.get(ev.aid)?.settle(ev);
+    if (ev.type === 'user') rmPending(tl, ev.cid);
+    if (ACT_EVS.has(ev.type)) feedRun(st, 'run', tl, false, ev);
+    else {
+      st.run = null;
+      const n = renderEvent(ev, { approvals });
+      if (n) tl.append(n);
+    }
+    if (stick) tl.scrollTop = tl.scrollHeight;
+    if (kind === 'thread' && st.lastEv) {
+      clearTimeout(A.seenT);
+      A.seenT = setTimeout(() => post(`${url}/seen`, { last: st.lastEv }).catch(() => {}), 800);
     }
   }
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && finePointer) { e.preventDefault(); $(
-    'composer').requestSubmit(); }
-});
-stopBtn.addEventListener('click', async () => {
-  if (stopping || !S.session.busy) return;
-  stopping = true;
-  updateComposer();
-  stopTimer = setTimeout(() => { if (!stopping) return; clearStopping(); updateComposer(); }, 3000);
-  try { await post('api/interrupt', {}); }
-  catch {
-    if (!stopping) return;
-    clearStopping(); updateComposer();
-    snack("Couldn't stop right now");
-  }
-});
 
-// ---------- images ----------
-const MAX_SIDE = 1568, attachments = [];
-const toBase64 = (blob) => new Promise((resolve, reject) => {
-  const r = new FileReader();
-  r.onload = () => resolve(String(r.result).split(',')[1]);
-  r.onerror = reject;
-  r.readAsDataURL(blob);
-});
-const MAX_MODEL_BYTES = 5 << 20;
-function isAnimatedGif(bytes) {
-  if (bytes.length < 14 || bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x38 || (
-    bytes[4] !== 0x37 && bytes[4] !== 0x39) || bytes[5] !== 0x61) return false;
-  const packed = bytes[10];
-  let i = 13 + ((packed & 0x80) ? 3 * (1 << ((packed & 0x07) + 1)) : 0);
-  let frames = 0;
-  while (i < bytes.length) {
-    const b = bytes[i];
-    if (b === 0x3b) return false;
-    if (b === 0x00) { i++; continue; }
-    if (b === 0x2c) {
-      if (++frames > 1) return true;
-      if (i + 10 > bytes.length) return false;
-      const lp = bytes[i + 9];
-      i += 10 + ((lp & 0x80) ? 3 * (1 << ((lp & 0x07) + 1)) : 0);
-      if (i >= bytes.length) return false;
-      i++;
-      while (i < bytes.length) { const len = bytes[i++]; if (len === 0) break; i += len; }
-    } else if (b === 0x21) {
-      if (i + 2 >= bytes.length) return false;
-      i += 2;
-      while (i < bytes.length) { const len = bytes[i++]; if (len === 0) break; i += len; }
-    } else return false;
+  function syncHead() {
+    const m = st.meta;
+    titleEl.textContent = nameOf(m);
+    subEl.textContent = [stLbl(m.state || (m.busy ? 'running' : 'idle')), m.project,
+      m.quiet && 'Quiet', relTime(m.active || m.updated || m.started)].filter(Boolean).join(', ');
+    const pct = m.context || Math.round((m.ctx || 0) * 100);
+    setKids(infoBtn, pct ? ring(pct, 24) : svg(ICON.info, 20));
+    const act = kind === 'worker' && m.state !== 'released' && m.state !== 'laptop'
+      ? ['Hand off', postSnack(`${url}/release`, 'Handed off')]
+      : kind === 'session' ? ['Take over', postSnack(`${url}/adopt`, 'Adoption requested')]
+        : kind === 'thread' ? [`Send to ${brand()}`, () => openSendSheet(id)] : null;
+    actBtn.hidden = !act;
+    if (act) Object.assign(actBtn, { textContent: act[0], onclick: act[1] });
+    const ban = m.archived ? ['Archived', 'Unarchive', async () => (
+      await post(`${url}/archive`, { archived: false }), (m.archived = false), syncHead()
+    )] : m.worker && kind === 'thread' ? ['Promoted to agent', 'Open', () => openWorker(m.worker)] : null;
+    banner.hidden = !ban;
+    if (ban) setKids(banner, h('span', ban[0]), btn('text sm', ban[1], ban[2]));
+    comp.sync();
   }
-  return false;
-}
-async function prepare(file) {
-  const bmp = await createImageBitmap(file);
-  const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
-  let blob = file;
-  const lossless = /^image\/(png|gif|webp)$/.test(file.type);
-  if (scale < 1 || !lossless || file.size > 3.5e6) {
-    const c = document.createElement('canvas');
-    c.width = Math.round(bmp.width * scale);
-    c.height = Math.round(bmp.height * scale);
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, c.width, c.height);
-    ctx.drawImage(bmp, 0, 0, c.width, c.height);
-    blob = await new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', 0.85));
-  }
-  bmp.close?.();
-  return { kind: 'image', data: await toBase64(blob), url: URL.createObjectURL(blob) };
-}
-const MAX_FILE = 50 << 20, PICTURE = /^image\/(jpeg|png|webp|gif)$/;
-const isGifFile = (f) => f.type === 'image/gif' || /\.gif$/i.test(f.name || '');
-function uploadFile(f) {
-  const isImg = f.type.startsWith('image/') || isGifFile(f);
-  const a = { kind: 'file', name: f.name || 'file', size: f.size, id: null, url: isImg ? URL.createObjectURL(f) :
-    null };
-  a.upload = fetch(`api/upload?name=${encodeURIComponent(a.name)}`, { method: 'POST', headers: { 'Content-Type':
-    'application/octet-stream' }, body: f }).then(async (r) => {
-    if (r.status === 401) toLogin();
-    const body = await r.json().catch(() => null);
-    if (!r.ok || !body?.id) throw new Error(body?.error || 'upload failed');
-    Object.assign(a, { id: body.id, kind: 'file', fkind: body.kind });
-  }).catch((e) => {
-    if (a.url) URL.revokeObjectURL(a.url);
-    attachments.splice(attachments.indexOf(a) >>> 0, attachments.includes(a) ? 1 : 0);
-    main.add({ type: 'system', level: 'error', text: `Couldn't upload ${a.name}: ${e.message}` });
-  }).finally(() => { a.upload = null; renderAttachments(); });
-  return a;
-}
-async function addFiles(list) {
-  for (const f of list) {
-    const pics = attachments.filter((a) => a.kind === 'image').length;
-    const files = attachments.length - pics;
+
+  async function poll() {
+    clearTimeout(A.pollT);
+    if (A.sub?.kind !== 'session' || A.sub.id !== id) return;
     try {
-      const gif = isGifFile(f);
-      if (gif && isAnimatedGif(new Uint8Array(await f.arrayBuffer()))) {
-        if (f.size <= MAX_MODEL_BYTES && pics < 6) attachments.push({ kind: 'image', data: await toBase64(f), url:
-          URL.createObjectURL(f) });
-        else if (f.size > MAX_FILE) main.add({ type: 'system', level: 'error', text:
-          `${f.name} is larger than 50 MB.` });
-        else if (files < 10) attachments.push(uploadFile(f));
-      } else if ((PICTURE.test(f.type) || gif) && pics < 6) attachments.push(await prepare(f));
-      else if (f.size > MAX_FILE) main.add({ type: 'system', level: 'error', text: `${f.name} is larger than 50 MB.` });
-      else if (files < 10) attachments.push(uploadFile(f));
-    } catch { main.add({ type: 'system', level: 'error', text: `Couldn't read ${f.name || 'that file'}` }); }
+      const d = await api(`${url}?from=${st.next}`);
+      A.backoff = 4000;
+      if (d.reset) (tl.replaceChildren(), Object.assign(st, { lastEv: 0, run: null }));
+      if (d.session) {
+        st.meta = d.session;
+        ls.set('seimei.seen', { ...ls.get('seimei.seen', {}), [st.meta.session_id || id]: st.meta.active || 0 });
+      }
+      if (typeof d.next === 'number') st.next = d.next;
+      (d.events || []).forEach(push);
+      qWrap.hidden = !d.ask;
+      if (d.ask) {
+        setKids(qWrap, h('div.wcard.asking', h('b', d.ask.question || 'Session is asking'),
+          h('div.row.wrap', ...(d.ask.options || []).map((o, i) => btn('tonal sm', o.label || String(o), () => post(
+            `${url}/answer`, { tool_id: d.ask.tool_id, option: i + 1 },
+          ).then(() => (qWrap.hidden = true)).catch(() => {}))))));
+      }
+      syncHead();
+      A.pollT = setTimeout(poll, st.meta.busy ? 2500 : 15000);
+    } catch { (A.pollT = setTimeout(poll, A.backoff), (A.backoff = Math.min(30000, A.backoff * 1.6))); }
   }
-  renderAttachments();
+  if (isDraft) return inp.focus();
+  if (kind === 'session') return poll();
+  try {
+    const d = await api(url);
+    st.meta = d.thread || d.worker || {};
+    (d.events || []).forEach(push);
+    syncHead();
+    tl.scrollTop = tl.scrollHeight;
+    const hit = targetEvent && tl.querySelector(`[data-id="${targetEvent}"]`);
+    if (hit) (hit.scrollIntoView({ behavior: 'smooth', block: 'center' }), flash(hit));
+    if (focus) inp.focus();
+  } catch { snack('Could not load conversation'); }
 }
-window.addEventListener('seimei:voice-note', (e) => { if (e.detail) addFiles([e.detail]); });
-function renderAttachments() {
-  const box = $('attachments');
-  box.replaceChildren();
-  attachments.forEach((a, i) => {
-    const hasImg = !!a.url;
-    const item = h('div', { class: `att${hasImg ? '' : ' file'}${a.upload ? ' busy' : ''}` });
-    if (hasImg) item.append(h('img', { src: a.url, alt: a.name || '' }));
-    else item.append(svg(fileIcon(a.fkind), 20), h('span', { class: 'fname' }, a.name));
-    const x = h('button', { class: 'remove sl', type: 'button', 'aria-label': 'Remove' }, svg(ICON.close, 14));
-    x.addEventListener('click', () => { if (a.url) URL.revokeObjectURL(a.url); attachments.splice(i, 1);
-      renderAttachments(); });
-    item.append(x);
-    box.append(item);
-  });
-  box.hidden = attachments.length === 0;
-  updateComposer();
-  if (pinned) log.scrollTop = log.scrollHeight;
-  if (!jump.hidden) positionJump();
-}
-$('attach').addEventListener('click', () => $('file').click());
-$('file').addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
-input.addEventListener('paste', (e) => {
-  const imgs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/') || isGifFile(f));
-  if (imgs.length) { e.preventDefault(); addFiles(imgs); }
-});
-$('composer').addEventListener('dragover', (e) => e.preventDefault());
-$('composer').addEventListener('drop', (e) => { e.preventDefault(); addFiles([...(e.dataTransfer?.files || [])]); });
 
-function onTap(e) {
-  if (press?.fired) return;
-  const goto = e.target.closest('[data-goto]');
-  if (goto) return showLane(goto.dataset.lane, +goto.dataset.goto);
-  const reply = e.target.closest('.reply-btn, .rbtn');
-  if (reply) return replyIn(+reply.dataset.reply);
-  const side = e.target.closest('[data-thread]');
-  if (side) return openThread(side.dataset.thread);
-  const offer = e.target.closest('[data-ask]');
-  if (offer) return askOnSide(+offer.dataset.ask);
-  if (e.target.matches('img.local-pic')) return;
-  if (e.target.matches('img.pic')) {
-    const n = e.target.dataset.name;
-    return view(e.target.src, n ? { full: `api/files/${n}`, save: `api/files/${n}?download=1` } : {});
+function openInfoSheet(kind, id, m, onUpdate) {
+  const [url, isW, isS] = [`${BASE[kind]}/${enc(id)}`, kind === 'worker', kind === 'session'];
+  const hs = harnessOf(kind === 'thread' ? (S.harnesses?.thread || S.harnesses?.default) : m.harness);
+  const tune = (p) => post(`${url}/tune`, p).then((r) => (onUpdate(r), snack('Updated')))
+    .catch((e) => snack(e.message || 'Update failed'));
+  const pick = (t, v, vs, k) => kvRow(t, v, () => sheetSeg({
+    title: t, values: vs, value: v, onPick: (x) => tune({ [k]: x }),
+  }));
+  const ctrls = [];
+  if (isW && m.state !== 'released' && m.state !== 'laptop') {
+    if (hs?.models?.length) ctrls.push(pick('Model', m.model || hs.default_model || 'default', hs.models, 'model'));
+    if (hs?.efforts?.length) {
+      ctrls.push(pick('Effort', m.effort || hs.default_effort || 'default', hs.efforts, 'effort'));
+    }
+    ctrls.push(
+      pick('Permissions', m.mode || 'default', ['plan', 'default', 'acceptEdits', 'bypassPermissions'], 'mode'),
+      h('div.mopt.row.between', h('span', 'Wakeups', h('small', 'Notify chat')),
+        m3Switch(!m.quiet, (on) => tune({ quiet: !on }), 'Wakeups')),
+    );
+  } else if (kind === 'thread' && !m.worker && hs?.models?.length) {
+    ctrls.push(pick('Model', m.model || hs.default_model || 'default', hs.models, 'model'));
   }
-  const settleBtn = e.target.closest('[data-settle]');
-  if (settleBtn) {
-    settleBtn.disabled = true;
-    return postJSON(`api/workers/${encodeURIComponent(settleBtn.dataset.settle)}/settle`, {}).then((r) => { if (
-      !r.ok) settleBtn.disabled = false; }, () => { settleBtn.disabled = false; });
-  }
-  const card = e.target.closest('.wcard, .report, .evline, .run-agent');
-  if (card?.dataset.worker && !e.target.closest('a, .more') && !getSelection().toString()) {
-    const go = openWorker(card.dataset.worker);
-    if (e.target.closest('[data-answer]')) go.then(() => $('spage').querySelector('textarea')?.focus());
-    return go;
-  }
-  const msg = e.target.closest('.msg');
-  if (!msg || e.target.closest('a') || getSelection().toString()) return;
-  const t = msg.querySelector(':scope > .time');
-  if (t) t.remove();
-  else if (msg.dataset.t) msg.append(h('span', { class: 'time' }, clock(+msg.dataset.t)));
-}
-thread.addEventListener('click', onTap);
-traj.addEventListener('click', onTap);
 
-function askOnSide(id) {
-  const text = said.get(id) || quotable.get(id)?.text || '';
-  openDraft({ id, text });
+  const pct = m.context || Math.round((m.ctx || 0) * 100);
+  const kvs = [
+    ['Harness', isW && (m.harness || hs?.label)], ['Folder', m.cwd], ['Worktree', m.worktree],
+    ['Project', isS && (m.project || 'General')], ['Model', isS && (m.model || 'Unknown')],
+    ['Context', pct && `${pct}%`], ['Started', m.started && fmtTime(m.started)],
+    ['Channels', Array.isArray(m.channels) && m.channels.join(', ')],
+    ['Peers', Array.isArray(m.peers) && m.peers.join(', ')],
+  ].filter(([, v]) => v);
+  const [mBox, stop, foot] = [isW ? h('div.grp', kvRow('Metrics', 'Loading...')) : null,
+    postSnack(`${url}/stop`, 'Stopped', true), []];
+  if (isW) {
+    let armed = false;
+    const tb = button('btn tonal sl', {
+      onClick: () => (ACT.has(m.state) && !armed ? ((armed = true), (tb.textContent = 'Stop and open in terminal'))
+        : postSnack(`${url}/laptop`, 'Opened in terminal', true)()),
+    }, svg(ICON.laptop, 18), 'Open in terminal');
+    foot.push(tb, btn('danger', 'Stop', stop, { disabled: !ACT.has(m.state) }));
+  } else if (isS) {
+    foot.push(btn('tonal', 'Take over', postSnack(`${url}/adopt`, 'Adoption requested', true)),
+      btn('danger', 'Stop', stop));
+  } else if (!m.worker) {
+    foot.push(btn('filled morph', 'Make this a shikigami', () => openPromoteSheet(id, m)));
+  }
+  if (!isS) {
+    foot.push(btn('text', m.archived ? 'Unarchive' : 'Archive', async () => (
+      await post(`${url}/archive`, { archived: !m.archived }), onUpdate({ archived: !m.archived }), closeSheet()
+    )));
+  }
+  const sub = isS ? `PID ${id}` : isW ? stLbl(m.state) : '';
+  setKids(sheet.body, h('div', h('h2.sheet-title', nameOf(m)), sub && h('p.sheet-sub', sub)),
+    m.task && h('details.box', h('summary', 'Task prompt'), mdEl(m.task)),
+    ctrls.length > 0 && h('div.grp', ...ctrls),
+    kvs.length > 0 && h('div.grp', ...kvs.map(([k, v]) => kvRow(k, v))), mBox, shFoot(...foot));
+  showSheet('info', { scroll: true });
+  if (mBox) {
+    api(`${url}/metrics`).then(({ metrics: mt }) => {
+      if (!mt || sheet.view !== 'info') return;
+      const tok = mt.tokens || {};
+      setKids(mBox, kvRow('Cost', fmtUsd(mt.usd)),
+        kvRow('Tokens', `${fmtTok(tok.input)} in, ${fmtTok(tok.output)} out`),
+        kvRow('Cache read', fmtTok(tok.cache_read)), kvRow('Wall / Busy', `${dur(mt.wall)} / ${dur(mt.busy)}`),
+        kvRow('Followups', String(mt.followups || 0)));
+    }).catch(() => mBox.remove());
+  }
 }
-const COPY = ICON.copy;
-function msgMenu(id) {
-  const q = quotable.get(id) || { text: said.get(id) || '' };
-  const flat = q.text.replace(/\s+/g, ' ').trim();
-  const items = [{ icon: REPLY, label: 'Reply', run: () => replyIn(id) }];
-  if (q.type === 'assistant') items.push({ icon: THR, label: 'Ask on the side', run: () => askOnSide(id) });
-  items.push({ icon: COPY, label: 'Copy', run: () => navigator.clipboard?.writeText(q.text).then(() => snack('Copied'),
-    () => null) });
-  sheetMenu(mdInline(flat.length > 90 ? `${flat.slice(0, 90)}…` : flat), items, { html: true });
+
+async function openSendSheet(id) {
+  const ta = h('textarea.sfield', { rows: 6, placeholder: 'Generating summary...' });
+  setKids(sheet.body, h('h2.sheet-title', `Send to ${brand()}`), ta, shFoot(
+    btn('text', 'Cancel', () => closeSheet()),
+    btn('filled morph', `Send to ${brand()}`, async () => {
+      if (!ta.value.trim()) return;
+      await post(`api/threads/${enc(id)}/post`, { text: ta.value.trim() });
+      closeSheet();
+      snack(`Sent to ${brand()}`, { action: 'Show', onAction: () => closeActiveSubpage() });
+    })));
+  showSheet('thread-post');
+  try { ta.value = (await post(`api/threads/${enc(id)}/summary`)).text || ''; } catch {
+    ta.placeholder = 'Write a summary to post...';
+  }
 }
-const PRESS = 450;
-let press = null;
-function pressStart(e) {
-  const node = e.target.closest('.replyable');
-  if (e.pointerType !== 'touch' || !node || e.target.closest('a, button, input, textarea, pre')) return;
-  const p = { x: e.clientX, y: e.clientY, fired: false };
-  p.timer = setTimeout(() => { p.fired = true; navigator.vibrate?.(12); msgMenu(+node.dataset.rid); }, PRESS);
-  press = p;
+
+function openPromoteSheet(id, t) {
+  const hsList = harnessList();
+  let [selH, selM, selE] = [S.harnesses?.default || hsList[0]?.id || 'claude', '', ''];
+  const [nameIn, cwdIn, taskIn, mWrap, eWrap] = [
+    h('input.sfield', {
+      value: (t.name || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 24), placeholder: 'agent-name',
+    }),
+    h('input.sfield', { value: S.cwd || '', placeholder: '/path/to/repo' }),
+    h('textarea.sfield', { rows: 4, value: t.preview || t.last || '', placeholder: 'Task prompt...' }),
+    h('div'), h('div'),
+  ];
+  const segIn = (w, vs, v, fn) => setKids(w, vs?.length ? segmented({ values: vs, value: v, onChange: fn }) : null);
+  const sync = () => {
+    const hs = harnessOf(selH);
+    selM = hs?.models?.includes(selM) ? selM : (hs?.default_model || hs?.models?.[0] || '');
+    selE = hs?.efforts?.includes(selE) ? selE : (hs?.default_effort || '');
+    segIn(mWrap, hs?.models, selM, (v) => (selM = v));
+    segIn(eWrap, hs?.efforts, selE || hs?.efforts?.[0], (v) => (selE = v));
+  };
+  sync();
+  const fld = (l, el, tag = 'label') => h(`${tag}.lab.col`, l, el);
+  setKids(sheet.body, h('h2.sheet-title', 'Make this a shikigami'),
+    fld('Name', nameIn), fld('Folder', cwdIn),
+    hsList.length > 1 && fld('Harness', segmented({
+      values: hsList.map((x) => x.id), value: selH, labelOf: (v) => harnessOf(v)?.label || v,
+      onChange: (v) => ((selH = v), sync()),
+    }), 'div'),
+    fld('Model', mWrap, 'div'), fld('Effort', eWrap, 'div'), fld('Task', taskIn),
+    shFoot(btn('text', 'Cancel', () => closeSheet()), btn('filled morph', 'Start agent', async () => {
+      try {
+        const r = await post(`api/threads/${enc(id)}/shikigami`, {
+          name: nameIn.value.trim(), cwd: cwdIn.value.trim(), harness: selH,
+          model: selM, effort: selE, task: taskIn.value.trim(),
+        });
+        closeSheet();
+        snack(`Started ${r.name || 'agent'}`, { action: 'Open', onAction: () => openWorker(r.worker) });
+      } catch (e) { snack(e.message || 'Could not start agent'); }
+    })));
+  showSheet('promote', { scroll: true });
 }
-function pressMove(e) { if (press && !press.fired && Math.hypot(e.clientX - press.x,
-  e.clientY - press.y) > 10) pressEnd(); }
-function pressEnd() {
-  if (!press) return;
-  clearTimeout(press.timer);
-  if (press.fired) setTimeout(() => { press = null; }, 400); else press = null;
-}
-for (const box of [thread, traj]) {
-  box.addEventListener('pointerdown', pressStart);
-  box.addEventListener('pointermove', pressMove);
-  box.addEventListener('pointerup', pressEnd);
-  box.addEventListener('pointercancel', pressEnd);
-  box.addEventListener('contextmenu', (e) => {
-    if (press?.fired) return e.preventDefault();
-    const node = e.target.closest('.replyable');
-    if (!node || e.target.closest('a, pre') || getSelection().toString()) return;
-    e.preventDefault();
-    msgMenu(+node.dataset.rid);
-  });
-}
+
+hooks.workerEvent = ({ worker, ev }) => A.sub && (A.sub.kind === 'worker' || A.sub.kind === 'thread')
+  && A.sub.id === worker && A.sub.onWorkerEvent(ev);
+hooks.sessionNudge = ({ pid }) => A.sub?.kind === 'session' && A.sub.id === String(pid) && A.sub.onSessionNudge();
