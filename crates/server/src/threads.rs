@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -11,7 +10,7 @@ use seimei_core::util::{as_text, chars, flag};
 use seimei_core::workers::{EFFORTS, MODELS, NewThread, Quote, Summon, Worker};
 use serde_json::{Map, Value, json};
 
-use crate::{ApiResult, App, body, conflict, log_page, ok, said, text};
+use crate::{ApiResult, App, JsonObj, body, conflict, log_page, ok, said, text};
 
 type Shared = State<Arc<App>>;
 
@@ -26,8 +25,7 @@ pub async fn list(State(app): Shared) -> Response {
 }
 
 /// A new thread on the user's first message, from the top bar or from a message in the chat (quote: its event id).
-pub async fn start(State(app): Shared, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
+pub async fn start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
     let (said, shown, files) = said(&app, &b).await?;
     if said.is_empty() {
         return Err(text(StatusCode::BAD_REQUEST, "a thread starts with a message"));
@@ -72,9 +70,8 @@ pub async fn history(
 }
 
 /// The user writes in a thread.
-pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
     let (said, shown, files) = said(&app, &b).await?;
     if said.is_empty() {
         return Err(text(StatusCode::BAD_REQUEST, "400: Bad Request"));
@@ -102,9 +99,8 @@ pub async fn summary(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiRes
 }
 
 /// Send to seimei: the user's message in the main chat, tagged with the thread, answering the message it came from.
-pub async fn post(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+pub async fn post(State(app): Shared, UrlPath(id): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
     let said = as_text(&b["text"]).trim().to_string();
     if said.is_empty() {
         return Err(text(StatusCode::BAD_REQUEST, "400: Bad Request"));
@@ -124,34 +120,30 @@ pub async fn post(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
 }
 
 /// The user saw the thread up to this event of its log.
-pub async fn seen(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+pub async fn seen(State(app): Shared, UrlPath(id): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
     app.pool.thread_seen(&w, b["last"].as_i64().unwrap_or(0));
     Ok(ok(json!({"ok": true})))
 }
 
 /// The user switches the thread's model.
-pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
-    w.tune(None, Some(&as_text(&b["model"])), None, None, None, "the user")
+    w.tune(None, Some(&as_text(&b["model"])), None, "the user")
         .await
         .map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
     Ok(ok(app.pool.thread_row(&w)))
 }
 
-pub async fn archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+pub async fn archive(State(app): Shared, UrlPath(id): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
     app.pool.set_thread_archived(&w, flag(&b["archived"])).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(ok(json!({"archived": app.pool.archive.thread(&w.rec())})))
 }
 
 /// Make this a shikigami: the user's summon, with the thread's text as context.
-pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
     let pick = |k: &str, from: &[&str], or: &str| {
         let v = as_text(&b[k]);
         if from.contains(&v.as_str()) { v } else { or.to_string() }
@@ -175,24 +167,7 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
         model,
         effort: Some(pick("effort", &EFFORTS, "high")),
         context: context.into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
         harness: rec.harness,
-        account: None,
-        worktree: None,
-        base_ref: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        channels: vec![],
-        max_channel_messages: None,
         ..Summon::default()
     };
     let sw = app.pool.thread_to_shikigami(&w, s).await.map_err(conflict)?;

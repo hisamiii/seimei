@@ -104,30 +104,11 @@ async fn dsh_shikigami_live() {
                 Then reply with one short sentence saying what you did.";
     let w = pool
         .summon(Summon {
-            account: None,
             name: "dshy".into(),
             task: task.into(),
             cwd: work.display().to_string(),
-            model: String::new(),
-            effort: None,
             context: "256k".into(),
-            subagents: String::new(),
-            project: None,
-            link: None,
-            tools: vec![],
-            mode: None,
             harness: Some("acp:dsh".into()),
-            worktree: None,
-            base_ref: None,
-            quiet: false,
-            ephemeral: false,
-            timeout_mins: None,
-            handoff_from: None,
-            role: None,
-            can_message: vec![],
-            max_peer_turns: None,
-            channels: vec![],
-            max_channel_messages: None,
             ..Default::default()
         })
         .await

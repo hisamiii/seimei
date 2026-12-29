@@ -29,30 +29,10 @@ fn a_message_into_a_running_turn_is_answered() {
 async fn run(state: PathBuf, work: PathBuf) {
     let app = app(&state, &work);
     let s = Summon {
-        account: None,
         name: "builder".into(),
         task: "!work".into(),
         cwd: work.display().to_string(),
-        model: String::new(),
-        effort: None,
         context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
-        harness: None,
-        worktree: None,
-        base_ref: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        channels: vec![],
-        max_channel_messages: None,
         ..Default::default()
     };
     let w = app.pool.summon(s).await.unwrap();

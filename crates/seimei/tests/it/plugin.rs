@@ -1,7 +1,7 @@
-//! The plugins end to end on stdio, as the agent's CLI starts them, with seimei's card socket: `seimei plugin queue` with a fake cqd (its spec, a tool's text, a stop, a lost seimei and a stopped cqd), music, the watch, the browser forwarding to seimei, and plugins/template installed the way its README says.
+//! The plugins end to end on stdio, as the agent's CLI starts them, with seimei's card socket.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,10 +13,8 @@ use serde_json::{Value, json};
 
 use crate::fake_queue::fake_queue;
 
-/// A case file, from the repo root.
 fn cases(file: &str) -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file);
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    serde_json::from_str(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file)).unwrap()).unwrap()
 }
 
 struct Server {
@@ -26,44 +24,36 @@ struct Server {
 }
 
 impl Server {
-    /// `seimei plugin <name>` with the env seimei gives it, and more.
     fn start(name: &str, env: &serde_json::Map<String, Value>, more: &[(&str, String)]) -> Server {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_seimei"));
         cmd.args(["plugin", name]);
         Server::spawn(cmd, env, more)
     }
 
-    /// Any MCP server on stdio, with that env.
     fn spawn(mut cmd: Command, env: &serde_json::Map<String, Value>, more: &[(&str, String)]) -> Server {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-        for (k, v) in env {
-            cmd.env(k, v.as_str().unwrap());
-        }
+        for (k, v) in env { cmd.env(k, v.as_str().unwrap()); }
         let mut child = cmd.envs(more.iter().map(|(k, v)| (k, v))).spawn().unwrap();
         let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
         Server { child, stdin, stdout }
     }
 
-    /// The queue plugin, with its socket in dir.
-    fn queue(env: &serde_json::Map<String, Value>, dir: &Path) -> Server {
-        Server::start("queue", env, &[("CLAUDE_QUEUE_DIR", dir.display().to_string())])
-    }
+    fn send(&mut self, msg: Value) { self.stdin.write_all(format!("{msg}\n").as_bytes()).unwrap(); }
 
-    fn send(&mut self, msg: Value) {
-        self.stdin.write_all(format!("{msg}\n").as_bytes()).unwrap();
-    }
-
-    /// Send one request and read lines until its answer.
     fn ask(&mut self, id: i64, method: &str, params: Value) -> Value {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         loop {
             let mut line = String::new();
             assert!(self.stdout.read_line(&mut line).unwrap() > 0, "the plugin quit");
             let r: Value = serde_json::from_str(&line).unwrap();
-            if r["id"] == id {
-                return r["result"].clone();
-            }
+            if r["id"] == id { return r["result"].clone(); }
         }
+    }
+
+    fn check_spec(&mut self, spec_json: &str) {
+        let spec: Value = serde_json::from_str(spec_json).unwrap();
+        assert_eq!(self.ask(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})), spec["initialize"]);
+        assert_eq!(self.ask(2, "tools/list", json!({}))["tools"], spec["tools"]);
     }
 
     fn call(&mut self, id: i64, tool: &str, args: Value) -> (String, bool) {
@@ -73,68 +63,23 @@ impl Server {
 }
 
 impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn queue_plugin_over_stdio() {
-    let (d, _, _, plugins) = host("queue", "queue").await;
-    let cases_queue = cases("plugins/queue/tests/cases.json");
-    let qdir = d.join("queue");
-    std::fs::create_dir_all(&qdir).unwrap();
-    let seen = fake_queue(qdir.join("cqd.sock"), cases_queue["describe"][0]["snap"].clone());
-    let entry = plugins.servers("seimei", None, None)["queue"].clone();
-    let env = entry["env"].as_object().unwrap().clone();
-    assert_eq!(entry["args"], json!(["plugin", "queue"]));
-
-    // Blocking stdio: each step runs off the runtime, which serves the card socket meanwhile.
-    let spec: Value = serde_json::from_str(seimei_plugin_queue::PLUGIN.spec).unwrap();
-    let (env2, dir2) = (env.clone(), qdir.clone());
-    let mut srv = tokio::task::spawn_blocking(move || {
-        let mut srv = Server::queue(&env2, &dir2);
-        let init = srv.ask(
-            1,
-            "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "t", "version": "1"}}),
-        );
-        assert_eq!(init, spec["initialize"]);
-        assert_eq!(srv.ask(2, "tools/list", json!({}))["tools"], spec["tools"]);
-        let (t, err) = srv.call(3, "queue", json!({}));
-        assert!(
-            !err && t.starts_with("L3 holds the turn: pid 4242") && t.contains("pid 99 (seimei (you)) make gpu"),
-            "{t}"
-        );
-        srv
-    })
-    .await
-    .unwrap();
-
-    // queue_stop sends the gate the stop.
-    let (t, err) = tokio::task::spawn_blocking(move || srv.call(4, "queue_stop", json!({}))).await.unwrap();
-    assert_eq!((t.as_str(), err), ("Sent SIGTERM to 1 processes of L3.", false));
-
-    // A queue that is not running.
-    let gone = d.join("no-queue");
-    tokio::task::spawn_blocking(move || {
-        let mut srv = Server::queue(&env, &gone);
-        let (t, err) = srv.call(1, "queue", json!({}));
-        assert!(err && t.starts_with("The queue is not running"), "{t}");
-    })
-    .await
-    .unwrap();
-    assert_eq!(seen.lock().unwrap().iter().filter(|r| r["op"] == "stop").count(), 1);
-    let _ = std::fs::remove_dir_all(&d);
+struct Host {
+    dir: PathBuf,
+    events: Arc<EventLog>,
+    approvals: Arc<Approvals>,
+    plugins: Arc<Plugins>,
 }
 
-/// Seimei's socket for a test: its plugins (as config enables them) and the cards they raise.
-/// The test stands in for seimei's agent process: the plugins it starts may use seimei's token.
-async fn host(name: &str, enabled: &str) -> (std::path::PathBuf, Arc<EventLog>, Arc<Approvals>, Arc<Plugins>) {
-    let d = std::env::temp_dir().join(format!("seimei-plugin-{name}-{}", std::process::id()));
-    let state = d.join("state");
+impl Drop for Host {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+}
+
+async fn host(name: &str, enabled: &str) -> Host {
+    let dir = std::env::temp_dir().join(format!("seimei-plugin-{name}-{}", std::process::id()));
+    let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
     let approvals = Arc::new(Approvals::new(events.clone()));
@@ -144,21 +89,53 @@ async fn host(name: &str, enabled: &str) -> (std::path::PathBuf, Arc<EventLog>, 
     plugins.root("seimei", None, Some(std::process::id()));
     tokio::spawn(plugins.clone().listen(approvals.clone()));
     for _ in 0..100 {
-        if state.join("plugins.sock").exists() {
-            break;
-        }
+        if state.join("plugins.sock").exists() { break; }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    (d, events, approvals, plugins)
+    Host { dir, events, approvals, plugins }
+}
+
+async fn next_ev(sub: &mut tokio::sync::mpsc::Receiver<seimei_core::events::Event>, kind: &str) -> seimei_core::events::Event {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.recv()).await.unwrap().unwrap();
+        if ev["type"] == kind { return ev; }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_plugin_over_stdio() {
+    let h = host("queue", "queue").await;
+    let qdir = h.dir.join("queue");
+    std::fs::create_dir_all(&qdir).unwrap();
+    let seen = fake_queue(qdir.join("cqd.sock"), cases("plugins/queue/tests/cases.json")["describe"][0]["snap"].clone());
+    let entry = h.plugins.servers("seimei", None, None)["queue"].clone();
+    let env = entry["env"].as_object().unwrap().clone();
+    assert_eq!(entry["args"], json!(["plugin", "queue"]));
+
+    let (env2, dir2) = (env.clone(), qdir.clone());
+    let mut srv = tokio::task::spawn_blocking(move || {
+        let mut srv = Server::start("queue", &env2, &[("CLAUDE_QUEUE_DIR", dir2.display().to_string())]);
+        srv.check_spec(seimei_plugin_queue::PLUGIN.spec);
+        let (t, err) = srv.call(3, "queue", json!({}));
+        assert!(!err && t.starts_with("L3 holds the turn: pid 4242") && t.contains("pid 99 (seimei (you)) make gpu"), "{t}");
+        srv
+    }).await.unwrap();
+    assert_eq!(tokio::task::spawn_blocking(move || srv.call(4, "queue_stop", json!({}))).await.unwrap(), ("Sent SIGTERM to 1 processes of L3.".into(), false));
+
+    let gone = h.dir.join("no-queue");
+    tokio::task::spawn_blocking(move || {
+        let (t, err) = Server::start("queue", &env, &[("CLAUDE_QUEUE_DIR", gone.display().to_string())]).call(1, "queue", json!({}));
+        assert!(err && t.starts_with("The queue is not running"), "{t}");
+    }).await.unwrap();
+    assert_eq!(seen.lock().unwrap().iter().filter(|r| r["op"] == "stop").count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn music_plugin_over_stdio() {
-    let (d, _, _, plugins) = host("music", "music").await;
-    let env = plugins.servers("seimei", None, None)["music"]["env"].as_object().unwrap().clone();
-    // A Quod Libet bridge that answers status and keeps the rest, and a playerctl that logs its args.
+    let h = host("music", "music").await;
+    let env = h.plugins.servers("seimei", None, None)["music"]["env"].as_object().unwrap().clone();
     let status = cases("plugins/music/tests/cases.json")["describe"][3].clone();
-    let sock = d.join("ql.sock");
+    let sock = h.dir.join("ql.sock");
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let sent = Arc::new(std::sync::Mutex::new(vec![]));
     let (log, result) = (sent.clone(), status["result"].clone());
@@ -172,121 +149,67 @@ async fn music_plugin_over_stdio() {
             (&conn).write_all(format!("{reply}\n").as_bytes()).unwrap();
         }
     });
-    let bin = d.join("bin");
+    let (bin, args_log) = (h.dir.join("bin"), h.dir.join("playerctl.log"));
     std::fs::create_dir_all(&bin).unwrap();
-    let args_log = d.join("playerctl.log");
-    let script = format!(
-        "#!/bin/sh\necho \"$@\" >> {}\n[ \"$1\" = -a ] && echo 'spotify: Playing A - B'\nexit 0\n",
-        args_log.display()
-    );
-    std::fs::write(bin.join("playerctl"), script).unwrap();
+    std::fs::write(bin.join("playerctl"), format!("#!/bin/sh\necho \"$@\" >> {}\n[ \"$1\" = -a ] && echo 'spotify: Playing A - B'\nexit 0\n", args_log.display())).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(bin.join("playerctl"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-    let more = [("SEIMEI_QL_SOCK", sock.display().to_string()), ("PATH", path)];
-
-    let spec: Value = serde_json::from_str(seimei_plugin_music::PLUGIN.spec).unwrap();
+    let more = [("SEIMEI_QL_SOCK", sock.display().to_string()), ("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))];
     let want = status["want"].as_str().unwrap().to_string();
     let mut srv = tokio::task::spawn_blocking(move || {
         let mut srv = Server::start("music", &env, &more);
-        let init = srv.ask(
-            1,
-            "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "t", "version": "1"}}),
-        );
-        assert_eq!(init, spec["initialize"]);
-        assert_eq!(srv.ask(2, "tools/list", json!({}))["tools"], spec["tools"]);
+        srv.check_spec(seimei_plugin_music::PLUGIN.spec);
         assert_eq!(srv.call(3, "music", json!({"command": "status"})), (want, false));
         assert_eq!(srv.call(4, "media", json!({"action": "status"})), ("spotify: Playing A - B".into(), false));
-        let r = srv.call(5, "media", json!({"action": "volume", "player": "spotify", "volume": 0.3}));
-        assert_eq!(r, ("Done.".into(), false));
+        assert_eq!(srv.call(5, "media", json!({"action": "volume", "player": "spotify", "volume": 0.3})), ("Done.".into(), false));
         srv
-    })
-    .await
-    .unwrap();
-    let ran = std::fs::read_to_string(&args_log).unwrap();
-    assert!(ran.ends_with("-p spotify volume 0.30\n"), "{ran}");
-
-    // Deleting a playlist goes to the bridge.
-    let (srv, r) = tokio::task::spawn_blocking(move || {
-        let r = srv.call(6, "music", json!({"command": "playlist_delete", "args": {"name": "Faves"}}));
-        (srv, r)
-    })
-    .await
-    .unwrap();
-    assert!(!r.1, "{r:?}");
-    let cmds: Vec<Value> = sent.lock().unwrap().iter().map(|r| r["cmd"].clone()).collect();
-    assert_eq!(cmds, [json!("status"), json!("playlist_delete")]);
+    }).await.unwrap();
+    assert!(std::fs::read_to_string(&args_log).unwrap().ends_with("-p spotify volume 0.30\n"));
+    let (srv, r) = tokio::task::spawn_blocking(move || { let r = srv.call(6, "music", json!({"command": "playlist_delete", "args": {"name": "Faves"}})); (srv, r) }).await.unwrap();
+    assert!(!r.1 && sent.lock().unwrap().iter().map(|r| r["cmd"].clone()).collect::<Vec<_>>() == [json!("status"), json!("playlist_delete")]);
     drop(srv);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `seimei plugin watch` with the plugin's fake adb: its spec, and a key press that reaches the watch's shell.
 #[tokio::test(flavor = "multi_thread")]
 async fn watch_plugin_over_stdio() {
-    let (d, _, _, plugins) = host("watch", "watch").await;
-    let env = plugins.servers("seimei", None, None)["watch"]["env"].as_object().unwrap().clone();
+    let h = host("watch", "watch").await;
+    let env = h.plugins.servers("seimei", None, None)["watch"]["env"].as_object().unwrap().clone();
     let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/watch/tests/fakes");
-    let adb = d.join("adb");
+    let adb = h.dir.join("adb");
     std::fs::create_dir_all(&adb).unwrap();
-    let path = format!("{}:{}", fakes.display(), std::env::var("PATH").unwrap_or_default());
-    let more = [("FAKE_ADB", adb.display().to_string()), ("PATH", path)];
-    let spec: Value = serde_json::from_str(seimei_plugin_watch::PLUGIN.spec).unwrap();
+    let more = [("FAKE_ADB", adb.display().to_string()), ("PATH", format!("{}:{}", fakes.display(), std::env::var("PATH").unwrap_or_default()))];
     tokio::task::spawn_blocking(move || {
         let mut srv = Server::start("watch", &env, &more);
-        let init = srv.ask(
-            1,
-            "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "t", "version": "1"}}),
-        );
-        assert_eq!(init, spec["initialize"]);
-        assert_eq!(srv.ask(2, "tools/list", json!({}))["tools"], spec["tools"]);
+        srv.check_spec(seimei_plugin_watch::PLUGIN.spec);
         assert_eq!(srv.call(3, "key", json!({"key": "back"})), ("Pressed back.".into(), false));
-    })
-    .await
-    .unwrap();
-    let log = std::fs::read_to_string(adb.join("log")).unwrap();
-    assert!(log.ends_with("[\"-s\", \"127.0.0.1:5590\", \"shell\", \"input keyevent KEYCODE_BACK\"]\n"), "{log}");
-    let _ = std::fs::remove_dir_all(&d);
+    }).await.unwrap();
+    assert!(std::fs::read_to_string(adb.join("log")).unwrap().ends_with("[\"-s\", \"127.0.0.1:5590\", \"shell\", \"input keyevent KEYCODE_BACK\"]\n"));
 }
 
-/// A connector at a link (the browser extension, the Vesktop plugin): answers each op as answer says, and keeps them.
-fn connector(path: std::path::PathBuf, answer: fn(&str, &Value) -> Value) -> Arc<std::sync::Mutex<Vec<Value>>> {
+fn connector(path: PathBuf, answer: fn(&str, &Value) -> Value) -> Arc<std::sync::Mutex<Vec<Value>>> {
     let seen = Arc::new(std::sync::Mutex::new(vec![]));
     let log = seen.clone();
     std::thread::spawn(move || {
         let conn = loop {
-            match std::os::unix::net::UnixStream::connect(&path) {
-                Ok(c) => break c,
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
+            if let Ok(c) = std::os::unix::net::UnixStream::connect(&path) { break c; }
+            std::thread::sleep(Duration::from_millis(20));
         };
         for line in BufReader::new(&conn).lines() {
             let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let result = answer(req["op"].as_str().unwrap(), &req["args"]);
             log.lock().unwrap().push(req.clone());
-            (&conn)
-                .write_all(format!("{}\n", json!({"id": req["id"], "ok": true, "result": result})).as_bytes())
-                .unwrap();
+            (&conn).write_all(format!("{}\n", json!({"id": req["id"], "ok": true, "result": result})).as_bytes()).unwrap();
         }
     });
     seen
 }
 
-/// The browser extension's answers.
 fn browser_op(op: &str, a: &Value) -> Value {
-    let tab = |id: i64, title: &str| {
-        json!({"id": id, "window": 1, "index": id, "title": title, "url": format!("https://x.org/{id}"),
-               "active": false, "pinned": false, "audible": false, "asleep": false})
-    };
+    let tab = |id: i64, title: &str| json!({"id": id, "window": 1, "index": id, "title": title, "url": format!("https://x.org/{id}"), "active": false, "pinned": false, "audible": false, "asleep": false});
     match op {
         "tabs" => json!({"tabs": [tab(5, "Mine")], "focused": 1}),
         "open" => tab(9, "Opened"),
-        "info" => {
-            json!(a["tabs"].as_array().unwrap().iter().map(|i| tab(i.as_i64().unwrap(), "Mine")).collect::<Vec<_>>())
-        }
+        "info" => json!(a["tabs"].as_array().unwrap().iter().map(|i| tab(i.as_i64().unwrap(), "Mine")).collect::<Vec<_>>()),
         "close" => json!(a["tabs"].as_array().unwrap().len()),
         _ => Value::Null,
     }
@@ -294,113 +217,66 @@ fn browser_op(op: &str, a: &Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn browser_plugin_forwards_to_seimei() {
-    let (d, events, approvals, plugins) = host("browser", "browser").await;
-    let link = d.join("run/seimei/browser.sock");
-    tokio::spawn(plugins.get::<seimei_plugin_browser::Browser>("browser").unwrap().link.clone().run(link.clone()));
+    let h = host("browser", "browser").await;
+    let link = h.dir.join("run/seimei/browser.sock");
+    tokio::spawn(h.plugins.get::<seimei_plugin_browser::Browser>("browser").unwrap().link.clone().run(link.clone()));
     let seen = connector(link, browser_op);
-    let env = plugins.servers("seimei", None, None)["browser"]["env"].as_object().unwrap().clone();
+    let env = h.plugins.servers("seimei", None, None)["browser"]["env"].as_object().unwrap().clone();
     let spec: Value = serde_json::from_str(seimei_plugin_browser::PLUGIN.spec).unwrap();
     let env2 = env.clone();
     let mut srv = tokio::task::spawn_blocking(move || {
         let mut srv = Server::start("browser", &env2, &[]);
         assert_eq!(srv.ask(1, "tools/list", json!({}))["tools"], spec["tools"]);
-        // The connector may still be connecting.
         let mut tabs = srv.call(2, "browser_tabs", json!({}));
         for i in 0..50 {
-            if !tabs.1 {
-                break;
-            }
+            if !tabs.1 { break; }
             std::thread::sleep(Duration::from_millis(50));
             tabs = srv.call(100 + i, "browser_tabs", json!({}));
         }
         assert_eq!(tabs, ("Window 1 (focused):\n  [5] Mine · https://x.org/5".into(), false));
         let (t, err) = srv.call(3, "browser_open", json!({"url": "https://x.org/9"}));
-        assert!(!err && t.starts_with("Opened tab [9]"), "{t}");
-        // A tab seimei opened closes without a card.
+        assert!(!err && t.starts_with("Opened tab [9]"));
         assert_eq!(srv.call(4, "browser_close", json!({"tabs": [9]})), ("Closed 1 tab.".into(), false));
         srv
-    })
-    .await
-    .unwrap();
+    }).await.unwrap();
 
-    // The user's tab asks first.
-    let mut sub = events.subscribe();
-    let call = tokio::task::spawn_blocking(move || {
-        let r = srv.call(5, "browser_close", json!({"tabs": [5]}));
-        (srv, r)
-    });
-    let card = loop {
-        let ev = tokio::time::timeout(Duration::from_secs(10), sub.recv()).await.unwrap().unwrap();
-        if ev["type"] == "approval" {
-            break ev;
-        }
-    };
+    let mut sub = h.events.subscribe();
+    let call = tokio::task::spawn_blocking(move || { let r = srv.call(5, "browser_close", json!({"tabs": [5]})); (srv, r) });
+    let card = next_ev(&mut sub, "approval").await;
     assert_eq!((&card["who"], &card["target"]), (&json!("seimei"), &json!("close the tab \"Mine\"")));
-    approvals.decide(card["aid"].as_str().unwrap(), false, None, None);
+    h.approvals.decide(card["aid"].as_str().unwrap(), false, None, None);
     let (mut srv, r) = call.await.unwrap();
     assert_eq!(r, ("The user denied it; no tabs closed.".into(), true));
 
-    // A card whose call goes away ends as cancelled: the agent's CLI cancels the request, or the plugin process ends.
     let kill = json!({"name": "browser_close", "arguments": {"tabs": [5]}});
     for id in [6, 7] {
-        let mut sub = events.subscribe();
+        let mut sub = h.events.subscribe();
         srv.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": kill}));
-        let next = async |sub: &mut tokio::sync::mpsc::Receiver<_>, kind: &str| loop {
-            let ev: seimei_core::events::Event =
-                tokio::time::timeout(Duration::from_secs(10), sub.recv()).await.unwrap().unwrap();
-            if ev["type"] == kind {
-                break ev;
-            }
-        };
-        let card = next(&mut sub, "approval").await;
-        if id == 6 {
-            srv.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 6}}));
-        } else {
-            srv.child.kill().unwrap();
-        }
-        let done = next(&mut sub, "approval_done").await;
-        assert_eq!((&done["aid"], &done["outcome"]), (&card["aid"], &json!("cancelled")), "call {id}");
+        let card = next_ev(&mut sub, "approval").await;
+        if id == 6 { srv.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 6}})); } else { srv.child.kill().unwrap(); }
+        let done = next_ev(&mut sub, "approval_done").await;
+        assert_eq!((&done["aid"], &done["outcome"]), (&card["aid"], &json!("cancelled")));
     }
     drop(srv);
+    assert_eq!(seen.lock().unwrap().iter().filter(|r| r["op"] == "close").map(|r| r["args"].clone()).collect::<Vec<_>>(), [json!({"tabs": [9]})]);
 
-    let closes: Vec<Value> =
-        seen.lock().unwrap().iter().filter(|r| r["op"] == "close").map(|r| r["args"].clone()).collect();
-    assert_eq!(closes, [json!({"tabs": [9]})]);
-
-    // A shikigami given only queue gets no browser tools, even with the browser server's command at hand.
     let groups = ["queue".to_string()];
-    let theirs = plugins.servers("w", Some("w1"), Some(&groups));
-    assert!(theirs.get("browser").is_none());
-    // Its token, as a granted session would see it; then its grant goes back to queue alone.
-    let w_token = plugins.servers("w", Some("w1"), None)["browser"]["env"]["SEIMEI_TOKEN"].clone();
-    plugins.servers("w", Some("w1"), Some(&groups));
-    plugins.root("w", Some("w1"), Some(std::process::id()));
+    assert!(h.plugins.servers("w", Some("w1"), Some(&groups)).get("browser").is_none());
+    let w_token = h.plugins.servers("w", Some("w1"), None)["browser"]["env"]["SEIMEI_TOKEN"].clone();
+    h.plugins.servers("w", Some("w1"), Some(&groups));
+    h.plugins.root("w", Some("w1"), Some(std::process::id()));
     let mut w_env = env.clone();
     w_env.insert("SEIMEI_TOKEN".into(), w_token);
-    // seimei's token from a process outside seimei's agent process.
     let mut other = Command::new("sleep").arg("30").spawn().unwrap();
-    let env3 = env.clone();
-    let refused = tokio::task::spawn_blocking(move || {
-        let mut srv = Server::start("browser", &w_env, &[]);
-        let a = srv.call(1, "browser_tabs", json!({}));
-        (a, srv)
-    })
-    .await
-    .unwrap();
+    let refused = tokio::task::spawn_blocking(move || { let mut s = Server::start("browser", &w_env, &[]); (s.call(1, "browser_tabs", json!({})), s) }).await.unwrap();
     assert_eq!(refused.0, ("this session has no browser tools".into(), true));
     drop(refused.1);
-    plugins.root("seimei", None, Some(other.id()));
-    let outside =
-        tokio::task::spawn_blocking(move || Server::start("browser", &env3, &[]).call(1, "browser_tabs", json!({})))
-            .await
-            .unwrap();
-    assert_eq!(outside, ("not this session's process".into(), true));
+    h.plugins.root("seimei", None, Some(other.id()));
+    assert_eq!(tokio::task::spawn_blocking(move || Server::start("browser", &env, &[]).call(1, "browser_tabs", json!({}))).await.unwrap(), ("not this session's process".into(), true));
     let _ = other.kill();
     let _ = other.wait();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
-/// plugins/template, copied into the user's plugins folder as its README says: seimei lists it with its prompt and note, the agent's CLI would start its command, and its clear raises a card that only an approval gets past.
 #[tokio::test(flavor = "multi_thread")]
 async fn template_plugin_as_a_user_installs_it() {
     let d = std::env::temp_dir().join(format!("seimei-template-{}", std::process::id()));
@@ -408,62 +284,39 @@ async fn template_plugin_as_a_user_installs_it() {
     let folder = home.join(".config/seimei/plugins/template");
     std::fs::create_dir_all(&folder).unwrap();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/template");
-    for f in ["plugin.toml", "prompt.md", "server.py"] {
-        std::fs::copy(src.join(f), folder.join(f)).unwrap();
-    }
+    for f in ["plugin.toml", "prompt.md", "server.py"] { std::fs::copy(src.join(f), folder.join(f)).unwrap(); }
     let mut env = crate::env::Env::lock();
     env.set("HOME", &home);
     env.set("XDG_CONFIG_HOME", home.join(".config"));
-    let (state, events, approvals, plugins) = host("template", "template").await;
-    assert!(plugins.prompt(None).starts_with("## Notes (the template plugin)"), "{}", plugins.prompt(None));
-    assert!(plugins.worker_notes().contains("The template plugin keeps notes"), "{}", plugins.worker_notes());
-    let server = plugins.servers("seimei", None, None)["template"].clone();
+    let h = host("template", "template").await;
+    assert!(h.plugins.prompt(None).starts_with("## Notes (the template plugin)"));
+    assert!(h.plugins.worker_notes().contains("The template plugin keeps notes"));
+    let server = h.plugins.servers("seimei", None, None)["template"].clone();
     assert_eq!(server["command"], json!(folder.join("server.py").display().to_string()));
     let senv = server["env"].as_object().unwrap().clone();
     let more = [("XDG_DATA_HOME", data.display().to_string())];
-
     let mut srv = tokio::task::spawn_blocking(move || {
         let mut srv = Server::spawn(Command::new(server["command"].as_str().unwrap()), &senv, &more);
-        let init = srv.ask(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}}));
-        assert_eq!(init["serverInfo"]["name"], "template");
-        let names: Vec<Value> = srv.ask(2, "tools/list", json!({}))["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].clone())
-            .collect();
+        assert_eq!(srv.ask(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}}))["serverInfo"]["name"], "template");
+        let names: Vec<Value> = srv.ask(2, "tools/list", json!({}))["tools"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
         assert_eq!(names, [json!("notes_add"), json!("notes_list"), json!("notes_clear")]);
         assert_eq!(srv.call(3, "notes_add", json!({"text": "buy  milk"})), ("Added. 1 notes.".into(), false));
         assert_eq!(srv.call(4, "notes_add", json!({"text": "call the plumber"})), ("Added. 2 notes.".into(), false));
         assert_eq!(srv.call(5, "notes_list", json!({})), ("1. buy milk\n2. call the plumber".into(), false));
         srv
-    })
-    .await
-    .unwrap();
+    }).await.unwrap();
 
-    // Clearing asks first: denied, the notes stay; approved, they go.
     for (approve, want) in [(false, ("The user denied it; the notes stay.", true)), (true, ("Removed.", false))] {
-        let mut sub = events.subscribe();
-        let call = tokio::task::spawn_blocking(move || {
-            let r = srv.call(6, "notes_clear", json!({}));
-            (srv, r)
-        });
-        let card = loop {
-            let ev = tokio::time::timeout(Duration::from_secs(10), sub.recv()).await.unwrap().unwrap();
-            if ev["type"] == "approval" {
-                break ev;
-            }
-        };
-        assert_eq!((&card["who"], &card["target"]), (&json!("seimei"), &json!("remove all 2 notes")));
-        assert_eq!(card["detail"], "buy milk\ncall the plumber");
-        approvals.decide(card["aid"].as_str().unwrap(), approve, None, None);
+        let mut sub = h.events.subscribe();
+        let call = tokio::task::spawn_blocking(move || { let r = srv.call(6, "notes_clear", json!({})); (srv, r) });
+        let card = next_ev(&mut sub, "approval").await;
+        assert_eq!((&card["who"], &card["target"], &card["detail"]), (&json!("seimei"), &json!("remove all 2 notes"), &json!("buy milk\ncall the plumber")));
+        h.approvals.decide(card["aid"].as_str().unwrap(), approve, None, None);
         let (back, r) = call.await.unwrap();
         srv = back;
-        assert_eq!(r, (want.0.to_string(), want.1));
+        assert_eq!(r, (want.0.into(), want.1));
     }
     assert_eq!(srv.call(7, "notes_list", json!({})), ("No notes.".into(), false));
-    drop(srv);
-    drop(env);
-    let _ = std::fs::remove_dir_all(&state);
+    drop((srv, h, env));
     let _ = std::fs::remove_dir_all(&d);
 }

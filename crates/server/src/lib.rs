@@ -1025,6 +1025,18 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     resp
 }
 
+/// Extracts a JSON object body or returns 400 Bad Request.
+pub(crate) struct JsonObj(pub Value);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for JsonObj {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(req, state).await.map_err(|_| bad_request())?;
+        body(&bytes).map(JsonObj)
+    }
+}
+
 /// The JSON object of a request body; anything else is a 400.
 fn body(bytes: &Bytes) -> Result<Value, Response> {
     match serde_json::from_slice::<Value>(bytes) {
@@ -1149,8 +1161,7 @@ fn logged_in(app: &App, how: &str, headers: &HeaderMap) -> Response {
     r
 }
 
-async fn login_password(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
+async fn login_password(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     let (good, wait) = auth(&app).check_password(&as_text(&b["password"])).await;
     if good {
         return Ok(logged_in(&app, "password", &headers));
@@ -1191,9 +1202,8 @@ async fn register_options(State(app): Shared, headers: HeaderMap) -> ApiResult {
     })
 }
 
-async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+async fn register(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     fresh_login(&app, &headers)?;
-    let b = body(&bytes)?;
     let name = as_text(&b["name"]);
     if let Err(e) = auth(&app).register_verify(&b["credential"], &name) {
         return Err(json_status(
@@ -1232,8 +1242,7 @@ async fn pair(State(app): Shared, headers: HeaderMap) -> ApiResult {
     Ok(ok(json!({"code": code, "expires": exp})))
 }
 
-async fn claim(State(app): Shared, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
+async fn claim(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
     Ok(match auth(&app).claim(&as_text(&b["code"]), &as_text(&b["name"]), &as_text(&b["public_key"])) {
         Ok(device) => {
             let name = auth(&app).device(&device).map(|d| d.name).unwrap_or_default();
@@ -1252,16 +1261,14 @@ async fn claim(State(app): Shared, bytes: Bytes) -> ApiResult {
     })
 }
 
-async fn device_challenge(State(app): Shared, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
+async fn device_challenge(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
     Ok(match auth(&app).device_challenge(&as_text(&b["device"])) {
         Ok(nonce) => ok(json!({"nonce": nonce})),
         Err(_) => json_status(StatusCode::UNAUTHORIZED, json!({"error": "unknown device"})),
     })
 }
 
-async fn device_login(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
+async fn device_login(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     Ok(match auth(&app).device_login(
         &as_text(&b["device"]),
         &as_text(&b["nonce"]),
@@ -1315,12 +1322,11 @@ async fn config_get(State(app): Shared) -> Response {
 }
 
 /// Validates and atomically writes non-secret server configuration to `config.toml` (mode 0600, `.bak` backup).
-async fn config_put(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+async fn config_put(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     // Only browser sessions edit server config; phone bearer tokens cannot change host commands or approval modes.
     if app.auth.as_ref().is_some_and(|a| a.device_of(&headers).is_some()) {
         return Err(text(StatusCode::FORBIDDEN, "server config can only be edited from a browser session"));
     }
-    let b = body(&bytes)?;
     let res = {
         let _guard = app.config_lock.lock().unwrap();
         seimei_core::config::apply_update(&app.config_path, &b)
@@ -1350,8 +1356,7 @@ async fn theme_get(State(app): Shared) -> Response {
     ok(read_json(&app.theme).filter(Value::is_object).unwrap_or(json!({})))
 }
 
-async fn theme_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
+async fn theme_set(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     let seed = as_text(&b["seed"]).to_lowercase();
     if seed.len() != 7 || !seed.starts_with('#') || !seed[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(json_status(StatusCode::BAD_REQUEST, json!({"error": "seed is #rrggbb"})));
@@ -1385,8 +1390,7 @@ async fn tasks_archive(State(app): Shared, Query(q): Query<HashMap<String, Strin
 }
 
 /// The user ticks one of their own items off (or back on).
-async fn task_tick(State(app): Shared, UrlPath(tid): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
+async fn task_tick(State(app): Shared, UrlPath(tid): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let done = b["done"].as_bool().unwrap_or(false);
     Ok(match app.board.lock().unwrap().tick(&tid, done) {
         Ok(t) => {
@@ -1724,9 +1728,8 @@ async fn push_info(State(app): Shared, headers: HeaderMap) -> ApiResult {
 
 /// The app registers after each login: {"token"} from Firebase, {"up": {endpoint, p256dh, auth}} from a UnifiedPush app, or {"ws": true} for the background connection (the answer carries its secret).
 /// Nothing turns them off.
-async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+async fn push_token(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     let dev = this_phone(&app, &headers)?;
-    let b = body(&bytes)?;
     let mut out = json!({"ok": true});
     let rec = if let Some(up) = b.get("up").filter(|u| u.is_object()) {
         let field = |k: &str, n: usize| json!(seimei_core::util::cut(up[k].as_str().unwrap_or(""), n));
@@ -1770,11 +1773,10 @@ async fn web_push_info(State(app): Shared, headers: HeaderMap) -> Response {
 
 /// The page subscribes this browser with its Push API subscription ({endpoint, keys: {p256dh, auth}}), and a test notification follows; {"off": true} stops it.
 /// It ends with the browser's session.
-async fn web_push_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+async fn web_push_set(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     let Some(id) = auth(&app).browser_of(&headers) else {
         return Err(text(StatusCode::FORBIDDEN, "the phone app has its own notifications"));
     };
-    let b = body(&bytes)?;
     if flag(&b["off"]) {
         auth(&app).set_browser_push(&id, None);
         return Ok(ok(json!({"on": false})));
@@ -1836,8 +1838,7 @@ async fn push_ws(
 }
 
 /// The app tells which view it shows (chat, another tab, an agent's page): replies skip only the chat.
-async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
+async fn presence(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     let view = seimei_core::util::chars(&as_text(&b["view"]), 20);
     let dev = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
     if !view.is_empty() {
@@ -2226,9 +2227,7 @@ async fn worker_history(
 const MAX_IMAGES: usize = 6;
 const MAX_FILES: usize = 10;
 
-async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
-    let mut b = body(&bytes)?;
-    drop(bytes);
+async fn send(State(app): Shared, JsonObj(mut b): JsonObj) -> ApiResult {
     let said = as_text(&b["text"]).trim().to_string();
     let take_list = |b: &mut Value, k: &str| match b[k].take() {
         Value::Null => Some(vec![]),
@@ -2396,8 +2395,7 @@ async fn interrupt(State(app): Shared) -> Response {
 }
 
 /// The user's tap on a card: approve or deny, with a permission card's option and a note for the agent.
-async fn decide(State(app): Shared, UrlPath(aid): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
+async fn decide(State(app): Shared, UrlPath(aid): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let approve = match b["decision"].as_str() {
         Some("approve") => true,
         Some("deny") => false,
@@ -2417,11 +2415,10 @@ async fn decide(State(app): Shared, UrlPath(aid): UrlPath<String>, bytes: Bytes)
 }
 
 /// A secret card's value, in a POST of its own: it never goes through the event stream, a card's event or the log.
-async fn secret_give(State(app): Shared, UrlPath(aid): UrlPath<String>, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+async fn secret_give(State(app): Shared, UrlPath(aid): UrlPath<String>, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     if other_site(&headers) {
         return Err(text(StatusCode::FORBIDDEN, "forbidden"));
     }
-    let b = body(&bytes)?;
     let Some(value) = b["value"].as_str() else { return Err(bad_request()) };
     let by = requester(&app, &headers).unwrap_or_default();
     Ok(match app.secrets.give(&aid, value, &by) {
@@ -2495,9 +2492,8 @@ pub(crate) async fn said(app: &App, b: &Value) -> Result<(String, String, Vec<Va
 }
 
 /// The user writes to a shikigami on its page.
-async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let w = worker_of(&app, &id)?;
-    let b = body(&bytes)?;
     let (said, shown, chips) = said(&app, &b).await?;
     if said.is_empty() {
         return Err(bad_request());
@@ -2539,16 +2535,15 @@ async fn worker_stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiRes
 }
 
 /// The user changes a shikigami's effort, model, permission mode or wakeup muting (the page's Details and Change sheets).
-async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let w = worker_of(&app, &id)?;
-    let b = body(&bytes)?;
     let pick = |k: &str| Some(as_text(&b[k])).filter(|v| !v.is_empty());
     let quiet = b.get("quiet").and_then(Value::as_bool);
     let tuned = async {
         if let Some(mode) = pick("mode").filter(|m| *m != w.mode()) {
             w.set_mode(&mode).await?;
         }
-        w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, None, None, "the user").await
+        w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, "the user").await
     };
     match tuned.await {
         Ok(_) => Ok(ok(app.pool.info(&w.rec()))),
@@ -2557,9 +2552,8 @@ async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
 }
 
 /// Hide a shikigami from the Agents list, or bring it back; nothing is stopped or deleted.
-async fn worker_archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+async fn worker_archive(State(app): Shared, UrlPath(id): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let w = worker_of(&app, &id)?;
-    let b = body(&bytes)?;
     app.pool.set_archived(&w, flag(&b["archived"])).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(ok(json!({"archived": app.pool.archive.worker(&w.rec())})))
 }
@@ -2668,9 +2662,8 @@ async fn session(
 }
 
 /// Hide one of the user's sessions from the list, or bring it back. The session keeps running.
-async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let sess = user_session(&app, &pid).await?;
-    let b = body(&bytes)?;
     let on = flag(&b["archived"]);
     app.watcher.set_archived(&sess.session_id, on).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(ok(json!({"archived": on})))
@@ -2685,9 +2678,8 @@ async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> ApiR
 }
 
 /// Deliver a user message to one of the user's own sessions through its provider.
-async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let sess = user_session(&app, &pid).await?;
-    let b = body(&bytes)?;
     let lines = attachment_lines(&app, &b["files"]).await?;
     let said = format!("{}{lines}", as_text(&b["text"]).trim());
     if said.trim().is_empty() || said.chars().count() > 20000 {
@@ -2713,10 +2705,9 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
 }
 
 /// Press an option of the session's open question, or answer it in the user's words.
-async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
     let sess = user_session(&app, &pid).await?;
     let path = sessions::transcript_of(&sess.rec);
-    let b = body(&bytes)?;
     if let Some(app) = sess.app() {
         return Err(conflict(format!("Answer this one in {app}")));
     }
@@ -2818,62 +2809,70 @@ mod tests {
     use seimei_core::plugins::Plugins;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn post(port: u16, host: &str, path: &str, bearer: Option<&str>, body: &str) -> (u16, String) {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let auth = bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-        let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        s.write_all(req.as_bytes()).await.unwrap();
-        let mut raw = String::new();
-        s.read_to_string(&mut raw).await.unwrap();
-        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
-        let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        (code, body.to_string())
+    struct TestApp {
+        app: Arc<App>,
+        dir: PathBuf,
+    }
+    impl Drop for TestApp {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
     }
 
-    fn test_app(
+    fn make_app(
         tag: &str,
         brand: Option<&str>,
+        with_auth: bool,
         theme: seimei_core::theme::Config,
         prep: impl FnOnce(&Path, &EventLog, &Plugins),
-    ) -> (Arc<App>, PathBuf) {
+    ) -> TestApp {
         let dir = std::env::temp_dir().join(format!("seimei-server-{tag}-{}", seimei_core::util::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let auth = with_auth.then(|| Arc::new(Auth::new(&dir, "http://localhost")));
         let fcm = seimei_core::push::Fcm::new(dir.join("fcm.json"));
         let wp = seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost");
         let push = match brand {
-            Some(b) => Push::with_brand(events.clone(), None, fcm, wp, b),
-            None => Push::new(events.clone(), None, fcm, wp),
+            Some(b) => Push::with_brand(events.clone(), auth.clone(), fcm, wp, b),
+            None => Push::new(events.clone(), auth.clone(), fcm, wp),
         };
         let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
         prep(&dir, &events, &plugins);
+        let origins = if with_auth { HashSet::from(["http://localhost".into()]) } else { ["https://example.test".into()].into() };
         let app = Arc::new(
             App::new(Setup {
-                events,
-                auth: None,
-                origins: ["https://example.test".into()].into(),
-                web: None,
-                state: dir.clone(),
-                push,
+                events, auth, origins, web: None, state: dir.clone(), push,
                 dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                theme,
+                shikigami: "default".into(), terminal: "sh".into(), plugins, asr: None,
+                voice: seimei_core::voice::Config::from_toml(None), theme,
             })
             .unwrap(),
         );
-        (app, dir)
+        TestApp { app, dir }
+    }
+
+    async fn http_req(port: u16, method: &str, host: &str, path: &str, extra_hdrs: &str, body: &str) -> (u16, HashMap<String, String>, Vec<u8>) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let cl = if body.is_empty() { String::new() } else { format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()) };
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra_hdrs}{cl}Connection: close\r\n\r\n{body}");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let mut lines = head.lines();
+        let code = lines.next().unwrap_or("").split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let headers = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+        (code, headers, raw.get(split + 4..).unwrap_or(&[]).to_vec())
+    }
+
+    async fn spawn_router(r: Router) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = tokio::spawn(async move { let _ = axum::serve(listener, r).await; });
+        (port, h)
     }
 
     async fn body_json(resp: Response) -> Value {
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -2881,190 +2880,106 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut token = String::new();
-        let (app, dir) = test_app("mcp", None, Default::default(), |_, _, plugins| {
+        let ta = make_app("mcp", None, false, Default::default(), |_, _, plugins| {
             plugins.set_http_base(format!("http://127.0.0.1:{port}"));
-            let own = plugins.own_server("seimei", None);
-            token = own["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
+            token = plugins.own_server("seimei", None)["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
         });
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(app)).await;
-        });
-
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, router(ta.app.clone())).await; });
         let host = format!("127.0.0.1:{port}");
-        // Non-localhost Host -> 403 Forbidden.
-        let (code, _) = post(port, "example.test", "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
-        assert_eq!(code, 403);
+        let post = |h: &str, tok: Option<&str>, b: &str| {
+            let (h, b) = (h.to_string(), b.to_string());
+            let hdr = tok.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+            async move { let (c, _, bytes) = http_req(port, "POST", &h, "/_mcp/seimei", &hdr, &b).await; (c, String::from_utf8_lossy(&bytes).into_owned()) }
+        };
+        assert_eq!(post("example.test", Some(&token), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await.0, 403);
+        assert_eq!(post(&host, None, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await.0, 401);
+        assert_eq!(post(&host, Some("bad-token"), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await.0, 401);
 
-        // Missing or invalid bearer token -> 401 Unauthorized.
-        let (code, _) = post(port, &host, "/_mcp/seimei", None, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
-        assert_eq!(code, 401);
-        let (code, _) = post(port, &host, "/_mcp/seimei", Some("bad-token"), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
-        assert_eq!(code, 401);
-
-        // initialize -> 200.
-        let (code, body) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).await;
-        assert_eq!(code, 200);
-        let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
-
-        // notifications/initialized -> 202 Accepted.
-        let (code, _) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
-        assert_eq!(code, 202);
-
-        // tools/list -> 200.
-        let (code, body) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).await;
-        assert_eq!(code, 200);
-        let v: Value = serde_json::from_str(&body).unwrap();
-        assert!(v["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
-
-        // tools/call -> 200.
-        let (code, body) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}"#).await;
-        assert_eq!(code, 200);
-        let v: Value = serde_json::from_str(&body).unwrap();
-        assert!(v["result"]["content"].is_array());
-
+        let (c, b) = post(&host, Some(&token), r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).await;
+        assert_eq!((c, serde_json::from_str::<Value>(&b).unwrap()["result"]["protocolVersion"].as_str()), (200, Some("2025-03-26")));
+        assert_eq!(post(&host, Some(&token), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await.0, 202);
+        let (c, b) = post(&host, Some(&token), r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).await;
+        assert!(c == 200 && serde_json::from_str::<Value>(&b).unwrap()["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
+        let (c, b) = post(&host, Some(&token), r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}"#).await;
+        assert!(c == 200 && serde_json::from_str::<Value>(&b).unwrap()["result"]["content"].is_array());
         server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn local_asr_router_enforces_optional_bearer_token() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (app, dir) = test_app("asr-tok", None, Default::default(), |_, _, _| {});
-        let secret = "test-local-asr-secret".to_string();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, asr::local_router_with_token(app, Some(secret))).await;
-        });
-
-        let get_status = |auth: Option<&'static str>| async move {
-            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let h = auth.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-            let req = format!("GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{h}Connection: close\r\n\r\n");
-            s.write_all(req.as_bytes()).await.unwrap();
-            let mut raw = String::new();
-            s.read_to_string(&mut raw).await.unwrap();
-            raw.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("0").parse::<u16>().unwrap_or(0)
-        };
-
-        assert_eq!(get_status(None).await, 401);
-        assert_eq!(get_status(Some("wrong-secret")).await, 401);
-        assert_eq!(get_status(Some("test-local-asr-secret")).await, 200);
-
+        let ta = make_app("asr-tok", None, false, Default::default(), |_, _, _| {});
+        let (port, server) = spawn_router(asr::local_router_with_token(ta.app.clone(), Some("test-local-asr-secret".into()))).await;
+        let host = format!("127.0.0.1:{port}");
+        for (tok, want) in [(None, 401), (Some("wrong-secret"), 401), (Some("test-local-asr-secret"), 200)] {
+            let hdr = tok.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+            assert_eq!(http_req(port, "GET", &host, "/status", &hdr, "").await.0, want);
+        }
         server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn fresh_session_info_merges_live_status_over_stale_watcher_row() {
-        let cached = Some(json!({
-            "pid": 42, "name": "work", "status": "idle", "waiting_for": null,
-            "project": "demo", "archived": true, "session_id": "old-sid"
-        }));
+        let cached = Some(json!({"pid": 42, "name": "work", "status": "idle", "waiting_for": null, "project": "demo", "archived": true, "session_id": "old-sid"}));
         let sess = Live {
-            pid: 42,
-            session_id: "new-sid".into(),
-            cwd: "/tmp/demo".into(),
-            name: "work".into(),
-            status: "busy".into(),
-            since: 10.0,
-            active: 20.0,
-            kind: "terminal".into(),
-            origin: String::new(),
-            origin_pid: 0,
-            view_pid: 0,
+            pid: 42, session_id: "new-sid".into(), cwd: "/tmp/demo".into(), name: "work".into(), status: "busy".into(),
+            since: 10.0, active: 20.0, kind: "terminal".into(), origin: String::new(), origin_pid: 0, view_pid: 0,
             rec: json!({"status": "waiting", "waitingFor": "permission_prompt"}),
         };
         let info = sessions::registry().for_row(&sess).fresh_info(cached, &sess);
-        assert_eq!(info["status"], "waiting");
-        assert_eq!(info["waiting_for"], "permission_prompt");
-        assert_eq!(info["session_id"], "new-sid");
-        assert_eq!(info["project"], "demo");
-        assert_eq!(info["archived"], true);
+        assert_eq!((&info["status"], &info["waiting_for"], &info["session_id"], &info["project"], &info["archived"]), (&json!("waiting"), &json!("permission_prompt"), &json!("new-sid"), &json!("demo"), &json!(true)));
     }
 
     #[tokio::test]
     async fn worker_history_resets_when_after_exceeds_cold_log() {
-        let (app, dir) = test_app("wh", None, Default::default(), |dir, _, _| {
-            let wdir = dir.join("workers");
-            std::fs::create_dir_all(&wdir).unwrap();
-            let wlog = EventLog::open(&wdir.join("w1.jsonl")).unwrap();
+        let ta = make_app("wh", None, false, Default::default(), |dir, _, _| {
+            std::fs::create_dir_all(dir.join("workers")).unwrap();
+            let wlog = EventLog::open(&dir.join("workers/w1.jsonl")).unwrap();
             let _ = wlog.add(json!({"type": "user", "text": "one"}));
             let _ = wlog.add(json!({"type": "assistant", "text": "two"}));
-            std::fs::write(
-                dir.join("workers.json"),
-                json!([{
-                    "id": "w1", "name": "alpha", "cwd": "/tmp", "task": "t",
-                    "state": "done", "created": 1.0, "ended": 2.0
-                }])
-                    .to_string(),
-            )
-            .unwrap();
+            std::fs::write(dir.join("workers.json"), json!([{"id": "w1", "name": "alpha", "cwd": "/tmp", "task": "t", "state": "done", "created": 1.0, "ended": 2.0}]).to_string()).unwrap();
         });
-        // Stale cursor (after=99 > last_id=2) must reset and return the worker's events.
-        let resp =
-            worker_history(State(app.clone()), UrlPath("w1".into()), Query([("after".into(), "99".into())].into()))
-                .await;
-        let v = body_json(resp).await;
-        assert_eq!(v["reset"], true);
-        assert_eq!(v["events"].as_array().unwrap().len(), 2);
-
-        // Normal cursor (after=1) returns only event 2 without reset.
-        let resp = worker_history(State(app), UrlPath("w1".into()), Query([("after".into(), "1".into())].into())).await;
-        let v = body_json(resp).await;
-        assert_eq!(v["reset"], false);
-        assert_eq!(v["events"].as_array().unwrap().len(), 1);
-        assert_eq!(v["events"][0]["text"], "two");
-        let _ = std::fs::remove_dir_all(&dir);
+        let v = body_json(worker_history(State(ta.app.clone()), UrlPath("w1".into()), Query([("after".into(), "99".into())].into())).await).await;
+        assert_eq!((&v["reset"], v["events"].as_array().unwrap().len()), (&json!(true), 2));
+        let v = body_json(worker_history(State(ta.app.clone()), UrlPath("w1".into()), Query([("after".into(), "1".into())].into())).await).await;
+        assert_eq!((&v["reset"], v["events"].as_array().unwrap().len(), &v["events"][0]["text"]), (&json!(false), 1, &json!("two")));
     }
 
     #[tokio::test]
     async fn history_and_gallery_serve_disk_fallback_events() {
-        let (app, dir) = test_app("hist", None, Default::default(), |_, events, _| {
-            // Seed more than CACHE (64) events so history and gallery hit the disk-fallback scan via spawn_blocking.
+        let ta = make_app("hist", None, false, Default::default(), |_, events, _| {
             let _ = events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
-            for i in 0..80 {
-                let _ = events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
-            }
+            for i in 0..80 { let _ = events.add(json!({"type": "assistant", "text": format!("msg-{i}")})); }
         });
-        let v = body_json(history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await).await;
+        let v = body_json(history(State(ta.app.clone()), Query([("limit".into(), "200".into())].into())).await).await;
         assert_eq!(v["events"].as_array().unwrap().len(), 81);
-
-        let v = body_json(threads::gallery(State(app)).await).await;
-        assert_eq!(v["items"].as_array().unwrap().len(), 1);
-        assert_eq!(v["items"][0]["file"], "f1");
-        let _ = std::fs::remove_dir_all(&dir);
+        let v = body_json(threads::gallery(State(ta.app.clone())).await).await;
+        assert_eq!((v["items"].as_array().unwrap().len(), &v["items"][0]["file"]), (1, &json!("f1")));
     }
 
     #[tokio::test]
     async fn session_stop_route_returns_404_for_missing_or_invalid_pid() {
-        let (app, dir) = test_app("sstop", None, Default::default(), |_, _, _| {});
-        let resp = session_stop(State(app.clone()), UrlPath("not-a-pid".into())).await.into_response();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let resp = session_stop(State(app), UrlPath("999999999".into())).await.into_response();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let _ = std::fs::remove_dir_all(&dir);
+        let ta = make_app("sstop", None, false, Default::default(), |_, _, _| {});
+        for pid in ["not-a-pid", "999999999"] {
+            assert_eq!(session_stop(State(ta.app.clone()), UrlPath(pid.into())).await.into_response().status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]
     async fn external_session_prompts_show_uploads_as_chips() {
-        let (app, dir) = test_app("sfiles", None, Default::default(), |_, _, _| {});
-        let src = dir.join("notes.txt");
+        let ta = make_app("sfiles", None, false, Default::default(), |_, _, _| {});
+        let src = ta.dir.join("notes.txt");
         std::fs::write(&src, b"hello").unwrap();
-        let up = app.uploads.add(&src, None).unwrap();
+        let up = ta.app.uploads.add(&src, None).unwrap();
         let path = up["path"].as_str().unwrap();
         let mut evs = json!([
             {"id": "u1", "type": "user", "text": format!("see this{ATTACHED}{path}")},
             {"id": "u2", "type": "user", "text": format!("{ATTACHED}{path}"), "attachments": [{"path": src, "name": "notes.txt", "kind": "text"}]},
             {"id": "a1", "type": "assistant", "text": format!("quoted{ATTACHED}{path}")},
         ]);
-        session_files(&app, &mut evs);
+        session_files(&ta.app, &mut evs);
         let chip = json!([{"id": up["id"], "name": "notes.txt", "size": 5, "kind": "text"}]);
-        assert_eq!((&evs[0]["text"], &evs[0]["files"]), (&json!("see this"), &chip));
-        assert_eq!((&evs[1]["text"], &evs[1]["files"]), (&json!(""), &chip));
-        assert_eq!(evs[1]["attachments"][0]["path"], json!(src), "a host path outside the deny list stays");
-        assert!(evs[2]["files"].is_null(), "only the user's prompts lose the paths");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((&evs[0]["text"], &evs[0]["files"], &evs[1]["text"], &evs[1]["files"]), (&json!("see this"), &chip, &json!(""), &chip));
+        assert!(evs[1]["attachments"][0]["path"] == json!(src) && evs[2]["files"].is_null());
     }
 
     #[test]
@@ -3074,435 +2989,167 @@ mod tests {
             {"path": "/srv/pics/a.png", "name": "a.png", "kind": "image", "size": 9},
         ]}]);
         hide_denied(&mut evs, &["/srv/keys/".into()]);
-        assert_eq!(evs[0]["attachments"][0], json!({"name": "id.pem", "kind": "file", "denied": true}));
-        assert_eq!(evs[0]["attachments"][1]["path"], "/srv/pics/a.png");
+        assert_eq!((&evs[0]["attachments"][0], &evs[0]["attachments"][1]["path"]), (&json!({"name": "id.pem", "kind": "file", "denied": true}), &json!("/srv/pics/a.png")));
     }
 
     #[tokio::test]
     async fn branding_defaults_to_seimei_and_applies_custom_name() {
-        let make = |brand: Option<&str>| {
-            test_app("brand", brand, Default::default(), |_, events, _| {
-                let _ = events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
-            })
-        };
-
-        // Default branding: "seimei".
-        let (def, dir_def) = make(None);
-        assert_eq!(def.brand, "seimei");
-        let h_def = body_json(hello(State(def.clone())).await).await;
-        assert_eq!((&h_def["seimei"], &h_def["name"]), (&json!(1), &json!("seimei")));
-        assert_eq!(h_def["harnesses"]["default"], harness::KIND);
-        assert_eq!(h_def["harnesses"]["list"][harness::KIND]["effort"], true);
-        assert_eq!(h_def["harnesses"]["items"][0]["id"], harness::KIND);
-        let st = body_json(state_view(State(def.clone())).await).await;
-        assert_eq!(st["harnesses"]["default"], harness::KIND);
-        assert_eq!(st["panels"][0]["id"], "watches");
-        let rule = def
-            .watches
-            .add(seimei_core::watches::NewRule {
-                trigger: "time".into(),
-                target: "1h".into(),
-                note: "check".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let panels = body_json(threads::panels(State(def.clone())).await).await;
-        assert_eq!(panels["panels"][0]["badge"], "1");
-        let rm = threads::panel_action(
-            State(def.clone()),
-            UrlPath(("watches".into(), "remove".into())),
-            Bytes::from(json!({"id": rule["id"]}).to_string()),
-        )
-        .await
-        .unwrap();
+        let make = |brand| make_app("brand", brand, false, Default::default(), |_, ev, _| {
+            let _ = ev.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+        });
+        let def = make(None);
+        let h_def = body_json(hello(State(def.app.clone())).await).await;
+        assert_eq!((def.app.brand.as_str(), &h_def["seimei"], &h_def["name"]), ("seimei", &json!(1), &json!("seimei")));
+        assert_eq!((&h_def["harnesses"]["default"], &h_def["harnesses"]["list"][harness::KIND]["effort"], &h_def["harnesses"]["items"][0]["id"]), (&json!(harness::KIND), &json!(true), &json!(harness::KIND)));
+        let st = body_json(state_view(State(def.app.clone())).await).await;
+        assert_eq!((&st["harnesses"]["default"], &st["panels"][0]["id"]), (&json!(harness::KIND), &json!("watches")));
+        let rule = def.app.watches.add(seimei_core::watches::NewRule { trigger: "time".into(), target: "1h".into(), note: "check".into(), ..Default::default() }).unwrap();
+        assert_eq!(body_json(threads::panels(State(def.app.clone())).await).await["panels"][0]["badge"], "1");
+        let rm = threads::panel_action(State(def.app.clone()), UrlPath(("watches".into(), "remove".into())), Bytes::from(json!({"id": rule["id"]}).to_string())).await.unwrap();
         assert_eq!(body_json(rm).await["ok"], true);
-        let panels_after = body_json(threads::panels(State(def.clone())).await).await;
-        assert!(panels_after["panels"][0]["sections"].is_null());
-        assert_eq!(body_json(me(State(def.clone())).await).await["name"], "seimei");
-        assert_eq!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await["name"], "seimei");
-        assert_eq!(body_json(threads::gallery(State(def.clone())).await).await["items"][0]["from"], "seimei");
+        assert!(body_json(threads::panels(State(def.app.clone())).await).await["panels"][0]["sections"].is_null());
+        assert_eq!(body_json(me(State(def.app.clone())).await).await["name"], "seimei");
+        assert_eq!(body_json(history(State(def.app.clone()), Query(HashMap::new())).await).await["name"], "seimei");
+        assert_eq!(body_json(threads::gallery(State(def.app.clone())).await).await["items"][0]["from"], "seimei");
         {
-            let def_web = def.web.read().unwrap();
-            let def_index = String::from_utf8_lossy(&raw_asset(&def_web.pages["index.html"])).into_owned();
-            let def_login = String::from_utf8_lossy(&raw_asset(&def_web.pages["login.html"])).into_owned();
-            assert!(def_index.contains("<title>seimei</title>"));
-            assert!(def_index.contains("<meta name=\"application-name\" content=\"seimei\">"));
-            assert!(def_login.contains("<h1>seimei</h1>"));
-            let def_manifest: Value =
-                serde_json::from_slice(&raw_asset(&def_web.assets["manifest.webmanifest"])).unwrap();
-            assert_eq!((&def_manifest["name"], &def_manifest["short_name"]), (&json!("seimei"), &json!("seimei")));
+            let w = def.app.web.read().unwrap();
+            let idx = String::from_utf8_lossy(&raw_asset(&w.pages["index.html"])).into_owned();
+            assert!(idx.contains("<title>seimei</title>") && idx.contains("<meta name=\"application-name\" content=\"seimei\">"));
+            assert!(String::from_utf8_lossy(&raw_asset(&w.pages["login.html"])).contains("<h1>seimei</h1>"));
+            let mf: Value = serde_json::from_slice(&raw_asset(&w.assets["manifest.webmanifest"])).unwrap();
+            assert_eq!((&mf["name"], &mf["short_name"]), (&json!("seimei"), &json!("seimei")));
         }
 
-        // Custom branding with HTML-special characters.
-        let (custom, dir_custom) = make(Some("Kuro & <Lab>"));
-        assert_eq!(custom.brand, "Kuro & <Lab>");
-        let h_custom = body_json(hello(State(custom.clone())).await).await;
-        assert_eq!((&h_custom["seimei"], &h_custom["name"]), (&json!(1), &json!("Kuro & <Lab>")));
-        assert!(h_custom["harnesses"]["list"][harness::KIND]["models"].is_array());
-        assert_eq!(body_json(me(State(custom.clone())).await).await["name"], "Kuro & <Lab>");
-        assert_eq!(
-            body_json(history(State(custom.clone()), Query(HashMap::new())).await).await["name"],
-            "Kuro & <Lab>"
-        );
-        assert_eq!(body_json(threads::gallery(State(custom.clone())).await).await["items"][0]["from"], "Kuro & <Lab>");
-        let custom_web = custom.web.read().unwrap();
-        let custom_index = String::from_utf8_lossy(&raw_asset(&custom_web.pages["index.html"])).into_owned();
-        let custom_login = String::from_utf8_lossy(&raw_asset(&custom_web.pages["login.html"])).into_owned();
-        assert!(custom_index.contains("<title>Kuro &amp; &lt;Lab&gt;</title>"));
-        assert!(custom_index.contains("<meta name=\"application-name\" content=\"Kuro &amp; &lt;Lab&gt;\">"));
-        assert!(custom_index.contains("<h1 id=\"title\">Kuro &amp; &lt;Lab&gt;</h1>"));
-        assert!(custom_index.contains("placeholder=\"Message Kuro &amp; &lt;Lab&gt;\""));
-        assert!(custom_login.contains("<h1>Kuro &amp; &lt;Lab&gt;</h1>"));
-        let manifest: Value = serde_json::from_slice(&raw_asset(&custom_web.assets["manifest.webmanifest"])).unwrap();
-        assert_eq!((&manifest["name"], &manifest["short_name"]), (&json!("Kuro & <Lab>"), &json!("Kuro & <Lab>")));
-        let sw_raw = raw_asset(&custom_web.assets["sw.js"]);
-        drop(custom_web);
-        let sw = String::from_utf8_lossy(&sw_raw);
-        assert!(sw.contains("d.title || \"Kuro & <Lab>\""), "{sw}");
-
-        let _ = std::fs::remove_dir_all(&dir_def);
-        let _ = std::fs::remove_dir_all(&dir_custom);
+        let custom = make(Some("Kuro & <Lab>"));
+        let h = body_json(hello(State(custom.app.clone())).await).await;
+        assert_eq!((custom.app.brand.as_str(), &h["name"]), ("Kuro & <Lab>", &json!("Kuro & <Lab>")));
+        assert!(h["harnesses"]["list"][harness::KIND]["models"].is_array());
+        assert_eq!(body_json(me(State(custom.app.clone())).await).await["name"], "Kuro & <Lab>");
+        assert_eq!(body_json(history(State(custom.app.clone()), Query(HashMap::new())).await).await["name"], "Kuro & <Lab>");
+        assert_eq!(body_json(threads::gallery(State(custom.app.clone())).await).await["items"][0]["from"], "Kuro & <Lab>");
+        let w = custom.app.web.read().unwrap();
+        let idx = String::from_utf8_lossy(&raw_asset(&w.pages["index.html"])).into_owned();
+        assert!(idx.contains("<title>Kuro &amp; &lt;Lab&gt;</title>") && idx.contains("<meta name=\"application-name\" content=\"Kuro &amp; &lt;Lab&gt;\">") && idx.contains("<h1 id=\"title\">Kuro &amp; &lt;Lab&gt;</h1>") && idx.contains("placeholder=\"Message Kuro &amp; &lt;Lab&gt;\""));
+        assert!(String::from_utf8_lossy(&raw_asset(&w.pages["login.html"])).contains("<h1>Kuro &amp; &lt;Lab&gt;</h1>"));
+        let mf: Value = serde_json::from_slice(&raw_asset(&w.assets["manifest.webmanifest"])).unwrap();
+        assert_eq!((&mf["name"], &mf["short_name"]), (&json!("Kuro & <Lab>"), &json!("Kuro & <Lab>")));
+        assert!(String::from_utf8_lossy(&raw_asset(&w.assets["sw.js"])).contains("d.title || \"Kuro & <Lab>\""));
     }
 
     #[tokio::test]
     async fn custom_theme_config_flows_to_api_and_web_assets() {
-        let make = |theme_toml: Option<&str>| {
-            let theme =
-                theme_toml.map_or_else(Default::default, |s| seimei_core::theme::Config::from_toml_str(s).unwrap());
-            test_app("theme", None, theme, |_, _, _| {})
-        };
-
-        // Omitted [theme]: no "theme" field in API responses, no custom.json, no seimei-theme meta tag.
-        let (def, dir_def) = make(None);
-        assert!(body_json(hello(State(def.clone())).await).await.get("theme").is_none());
-        assert!(body_json(me(State(def.clone())).await).await.get("theme").is_none());
-        assert!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await.get("theme").is_none());
+        let def = make_app("theme", None, false, Default::default(), |_, _, _| {});
+        assert!(body_json(hello(State(def.app.clone())).await).await.get("theme").is_none());
+        assert!(body_json(me(State(def.app.clone())).await).await.get("theme").is_none());
+        assert!(body_json(history(State(def.app.clone()), Query(HashMap::new())).await).await.get("theme").is_none());
         {
-            let def_web = def.web.read().unwrap();
-            assert!(!def_web.assets.contains_key("themes/custom.json"));
-            assert!(
-                !String::from_utf8_lossy(&raw_asset(&def_web.pages["index.html"])).contains("name=\"seimei-theme\"")
-            );
-            assert!(
-                !String::from_utf8_lossy(&raw_asset(&def_web.pages["login.html"])).contains("name=\"seimei-theme\"")
-            );
+            let w = def.app.web.read().unwrap();
+            assert!(!w.assets.contains_key("themes/custom.json"));
+            assert!(!String::from_utf8_lossy(&raw_asset(&w.pages["index.html"])).contains("name=\"seimei-theme\""));
+            assert!(!String::from_utf8_lossy(&raw_asset(&w.pages["login.html"])).contains("name=\"seimei-theme\""));
         }
 
-        // Custom [theme]: API exposes full resolved palette; web gets custom.json, meta tag, theme-color, manifest, and CSS vars.
-        let (custom, dir_custom) = make(Some(
-            r##"
-name = "Midnight"
-preset = "nord"
-mode = "dark"
-accent = "#f59"
-[dark]
-surface = "#101218"
-[light]
-surface = "#fafbff"
-"##,
-        ));
-        let h = body_json(hello(State(custom.clone())).await).await;
-        assert_eq!(h["theme"]["preset"], "custom");
-        assert_eq!(h["theme"]["mode"], "dark");
-        assert_eq!(h["theme"]["custom"]["name"], "Midnight");
-        assert_eq!(h["theme"]["custom"]["dark"]["surface"], "#101218");
-        assert_eq!(h["theme"]["custom"]["dark"]["primary"], "#ff5599");
-        assert_eq!(h["theme"]["custom"]["light"]["surface"], "#fafbff");
-        assert_eq!(body_json(me(State(custom.clone())).await).await["theme"], h["theme"]);
-        assert_eq!(
-            body_json(history(State(custom.clone()), Query(HashMap::new())).await).await["theme"],
-            h["theme"]
-        );
-
-        let custom_web = custom.web.read().unwrap();
-        let custom_index = String::from_utf8_lossy(&raw_asset(&custom_web.pages["index.html"])).into_owned();
-        let custom_login = String::from_utf8_lossy(&raw_asset(&custom_web.pages["login.html"])).into_owned();
-        assert!(custom_index.contains("<meta name=\"theme-color\" content=\"#101218\">"));
-        assert!(custom_index.contains("<meta name=\"seimei-theme\" content="));
-        assert!(custom_login.contains("<meta name=\"seimei-theme\" content="));
-        let custom_asset: Value =
-            serde_json::from_slice(&raw_asset(&custom_web.assets["themes/custom.json"])).unwrap();
-        assert_eq!(custom_asset["name"], "Midnight");
-        assert_eq!(custom_asset["dark"]["surface"], "#101218");
-        let manifest: Value = serde_json::from_slice(&raw_asset(&custom_web.assets["manifest.webmanifest"])).unwrap();
-        assert_eq!(manifest["background_color"], "#101218");
-        assert_eq!(manifest["theme_color"], "#101218");
-        let css_raw = raw_asset(&custom_web.assets["style.css"]);
-        drop(custom_web);
-        let css = String::from_utf8_lossy(&css_raw);
+        let theme = seimei_core::theme::Config::from_toml_str("name = \"Midnight\"\npreset = \"nord\"\nmode = \"dark\"\naccent = \"#f59\"\n[dark]\nsurface = \"#101218\"\n[light]\nsurface = \"#fafbff\"\n").unwrap();
+        let custom = make_app("theme", None, false, theme, |_, _, _| {});
+        let h = body_json(hello(State(custom.app.clone())).await).await;
+        assert_eq!((&h["theme"]["preset"], &h["theme"]["mode"], &h["theme"]["custom"]["name"]), (&json!("custom"), &json!("dark"), &json!("Midnight")));
+        assert_eq!((&h["theme"]["custom"]["dark"]["surface"], &h["theme"]["custom"]["dark"]["primary"], &h["theme"]["custom"]["light"]["surface"]), (&json!("#101218"), &json!("#ff5599"), &json!("#fafbff")));
+        assert_eq!(body_json(me(State(custom.app.clone())).await).await["theme"], h["theme"]);
+        assert_eq!(body_json(history(State(custom.app.clone()), Query(HashMap::new())).await).await["theme"], h["theme"]);
+        let w = custom.app.web.read().unwrap();
+        let idx = String::from_utf8_lossy(&raw_asset(&w.pages["index.html"])).into_owned();
+        assert!(idx.contains("<meta name=\"theme-color\" content=\"#101218\">") && idx.contains("<meta name=\"seimei-theme\" content="));
+        assert!(String::from_utf8_lossy(&raw_asset(&w.pages["login.html"])).contains("<meta name=\"seimei-theme\" content="));
+        let ca: Value = serde_json::from_slice(&raw_asset(&w.assets["themes/custom.json"])).unwrap();
+        assert_eq!((&ca["name"], &ca["dark"]["surface"]), (&json!("Midnight"), &json!("#101218")));
+        let mf: Value = serde_json::from_slice(&raw_asset(&w.assets["manifest.webmanifest"])).unwrap();
+        assert_eq!((&mf["background_color"], &mf["theme_color"]), (&json!("#101218"), &json!("#101218")));
+        let css = String::from_utf8_lossy(&raw_asset(&w.assets["style.css"])).into_owned();
         assert!(css.contains("--surface:#101218;") && css.contains("--primary:#ff5599;"));
-
-        let _ = std::fs::remove_dir_all(&dir_def);
-        let _ = std::fs::remove_dir_all(&dir_custom);
-    }
-
-    async fn get_raw(port: u16, path: &str, bearer: Option<&str>) -> (u16, HashMap<String, String>, String) {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let auth = bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
-        s.write_all(req.as_bytes()).await.unwrap();
-        let mut raw = String::new();
-        s.read_to_string(&mut raw).await.unwrap();
-        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
-        let mut lines = head.lines();
-        let code = lines.next().unwrap_or("").split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        let mut headers = HashMap::new();
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-            }
-        }
-        (code, headers, body.to_string())
     }
 
     #[tokio::test]
     async fn artifact_endpoint_enforces_auth_and_strict_sandbox_csp() {
-        let dir = std::env::temp_dir().join(format!("seimei-srv-art-{}", seimei_core::util::uuid4()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let auth = Arc::new(Auth::new(&dir, "http://localhost"));
-        let token = auth.new_session("password", "test", None);
-        let push = Push::new(
-            events.clone(),
-            Some(auth.clone()),
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let app = Arc::new(
-            App::new(Setup {
-                events,
-                auth: Some(auth),
-                origins: HashSet::from(["http://localhost".into()]),
-                web: None,
-                state: dir.clone(),
-                push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                theme: Default::default(),
-            })
-            .unwrap(),
-        );
-
+        let ta = make_app("art", None, true, Default::default(), |_, _, _| {});
+        let token = ta.app.auth.as_ref().unwrap().new_session("password", "test", None);
         let html = "<!doctype html><body><script>window.x=1</script></body>";
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
-        let (hid, _, _) = app.artifacts.save("html", html.as_bytes()).unwrap();
-        let (sid, _, _) = app.artifacts.save("svg", svg.as_bytes()).unwrap();
+        let (hid, _, _) = ta.app.artifacts.save("html", html.as_bytes()).unwrap();
+        let (sid, _, _) = ta.app.artifacts.save("svg", svg.as_bytes()).unwrap();
+        let (port, server) = spawn_router(router(ta.app.clone())).await;
+        let get = |path: &str, tok: Option<&str>| {
+            let path = path.to_string();
+            let hdr = tok.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+            async move { let (c, h, b) = http_req(port, "GET", "localhost", &path, &hdr, "").await; (c, h, String::from_utf8_lossy(&b).into_owned()) }
+        };
 
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(app)).await;
-        });
+        assert_eq!(get(&format!("/api/artifacts/{hid}"), None).await.0, 401);
+        let (c, h, b) = get(&format!("/api/artifacts/{hid}"), Some(&token)).await;
+        assert_eq!((c, h.get("content-type").map(String::as_str), h.get("content-security-policy").map(String::as_str), h.get("x-content-type-options").map(String::as_str), h.get("referrer-policy").map(String::as_str), b.as_str()), (200, Some("text/html; charset=utf-8"), Some(SANDBOX_CSP), Some("nosniff"), Some("no-referrer"), html));
 
-        // Unauthenticated requests are rejected with 401.
-        let (code, _, _) = get_raw(port, &format!("/api/artifacts/{hid}"), None).await;
-        assert_eq!(code, 401);
-
-        // Authenticated HTML artifact carries exact strict sandbox CSP and nosniff.
-        let (code, hdrs, body) = get_raw(port, &format!("/api/artifacts/{hid}"), Some(&token)).await;
-        assert_eq!(code, 200);
-        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("text/html; charset=utf-8"));
-        assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(SANDBOX_CSP));
-        assert_eq!(hdrs.get("x-content-type-options").map(String::as_str), Some("nosniff"));
-        assert_eq!(hdrs.get("referrer-policy").map(String::as_str), Some("no-referrer"));
-        assert_eq!(body, html);
-
-        // Authenticated SVG artifact with ?download=1 returns attachment disposition and strict CSP.
-        let (code, hdrs, body) =
-            get_raw(port, &format!("/api/artifacts/{sid}?download=1&name=My%20Chart"), Some(&token)).await;
-        assert_eq!(code, 200);
-        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("image/svg+xml; charset=utf-8"));
-        assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(SANDBOX_CSP));
-        assert_eq!(hdrs.get("content-disposition").map(String::as_str), Some("attachment; filename=\"My Chart.svg\""));
-        assert_eq!(body, svg);
-
-        // Missing or invalid id returns 404.
-        let (code, _, _) = get_raw(port, "/api/artifacts/not-a-valid-id", Some(&token)).await;
-        assert_eq!(code, 404);
-
-        // Regular routes still receive the app shell CSP.
-        let (code, hdrs, _) = get_raw(port, "/api/hello", None).await;
-        assert_eq!(code, 200);
-        assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(CSP));
-
+        let (c, h, b) = get(&format!("/api/artifacts/{sid}?download=1&name=My%20Chart"), Some(&token)).await;
+        assert_eq!((c, h.get("content-type").map(String::as_str), h.get("content-security-policy").map(String::as_str), h.get("content-disposition").map(String::as_str), b.as_str()), (200, Some("image/svg+xml; charset=utf-8"), Some(SANDBOX_CSP), Some("attachment; filename=\"My Chart.svg\""), svg));
+        assert_eq!(get("/api/artifacts/not-a-valid-id", Some(&token)).await.0, 404);
+        let (c, h, _) = get("/api/hello", None).await;
+        assert_eq!((c, h.get("content-security-policy").map(String::as_str)), (200, Some(CSP)));
         server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_stream(app: &Arc<App>, params: StreamParams) -> (mpsc::Receiver<Result<Bytes, Infallible>>, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel(params.cap + 32);
+        let mut sub = app.events.subscribe_client();
+        let a = app.clone();
+        let h = tokio::spawn(async move { stream_events(&a, &HeaderMap::new(), None, &mut sub, &tx, params).await; });
+        (rx, h)
     }
 
     #[tokio::test]
     async fn stream_events_emits_reset_when_cursor_overflows_or_exceeds_head() {
-        let (app, dir) = test_app("sse-reset", None, Default::default(), |_, events, _| {
-            for i in 1..=(STREAM_REPLAY_CAP as i64 + 5) {
-                let _ = events.add(json!({"type": "user", "text": format!("msg {i}")}));
+        let ta = make_app("sse-reset", None, false, Default::default(), |_, ev, _| {
+            for i in 1..=(STREAM_REPLAY_CAP as i64 + 5) { let _ = ev.add(json!({"type": "user", "text": format!("msg {i}")})); }
+        });
+        for (last, cap, want_second) in [
+            (1, STREAM_REPLAY_CAP, Some(6usize)),
+            (1, DEFAULT_RESET_CAP, Some((STREAM_REPLAY_CAP + 5) - DEFAULT_RESET_CAP + 1)),
+            (999_999, DEFAULT_RESET_CAP, None),
+        ] {
+            let (mut rx, task) = spawn_stream(&ta.app, StreamParams { last, ping: DEFAULT_HEARTBEAT, cap });
+            assert_eq!(rx.recv().await.unwrap().unwrap(), Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
+            if let Some(id) = want_second {
+                let second = rx.recv().await.unwrap().unwrap();
+                assert!(String::from_utf8_lossy(&second).starts_with(&format!("id: {id}\n")), "{second:?}");
             }
-        });
-        let (tx, mut rx) = mpsc::channel(STREAM_REPLAY_CAP + 32);
-        let mut sub = app.events.subscribe_client();
-        let app_clone = app.clone();
-        let task = tokio::spawn(async move {
-            stream_events(
-                &app_clone,
-                &HeaderMap::new(),
-                None,
-                &mut sub,
-                &tx,
-                StreamParams { last: 1, ping: DEFAULT_HEARTBEAT, cap: STREAM_REPLAY_CAP },
-            )
-            .await;
-        });
-        let first = rx.recv().await.unwrap().unwrap();
-        assert_eq!(first, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
-        let second = rx.recv().await.unwrap().unwrap();
-        assert!(String::from_utf8_lossy(&second).starts_with("id: 6\n"), "got: {:?}", second);
-        task.abort();
-
-        // Bounded cap (default 250) replays only the requested tail on reset.
-        let (tx_cap, mut rx_cap) = mpsc::channel(DEFAULT_RESET_CAP + 32);
-        let mut sub_cap = app.events.subscribe_client();
-        let app_clone_cap = app.clone();
-        let task_cap = tokio::spawn(async move {
-            stream_events(
-                &app_clone_cap,
-                &HeaderMap::new(),
-                None,
-                &mut sub_cap,
-                &tx_cap,
-                StreamParams { last: 1, ping: DEFAULT_HEARTBEAT, cap: DEFAULT_RESET_CAP },
-            )
-            .await;
-        });
-        let first_cap = rx_cap.recv().await.unwrap().unwrap();
-        assert_eq!(first_cap, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
-        let second_cap = rx_cap.recv().await.unwrap().unwrap();
-        let expected_first_id = (STREAM_REPLAY_CAP + 5) - DEFAULT_RESET_CAP + 1;
-        assert!(
-            String::from_utf8_lossy(&second_cap).starts_with(&format!("id: {expected_first_id}\n")),
-            "got: {:?}",
-            second_cap
-        );
-        task_cap.abort();
-
-        // Cursor ahead of log head also emits reset before replaying the head tail.
-        let (tx2, mut rx2) = mpsc::channel(STREAM_REPLAY_CAP + 32);
-        let mut sub2 = app.events.subscribe_client();
-        let app_clone2 = app.clone();
-        let task2 = tokio::spawn(async move {
-            stream_events(
-                &app_clone2,
-                &HeaderMap::new(),
-                None,
-                &mut sub2,
-                &tx2,
-                StreamParams { last: 999_999, ping: DEFAULT_HEARTBEAT, cap: DEFAULT_RESET_CAP },
-            )
-            .await;
-        });
-        let first2 = rx2.recv().await.unwrap().unwrap();
-        assert_eq!(first2, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
-        task2.abort();
-
-        let _ = std::fs::remove_dir_all(&dir);
+            task.abort();
+        }
     }
 
     #[tokio::test]
     async fn stream_events_gates_session_pulses_by_presence_view() {
-        let (app, dir) = test_app("sse-session-gate", None, Default::default(), |_, _, _| {});
-        let (tx, mut rx) = mpsc::channel(32);
-        let mut sub = app.events.subscribe_client();
-        let app_clone = app.clone();
-        let task = tokio::spawn(async move {
-            stream_events(
-                &app_clone,
-                &HeaderMap::new(),
-                None,
-                &mut sub,
-                &tx,
-                StreamParams { last: 0, ping: Duration::from_secs(60), cap: 250 },
-            )
-            .await;
-        });
-        // Drain the 6 initial snapshot messages (including panels).
+        let ta = make_app("sse-gate", None, false, Default::default(), |_, _, _| {});
+        let (mut rx, task) = spawn_stream(&ta.app, StreamParams { last: 0, ping: Duration::from_secs(60), cap: 250 });
         let mut saw_panels = false;
         for _ in 0..6 {
-            let chunk = String::from_utf8_lossy(&rx.recv().await.unwrap().unwrap()).into_owned();
-            if chunk.contains("\"type\":\"panels\"") {
-                saw_panels = true;
-            }
+            if String::from_utf8_lossy(&rx.recv().await.unwrap().unwrap()).contains("\"type\":\"panels\"") { saw_panels = true; }
         }
-        assert!(saw_panels, "expected panels in initial SSE snapshots");
-        // Not viewing sessions -> "s" pulse is dropped, normal event passes through.
-        app.push.shows(None, "chat");
-        app.events.flash(json!({"type": "s", "pid": 4242}));
-        app.events.flash(json!({"type": "state", "busy": false, "connected": true}));
-        let msg = String::from_utf8_lossy(&rx.recv().await.unwrap().unwrap()).into_owned();
-        assert!(msg.contains("\"type\":\"state\""), "expected state after dropped s, got: {msg}");
-
-        // Switch presence to "session" -> "s" pulse is delivered immediately.
-        app.push.shows(None, "session");
-        app.events.flash(json!({"type": "s", "pid": 4242}));
+        assert!(saw_panels);
+        ta.app.push.shows(None, "chat");
+        ta.app.events.flash(json!({"type": "s", "pid": 4242}));
+        ta.app.events.flash(json!({"type": "state", "busy": false, "connected": true}));
+        assert!(String::from_utf8_lossy(&rx.recv().await.unwrap().unwrap()).contains("\"type\":\"state\""));
+        ta.app.push.shows(None, "session");
+        ta.app.events.flash(json!({"type": "s", "pid": 4242}));
         let msg2 = String::from_utf8_lossy(&rx.recv().await.unwrap().unwrap()).into_owned();
-        assert!(msg2.contains("\"type\":\"s\"") && msg2.contains("4242"), "expected s pulse, got: {msg2}");
+        assert!(msg2.contains("\"type\":\"s\"") && msg2.contains("4242"));
         task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    async fn get_bytes(
-        port: u16,
-        path: &str,
-        extra_headers: &str,
-    ) -> (u16, HashMap<String, String>, Vec<u8>) {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra_headers}Connection: close\r\n\r\n");
-        s.write_all(req.as_bytes()).await.unwrap();
-        let mut raw = Vec::new();
-        s.read_to_end(&mut raw).await.unwrap();
-        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
-        let head = String::from_utf8_lossy(&raw[..split]);
-        let body = if split + 4 <= raw.len() { raw[split + 4..].to_vec() } else { Vec::new() };
-        let mut lines = head.lines();
-        let code = lines.next().unwrap_or("").split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        let mut headers = HashMap::new();
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-            }
-        }
-        (code, headers, body)
     }
 
     fn make_test_png(w: u32, h: u32) -> Vec<u8> {
-        fn crc32(bytes: &[u8]) -> u32 {
-            let mut crc: u32 = 0xffff_ffff;
-            for &b in bytes {
-                crc ^= b as u32;
-                for _ in 0..8 {
-                    crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-                }
-            }
-            !crc
-        }
-        fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            let start = out.len();
-            out.extend_from_slice(tag);
-            out.extend_from_slice(data);
-            let c = crc32(&out[start..]);
-            out.extend_from_slice(&c.to_be_bytes());
-        }
         let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
         for y in 0..h {
-            raw.push(0); // filter type None
+            raw.push(0);
             for x in 0..w {
                 let v = ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 0xff) as u8;
-                raw.push(v);
-                raw.push(v.wrapping_add(50));
-                raw.push((x ^ y) as u8);
+                raw.extend_from_slice(&[v, v.wrapping_add(50), (x ^ y) as u8]);
             }
         }
         use std::io::Write;
@@ -3510,10 +3157,18 @@ surface = "#fafbff"
         enc.write_all(&raw).unwrap();
         let idat = enc.finish().unwrap();
         let mut out = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        let chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let crc = out[start..].iter().fold(0xffff_ffffu32, |c, &b| (0..8).fold(c ^ b as u32, |c, _| if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 }));
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        };
         let mut ihdr = Vec::with_capacity(13);
         ihdr.extend_from_slice(&w.to_be_bytes());
         ihdr.extend_from_slice(&h.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
         chunk(&mut out, b"IHDR", &ihdr);
         chunk(&mut out, b"IDAT", &idat);
         chunk(&mut out, b"IEND", &[]);
@@ -3522,47 +3177,26 @@ surface = "#fafbff"
 
     #[tokio::test]
     async fn get_json_etag_and_local_webp_thumb() {
-        let (app, dir) = test_app("etag-thumb", None, Default::default(), |_, _, _| {});
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(app)).await;
-        });
+        let ta = make_app("etag-thumb", None, false, Default::default(), |_, _, _| {});
+        let (port, server) = spawn_router(router(ta.app.clone())).await;
 
-        // GET /api/hello emits a weak ETag and returns 304 on matching If-None-Match.
-        let (code, hdrs, body) = get_bytes(port, "/api/hello", "").await;
-        assert_eq!(code, 200);
-        let etag = hdrs.get("etag").expect("weak etag header").clone();
-        assert!(etag.starts_with("W/\""), "expected weak etag, got {etag}");
-        assert!(!body.is_empty());
+        let (code, hdrs, body) = http_req(port, "GET", "localhost", "/api/hello", "", "").await;
+        let etag = hdrs.get("etag").unwrap().clone();
+        assert!(code == 200 && etag.starts_with("W/\"") && !body.is_empty());
+        let (c304, h304, b304) = http_req(port, "GET", "localhost", "/api/hello", &format!("If-None-Match: {etag}\r\n"), "").await;
+        assert_eq!((c304, h304.get("etag").map(String::as_str), b304.is_empty()), (304, Some(etag.as_str()), true));
 
-        let (code304, hdrs304, body304) = get_bytes(port, "/api/hello", &format!("If-None-Match: {etag}\r\n")).await;
-        assert_eq!(code304, 304);
-        assert_eq!(hdrs304.get("etag").map(String::as_str), Some(etag.as_str()));
-        assert!(body304.is_empty());
-
-        // /api/local?raw=1&w=thumb converts a >64 KiB PNG to WebP and honors ETag/304.
-        let png_path = dir.join("big.png");
+        let png_path = ta.dir.join("big.png");
         let png_bytes = make_test_png(256, 256);
-        assert!(png_bytes.len() > (64 << 10), "expected >64 KiB test PNG, got {}", png_bytes.len());
+        assert!(png_bytes.len() > (64 << 10));
         std::fs::write(&png_path, &png_bytes).unwrap();
-        let orig_len = png_bytes.len() as u64;
-        let encoded = percent_encoding::utf8_percent_encode(
-            &png_path.display().to_string(),
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
+        let encoded = percent_encoding::utf8_percent_encode(&png_path.display().to_string(), percent_encoding::NON_ALPHANUMERIC).to_string();
         let url = format!("/api/local?raw=1&w=thumb&path={encoded}");
-        let (code, hdrs, thumb_body) = get_bytes(port, &url, "").await;
-        assert_eq!(code, 200);
-        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("image/webp"));
-        assert!((thumb_body.len() as u64) < orig_len, "thumb {} should be smaller than {orig_len}", thumb_body.len());
-        let local_etag = hdrs.get("etag").expect("local etag").clone();
-        let (code304_2, _, body304_2) = get_bytes(port, &url, &format!("If-None-Match: {local_etag}\r\n")).await;
-        assert_eq!(code304_2, 304);
-        assert!(body304_2.is_empty());
-
+        let (code, hdrs, thumb) = http_req(port, "GET", "localhost", &url, "", "").await;
+        assert!(code == 200 && hdrs.get("content-type").map(String::as_str) == Some("image/webp") && thumb.len() < png_bytes.len());
+        let local_etag = hdrs.get("etag").unwrap().clone();
+        let (c304, _, b304) = http_req(port, "GET", "localhost", &url, &format!("If-None-Match: {local_etag}\r\n"), "").await;
+        assert!(c304 == 304 && b304.is_empty());
         server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -233,30 +233,10 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
     let w = first
         .pool
         .summon(seimei_core::workers::Summon {
-            account: None,
             name: "cutter".into(),
             task: "the first task".into(),
             cwd: work.display().to_string(),
-            model: String::new(),
-            effort: None,
             context: "256k".into(),
-            subagents: String::new(),
-            project: None,
-            link: None,
-            tools: vec![],
-            mode: None,
-            harness: None,
-            worktree: None,
-            base_ref: None,
-            quiet: false,
-            ephemeral: false,
-            timeout_mins: None,
-            handoff_from: None,
-            role: None,
-            can_message: vec![],
-            max_peer_turns: None,
-            channels: vec![],
-            max_channel_messages: None,
             ..Default::default()
         })
         .await

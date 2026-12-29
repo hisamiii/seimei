@@ -144,30 +144,12 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
 
     // Make it a shikigami: it summons with the thread as context, and the thread goes read-only.
     let s = Summon {
-        account: None,
         name: "repaste-check".into(),
         task: "compare the temps".into(),
         cwd: work.display().to_string(),
         model: "sonnet".into(),
         effort: Some("high".into()),
         context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
-        harness: None,
-        worktree: None,
-        base_ref: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        channels: vec![],
-        max_channel_messages: None,
         ..Default::default()
     };
     let sw = pool.thread_to_shikigami(&w, s).await.unwrap();
