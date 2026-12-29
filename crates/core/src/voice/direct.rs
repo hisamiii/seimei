@@ -854,6 +854,44 @@ impl Direct {
         }
     }
 
+    /// Update user voice-level gate and build shared barge/fold context lines for an outgoing turn.
+    fn finish_turn_context(&mut self) -> Vec<String> {
+        if let Some(db) = self.turn.db {
+            self.user_levels.push_back(db);
+            if self.user_levels.len() > USER_TURNS {
+                self.user_levels.pop_front();
+            }
+            let user = self.user_levels.iter().copied().fold(f64::INFINITY, f64::min);
+            self.user_db = Some(user);
+            let gate = self.s.v.cfg.floor_db.max(user - self.s.v.cfg.near_db);
+            self.cutter.set_gate(Some(gate));
+            eprintln!("seimei: voice: turn at {db:.0} dB, the user at {user:.0} dB, voice opens at {gate:.0} dB");
+        }
+        let mut extra = vec![];
+        if let Some(heard) = self.folded.take() {
+            let heard = if heard.is_empty() {
+                "They heard none of your reply to it.".to_string()
+            } else {
+                format!("They heard your reply to it up to \"{}\" and no further.", chars(&heard, 300))
+            };
+            extra.push(format!(
+                "[voice call: the user goes on from their last message, which they had not finished: answer both as one request. {heard}]"
+            ));
+            self.play.cut = None;
+        }
+        if let Some(cut) = self.play.cut.take() {
+            extra.push(format!("[voice call: the user cut your last reply off after \"{}\"]", chars(&cut, 300)));
+        }
+        extra
+    }
+
+    fn discard_turn(&mut self) {
+        if let Some(heard) = self.folded.take().filter(|h| !h.is_empty()) {
+            self.play.cut = Some(heard);
+        }
+        self.new_turn();
+    }
+
     /// The turn ended and every word (or native audio) is in: send to the dispatcher.
     fn maybe_send(&mut self) {
         if !self.turn.ended || !self.all_heard() {
@@ -863,38 +901,9 @@ impl Direct {
             let pcm = std::mem::take(&mut self.turn.native_pcm);
             let t = self.turn.timing.take();
             if self.turn.far_only || pcm.is_empty() {
-                if let Some(heard) = self.folded.take().filter(|h| !h.is_empty()) {
-                    self.play.cut = Some(heard);
-                }
-                self.new_turn();
-                return;
+                return self.discard_turn();
             }
-            if let Some(db) = self.turn.db {
-                self.user_levels.push_back(db);
-                if self.user_levels.len() > USER_TURNS {
-                    self.user_levels.pop_front();
-                }
-                let user = self.user_levels.iter().copied().fold(f64::INFINITY, f64::min);
-                self.user_db = Some(user);
-                let gate = self.s.v.cfg.floor_db.max(user - self.s.v.cfg.near_db);
-                self.cutter.set_gate(Some(gate));
-                eprintln!("seimei: voice: turn at {db:.0} dB, the user at {user:.0} dB, voice opens at {gate:.0} dB");
-            }
-            let mut extra = vec![];
-            if let Some(heard) = self.folded.take() {
-                let heard = if heard.is_empty() {
-                    "They heard none of your reply to it.".to_string()
-                } else {
-                    format!("They heard your reply to it up to \"{}\" and no further.", chars(&heard, 300))
-                };
-                extra.push(format!(
-                    "[voice call: the user goes on from their last message, which they had not finished: answer both as one request. {heard}]"
-                ));
-                self.play.cut = None;
-            }
-            if let Some(cut) = self.play.cut.take() {
-                extra.push(format!("[voice call: the user cut your last reply off after \"{}\"]", chars(&cut, 300)));
-            }
+            let extra = self.finish_turn_context();
             let audio = wav(&pcm);
             let id = self.s.v.dispatcher.send_spoken_audio(&audio, &extra.join("\n"));
             self.mine.insert(id);
@@ -937,47 +946,16 @@ impl Direct {
             if !words.is_empty() {
                 eprintln!("seimei: voice: only fillers, no turn: {words:?}");
             }
-            // Nothing came of it: a cut reply stays cut, but no message goes on from the last one.
-            if let Some(heard) = self.folded.take().filter(|h| !h.is_empty()) {
-                self.play.cut = Some(heard);
-            }
-            self.new_turn();
-            return;
+            return self.discard_turn();
         }
-        // The user's level, for telling their voice from others'.
-        if let Some(db) = self.turn.db {
-            self.user_levels.push_back(db);
-            if self.user_levels.len() > USER_TURNS {
-                self.user_levels.pop_front();
-            }
-            let user = self.user_levels.iter().copied().fold(f64::INFINITY, f64::min);
-            self.user_db = Some(user);
-            let gate = self.s.v.cfg.floor_db.max(user - self.s.v.cfg.near_db);
-            self.cutter.set_gate(Some(gate));
-            eprintln!("seimei: voice: turn at {db:.0} dB, the user at {user:.0} dB, voice opens at {gate:.0} dB");
-        }
-        let mut extra = vec![];
+        let mut extra = self.finish_turn_context();
         let language = language_of(&words, &self.s.v.cfg.additional_languages);
         if let Some(lang) = language
             && lang != self.s.v.cfg.default_language
         {
-            extra.push(format!("[voice call: the user spoke {}; answer in it]", language_name(lang)));
+            extra.insert(0, format!("[voice call: the user spoke {}; answer in it]", language_name(lang)));
         }
         self.language = language.unwrap_or(&self.language).to_string();
-        if let Some(heard) = self.folded.take() {
-            let heard = if heard.is_empty() {
-                "They heard none of your reply to it.".to_string()
-            } else {
-                format!("They heard your reply to it up to \"{}\" and no further.", chars(&heard, 300))
-            };
-            extra.push(format!(
-                "[voice call: the user goes on from their last message, which they had not finished: answer both as one request. {heard}]"
-            ));
-            self.play.cut = None;
-        }
-        if let Some(cut) = self.play.cut.take() {
-            extra.push(format!("[voice call: the user cut your last reply off after \"{}\"]", chars(&cut, 300)));
-        }
         let id = self.s.v.dispatcher.send_spoken(&words, &extra.join("\n"));
         self.mine.insert(id);
         self.answering = Some(id);

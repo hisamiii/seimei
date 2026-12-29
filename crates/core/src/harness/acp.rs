@@ -974,6 +974,84 @@ fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
     false
 }
 
+/// Whether a file path argument stays inside `cwd` (after resolving relative paths).
+fn path_in_workspace(input: &Value, cwd: &Path) -> bool {
+    const KEYS: [&str; 6] = ["file_path", "path", "abs_path", "Path", "TargetFile", "AbsolutePath"];
+    let mut found = false;
+    for key in KEYS {
+        let Some(raw) = input[key].as_str().filter(|s| !s.is_empty()) else { continue };
+        found = true;
+        let expanded = PathBuf::from(crate::paths::expand(raw));
+        let full = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
+        let norm = normalize_lexical(&full);
+        let root = normalize_lexical(cwd);
+        if !norm.starts_with(&root) {
+            return false;
+        }
+    }
+    found
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether a shell command looks destructive or reaches outside the worker workspace.
+fn destructive_or_external_command(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    const DANGER: [&str; 14] = [
+        "rm -rf",
+        "rm -fr",
+        "git push --force",
+        "git push -f",
+        "git reset --hard",
+        "mkfs",
+        "dd if=",
+        "shutdown",
+        "reboot",
+        "poweroff",
+        "systemctl ",
+        "rc-service ",
+        "sudo ",
+        "doas ",
+    ];
+    DANGER.iter().any(|p| low.contains(p))
+}
+
+/// Worker permission check for ACP/Codex agents: always enforces `deny_paths`, and makes `"auto"` workspace-autonomous.
+pub fn acp_worker_mode(mode: &str, tool: &str, input: &Value, cwd: &Path, own: &[String], denied: &[String]) -> Mode {
+    if path_denied(input, cwd, denied) {
+        return Mode::Deny("path is in [approvals] deny_paths".into());
+    }
+    if mode == "auto" {
+        if own.iter().any(|p| tool.strip_prefix(p.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("__")))
+            || matches!(tool, "Read" | "Grep" | "Glob" | "job_output" | "job_kill")
+        {
+            return Mode::Allow;
+        }
+        return match tool {
+            "Write" if path_in_workspace(input, cwd) => Mode::Allow,
+            "Bash" => {
+                let cmd = input["command"].as_str().unwrap_or("");
+                if cmd.is_empty() || destructive_or_external_command(cmd) { Mode::Card } else { Mode::Allow }
+            }
+            _ => Mode::Card,
+        };
+    }
+    acp_mode(mode, tool, own)
+}
+
 /// Side-thread permission check for ACP agents: look-up tools only, denied paths blocked, never a card.
 pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String]) -> Mode {
     if !THREAD_TOOLS.contains(&tool) {
@@ -1891,5 +1969,32 @@ mod tests {
         for err in ["no session abc-123", "unknown session id", "session not found", "invalid session format"] {
             assert!(!is_transient_load_error(err), "expected non-transient: {err}");
         }
+    }
+
+    #[test]
+    fn acp_worker_mode_enforces_auto_workspace_and_deny_paths() {
+        let cwd = Path::new("/tmp/worktree");
+        let denied = vec!["/tmp/worktree/secret/".into()];
+        // Auto mode allows in-workspace writes and safe commands, cards outside/destructive actions.
+        assert_eq!(acp_worker_mode("auto", "Write", &json!({"file_path": "src/main.rs"}), cwd, &[], &denied), Mode::Allow);
+        assert_eq!(acp_worker_mode("auto", "Write", &json!({"file_path": "/etc/hosts"}), cwd, &[], &denied), Mode::Card);
+        assert_eq!(acp_worker_mode("auto", "Bash", &json!({"command": "cargo test"}), cwd, &[], &denied), Mode::Allow);
+        assert_eq!(acp_worker_mode("auto", "Bash", &json!({"command": "rm -rf /tmp/x"}), cwd, &[], &denied), Mode::Card);
+        // deny_paths is always enforced, even in auto and bypassPermissions.
+        assert!(matches!(
+            acp_worker_mode("auto", "Read", &json!({"file_path": "/tmp/worktree/secret/key"}), cwd, &[], &denied),
+            Mode::Deny(_)
+        ));
+        assert!(matches!(
+            acp_worker_mode(
+                "bypassPermissions",
+                "Write",
+                &json!({"file_path": "/tmp/worktree/secret/key"}),
+                cwd,
+                &[],
+                &denied
+            ),
+            Mode::Deny(_)
+        ));
     }
 }

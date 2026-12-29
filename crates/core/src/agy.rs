@@ -1569,7 +1569,7 @@ pub fn quota_config(
     agents: &BTreeMap<String, Agent>,
 ) -> Option<QuotaPoll> {
     for h in [Some(disp_harness), worker_harness].into_iter().flatten() {
-        let Some(name) = h.strip_prefix("acp:") else { continue };
+        let name = crate::harness::canonical_id(h);
         let Some(agent) = agents.get(name) else { continue };
         let command = PathBuf::from(&agent.command);
         if is_binary(&command) {

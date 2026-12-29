@@ -745,7 +745,7 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
                 }
 
                 ConfigSection("Dispatcher & models", openSection == "dispatcher", { openSection = if (openSection == "dispatcher") "" else "dispatcher" }) {
-                    Field("Dispatcher harness", draft.dispHarness, { draft = draft.copy(dispHarness = it) }, "default or acp:<name>")
+                    Field("Dispatcher harness", draft.dispHarness, { draft = draft.copy(dispHarness = it) }, "default or agent name")
                     Field("Dispatcher model", draft.dispModel, { draft = draft.copy(dispModel = it) }, "Uses work model")
                     ChipRow("Reasoning effort", CONFIG_EFFORTS, draft.dispEffort, labelOf = { it.ifEmpty { "Default" } }) {
                         draft = draft.copy(dispEffort = it)
@@ -765,7 +765,7 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
                 }
 
                 ConfigSection("Agents & workers", openSection == "agents", { openSection = if (openSection == "agents") "" else "agents" }) {
-                    Field("Default worker harness", draft.workerHarness, { draft = draft.copy(workerHarness = it) }, "default or acp:<name>")
+                    Field("Default worker harness", draft.workerHarness, { draft = draft.copy(workerHarness = it) }, "default or agent name")
                     for ((idx, agent) in draft.agents.withIndex()) {
                         Column(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(tk.container)

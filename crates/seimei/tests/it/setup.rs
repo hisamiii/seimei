@@ -79,10 +79,10 @@ fn text(o: &Output) -> String {
 #[test]
 fn setup_first_run_then_again() {
     let h = Home::new("first");
-    // port, origin, about, plan, terminal, six plugins (desktop, browser, music, queue, watch, peers: only music), a too-short password, then a good one twice, the terminal bridge, start now.
-    let answers = "9100\nhttps://seimei.example.net\ntest box\npro\nfoot -D {cwd} -T {title}\nn\nn\ny\n\n\n\nshort\nshort\n\
+    // port, origin, about, plan, worker permissions, terminal, six plugins (desktop, browser, music, queue, watch, peers: only music), a too-short password, then a good one twice, the terminal bridge, start now.
+    let answers = "9100\nhttps://seimei.example.net\ntest box\npro\nbypass\nfoot -D {cwd} -T {title}\nn\nn\ny\n\n\n\nshort\nshort\n\
                    correct horse\ncorrect horse\ny\ny\n";
-    let o = h.run(&["setup"], answers);
+    let o = h.run(&["init"], answers);
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("Claude Code 2.1.296 found"), "{out}");
@@ -92,6 +92,7 @@ fn setup_first_run_then_again() {
     assert_eq!(cfg["server"]["port"].as_integer(), Some(9100));
     assert_eq!(cfg["server"]["origin"].as_str(), Some("https://seimei.example.net"));
     assert_eq!(cfg["host"]["about"].as_str(), Some("test box"));
+    assert_eq!(cfg["workers"]["permissions"].as_str(), Some("bypass"));
     assert_eq!(cfg["plugins"]["enabled"].as_array().unwrap(), &[toml::Value::String("music".into())]);
     assert_eq!(cfg["sessions"]["terminal"].as_str(), Some("foot -D {cwd} -T {title}"));
     assert_eq!(cfg["dispatcher"]["model"].as_str(), Some("sonnet"), "the plan's");
@@ -128,12 +129,13 @@ fn setup_first_run_then_again() {
 fn setup_defaults_and_no_agent_cli() {
     let h = Home::new("defaults");
     // Every default (end of input) but the password, no terminal bridge and no start.
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     let cfg: toml::Table = h.read("cfg/seimei/config.toml").parse().unwrap();
     assert_eq!(cfg["server"]["port"].as_integer(), Some(8417));
     assert_eq!(cfg["server"]["origin"].as_str(), Some("https://box.tail1234.ts.net"), "the tailnet's");
+    assert_eq!(cfg["workers"]["permissions"].as_str(), Some("auto"));
     assert!(out.contains("tailscale serve --bg 8417"), "{out}");
     assert!(cfg["plugins"]["enabled"].as_array().unwrap().is_empty());
     assert_eq!(cfg["sessions"]["terminal"].as_str(), Some("kitty -d {cwd} --title {title}"), "the one found");
@@ -152,7 +154,7 @@ fn setup_defaults_and_no_agent_cli() {
     // Without the default harness CLI, setup warns, skips the plan prompt, and still completes.
     let h = Home::new("noclaude");
     std::fs::remove_file(h.base.join("bin/claude")).unwrap();
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("Warning: Claude Code was not found"), "{out}");
@@ -165,15 +167,15 @@ fn setup_defaults_and_no_agent_cli() {
     let agy = h.base.join("bin/agy");
     std::fs::write(&agy, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&agy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("Claude Code was not found; found agy."), "{out}");
     assert!(!out.contains("Plan [max]"), "{out}");
     let cfg: toml::Table = h.read("cfg/seimei/config.toml").parse().unwrap();
-    assert_eq!(cfg["dispatcher"]["harness"].as_str(), Some("acp:agy"));
+    assert_eq!(cfg["dispatcher"]["harness"].as_str(), Some("agy"));
     assert!(cfg["dispatcher"].get("model").is_none());
-    assert_eq!(cfg["workers"]["harness"].as_str(), Some("acp:agy"));
+    assert_eq!(cfg["workers"]["harness"].as_str(), Some("agy"));
     assert_eq!(cfg["agents"]["agy"]["command"].as_str(), Some("agy"));
     assert_eq!(cfg["agents"]["agy"]["args"].as_array().unwrap(), &[toml::Value::String("acp".into())]);
 
@@ -182,15 +184,15 @@ fn setup_defaults_and_no_agent_cli() {
     let codex = h.base.join("bin/codex");
     std::fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    // port, reach, about, harness=codex, terminal, 6 plugins, password x2, bridge=n, start=n.
-    let o = h.run(&["setup"], "\n\n\ncodex\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    // port, reach, about, harness=codex, worker_perms, terminal, 6 plugins, password x2, bridge=n, start=n.
+    let o = h.run(&["setup"], "\n\n\ncodex\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(!out.contains("Plan [max]"), "{out}");
     let cfg: toml::Table = h.read("cfg/seimei/config.toml").parse().unwrap();
-    assert_eq!(cfg["dispatcher"]["harness"].as_str(), Some("acp:codex"));
+    assert_eq!(cfg["dispatcher"]["harness"].as_str(), Some("codex"));
     assert!(cfg["dispatcher"].get("model").is_none());
-    assert_eq!(cfg["workers"]["harness"].as_str(), Some("acp:codex"));
+    assert_eq!(cfg["workers"]["harness"].as_str(), Some("codex"));
     assert_eq!(cfg["agents"]["codex"]["command"].as_str(), Some("codex"));
     assert_eq!(cfg["agents"]["codex"]["protocol"].as_str(), Some("codex"));
 }
@@ -199,7 +201,7 @@ fn setup_defaults_and_no_agent_cli() {
 fn setup_openrc_service() {
     let mut h = Home::new("openrc");
     h.init = "openrc";
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\ny\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\ny\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     if Path::new("/etc/user/init.d/seimei").exists() {
@@ -253,8 +255,8 @@ fn setup_browser_host() {
     let h = Home::new("browser");
     std::fs::create_dir_all(h.base.join(".librewolf")).unwrap();
     std::fs::create_dir_all(h.base.join(".config/chromium")).unwrap();
-    // port, reach, about, plan, terminal; plugins: only the browser; the password twice, no bridge, no start.
-    let answers = "\n\n\n\n\nn\ny\nn\nn\nn\nn\nlong enough\nlong enough\nn\nn\n";
+    // port, reach, about, plan, worker_perms, terminal; plugins: only the browser; the password twice, no bridge, no start.
+    let answers = "\n\n\n\n\n\nn\ny\nn\nn\nn\nn\nlong enough\nlong enough\nn\nn\n";
     let o = h.run(&["setup"], answers);
     let out = text(&o);
     assert!(o.status.success(), "{out}");

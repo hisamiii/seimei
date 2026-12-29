@@ -235,7 +235,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let t = NewThread { text: "!say title: acp tangent\\nfound the answer".into(), ..NewThread::default() };
     let w = pool.start_thread(t).await.unwrap();
     assert!(idle(&w).await);
-    assert_eq!(w.rec().harness.as_deref(), Some("acp:fake"));
+    assert_eq!(w.rec().harness.as_deref(), Some("fake"));
     assert_eq!(w.rec().model, "opus");
     assert_eq!(w.name(), "acp tangent");
     let last = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
@@ -280,6 +280,6 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let second = make();
     let again = second.pool.thread(&w.id).unwrap();
     assert_eq!(again.name(), "acp tangent");
-    assert_eq!(again.rec().harness.as_deref(), Some("acp:fake"));
+    assert_eq!(again.rec().harness.as_deref(), Some("fake"));
     assert_eq!(again.rec().model, "opus");
 }

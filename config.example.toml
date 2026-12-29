@@ -171,41 +171,51 @@ enabled = []
 # draft = true                      # rare words of the composer's draft
 # auto = true                       # the nightly list of your own rare words
 
+[workers]
+# permissions = "auto"              # "auto" (workspace-autonomous default), "bypass" (recommended for multi-agent orchestration), or "ask"
+# harness = "claude"                # default harness or an [agents.<name>] id
+
+# Generic outbound notification sinks: webhook or command, bounded timeout, fail-safe.
+# [notify.slack]
+# type = "webhook"
+# url = "https://hooks.example.com/services/..."
+# events = ["approval", "ping"]
+# timeout_secs = 5
+
+# Lifecycle event hooks triggered by EventLog events (JSON payload on stdin + SEIMEI_EVENT env).
+# [hooks.approval]
+# command = ["/path/to/on-approval.sh"]
+# timeout_secs = 5
+
 [voice]
-# Voice mode (docs/voice.md): a Phonic voice partner that talks, looks things up and hands actions to the dispatcher.
+# Direct voice mode (docs/voice-direct.md): the dispatcher answers directly over /api/voice/ws.
 # on = false
-# key_file = "~/.config/phonic/api_key"
-# voice = ""                        # a Phonic voice id; empty for its default
-# turn_taking = "eager"
-# intelligence_level = "standard"  # "high": a more capable model, "standard": lower latency
-# audio_speed = 1.0                 # how fast the partner talks, 0.5 to 1.5
+# audio_speed = 1.0                 # how fast the voice talks, 0.5 to 1.5
 # default_language = "en"
 # additional_languages = []         # e.g. ["ru", "uk"]
-# multilingual_mode = "auto"        # each turn's language; "request" when asked, "initial" from the first turn
-# idle = 300                        # seconds of silence before a call ends
-# sections = ["style", "chat", "board", "work", "notes", "memory"]
-# memory = ""                       # a folder with MEMORY.md and one .md file per memory
-# roots = ["~/projects"]            # folders the partner may read and search
-# keywords = []                     # more words for speech recognition, e.g. project names
-# pronounce = {}                    # e.g. { NPU = "N P U" }
-# search_key_file = "~/.config/seimei/openrouter-key"   # without a key there are no web tools
-# search_model = "openai/gpt-4.1-mini"
-# Direct mode (docs/voice-direct.md): the dispatcher answers. Uses [asr] google_key_file (or [asr] key_file on OpenRouter).
-# engine = "phonic"                 # "direct" for direct mode
-# native_audio = false              # send turn WAV straight to the dispatcher (zero ASR); automatic when no ASR key is set
+# keywords = []                     # extra words for speech recognition, e.g. project names
+# native_audio = false              # send turn WAV straight to the dispatcher (zero ASR)
 # end_native_ms = 1400              # silence in ms that ends a turn in native-audio mode
-# google_tts_model = "gemini-3.8-flash-lite-tts"   # direct Gemini TTS model ("gemini-3.8-flash-tts" for higher fidelity)
-# google_tts_voice = "Zephyr"                      # direct Gemini prebuilt or designed voice id (e.g. "voice_...")
-# google_tts_instructions = ""                     # optional style instructions (speechMetadata.style)
-# google_key_file = ""                             # optional override for [asr] google_key_file
-# heygen_voice = ""                 # a voice in your HeyGen account, spoken on HeyGen's own API; empty to skip HeyGen
-# heygen_model = "heygen-voice-1-turbo"   # HeyGen speech model
-# heygen_key_file = "~/.config/heygen/api_key"
-# tts_fallback = true               # fall back to HeyGen or OpenRouter when the primary TTS fails
 # end_finished_ms = 1200            # silence that ends a turn whose words sound finished
 # end_trailing_ms = 2500            # silence that ends a turn that trails off ("and", "like", "um", a comma)
 # near_db = 15                      # speech this far under your own level is someone else's
 # floor_db = -60                    # the least level of your voice, in dBFS
-# tts_model = "heygen/heygen-voice-1-turbo"   # OpenRouter TTS model (or "google/gemini-3.8-flash-lite-tts")
-# tts_voice = "bram"
+
+# [voice.tts]
+# fallback = true                   # fall back across configured TTS providers when one fails
+# model = "heygen/heygen-voice-1-turbo"
+# voice = "bram"
+# instructions = ""
+#
+# [voice.tts.google]
+# model = "gemini-3.8-flash-lite-tts"
+# voice = "Zephyr"
+# key_file = "~/.config/seimei/google.key"
+#
+# [voice.tts.heygen]
+# voice = ""
+# model = "heygen-voice-1-turbo"
+# key_file = "~/.config/heygen/api_key"
+
+# [voice.asr] accepts the same keys as [asr] when grouping voice settings together.
 # tts_instructions = ""             # optional style instructions for OpenRouter TTS models that support them

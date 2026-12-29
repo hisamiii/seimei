@@ -540,7 +540,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Spawn a new interactive agent session in a terminal window, detached outside seimei's cgroup when permitted so a seimei restart will not kill it. cwd is required; harness (default harness or configured acp:<name>), model, effort, title and prompt are optional.",
+   "description": "Spawn a new interactive agent session in a terminal window, detached outside seimei's cgroup when permitted so a seimei restart will not kill it. cwd is required; harness (default harness or configured agent name), model, effort, title and prompt are optional.",
    "inputSchema": {
     "properties": {
      "cwd": {
@@ -549,7 +549,7 @@
      },
      "harness": {
       "type": "string",
-      "description": "optional harness name (default harness or configured acp:<name>)"
+      "description": "optional harness name (default harness or configured agent name)"
      },
      "model": {
       "type": "string",

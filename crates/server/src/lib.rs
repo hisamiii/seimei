@@ -34,7 +34,7 @@ use seimei_core::files::{Files, MAX_MODEL_BYTES};
 use seimei_core::metrics::WorkerEvents;
 use seimei_core::push::{self as push_mod, Push};
 use seimei_core::secrets::{Refused, Secrets};
-use seimei_core::sessions::{self, Live, SessionSource, Watcher};
+use seimei_core::sessions::{self, Live, Watcher};
 use seimei_core::tasks::{self, Board};
 use seimei_core::terminal;
 use seimei_core::tools::Tools;
@@ -43,7 +43,8 @@ use seimei_core::uploads::Uploads;
 use seimei_core::usage::Usage;
 use seimei_core::util::{as_text, flag, now, read_json, truthy, write_json};
 use seimei_core::watches::Watches;
-use seimei_core::workers::harness::{self, Delivery};
+#[cfg(test)]
+use seimei_core::workers::harness;
 use seimei_core::workers::{self, Pool};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -233,7 +234,7 @@ impl App {
             plugins,
         };
         let pool = Pool::new(state, &shikigami, &disp.about, parts)?;
-        if disp.harness.starts_with("acp:") {
+        if disp.on_acp() {
             let _ = pool.thread_harness.set(disp.harness.clone());
         }
         if let Some(m) = &disp.explicit_model {
@@ -248,6 +249,14 @@ impl App {
         let tell = Box::new(move |line: &str| p.notify(line, false, None));
         let watches = Arc::new(Watches::new(&state.join("watches.json"), push.clone(), tell));
         let _ = watches.plugins.set(pool.plugins.clone());
+        let (ev_panels, w_panels, p_panels) = (events.clone(), Arc::downgrade(&watches), pool.plugins.clone());
+        let _ = watches.on_change.set(Box::new(move || {
+            if let Some(w) = w_panels.upgrade() {
+                let mut panels = vec![w.panel()];
+                panels.extend(p_panels.panels());
+                ev_panels.flash(json!({"type": "panels", "panels": panels}));
+            }
+        }));
         let p = pool.clone();
         let _ = watches.worker_state.set(Box::new(move |id| p.get(id).map(|w| w.state())));
         let p = pool.clone();
@@ -343,6 +352,13 @@ impl App {
             shutdown: tokio::sync::watch::channel(false).0,
             secrets,
         })
+    }
+
+    /// Collect all declarative UI panels (watches plus enabled built-in plugins).
+    pub fn panels(&self) -> Vec<seimei_core::plugins::Panel> {
+        let mut out = vec![self.watches.panel()];
+        out.extend(self.pool.plugins.panels());
+        out
     }
 
     /// Overrides the `config.toml` path (primarily for isolated tests).
@@ -656,6 +672,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/static/{version}/{*path}", get(static_file))
         .route("/sw.js", get(service_worker))
         .route("/api/hello", get(hello))
+        .route("/api/state", get(state_view))
+        .route("/api/panels", get(threads::panels))
+        .route("/api/panels/{panel}/{action}", post(threads::panel_action))
         .route("/api/commands", get(commands::list))
         .route("/api/history", get(history))
         .route("/api/search", get(search))
@@ -1101,6 +1120,17 @@ async fn service_worker(State(app): Shared, headers: HeaderMap) -> Response {
             .into_response(),
         is_gz,
     )
+}
+
+/// Full v1 state snapshot: dispatcher state, structured harness registry, panels, workers, and threads.
+async fn state_view(State(app): Shared) -> Response {
+    ok(json!({
+        "state": app.dispatcher.state(),
+        "harnesses": app.pool.harnesses(),
+        "panels": app.panels(),
+        "workers": app.pool.listing()["list"],
+        "threads": app.pool.thread_listing(),
+    }))
 }
 
 /// Public: tells the app's first-run check that this address is seimei, its user-facing name, harnesses, and optional theme config. Nothing about the machine.
@@ -1631,6 +1661,7 @@ async fn stream_events(
         app.pool.thread_listing(),
         app.usage.snapshot(),
         app.watcher.snapshot(),
+        json!({"type": "panels", "panels": app.panels()}),
     ];
     for snap in snaps {
         if !send_sse(tx, &mut shut, sse(&snap)).await {
@@ -2583,144 +2614,62 @@ async fn attachment_lines(app: &App, files: &Value) -> Result<String, Response> 
     Ok(format!("{ATTACHED}{}", paths.join("\n")))
 }
 
-/// One of the user's own sessions (never seimei, a dev seimei or a shikigami), and its transcript.
-async fn user_session(app: &App, pid: &str) -> Result<(Live, Option<PathBuf>), Response> {
+/// One of the user's own sessions (never seimei, a dev seimei or a shikigami).
+async fn user_session(app: &App, pid: &str) -> Result<Live, Response> {
     let missing = || text(StatusCode::NOT_FOUND, "404: Not Found");
     let pid: i64 = pid.parse().ok().filter(|_| pid.bytes().all(|b| b.is_ascii_digit())).ok_or_else(missing)?;
     let pool = app.pool.clone();
-    let found = tokio::task::spawn_blocking(move || {
-        let own = pool.own_sessions();
-        if let Some(src) = sessions::source_for_pid(pid) {
-            return Some((src.scan(&own).into_iter().find(|x| x.pid == pid)?, None));
-        }
-        let s = sessions::live(&own).into_iter().find(|x| x.pid == pid)?;
-        if sessions::hidden(&s, &own) {
-            return None;
-        }
-        // A session gets its transcript with its first message.
-        let path = sessions::transcript_of(&s.rec);
-        Some((s, path))
-    })
-    .await;
+    let found = tokio::task::spawn_blocking(move || sessions::registry().find_user(&pool.own_sessions(), pid)).await;
     found.ok().flatten().ok_or_else(missing)
 }
 
-/// Merge fresh fields from the live session read onto the cached watcher row so status and reach never lag.
-fn fresh_session_info(cached: Option<Value>, sess: &Live) -> Value {
-    let mut info = if sess.is_external() {
-        let project = cached.as_ref().map_or(Value::Null, |r| r["project"].clone());
-        let mut row = sessions::outside_row(sess, project);
-        if let Some(c) = cached {
-            row["archived"] = c["archived"].clone();
-            row["adoptable"] = c["adoptable"].clone();
-        }
-        row
-    } else {
-        let mut row = cached.unwrap_or_else(|| json!({"pid": sess.pid}));
-        row["pid"] = json!(sess.pid);
-        row["name"] = json!(sess.name);
-        row["status"] = json!(sess.rec["status"].as_str().unwrap_or(&sess.status));
-        row["waiting_for"] = sess.rec["waitingFor"].clone();
-        row["waiting_text"] = json!(harness::waiting_text(sess.rec["waitingFor"].as_str()));
-        row["since"] = json!(sess.since);
-        row["active"] = json!(sess.active);
-        row["cwd"] = json!(sess.cwd);
-        row["kind"] = json!(sess.kind);
-        row
-    };
-    // The transcript as of now, not as of the list's last scan: the page's byte offsets hold only within one transcript.
-    info["session_id"] = json!(sess.session_id);
-    info
-}
-
-/// One of the user's sessions: its row and its timeline (from byte ?from= on, else the latest events).
+/// One of the user's sessions: its row and its timeline (from cursor ?from= on, else the latest events).
 async fn session(
     State(app): Shared,
     UrlPath(pid): UrlPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let (sess, path) = user_session(&app, &pid).await?;
+    let sess = user_session(&app, &pid).await?;
     let start =
         q.get("from").filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())).and_then(|f| f.parse().ok());
-    let info = fresh_session_info(app.watcher.row(sess.pid), &sess);
-    if let Some(src) = sessions::source_for(&sess) {
-        return Ok(outside_session(app.clone(), src, sess, info, start).await);
-    }
-    let (rec, spid) = (sess.rec.clone(), sess.screen_pid());
+    let prov = sessions::registry().for_row(&sess);
+    let mut info = prov.fresh_info(app.watcher.row(sess.pid), &sess);
+    let external = sess.is_external();
+    let app_ref = app.clone();
     let read = tokio::task::spawn_blocking(move || {
-        let (tl, b) = match &path {
-            Some(p) => (sessions::timeline(p, start, 400), brief(p).map_err(|e| e.to_string())?),
-            None => (json!({"events": [], "next": 0}), json!({"ask": null, "doing": null})),
-        };
-        let ask = if b["ask"].is_null() { sessions::screen_ask(&rec, spid) } else { Some(b["ask"].clone()) };
-        let live = (b["doing"]["tool"] == "Bash")
-            .then(|| json!({"tool_id": b["doing"]["tool_id"], "output": sessions::running_output(spid, 4)}));
-        Ok::<_, String>((tl, b, ask, live, terminal::reachable(spid)))
+        let mut page = prov.page(&sess, start)?;
+        if external {
+            session_files(&app_ref, &mut page.timeline["events"]);
+        } else {
+            unattach(&app_ref, &mut page.timeline["events"]);
+        }
+        Ok::<_, String>(page)
     })
     .await;
-    let (mut tl, b, ask, live, reach) = match read {
-        Ok(Ok(got)) => got,
+    let page = match read {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) if external => return Err(conflict(e)),
         Ok(Err(e)) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &e)),
         Err(e) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
     };
-    let mut info = info;
-    info["stoppable"] = json!(reach.is_none() && (sess.rec["kind"] != "bg" || sess.elsewhere()));
-    unattach(&app, &mut tl["events"]);
+    if let Some(stoppable) = page.stoppable {
+        info["stoppable"] = json!(stoppable);
+    }
     let mut out = json!({"session": info});
-    for (k, v) in tl.as_object().into_iter().flatten() {
+    for (k, v) in page.timeline.as_object().into_iter().flatten() {
         out[k] = v.clone();
     }
-    out["ask"] = json!(ask);
-    out["doing"] = b["doing"].clone();
-    out["live"] = json!(live);
-    out["via"] = json!(via(&sess, reach.is_none()));
-    out["reach"] = json!(reach);
+    out["ask"] = page.ask;
+    out["doing"] = page.doing;
+    out["live"] = page.live;
+    out["via"] = json!(page.via);
+    out["reach"] = page.reach;
     Ok(ok(out))
-}
-
-/// An external session's page: its events from cursor `start` on, its open question and running call.
-async fn outside_session(
-    app: Arc<App>,
-    src: &'static dyn SessionSource,
-    sess: Live,
-    info: Value,
-    start: Option<u64>,
-) -> Response {
-    let (via, reach) = src.page_transport(&sess);
-    let read = tokio::task::spawn_blocking(move || {
-        let (mut tl, open) = src.page(&sess, start)?;
-        session_files(&app, &mut tl["events"]);
-        Ok::<_, String>((tl, open))
-    })
-    .await;
-    let (tl, open) = match read {
-        Ok(Ok(got)) => got,
-        Ok(Err(e)) => return conflict(e),
-        Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-    let mut out = json!({"session": info});
-    for (k, v) in tl.as_object().into_iter().flatten() {
-        out[k] = v.clone();
-    }
-    (out["ask"], out["doing"]) = (open["ask"].clone(), open["doing"].clone());
-    (out["live"], out["via"], out["reach"]) = (Value::Null, json!(via), reach);
-    ok(out)
-}
-
-/// How a message from the page reaches the session: typed into its terminal window, given to its background job by the daemon, or written to its inbox by seimei.
-/// None: neither.
-fn via(sess: &Live, typed: bool) -> Option<&'static str> {
-    match () {
-        _ if typed => Some("terminal"),
-        _ if harness::job_reachable(&sess.rec) => Some("job"),
-        _ if harness::inbox(&sess.rec, &sess.address()).is_some() => Some("seimei"),
-        _ => None,
-    }
 }
 
 /// Hide one of the user's sessions from the list, or bring it back. The session keeps running.
 async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let (sess, _) = user_session(&app, &pid).await?;
+    let sess = user_session(&app, &pid).await?;
     let b = body(&bytes)?;
     let on = flag(&b["archived"]);
     app.watcher.set_archived(&sess.session_id, on).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
@@ -2729,87 +2678,44 @@ async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, byte
 
 /// Interrupt the active turn of one of the user's own sessions without closing it.
 async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> ApiResult {
-    let (sess, _) = user_session(&app, &pid).await?;
-    if let Some(src) = sessions::source_for(&sess) {
-        src.stop(&sess).await.map_err(conflict)?;
-        app.watcher.nudge();
-        return Ok(ok(json!({"ok": true})));
-    }
-    let (spid, elsewhere, name) = (sess.screen_pid(), sess.elsewhere(), sess.name.clone());
-    if sess.rec["kind"] == "bg" && !elsewhere {
-        return Err(conflict("Cannot interrupt a background session without an open terminal."));
-    }
-    terminal::interrupt(spid, elsewhere.then_some(name.as_str())).await.map_err(conflict)?;
+    let sess = user_session(&app, &pid).await?;
+    sessions::registry().for_row(&sess).stop(&sess).await.map_err(conflict)?;
     app.watcher.nudge();
     Ok(ok(json!({"ok": true})))
 }
 
-/// Type the user's message into the session's own terminal window; without one, write it to the session's inbox.
+/// Deliver a user message to one of the user's own sessions through its provider.
 async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let (sess, _) = user_session(&app, &pid).await?;
+    let sess = user_session(&app, &pid).await?;
     let b = body(&bytes)?;
     let lines = attachment_lines(&app, &b["files"]).await?;
     let said = format!("{}{lines}", as_text(&b["text"]).trim());
     if said.trim().is_empty() || said.chars().count() > 20000 {
         return Err(text(StatusCode::BAD_REQUEST, "text, up to 20000 characters"));
     }
-    if let Some(src) = sessions::source_for(&sess) {
-        let outcome = src.send(&sess, said.trim()).await.map_err(conflict)?;
-        app.watcher.nudge();
-        let mut res = json!({"ok": true});
-        if let Some(via) = outcome.via {
-            res["via"] = json!(via);
-        }
-        if let Some(note) = outcome.note {
-            res["note"] = json!(note);
-        }
-        return Ok(ok(res));
-    }
-    // A background job shown in a parked terminal: typed there while its title names the job, else through its inbox.
-    let (pid, elsewhere, name) = (sess.screen_pid(), sess.elsewhere(), sess.name.clone());
-    let named = name.clone();
-    let typed = tokio::task::spawn_blocking(move || {
-        terminal::reachable(pid).is_none() && (!elsewhere || terminal::shows(pid, &named))
-    })
-    .await
-    .unwrap_or(false);
-    // A background job no window shows takes it from the daemon, as the agent view's reply: the user's own prompt.
-    let mut job_err = None;
-    if !typed {
-        match harness::reply_to_job(&sess.rec, said.trim()).await {
-            Ok(()) => {
-                app.watcher.nudge();
-                return Ok(ok(json!({"ok": true, "via": "job"})));
-            }
-            Err(e) if harness::job_reachable(&sess.rec) => job_err = Some(e),
-            Err(_) => {}
-        }
-    }
-    if !typed && let Some(inbox) = harness::inbox(&sess.rec, &sess.address()) {
-        return match harness::relay(&inbox, app.dispatcher.mode(), said.trim()).await {
-            Ok(Delivery::Inbox) => {
-                app.watcher.nudge();
-                Ok(ok(json!({"ok": true, "via": "seimei"})))
-            }
-            Ok(Delivery::Held(_)) => {
-                app.watcher.nudge();
-                Ok(ok(json!({"ok": true, "via": "seimei", "held": true, "note": harness::held_note(&sess.rec)})))
-            }
-            Ok(Delivery::Refused(why)) => Err(conflict(why)),
-            Err(e) => Err(conflict(format!("Could not deliver message to inbox: {e}"))),
-        };
-    }
-    if !typed && let Some(e) = job_err {
-        return Err(conflict(format!("Could not deliver message to background job: {e}")));
-    }
-    terminal::type_message(pid, said.trim(), elsewhere.then_some(name.as_str())).await.map_err(conflict)?;
+    let outcome = sessions::registry()
+        .for_row(&sess)
+        .send(&sess, said.trim(), app.dispatcher.mode())
+        .await
+        .map_err(conflict)?;
     app.watcher.nudge();
-    Ok(ok(json!({"ok": true})))
+    let mut res = json!({"ok": true});
+    if let Some(via) = outcome.via {
+        res["via"] = json!(via);
+    }
+    if let Some(note) = outcome.note {
+        if outcome.via == Some("seimei") {
+            res["held"] = json!(true);
+        }
+        res["note"] = json!(note);
+    }
+    Ok(ok(res))
 }
 
 /// Press an option of the session's open question, or answer it in the user's words.
 async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let (sess, path) = user_session(&app, &pid).await?;
+    let sess = user_session(&app, &pid).await?;
+    let path = sessions::transcript_of(&sess.rec);
     let b = body(&bytes)?;
     if let Some(app) = sess.app() {
         return Err(conflict(format!("Answer this one in {app}")));
@@ -2892,7 +2798,7 @@ async fn worker_release(State(app): Shared, UrlPath(id): UrlPath<String>) -> Api
 
 /// Hand off: adopt this session as a shikigami, through the same card as seimei's adopt.
 async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> ApiResult {
-    let (sess, _) = user_session(&app, &pid).await?;
+    let sess = user_session(&app, &pid).await?;
     app.pool.adopt_harness(&sess.kind).map_err(|e| conflict(format!("{}: {e}", sess.name)))?;
     let app = app.clone();
     tokio::spawn(async move {
@@ -3069,7 +2975,7 @@ mod tests {
             view_pid: 0,
             rec: json!({"status": "waiting", "waitingFor": "permission_prompt"}),
         };
-        let info = fresh_session_info(cached, &sess);
+        let info = sessions::registry().for_row(&sess).fresh_info(cached, &sess);
         assert_eq!(info["status"], "waiting");
         assert_eq!(info["waiting_for"], "permission_prompt");
         assert_eq!(info["session_id"], "new-sid");
@@ -3187,6 +3093,31 @@ mod tests {
         assert_eq!((&h_def["seimei"], &h_def["name"]), (&json!(1), &json!("seimei")));
         assert_eq!(h_def["harnesses"]["default"], harness::KIND);
         assert_eq!(h_def["harnesses"]["list"][harness::KIND]["effort"], true);
+        assert_eq!(h_def["harnesses"]["items"][0]["id"], harness::KIND);
+        let st = body_json(state_view(State(def.clone())).await).await;
+        assert_eq!(st["harnesses"]["default"], harness::KIND);
+        assert_eq!(st["panels"][0]["id"], "watches");
+        let rule = def
+            .watches
+            .add(seimei_core::watches::NewRule {
+                trigger: "time".into(),
+                target: "1h".into(),
+                note: "check".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let panels = body_json(threads::panels(State(def.clone())).await).await;
+        assert_eq!(panels["panels"][0]["badge"], "1");
+        let rm = threads::panel_action(
+            State(def.clone()),
+            UrlPath(("watches".into(), "remove".into())),
+            Bytes::from(json!({"id": rule["id"]}).to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body_json(rm).await["ok"], true);
+        let panels_after = body_json(threads::panels(State(def.clone())).await).await;
+        assert!(panels_after["panels"][0]["sections"].is_null());
         assert_eq!(body_json(me(State(def.clone())).await).await["name"], "seimei");
         assert_eq!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await["name"], "seimei");
         assert_eq!(body_json(threads::gallery(State(def.clone())).await).await["items"][0]["from"], "seimei");
@@ -3496,10 +3427,15 @@ surface = "#fafbff"
             )
             .await;
         });
-        // Drain the 5 initial snapshot messages.
-        for _ in 0..5 {
-            let _ = rx.recv().await.unwrap().unwrap();
+        // Drain the 6 initial snapshot messages (including panels).
+        let mut saw_panels = false;
+        for _ in 0..6 {
+            let chunk = String::from_utf8_lossy(&rx.recv().await.unwrap().unwrap()).into_owned();
+            if chunk.contains("\"type\":\"panels\"") {
+                saw_panels = true;
+            }
         }
+        assert!(saw_panels, "expected panels in initial SSE snapshots");
         // Not viewing sessions -> "s" pulse is dropped, normal event passes through.
         app.push.shows(None, "chat");
         app.events.flash(json!({"type": "s", "pid": 4242}));

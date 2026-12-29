@@ -279,14 +279,21 @@ impl Asr {
         (list, desc.replace(',', " "))
     }
 
-    /// Whether this OpenRouter model accepts top-level `keyterms` (up to 1,000 terms).
-    fn uses_keyterms(model: &str) -> bool {
-        model.starts_with("google/gemini-") || model.starts_with("microsoft/mai-transcribe-2.5")
+    /// OpenRouter model bias rules: prefix -> (bias kind, max terms, json response format).
+    fn bias_rule(model: &str) -> (u8, usize, bool) {
+        // 0 = none, 1 = keyterms, 2 = azure phraseList, 3 = mistral context_bias
+        const RULES: &[(&str, u8, usize, bool)] = &[
+            ("google/chirp", 0, 0, true),
+            ("google/gemini-", 1, google::MAX_VOCAB, false),
+            ("microsoft/mai-transcribe-2.5", 1, google::MAX_VOCAB, false),
+            ("microsoft/", 2, 400, false),
+            ("mistralai/", 3, 400, false),
+        ];
+        RULES.iter().find(|(p, ..)| model.starts_with(p)).map(|&(_, k, c, j)| (k, c, j)).unwrap_or((0, 0, false))
     }
 
-    /// Whether this OpenRouter model takes no vocabulary biasing (e.g. `google/chirp-3`).
-    fn no_bias(model: &str) -> bool {
-        model.starts_with("google/chirp")
+    pub fn google_model(&self) -> &str {
+        if self.cfg.google_model.is_empty() { google::DEFAULT_MODEL } else { &self.cfg.google_model }
     }
 
     async fn post(
@@ -297,28 +304,32 @@ impl Asr {
         language: &str,
     ) -> Result<Value, String> {
         let key = std::fs::read_to_string(&self.cfg.key_file).map_err(|e| format!("key: {e}"))?;
+        let (bias_kind, cap_n, json_fmt) = Self::bias_rule(model);
         let mut body = json!({"model": model, "language": language, "input_audio": {"data": audio, "format": "wav"}});
-        if Self::no_bias(model) {
+        if json_fmt {
             body["response_format"] = json!("json");
         }
         let mut provider = serde_json::Map::new();
         if let Some((w, desc)) = words
-            && !Self::no_bias(model)
+            && bias_kind != 0
         {
-            if Self::uses_keyterms(model) {
-                let cap: Vec<&str> = w.iter().map(String::as_str).take(google::MAX_VOCAB).collect();
-                body["keyterms"] = json!(cap);
-            } else if model.starts_with("microsoft/") {
-                let cap: Vec<&str> = w.iter().map(String::as_str).take(400).collect();
-                provider.insert("options".into(), json!({"azure": {"phraseList": {"phrases": cap}}}));
-            } else if model.starts_with("mistralai/") {
-                let cap: Vec<&str> = w.iter().map(String::as_str).take(400).collect();
-                let bias = std::iter::once(desc).chain(cap).collect::<Vec<_>>().join(",");
-                let opts: serde_json::Map<String, Value> = ["mistral", "mistral/zdr", "mistral/us", "mistral/eu"]
-                    .iter()
-                    .map(|t| (t.to_string(), json!({"context_bias": bias})))
-                    .collect();
-                provider.insert("options".into(), Value::Object(opts));
+            let cap: Vec<&str> = w.iter().map(String::as_str).take(cap_n).collect();
+            match bias_kind {
+                1 => {
+                    body["keyterms"] = json!(cap);
+                }
+                2 => {
+                    provider.insert("options".into(), json!({"azure": {"phraseList": {"phrases": cap}}}));
+                }
+                3 => {
+                    let bias = std::iter::once(desc).chain(cap).collect::<Vec<_>>().join(",");
+                    let opts: serde_json::Map<String, Value> = ["mistral", "mistral/zdr", "mistral/us", "mistral/eu"]
+                        .iter()
+                        .map(|t| (t.to_string(), json!({"context_bias": bias})))
+                        .collect();
+                    provider.insert("options".into(), Value::Object(opts));
+                }
+                _ => {}
             }
         }
         if self.cfg.zdr {
@@ -354,11 +365,7 @@ impl Asr {
         let mut got: Option<(String, String, Value, bool)> = None;
 
         if let Some(api_key) = self.google_key() {
-            let model = if self.cfg.google_model.is_empty() {
-                google::DEFAULT_MODEL.to_string()
-            } else {
-                self.cfg.google_model.clone()
-            };
+            let model = self.google_model().to_string();
             let lang = ctx.language.as_deref().unwrap_or(&self.cfg.language);
             let languages = if lang.is_empty() || lang == "auto" { vec![] } else { vec![lang.to_string()] };
             let cfg = google::LiveConfig {
@@ -385,7 +392,7 @@ impl Asr {
                 if model.is_empty() {
                     continue;
                 }
-                let tries: Vec<Option<(&[String], &str)>> = if terms.is_empty() || Self::no_bias(model) {
+                let tries: Vec<Option<(&[String], &str)>> = if terms.is_empty() || Self::bias_rule(model).0 == 0 {
                     vec![None]
                 } else {
                     vec![Some((&terms, &desc)), None]

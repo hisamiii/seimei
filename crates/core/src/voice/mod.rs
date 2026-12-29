@@ -64,7 +64,17 @@ pub struct Config {
 impl Config {
     pub fn from_toml(t: Option<&toml::Value>) -> Config {
         let get = |k: &str| t.and_then(|t| t.get(k));
+        let tts = get("tts");
+        let tts_sub = |sub: &str, k: &str| tts.and_then(|v| v.get(sub)).and_then(|v| v.get(k));
         let s = |k: &str, d: &str| get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+        let ts = |k: &str, sub: Option<(&str, &str)>, flat: &str, d: &str| -> String {
+            sub.and_then(|(p, pk)| tts_sub(p, pk))
+                .or_else(|| tts.and_then(|v| v.get(k)))
+                .or_else(|| get(flat))
+                .and_then(|v| v.as_str())
+                .unwrap_or(d)
+                .to_string()
+        };
         let flag = |k: &str, d: bool| get(k).and_then(|v| v.as_bool()).unwrap_or(d);
         let int = |k: &str, d: i64| get(k).and_then(|v| v.as_integer()).unwrap_or(d);
         let num = |k: &str, d: f64| {
@@ -78,6 +88,12 @@ impl Config {
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect()
         };
+        let google_key = ts("google_key_file", Some(("google", "key_file")), "google_key_file", "");
+        let tts_fallback = tts
+            .and_then(|v| v.get("fallback"))
+            .or_else(|| get("tts_fallback"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         Config {
             on: flag("on", false),
             audio_speed: num("audio_speed", 1.0).clamp(0.5, 1.5),
@@ -86,22 +102,23 @@ impl Config {
             keywords: list("keywords"),
             native_audio: flag("native_audio", false),
             end_native_ms: int("end_native_ms", 1400).clamp(300, 10_000) as u32,
-            tts_model: s("tts_model", "heygen/heygen-voice-1-turbo"),
-            tts_voice: s("tts_voice", "bram"),
-            tts_instructions: s("tts_instructions", ""),
-            google_tts_model: s("google_tts_model", speech::GOOGLE_TTS_MODEL),
-            google_tts_voice: s("google_tts_voice", speech::GOOGLE_TTS_VOICE),
-            google_tts_instructions: s("google_tts_instructions", ""),
-            google_tts_url: s("google_tts_url", speech::GOOGLE_TTS_URL).trim_end_matches('/').to_string(),
-            google_key_file: {
-                let k = s("google_key_file", "");
-                (!k.trim().is_empty()).then(|| expand(&k).into())
-            },
-            heygen_voice: s("heygen_voice", ""),
-            heygen_model: s("heygen_model", "heygen-voice-1-turbo"),
-            heygen_key_file: expand(&s("heygen_key_file", "~/.config/heygen/api_key")).into(),
-            heygen_url: s("heygen_url", "https://api.heygen.com").trim_end_matches('/').to_string(),
-            tts_fallback: flag("tts_fallback", true),
+            tts_model: ts("model", Some(("openrouter", "model")), "tts_model", "heygen/heygen-voice-1-turbo"),
+            tts_voice: ts("voice", Some(("openrouter", "voice")), "tts_voice", "bram"),
+            tts_instructions: ts("instructions", Some(("openrouter", "instructions")), "tts_instructions", ""),
+            google_tts_model: ts("google_model", Some(("google", "model")), "google_tts_model", speech::GOOGLE_TTS_MODEL),
+            google_tts_voice: ts("google_voice", Some(("google", "voice")), "google_tts_voice", speech::GOOGLE_TTS_VOICE),
+            google_tts_instructions: ts("google_instructions", Some(("google", "instructions")), "google_tts_instructions", ""),
+            google_tts_url: ts("google_url", Some(("google", "url")), "google_tts_url", speech::GOOGLE_TTS_URL)
+                .trim_end_matches('/')
+                .to_string(),
+            google_key_file: (!google_key.trim().is_empty()).then(|| expand(&google_key).into()),
+            heygen_voice: ts("heygen_voice", Some(("heygen", "voice")), "heygen_voice", ""),
+            heygen_model: ts("heygen_model", Some(("heygen", "model")), "heygen_model", "heygen-voice-1-turbo"),
+            heygen_key_file: expand(&ts("heygen_key_file", Some(("heygen", "key_file")), "heygen_key_file", "~/.config/heygen/api_key")).into(),
+            heygen_url: ts("heygen_url", Some(("heygen", "url")), "heygen_url", "https://api.heygen.com")
+                .trim_end_matches('/')
+                .to_string(),
+            tts_fallback,
             end_finished_ms: int("end_finished_ms", 1200).clamp(300, 10_000) as u32,
             end_trailing_ms: int("end_trailing_ms", 2500).clamp(300, 10_000) as u32,
             near_db: num("near_db", 15.0).clamp(3.0, 40.0),

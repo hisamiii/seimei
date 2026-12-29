@@ -3,6 +3,9 @@
 
 pub mod acp;
 pub mod claude; // lint: allow scoped-name
+pub mod registry;
+
+pub use registry::{Capabilities, HarnessEntry, HarnessRegistry, Protocol, canonical_id, is_builtin, label_for};
 
 use std::future::Future;
 use std::path::PathBuf;

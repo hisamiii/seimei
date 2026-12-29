@@ -95,7 +95,7 @@ async fn acp_shikigami() {
         ..Default::default()
     };
     let e = pool.summon(summon("acp:nope")).await.err().unwrap();
-    assert!(e.contains("acp:fake"), "{e}");
+    assert!(e.contains("fake"), "{e}");
     // An agent that cannot start: the shikigami shows as failed, not as starting for good.
     let e = pool.summon(Summon { name: "broken".into(), ..summon("acp:broken") }).await.err().unwrap();
     let b = pool.find("broken").expect("its record");
@@ -107,7 +107,7 @@ async fn acp_shikigami() {
     let w2 = w.clone();
     assert!(until(20, || w2.state() == "done").await, "{}", w.state());
     let r = w.rec();
-    assert_eq!((r.harness.as_deref(), r.model.as_str(), r.started), (Some("acp:fake"), "acp:fake", true));
+    assert_eq!((r.harness.as_deref(), r.model.as_str(), r.started), (Some("fake"), "fake", true));
     let sid = r.session_id.clone();
     assert!(fake.join(format!("sessions/{sid}.json")).exists(), "the record has the agent's session id");
     let first = said(&w, 0);
@@ -559,7 +559,7 @@ fn summon_options() {
     let t = seimei_core::tools::summon_spec(&["music".into()], &["dsh".into()]);
     let props = &t["inputSchema"]["properties"];
     assert_eq!(props["tools"]["items"]["enum"], json!(["music"]));
-    assert_eq!(props["harness"]["enum"], json!(["claude", "acp:dsh"]));
+    assert_eq!(props["harness"]["enum"], json!(["claude", "dsh"]));
     assert_eq!(t["inputSchema"]["required"], plain["inputSchema"]["required"]);
 }
 

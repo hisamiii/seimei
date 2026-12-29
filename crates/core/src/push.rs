@@ -490,6 +490,7 @@ pub struct Push {
     pub fcm: Fcm,
     pub webpush: WebPush,
     pub stream: Stream,
+    hooks: std::sync::OnceLock<Arc<crate::hooks::HookDispatcher>>,
     st: Mutex<State>,
     session_wake: tokio::sync::Notify,
 }
@@ -560,9 +561,15 @@ impl Push {
             fcm,
             webpush,
             stream: Stream::default(),
+            hooks: std::sync::OnceLock::new(),
             st: Mutex::default(),
             session_wake: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Attach configured `[notify.*]` sinks and `[hooks.*]` event hooks.
+    pub fn set_hooks(&self, hooks: Arc<crate::hooks::HookDispatcher>) {
+        let _ = self.hooks.set(hooks);
     }
 
     pub fn brand(&self) -> &str {
@@ -729,6 +736,12 @@ impl Push {
     }
 
     fn fire(self: &Arc<Self>, data: Value, ttl: u64, only: Only) -> usize {
+        if let Some(hooks) = self.hooks.get()
+            && data.get("cancel").is_none()
+        {
+            let kind = data["kind"].as_str().unwrap_or("ping");
+            hooks.dispatch_notify(kind, &data);
+        }
         let phones = self.phones(only);
         let n = phones.len();
         let Value::Object(data) = data else { return 0 };
@@ -768,6 +781,9 @@ impl Push {
 
     /// Turns one event into pushes or take-backs. Public for tests.
     pub fn handle(self: &Arc<Self>, ev: &Value) {
+        if let Some(hooks) = self.hooks.get() {
+            hooks.dispatch_event(ev);
+        }
         let aid = ev["aid"].as_str().map(String::from);
         match ev["type"].as_str() {
             Some("assistant") if ev.get("id").is_some() => self.st.lock().unwrap().last_reply = ev["id"].as_i64(),

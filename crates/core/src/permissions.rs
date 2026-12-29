@@ -9,10 +9,49 @@ use serde_json::{Map, Value, json};
 use crate::approvals::Approvals;
 
 pub const MODES: [&str; 6] = ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"];
+/// Declarative `[workers] permissions` choices: `"auto"` (workspace-autonomous default), `"bypass"`, or `"ask"`.
+pub const WORKER_PERMISSIONS: [&str; 3] = ["auto", "bypass", "ask"];
 /// seimei's own card counts as denied after this; a shikigami's waits, with one reminder push after REMIND.
 pub const DISPATCHER_WAIT: u64 = 1800;
 /// Seconds before the one reminder push for a shikigami's open card.
 pub const REMIND: u64 = 1800;
+
+/// Map `[workers] permissions` (`"auto" | "bypass" | "ask"`) to the runtime permission mode.
+pub fn from_worker_permission(setting: &str) -> Option<&'static str> {
+    match setting {
+        "auto" => Some("auto"),
+        "bypass" => Some("bypassPermissions"),
+        "ask" => Some("default"),
+        _ => None,
+    }
+}
+
+/// Resolve the effective worker permission mode from `[workers] permissions` (default `"auto"`) or legacy `[approvals] shikigami`.
+pub fn worker_mode(workers: Option<&toml::Table>, approvals: &toml::Table) -> String {
+    if let Some(raw) = workers.and_then(|w| w.get("permissions")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(mapped) = from_worker_permission(raw) {
+            return mapped.into();
+        }
+        eprintln!(
+            "WARNING seimei.permissions: [workers] permissions = {raw:?} is not one of {}; using auto",
+            WORKER_PERMISSIONS.join(", ")
+        );
+        return "auto".into();
+    }
+    if approvals.contains_key("shikigami") {
+        return configured(approvals, "shikigami");
+    }
+    "auto".into()
+}
+
+/// Project the effective `[workers] permissions` setting (`"auto" | "bypass" | "ask"`).
+pub fn worker_permission_label(workers: Option<&toml::Table>, approvals: &toml::Table) -> &'static str {
+    match worker_mode(workers, approvals).as_str() {
+        "bypassPermissions" => "bypass",
+        "auto" => "auto",
+        _ => "ask",
+    }
+}
 
 /// How much a mode lets through without asking; summon may not go above the ceiling.
 pub fn rank(mode: &str) -> Option<u8> {

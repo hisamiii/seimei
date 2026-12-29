@@ -222,6 +222,214 @@ pub trait SessionSource: Sync {
 
 static SOURCES: [&'static dyn SessionSource; 3] = [&dsh_web::SOURCE, &vibe::SOURCE, &agy::SOURCE];
 
+/// Unified page data returned by `SessionProvider::page` for any harness or external session.
+pub struct SessionPage {
+    pub timeline: Value,
+    pub ask: Value,
+    pub doing: Value,
+    pub live: Value,
+    pub via: Option<&'static str>,
+    pub reach: Value,
+    pub stoppable: Option<bool>,
+}
+
+/// Unified session provider abstraction covering both the built-in harness and every external `SessionSource`.
+pub trait SessionProvider: Send + Sync {
+    fn owns_pid(&self, pid: i64) -> bool;
+    fn owns(&self, row: &Live) -> bool;
+    fn find_user(&self, own: &Own, pid: i64) -> Option<Live>;
+    fn fresh_info(&self, cached: Option<Value>, sess: &Live) -> Value;
+    fn page(&self, sess: &Live, from: Option<u64>) -> Result<SessionPage, String>;
+    fn stop(&self, sess: &Live) -> BoxFuture<Result<(), String>>;
+    fn send(&self, sess: &Live, text: &str, mode: &str) -> BoxFuture<Result<SendOutcome, String>>;
+}
+
+struct ExternalProvider(&'static dyn SessionSource);
+
+impl SessionProvider for ExternalProvider {
+    fn owns_pid(&self, pid: i64) -> bool {
+        self.0.owns_pid(pid)
+    }
+    fn owns(&self, row: &Live) -> bool {
+        self.0.owns(row)
+    }
+    fn find_user(&self, own: &Own, pid: i64) -> Option<Live> {
+        self.0.scan(own).into_iter().find(|x| x.pid == pid)
+    }
+    fn fresh_info(&self, cached: Option<Value>, sess: &Live) -> Value {
+        let project = cached.as_ref().map_or(Value::Null, |r| r["project"].clone());
+        let mut row = outside_row(sess, project);
+        if let Some(c) = cached {
+            row["archived"] = c["archived"].clone();
+            row["adoptable"] = c["adoptable"].clone();
+        }
+        row["session_id"] = json!(sess.session_id);
+        row
+    }
+    fn page(&self, sess: &Live, from: Option<u64>) -> Result<SessionPage, String> {
+        let (via, reach) = self.0.page_transport(sess);
+        let (timeline, open) = self.0.page(sess, from)?;
+        Ok(SessionPage {
+            timeline,
+            ask: open["ask"].clone(),
+            doing: open["doing"].clone(),
+            live: Value::Null,
+            via,
+            reach,
+            stoppable: None,
+        })
+    }
+    fn stop(&self, sess: &Live) -> BoxFuture<Result<(), String>> {
+        self.0.stop(sess)
+    }
+    fn send(&self, sess: &Live, text: &str, _mode: &str) -> BoxFuture<Result<SendOutcome, String>> {
+        self.0.send(sess, text)
+    }
+}
+
+struct BuiltinProvider;
+
+impl BuiltinProvider {
+    fn via(sess: &Live, typed: bool) -> Option<&'static str> {
+        if typed {
+            Some("terminal")
+        } else if harness::job_reachable(&sess.rec) {
+            Some("job")
+        } else if harness::inbox(&sess.rec, &sess.address()).is_some() {
+            Some("seimei")
+        } else {
+            None
+        }
+    }
+}
+
+impl SessionProvider for BuiltinProvider {
+    fn owns_pid(&self, pid: i64) -> bool {
+        source_for_pid(pid).is_none()
+    }
+    fn owns(&self, row: &Live) -> bool {
+        !row.is_external()
+    }
+    fn find_user(&self, own: &Own, pid: i64) -> Option<Live> {
+        let s = live(own).into_iter().find(|x| x.pid == pid)?;
+        (!hidden(&s, own)).then_some(s)
+    }
+    fn fresh_info(&self, cached: Option<Value>, sess: &Live) -> Value {
+        let mut row = cached.unwrap_or_else(|| json!({"pid": sess.pid}));
+        row["pid"] = json!(sess.pid);
+        row["name"] = json!(sess.name);
+        row["status"] = json!(sess.rec["status"].as_str().unwrap_or(&sess.status));
+        row["waiting_for"] = sess.rec["waitingFor"].clone();
+        row["waiting_text"] = json!(waiting_text(sess.rec["waitingFor"].as_str()));
+        row["since"] = json!(sess.since);
+        row["active"] = json!(sess.active);
+        row["cwd"] = json!(sess.cwd);
+        row["kind"] = json!(sess.kind);
+        row["session_id"] = json!(sess.session_id);
+        row
+    }
+    fn page(&self, sess: &Live, from: Option<u64>) -> Result<SessionPage, String> {
+        let spid = sess.screen_pid();
+        let path = transcript_of(&sess.rec);
+        let (tl, b) = match &path {
+            Some(p) => (timeline(p, from, 400), brief(p).map_err(|e| e.to_string())?),
+            None => (json!({"events": [], "next": 0}), json!({"ask": null, "doing": null})),
+        };
+        let ask = if b["ask"].is_null() { screen_ask(&sess.rec, spid) } else { Some(b["ask"].clone()) };
+        let live_out = (b["doing"]["tool"] == "Bash")
+            .then(|| json!({"tool_id": b["doing"]["tool_id"], "output": running_output(spid, 4)}));
+        let reach = terminal::reachable(spid);
+        let stoppable = reach.is_none() && (sess.rec["kind"] != "bg" || sess.elsewhere());
+        Ok(SessionPage {
+            timeline: tl,
+            ask: json!(ask),
+            doing: b["doing"].clone(),
+            live: json!(live_out),
+            via: Self::via(sess, reach.is_none()),
+            reach: json!(reach),
+            stoppable: Some(stoppable),
+        })
+    }
+    fn stop(&self, sess: &Live) -> BoxFuture<Result<(), String>> {
+        let (spid, elsewhere, name, is_bg) = (sess.screen_pid(), sess.elsewhere(), sess.name.clone(), sess.rec["kind"] == "bg");
+        Box::pin(async move {
+            if is_bg && !elsewhere {
+                return Err("Cannot interrupt a background session without an open terminal.".into());
+            }
+            terminal::interrupt(spid, elsewhere.then_some(name.as_str())).await
+        })
+    }
+    fn send(&self, sess: &Live, text: &str, mode: &str) -> BoxFuture<Result<SendOutcome, String>> {
+        let (rec, addr, pid, elsewhere, name) =
+            (sess.rec.clone(), sess.address(), sess.screen_pid(), sess.elsewhere(), sess.name.clone());
+        let text = text.to_string();
+        let mode = mode.to_string();
+        Box::pin(async move {
+            let named = name.clone();
+            let typed = tokio::task::spawn_blocking(move || {
+                terminal::reachable(pid).is_none() && (!elsewhere || terminal::shows(pid, &named))
+            })
+            .await
+            .unwrap_or(false);
+            let mut job_err = None;
+            if !typed {
+                match harness::reply_to_job(&rec, &text).await {
+                    Ok(()) => return Ok(SendOutcome { via: Some("job"), note: None }),
+                    Err(e) if harness::job_reachable(&rec) => job_err = Some(e),
+                    Err(_) => {}
+                }
+            }
+            if !typed && let Some(inbox) = harness::inbox(&rec, &addr) {
+                return match harness::relay(&inbox, &mode, &text).await {
+                    Ok(harness::Delivery::Inbox) => Ok(SendOutcome { via: Some("seimei"), note: None }),
+                    Ok(harness::Delivery::Held(_)) => {
+                        Ok(SendOutcome { via: Some("seimei"), note: Some(harness::held_note(&rec)) })
+                    }
+                    Ok(harness::Delivery::Refused(why)) => Err(why),
+                    Err(e) => Err(format!("Could not deliver message to inbox: {e}")),
+                };
+            }
+            if !typed && let Some(e) = job_err {
+                return Err(format!("Could not deliver message to background job: {e}"));
+            }
+            terminal::type_message(pid, &text, elsewhere.then_some(name.as_str())).await?;
+            Ok(SendOutcome { via: None, note: None })
+        })
+    }
+}
+
+/// Registry unifying the built-in harness provider and every external `SessionSource`.
+pub struct SessionRegistry {
+    providers: Vec<Box<dyn SessionProvider>>,
+}
+
+impl SessionRegistry {
+    pub fn for_pid(&self, pid: i64) -> &dyn SessionProvider {
+        self.providers.iter().find(|p| p.owns_pid(pid)).map(AsRef::as_ref).unwrap_or(self.providers[0].as_ref())
+    }
+
+    pub fn for_row(&self, row: &Live) -> &dyn SessionProvider {
+        self.providers.iter().find(|p| p.owns(row)).map(AsRef::as_ref).unwrap_or(self.providers[0].as_ref())
+    }
+
+    pub fn find_user(&self, own: &Own, pid: i64) -> Option<Live> {
+        self.for_pid(pid).find_user(own, pid)
+    }
+}
+
+static REGISTRY: LazyLock<SessionRegistry> = LazyLock::new(|| {
+    let mut providers: Vec<Box<dyn SessionProvider>> = vec![Box::new(BuiltinProvider)];
+    for &src in sources() {
+        providers.push(Box::new(ExternalProvider(src)));
+    }
+    SessionRegistry { providers }
+});
+
+/// Global `SessionRegistry` unifying built-in and external session discovery and actions.
+pub fn registry() -> &'static SessionRegistry {
+    &REGISTRY
+}
+
 /// Every registered external session provider.
 pub fn sources() -> &'static [&'static dyn SessionSource] {
     &SOURCES
@@ -1410,16 +1618,16 @@ pub fn build_spawn_argv(
         return Ok(argv);
     }
     let raw = harness.unwrap_or("");
-    let key = raw.strip_prefix("acp:").unwrap_or(raw);
+    let key = crate::harness::canonical_id(raw);
     let Some(agent) = agents.get(key) else {
         let mut known: Vec<String> = vec![def_kind.to_string()];
-        known.extend(agents.keys().map(|k| format!("acp:{k}")));
+        known.extend(agents.keys().cloned());
         return Err(format!("unknown harness \"{raw}\"; one of {}", known.join(", ")));
     };
     let mut argv = vec![agent.command.clone()];
     if let Some(m) = spec.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         if !agent.models.is_empty() && !agent.models.iter().any(|x| x == m) {
-            return Err(format!("model for acp:{key} is one of {}", agent.models.join(", ")));
+            return Err(format!("model for {key} is one of {}", agent.models.join(", ")));
         }
         argv.extend(["--model".into(), m.to_string()]);
     }

@@ -101,25 +101,14 @@ fn today() -> String {
     Local::now().date_naive().to_string()
 }
 
-/// The usage.json key a harness setting's readings go under: an ACP agent's name, `agy` for any agent that runs it, else the built-in harness.
+/// The usage.json key a harness setting's readings go under, delegated to `HarnessRegistry`.
 pub fn harness_key(setting: Option<&str>, agents: Option<&BTreeMap<String, Agent>>) -> String {
-    let Some(name) = setting.and_then(|h| h.strip_prefix("acp:")) else { return harness::KIND.into() };
-    if agents.and_then(|a| a.get(name)).is_some_and(|a| agy::is_binary(Path::new(&a.command))) {
-        return agy::KIND.into();
-    }
-    name.into()
+    crate::harness::HarnessRegistry::build(agents, None, None).usage_key(setting)
 }
 
 /// How the Usage tab and the usage tool name a harness.
 pub fn harness_title(key: &str) -> String {
-    match key {
-        agy::KIND => agy::TITLE.into(),
-        harness::KIND => harness::TITLE.into(),
-        _ => {
-            let mut c = key.chars();
-            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-        }
-    }
+    crate::harness::label_for(key, None)
 }
 
 /// The highest share used in each 5-hour window, by its reset time; the last 60 windows.
@@ -214,45 +203,52 @@ pub struct SessionMeta {
     pub asks: usize,
 }
 
-/// Antigravity quota polling and persistent transcript tally state.
-struct AgyState {
-    poll: OnceLock<QuotaPoll>,
-    last: tokio::sync::Mutex<f64>,
-    dirty: AtomicBool,
-    wake: Arc<Notify>,
-    tally: Mutex<HarnessCache>,
+/// Generic polled quota source managed by `Usage`'s unified poll loop.
+enum QuotaPoller {
+    Agy {
+        poll: QuotaPoll,
+        last: tokio::sync::Mutex<f64>,
+        dirty: AtomicBool,
+    },
+    Command(Arc<CommandUsageRunner>),
 }
 
-impl AgyState {
-    fn new(state: &Path) -> AgyState {
-        AgyState {
-            poll: OnceLock::new(),
-            last: tokio::sync::Mutex::new(0.0),
-            dirty: AtomicBool::new(true),
-            wake: Arc::new(Notify::new()),
-            tally: Mutex::new(HarnessCache::agy(state.join("agy-usage-cache.json"))),
+impl QuotaPoller {
+    fn key(&self) -> &str {
+        match self {
+            QuotaPoller::Agy { .. } => agy::KIND,
+            QuotaPoller::Command(r) => &r.spec.key,
         }
     }
 
-    fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+    fn min_tick(&self) -> Duration {
+        match self {
+            QuotaPoller::Agy { .. } => AGY_POLL,
+            QuotaPoller::Command(r) => r.spec.ttl.max(Duration::from_secs(30)),
+        }
     }
 
-    async fn fetch_if_due(&self, min_age: f64) -> Result<Option<(Map<String, Value>, String)>, String> {
-        let Some(cfg) = self.poll.get() else { return Ok(None) };
-        let mut last = self.last.lock().await;
+    fn mark_dirty(&self) {
+        if let QuotaPoller::Agy { dirty, .. } = self {
+            dirty.store(true, Ordering::Release);
+        }
+    }
+
+    async fn fetch_agy_if_due(&self, min_age: f64) -> Result<Option<(Map<String, Value>, String)>, String> {
+        let QuotaPoller::Agy { poll, last, dirty } = self else { return Ok(None) };
+        let mut last = last.lock().await;
         if min_age > 0.0 && *last > 0.0 && now() - *last < min_age {
             return Ok(None);
         }
-        let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
-        match agy::fetch_quota(cfg).await {
+        let was_dirty = dirty.swap(false, Ordering::AcqRel);
+        match agy::fetch_quota(poll).await {
             Ok(res) => {
                 *last = now();
                 Ok(Some(res))
             }
             Err(e) => {
                 if was_dirty {
-                    self.dirty.store(true, Ordering::Release);
+                    dirty.store(true, Ordering::Release);
                 }
                 Err(e)
             }
@@ -268,7 +264,7 @@ pub struct UsageConfig {
     pub commands: Vec<UsageCommandSpec>,
 }
 
-/// Derives active usage harnesses and external `usage_command` specs from `config.toml`.
+/// Derives active usage harnesses and external `usage_command` specs from `HarnessRegistry` and `config.toml`.
 /// By default, active harnesses come from `[dispatcher].harness`, `[workers].harness`, `[agents.*]` (unless `usage = false`), and `[usage.custom.*]`.
 /// When `[usage] harnesses = [...]` is set, it overrides both membership and display order.
 pub fn usage_config_from(
@@ -277,39 +273,44 @@ pub fn usage_config_from(
     agents: &BTreeMap<String, Agent>,
     usage_tbl: Option<&toml::Table>,
 ) -> UsageConfig {
-    let default_timeout = usage_tbl
-        .and_then(|u| u.get("timeout_secs"))
-        .and_then(|v| v.as_integer())
-        .filter(|&n| n > 0)
-        .map(|n| Duration::from_secs(n as u64))
-        .unwrap_or(DEFAULT_USAGE_CMD_TIMEOUT);
-    let default_ttl = usage_tbl
-        .and_then(|u| u.get("ttl_secs"))
-        .and_then(|v| v.as_integer())
-        .filter(|&n| n > 0)
-        .map(|n| Duration::from_secs(n as u64))
-        .unwrap_or(DEFAULT_USAGE_CMD_TTL);
+    let reg = crate::harness::HarnessRegistry::build(Some(agents), worker_harness, None);
+    let secs = |t: Option<&toml::Table>, k: &str, def: Duration| -> Duration {
+        t.and_then(|u| u.get(k))
+            .and_then(|v| v.as_integer())
+            .filter(|&n| n > 0)
+            .map(|n| Duration::from_secs(n as u64))
+            .unwrap_or(def)
+    };
+    let default_timeout = secs(usage_tbl, "timeout_secs", DEFAULT_USAGE_CMD_TIMEOUT);
+    let default_ttl = secs(usage_tbl, "ttl_secs", DEFAULT_USAGE_CMD_TTL);
 
     let mut all_commands: BTreeMap<String, UsageCommandSpec> = BTreeMap::new();
     let mut custom_titles: HashMap<String, String> = HashMap::new();
     let mut custom_active: Vec<String> = Vec::new();
 
-    // Agent-scoped usage_command hooks.
-    for (name, agent) in agents {
-        let key = harness_key(Some(&format!("acp:{name}")), Some(agents));
-        if let Some(argv) = &agent.usage_command
-            && agent.usage
-        {
-            all_commands.insert(
-                key.clone(),
-                UsageCommandSpec {
-                    key,
-                    label: None,
-                    argv: argv.clone(),
-                    timeout: agent.usage_timeout_secs.map(Duration::from_secs).unwrap_or(default_timeout),
-                    ttl: agent.usage_ttl_secs.map(Duration::from_secs).unwrap_or(default_ttl),
-                },
-            );
+    // Registry-driven usage_command hooks (and explicit custom labels).
+    for entry in reg.entries() {
+        if entry.is_builtin() {
+            continue;
+        }
+        if let Some(a) = &entry.agent {
+            if let Some(label) = &a.label {
+                custom_titles.insert(entry.usage_key.clone(), label.clone());
+            }
+            if let Some(argv) = &entry.usage_command
+                && entry.capabilities.usage
+            {
+                all_commands.insert(
+                    entry.usage_key.clone(),
+                    UsageCommandSpec {
+                        key: entry.usage_key.clone(),
+                        label: a.label.clone(),
+                        argv: argv.clone(),
+                        timeout: a.usage_timeout_secs.map(Duration::from_secs).unwrap_or(default_timeout),
+                        ttl: a.usage_ttl_secs.map(Duration::from_secs).unwrap_or(default_ttl),
+                    },
+                );
+            }
         }
     }
 
@@ -317,12 +318,7 @@ pub fn usage_config_from(
     if let Some(custom_tbl) = usage_tbl.and_then(|u| u.get("custom")).and_then(|v| v.as_table()) {
         for (name, val) in custom_tbl {
             let Some(sub) = val.as_table() else { continue };
-            let enabled = sub
-                .get("usage")
-                .or_else(|| sub.get("enabled"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            if !enabled {
+            if !sub.get("usage").or_else(|| sub.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(true) {
                 continue;
             }
             let Some(cmd_val) = sub.get("usage_command").or_else(|| sub.get("command")) else { continue };
@@ -333,27 +329,12 @@ pub fn usage_config_from(
                     continue;
                 }
             };
-            let label = sub
-                .get("label")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
+            let label = sub.get("label").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
             if let Some(l) = &label {
                 custom_titles.insert(name.clone(), l.clone());
             }
-            let timeout = sub
-                .get("timeout_secs")
-                .and_then(|v| v.as_integer())
-                .filter(|&n| n > 0)
-                .map(|n| Duration::from_secs(n as u64))
-                .unwrap_or(default_timeout);
-            let ttl = sub
-                .get("ttl_secs")
-                .and_then(|v| v.as_integer())
-                .filter(|&n| n > 0)
-                .map(|n| Duration::from_secs(n as u64))
-                .unwrap_or(default_ttl);
+            let timeout = secs(Some(sub), "timeout_secs", default_timeout);
+            let ttl = secs(Some(sub), "ttl_secs", default_ttl);
             all_commands.insert(name.clone(), UsageCommandSpec { key: name.clone(), label, argv, timeout, ttl });
             custom_active.push(name.clone());
         }
@@ -368,24 +349,16 @@ pub fn usage_config_from(
 
     if let Some(explicit) = usage_tbl.and_then(|u| u.get("harnesses")).and_then(|v| v.as_array()) {
         for item in explicit {
-            let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
-            let key = if raw.starts_with("acp:") {
-                harness_key(Some(raw), Some(agents))
-            } else if agents.get(raw).is_some_and(|a| agy::is_binary(Path::new(&a.command))) {
-                agy::KIND.into()
-            } else {
-                raw.to_string()
-            };
-            push_unique(key);
+            if let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                push_unique(reg.usage_key(Some(raw)));
+            }
         }
     } else {
         let allowed_setting = |setting: &str| -> Option<String> {
-            if let Some(aname) = setting.strip_prefix("acp:")
-                && agents.get(aname).is_some_and(|a| !a.usage)
-            {
+            if reg.get(setting).is_some_and(|e| !e.capabilities.usage) {
                 return None;
             }
-            Some(harness_key(Some(setting), Some(agents)))
+            Some(reg.usage_key(Some(setting)))
         };
         if let Some(k) = allowed_setting(dispatcher_harness) {
             push_unique(k);
@@ -395,21 +368,15 @@ pub fn usage_config_from(
         {
             push_unique(k);
         }
-        for (name, agent) in agents {
-            if agent.usage {
-                push_unique(harness_key(Some(&format!("acp:{name}")), Some(agents)));
-            }
+        for entry in reg.entries().iter().filter(|e| !e.is_builtin() && e.capabilities.usage) {
+            push_unique(entry.usage_key.clone());
         }
         for cname in custom_active {
             push_unique(cname);
         }
     }
 
-    let commands: Vec<UsageCommandSpec> = active
-        .iter()
-        .filter_map(|k| all_commands.get(k).cloned())
-        .collect();
-
+    let commands: Vec<UsageCommandSpec> = active.iter().filter_map(|k| all_commands.get(k).cloned()).collect();
     UsageConfig { active_harnesses: active, custom_titles, commands }
 }
 
@@ -427,15 +394,29 @@ pub struct Usage {
     active: OnceLock<Vec<String>>,
     /// Configured or command-reported custom titles by harness key.
     titles: Mutex<HashMap<String, String>>,
-    /// External `usage_command` runners, one per configured command source.
-    commands: OnceLock<Vec<Arc<CommandUsageRunner>>>,
-    cmd_wake: Arc<Notify>,
-    agy: AgyState,
-    codex: Mutex<HarnessCache>,
+    /// Unified polled quota sources (built-in pollers and external `usage_command` runners).
+    pollers: Mutex<Vec<Arc<QuotaPoller>>>,
+    wake: Arc<Notify>,
+    /// Persistent transcript caches for non-default harnesses, keyed by harness id.
+    caches: BTreeMap<&'static str, Mutex<HarnessCache>>,
 }
 
 /// Cached quota threshold above which `summon` appends an inline non-blocking heads-up.
 pub const QUOTA_HEADS_UP: f64 = 0.75;
+
+fn annotate_window(wkey: &str, w: &mut Value, at: f64) {
+    if w["resets_at"].as_f64().is_some_and(|r| r > 0.0 && r <= at) {
+        w["utilization"] = json!(0.0);
+        w["stale"] = json!(true);
+    }
+    if let Some(used) = w["utilization"].as_f64() {
+        let span = window_span_sec(wkey, w);
+        w["tone"] = json!(tone_hi(used, 0.8, 0.9));
+        w["span_sec"] = json!(span as u64);
+        w["projection"] =
+            burn_projection(used, w["resets_at"].as_f64().unwrap_or(0.0), span, at).unwrap_or(Value::Null);
+    }
+}
 
 fn model_matches_window(model: &str, wkey: &str, w: &Value) -> bool {
     let m = model.to_ascii_lowercase();
@@ -471,6 +452,9 @@ impl Usage {
                 data[k] = json!({});
             }
         }
+        let mut caches = BTreeMap::new();
+        caches.insert(agy::KIND, Mutex::new(HarnessCache::agy(state.join("agy-usage-cache.json"))));
+        caches.insert(CODEX_KIND, Mutex::new(HarnessCache::codex(state.join("codex-usage-cache.json"))));
         Usage {
             path,
             log: state.join("rate-limits.jsonl"),
@@ -479,17 +463,17 @@ impl Usage {
             primary: OnceLock::new(),
             active: OnceLock::new(),
             titles: Mutex::new(HashMap::new()),
-            commands: OnceLock::new(),
-            cmd_wake: Arc::new(Notify::new()),
-            agy: AgyState::new(state),
-            codex: Mutex::new(HarnessCache::codex(state.join("codex-usage-cache.json"))),
+            pollers: Mutex::new(Vec::new()),
+            wake: Arc::new(Notify::new()),
+            caches,
         }
     }
 
     /// Drop idle in-memory transcript caches for non-default harnesses.
     pub fn evict_idle(&self) {
-        self.agy.tally.lock().unwrap().evict_idle();
-        self.codex.lock().unwrap().evict_idle();
+        for cache in self.caches.values() {
+            cache.lock().unwrap().evict_idle();
+        }
     }
 
     /// An older usage.json held one harness's windows at the top level: they move under that harness.
@@ -523,9 +507,11 @@ impl Usage {
                 titles.insert(k, v);
             }
         }
-        let runners: Vec<Arc<CommandUsageRunner>> =
-            cfg.commands.into_iter().map(|spec| Arc::new(CommandUsageRunner::new(spec))).collect();
-        let _ = self.commands.set(runners);
+        let mut pollers = self.pollers.lock().unwrap();
+        pollers.retain(|p| !matches!(p.as_ref(), QuotaPoller::Command(_)));
+        for spec in cfg.commands {
+            pollers.push(Arc::new(QuotaPoller::Command(Arc::new(CommandUsageRunner::new(spec)))));
+        }
     }
 
     /// Whether `key` is included in the configured active harnesses (defaults to true when unconfigured).
@@ -538,7 +524,11 @@ impl Usage {
 
     /// Whether `key` is backed by a configured external `usage_command`.
     pub fn has_command(&self, key: &str) -> bool {
-        self.commands.get().is_some_and(|list| list.iter().any(|r| r.spec.key == key))
+        self.pollers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| matches!(p.as_ref(), QuotaPoller::Command(r) if r.spec.key == key))
     }
 
     fn display_title(&self, key: &str, h: &Value) -> String {
@@ -553,30 +543,64 @@ impl Usage {
 
     /// Enable Antigravity quota polling via `agy -p /usage --output-format json`.
     pub fn enable_agy(&self, cfg: QuotaPoll) {
-        let _ = self.agy.poll.set(cfg);
+        let mut pollers = self.pollers.lock().unwrap();
+        if pollers.iter().any(|p| matches!(p.as_ref(), QuotaPoller::Agy { .. })) {
+            return;
+        }
+        pollers.push(Arc::new(QuotaPoller::Agy {
+            poll: cfg,
+            last: tokio::sync::Mutex::new(0.0),
+            dirty: AtomicBool::new(true),
+        }));
     }
 
-    /// Ask any polled harness quota tracker to refresh soon (debounced by `AGY_MIN_GAP` / command TTL).
+    #[cfg(test)]
+    fn is_agy_dirty(&self) -> bool {
+        self.pollers.lock().unwrap().iter().any(|p| match p.as_ref() {
+            QuotaPoller::Agy { dirty, .. } => dirty.load(Ordering::Acquire),
+            _ => false,
+        })
+    }
+
+    /// Ask all polled harness quota sources to refresh soon (debounced by min gap / TTL).
     pub fn nudge(&self) {
-        if self.agy.poll.get().is_some() {
-            self.agy.dirty.store(true, Ordering::Release);
-            self.agy.wake.notify_one();
+        let pollers = self.pollers.lock().unwrap();
+        if pollers.is_empty() {
+            return;
         }
-        if self.commands.get().is_some_and(|c| !c.is_empty()) {
-            self.cmd_wake.notify_one();
+        for p in pollers.iter() {
+            p.mark_dirty();
         }
+        self.wake.notify_one();
     }
 
     /// Refresh Antigravity quota if configured and older than `min_age` seconds; returns whether a fresh reading landed.
     pub async fn refresh_agy(&self, min_age: f64) -> Result<bool, String> {
-        let Some((windows, status)) = self.agy.fetch_if_due(min_age).await? else { return Ok(false) };
+        let poller = self
+            .pollers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| matches!(p.as_ref(), QuotaPoller::Agy { .. }))
+            .cloned();
+        let Some(p) = poller else { return Ok(false) };
+        let Some((windows, status)) = p.fetch_agy_if_due(min_age).await? else { return Ok(false) };
         self.set_windows(agy::KIND, windows, &status, agy::KIND);
         Ok(true)
     }
 
     /// Refresh all configured external `usage_command` sources concurrently with failure isolation.
     pub async fn refresh_commands(&self, force: bool) {
-        let Some(runners) = self.commands.get() else { return };
+        let runners: Vec<Arc<CommandUsageRunner>> = self
+            .pollers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| match p.as_ref() {
+                QuotaPoller::Command(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
         if runners.is_empty() {
             return;
         }
@@ -596,9 +620,11 @@ impl Usage {
 
     /// Store one external `usage_command` snapshot (windows + optional per-account rows) and clear any prior error.
     pub fn set_command_usage(&self, key: &str, cu: CommandUsage) {
-        let mut windows = Map::new();
-        for (idx, w) in cu.windows.iter().enumerate() {
+        let win_obj = |w: &crate::usage_cache::CommandWindow, idx: usize, include_key: bool| -> Value {
             let mut obj = Map::new();
+            if include_key {
+                obj.insert("key".into(), json!(w.key));
+            }
             obj.insert("label".into(), json!(w.name));
             obj.insert("utilization".into(), json!(w.utilization));
             if let Some(r) = w.resets_at {
@@ -611,78 +637,41 @@ impl Usage {
                 obj.insert("group".into(), json!(group));
             }
             obj.insert("order".into(), json!(idx));
-            windows.insert(w.key.clone(), Value::Object(obj));
-        }
+            Value::Object(obj)
+        };
+        let windows: Map<String, Value> =
+            cu.windows.iter().enumerate().map(|(i, w)| (w.key.clone(), win_obj(w, i, false))).collect();
         let accounts: Vec<Value> = cu
             .accounts
             .iter()
             .map(|acct| {
-                let awins: Vec<Value> = acct
-                    .windows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, w)| {
-                        let mut obj = Map::new();
-                        obj.insert("key".into(), json!(w.key));
-                        obj.insert("label".into(), json!(w.name));
-                        obj.insert("utilization".into(), json!(w.utilization));
-                        if let Some(r) = w.resets_at {
-                            obj.insert("resets_at".into(), json!(r));
-                        }
-                        if let Some(detail) = &w.detail {
-                            obj.insert("detail".into(), json!(detail));
-                        }
-                        obj.insert("order".into(), json!(idx));
-                        Value::Object(obj)
-                    })
-                    .collect();
                 let mut aobj = Map::new();
                 aobj.insert("name".into(), json!(acct.name));
                 if let Some(detail) = &acct.detail {
                     aobj.insert("detail".into(), json!(detail));
                 }
+                let awins: Vec<Value> = acct.windows.iter().enumerate().map(|(i, w)| win_obj(w, i, true)).collect();
                 aobj.insert("windows".into(), Value::Array(awins));
                 Value::Object(aobj)
             })
             .collect();
-
         if let Some(label) = &cu.label {
             self.titles.lock().unwrap().insert(key.to_string(), label.clone());
         }
-
-        let line = json!({"t": (now() * 10.0).round() / 10.0, "from": "command", "harness": key, "status": "allowed", "windows": windows});
-        if let Err(e) = append_line(&self.log, &line.to_string()) {
-            eprintln!("seimei: usage: {}: {e}", self.log.display());
-        }
-
-        let mut d = self.data.lock().unwrap();
-        Usage::entry(&mut d, key)["windows"] = Value::Object(windows.clone());
-        for (wkey, w) in &windows {
-            let Some(used) = w["utilization"].as_f64() else { continue };
-            let resets = w["resets_at"].as_f64().filter(|&r| r > 0.0);
-            if let Some(r) = resets.filter(|_| wkey == "five_hour") {
-                peak(&mut Usage::entry(&mut d, key)["history"], r, used);
+        self.record_windows(key, windows, "command", "allowed", "command", |h| {
+            if let Some(label) = cu.label {
+                h["title"] = json!(label);
             }
-            let label = Usage::warn_label(&d, key, window_label(wkey, w));
-            self.warn(&mut d, key, wkey, &label, used, resets);
-        }
-        let h = Usage::entry(&mut d, key);
-        if let Some(label) = cu.label {
-            h["title"] = json!(label);
-        }
-        if accounts.is_empty() {
-            h.as_object_mut().map(|m| m.shift_remove("accounts"));
-        } else {
-            h["accounts"] = Value::Array(accounts);
-        }
-        if let Some(m) = h.as_object_mut() {
-            m.shift_remove("error");
-            m.shift_remove("error_at");
-        }
-        h["source"] = json!("command");
-        h["status"] = json!("allowed");
-        h["updated"] = json!(now());
-        self.flush_locked(d);
+            if accounts.is_empty() {
+                h.as_object_mut().map(|m| m.shift_remove("accounts"));
+            } else {
+                h["accounts"] = Value::Array(accounts);
+            }
+            if let Some(m) = h.as_object_mut() {
+                m.shift_remove("error");
+                m.shift_remove("error_at");
+            }
+        });
     }
 
     /// Record a command hook failure without clobbering any previously cached reading for `key`.
@@ -695,47 +684,51 @@ impl Usage {
         self.flush_locked(d);
     }
 
-    /// Background task: poll Antigravity and configured external `usage_command` sources on startup, periodically, and on nudge.
+    /// Background task: poll all registered quota sources on startup, periodically, and on nudge.
     pub async fn poll_loop(self: Arc<Self>) {
-        let has_agy = self.agy.poll.get().is_some();
-        let has_cmds = self.commands.get().is_some_and(|c| !c.is_empty());
-        if !has_agy && !has_cmds {
+        let pollers = self.pollers.lock().unwrap().clone();
+        if pollers.is_empty() {
             return;
         }
-        let cmd_tick = self
-            .commands
-            .get()
-            .and_then(|list| list.iter().map(|r| r.spec.ttl).min())
-            .map(|d| d.max(Duration::from_secs(30)))
-            .unwrap_or(AGY_POLL);
-        let tick = if has_agy { AGY_POLL.min(cmd_tick) } else { cmd_tick };
-
-        if has_agy && let Err(e) = self.refresh_agy(0.0).await {
-            eprintln!("seimei: usage: {e}");
-        }
-        if has_cmds {
-            self.refresh_commands(false).await;
-        }
+        let tick = pollers.iter().map(|p| p.min_tick()).min().unwrap_or(AGY_POLL);
+        let run_all = |only_dirty: bool, min_age: f64| {
+            let this = self.clone();
+            let pollers = pollers.clone();
+            async move {
+                let futs = pollers.iter().map(|p| {
+                    let this = this.clone();
+                    let p = p.clone();
+                    async move {
+                        match p.as_ref() {
+                            QuotaPoller::Agy { dirty, .. } => {
+                                if only_dirty && !dirty.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                match p.fetch_agy_if_due(min_age).await {
+                                    Ok(Some((w, st))) => this.set_windows(agy::KIND, w, &st, agy::KIND),
+                                    Ok(None) => {}
+                                    Err(e) => eprintln!("seimei: usage: {e}"),
+                                }
+                            }
+                            QuotaPoller::Command(r) => match r.fetch_if_due(false).await {
+                                Ok(Some(cu)) => this.set_command_usage(p.key(), cu),
+                                Ok(None) => {}
+                                Err(e) => {
+                                    eprintln!("seimei: usage ({}): {e}", p.key());
+                                    this.set_command_error(p.key(), &e);
+                                }
+                            },
+                        }
+                    }
+                });
+                futures_util::future::join_all(futs).await;
+            }
+        };
+        run_all(false, 0.0).await;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(tick) => {
-                    if has_agy && self.agy.is_dirty()
-                        && let Err(e) = self.refresh_agy(AGY_MIN_GAP).await
-                    {
-                        eprintln!("seimei: usage: {e}");
-                    }
-                    if has_cmds {
-                        self.refresh_commands(false).await;
-                    }
-                }
-                _ = self.agy.wake.notified(), if has_agy => {
-                    if let Err(e) = self.refresh_agy(AGY_MIN_GAP).await {
-                        eprintln!("seimei: usage: {e}");
-                    }
-                }
-                _ = self.cmd_wake.notified(), if has_cmds => {
-                    self.refresh_commands(false).await;
-                }
+                _ = tokio::time::sleep(tick) => run_all(true, AGY_MIN_GAP).await,
+                _ = self.wake.notified() => run_all(false, AGY_MIN_GAP).await,
             }
         }
     }
@@ -836,17 +829,7 @@ impl Usage {
             }
             // A window past its reset has started over; the next reading fills it in.
             for (wkey, w) in windows.as_object_mut().into_iter().flat_map(|m| m.iter_mut()) {
-                if w["resets_at"].as_f64().is_some_and(|r| r > 0.0 && r <= at) {
-                    w["utilization"] = json!(0.0);
-                    w["stale"] = json!(true);
-                }
-                if let Some(used) = w["utilization"].as_f64() {
-                    let span = window_span_sec(wkey, w);
-                    w["tone"] = json!(tone_hi(used, 0.8, 0.9));
-                    w["span_sec"] = json!(span as u64);
-                    w["projection"] =
-                        burn_projection(used, w["resets_at"].as_f64().unwrap_or(0.0), span, at).unwrap_or(Value::Null);
-                }
+                annotate_window(wkey, w, at);
             }
             let pools = group_quota_pools(windows.as_object().expect("windows is an object"));
             let accounts: Vec<Value> = raw_accounts
@@ -855,18 +838,7 @@ impl Usage {
                     if let Some(awins) = acct["windows"].as_array_mut() {
                         for w in awins.iter_mut() {
                             let wkey = w["key"].as_str().unwrap_or("").to_string();
-                            if w["resets_at"].as_f64().is_some_and(|r| r > 0.0 && r <= at) {
-                                w["utilization"] = json!(0.0);
-                                w["stale"] = json!(true);
-                            }
-                            if let Some(used) = w["utilization"].as_f64() {
-                                let span = window_span_sec(&wkey, w);
-                                w["tone"] = json!(tone_hi(used, 0.8, 0.9));
-                                w["span_sec"] = json!(span as u64);
-                                w["projection"] =
-                                    burn_projection(used, w["resets_at"].as_f64().unwrap_or(0.0), span, at)
-                                        .unwrap_or(Value::Null);
-                            }
+                            annotate_window(&wkey, w, at);
                         }
                     }
                     acct
@@ -980,9 +952,13 @@ impl Usage {
 
     /// All-time spend per session id across non-default harnesses (Antigravity and Codex).
     pub fn extra_sessions(&self, agy_root: &Path, codex_root: &Path) -> HashMap<String, Spend> {
-        let mut out = self.agy.tally.lock().unwrap().all_sessions(agy_root);
-        for (sid, s) in self.codex.lock().unwrap().all_sessions(codex_root) {
-            out.entry(sid).or_default().merge(&s);
+        let mut out: HashMap<String, Spend> = HashMap::new();
+        for (key, root) in [(agy::KIND, agy_root), (CODEX_KIND, codex_root)] {
+            if let Some(cache) = self.caches.get(key) {
+                for (sid, s) in cache.lock().unwrap().all_sessions(root) {
+                    out.entry(sid).or_default().merge(&s);
+                }
+            }
         }
         out
     }
@@ -1004,8 +980,15 @@ impl Usage {
         if others { format!("{} {label}", harness_title(key)) } else { label }
     }
 
-    /// Replace one harness's windows from a complete provider snapshot (e.g. Antigravity's `/usage`).
-    pub fn set_windows(&self, key: &str, windows: Map<String, Value>, status: &str, from: &str) {
+    fn record_windows(
+        &self,
+        key: &str,
+        windows: Map<String, Value>,
+        source: &str,
+        status: &str,
+        from: &str,
+        extra: impl FnOnce(&mut Value),
+    ) {
         let line = json!({"t": (now() * 10.0).round() / 10.0, "from": from, "harness": key, "status": status, "windows": windows});
         if let Err(e) = append_line(&self.log, &line.to_string()) {
             eprintln!("seimei: usage: {}: {e}", self.log.display());
@@ -1022,10 +1005,16 @@ impl Usage {
             self.warn(&mut d, key, wkey, &label, used, resets);
         }
         let h = Usage::entry(&mut d, key);
-        h["source"] = json!(key);
+        extra(h);
+        h["source"] = json!(source);
         h["status"] = json!(status);
         h["updated"] = json!(now());
         self.flush_locked(d);
+    }
+
+    /// Replace one harness's windows from a complete provider snapshot (e.g. Antigravity's `/usage`).
+    pub fn set_windows(&self, key: &str, windows: Map<String, Value>, status: &str, from: &str) {
+        self.record_windows(key, windows, key, status, from, |_| {});
     }
 
     /// From a rate-limit event of one harness (from: the dispatcher, "seimei", or a shikigami's name; session: its session id): every window's share used and its reset.
@@ -1234,10 +1223,12 @@ impl Usage {
             cost.refresh();
             push_summary_rows(harness::KIND, &cost.rollup(day, day).sessions_day, own, None, &mut rows);
         }
-        if self.is_harness_active(agy::KIND) {
+        if self.is_harness_active(agy::KIND)
+            && let Some(cache) = self.caches.get(agy::KIND)
+        {
             push_summary_rows(
                 agy::KIND,
-                &self.agy.tally.lock().unwrap().rollup(agy_root, day, day).sessions_day,
+                &cache.lock().unwrap().rollup(agy_root, day, day).sessions_day,
                 own,
                 Some(agy_root),
                 &mut rows,
@@ -1317,13 +1308,21 @@ impl Usage {
                     out.push(make(harness::KIND, true, cost.rollup(day, wk)));
                 }
                 k if k == agy::KIND => {
-                    out.push(make(agy::KIND, false, self.agy.tally.lock().unwrap().rollup(agy_root, day, wk)));
+                    let r = self
+                        .caches
+                        .get(agy::KIND)
+                        .map(|c| c.lock().unwrap().rollup(agy_root, day, wk))
+                        .unwrap_or_default();
+                    out.push(make(agy::KIND, false, r));
                 }
                 CODEX_KIND => {
                     let codex_rollup = if codex_root.as_os_str().is_empty() {
                         HarnessRollup::default()
                     } else {
-                        self.codex.lock().unwrap().rollup(codex_root, day, wk)
+                        self.caches
+                            .get(CODEX_KIND)
+                            .map(|c| c.lock().unwrap().rollup(codex_root, day, wk))
+                            .unwrap_or_default()
                     };
                     out.push(make(CODEX_KIND, false, codex_rollup));
                 }
@@ -2950,19 +2949,19 @@ mod tests {
         }
         let u = Usage::new(&dir, None);
         u.enable_agy(QuotaPoll { command: script, env: vec![], primary_model: "gemini-4-neon-high".into() });
-        assert!(u.agy.is_dirty());
+        assert!(u.is_agy_dirty());
         assert!(u.refresh_agy(0.0).await.unwrap());
-        assert!(!u.agy.is_dirty());
+        assert!(!u.is_agy_dirty());
 
         // Nudge marks dirty; calling refresh_agy within AGY_MIN_GAP skips the fetch and keeps dirty set.
         u.nudge();
-        assert!(u.agy.is_dirty());
+        assert!(u.is_agy_dirty());
         assert!(!u.refresh_agy(AGY_MIN_GAP).await.unwrap());
-        assert!(u.agy.is_dirty());
+        assert!(u.is_agy_dirty());
 
         // Explicit refresh with 0s min_age succeeds and clears dirty again.
         assert!(u.refresh_agy(0.0).await.unwrap());
-        assert!(!u.agy.is_dirty());
+        assert!(!u.is_agy_dirty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

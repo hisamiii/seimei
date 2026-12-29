@@ -431,12 +431,8 @@ fun Usage(vm: Model) {
         }
         val cost = vm.cost?.let { c ->
             if (active.isEmpty()) c
-            else c.optJSONObject("by_harness")?.let { bh ->
-                bh.optJSONObject(active) ?: bh.optJSONObject("acp:$active") ?: bh.optJSONObject(active.removePrefix("acp:"))
-            } ?: c.takeIf {
-                val ch = it.str("harness")
-                ch.isNotEmpty() && (ch == active || ch.removePrefix("acp:") == active.removePrefix("acp:"))
-            }
+            else c.optJSONObject("by_harness")?.optJSONObject(active)
+                ?: c.takeIf { it.str("harness") == active }
         }
         if (cost != null) {
             item("h-cost") { Label("API-equivalent", t.text2, Modifier.padding(top = 6.dp)) }

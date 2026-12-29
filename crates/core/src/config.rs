@@ -12,7 +12,7 @@ use crate::workers::{CONTEXTS, EFFORTS, MODELS, harness};
 
 /// Managed top-level sections exposed through the config API.
 /// Unknown sections stay untouched on disk and are never returned.
-pub const SECTIONS: [&str; 14] = [
+pub const SECTIONS: [&str; 16] = [
     "server",
     "theme",
     "host",
@@ -24,6 +24,8 @@ pub const SECTIONS: [&str; 14] = [
     "agents",
     "usage",
     "locks",
+    "notify",
+    "hooks",
     "plugins",
     "asr",
     "voice",
@@ -33,7 +35,7 @@ pub const SECTIONS: [&str; 14] = [
 pub const LIVE_SECTIONS: [&str; 1] = ["theme"];
 
 /// Sections that require a server restart to take effect.
-pub const RESTART_SECTIONS: [&str; 13] = [
+pub const RESTART_SECTIONS: [&str; 15] = [
     "server",
     "host",
     "sessions",
@@ -44,6 +46,8 @@ pub const RESTART_SECTIONS: [&str; 13] = [
     "agents",
     "usage",
     "locks",
+    "notify",
+    "hooks",
     "plugins",
     "asr",
     "voice",
@@ -68,6 +72,8 @@ pub struct Config {
     pub agents: Option<toml::Table>,
     pub usage: Option<toml::Table>,
     pub locks: Option<toml::Table>,
+    pub notify: Option<toml::Table>,
+    pub hooks: Option<toml::Table>,
     pub asr: Option<toml::Value>,
     pub voice: Option<toml::Value>,
     pub theme: Option<toml::Table>,
@@ -114,7 +120,9 @@ pub struct Sessions {
 /// Returns whether a key under `section` is treated as secret and must never leave the server or be overwritten via the API.
 pub fn is_secret_key(section: &[&str], key: &str) -> bool {
     let low = key.to_ascii_lowercase();
-    if matches!(section.first().copied(), Some("agents" | "plugins")) && matches!(low.as_str(), "env" | "headers") {
+    if matches!(section.first().copied(), Some("agents" | "plugins" | "notify" | "hooks"))
+        && matches!(low.as_str(), "env" | "headers")
+    {
         return true;
     }
     if matches!(section.first().copied(), Some("asr" | "voice")) && low.ends_with("_file") {
@@ -275,6 +283,7 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
         for (name, val) in agents {
             let Some(sub) = val.as_table() else { continue };
             let mut obj = Map::new();
+            obj.insert("label".into(), json!(str_opt(Some(sub), "label")));
             obj.insert("command".into(), json!(str_opt(Some(sub), "command")));
             obj.insert("args".into(), json!(str_vec(Some(sub), "args")));
             obj.insert(
@@ -283,6 +292,8 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
             );
             obj.insert("model".into(), json!(str_opt(Some(sub), "model")));
             obj.insert("models".into(), json!(str_vec(Some(sub), "models")));
+            obj.insert("efforts".into(), json!(str_vec(Some(sub), "efforts")));
+            obj.insert("default_effort".into(), json!(str_opt(Some(sub), "default_effort")));
             obj.insert("usage".into(), json!(sub.get("usage").and_then(|v| v.as_bool()).unwrap_or(true)));
             if let Some(uc) = sub.get("usage_command").and_then(|v| serde_json::to_value(v).ok()) {
                 obj.insert("usage_command".into(), uc);
@@ -427,6 +438,7 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
         "workers".into(),
         json!({
             "harness": str_opt(cfg.workers.as_ref(), "harness"),
+            "permissions": permissions::worker_permission_label(cfg.workers.as_ref(), &cfg.approvals),
             "brief_prefix": str_opt(cfg.workers.as_ref(), "brief_prefix"),
         }),
     );
@@ -441,6 +453,20 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
     root.insert(
         "locks".into(),
         cfg.locks
+            .as_ref()
+            .and_then(|t| serde_json::to_value(t).ok())
+            .unwrap_or_else(|| json!({})),
+    );
+    root.insert(
+        "notify".into(),
+        cfg.notify
+            .as_ref()
+            .and_then(|t| serde_json::to_value(t).ok())
+            .unwrap_or_else(|| json!({})),
+    );
+    root.insert(
+        "hooks".into(),
+        cfg.hooks
             .as_ref()
             .and_then(|t| serde_json::to_value(t).ok())
             .unwrap_or_else(|| json!({})),
@@ -582,6 +608,9 @@ pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
         validate_locks(l, &mut errors);
     }
 
+    // [notify] & [hooks]
+    crate::hooks::validate(parsed.notify.as_ref(), parsed.hooks.as_ref(), &mut errors);
+
     // [dispatcher]
     validate_harness(parsed.dispatcher.get("harness"), "[dispatcher] harness", &agent_names, &mut errors);
     if let Some(v) = parsed.dispatcher.get("effort") {
@@ -617,6 +646,16 @@ pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
     // [workers]
     if let Some(w) = parsed.workers.as_ref() {
         validate_harness(w.get("harness"), "[workers] harness", &agent_names, &mut errors);
+        if let Some(v) = w.get("permissions") {
+            match v.as_str() {
+                Some("") => {}
+                Some(p) if permissions::WORKER_PERMISSIONS.contains(&p) => {}
+                _ => errors.push(format!(
+                    "[workers] permissions must be one of {}",
+                    permissions::WORKER_PERMISSIONS.join(", ")
+                )),
+            }
+        }
     }
 
     // [models]
@@ -824,16 +863,19 @@ fn validate_harness(val: Option<&toml::Value>, field: &str, agents: &BTreeSet<St
         errors.push(format!("{field} must be a string"));
         return;
     };
-    if h.is_empty() || h == harness::KIND {
+    let id = crate::harness::canonical_id(h);
+    if id.is_empty() || id == harness::KIND {
         return;
     }
-    if let Some(name) = h.strip_prefix("acp:") {
-        if !agents.contains(name) {
-            errors.push(format!("{field} references unknown agent {name:?} (define [agents.{name}] first)"));
-        }
+    if agents.contains(id) {
         return;
     }
-    errors.push(format!("{field} must be {:?} or \"acp:<agent>\"", harness::KIND));
+    if h.starts_with("acp:") || agents.is_empty() {
+        errors.push(format!("{field} references unknown agent {id:?} (define [agents.{id}] first)"));
+        return;
+    }
+    let known: Vec<&str> = std::iter::once(harness::KIND).chain(agents.iter().map(String::as_str)).collect();
+    errors.push(format!("{field} must be one of {} (define [agents.{id}] first)", known.join(", ")));
 }
 
 fn validate_theme(t: &toml::Table, errors: &mut Vec<String>) {
@@ -1008,6 +1050,17 @@ fn validate_voice(t: &toml::Table, errors: &mut Vec<String>) {
         {
             errors.push(format!("[voice] {key} must be a list of strings"));
         }
+    }
+    if let Some(v) = t.get("asr") {
+        match v.as_table() {
+            Some(sub) => validate_asr(sub, errors),
+            None => errors.push("[voice.asr] must be a table".into()),
+        }
+    }
+    if let Some(v) = t.get("tts")
+        && !v.is_table()
+    {
+        errors.push("[voice.tts] must be a table".into());
     }
     for key in ["google_tts_url", "heygen_url"] {
         if let Some(v) = t.get(key) {

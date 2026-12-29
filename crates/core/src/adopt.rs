@@ -282,10 +282,7 @@ impl Adopter {
         };
         let under = on
             .as_ref()
-            .map(|(h, _)| {
-                let key = h.strip_prefix("acp:").unwrap_or(h);
-                format!(" ({})", crate::usage::harness_title(key))
-            })
+            .map(|(h, _)| format!(" ({})", crate::harness::label_for(h, None)))
             .unwrap_or_default();
         let held_text = if held.is_empty() {
             "Background processes it started end with it. ".to_string()

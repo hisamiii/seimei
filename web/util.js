@@ -214,8 +214,12 @@ export const humanModel = (v) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : '
 function parseHarnesses(raw) {
   const out = {};
   if (!raw || typeof raw !== 'object') return out;
-  for (const [k, v] of Object.entries(raw)) {
+  const entries = Array.isArray(raw)
+    ? raw.filter((v) => v && typeof v === 'object' && v.id).map((v) => [v.id, v])
+    : Object.entries(raw);
+  for (const [k, v] of entries) {
     if (!v || typeof v !== 'object') continue;
+    const id = k.replace(/^acp:/, '');
     const models = Array.isArray(v.models) ? v.models.filter((m) => typeof m === 'string' && m) : null;
     const hasEfforts = Array.isArray(v.efforts);
     const effort = hasEfforts ? v.efforts.length > 0
@@ -223,7 +227,7 @@ function parseHarnesses(raw) {
       : typeof v.supports_effort === 'boolean' ? v.supports_effort
       : true;
     const efforts = hasEfforts ? v.efforts.filter((e) => typeof e === 'string' && e) : (effort ? EFFORTS : []);
-    out[k] = { models, effort, efforts };
+    out[id] = { id, label: v.label || id, models, default_model: v.default_model || '', effort, efforts, capabilities: v.capabilities || null };
   }
   return out;
 }
@@ -232,8 +236,8 @@ export function setHello(data) {
   if (!data || typeof data !== 'object') return;
   const h = data.harnesses;
   if (h && typeof h === 'object') {
-    const list = h.list && typeof h.list === 'object' ? h.list : h;
-    S.harnesses = parseHarnesses(list);
+    const src = Array.isArray(h.items) && h.items.length ? h.items : (h.list && typeof h.list === 'object' ? h.list : h);
+    S.harnesses = parseHarnesses(src);
     if (typeof h.default === 'string') S.defaultHarness = h.default;
     if (typeof h.thread === 'string') S.threadHarness = h.thread;
   }
@@ -247,18 +251,15 @@ export function setHello(data) {
 
 function lookupHarness(map, raw) {
   if (!raw) return null;
-  const short = raw.replace(/^acp:/, '');
-  for (const k of [raw, short, `acp:${short}`]) {
-    if (k && map[k]) return map[k];
-  }
-  return null;
+  const id = raw.replace(/^acp:/, '');
+  return map[id] || map[raw] || null;
 }
 
 function harnessEntry(r, kind) {
   const map = S.harnesses || {};
   const keys = Object.keys(map);
   if (!keys.length) return null;
-  const explicit = (r?.harness || (typeof r?.model === 'string' && r.model.startsWith('acp:') ? r.model : '')).trim();
+  const explicit = (r?.harness || '').trim();
   const byExplicit = lookupHarness(map, explicit);
   if (byExplicit) return byExplicit;
   if (r?.model) {
@@ -276,11 +277,11 @@ export function harnessModels(r, kind) {
   if (entry && Array.isArray(entry.models)) {
     if (!entry.models.length) return [];
     const base = [...entry.models];
-    if (r?.model && !r.model.startsWith('acp:') && !base.includes(r.model)) base.unshift(r.model);
+    if (r?.model && !base.includes(r.model)) base.unshift(r.model);
     return base;
   }
   const base = [...DEFAULT_MODELS];
-  if (r?.model && !r.model.startsWith('acp:') && !base.includes(r.model)) base.unshift(r.model);
+  if (r?.model && !base.includes(r.model)) base.unshift(r.model);
   return base;
 }
 

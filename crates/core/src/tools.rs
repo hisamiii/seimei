@@ -755,12 +755,13 @@ fn summon_spec_with(
                     model_choices.push(m.clone());
                 }
             }
-            model_notes.push(format!("acp:{name}: {}", a.models.join(", ")));
+            model_notes.push(format!("{name}: {}", a.models.join(", ")));
         }
     }
-    let default_agent = default_harness.and_then(|h| h.strip_prefix("acp:")).and_then(|n| agents.get(n));
-    let drop_effort_context = default_agent.is_some_and(|a| !a.models.is_empty());
-    let is_agy_default = default_agent.is_some_and(|a| crate::agy::is_binary(Path::new(&a.command)));
+    let reg = crate::harness::HarnessRegistry::build(Some(agents), default_harness, None);
+    let default_entry = default_harness.and_then(|h| reg.get(h)).filter(|e| !e.is_builtin());
+    let drop_effort_context = default_entry.is_some_and(|e| !e.models.is_empty());
+    let is_agy_default = default_entry.is_some_and(|e| e.is_agy());
     if drop_effort_context {
         props["model"]["enum"] = json!(model_choices);
         let guide = if is_agy_default {
@@ -799,12 +800,12 @@ fn summon_spec_with(
     if !agents.is_empty() {
         let def_kind = crate::workers::harness::KIND;
         let def_name = crate::workers::harness::NAME;
-        let harness: Vec<String> =
-            std::iter::once(def_kind.into()).chain(agents.keys().map(|a| format!("acp:{a}"))).collect();
-        let desc = match default_harness {
+        let harness = reg.ids();
+        let desc = match default_entry {
             Some(def) => format!(
-                "what it runs on: {def} (the default) or another configured harness ({}). An agent with models in \
+                "what it runs on: {} (the default) or another configured harness ({}). An agent with models in \
                  config uses the model you pick; one without picks its own.",
+                def.id,
                 harness.join(", ")
             ),
             None => format!(

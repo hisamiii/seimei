@@ -55,20 +55,62 @@ pub struct HeyGen {
     pub key_file: PathBuf,
 }
 
-pub struct Tts {
-    pub model: String,
-    pub voice: String,
-    pub instructions: String,
-    url: String,
-    key_file: PathBuf,
-    zdr: bool,
-    google: Option<GoogleTts>,
-    google_rest: Mutex<Option<Instant>>,
-    heygen: Option<HeyGen>,
-    /// Fallback speaks when Google TTS or HeyGen fails.
-    fallback: bool,
-    /// HeyGen is skipped until then, after a failure.
+enum TtsProvider {
+    Google(GoogleTts),
+    HeyGen(HeyGen),
+    OpenRouter {
+        model: String,
+        voice: String,
+        instructions: String,
+        url: String,
+        key_file: PathBuf,
+        zdr: bool,
+    },
+}
+
+struct TtsSlot {
+    provider: TtsProvider,
     rest: Mutex<Option<Instant>>,
+}
+
+impl TtsSlot {
+    fn new(provider: TtsProvider) -> Self {
+        TtsSlot { provider, rest: Mutex::new(None) }
+    }
+
+    fn by(&self) -> By {
+        match &self.provider {
+            TtsProvider::Google(_) => By::Google,
+            TtsProvider::HeyGen(_) => By::HeyGen,
+            TtsProvider::OpenRouter { .. } => By::OpenRouter,
+        }
+    }
+
+    fn key_file(&self) -> &PathBuf {
+        match &self.provider {
+            TtsProvider::Google(g) => &g.key_file,
+            TtsProvider::HeyGen(h) => &h.key_file,
+            TtsProvider::OpenRouter { key_file, .. } => key_file,
+        }
+    }
+
+    fn warm_url(&self) -> &str {
+        match &self.provider {
+            TtsProvider::Google(g) => &g.url,
+            TtsProvider::HeyGen(h) => &h.url,
+            TtsProvider::OpenRouter { url, .. } => url,
+        }
+    }
+
+    fn has_key(&self) -> bool {
+        std::fs::read_to_string(self.key_file()).is_ok_and(|k| !k.trim().is_empty())
+    }
+}
+
+pub struct Tts {
+    providers: Vec<TtsSlot>,
+    /// Fallback speaks when an earlier TTS provider fails.
+    fallback: bool,
 }
 
 /// Which service spoke a piece.
@@ -89,7 +131,7 @@ impl By {
     }
 }
 
-/// Why HeyGen did not speak, and how long it rests for it.
+/// Why a provider did not speak, and how long it rests for it.
 fn rest_for(status: Option<u16>, retry_after: Option<u64>) -> Duration {
     match status {
         Some(429) => retry_after.map_or(REST_BUSY, |s| Duration::from_secs(s.clamp(1, 60))),
@@ -99,129 +141,165 @@ fn rest_for(status: Option<u16>, retry_after: Option<u64>) -> Duration {
     }
 }
 
+/// Decode WAV or raw linear PCM16 LE at `default_rate` into 16 kHz mono PCM16 bytes.
+fn decode_audio(raw: &[u8], default_rate: u32) -> Result<Vec<u8>, String> {
+    if raw.is_empty() {
+        return Err("empty audio".into());
+    }
+    if raw.len() >= 44 && &raw[..4] == b"RIFF" {
+        let parsed = crate::asr::google::parse_wav(raw)?;
+        return Ok(crate::asr::google::to_16k_mono(parsed.pcm, parsed.sample_rate, parsed.channels));
+    }
+    let samples: Vec<i16> = raw.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+    Ok(resample(&samples, default_rate, RATE).iter().flat_map(|s| s.to_le_bytes()).collect())
+}
+
 impl Tts {
     /// `api` is OpenRouter's API base.
     pub fn new(model: &str, voice: &str, api: &str, key_file: PathBuf, zdr: bool) -> Tts {
-        let url = format!("{api}/audio/speech");
-        let (model, voice) = (model.into(), voice.into());
-        Tts {
-            model,
-            voice,
+        let or = TtsProvider::OpenRouter {
+            model: model.into(),
+            voice: voice.into(),
             instructions: String::new(),
-            url,
+            url: format!("{api}/audio/speech"),
             key_file,
             zdr,
-            google: None,
-            google_rest: Mutex::new(None),
-            heygen: None,
-            fallback: true,
-            rest: Mutex::new(None),
-        }
+        };
+        Tts { providers: vec![TtsSlot::new(or)], fallback: true }
     }
 
-    /// Sets optional delivery instructions passed to OpenRouter speech models that support them (e.g. Gemini 3.8 TTS).
+    /// Sets optional delivery instructions passed to OpenRouter speech models that support them.
     pub fn with_instructions(mut self, instructions: &str) -> Tts {
-        self.instructions = instructions.trim().to_string();
+        for slot in &mut self.providers {
+            if let TtsProvider::OpenRouter { instructions: ins, .. } = &mut slot.provider {
+                *ins = instructions.trim().to_string();
+            }
+        }
         self
     }
 
-    /// Speaks with direct Google Gemini TTS first; falls back to HeyGen / OpenRouter when `fallback` is true.
+    /// Speaks with direct Google Gemini TTS first; falls back to later providers when `fallback` is true.
     pub fn with_google(mut self, google: GoogleTts, fallback: bool) -> Tts {
-        self.google = Some(google);
+        self.providers.retain(|s| !matches!(s.provider, TtsProvider::Google(_)));
+        self.providers.insert(0, TtsSlot::new(TtsProvider::Google(google)));
         self.fallback = fallback;
         self
     }
 
-    /// Speaks with a HeyGen account's voice; `fallback` lets OpenRouter's voice speak when HeyGen fails.
+    /// Speaks with a HeyGen account's voice before OpenRouter; `fallback` lets later providers speak on failure.
     pub fn with_heygen(mut self, heygen: HeyGen, fallback: bool) -> Tts {
-        self.heygen = Some(heygen);
+        self.providers.retain(|s| !matches!(s.provider, TtsProvider::HeyGen(_)));
+        let pos = self.providers.iter().position(|s| matches!(s.provider, TtsProvider::OpenRouter { .. })).unwrap_or(self.providers.len());
+        self.providers.insert(pos, TtsSlot::new(TtsProvider::HeyGen(heygen)));
         self.fallback = fallback;
         self
     }
 
     /// Whether at least one configured TTS provider has a readable, non-empty API key.
     pub fn ready(&self) -> bool {
-        let has = |p: &PathBuf| std::fs::read_to_string(p).is_ok_and(|k| !k.trim().is_empty());
-        self.google.as_ref().is_some_and(|g| has(&g.key_file))
-            || self.heygen.as_ref().is_some_and(|h| has(&h.key_file))
-            || has(&self.key_file)
+        self.providers.iter().any(TtsSlot::has_key)
     }
 
     /// Opens the connections ahead of the first reply, so its speech skips the TLS handshake. Any answer will do.
     pub fn warm(&self) {
-        let mut urls = vec![];
-        if let Some(g) = &self.google {
-            urls.push(g.url.clone());
-        }
-        if let Some(h) = &self.heygen {
-            urls.push(h.url.clone());
-        }
-        if std::fs::read_to_string(&self.key_file).is_ok_and(|k| !k.trim().is_empty()) {
-            urls.push(self.url.clone());
-        }
-        for url in urls {
+        for slot in &self.providers {
+            if matches!(slot.provider, TtsProvider::OpenRouter { .. }) && !slot.has_key() {
+                continue;
+            }
+            let url = slot.warm_url().to_string();
             tokio::spawn(async move {
                 let _ = crate::util::http_client().get(url).timeout(Duration::from_secs(5)).send().await;
             });
         }
     }
 
-    /// The text as PCM16 mono at RATE, normalized for voice-call audibility, and who spoke it: Google Gemini TTS when set and not resting, then HeyGen, else OpenRouter.
+    /// The text as PCM16 mono at RATE, normalized for voice-call audibility, and which provider spoke it.
     pub async fn speak(&self, text: &str) -> Result<(Vec<u8>, By), String> {
         let (pcm, by) = self.speak_raw(text).await?;
         Ok((normalize_pcm(&pcm), by))
     }
 
     async fn speak_raw(&self, text: &str) -> Result<(Vec<u8>, By), String> {
-        if let Some(g) = &self.google {
-            let resting = self.google_rest.lock().unwrap().is_some_and(|until| Instant::now() < until);
-            if !resting {
-                match self.google(g, text).await {
-                    Ok(pcm) => return Ok((pcm, By::Google)),
-                    Err((e, rest)) => {
-                        *self.google_rest.lock().unwrap() = Some(Instant::now() + rest);
-                        if !self.fallback {
-                            return Err(format!("google tts: {e}"));
-                        }
-                        eprintln!("seimei: voice: google tts: {e}; falling back for {} s", rest.as_secs());
-                    }
+        let last_idx = self.providers.len().saturating_sub(1);
+        for (idx, slot) in self.providers.iter().enumerate() {
+            let is_last = idx == last_idx;
+            let by = slot.by();
+            if !is_last && slot.rest.lock().unwrap().is_some_and(|until| Instant::now() < until) {
+                if !self.fallback {
+                    return Err(format!("{} rests after a failure", by.name()));
                 }
-            } else if !self.fallback {
-                return Err("google tts rests after a failure".into());
+                continue;
+            }
+            match Self::call_provider(&slot.provider, text).await {
+                Ok(pcm) => return Ok((pcm, by)),
+                Err((e, rest)) => {
+                    if is_last {
+                        return Err(e);
+                    }
+                    *slot.rest.lock().unwrap() = Some(Instant::now() + rest);
+                    if !self.fallback {
+                        return Err(format!("{}: {e}", by.name()));
+                    }
+                    eprintln!("seimei: voice: {}: {e}; falling back for {} s", by.name(), rest.as_secs());
+                }
             }
         }
-        if let Some(h) = &self.heygen {
-            let resting = self.rest.lock().unwrap().is_some_and(|until| Instant::now() < until);
-            if !resting {
-                match self.heygen(h, text).await {
-                    Ok(pcm) => return Ok((pcm, By::HeyGen)),
-                    Err((e, rest)) => {
-                        *self.rest.lock().unwrap() = Some(Instant::now() + rest);
-                        if !self.fallback {
-                            return Err(format!("heygen: {e}"));
-                        }
-                        eprintln!(
-                            "seimei: voice: heygen: {e}; {} on OpenRouter speaks for {} s",
-                            self.voice,
-                            rest.as_secs()
-                        );
-                    }
-                }
-            } else if !self.fallback {
-                return Err("heygen rests after a failure".into());
+        Err("no TTS provider configured".into())
+    }
+
+    async fn call_provider(provider: &TtsProvider, text: &str) -> Result<Vec<u8>, (String, Duration)> {
+        match provider {
+            TtsProvider::Google(g) => Self::google(g, text).await,
+            TtsProvider::HeyGen(h) => Self::heygen(h, text).await,
+            TtsProvider::OpenRouter { model, voice, instructions, url, key_file, zdr } => {
+                Self::openrouter(model, voice, instructions, url, key_file, *zdr, text)
+                    .await
+                    .map_err(|e| (e, REST_DOWN))
             }
         }
-        Ok((self.openrouter(text).await?, By::OpenRouter))
+    }
+
+    /// Read a non-empty API key file, mapping missing/empty keys to a refusal rest duration.
+    fn read_key(path: &PathBuf, name: &str) -> Result<String, (String, Duration)> {
+        let raw = std::fs::read_to_string(path).map_err(|e| (format!("no {name} key: {e}"), REST_REFUSED))?;
+        let key = raw.trim();
+        if key.is_empty() {
+            return Err((format!("empty {name} key"), REST_REFUSED));
+        }
+        Ok(key.to_string())
+    }
+
+    /// POST JSON to a TTS provider with request/body timeouts and HTTP status -> rest mapping.
+    async fn post_tts(
+        req: reqwest::RequestBuilder,
+        head_timeout: Duration,
+        body_timeout: Duration,
+        require_audio_ctype: bool,
+    ) -> Result<(Vec<u8>, String, Option<u32>), (String, Duration)> {
+        let r = match tokio::time::timeout(head_timeout, req.send()).await {
+            Err(_) => return Err((format!("no answer in {} s", head_timeout.as_secs()), REST_DOWN)),
+            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
+            Ok(Ok(r)) => r,
+        };
+        let status = r.status().as_u16();
+        let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
+        let ctype = r.headers().get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+        let sr = r.headers().get("x-audio-sample-rate").and_then(|v| v.to_str().ok()?.parse::<u32>().ok()).filter(|&r| r > 0);
+        let bytes = match tokio::time::timeout(body_timeout, r.bytes()).await {
+            Ok(Ok(b)) => b.to_vec(),
+            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
+            Err(_) => return Err(("reply stalled".into(), REST_DOWN)),
+        };
+        if !(200..300).contains(&status) || (require_audio_ctype && !ctype.starts_with("audio/")) {
+            let body = String::from_utf8_lossy(&bytes);
+            return Err((format!("HTTP {status}: {}", crate::util::cut(&body, 200)), rest_for(Some(status), retry)));
+        }
+        Ok((bytes, ctype, sr))
     }
 
     /// Direct Google Gemini TTS via `:generateContent`, decoded from WAV or 24 kHz PCM16 and resampled to 16 kHz mono.
-    async fn google(&self, g: &GoogleTts, text: &str) -> Result<Vec<u8>, (String, Duration)> {
-        let key = std::fs::read_to_string(&g.key_file)
-            .map_err(|e| (format!("no Google key: {e}"), REST_REFUSED))?;
-        let key = key.trim();
-        if key.is_empty() {
-            return Err(("empty Google key".into(), REST_REFUSED));
-        }
+    async fn google(g: &GoogleTts, text: &str) -> Result<Vec<u8>, (String, Duration)> {
+        let key = Self::read_key(&g.key_file, "Google")?;
         let mut part = json!({ "text": text });
         if !g.instructions.trim().is_empty() {
             part["speechMetadata"] = json!({ "style": g.instructions.trim() });
@@ -230,131 +308,56 @@ impl Tts {
             "contents": [{ "role": "user", "parts": [part] }],
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {
-                            "voiceName": g.voice
-                        }
-                    }
-                }
+                "speechConfig": { "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": g.voice } } }
             }
         });
         let url = format!("{}/v1beta/models/{}:generateContent", g.url.trim_end_matches('/'), g.model);
-        let send = crate::util::http_client()
-            .post(url)
-            .header("x-goog-api-key", key)
-            .json(&body)
-            .send();
-        let r = match tokio::time::timeout(GOOGLE_TIMEOUT, send).await {
-            Err(_) => return Err((format!("no answer in {} s", GOOGLE_TIMEOUT.as_secs()), REST_DOWN)),
-            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
-            Ok(Ok(r)) => r,
-        };
-        let status = r.status().as_u16();
-        let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
-        let text_body = match tokio::time::timeout(GOOGLE_TIMEOUT, r.text()).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
-            Err(_) => return Err(("reply stalled".into(), REST_DOWN)),
-        };
-        if !(200..300).contains(&status) {
-            let why = format!("HTTP {status}: {}", crate::util::cut(&text_body, 200));
-            return Err((why, rest_for(Some(status), retry)));
-        }
-        let v: Value = serde_json::from_str(&text_body).map_err(|e| (format!("reply: {e}"), REST_DOWN))?;
+        let req = crate::util::http_client().post(url).header("x-goog-api-key", key).json(&body);
+        let (bytes, _, _) = Self::post_tts(req, GOOGLE_TIMEOUT, GOOGLE_TIMEOUT, false).await?;
+        let v: Value = serde_json::from_slice(&bytes).map_err(|e| (format!("reply: {e}"), REST_DOWN))?;
         let (data_b64, mime) = extract_google_audio(&v).ok_or_else(|| ("no audio in reply".into(), REST_DOWN))?;
         let raw = base64::engine::general_purpose::STANDARD
             .decode(data_b64)
             .map_err(|e| (format!("base64: {e}"), REST_DOWN))?;
-        if raw.is_empty() {
-            return Err(("empty audio".into(), REST_DOWN));
-        }
-        // Gemini 3.8 TTS may return either RIFF WAV or raw 24 kHz linear PCM16.
-        if raw.len() >= 44 && &raw[..4] == b"RIFF" {
-            let parsed = crate::asr::google::parse_wav(&raw).map_err(|e| (e, REST_DOWN))?;
-            return Ok(crate::asr::google::to_16k_mono(parsed.pcm, parsed.sample_rate, parsed.channels));
-        }
-        let sr = rate(mime);
-        let samples: Vec<i16> = raw.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-        Ok(resample(&samples, sr, RATE).iter().flat_map(|s| s.to_le_bytes()).collect())
+        decode_audio(&raw, rate(mime)).map_err(|e| (e, REST_DOWN))
     }
 
     /// HeyGen's streaming speech, read whole: it ends a few tenths of a second after its first audio.
-    async fn heygen(&self, h: &HeyGen, text: &str) -> Result<Vec<u8>, (String, Duration)> {
-        let key = std::fs::read_to_string(&h.key_file).map_err(|e| (format!("no HeyGen key: {e}"), REST_REFUSED))?;
+    async fn heygen(h: &HeyGen, text: &str) -> Result<Vec<u8>, (String, Duration)> {
+        let key = Self::read_key(&h.key_file, "HeyGen")?;
         let body = json!({"model": h.model, "voice_id": h.voice, "text": text,
             "output_format": {"encoding": "pcm", "sample_rate_hertz": RATE}});
-        let send = crate::util::http_client()
+        let req = crate::util::http_client()
             .post(format!("{}/v3/models/audio/tts/stream", h.url))
-            .header("X-Api-Key", key.trim())
-            .json(&body)
-            .send();
-        let r = match tokio::time::timeout(HEYGEN_FIRST, send).await {
-            Err(_) => return Err((format!("no answer in {} s", HEYGEN_FIRST.as_secs()), REST_DOWN)),
-            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
-            Ok(Ok(r)) => r,
-        };
-        let status = r.status().as_u16();
-        let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
-        let ctype = r.headers().get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
-        let rate = r
-            .headers()
-            .get("x-audio-sample-rate")
-            .and_then(|v| v.to_str().ok()?.parse::<u32>().ok())
-            .filter(|&r| r > 0)
-            .unwrap_or(RATE);
-        let bytes = match tokio::time::timeout(Duration::from_secs(20), r.bytes()).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
-            Err(_) => return Err(("audio stalled".into(), REST_DOWN)),
-        };
-        if !(200..300).contains(&status) || !ctype.starts_with("audio/") {
-            let body = String::from_utf8_lossy(&bytes);
-            let why = format!("HTTP {status}: {}", crate::util::cut(&body, 200));
-            return Err((why, rest_for(Some(status), retry)));
-        }
-        if bytes.is_empty() {
-            return Err(("no audio".into(), REST_DOWN));
-        }
-        let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-        Ok(resample(&samples, rate, RATE).iter().flat_map(|s| s.to_le_bytes()).collect())
+            .header("X-Api-Key", key)
+            .json(&body);
+        let (bytes, _, sr) = Self::post_tts(req, HEYGEN_FIRST, Duration::from_secs(20), true).await?;
+        decode_audio(&bytes, sr.unwrap_or(RATE)).map_err(|e| (e, REST_DOWN))
     }
 
     /// OpenRouter's speech, which returns its PCM (or WAV) whole and resamples to 16 kHz mono.
-    async fn openrouter(&self, text: &str) -> Result<Vec<u8>, String> {
-        let key = std::fs::read_to_string(&self.key_file).map_err(|e| format!("no OpenRouter key: {e}"))?;
-        let mut body = json!({"model": self.model, "input": text, "voice": self.voice, "response_format": "pcm"});
-        if !self.instructions.is_empty() {
-            body["instructions"] = json!(self.instructions);
+    async fn openrouter(
+        model: &str,
+        voice: &str,
+        instructions: &str,
+        url: &str,
+        key_file: &PathBuf,
+        zdr: bool,
+        text: &str,
+    ) -> Result<Vec<u8>, String> {
+        let key = Self::read_key(key_file, "OpenRouter").map_err(|(e, _)| e)?;
+        let mut body = json!({"model": model, "input": text, "voice": voice, "response_format": "pcm"});
+        if !instructions.is_empty() {
+            body["instructions"] = json!(instructions);
         }
-        if self.zdr {
+        if zdr {
             body["provider"] = json!({"zdr": true});
         }
-        let r = (crate::util::http_client()
-            .post(&self.url)
-            .timeout(Duration::from_secs(20))
-            .bearer_auth(key.trim())
-            .json(&body)
-            .send()
-            .await)
-            .map_err(|e| e.to_string())?;
-        let status = r.status();
-        let ctype = r.headers().get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
-        let bytes = r.bytes().await.map_err(|e| e.to_string())?;
-        if !status.is_success() {
-            return Err(format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                crate::util::cut(&String::from_utf8_lossy(&bytes), 200)
-            ));
-        }
-        if bytes.len() >= 44 && &bytes[..4] == b"RIFF" {
-            let parsed = crate::asr::google::parse_wav(&bytes)?;
-            return Ok(crate::asr::google::to_16k_mono(parsed.pcm, parsed.sample_rate, parsed.channels));
-        }
-        let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-        let out = resample(&samples, rate(&ctype), RATE);
-        Ok(out.iter().flat_map(|s| s.to_le_bytes()).collect())
+        let req = crate::util::http_client().post(url).bearer_auth(key).json(&body);
+        let (bytes, ctype, _) = Self::post_tts(req, Duration::from_secs(20), Duration::from_secs(20), false)
+            .await
+            .map_err(|(e, _)| e)?;
+        decode_audio(&bytes, rate(&ctype))
     }
 }
 

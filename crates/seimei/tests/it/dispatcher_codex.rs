@@ -71,7 +71,7 @@ async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert!(last_turn(&fake).starts_with("hello there"));
     // The state event names the harness, for the page's header.
     let st = first.dispatcher.state();
-    assert_eq!((&st["type"], &st["harness"], &st["connected"]), (&json!("state"), &json!("acp:codex"), &json!(true)));
+    assert_eq!((&st["type"], &st["harness"], &st["connected"]), (&json!("state"), &json!("codex"), &json!(true)));
 
     // Its token use counts per turn, cache reads apart from the input.
     let sid = saved(&state).1;
@@ -118,7 +118,7 @@ async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert_eq!(resume["params"]["threadId"], json!(sid));
     assert_eq!(resume["params"]["developerInstructions"], json!(second.dispatcher.prompt()));
     assert!(last_turn(&fake).starts_with("back again"));
-    assert_eq!(saved(&state), ("acp:codex".to_string(), sid));
+    assert_eq!(saved(&state), ("codex".to_string(), sid));
     task.abort();
     let _ = task.await;
 }

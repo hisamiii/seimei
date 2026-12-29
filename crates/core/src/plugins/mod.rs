@@ -53,6 +53,60 @@ pub struct Factory {
     pub make: Make,
 }
 
+/// Declarative action button attached to a plugin panel or one of its items.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct PanelAction {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+}
+
+/// One row/item inside a declarative plugin UI panel.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct PanelItem {
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<PanelAction>,
+}
+
+/// Named group of items inside a declarative plugin UI panel.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct PanelSection {
+    pub id: String,
+    pub title: String,
+    pub items: Vec<PanelItem>,
+}
+
+/// Compact declarative UI panel served over `/api/panels` and SSE `panels` updates.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Panel {
+    pub id: String,
+    pub title: String,
+    pub icon: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<PanelSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<PanelItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<PanelAction>,
+}
+
 /// How a Factory makes its plugin.
 pub type Make = fn(&toml::Table, &Path) -> Result<Arc<dyn Builtin>, String>;
 /// A line for the dispatcher: (text, urgent, key).
@@ -113,6 +167,14 @@ pub trait Builtin: Any + Send + Sync {
         _ctx: &'a HookContext<'a>,
     ) -> Fut<'a, Option<HookReply>> {
         Box::pin(async { None })
+    }
+    /// Declarative UI panel exposed via `/api/panels`; None when this plugin has no panel.
+    fn panel(&self) -> Option<Panel> {
+        None
+    }
+    /// Handle an action invoked from `/api/panels/{panel}/{action}`.
+    fn panel_action<'a>(&'a self, _action: &'a str, _id: &'a str, _body: &'a Value) -> Fut<'a, Result<Value, String>> {
+        Box::pin(async { Err("panel action not supported".into()) })
     }
 }
 
@@ -834,6 +896,17 @@ impl Plugins {
     ) -> Option<HookReply> {
         let (_, b) = self.made.iter().find(|(n, _)| *n == plugin)?;
         b.hook(target, headers, body, ctx).await
+    }
+
+    /// Collect declarative UI panels from all enabled built-in plugins.
+    pub fn panels(&self) -> Vec<Panel> {
+        self.made.iter().filter_map(|(_, b)| b.panel()).collect()
+    }
+
+    /// Dispatch a UI panel action to the owning plugin.
+    pub async fn panel_action(&self, panel: &str, action: &str, id: &str, body: &Value) -> Option<Result<Value, String>> {
+        let (_, b) = self.made.iter().find(|(n, b)| *n == panel || b.panel().is_some_and(|p| p.id == panel))?;
+        Some(b.panel_action(action, id, body).await)
     }
 
     /// Binds the plugin Unix socket before spawning the accept loop, so sessions started next can connect immediately.

@@ -15,11 +15,51 @@ export const WATCH_ICON = {
 const GROUPS = [['time', 'Timers'], ['exits', 'When it exits'], ['reboot', 'After reboot'], ['ping', 'Pings']];
 
 S.watches = [];
+S.panels = [];
 let watchFetch = 0;
 let watchesLoaded = false;
+
+function watchesFromPanels(panels) {
+  const wp = Array.isArray(panels) ? panels.find((p) => p && p.id === 'watches') : null;
+  if (!wp) return null;
+  const rows = [];
+  for (const sec of wp.sections || []) {
+    for (const item of sec.items || []) {
+      const m = item.meta || {};
+      rows.push({
+        id: item.id,
+        group: m.group || sec.id,
+        title: item.title,
+        sub: item.subtitle || '',
+        at: m.at ?? null,
+        every: m.every ?? null,
+        running: !!item.active,
+      });
+    }
+  }
+  return rows;
+}
+
+export function setPanels(panels) {
+  if (!Array.isArray(panels)) return;
+  S.panels = panels;
+  const rows = watchesFromPanels(panels);
+  if (rows !== null) {
+    S.watches = rows;
+    watchesLoaded = true;
+    if (S.tab === 'watches') renderWatches();
+    hooks.drawer?.();
+  }
+}
+
 export async function loadWatches(force = false) {
   if (!force && Date.now() - watchFetch < 3000) return S.watches;
   watchFetch = Date.now();
+  const pr = await getJSON('api/panels');
+  if (pr && Array.isArray(pr.panels)) {
+    setPanels(pr.panels);
+    return S.watches;
+  }
   const r = await getJSON('api/watches');
   if (r) {
     S.watches = r.watches;

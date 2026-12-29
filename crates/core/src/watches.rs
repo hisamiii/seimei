@@ -224,6 +224,8 @@ pub struct Watches {
     pub worker_report: OnceLock<WorkerReport>,
     /// Worker ids whose bundled watch just fired, so a trailing `Pool::report` does not send a duplicate wake-up.
     recently_bundled: Mutex<HashMap<String, f64>>,
+    /// Optional callback fired whenever watches change so SSE clients get fresh `/api/panels` snapshots.
+    pub on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// A command seimei started ended: look now, not at the next tick.
     ended: Arc<tokio::sync::Notify>,
 }
@@ -244,7 +246,14 @@ impl Watches {
             worker_state: OnceLock::new(),
             worker_report: OnceLock::new(),
             recently_bundled: Mutex::default(),
+            on_change: OnceLock::new(),
             ended: Arc::default(),
+        }
+    }
+
+    fn notify_change(&self) {
+        if let Some(cb) = self.on_change.get() {
+            cb();
         }
     }
 
@@ -367,6 +376,7 @@ impl Watches {
                 rule["fired"] = json!(true);
             }
         }
+        self.notify_change();
         Ok(rule)
     }
 
@@ -570,6 +580,8 @@ impl Watches {
         let removed = rules.len() < n;
         if removed {
             save_json(&self.path, &*rules);
+            drop(rules);
+            self.notify_change();
         }
         removed
     }
@@ -778,6 +790,51 @@ impl Watches {
                 "every": r["every"], "running": running}));
         }
         out
+    }
+
+    /// Declarative UI panel representation of armed watches for `/api/panels` and SSE `panels`.
+    pub fn panel(&self) -> crate::plugins::Panel {
+        use crate::plugins::{Panel, PanelAction, PanelItem, PanelSection};
+        let rows = self.rows();
+        let groups = [("time", "Timers"), ("exits", "When it exits"), ("reboot", "After reboot"), ("ping", "Pings")];
+        let sections: Vec<PanelSection> = groups
+            .into_iter()
+            .filter_map(|(gid, gtitle)| {
+                let items: Vec<PanelItem> = rows
+                    .iter()
+                    .filter(|r| r["group"] == gid)
+                    .map(|r| {
+                        let sub = as_text(&r["sub"]);
+                        let every = as_text(&r["every"]);
+                        PanelItem {
+                            id: as_text(&r["id"]),
+                            title: as_text(&r["title"]),
+                            subtitle: (!sub.is_empty()).then_some(sub),
+                            badge: (!every.is_empty()).then(|| format!("Every {every}")),
+                            active: Some(r["running"].as_bool().unwrap_or(false)),
+                            meta: Some(json!({"group": gid, "at": r["at"], "every": r["every"], "running": r["running"]})),
+                            actions: vec![PanelAction {
+                                id: "remove".into(),
+                                label: "Remove".into(),
+                                confirm: Some(format!("{} will be notified.", self.push.brand())),
+                                style: Some("danger".into()),
+                            }],
+                        }
+                    })
+                    .collect();
+                (!items.is_empty()).then(|| PanelSection { id: gid.into(), title: gtitle.into(), items })
+            })
+            .collect();
+        Panel {
+            id: "watches".into(),
+            title: "Watches".into(),
+            icon: "watch".into(),
+            badge: (!rows.is_empty()).then(|| rows.len().to_string()),
+            empty: Some("Timers and active triggers appear here.".into()),
+            sections,
+            items: Vec::new(),
+            actions: Vec::new(),
+        }
     }
 
     /// The rules as text for the dispatcher, with what is left of each one's time.

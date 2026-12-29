@@ -199,6 +199,32 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
     Ok(ok(json!({"worker": sw.id, "name": sw.name(), "thread": app.pool.thread_row(&w)})))
 }
 
+/// Declarative UI panels for watches and enabled plugins.
+pub async fn panels(State(app): Shared) -> Response {
+    ok(json!({"panels": app.panels()}))
+}
+
+/// Dispatch an action on a declarative UI panel (`POST /api/panels/{panel}/{action}`).
+pub async fn panel_action(
+    State(app): Shared,
+    UrlPath((panel, action)): UrlPath<(String, String)>,
+    bytes: axum::body::Bytes,
+) -> ApiResult {
+    let b = if bytes.is_empty() { json!({}) } else { body(&bytes)? };
+    let id = as_text(&b["id"]);
+    if panel == "watches" && action == "remove" {
+        if id.is_empty() {
+            return Err(text(StatusCode::BAD_REQUEST, "id is required"));
+        }
+        return Ok(watch_remove(State(app), UrlPath(id)).await);
+    }
+    match app.pool.plugins.panel_action(&panel, &action, &id, &b).await {
+        Some(Ok(v)) => Ok(ok(v)),
+        Some(Err(e)) => Err(conflict(e)),
+        None => Err(text(StatusCode::NOT_FOUND, "404: Not Found")),
+    }
+}
+
 /// The armed watch rules, one row each.
 pub async fn watches(State(app): Shared) -> Response {
     ok(json!({"watches": app.watches.rows()}))

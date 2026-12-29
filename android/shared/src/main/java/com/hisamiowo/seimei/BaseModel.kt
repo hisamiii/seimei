@@ -279,7 +279,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var online by mutableStateOf(false); protected set
     var connected by mutableStateOf(false); protected set
     var busy by mutableStateOf(false); protected set
-    /** What the dispatcher runs on: the default harness, or "acp:<name>" for an ACP agent or Codex. */
+    /** What the dispatcher runs on: the default harness or a configured agent id. */
     var harness by mutableStateOf(""); protected set
     var live by mutableStateOf(""); protected set
     var liveLane by mutableStateOf("c"); protected set

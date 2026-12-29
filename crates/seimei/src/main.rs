@@ -62,8 +62,9 @@ use seimei_core::util::{config_file, data_dir};
 /// How long a stop waits for the agents to close: each gets 5 s after its stdin closes, then 5 s after a SIGTERM.
 const AGENTS_CLOSE: Duration = Duration::from_secs(12);
 
-const COMMANDS: [&str; 15] = [
+const COMMANDS: [&str; 16] = [
     "serve",
+    "init",
     "setup",
     "update",
     "version",
@@ -85,7 +86,7 @@ usage: seimei [COMMAND] [OPTIONS]
 
   (none), serve                 run the server (--dev: port + 1 with its own state; --no-login with --dev)
   --model NAME                  with serve: the dispatcher's model for this run
-  setup                         the first run: config, password, service (safe to run again)
+  init, setup                   first-run onboarding: harness, worker permissions, config, password, service
   update [--check]              install the latest signed release over this binary
   version                       print the version
   passwd [--keep-sessions]      set the password; ends every session unless --keep-sessions
@@ -476,7 +477,7 @@ fn main() {
     if a.command == "browser-host" {
         return seimei_plugin_browser::host::run();
     }
-    if a.command == "setup" {
+    if matches!(a.command.as_str(), "init" | "setup") {
         return setup::run(secret, &BUILTINS);
     }
     if a.command == "version" {
@@ -544,6 +545,10 @@ fn main() {
         WebPush::new(state.join("push-vapid.pem"), &origin),
         &brand,
     );
+    let hooks = seimei_core::hooks::HookDispatcher::from_toml(cfg.notify.as_ref(), cfg.hooks.as_ref());
+    if !hooks.is_empty() {
+        push.set_hooks(hooks);
+    }
     if let Some(auth) = &auth {
         let (ev, p) = (events.clone(), push.clone());
         auth.set_alarm(Box::new(move |title, text| seimei_server::App::alarm(&ev, &p, title, text)));
@@ -563,6 +568,7 @@ fn main() {
     {
         plugins.set_http_base(format!("http://127.0.0.1:{}", addr.port()));
     }
+    let asr_toml = cfg.asr.as_ref().or_else(|| cfg.voice.as_ref().and_then(|v| v.get("asr")));
     let setup = seimei_server::Setup {
         events: events.clone(),
         auth,
@@ -571,12 +577,12 @@ fn main() {
         state: state.clone(),
         push: push.clone(),
         dispatcher: disp,
-        shikigami: configured(&cfg.approvals, "shikigami"),
+        shikigami: seimei_core::permissions::worker_mode(cfg.workers.as_ref(), &cfg.approvals),
         terminal: cfg.sessions.terminal.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| {
             setup::terminal_default(std::env::var("TERMINAL").ok().as_deref(), setup::on_path).into()
         }),
         plugins,
-        asr: Some(seimei_core::asr::Asr::new(seimei_core::asr::Config::from_toml(cfg.asr.as_ref()), &state)),
+        asr: Some(seimei_core::asr::Asr::new(seimei_core::asr::Config::from_toml(asr_toml), &state)),
         voice: seimei_core::voice::Config::from_toml(cfg.voice.as_ref()),
         theme: seimei_core::theme::Config::from_toml(cfg.theme.as_ref()),
     };
@@ -587,6 +593,7 @@ fn main() {
         .as_ref()
         .and_then(|w| w.get("harness"))
         .and_then(|v| v.as_str())
+        .map(seimei_core::harness::canonical_id)
         .filter(|h| !h.is_empty())
         .map(String::from);
     let worker_brief_prefix = cfg

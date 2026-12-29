@@ -196,8 +196,9 @@ impl Pool {
         } else {
             w.log.after(seen).iter().filter(|e| e["type"] == "assistant").count()
         };
+        let h = r.harness.as_deref().map(crate::harness::canonical_id).filter(|h| !h.is_empty()).unwrap_or(harness::KIND);
         json!({"id": r.id, "name": r.name, "state": r.state, "model": r.model,
-            "harness": r.harness.as_deref().unwrap_or(harness::KIND), "created": r.created,
+            "harness": h, "created": r.created,
             "updated": r.updated, "last": r.summary, "doing": r.doing, "unread": unread,
             "sent": t.map_or(0, |t| t.sent), "shikigami": t.and_then(|t| t.shikigami.as_deref()),
             "by": t.map_or("", |t| t.by.as_str()), "quote": t.and_then(|t| t.quote.as_ref()),

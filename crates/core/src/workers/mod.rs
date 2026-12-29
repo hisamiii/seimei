@@ -287,8 +287,9 @@ const NUDGE_AFTER: u64 = 25;
 static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Task #(\w+)").unwrap());
 /// An agent a shikigami can run on (config [agents.<name>]: command, args, env, protocol, model, models). It uses its own login:
 /// seimei never handles its keys.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Agent {
+    pub label: Option<String>,
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -298,6 +299,10 @@ pub struct Agent {
     pub model: Option<String>,
     /// Selectable model ids for summon and tune on this agent.
     pub models: Vec<String>,
+    /// Optional selectable effort levels for this agent.
+    pub efforts: Vec<String>,
+    /// Optional default effort level for this agent.
+    pub default_effort: Option<String>,
     /// A helper that names the login account a new process runs as (config key account_command):
     /// run as `<cmd> env --account <auto|name> --json`, it answers the env to inject and the vars to drop.
     pub account_command: Option<String>,
@@ -311,24 +316,6 @@ pub struct Agent {
     pub usage_ttl_secs: Option<u64>,
 }
 
-impl Default for Agent {
-    fn default() -> Self {
-        Agent {
-            command: String::new(),
-            args: Vec::new(),
-            env: Vec::new(),
-            protocol: String::new(),
-            model: None,
-            models: Vec::new(),
-            account_command: None,
-            usage: true,
-            usage_command: None,
-            usage_timeout_secs: None,
-            usage_ttl_secs: None,
-        }
-    }
-}
-
 /// The [agents] table: each entry with a command.
 pub fn agents_from(cfg: Option<&toml::Table>) -> BTreeMap<String, Agent> {
     let mut out = BTreeMap::new();
@@ -340,9 +327,13 @@ pub fn agents_from(cfg: Option<&toml::Table>) -> BTreeMap<String, Agent> {
         let env = (a.get("env").and_then(|e| e.as_table()).into_iter().flatten())
             .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
             .collect();
+        let label = a.get("label").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
         let protocol = a.get("protocol").and_then(|p| p.as_str()).unwrap_or("acp").to_string();
         let model = a.get("model").and_then(|m| m.as_str()).filter(|m| !m.is_empty()).map(String::from);
         let models = strs(a.get("models"));
+        let efforts = strs(a.get("efforts"));
+        let default_effort =
+            a.get("default_effort").and_then(|e| e.as_str()).filter(|e| !e.is_empty()).map(String::from);
         let account_command =
             a.get("account_command").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(expand);
         let usage = a.get("usage").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -360,12 +351,15 @@ pub fn agents_from(cfg: Option<&toml::Table>) -> BTreeMap<String, Agent> {
         out.insert(
             name.clone(),
             Agent {
+                label,
                 command: expand(command),
                 args: strs(a.get("args")),
                 env,
                 protocol,
                 model,
                 models,
+                efforts,
+                default_effort,
                 account_command,
                 usage,
                 usage_command,
@@ -761,19 +755,16 @@ impl Worker {
         self.rec.lock().unwrap().effort_next.as_ref().is_some_and(|e| !e.is_empty())
     }
 
-    /// The ACP agent it runs on (harness acp:<agent>); None for the default harness.
+    /// The non-builtin agent id it runs on; None for the built-in harness.
     pub fn agent(&self) -> Option<String> {
-        self.rec.lock().unwrap().harness.as_deref().and_then(|h| h.strip_prefix("acp:")).map(String::from)
+        let h = self.rec.lock().unwrap().harness.clone()?;
+        let id = crate::harness::canonical_id(&h);
+        (!crate::harness::is_builtin(id)).then(|| id.to_string())
     }
 
     /// Whether this worker runs on an Antigravity CLI ACP agent.
     pub fn is_agy(&self) -> bool {
-        let Some(name) = self.agent() else { return false };
-        self.pool()
-            .agents
-            .get()
-            .and_then(|m| m.get(&name))
-            .is_some_and(|a| crate::agy::is_binary(Path::new(&a.command)))
+        self.agent().is_some_and(|name| self.pool().registry().get(&name).is_some_and(|e| e.is_agy()))
     }
 
     /// Latest known `(context_used, compactions)` for freshness checks; blocking when reading an Antigravity transcript.
@@ -3091,11 +3082,11 @@ impl Callbacks for Side {
     }
 
     fn check_acp(&self, tool: &str, input: &Value, own: &[String]) -> Mode {
+        let r = self.w.rec();
         if self.w.is_thread() {
-            let r = self.w.rec();
             return crate::harness::acp::acp_thread_mode(tool, input, Path::new(&r.cwd), &self.w.pool().denied());
         }
-        acp_mode(&self.w.mode(), tool, own)
+        crate::harness::acp::acp_worker_mode(&self.w.mode(), tool, input, Path::new(&r.cwd), own, &self.w.pool().denied())
     }
 
     fn denied_acp(&self, tool: &str, why: &str) {
@@ -3532,24 +3523,36 @@ impl Pool {
         self.deny_paths.get().cloned().unwrap_or_else(|| crate::permissions::deny_paths(&toml::Table::new()))
     }
 
-    /// The configured default shikigami harness (an acp:<name> entry), or None for the default harness.
-    pub fn default_harness(&self) -> Option<&str> {
-        self.default_harness.get().map(String::as_str).filter(|h| h.starts_with("acp:"))
+    /// Unified harness registry built from configured agents and default/thread harness settings.
+    pub fn registry(&self) -> crate::harness::HarnessRegistry {
+        crate::harness::HarnessRegistry::build(
+            self.agents.get(),
+            self.default_harness.get().map(String::as_str),
+            self.thread_harness.get().map(String::as_str),
+        )
     }
 
-    /// The ACP harness side threads run on: the dispatcher's when it is an ACP agent, else the workers' default.
+    /// The configured default shikigami harness id when non-builtin, or None for the built-in harness.
+    pub fn default_harness(&self) -> Option<&str> {
+        self.default_harness
+            .get()
+            .map(|h| crate::harness::canonical_id(h))
+            .filter(|h| !crate::harness::is_builtin(h))
+    }
+
+    /// The non-builtin harness side threads run on: the dispatcher's when non-builtin, else the workers' default.
     pub fn thread_harness(&self) -> Option<&str> {
         self.thread_harness
             .get()
-            .map(String::as_str)
-            .filter(|h| h.starts_with("acp:"))
+            .map(|h| crate::harness::canonical_id(h))
+            .filter(|h| !crate::harness::is_builtin(h))
             .or_else(|| self.default_harness())
             .filter(|h| self.agent(h).is_some())
     }
 
     /// A harness setting's key in usage.json (see `usage::harness_key`).
     pub fn harness_key(&self, setting: Option<&str>) -> String {
-        crate::usage::harness_key(setting, self.agents.get())
+        self.registry().usage_key(setting)
     }
 
     /// The harness a session of the user's goes on under when adopted, with its agent: None for the default harness's own sessions.
@@ -3559,7 +3562,7 @@ impl Pool {
         let agents = self.agents.get().cloned().unwrap_or_default();
         let name = src.agent(&agents)?;
         let agent = agents.get(&name).cloned().ok_or_else(|| format!("no ACP agent {name} in config [agents]"))?;
-        Ok(Some((format!("acp:{name}"), agent)))
+        Ok(Some((name, agent)))
     }
 
     /// Whether a row of the session list can be handed off: the harness's interactive and background sessions, and an external app's when an agent runs it.
@@ -3571,41 +3574,17 @@ impl Pool {
         }
     }
 
-    /// Configured harnesses with their selectable models and effort support, for client model pickers.
+    /// Configured harnesses with their selectable models, efforts, and capabilities for client pickers.
     pub fn harnesses(&self) -> Value {
-        let plan = crate::plan::get();
-        let mut list = serde_json::Map::new();
-        list.insert(
-            harness::KIND.into(),
-            json!({
-                "models": MODELS,
-                "default_model": plan.work,
-                "effort": true,
-                "efforts": EFFORTS,
-            }),
-        );
-        for (name, a) in self.agents.get().into_iter().flatten() {
-            let default_model = a.model.clone().or_else(|| a.models.first().cloned()).unwrap_or_default();
-            list.insert(
-                format!("acp:{name}"),
-                json!({
-                    "models": a.models,
-                    "default_model": default_model,
-                    "effort": false,
-                    "efforts": [],
-                }),
-            );
-        }
-        json!({
-            "default": self.default_harness().unwrap_or(harness::KIND),
-            "thread": self.thread_harness().unwrap_or(harness::KIND),
-            "list": Value::Object(list),
-        })
+        self.registry().to_json()
     }
 
-    /// The configured ACP agent for a harness name ("acp:<name>"), if any.
+    /// The configured agent for a canonical or legacy `acp:<name>` harness id, if any.
     pub fn agent(&self, harness: &str) -> Option<Agent> {
-        let name = harness.strip_prefix("acp:")?;
+        let name = crate::harness::canonical_id(harness);
+        if crate::harness::is_builtin(name) {
+            return None;
+        }
         self.agents.get()?.get(name).cloned()
     }
 
@@ -3814,8 +3793,9 @@ impl Pool {
     /// A worker's row using a pre-snapshotted board current task to avoid per-row board locking.
     pub fn info_with_now(&self, r: &Record, now_task: Option<(String, String)>) -> Value {
         let mode = r.mode.as_deref().filter(|m| !m.is_empty()).unwrap_or(&self.mode);
+        let h = r.harness.as_deref().map(crate::harness::canonical_id).filter(|h| !h.is_empty()).unwrap_or(harness::KIND);
         let mut out = json!({"id": r.id, "name": r.name, "state": r.state, "cwd": r.cwd, "model": r.model,
-            "harness": r.harness.as_deref().unwrap_or(harness::KIND), "effort": r.effort,
+            "harness": h, "effort": r.effort,
             "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
             "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "ephemeral": r.ephemeral,
@@ -5106,17 +5086,17 @@ impl Pool {
         let harness = s
             .harness
             .as_deref()
+            .map(crate::harness::canonical_id)
             .filter(|h| !h.is_empty())
             .or_else(|| self.default_harness())
-            .filter(|h| *h != harness::KIND);
+            .filter(|h| !crate::harness::is_builtin(h));
         let agent = if let Some(h) = harness {
             match self.agent(h) {
                 Some(a) => Some(a),
                 None => {
-                    let agents = self.agents.get().map(|a| a.keys().map(|k| format!("acp:{k}")).collect::<Vec<_>>());
-                    let agents = agents.unwrap_or_default();
+                    let agents: Vec<&str> = self.agents.get().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
                     let known = if agents.is_empty() { "none in config".into() } else { agents.join(", ") };
-                    return Err(format!("harness is {} or an ACP agent from config [agents] ({known})", harness::KIND));
+                    return Err(format!("harness is {} or an agent from config [agents] ({known})", harness::KIND));
                 }
             }
         } else {
@@ -5526,13 +5506,12 @@ impl Pool {
     }
 
     /// The command that resumes a session in a terminal, as the plugins run it (the queue's wrapper).
-    /// `on` is an ACP harness, or None for the default; Err: that agent has no terminal command for its sessions.
+    /// `on` is a non-builtin harness id, or None for the default; Err: that agent has no terminal command for its sessions.
     pub fn terminal_argv(&self, on: Option<&str>, name: &str, session_id: &str) -> Result<Vec<String>, String> {
-        let argv = match on {
+        let argv = match on.map(crate::harness::canonical_id).filter(|h| !crate::harness::is_builtin(h)) {
             None => harness::resume_argv(session_id.into()),
             Some(h) => (self.agent(h).and_then(|a| crate::agy::resume_argv(&a, session_id))).ok_or_else(|| {
-                let agent = h.strip_prefix("acp:").unwrap_or(h);
-                format!("{name} runs on the ACP agent {agent}, which cannot open in a terminal")
+                format!("{name} runs on the ACP agent {h}, which cannot open in a terminal")
             })?,
         };
         Ok(self.plugins.wrap(name, argv))
@@ -5541,8 +5520,7 @@ impl Pool {
     /// The command that resumes a shikigami's session in a terminal.
     pub fn resume_argv(&self, w: &Worker) -> Result<Vec<String>, String> {
         let r = w.rec();
-        let h = w.agent().map(|a| format!("acp:{a}"));
-        self.terminal_argv(h.as_deref(), &r.name, &r.session_id)
+        self.terminal_argv(w.agent().as_deref(), &r.name, &r.session_id)
     }
 
     /// Open its session in a terminal on the server: the window it opened in (its id, when known).

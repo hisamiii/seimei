@@ -1369,14 +1369,14 @@ pub struct Config {
     compact_window_explicit: bool,
     /// Seconds to hold clean shikigami completions while siblings still run (0 disables).
     pub arrival_batch_secs: u64,
-    /// The default harness, or "acp:<name>" for an [agents.<name>] entry.
+    /// The default harness, or an `[agents.<name>]` id (canonical, without `acp:` prefix).
     pub harness: String,
 }
 
 impl Config {
-    /// It runs on an ACP agent, which has no question cards of its own.
+    /// Whether the dispatcher runs on a non-builtin agent (ACP/Codex).
     pub fn on_acp(&self) -> bool {
-        self.harness.starts_with("acp:")
+        !crate::harness::is_builtin(&self.harness)
     }
 
     pub fn new(disp: &toml::Table, mode: &str, about: &str, dev: bool) -> Config {
@@ -1422,7 +1422,12 @@ impl Config {
             compact_window,
             compact_window_explicit,
             arrival_batch_secs,
-            harness: s("harness").unwrap_or_else(|| "claude".into()), // lint: allow scoped-name
+            harness: s("harness")
+                .as_deref()
+                .map(crate::harness::canonical_id)
+                .filter(|h| !h.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| crate::workers::harness::KIND.into()),
         }
     }
 }
@@ -1532,11 +1537,13 @@ impl Dispatcher {
 
     pub fn state(&self) -> Value {
         let (model, effort) = self.current_model();
+        let harness = crate::harness::canonical_id(&self.cfg.harness);
+        let harness = if harness.is_empty() { crate::workers::harness::KIND } else { harness };
         let mut s = json!({
             "type": "state",
             "connected": self.connected.load(Ordering::Relaxed),
             "busy": self.busy.load(Ordering::Relaxed),
-            "harness": self.cfg.harness,
+            "harness": harness,
             "model": model,
             "mode": self.current_mode(),
         });
@@ -1575,9 +1582,7 @@ impl Dispatcher {
         let grants = if agents.is_empty() {
             grants
         } else {
-            let all: Vec<String> = std::iter::once(crate::workers::harness::KIND.to_string())
-                .chain(agents.iter().map(|n| format!("acp:{n}")))
-                .collect();
+            let all = self.tools.pool.registry().ids();
             match self.tools.pool.default_harness() {
                 Some(def) => {
                     let others: Vec<&str> = all.iter().map(String::as_str).filter(|h| *h != def).collect();
@@ -1588,7 +1593,7 @@ impl Dispatcher {
                     )
                 }
                 None => {
-                    let list = agents.iter().map(|n| format!("acp:{n}")).collect::<Vec<_>>().join(", ");
+                    let list = agents.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
                     format!(
                         "{grants}- summon's harness option runs a shikigami on another configured harness ({list}) \
                          instead of {}, on that agent's own login and model; only when the user asks for it.\n",
@@ -1893,12 +1898,12 @@ impl Dispatcher {
         let override_model = self.runtime_model.lock().unwrap().clone();
         let model = if let Some(m) = override_model {
             m
-        } else if let Some(name) = self.cfg.harness.strip_prefix("acp:") {
+        } else if self.cfg.on_acp() {
             self.cfg
                 .explicit_model
                 .clone()
                 .or_else(|| self.session_model.lock().unwrap().clone())
-                .or_else(|| self.tools.pool.agents.get().and_then(|m| m.get(name)).and_then(|a| a.model.clone()))
+                .or_else(|| self.tools.pool.agent(&self.cfg.harness).and_then(|a| a.model))
                 .unwrap_or_else(|| self.cfg.model.clone())
         } else {
             self.cfg.model.clone()
@@ -1909,15 +1914,8 @@ impl Dispatcher {
 
     /// Valid model choices for the dispatcher's active harness (configured plus live ACP session choices).
     pub fn available_models(&self) -> Vec<String> {
-        if let Some(name) = self.cfg.harness.strip_prefix("acp:") {
-            let mut out = self
-                .tools
-                .pool
-                .agents
-                .get()
-                .and_then(|m| m.get(name))
-                .map(|a| a.models.clone())
-                .unwrap_or_default();
+        if self.cfg.on_acp() {
+            let mut out = self.tools.pool.agent(&self.cfg.harness).map(|a| a.models).unwrap_or_default();
             for m in self.session_models.lock().unwrap().iter() {
                 if !out.iter().any(|x| x == m) {
                     out.push(m.clone());
@@ -2019,10 +2017,10 @@ impl Dispatcher {
             return val.clone();
         }
         let saved = match read_json(&p_json) {
-            Some(v) => (as_text(&v["harness"]), as_text(&v["session"])),
+            Some(v) => (crate::harness::canonical_id(&as_text(&v["harness"])).into(), as_text(&v["session"])),
             None => {
                 let id = std::fs::read_to_string(&p_id).unwrap_or_default();
-                ("claude".into(), id.trim().to_string()) // lint: allow scoped-name
+                (crate::workers::harness::KIND.into(), id.trim().to_string())
             }
         };
         let val = Some(saved).filter(|(_, id)| !id.is_empty());
@@ -2061,15 +2059,15 @@ impl Dispatcher {
 
     /// What its session starts from: the saved session on the same harness, or a new id.
     fn spec(&self, handler: Arc<Seimei>) -> Result<Spec, String> {
-        let agent = match self.cfg.harness.strip_prefix("acp:") {
-            None => None,
-            Some(name) => Some(
-                (self.tools.pool.agents.get().and_then(|m| m.get(name)).cloned())
-                    .ok_or(format!("no ACP agent {name} in config [agents]"))?,
-            ),
+        let cur = crate::harness::canonical_id(&self.cfg.harness);
+        let cur = if cur.is_empty() { crate::workers::harness::KIND } else { cur };
+        let agent = if self.cfg.on_acp() {
+            Some(self.tools.pool.agent(cur).ok_or_else(|| format!("no ACP agent {cur} in config [agents]"))?)
+        } else {
+            None
         };
         // A switched harness starts fresh: it never loads a foreign id.
-        let saved = self.saved_session().filter(|(h, _)| *h == self.cfg.harness).map(|(_, id)| id);
+        let saved = self.saved_session().filter(|(h, _)| h == cur).map(|(_, id)| id);
         let fresh = saved.is_none();
         let session = saved.unwrap_or_else(crate::util::uuid4);
         let plugins = &self.tools.pool.plugins;
@@ -3341,17 +3339,18 @@ impl Turns {
             if cancelled {
                 let _ = self.events.add(json!({"type": "system", "text": "Stopped", "lane": lane}));
             } else {
-                let cmd = if self.d.cfg.on_acp() {
+                let cmd_owned = if self.d.cfg.on_acp() {
+                    let id = crate::harness::canonical_id(&self.d.cfg.harness);
                     self.d
-                        .cfg
-                        .harness
-                        .strip_prefix("acp:")
-                        .and_then(|n| self.d.tools.pool.agents.get()?.get(n).map(|a| a.command.as_str()))
-                        .or_else(|| self.d.cfg.harness.strip_prefix("acp:"))
+                        .tools
+                        .pool
+                        .agent(id)
+                        .map(|a| a.command)
+                        .unwrap_or_else(|| id.to_string())
                 } else {
-                    Some(crate::workers::harness::KIND)
+                    crate::workers::harness::KIND.to_string()
                 };
-                let text = format!("Turn failed: {}", crate::util::turn_error(&why, cmd));
+                let text = format!("Turn failed: {}", crate::util::turn_error(&why, Some(cmd_owned.as_str())));
                 let _ = self.events.add(json!({"type": "system", "level": "error", "text": text, "lane": lane}));
             }
         }

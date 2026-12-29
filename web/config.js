@@ -491,7 +491,7 @@ export async function openServerConfig() {
 
       nodes.push(sectionBox('Dispatcher & models', 'dispatcher', state.openSecs, (b) => {
         b.append(
-          fieldInput('Dispatcher harness', d.dispatcher.harness, (v) => { d.dispatcher.harness = v; markForm(); }, { placeholder: 'default or acp:<name>' }),
+          fieldInput('Dispatcher harness', d.dispatcher.harness, (v) => { d.dispatcher.harness = v; markForm(); }, { placeholder: 'default or agent name' }),
           fieldInput('Dispatcher model', d.dispatcher.model, (v) => { d.dispatcher.model = v; markForm(); }, { placeholder: 'uses work model' }),
           fieldSelect('Reasoning effort', d.dispatcher.effort, EFFORTS, (v) => { d.dispatcher.effort = v; markForm(); }, (v) => v || 'Default'),
           fieldInput('Working directory', d.dispatcher.cwd, (v) => { d.dispatcher.cwd = v; markForm(); }, { placeholder: '~' }),
@@ -506,7 +506,7 @@ export async function openServerConfig() {
       }));
 
       nodes.push(sectionBox('Agents & workers', 'agents', state.openSecs, (b) => {
-        b.append(fieldInput('Default worker harness', d.workers.harness, (v) => { d.workers.harness = v; markForm(); }, { placeholder: 'default or acp:<name>' }));
+        b.append(fieldInput('Default worker harness', d.workers.harness, (v) => { d.workers.harness = v; markForm(); }, { placeholder: 'default or agent name' }));
         d.agents.forEach((a, idx) => {
           const card = el('div', 'cfg-sub');
           const head = el('div', 'cfg-sub-hd');

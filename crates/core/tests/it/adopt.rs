@@ -150,18 +150,18 @@ async fn adopt_agy_sessions() {
     };
     pool.agents.set(BTreeMap::from([("agy".to_string(), agent)])).unwrap();
     assert_eq!(row(&pool, sid).unwrap()["adoptable"], true);
-    assert_eq!(on("agy"), Ok(Some("acp:agy".into())));
+    assert_eq!(on("agy"), Ok(Some("agy".into())));
     // A model the agent does not have: refused before the card too.
     let wish = Wish { model: "nope".into(), ..Wish::default() };
     let said = adopter.request(&key.to_string(), "now", wish).await.unwrap();
-    assert_eq!(said, "Not adopted: model for acp:agy is one of fast-model, deep-model.");
+    assert_eq!(said, "Not adopted: model for agy is one of fast-model, deep-model.");
     assert!(cards.lock().unwrap().is_empty());
 
     // Approved: the user's agy ends first (its real pid), then the agent loads the same conversation in its folder.
     let wish = Wish { model: "deep-model".into(), ..Wish::default() };
     let said = adopter.request(r["name"].as_str().unwrap(), "now", wish).await.unwrap();
     assert!(said.starts_with(&format!("adopted session \"{}\" as shikigami", r["name"].as_str().unwrap())), "{said}");
-    assert!(said.contains(" on acp:agy") && said.contains(&format!("its Antigravity (pid {holder}) ended")), "{said}");
+    assert!(said.contains(" on agy") && said.contains(&format!("its Antigravity (pid {holder}) ended")), "{said}");
     let card = cards.lock().unwrap()[0].clone();
     let detail = card["detail"].as_str().unwrap_or_default().to_string();
     assert!(detail.contains("its Antigravity session ends") && !detail.contains(&key.to_string()), "{card}");
@@ -171,7 +171,7 @@ async fn adopt_agy_sessions() {
     assert_eq!(loads, [json!({"sid": sid, "cwd": work, "held": false})], "loaded once, after the user's agy let go");
     let w = pool.all().into_iter().find(|w| w.rec().session_id == sid).expect("its shikigami");
     let rec = w.rec();
-    assert_eq!((rec.harness.as_deref(), rec.model.as_str(), rec.started), (Some("acp:agy"), "deep-model", true));
+    assert_eq!((rec.harness.as_deref(), rec.model.as_str(), rec.started), (Some("agy"), "deep-model", true));
     assert_eq!((rec.cwd.as_str(), rec.adopted.as_deref()), (work.to_str().unwrap(), r["name"].as_str()));
     let w2 = w.clone();
     assert!(until(20, || w2.state() == "done").await, "{}", w.state());

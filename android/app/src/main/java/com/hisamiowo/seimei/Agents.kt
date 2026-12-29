@@ -917,6 +917,7 @@ data class HarnessCaps(
     val models: List<String>?,
     val effort: Boolean,
     val efforts: List<String> = if (effort) EFFORTS else emptyList(),
+    val label: String = "",
 )
 
 data class ParsedHarnesses(
@@ -928,26 +929,39 @@ data class ParsedHarnesses(
 private fun org.json.JSONArray?.strList(): List<String> =
     if (this == null) emptyList() else (0 until length()).mapNotNull { optString(it).takeIf(String::isNotEmpty) }
 
+private fun parseHarnessObj(id: String, v: JSONObject): HarnessCaps {
+    val models = v.optJSONArray("models")?.strList()
+    val efforts = v.optJSONArray("efforts")?.strList()
+    val effort = when {
+        efforts != null -> efforts.isNotEmpty()
+        v.has("effort") -> v.optBoolean("effort", true)
+        v.has("supports_effort") -> v.optBoolean("supports_effort", true)
+        else -> true
+    }
+    return HarnessCaps(models, effort, efforts ?: if (effort) EFFORTS else emptyList(), v.str("label").ifEmpty { id })
+}
+
 fun parseHarnesses(hello: JSONObject?): ParsedHarnesses {
     if (hello == null) return ParsedHarnesses(emptyMap(), "", "")
     val raw = hello.optJSONObject("harnesses")
     if (raw != null) {
-        val list = raw.optJSONObject("list") ?: raw
         val def = raw.str("default").ifEmpty { hello.str("default_harness") }.ifEmpty { hello.str("harness") }
         val thread = raw.str("thread").ifEmpty { def }
         val out = linkedMapOf<String, HarnessCaps>()
-        for (k in list.keys()) {
-            val v = list.optJSONObject(k) ?: continue
-            val models = v.optJSONArray("models")?.strList()
-            val effortsArr = v.optJSONArray("efforts")
-            val efforts = effortsArr?.strList()
-            val effort = when {
-                efforts != null -> efforts.isNotEmpty()
-                v.has("effort") -> v.optBoolean("effort", true)
-                v.has("supports_effort") -> v.optBoolean("supports_effort", true)
-                else -> true
+        val items = raw.optJSONArray("items")
+        if (items != null && items.length() > 0) {
+            for (i in 0 until items.length()) {
+                val v = items.optJSONObject(i) ?: continue
+                val id = v.str("id").removePrefix("acp:")
+                if (id.isNotEmpty()) out[id] = parseHarnessObj(id, v)
             }
-            out[k] = HarnessCaps(models, effort, efforts ?: if (effort) EFFORTS else emptyList())
+        } else {
+            val list = raw.optJSONObject("list") ?: raw
+            for (k in list.keys()) {
+                val v = list.optJSONObject(k) ?: continue
+                val id = k.removePrefix("acp:")
+                out[id] = parseHarnessObj(id, v)
+            }
         }
         return ParsedHarnesses(out, def, thread)
     }
@@ -961,17 +975,15 @@ fun parseHarnesses(hello: JSONObject?): ParsedHarnesses {
 }
 
 private fun lookupHarness(map: Map<String, HarnessCaps>, raw: String): HarnessCaps? {
-    val clean = raw.trim()
-    if (clean.isEmpty()) return null
-    val short = clean.removePrefix("acp:")
-    return map[clean] ?: map[short] ?: map["acp:$short"]
+    val id = raw.trim().removePrefix("acp:")
+    if (id.isEmpty()) return null
+    return map[id] ?: map[raw.trim()]
 }
 
 private fun harnessEntry(row: JSONObject, map: Map<String, HarnessCaps>, fallback: String): HarnessCaps? {
     if (map.isEmpty()) return null
     val model = row.str("model")
-    val explicit = row.str("harness").ifEmpty { if (model.startsWith("acp:")) model else "" }
-    lookupHarness(map, explicit)?.let { return it }
+    lookupHarness(map, row.str("harness"))?.let { return it }
     if (model.isNotEmpty()) map.values.firstOrNull { it.models != null && model in it.models }?.let { return it }
     return lookupHarness(map, fallback) ?: map["default"] ?: map.values.firstOrNull()
 }
@@ -987,7 +999,7 @@ fun harnessModels(row: JSONObject, map: Map<String, HarnessCaps>, fallback: Stri
         MODELS.toMutableList()
     }
     val model = row.str("model")
-    if (model.isNotEmpty() && !model.startsWith("acp:") && model !in base) base.add(0, model)
+    if (model.isNotEmpty() && model !in base) base.add(0, model)
     return base
 }
 

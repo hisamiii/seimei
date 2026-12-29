@@ -3,7 +3,7 @@ import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView,
 import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, setCommands } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, sessionOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
-import { showWatches, showFiles } from './pages.js';
+import { showWatches, showFiles, setPanels } from './pages.js';
 import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
@@ -288,6 +288,8 @@ function handle(ev) {
     setTasks(ev);
   } else if (ev.type === 'threads') {
     setThreads(ev);
+  } else if (ev.type === 'panels') {
+    setPanels(ev.panels);
   } else if (ev.type === 'theme') {
     phoneTheme(ev);
   }

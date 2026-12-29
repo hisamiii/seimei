@@ -133,7 +133,7 @@ pub fn agent_preset(name: &str) -> Option<&'static AgentPreset> {
 
 fn agent_block(a: &AgentPreset) -> String {
     let q = |s: &str| toml::Value::String(s.into()).to_string();
-    let mut s = format!("[workers]\nharness = \"acp:{}\"\n\n[agents.{}]\ncommand = {}\n", a.name, a.name, q(a.command));
+    let mut s = format!("[agents.{}]\ncommand = {}\n", a.name, q(a.command));
     if !a.args.is_empty() {
         let args = a.args.iter().map(|x| q(x)).collect::<Vec<_>>().join(", ");
         s.push_str(&format!("args = [{args}]\n"));
@@ -142,6 +142,23 @@ fn agent_block(a: &AgentPreset) -> String {
         s.push_str(&format!("protocol = {}\n", q(proto)));
     }
     s
+}
+
+/// Ask for the default `[workers] permissions` posture during `seimei init` / `seimei setup`.
+fn ask_worker_permissions() -> &'static str {
+    println!(
+        "\nWorker permissions ([workers] permissions):\n  \
+         auto   - workspace-autonomous inside worker cwd/worktree; prompts on destructive or external actions (default)\n  \
+         bypass - recommended for hands-off multi-agent orchestration (no approval prompts; deny_paths still apply)\n  \
+         ask    - prompt before worker edits and commands"
+    );
+    loop {
+        let ans = ask("Worker permissions (auto/bypass/ask)", "auto").to_lowercase();
+        if let Some(&p) = seimei_core::permissions::WORKER_PERMISSIONS.iter().find(|&&p| p == ans) {
+            return p;
+        }
+        println!("Pick one of: auto, bypass, ask.");
+    }
 }
 
 /// A plan's lines in config.toml: the dispatcher's model and compaction point, and [models]. Max keeps the example's.
@@ -157,14 +174,29 @@ pub fn plan_lines(plan: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-/// config.toml from the example, with these answers in place of its defaults.
-/// When `agent` is set, setup writes [workers] and [agents.<name>] and keeps default-harness model keys commented.
+/// config.toml from the example, with these answers in place of its defaults (`[workers] permissions = "auto"`).
+#[cfg(test)]
 pub fn config_text(
     port: u16,
     origin: &str,
     about: &str,
     plan: Option<&str>,
     agent: Option<&AgentPreset>,
+    terminal: &str,
+    enabled: &[&str],
+) -> String {
+    config_text_with(port, origin, about, plan, agent, "auto", terminal, enabled)
+}
+
+/// config.toml from the example, with explicit `[workers] permissions` (`"auto" | "bypass" | "ask"`).
+#[allow(clippy::too_many_arguments)]
+pub fn config_text_with(
+    port: u16,
+    origin: &str,
+    about: &str,
+    plan: Option<&str>,
+    agent: Option<&AgentPreset>,
+    worker_permissions: &str,
     terminal: &str,
     enabled: &[&str],
 ) -> String {
@@ -200,7 +232,15 @@ pub fn config_text(
             }
             Some(bare) if section == "[dispatcher]" && agent.is_some() && bare.starts_with("harness = ") => {
                 let shifted = bare.replacen("  #", "    #", 1);
-                keep(&shifted, &format!("harness = \"acp:{}\"", agent.unwrap().name))
+                keep(&shifted, &format!("harness = {}", q(agent.unwrap().name)))
+            }
+            Some(bare) if section == "[workers]" && bare.starts_with("permissions = ") => {
+                let shifted = bare.replacen("  #", "    #", 1);
+                keep(&shifted, &format!("permissions = {}", q(worker_permissions)))
+            }
+            Some(bare) if section == "[workers]" && agent.is_some() && bare.starts_with("harness = ") => {
+                let shifted = bare.replacen("  #", "    #", 1);
+                keep(&shifted, &format!("harness = {}", q(agent.unwrap().name)))
             }
             _ => line.to_string(),
         };
@@ -211,7 +251,7 @@ pub fn config_text(
         } else {
             match line.as_str() {
                 l if l.starts_with("# Optional: copy to") => {
-                    "# Written by `seimei setup`; the example in the source has every option.".into()
+                    "# Written by `seimei init`; the example in the source has every option.".into()
                 }
                 l if l.starts_with("port = ") => l.replacen("port = 8417     ", &format!("port = {port:<9}"), 1),
                 l if l.starts_with("origin = ") => {
@@ -657,6 +697,7 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
         if agent.is_some_and(|a| a.name == "dsh") {
             println!("Note: for dsh, add contrib/dsh/ to its acp profile (see contrib/dsh/cordis.patch.yml).");
         }
+        let worker_perms = ask_worker_permissions();
         println!(
             "\nA session you take over from a shikigami opens in a terminal here ({{cwd}} and {{title}} filled in)."
         );
@@ -674,8 +715,11 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
         if let Some(dir) = cfg_path.parent() {
             std::fs::create_dir_all(dir).unwrap_or_else(|e| fail(&format!("{}: {e}", dir.display())));
         }
-        std::fs::write(&cfg_path, config_text(port, &origin, &about, plan.as_deref(), agent, &terminal, &enabled))
-            .unwrap_or_else(|e| fail(&format!("{}: {e}", cfg_path.display())));
+        std::fs::write(
+            &cfg_path,
+            config_text_with(port, &origin, &about, plan.as_deref(), agent, worker_perms, &terminal, &enabled),
+        )
+        .unwrap_or_else(|e| fail(&format!("{}: {e}", cfg_path.display())));
         println!("Wrote {}.", cfg_path.display());
         origin
     };
@@ -788,9 +832,9 @@ mod tests {
             let cfg = super::config_text(8417, "https://box.tail1234.ts.net", "box", None, Some(preset), "kitty", &[]);
             let parsed: toml::Table = cfg.parse().unwrap();
             let valid = seimei_core::config::validate_table(&parsed).unwrap_or_else(|e| panic!("{name}: {e:?}\n{cfg}"));
-            let expected_harness = format!("acp:{name}");
-            assert_eq!(parsed["dispatcher"]["harness"].as_str(), Some(expected_harness.as_str()), "{name}");
-            assert_eq!(parsed["workers"]["harness"].as_str(), Some(expected_harness.as_str()), "{name}");
+            assert_eq!(parsed["dispatcher"]["harness"].as_str(), Some(name), "{name}");
+            assert_eq!(parsed["workers"]["harness"].as_str(), Some(name), "{name}");
+            assert_eq!(parsed["workers"]["permissions"].as_str(), Some("auto"), "{name}");
             assert!(parsed["dispatcher"].get("model").is_none(), "{name} should not set default model:\n{cfg}");
             assert!(parsed["dispatcher"].get("effort").is_none(), "{name} should not set effort:\n{cfg}");
             assert!(parsed["models"].as_table().unwrap().is_empty(), "{name} should leave [models] commented:\n{cfg}");

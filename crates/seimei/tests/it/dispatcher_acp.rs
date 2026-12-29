@@ -243,7 +243,7 @@ async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let loaded = log(&fake).into_iter().filter(|m| m["method"] == "session/load").collect::<Vec<_>>();
     assert_eq!(loaded.len(), 2);
     assert!(loaded.iter().all(|m| m["params"]["sessionId"] == json!(sid)));
-    assert_eq!(saved(&state), ("acp:fake".to_string(), sid));
+    assert_eq!(saved(&state), ("fake".to_string(), sid));
     task.abort();
     let _ = task.await;
 }
@@ -330,7 +330,7 @@ async fn rollover(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert!(!log(&fake).iter().any(|m| m["method"] == "session/load"));
     let (text, _) = prompts(&fake).pop().unwrap();
     assert!(text.starts_with(&third.dispatcher.prompt()) && text.contains("[seimei] After compaction"), "{text}");
-    assert_eq!(saved(&state).0, "acp:fake");
+    assert_eq!(saved(&state).0, "fake");
 
     // An agent that loads sessions needs no handoff.
     let from = third.events.last_id();
