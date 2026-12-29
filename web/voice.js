@@ -11,7 +11,8 @@ const speedBtn = $('call-speed'), mute = $('call-mute'), end = $('call-end');
 const BARS = 26, LEAD = 0.06, ECHO_S = 0.3, STATS_MS = 10000;
 const ECHO_KEY = 'seimei.voiceEcho', SPEED_KEY = 'seimei.voiceSpeed';
 const SPEEDS = [0.9, 1, 1.1, 1.2, 1.3];
-const LABEL = { connecting: 'Connecting…', listening: 'Listening', speaking: 'Speaking', reconnecting: 'Reconnecting…' };
+const LABEL = { connecting: 'Connecting…', listening: 'Listening', speaking: 'Speaking', reconnecting:
+  'Reconnecting…' };
 const RECONNECT_MS = [500, 1000, 2000, 4000, 4000];
 let call = null, starting = false, tickTimer = 0;
 
@@ -72,7 +73,8 @@ async function start() {
     ctx.resume().catch(() => {});
     let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true,
+        noiseSuppression: true, autoGainControl: true } });
     } catch {
       ctx.close();
       snack('Allow the microphone to talk');
@@ -178,10 +180,12 @@ function learned() {
 function stats(c) {
   const t = c.stream.getAudioTracks()[0]?.getSettings() || {};
   send(c, {
-    type: 'stats', context: c.ctx.state, rate: c.ctx.sampleRate, base_latency: c.ctx.baseLatency, output_latency: c.ctx.outputLatency,
+    type: 'stats', context: c.ctx.state, rate: c.ctx.sampleRate, base_latency: c.ctx.baseLatency, output_latency:
+      c.ctx.outputLatency,
     ...c.stats, echo: Math.round(c.barge.echo * 10) / 10, muted: c.muted, got: c.got, path: 'page',
     out_state: c.ctx.state, out_time: Math.round(c.ctx.currentTime * 10) / 10, agent: navigator.userAgent,
-    mic: { echo_cancellation: t.echoCancellation, noise_suppression: t.noiseSuppression, auto_gain: t.autoGainControl, rate: t.sampleRate },
+    mic: { echo_cancellation: t.echoCancellation, noise_suppression: t.noiseSuppression, auto_gain: t.autoGainControl,
+      rate: t.sampleRate },
   });
 }
 function cut(c) {

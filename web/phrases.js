@@ -117,7 +117,8 @@ export class Phrases {
     }
   }
   end() {
-    if (this.phrase && this.early === null && this.voiced * this.c.frameMs >= this.c.minVoiceMs) this.send(this.seq++, this.phrase);
+    if (this.phrase && this.early === null && this.voiced * this.c.frameMs >= this.c.minVoiceMs) this.send(this.seq++,
+      this.phrase);
     this.phrase = null;
   }
 }

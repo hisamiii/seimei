@@ -5,22 +5,32 @@ const NS = 'http://www.w3.org/2000/svg';
 export function h(tag, props, ...kids) {
   if (typeof tag === 'function') return tag(props || {});
   const el = document.createElement(tag);
+  if (tag === 'button' && !(props && 'type' in props)) el.type = 'button';
   if (props) for (const [k, v] of Object.entries(props)) {
     if (v == null || v === false) continue;
     if (k === 'class') el.className = v;
     else if (k === 'style') {
       if (typeof v === 'string') el.style.cssText = v;
-      else for (const [sk, sv] of Object.entries(v)) sk.startsWith('--') ? el.style.setProperty(sk, sv) : (el.style[sk] = sv);
+      else for (const [sk, sv] of Object.entries(v)) {
+        if (sk.startsWith('--')) el.style.setProperty(sk, sv);
+        else el.style[sk] = sv;
+      }
     } else if (k === 'dataset') Object.assign(el.dataset, v);
     else if (k === 'html') el.innerHTML = v;
     else if (k === 'text') el.textContent = v;
     else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
     else if (k === 'role' || k.startsWith('aria-') || k.startsWith('data-')) el.setAttribute(k, v === true ? '' : v);
-    else if (k in el && k !== 'list' && k !== 'form') { try { el[k] = v; } catch { el.setAttribute(k, v === true ? '' : v); } }
+    else if (k in el && k !== 'list' && k !== 'form') {
+      try { el[k] = v; } catch { el.setAttribute(k, v === true ? '' : v); }
+    }
     else el.setAttribute(k, v === true ? '' : v);
   }
   append(el, kids);
   return el;
+}
+
+export function button(cls, props, ...kids) {
+  return h('button', { class: cls, ...(props || {}) }, ...kids);
 }
 
 export function append(el, kids) {
@@ -32,7 +42,9 @@ export function append(el, kids) {
 
 function syncAttrs(a, b) {
   for (const attr of [...a.attributes]) if (!b.hasAttribute(attr.name)) a.removeAttribute(attr.name);
-  for (const attr of [...b.attributes]) if (a.getAttribute(attr.name) !== attr.value) a.setAttribute(attr.name, attr.value);
+  for (const attr of [...b.attributes]) {
+    if (a.getAttribute(attr.name) !== attr.value) a.setAttribute(attr.name, attr.value);
+  }
 }
 
 // Keyed reconcile: reuse unchanged nodes by data-key; containers marked data-patch recurse.

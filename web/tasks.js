@@ -1,5 +1,5 @@
-// The Tasks lane: Now and All views behind one connected button group; the stream sends the whole board on every change.
-import { $, h, svg, patch, ICON } from './dom.js';
+// The Tasks lane: Now and All views behind one button group; the stream sends the whole board on change.
+import { $, h, button, svg, patch, ICON } from './dom.js';
 import { S, hooks, post, keep, clock, plural, wearShape, getJSON, dayLabel } from './core.js';
 import { openWorker, marked } from './agents.js';
 import { md, mdInline } from './md.js';
@@ -13,21 +13,19 @@ let opened = {};
 try { opened = JSON.parse(localStorage.getItem(OPEN) || '{}'); } catch {}
 const doneShown = new Set();
 let moreMine = false, pausedShown = false, clearSince = null;
-const root = () => $('tasks');
-const taskByKey = new Map();
-const STALE = 3 * 86400;
+const root = () => $('tasks'), taskByKey = new Map(), STALE = 3 * 86400;
 let lastBoardKey = '', swiping = false, deferredRender = false, swipedAt = 0;
 
-const STATE_LABELS = { asks: 'Question', review: 'Needs review', running: 'Running', open: 'Open', paused: 'Paused', done: 'Done' };
+const STATE_LABELS = { asks: 'Question', review: 'Needs review', running: 'Running', open: 'Open', paused: 'Paused',
+  done: 'Done' };
 const byPos = (a, b) => (a.pos || 0) - (b.pos || 0);
 const mine = (t) => t.owner === 'you' && t.state === 'open';
 
 function syncTaskCounts() {
   const live = active();
-  const count = live.length;
   const needs = live.filter((t) => t.state === 'asks' || t.state === 'review' || mine(t)).length;
-  if (S.tasksCount !== count || S.tasksNeeds !== needs) {
-    S.tasksCount = count;
+  if (S.tasksCount !== live.length || S.tasksNeeds !== needs) {
+    S.tasksCount = live.length;
     S.tasksNeeds = needs;
     hooks.drawer?.();
   }
@@ -65,13 +63,15 @@ function nexts(ts) {
 function steps(t) {
   const ss = t.steps || [];
   if (!ss.length) return null;
-  return { done: ss.filter((s) => s.state === 'completed').length, n: ss.length, cur: ss.find((s) => s.state === 'in_progress')?.title };
+  return { done: ss.filter((s) => s.state === 'completed').length, n: ss.length, cur: ss.find((s) =>
+    s.state === 'in_progress')?.title };
 }
 function bar(t) {
   const si = steps(t);
-  const prog = h('span', { class: si ? (si.done === 0 ? 'prog zero' : 'prog') : 'prog ind' },
-    h('i', { style: { width: si ? `${Math.round((100 * si.done) / si.n)}%` : '0%' } }));
-  return h('span', { class: 'tb' }, prog, si ? h('span', { class: 'pn' }, `${si.done} of ${si.n}`) : null);
+  return h('span', { class: 'tb' },
+    h('span', { class: si ? (si.done === 0 ? 'prog zero' : 'prog') : 'prog ind' }, h('i', { style: { width: si ?
+      `${Math.round((100 * si.done) / si.n)}%` : '0%' } })),
+    si ? h('span', { class: 'pn' }, `${si.done} of ${si.n}`) : null);
 }
 function sub(parts, t) {
   const s = h('span', { class: 'ts' });
@@ -89,8 +89,10 @@ const untouched = (days) => h('span', { class: 'sw' }, `untouched ${days} days`)
 
 function taskDetailSheet(t) {
   const body = [];
-  const subParts = [t.id, STATE_LABELS[t.state] || t.state, t.project, t.owner && t.owner !== t.project && (t.owner === 'you' ? 'Your task' : t.owner)].filter(Boolean);
-  body.push(h('div', { class: 'dhead' }, h('h2', { html: mdInline(t.title || 'Task') }), h('div', { class: 'sub' }, subParts.join(', '))));
+  const subParts = [t.id, STATE_LABELS[t.state] || t.state, t.project, t.owner && t.owner !== t.project && (
+    t.owner === 'you' ? 'Your task' : t.owner)].filter(Boolean);
+  body.push(h('div', { class: 'dhead' }, h('h2', { html: mdInline(t.title || 'Task') }), h('div', { class: 'sub' },
+    subParts.join(', '))));
   const notes = t.body || t.description || t.notes || t.detail || '';
   if (notes) body.push(h('div', { class: 'tdet-md md-body', html: md(notes) }));
   const ss = t.steps || [];
@@ -104,7 +106,8 @@ function taskDetailSheet(t) {
     body.push(list);
   }
   const info = h('div', { class: 'info-list m3x-seg' });
-  const addInfo = (k, v) => { if (v) info.append(h('div', { class: 'info-row' }, h('span', { class: 'tk' }, k), h('span', { class: 'tv' }, v))); };
+  const addInfo = (k, v) => { if (v) info.append(h('div', { class: 'info-row' }, h('span', { class: 'tk' }, k), h(
+    'span', { class: 'tv' }, v))); };
   addInfo('Project', t.project);
   addInfo('Owner', t.owner === 'you' ? 'You' : t.owner);
   addInfo('Status', STATE_LABELS[t.state] || t.state);
@@ -112,16 +115,12 @@ function taskDetailSheet(t) {
   else if (t.updated) addInfo('Updated', dayLabel(t.updated));
   if (info.childElementCount) body.push(info);
   const acts = h('div', { class: 'dactions' });
-  if (t.worker) {
-    const open = h('button', { class: 'dbtn sl', type: 'button' }, 'Open agent');
-    open.addEventListener('click', () => { closeSheet(); openWorker(t.worker); });
-    acts.append(open);
-  }
+  if (t.worker) acts.append(button('dbtn sl', { onClick: () => { closeSheet(); openWorker(t.worker); } },
+    'Open agent'));
   if (t.owner === 'you') {
     const done = t.state === 'done';
-    const toggle = h('button', { class: `dbtn ${t.worker ? 'tonal ' : ''}sl`, type: 'button' }, done ? 'Reopen task' : 'Mark done');
-    toggle.addEventListener('click', () => { closeSheet(); tick(t); });
-    acts.append(toggle);
+    acts.append(button(`dbtn ${t.worker ? 'tonal ' : ''}sl`, { onClick: () => { closeSheet(); tick(t); } }, done ?
+      'Reopen task' : 'Mark done'));
   }
   if (acts.childElementCount) body.push(acts);
   sheet.body.replaceChildren(...body);
@@ -142,14 +141,14 @@ function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}
     r.append(tt);
   } else if (t.owner === 'you') {
     const done = t.state === 'done';
-    const tt = h('button', {
-      class: `tt you${done ? ' done' : ''}`, type: 'button', role: 'checkbox', 'aria-checked': String(done),
-      'aria-label': done ? `Reopen ${t.title}` : `Tick off ${t.title}`, dataset: { tick: t.id },
-    }, done ? svg(ICON.check, 20) : null);
-    r.append(tt);
+    r.append(button(`tt you${done ? ' done' : ''}`, {
+      role: 'checkbox', 'aria-checked': String(done), 'aria-label': done ? `Reopen ${t.title}` : `Tick off ${t.title}`,
+        dataset: { tick: t.id },
+    }, done ? svg(ICON.check, 20) : null));
     if (!done) r.classList.add('swipe');
   } else if (cls.includes('in')) {
-    const ic = kind === 'ask' ? ICON.ask : kind === 'review' ? ICON.review : kind === 'run' ? ICON.spark : kind === 'done' ? ICON.check : ICON.openDot;
+    const ic = kind === 'ask' ? ICON.ask : kind === 'review' ? ICON.review : kind === 'run' ? ICON.spark :
+      kind === 'done' ? ICON.check : ICON.openDot;
     r.append(h('span', { class: `tt slot ${kind}` }, svg(ic, 18)));
   }
   const tl = h('span', { class: 'tl' });
@@ -160,12 +159,10 @@ function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}
   r.append(tx);
   return r;
 }
-function group(cls, nodes, key = null) {
-  return h('div', { class: cls ? `tgrp ${cls}` : 'tgrp', dataset: { key: key || `tg:${cls}`, patch: '' } }, ...nodes);
-}
-function head(text, n, cls) {
-  return h('h2', { class: cls ? `tg ${cls}` : 'tg', dataset: { key: `h:${text}` } }, text, n != null ? [' ', h('small', null, String(n))] : null);
-}
+const group = (cls, nodes, key = null) => h('div', { class: cls ? `tgrp ${cls}` : 'tgrp', dataset: { key: key ||
+  `tg:${cls}`, patch: '' } }, ...nodes);
+const head = (text, n, cls) => h('h2', { class: cls ? `tg ${cls}` : 'tg', dataset: { key: `h:${text}` } }, text,
+  n != null ? [' ', h('small', null, String(n))] : null);
 
 function now(ts) {
   const out = [];
@@ -181,21 +178,25 @@ function now(ts) {
       ...review.map((t) => row(t, 'review', [t.owner, 'review'])),
       ...(moreMine ? yours : yours.slice(0, 1)).map((t) => row(t, 'you', ['your task'])),
     ];
-    if (yours.length > 1 && !moreMine) rows.push(h('button', { class: 'tmore sl', type: 'button', dataset: { key: 'more', more: '' } }, `Show ${yours.length - 1} more`));
+    if (yours.length > 1 && !moreMine) rows.push(button('tmore sl', { dataset: { key: 'more', more: '' } },
+      `Show ${yours.length - 1} more`));
     out.push(head('Needs you', needs, 'ask'), group('needs', rows, 'g:needs'));
   } else {
     clearSince ??= Math.max(0, ...board.tasks.map((t) => t.done_at || 0)) || Date.now() / 1000;
     const ic = svg(ICON.check, 24);
     ic.setAttribute('stroke-width', '2.4');
     out.push(h('div', { class: 'allclear', dataset: { key: 'allclear' } },
-      h('span', { class: 'shape' }, ic), h('span', { class: 'txt' }, h('b', null, 'All clear'), h('span', null, `Since ${clock(clearSince)}`))));
+      h('span', { class: 'shape' }, ic), h('span', { class: 'txt' }, h('b', null, 'All clear'), h('span', null,
+        `Since ${clock(clearSince)}`))));
   }
   if (running.length) {
     out.push(head('Running', running.length, 'run'),
-      group(null, running.map((t) => row(t, 'run', [t.owner, ...(steps(t)?.cur ? [steps(t).cur] : [])], { run: true })), 'g:running'));
+      group(null, running.map((t) => row(t, 'run', [t.owner, ...(steps(t)?.cur ? [steps(t).cur] : [])], { run: true })),
+        'g:running'));
   }
   const next = nexts(ts);
-  if (next.length) out.push(head('Up next', next.length), group(null, next.map((t) => row(t, 'open', [t.owner])), 'g:next'));
+  if (next.length) out.push(head('Up next', next.length), group(null, next.map((t) => row(t, 'open', [t.owner])),
+    'g:next'));
   return out;
 }
 
@@ -213,39 +214,45 @@ function summary(ts) {
   parts.slice(0, 2).forEach((p, i) => { if (i) s.append(', '); s.append(p); });
   return s;
 }
-const rank = (ts) => (ts.some((t) => t.state === 'asks') ? 0 : ts.some((t) => t.state === 'review') ? 1 : ts.some((t) => t.state === 'running') ? 2 : 3);
+const rank = (ts) => (ts.some((t) => t.state === 'asks') ? 0 : ts.some((t) => t.state === 'review') ? 1 : ts.some((t) =>
+  t.state === 'running') ? 2 : 3);
 const ORDER = { review: 0, asks: 1, running: 1, open: 2 };
 
 function project(p, live, done, next) {
-  const out = [];
-  const open = !!opened[p.name];
+  const out = [], open = !!opened[p.name];
   const tx = h('span', { class: 'tx' }, h('span', { class: 'tl' }, p.name));
   if (!open) {
-    const sum = live.length ? summary(live) : h('span', { class: 'ts' }, p.paused ? 'paused' : plural(done.length, '1 done', 'done'));
+    const sum = live.length ? summary(live) : h('span', { class: 'ts' }, p.paused ? 'paused' : plural(done.length,
+      '1 done', 'done'));
     const days = Math.max(0, ...live.map(stale));
     if (days) sum.append(sum.childNodes.length ? ', ' : '', untouched(days));
     tx.append(sum);
   }
-  const b = h('button', { class: `prow sl${open ? ' open' : ''}`, type: 'button', 'aria-expanded': String(open), dataset: { key: `p:${p.name}`, proj: p.name } },
-    tx, open && live.length ? h('span', { class: 'pcnt' }, String(live.length)) : null, h('span', { class: 'tc' }, svg(ICON.down, 20)));
-  out.push(b);
+  out.push(button(`prow sl${open ? ' open' : ''}`, { 'aria-expanded': String(open), dataset: { key: `p:${p.name}`, proj:
+    p.name } },
+    tx, open && live.length ? h('span', { class: 'pcnt' }, String(live.length)) : null, h('span', { class: 'tc' }, svg(
+      ICON.down, 20))));
   if (!open) return out;
   const own = (t) => (t.owner === t.project || t.owner === 'you' ? [] : [t.owner]);
   if (done.length) {
     const shown = doneShown.has(p.name);
-    out.push(h('button', { class: 'tfold in sl', type: 'button', 'aria-expanded': String(shown), dataset: { key: `fold:${p.name}`, fold: p.name } },
+    out.push(button('tfold in sl', { 'aria-expanded': String(shown), dataset: { key: `fold:${p.name}`, fold: p.name } },
       svg(ICON.check, 18), shown ? 'Hide done' : `${done.length} done`));
-    if (shown) for (const t of [...done].reverse()) out.push(row(t, 'done', [...own(t), 'done'], { tile: false, cls: ' in' }));
+    if (shown) for (const t of [...done].reverse()) out.push(row(t, 'done', [...own(t), 'done'], { tile: false, cls:
+      ' in' }));
   }
   for (const t of [...live].sort((a, b) => (ORDER[a.state] ?? 3) - (ORDER[b.state] ?? 3) || byPos(a, b))) {
     const o = { tile: false, cls: ' in' };
     const days = stale(t);
-    if (days) { out.push(row(t, t.owner === 'you' ? 'you' : 'open', [...own(t), t.state === 'paused' ? 'paused' : t.state, untouched(days)], o)); continue; }
+    if (days) { out.push(row(t, t.owner === 'you' ? 'you' : 'open', [...own(t), t.state === 'paused' ? 'paused' :
+      t.state, untouched(days)], o)); continue; }
     if (t.state === 'asks') out.push(row(t, 'ask', [...own(t), 'question'], o));
     else if (t.state === 'review') out.push(row(t, 'review', [...own(t), 'review'], o));
-    else if (t.state === 'running') out.push(row(t, 'run', [...own(t), steps(t)?.cur || 'running'], { ...o, run: true }));
+    else if (t.state === 'running') out.push(row(t, 'run', [...own(t), steps(t)?.cur || 'running'], { ...o, run:
+      true }));
     else if (t.owner === 'you') out.push(row(t, 'you', [t.state === 'paused' ? 'paused' : 'your task'], o));
-    else out.push(row(t, 'open', [...own(t), next.has(t.id) ? h('span', { class: 'nx' }, 'next') : t.state === 'paused' ? 'paused' : 'open'], o));
+    else out.push(row(t, 'open', [...own(t), next.has(t.id) ? h('span', { class: 'nx' }, 'next') :
+      t.state === 'paused' ? 'paused' : 'open'], o));
   }
   return out;
 }
@@ -253,18 +260,21 @@ function project(p, live, done, next) {
 function all() {
   const next = new Set(nexts(active()).map((t) => t.id));
   const rows = (ps) => ps.map((p, i) => {
-    const ts = board.tasks.filter((t) => t.project === p.name);
-    const live = ts.filter((t) => t.state !== 'done');
+    const ts = board.tasks.filter((t) => t.project === p.name), live = ts.filter((t) => t.state !== 'done');
     const done = ts.filter((t) => t.state === 'done').sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
     return { p, i, live, done, r: live.length ? rank(live) : 4 };
-  }).filter((x) => x.live.length).sort((a, b) => a.r - b.r || a.i - b.i).flatMap((x) => project(x.p, x.live, x.done, next));
+  }).filter((x) => x.live.length).sort((a, b) => a.r - b.r || a.i - b.i).flatMap((x) => project(x.p, x.live, x.done,
+    next));
   const out = [];
   const on = rows(board.projects.filter((p) => !p.paused));
   if (on.length) out.push(group('board', on, 'g:board'));
-  const held = board.projects.filter((p) => p.paused && board.tasks.some((t) => t.project === p.name && t.state !== 'done'));
+  const held = board.projects.filter((p) => p.paused && board.tasks.some((t) => t.project === p.name &&
+    t.state !== 'done'));
   if (held.length) {
-    out.push(h('button', { class: `tall quiet sl${pausedShown ? ' open' : ''}`, type: 'button', 'aria-expanded': String(pausedShown), dataset: { key: 'paused', paused: '' } },
-      h('span', null, h('b', null, plural(held.length, '1 paused project', 'paused projects')), h('small', null, held.map((p) => p.name).join(', '))), svg(ICON.down, 20)));
+    out.push(button(`tall quiet sl${pausedShown ? ' open' : ''}`, { 'aria-expanded': String(pausedShown), dataset: {
+      key: 'paused', paused: '' } },
+      h('span', null, h('b', null, plural(held.length, '1 paused project', 'paused projects')), h('small', null,
+        held.map((p) => p.name).join(', '))), svg(ICON.down, 20)));
     if (pausedShown) out.push(group('board held', rows(held), 'g:held'));
   }
   const n = doneCount();
@@ -292,7 +302,8 @@ const arch = createArchiveView({
   match: (t, q) => [t.id, t.title, t.project, t.owner].some((f) => f && f.toLowerCase().includes(q)),
   renderBody: (hits, q) => {
     const parts = [];
-    if (!hits.length) parts.push(h('p', { class: 'tasks-empty' }, q ? 'No matches' : 'Nothing done yet. Done items move here a day after.'));
+    if (!hits.length) parts.push(h('p', { class: 'tasks-empty' }, q ? 'No matches' :
+      'Nothing done yet. Done items move here a day after.'));
     let day = null, rows = [];
     const flush = () => { if (rows.length) parts.push(head(day), group(null, rows, `g:arch:${day}`)); rows = []; };
     for (const t of hits) {
@@ -370,7 +381,8 @@ root().addEventListener('click', (e) => {
   const proj = e.target.closest('[data-proj]');
   if (proj) {
     const name = proj.dataset.proj;
-    if (opened[name]) delete opened[name]; else opened[name] = true;
+    if (opened[name]) delete opened[name];
+    else opened[name] = true;
     try { localStorage.setItem(OPEN, JSON.stringify(opened)); } catch {}
     renderTasks();
     return;
@@ -378,7 +390,8 @@ root().addEventListener('click', (e) => {
   const fold = e.target.closest('[data-fold]');
   if (fold) {
     const name = fold.dataset.fold;
-    if (doneShown.has(name)) doneShown.delete(name); else doneShown.add(name);
+    if (doneShown.has(name)) doneShown.delete(name);
+    else doneShown.add(name);
     renderTasks();
     return;
   }
@@ -420,7 +433,8 @@ export function renderTasks() {
     return;
   }
   const sw = segmented({
-    values: ['now', 'all'], value: view, labelOf: (v) => (v === 'now' ? 'Now' : 'All tasks'), ariaLabel: 'Tasks view', cls: 'tview',
+    values: ['now', 'all'], value: view, labelOf: (v) => (v === 'now' ? 'Now' : 'All tasks'), ariaLabel: 'Tasks view',
+      cls: 'tview',
     onChange: (v) => { view = v; try { localStorage.setItem(VIEW, v); } catch {} renderTasks(); },
   });
   sw.dataset.key = 'switcher';

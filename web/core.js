@@ -5,7 +5,8 @@ export { $ };
 export const finePointer = matchMedia('(pointer: fine)').matches;
 const lessMotion = matchMedia('(prefers-reduced-motion: reduce)');
 export const reduced = () => lessMotion.matches;
-const EASE_IN = 'linear(0, .103, .3, .506, .684, .817, .907, .962, .994, 1.009, 1.014, 1.014, 1.012, 1.008, 1.006, 1.003, 1)';
+const EASE_IN =
+  'linear(0, .103, .3, .506, .684, .817, .907, .962, .994, 1.009, 1.014, 1.014, 1.012, 1.008, 1.006, 1.003, 1)';
 const EASE_OUT = 'linear(0, .269, .585, .788, .897, .951, .978, .99, .995, .998, 1)';
 export function enter(node, from, ms = 370) {
   node._leave?.cancel();
@@ -13,8 +14,11 @@ export function enter(node, from, ms = 370) {
   return node.animate([{ transform: from }, { transform: 'none' }], { duration: ms, easing: EASE_IN });
 }
 export function leave(node, to, ms = 180) {
-  node._leave = reduced() ? node.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 100, fill: 'forwards' })
-    : node.animate([{ transform: 'none' }, { transform: to }], { duration: ms, easing: EASE_OUT, fill: 'forwards' });
+  const opts = reduced()
+    ? [{ opacity: 1 }, { opacity: 0 }]
+    : [{ transform: 'none' }, { transform: to }];
+  node._leave = node.animate(opts, reduced() ? { duration: 100, fill: 'forwards' } : { duration: ms, easing: EASE_OUT,
+    fill: 'forwards' });
   return node._leave;
 }
 export function say(text) {
@@ -56,7 +60,8 @@ export function applyBrand(name) {
 }
 
 export function flash(root, id) {
-  const node = root.querySelector(`[data-id="${id}"]:not(.day, .trig, .evline)`) || root.querySelector(`[data-id="${id}"]`);
+  const node = root.querySelector(`[data-id="${id}"]:not(.day, .trig, .evline)`) || root.querySelector(
+    `[data-id="${id}"]`);
   if (!node) return null;
   node.scrollIntoView({ block: 'center' });
   node.classList.remove('flash');
@@ -73,15 +78,15 @@ export const dayKey = (t) => new Date(t * 1000).toDateString();
 export const home = (p) => (p || '').replace(/^\/home\/[^/]+/, '~');
 export const plural = (n, one, many) => (n === 1 ? one : `${n} ${many}`);
 export function dayLabel(t) {
-  const d = new Date(t * 1000);
-  const yesterday = new Date(Date.now() - 864e5);
+  const d = new Date(t * 1000), yesterday = new Date(Date.now() - 864e5);
   if (d.toDateString() === new Date().toDateString()) return 'Today';
   if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
   return DAY_LONG_FMT.format(d);
 }
 export const short = (t) => {
   const s = Math.max(0, Date.now() / 1000 - t);
-  return s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
+  return s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` :
+    `${Math.floor(s / 86400)}d`;
 };
 export const ago = (t) => {
   const s = Math.max(0, Date.now() / 1000 - t);
@@ -136,8 +141,7 @@ export function autosizeField(inp, state, maxH = 168, onGrow = null) {
   let next = state.h;
   if (inp.scrollHeight > state.h) next = Math.min(inp.scrollHeight, maxH);
   else if (len <= (state.len || 0) && state.h > state.base) {
-    const field = inp.parentElement;
-    const lock = field ? field.offsetHeight : 0;
+    const field = inp.parentElement, lock = field ? field.offsetHeight : 0;
     if (field && lock) field.style.minHeight = `${lock}px`;
     inp.style.height = 'auto';
     next = Math.max(state.base, Math.min(inp.scrollHeight, maxH));
@@ -152,7 +156,8 @@ export function autosizeField(inp, state, maxH = 168, onGrow = null) {
   }
 }
 
-const SHAPES = ['cookie4', 'cookie12', 'cookie6', 'sunny', 'cookie9', 'flower', 'clover8', 'clover4', 'puffy-diamond', 'gem', 'pentagon'];
+const SHAPES = ['cookie4', 'cookie12', 'cookie6', 'sunny', 'cookie9', 'flower', 'clover8', 'clover4', 'puffy-diamond',
+  'gem', 'pentagon'];
 function nameHash(name) {
   let h = 0;
   for (const c of name || '') h = (h * 101 + c.charCodeAt(0)) >>> 0;
@@ -172,7 +177,8 @@ export function wearShape(node, name) {
 }
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', default: 'Default' };
+const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', default:
+  'Default' };
 export const humanEffort = (v) => EFFORT_LABELS[v] || (v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Default');
 export const humanModel = (v) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Default');
 
@@ -206,7 +212,8 @@ export function setHello(data) {
   if (!data || typeof data !== 'object') return;
   const h = data.harnesses;
   if (h && typeof h === 'object') {
-    const src = Array.isArray(h.items) && h.items.length ? h.items : (h.list && typeof h.list === 'object' ? h.list : h);
+    const src = Array.isArray(h.items) && h.items.length ? h.items : (h.list && typeof h.list === 'object' ? h.list :
+      h);
     const parsed = parseHarnesses(src);
     S.harnesses = parsed.out;
     S.harnessList = parsed.list;
@@ -216,9 +223,7 @@ export function setHello(data) {
   if (typeof data.default_harness === 'string') S.defaultHarness = data.default_harness.replace(/^acp:/, '');
   else if (!S.defaultHarness && typeof data.harness === 'string') S.defaultHarness = data.harness.replace(/^acp:/, '');
 }
-export function harnessItems() {
-  return S.harnessList?.length ? S.harnessList : Object.values(S.harnesses || {});
-}
+export const harnessItems = () => (S.harnessList?.length ? S.harnessList : Object.values(S.harnesses || {}));
 export function harnessLabel(raw) {
   if (!raw) return '';
   const id = String(raw).replace(/^acp:/, '');
@@ -231,8 +236,7 @@ function lookupHarness(map, raw) {
   return map[id] || map[raw] || null;
 }
 function harnessEntry(r, kind) {
-  const map = S.harnesses || {};
-  const keys = Object.keys(map);
+  const map = S.harnesses || {}, keys = Object.keys(map);
   if (!keys.length) return null;
   const explicit = (r?.harness || '').trim();
   const byExplicit = lookupHarness(map, explicit);
@@ -264,10 +268,7 @@ export function harnessEfforts(r, kind) {
 
 export const toLogin = () => location.reload();
 
-const KEEP = 'seimei.keep.';
-const PAGES = 20;
-const saves = {};
-const pendingSaves = {};
+const KEEP = 'seimei.keep.', PAGES = 20, saves = {}, pendingSaves = {};
 export const keep = {
   read(key) {
     try { return JSON.parse(localStorage.getItem(KEEP + key)); } catch { return null; }
@@ -321,20 +322,23 @@ export async function getJSON(path, gone) {
   return r?.ok ? r.json() : null;
 }
 export async function post(path, body) {
-  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
+    body) });
   if (r.status === 401) toLogin();
   if (!r.ok) throw new Error(`${r.status}`);
   return r.json();
 }
 export async function postJSON(path, body) {
-  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
+    body) }).catch(() => null);
   if (r?.status === 401) toLogin();
   const j = await r?.json().catch(() => null);
   return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true }
     : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
 }
 export async function putJSON(path, body) {
-  const r = await fetch(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const r = await fetch(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
+    body) });
   if (r.status === 401) { toLogin(); return null; }
   const data = await r.json().catch(() => null);
   if (!r.ok) throw new Error(data?.error || `Save failed (${r.status})`);
@@ -367,7 +371,8 @@ export function openSocket(path, { params, binary = true, onOpen, onMessage, onC
 }
 
 // SSE stream with reconnect, watchdog, suspend/resume, and visibility handling.
-export function createStream({ getAfter, onEvent, onOpen, onLost, onAway, onAuthFail, onHidden, onVisible, onPageHide }) {
+export function createStream({ getAfter, onEvent, onOpen, onLost, onAway, onAuthFail, onHidden, onVisible,
+  onPageHide }) {
   let source = null, retryTimer = 0, retryDelay = 2000, watchdogTimer = 0, hideTimer = 0, awayTimer = 0;
   let connGen = 0, ready = false, lastSeen = 0, quietUntil = 0;
   const SILENT = 75000, RESUME_STALE = 20000, GRACE = 8000, HIDE_SSE_MS = 15000, MAX_RETRY_MS = 60000;
@@ -492,11 +497,8 @@ export function createStream({ getAfter, onEvent, onOpen, onLost, onAway, onAuth
 }
 
 // Full-screen picture viewer with zoom and pinch.
-const viewer = $('viewer');
-const vimg = $('viewer-img');
-const vsave = $('viewer-save');
-let zoom = { s: 1, x: 0, y: 0 };
-let vtoken = 0;
+const viewer = $('viewer'), vimg = $('viewer-img'), vsave = $('viewer-save');
+let zoom = { s: 1, x: 0, y: 0 }, vtoken = 0;
 function place() {
   vimg.style.transform = `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})`;
   viewer.classList.toggle('zoomed', zoom.s > 1);
@@ -504,9 +506,7 @@ function place() {
 function zoomAt(f, px, py) {
   const s = Math.min(8, Math.max(1, zoom.s * f));
   const r = viewer.getBoundingClientRect();
-  const cx = px - r.left - r.width / 2;
-  const cy = py - r.top - r.height / 2;
-  const k = s / zoom.s;
+  const cx = px - r.left - r.width / 2, cy = py - r.top - r.height / 2, k = s / zoom.s;
   zoom = s === 1 ? { s: 1, x: 0, y: 0 } : { s, x: cx - (cx - zoom.x) * k, y: cy - (cy - zoom.y) * k };
   place();
 }
@@ -563,7 +563,8 @@ const lift = (e) => { pts.delete(e.pointerId); if (pts.size < 2) pinch = null; }
 vimg.addEventListener('pointerup', lift);
 vimg.addEventListener('pointercancel', lift);
 vimg.addEventListener('dblclick', (e) => zoomAt(zoom.s > 1 ? 1 / zoom.s : 2.5, e.clientX, e.clientY));
-viewer.addEventListener('wheel', (e) => { e.preventDefault(); zoomAt(Math.exp(-e.deltaY / 300), e.clientX, e.clientY); }, { passive: false });
+viewer.addEventListener('wheel', (e) => { e.preventDefault(); zoomAt(Math.exp(-e.deltaY / 300), e.clientX, e.clientY);
+  }, { passive: false });
 viewer.addEventListener('click', (e) => {
   if (e.target.closest('.viewer-bar')) return;
   if (e.target === vimg && (zoom.s > 1 || moved)) return;

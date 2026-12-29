@@ -2,65 +2,51 @@
 // Light or dark follows the system unless pinned. Material You builds an M3 scheme from a seed.
 const KEY = 'seimei.theme', VARS = 'seimei.themeVars', SEED = 'seimei.themeSeed';
 const THEMES = ['catppuccin', 'oled', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
-const files = {};
-const dark = matchMedia('(prefers-color-scheme: dark)');
-let serverSeed = load(SEED);
-const listeners = new Set();
+const files = {}, dark = matchMedia('(prefers-color-scheme: dark)'), listeners = new Set();
+const load = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+let serverSeed = load(SEED), serverCfg = readMetaTheme();
 
 function readMetaTheme() {
   try {
     const raw = document.querySelector('meta[name="seimei-theme"]')?.content;
-    if (!raw) return null;
-    const v = JSON.parse(raw);
+    const v = raw ? JSON.parse(raw) : null;
     return v && typeof v === 'object' ? v : null;
   } catch { return null; }
 }
-let serverCfg = readMetaTheme();
 
-export function availableThemes() {
-  return serverCfg?.custom ? ['custom', ...THEMES] : THEMES;
-}
-function load(k) {
-  try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; }
-}
-function save(k, v) {
-  try { localStorage.setItem(k, JSON.stringify(v)); } catch {}
-}
+export const availableThemes = () => (serverCfg?.custom ? ['custom', ...THEMES] : THEMES);
 export function prefs() {
   const list = availableThemes();
   const base = {
     theme: serverCfg?.preset || 'catppuccin', mode: serverCfg?.mode || 'system',
     flavor: serverCfg?.flavor || 'mocha', accent: serverCfg?.accent || null, seed: serverCfg?.seed || null,
   };
-  const saved = load(KEY) || {};
-  const p = { ...base };
-  for (const k of ['theme', 'mode', 'flavor', 'accent', 'seed']) if (saved[k] !== undefined && saved[k] !== null) p[k] = saved[k];
+  const saved = load(KEY) || {}, p = { ...base };
+  for (const k of ['theme', 'mode', 'flavor', 'accent', 'seed']) if (saved[k] !== undefined && saved[k] !== null) p[k] =
+    saved[k];
   if (!list.includes(p.theme)) p.theme = list.includes(base.theme) ? base.theme : 'catppuccin';
   return p;
 }
-export function isDark(p = prefs()) {
-  return p.mode === 'dark' || (p.mode === 'system' && dark.matches);
-}
+export const isDark = (p = prefs()) => p.mode === 'dark' || (p.mode === 'system' && dark.matches);
 export async function file(name) {
   if (!files[name]) files[name] = fetch(new URL(`./themes/${name}.json`, import.meta.url)).then((r) => r.json());
   return files[name];
 }
-export function seedOf(p = prefs()) {
-  return serverSeed?.seed || p.seed || '#6750a4';
-}
-export function phoneSeed() { return serverSeed; }
+export const seedOf = (p = prefs()) => serverSeed?.seed || p.seed || '#6750a4';
+export const phoneSeed = () => serverSeed;
 
-function rgb(h) { return [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)); }
+const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 function mix(a, b, t) {
   const x = rgb(a), y = rgb(b);
   return '#' + x.map((v, i) => Math.round(v * t + y[i] * (1 - t)).toString(16).padStart(2, '0')).join('');
 }
 function extras(t, isDark) {
-  const s = t.surface;
-  const on = (c) => isDark ? mix(c, '#ffffff', .46) : mix(c, '#000000', .5);
-  const box = (c) => isDark ? mix(c, s, .18) : mix(c, s, .14);
+  const s = t.surface, on = (c) => (isDark ? mix(c, '#ffffff', .46) : mix(c, '#000000', .5));
+  const box = (c) => (isDark ? mix(c, s, .18) : mix(c, s, .14));
   return {
-    'warn-container': box(t.warn), 'on-warn-container': on(t.warn), 'ok-container': box(t.ok), 'on-ok-container': on(t.ok),
+    'warn-container': box(t.warn), 'on-warn-container': on(t.warn), 'ok-container': box(t.ok), 'on-ok-container': on(
+      t.ok),
     'error-container': box(t.error), 'on-error-container': on(t.error),
     'on-warn': isDark ? mix(t.warn, '#000000', .22) : '#ffffff',
     'on-error': isDark ? mix(t.error, '#000000', .18) : '#ffffff',
@@ -69,17 +55,18 @@ function extras(t, isDark) {
 }
 async function material(f, isDark, seed) {
   const { Hct, SchemeTonalSpot, argbFromHex, hexFromArgb } = await import('./mcu.js');
-  const m = new SchemeTonalSpot(Hct.fromInt(argbFromHex(seed)), isDark, 0);
-  const c = (k) => hexFromArgb(m[k]);
+  const m = new SchemeTonalSpot(Hct.fromInt(argbFromHex(seed)), isDark, 0), c = (k) => hexFromArgb(m[k]);
   const side = f[isDark ? 'dark' : 'light'];
   const t = {
     surface: c('surface'), 'surface-low': c('surfaceContainerLow'), 'surface-lowest': c('surfaceContainerLowest'),
-    container: c('surfaceContainer'), 'container-high': c('surfaceContainerHigh'), 'container-highest': c('surfaceContainerHighest'),
+    container: c('surfaceContainer'), 'container-high': c('surfaceContainerHigh'), 'container-highest': c(
+      'surfaceContainerHighest'),
     primary: c('primary'), 'on-primary': c('onPrimary'), 'primary-container': c('primaryContainer'),
     'on-primary-container': c('onPrimaryContainer'), 'inverse-primary': c('inversePrimary'),
     tonal: c('secondaryContainer'), 'on-tonal': c('onSecondaryContainer'),
     ok: side.ok, warn: side.warn, error: c('error'),
-    text: c('onSurface'), 'text-2': c('onSurfaceVariant'), 'text-3': mix(c('onSurfaceVariant'), c('surface'), isDark ? .78 : .86), outline: c('outline'),
+    text: c('onSurface'), 'text-2': c('onSurfaceVariant'),
+    'text-3': mix(c('onSurfaceVariant'), c('surface'), isDark ? .78 : .86), outline: c('outline'),
   };
   t.tint = mix(t.primary, t.surface, .07);
   Object.assign(t, extras(t, isDark));
@@ -92,8 +79,7 @@ async function material(f, isDark, seed) {
 export async function tokens(name, isDark, p = prefs()) {
   const f = await file(name);
   if (f.dynamic) return material(f, isDark, seedOf(p));
-  const side = isDark ? 'dark' : 'light';
-  const t = { ...f[side] };
+  const side = isDark ? 'dark' : 'light', t = { ...f[side] };
   if (isDark && f.flavors && p.flavor && f.flavors[p.flavor]) Object.assign(t, f.flavors[p.flavor]);
   const accSrc = f.accents ? f : (name === 'oled' ? await file('catppuccin') : null);
   const acc = accSrc?.accents && (p.accent || f.accent || accSrc.accent);
@@ -106,30 +92,32 @@ export async function tokens(name, isDark, p = prefs()) {
       if (isDark) t['primary-container'] = mix(t['primary-container'], s, .75);
     }
   }
-  if (isDark && f.flavors && p.flavor && f.flavors[p.flavor]?.['on-primary']) t['on-primary'] = f.flavors[p.flavor]['on-primary'];
+  if (isDark && f.flavors && p.flavor && f.flavors[p.flavor]?.['on-primary']) t['on-primary'] =
+    f.flavors[p.flavor]['on-primary'];
   if (!t['on-error']) t['on-error'] = isDark ? mix(t.error, '#000000', .18) : '#ffffff';
   if (!t['on-ok']) t['on-ok'] = isDark ? mix(t.ok, '#000000', .18) : '#ffffff';
   return t;
 }
 export function setVars(node, t) {
-  for (const [k, v] of Object.entries(t)) if (typeof v === 'string' && k !== 'label') node.style.setProperty(`--${k}`, v);
+  for (const [k, v] of Object.entries(t)) if (typeof v === 'string' && k !== 'label') node.style.setProperty(`--${k}`,
+    v);
 }
-function serverSig() {
+const serverSig = () => {
   const meta = document.querySelector('meta[name="seimei-theme"]')?.content || '';
   const css = document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || '';
   return `${meta}|${css}`;
-}
+};
 export let current = null;
 async function apply(p = prefs()) {
-  const d = isDark(p);
-  const list = availableThemes();
+  const d = isDark(p), list = availableThemes();
   const t = await tokens(list.includes(p.theme) ? p.theme : 'catppuccin', d, p);
   const root = document.documentElement;
   setVars(root, t);
   root.style.colorScheme = d ? 'dark' : 'light';
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.surface);
   current = t;
-  save(VARS, { dark: d, sig: serverSig(), vars: Object.fromEntries(Object.entries(t).filter(([k, v]) => typeof v === 'string' && k !== 'label')) });
+  save(VARS, { dark: d, sig: serverSig(), vars: Object.fromEntries(Object.entries(t).filter(([k, v]) =>
+    typeof v === 'string' && k !== 'label')) });
   for (const f of listeners) f(t);
   return t;
 }
@@ -148,7 +136,8 @@ export function set(change) {
 }
 export function applyServerTheme(cfg) {
   const next = cfg && typeof cfg === 'object' ? {
-    preset: cfg.preset || null, mode: cfg.mode || null, accent: cfg.accent || null, seed: cfg.seed || null, custom: !!cfg.custom,
+    preset: cfg.preset || null, mode: cfg.mode || null, accent: cfg.accent || null, seed: cfg.seed || null, custom:
+      !!cfg.custom,
   } : null;
   if (cfg?.custom && typeof cfg.custom === 'object') files.custom = Promise.resolve(cfg.custom);
   else if (!next?.custom) delete files.custom;

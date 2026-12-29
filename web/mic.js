@@ -1,5 +1,5 @@
 // Dictation in the composer: tap the mic, talk, tap the square; the text lands at the cursor.
-// When /api/asr/ws is available, audio streams live and words appear as you talk; otherwise phrases.js falls back to POST /api/asr.
+// When /api/asr/ws is available, audio streams live and words appear as you talk; else phrases.js uses POST /api/asr.
 import { $, h, svg, ICON } from './dom.js';
 import { post, say, toLogin, getJSON, openSocket } from './core.js';
 import { snack } from './ui.js';
@@ -131,7 +131,8 @@ async function start() {
   starting = true;
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true,
+      noiseSuppression: true } });
   } catch {
     snack('Allow the microphone to dictate');
     starting = false;
@@ -148,11 +149,13 @@ async function start() {
     src.connect(proc);
     proc.connect(ctx.destination);
     const s = {
-      stream, ctx, an, anBuf: new Float32Array(an.fftSize), proc, t0: performance.now(), heard: performance.now(), levels: Array(BARS).fill(0), lastSec: -1,
+      stream, ctx, an, anBuf: new Float32Array(an.fftSize), proc, t0: performance.now(), heard: performance.now(),
+        levels: Array(BARS).fill(0), lastSec: -1,
       rate: ctx.sampleRate, per: Math.round(ctx.sampleRate / 50), carry: new Float32Array(0),
       down: new Down(ctx.sampleRate), pcmCarry: new Float32Array(0),
       voiceNote: asrMode === 'voice_note', chunks: [],
-      ws: null, wsReady: false, wsBuf: [], rawFrames: [], partial: '', ending: false, streamFinished: false, endTimer: 0,
+      ws: null, wsReady: false, wsBuf: [], rawFrames: [], partial: '', ending: false, streamFinished: false, endTimer:
+        0,
       recording: true, slots: new Map(), next: 0, failed: [], cut: null,
       at: input.selectionEnd ?? input.value.length, draft: input.value, said: '',
     };
@@ -182,7 +185,8 @@ function frames(s, x) {
       buf.set(s.carry);
       buf.set(x, s.carry.length);
       let i = 0;
-      for (; i + s.per <= buf.length; i += s.per) if (s.rawFrames.length < PRE_FRAMES_MAX) s.rawFrames.push(buf.slice(i, i + s.per));
+      for (; i + s.per <= buf.length; i += s.per) if (s.rawFrames.length < PRE_FRAMES_MAX) s.rawFrames.push(buf.slice(i,
+        i + s.per));
       s.carry = buf.slice(i);
     }
     const down = s.down.push(x);
@@ -266,7 +270,8 @@ async function finish(keep) {
       let off = 0;
       for (const c of chunks) { pcm.set(c, off); off += c.length; }
       const wav = await toWav(pcm, s.rate);
-      window.dispatchEvent(new CustomEvent('seimei:voice-note', { detail: new File([wav], 'voice-note.wav', { type: 'audio/wav' }) }));
+      window.dispatchEvent(new CustomEvent('seimei:voice-note', { detail: new File([wav], 'voice-note.wav', { type:
+        'audio/wav' }) }));
     } catch { snack("Couldn't encode the voice note"); }
     finally { busy = false; show('idle'); }
     return;
@@ -337,7 +342,8 @@ function flush(s) {
     input.setSelectionRange(s.at, s.at);
   }
   const lost = s.failed.filter(Boolean);
-  if (lost.length) snack(lost.length > 1 ? `Couldn't transcribe ${lost.length} phrases` : "Couldn't transcribe", { label: 'Retry', run: () => retry(lost) });
+  if (lost.length) snack(lost.length > 1 ? `Couldn't transcribe ${lost.length} phrases` : "Couldn't transcribe", {
+    label: 'Retry', run: () => retry(lost) });
   else if (s.failed.length) snack("Couldn't read the recording");
 }
 
@@ -381,9 +387,11 @@ async function toWav(samples, rate) {
 async function ask(wav, s) {
   const draft = input.value.slice(0, s.at).slice(-2000);
   const hint = { client: 'web', chat: 'seimei', screen: 'chat', draft };
-  const hdr = JSON.stringify(hint).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const hdr = JSON.stringify(hint).replace(/[\u0080-\uffff]/g, (c) =>
+    `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
   const go = async () => {
-    const r = await fetch('api/asr', { method: 'POST', headers: { 'Content-Type': 'audio/wav', 'X-Seimei-Asr': hdr }, body: wav });
+    const r = await fetch('api/asr', { method: 'POST', headers: { 'Content-Type': 'audio/wav', 'X-Seimei-Asr': hdr },
+      body: wav });
     if (r.status === 401) toLogin();
     if (!r.ok) throw new Error(`${r.status}`);
     return ((await r.json()).text || '').trim();

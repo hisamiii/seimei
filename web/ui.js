@@ -1,5 +1,5 @@
 // Shared M3E primitives: overlay, sheet, form, segmented, rows, groups, empty, loader, snack, confirm, archive.
-import { $, h, svg, svgEl, ICON } from './dom.js';
+import { $, h, button, svg, svgEl, ICON } from './dom.js';
 import { reduced } from './core.js';
 
 // Shared overlay history/close mechanics for sheet and drawer.
@@ -49,7 +49,8 @@ export function overlay({ wrap, panel, stateKey, animOut, onFinish, onOpen }) {
 // ---------- bottom sheet ----------
 export const sheet = { wrap: $('sheet-wrap'), body: $('sheet-body'), view: null, beforeClose: null };
 const panel = $('sheet');
-const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), '
+  + 'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 let opener = null;
 const ov = overlay({
   wrap: sheet.wrap, panel, stateKey: 'sheet', animOut: 'sheetDown',
@@ -76,7 +77,8 @@ function syncA11y(view) {
 }
 function focusSheet(view) {
   const textForm = view === 'tsend' || view === 'tshiki';
-  const target = textForm ? sheet.body.querySelector('input:not([disabled]):not([type="hidden"]):not([type="checkbox"]), textarea:not([disabled])') : null;
+  const target = textForm ? sheet.body.querySelector(
+    'input:not([disabled]):not([type="hidden"]):not([type="checkbox"]), textarea:not([disabled])') : null;
   if (target) target.focus({ preventScroll: true });
   else { panel.setAttribute('tabindex', '-1'); panel.focus({ preventScroll: true }); }
 }
@@ -89,8 +91,7 @@ panel.addEventListener('keydown', (e) => {
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 });
 export function showSheet(view) {
-  const wasOpen = sheetOpen();
-  const switched = !wasOpen || sheet.view !== view;
+  const wasOpen = sheetOpen(), switched = !wasOpen || sheet.view !== view;
   if (!wasOpen) opener = document.activeElement;
   if (switched) sheet.beforeClose = null;
   sheet.view = view;
@@ -115,7 +116,6 @@ export function closeSheet(fromHistory = false) {
 }
 $('scrim').addEventListener('click', () => closeSheet());
 
-// Mobile swipe-down to dismiss when scrolled to top of sheet body.
 let dragY = null, dragging = false;
 panel.addEventListener('touchstart', (e) => {
   if (matchMedia('(min-width: 720px)').matches || sheet.body.scrollTop > 0) return;
@@ -145,33 +145,32 @@ export function sheetSeg(values, pick, set, labelOf = (v) => v) {
   const box = h('div', { class: 'seg', role: 'radiogroup' });
   for (const v of values) {
     const on = pick === v;
-    const b = h('button', { class: `sl${on ? ' on' : ''}`, type: 'button', role: 'radio', 'aria-checked': String(on) }, labelOf(v));
-    b.addEventListener('click', () => {
+    const b = button(`sl${on ? ' on' : ''}`, { role: 'radio', 'aria-checked': String(on), onClick: () => {
       set(v);
       for (const x of box.children) {
         const isOn = x === b;
         x.classList.toggle('on', isOn);
         x.setAttribute('aria-checked', String(isOn));
       }
-    });
+    } }, labelOf(v));
     box.append(b);
   }
   return box;
 }
 
-export function sheetForm({ view, title, parts, cancelLabel = 'Cancel', okLabel = 'Apply', disabled = false, canSubmit = null, onCancel, onOk }) {
+export function sheetForm({ view, title, parts, cancelLabel = 'Cancel', okLabel = 'Apply', disabled = false, canSubmit =
+  null, onCancel, onOk }) {
   const err = h('p', { class: 'snote error', hidden: true });
   const fail = (text) => { err.textContent = text; err.hidden = false; };
-  const cancel = h('button', { class: 'btn text sl', type: 'button' }, cancelLabel);
-  const ok = h('button', { class: 'btn filled sl', type: 'button', disabled }, okLabel);
-  cancel.addEventListener('click', () => (onCancel ? onCancel() : closeSheet()));
-  ok.addEventListener('click', async () => {
+  const cancel = button('btn text sl', { onClick: () => (onCancel ? onCancel() : closeSheet()) }, cancelLabel);
+  const ok = button('btn filled sl', { disabled, onClick: async () => {
     if (ok.disabled) return;
     ok.disabled = true;
     try { await onOk({ fail, ok }); }
     finally { if (ok.isConnected) ok.disabled = canSubmit ? !canSubmit() : false; }
-  });
-  sheet.body.replaceChildren(h('h2', { class: 'change-h' }, title), ...parts, err, h('div', { class: 'dbtns' }, cancel, ok));
+  } }, okLabel);
+  sheet.body.replaceChildren(h('h2', { class: 'change-h' }, title), ...parts, err, h('div', { class: 'dbtns' }, cancel,
+    ok));
   showSheet(view);
   return { ok, err, fail };
 }
@@ -180,11 +179,8 @@ export function sheetMenu(title, items, { html = false } = {}) {
   const nodes = [];
   if (title) nodes.push(h('div', { class: 'mwho', ...(html ? { html: title } : { text: title }) }));
   for (const it of items) {
-    const b = h('button', { class: 'mopt sl', type: 'button' },
-      it.icon ? svg(it.icon, 22) : null,
-      h('span', null, it.label, it.hint ? h('small', null, it.hint) : null));
-    b.addEventListener('click', () => { closeSheet(); it.run(); });
-    nodes.push(b);
+    nodes.push(button('mopt sl', { onClick: () => { closeSheet(); it.run(); } },
+      it.icon ? svg(it.icon, 22) : null, h('span', null, it.label, it.hint ? h('small', null, it.hint) : null)));
   }
   sheet.body.replaceChildren(...nodes);
   showSheet('rowmenu');
@@ -194,8 +190,8 @@ export function sheetMenu(title, items, { html = false } = {}) {
 export function ask({ headline, body, confirm: yesLabel, danger = false }) {
   return new Promise((done) => {
     const d = h('dialog', { class: 'dlg', 'aria-labelledby': 'dlg-h' });
-    const no = h('button', { class: 'btn text sl', type: 'button' }, 'Cancel');
-    const yes = h('button', { class: `btn text sl${danger ? ' danger' : ''}`, type: 'button' }, yesLabel);
+    const no = button('btn text sl', null, 'Cancel');
+    const yes = button(`btn text sl${danger ? ' danger' : ''}`, null, yesLabel);
     d.append(h('h2', { id: 'dlg-h' }, headline), h('p', null, body), h('div', { class: 'acts' }, no, yes));
     const back = document.activeElement;
     const close = (v) => { d.close(); d.remove(); back?.focus?.(); done(v); };
@@ -213,10 +209,8 @@ export const confirm = ask;
 // ---------- snackbar ----------
 let snackTimer = 0;
 function snackPlace() {
-  const s = $('snack');
-  const page = document.querySelector('#spage:not([hidden]) .scomposer');
-  const bottom = document.querySelector('body > .bottom');
-  const bottomStyle = bottom ? getComputedStyle(bottom) : null;
+  const s = $('snack'), page = document.querySelector('#spage:not([hidden]) .scomposer');
+  const bottom = document.querySelector('body > .bottom'), bottomStyle = bottom ? getComputedStyle(bottom) : null;
   const bottomShown = bottomStyle && bottomStyle.display !== 'none';
   const base = page || (bottomShown ? (bottomStyle.display === 'contents' ? $('composer') : bottom) : null);
   const top = base && (base.offsetParent !== null || base === bottom) ? base.getBoundingClientRect().top : innerHeight;
@@ -232,14 +226,9 @@ function unsnack() {
 export function snack(text, action = null) {
   const s = $('snack');
   s.replaceChildren(h('span', null, text));
-  if (action) {
-    const b = h('button', { class: 'sl', type: 'button' }, action.label);
-    b.addEventListener('click', () => { unsnack(); action.run(); });
-    s.append(b);
-  }
+  if (action) s.append(button('sl', { onClick: () => { unsnack(); action.run(); } }, action.label));
   s.hidden = false;
-  const log = $('log');
-  const end = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const log = $('log'), end = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   document.body.classList.add('snacked');
   if (end) log.scrollTop = log.scrollHeight;
   snackPlace();
@@ -252,8 +241,7 @@ export function segmented({ values, value, onChange, labelOf = (v) => v, ariaLab
   const box = h('div', { class: `seg ${cls}`.trim(), role: 'radiogroup', 'aria-label': ariaLabel });
   for (const v of values) {
     const on = v === value;
-    const b = h('button', { class: `sl${on ? ' on' : ''}`, type: 'button', role: 'radio', 'aria-checked': String(on) }, labelOf(v));
-    b.addEventListener('click', () => {
+    const b = button(`sl${on ? ' on' : ''}`, { role: 'radio', 'aria-checked': String(on), onClick: () => {
       if (v === value) return;
       value = v;
       for (const x of box.children) {
@@ -262,47 +250,41 @@ export function segmented({ values, value, onChange, labelOf = (v) => v, ariaLab
         x.setAttribute('aria-checked', String(isOn));
       }
       onChange(v);
-    });
+    } }, labelOf(v));
     box.append(b);
   }
   return box;
 }
 
 export function row({ icon, title, sub, trail, onClick, cls = '', selected = false, key = null, dataset = null }) {
-  const b = h('button', {
-    class: `mopt sl${selected ? ' on' : ''}${cls ? ` ${cls}` : ''}`, type: 'button',
-    dataset: { ...(key ? { key } : {}), ...(dataset || {}) },
-  }, icon || null, h('span', { class: 'row-txt' }, h('b', null, title), sub ? h('small', null, sub) : null), trail || null);
-  if (onClick) b.addEventListener('click', onClick);
-  return b;
+  return button(`mopt sl${selected ? ' on' : ''}${cls ? ` ${cls}` : ''}`, {
+    dataset: { ...(key ? { key } : {}), ...(dataset || {}) }, onClick,
+  }, icon || null, h('span', { class: 'row-txt' }, h('b', null, title), sub ? h('small', null, sub) : null), trail ||
+    null);
 }
 
 export function group(title, items, { cls = '', key = null } = {}) {
   return h('section', { class: `agroup ${cls}`.trim(), dataset: { key: key || `g:${title}:${cls}`, patch: '' } },
     title ? h('h2', null, title) : null, ...items);
 }
-
-export function empty(title, sub) {
-  return h('div', { class: 'empty' }, title ? h('b', null, title) : null, sub ? h('span', null, sub) : null);
-}
-
+export const empty = (title, sub) => h('div', { class: 'empty' }, title ? h('b', null, title) : null, sub ? h('span',
+  null, sub) : null);
 export function loader(label = '') {
   const l = h('span', { class: 'loader' }, h('i'));
   return label ? h('div', { class: 'empty' }, l, h('span', null, label)) : l;
 }
-
 export function badge(n, cls = '') {
   if (!n) return null;
   return h('span', { class: `dcount${cls ? ` ${cls}` : ''}` }, n > 99 ? '99+' : String(n));
 }
-
 export function ring(pct, size = 24) {
   const r = size / 2 - 2;
-  return svgEl('svg', { width: size, height: size, viewBox: `0 0 ${size} ${size}`, 'aria-hidden': 'true', class: 'ring-ico' },
+  return svgEl('svg', { width: size, height: size, viewBox: `0 0 ${size} ${size}`, 'aria-hidden': 'true', class:
+    'ring-ico' },
     svgEl('circle', { class: 't', cx: size / 2, cy: size / 2, r }),
-    svgEl('circle', { class: 'f', cx: size / 2, cy: size / 2, r, pathLength: 100, 'stroke-dasharray': `${pct.toFixed(2)} 100` }));
+    svgEl('circle', { class: 'f', cx: size / 2, cy: size / 2, r, pathLength: 100, 'stroke-dasharray':
+      `${pct.toFixed(2)} 100` }));
 }
-
 export function tile({ icon, cls = '', shape = null, color = null }) {
   const t = h('span', { class: `tile ${cls}`.trim() }, icon);
   if (shape) t.style.setProperty('--me', `var(--shape-${shape})`);
@@ -311,14 +293,14 @@ export function tile({ icon, cls = '', shape = null, color = null }) {
 }
 
 // Searchable archive sub-view shared by Agents, Tasks, and Side threads.
-export function createArchiveView({ stateKey, backLabel, searchLabel = 'Search the archive', container, scrollEl, items, match, renderBody, onOpen, onChange }) {
+export function createArchiveView({ stateKey, backLabel, searchLabel = 'Search the archive', container, scrollEl, items,
+  match, renderBody, onOpen, onChange }) {
   let open = false, query = '', ui = null;
   const boxOf = () => (typeof container === 'function' ? container() : container);
   const scrollerOf = () => (typeof scrollEl === 'function' ? scrollEl() : scrollEl || boxOf());
   function ensureUI() {
     if (ui) return ui;
-    const back = h('button', { class: 'back sl', type: 'button', 'aria-label': backLabel }, svg(ICON.back, 22));
-    back.addEventListener('click', () => history.back());
+    const back = button('back sl', { 'aria-label': backLabel, onClick: () => history.back() }, svg(ICON.back, 22));
     const count = h('span', { class: 'count' });
     const head = h('div', { class: 'ahead' }, back, h('h2', null, 'Archived'), count);
     const input = h('input', { type: 'search', placeholder: 'Search', 'aria-label': searchLabel });
@@ -328,9 +310,7 @@ export function createArchiveView({ stateKey, backLabel, searchLabel = 'Search t
     return ui;
   }
   function render(box = boxOf()) {
-    const u = ensureUI();
-    const list = items();
-    const q = query.trim().toLowerCase();
+    const u = ensureUI(), list = items(), q = query.trim().toLowerCase();
     const hits = q ? list.filter((x) => match(x, q)) : list;
     u.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
     if (u.input.value !== query) u.input.value = query;
@@ -348,12 +328,9 @@ export function createArchiveView({ stateKey, backLabel, searchLabel = 'Search t
     onOpen?.();
   }
   function row(sub) {
-    const b = h('button', { class: 'archrow sl', type: 'button' },
+    return button('archrow sl', { onClick: openView },
       h('span', { class: 'tile done' }, svg(ICON.arch, 20)),
-      h('span', { class: 'txt' }, h('b', null, 'Archived'), h('span', null, sub)),
-      svg(ICON.chev, 20));
-    b.addEventListener('click', openView);
-    return b;
+      h('span', { class: 'txt' }, h('b', null, 'Archived'), h('span', null, sub)), svg(ICON.chev, 20));
   }
   return {
     isOpen: () => open, open: openView,

@@ -1,6 +1,7 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
 import { $, h, svg, ICON } from './dom.js';
-import { S, hooks, brand, whoName, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, postJSON, getJSON, view, finePointer, toLogin, wearShape, say, reduced, flash, autosizeField } from './core.js';
+import { S, hooks, brand, whoName, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post,
+  postJSON, getJSON, view, finePointer, toLogin, wearShape, say, reduced, flash, autosizeField } from './core.js';
 import { sheet, showSheet, closeSheet, snack, sheetMenu } from './ui.js';
 import { md, mdBlocks, mdInline } from './md.js';
 import { openWorker, openThread, openDraft } from './agents.js';
@@ -39,7 +40,8 @@ trajLog.addEventListener('scroll', () => {
 }, { passive: true });
 
 let missed = 0;
-const jump = h('button', { class: 'jump sl', type: 'button', hidden: true }, svg('M12 5v14M6 13l6 6 6-6', 20), h('span', null, 'Latest'), h('b'));
+const jump = h('button', { class: 'jump sl', type: 'button', hidden: true }, svg('M12 5v14M6 13l6 6 6-6', 20), h('span',
+  null, 'Latest'), h('b'));
 document.body.append(jump);
 function positionJump() {
   const c = document.getElementById('composer')?.getBoundingClientRect();
@@ -69,13 +71,16 @@ jump.addEventListener('click', () => {
   const sc = activeLog();
   const viewRect = sc.getBoundingClientRect();
   const behavior = reduced() ? 'auto' : 'smooth';
-  const open = [...(S.lane === 't' ? traj : thread).querySelectorAll('.wcard.approval:not(.settled), .wcard.asking')].pop();
-  if (open && open.getBoundingClientRect().bottom < viewRect.top) { open.scrollIntoView({ block: 'center', behavior }); return; }
+  const open = [...(S.lane === 't' ? traj : thread).querySelectorAll(
+    '.wcard.approval:not(.settled), .wcard.asking')].pop();
+  if (open && open.getBoundingClientRect().bottom < viewRect.top) { open.scrollIntoView({ block: 'center', behavior });
+    return; }
   sc.scrollTo({ top: sc.scrollHeight, behavior });
 });
 addEventListener('resize', () => { jumpState(); if (!jump.hidden) positionJump(); });
 new ResizeObserver(() => { if (pinned && S.tab === 'chat') log.scrollTop = log.scrollHeight; }).observe(thread);
-new ResizeObserver(() => { if (pinnedT && S.tab === 'trajectory') trajLog.scrollTop = trajLog.scrollHeight; }).observe(traj);
+new ResizeObserver(() => { if (pinnedT && S.tab === 'trajectory') trajLog.scrollTop = trajLog.scrollHeight; }).observe(
+  traj);
 
 // ---------- tool activity ----------
 const ICONS = {
@@ -94,14 +99,16 @@ function phrase(name, n) {
   if (/^(Agent|Task)$/.test(name)) return `started ${plural(n, 'a subagent', 'subagents')}`;
   if (/^(TodoWrite|TaskCreate|TaskUpdate|TaskList|TaskGet)$/.test(name)) return 'updated its steps';
   if (name === 'ToolSearch') return 'loaded tools';
-  if (name === 'AskUserQuestion' || name === 'mcp__seimei__ask') return n === 1 ? 'asked you a question' : `asked you ${n} questions`;
+  if (name === 'AskUserQuestion' || name === 'mcp__seimei__ask') return n === 1 ? 'asked you a question' :
+    `asked you ${n} questions`;
   if (name === 'mcp__seimei__workers') return 'checked the shikigami';
   if (name === 'mcp__seimei__peek') return n === 1 ? 'checked a shikigami' : `checked shikigami ${n} times`;
   if (name === 'mcp__seimei__session_peek') return n === 1 ? 'checked a session' : `checked sessions ${n} times`;
   if (name === 'mcp__seimei__screenshot') return n === 1 ? 'took a screenshot' : `took ${n} screenshots`;
   if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
   if (name === 'mcp__shikigami__message_peer') return n === 1 ? 'messaged a peer' : `sent ${n} peer messages`;
-  if (name === 'mcp__shikigami__broadcast_channel') return n === 1 ? 'broadcast to a channel' : `sent ${n} channel broadcasts`;
+  if (name === 'mcp__shikigami__broadcast_channel') return n === 1 ? 'broadcast to a channel' :
+    `sent ${n} channel broadcasts`;
   if (name === 'mcp__seimei__stop') return 'stopped a shikigami';
   if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
   if (name === 'mcp__seimei__show_image') return n === 1 ? 'showed you an image' : `showed you ${n} images`;
@@ -132,7 +139,8 @@ export function doing(name) {
 }
 export function elapsed(since) {
   const s = Math.max(0, Math.floor(Date.now() / 1000 - since));
-  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` :
+    `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
 }
 function iconFor(name) {
   if (name === 'Bash') return ICONS.Bash;
@@ -156,15 +164,18 @@ class Run {
     this.body = h('div', { class: compact ? 'run-drawer' : 'calls', hidden: true });
     this.list = compact ? h('div', { class: 'run-list' }) : this.body;
     if (compact) {
-      this.trajBtn = h('button', { class: 'run-traj sl', type: 'button', hidden: true, dataset: { lane: 't' } }, h('span', null, 'Open in Trajectory'), svg(ICON.chev, 16));
+      this.trajBtn = h('button', { class: 'run-traj sl', type: 'button', hidden: true, dataset: { lane: 't' } }, h(
+        'span', null, 'Open in Trajectory'), svg(ICON.chev, 16));
       this.body.append(this.list, this.trajBtn);
     } else this.chip = this.btn;
     this.node.append(this.btn, this.body);
     this.counts = new Map();
     this.rows = new Map();
     this.running = 0; this.failed = 0; this.first = null; this.thoughts = 0;
-    this.doneAgents = new Set(); this.failedAgents = new Set(); this.startedAgents = new Set(); this.otherAgents = new Set();
-    this.toolsTotal = 0; this.toolsRunning = 0; this.toolsFailed = 0; this.hops = 0; this.notes = []; this.trajReplies = 0; this.firstTrajId = null;
+    this.doneAgents = new Set(); this.failedAgents = new Set(); this.startedAgents = new Set(); this.otherAgents =
+      new Set();
+    this.toolsTotal = 0; this.toolsRunning = 0; this.toolsFailed = 0; this.hops = 0; this.notes = []; this.trajReplies =
+      0; this.firstTrajId = null;
     this.btn.addEventListener('click', () => {
       const open = this.body.hidden;
       this.body.hidden = !open;
@@ -183,7 +194,8 @@ class Run {
     if (this.compact) {
       this.toolsTotal++; this.toolsRunning++;
       const name = ev.name.startsWith('mcp__') ? ev.name.split('__').pop().replace(/_/g, ' ') : ev.name;
-      const row = h('div', { class: 'run-row run-tool' }, svg(iconFor(ev.name), 15), h('b', null, name), h('span', null, ev.summary || ''));
+      const row = h('div', { class: 'run-row run-tool' }, svg(iconFor(ev.name), 15), h('b', null, name), h('span', null,
+        ev.summary || ''));
       this.list.append(row);
       if (ev.tool_id) this.rows.set(ev.tool_id, { row, running: true });
       this.update();
@@ -191,13 +203,15 @@ class Run {
     }
     this.first ??= ev.name;
     this.counts.set(ev.name, (this.counts.get(ev.name) || 0) + 1);
-    const row = h('button', { class: 'call sl run', type: 'button' }, h('b', null, ev.name.startsWith('mcp__') ? ev.name.split('__').pop() : ev.name), h('span', null, ev.summary));
+    const row = h('button', { class: 'call sl run', type: 'button' }, h('b', null, ev.name.startsWith('mcp__') ?
+      ev.name.split('__').pop() : ev.name), h('span', null, ev.summary));
     const detail = h('div', { class: 'call-detail', hidden: true });
     let cmd = null;
     if (ev.command) { cmd = h('pre', { class: 'cmd-full' }, `$ ${ev.command}`); detail.append(cmd); }
     const out = h('pre', { class: 'out', hidden: true });
     detail.append(out);
-    row.addEventListener('click', () => { if (cmd || !out.hidden) { detail.hidden = !detail.hidden; row.classList.toggle('open', !detail.hidden); } });
+    row.addEventListener('click', () => { if (cmd || !out.hidden) { detail.hidden = !detail.hidden;
+      row.classList.toggle('open', !detail.hidden); } });
     this.list.append(row, detail);
     this.rows.set(ev.tool_id, { row, detail, cmd, out, name: ev.name });
     this.running++;
@@ -249,9 +263,11 @@ class Run {
     else if (ev.event === 'failed') this.failedAgents.add(key);
     else if (ev.event === 'summoned') this.startedAgents.add(key);
     else this.otherAgents.add(key);
-    const status = ev.event === 'done' ? 'finished' : ev.event === 'failed' ? 'failed' : ev.event === 'summoned' ? 'started' : (ENDED[ev.event] || ev.event);
+    const status = ev.event === 'done' ? 'finished' : ev.event === 'failed' ? 'failed' : ev.event === 'summoned' ?
+      'started' : (ENDED[ev.event] || ev.event);
     const detail = ev.event === 'summoned' ? model(ev) : oneSentence(firstLine(ev.text || ''));
-    this.list.append(h('button', { class: `run-row run-agent sl${ev.event === 'failed' ? ' err' : ''}`, type: 'button', dataset: ev.worker ? { worker: ev.worker } : {} },
+    this.list.append(h('button', { class: `run-row run-agent sl${ev.event === 'failed' ? ' err' : ''}`, type: 'button',
+      dataset: ev.worker ? { worker: ev.worker } : {} },
       h('b', null, ev.name || 'Agent'), h('span', null, detail ? `${status}: ${detail}` : status), svg(ICON.chev, 15)));
     this.update();
   }
@@ -260,7 +276,8 @@ class Run {
     const isChan = ev.type === 'channel_message' || !!ev.channel;
     const from = ev.from_name || ev.from_worker || 'agent';
     const to = isChan ? `#${ev.channel}` : (ev.to_name || ev.to_worker || 'agent');
-    this.list.append(h('div', { class: 'run-row' }, svg(isChan ? ICONS.Channel : ICONS.Peer, 15), h('b', null, `${from} -> ${to}`), h('span', null, firstLine(ev.text || ''))));
+    this.list.append(h('div', { class: 'run-row' }, svg(isChan ? ICONS.Channel : ICONS.Peer, 15), h('b', null,
+      `${from} -> ${to}`), h('span', null, firstLine(ev.text || ''))));
     this.update();
   }
   addNote(text, err = false) {
@@ -280,7 +297,8 @@ class Run {
     if (this.doneAgents.size) parts.push(`${plural(this.doneAgents.size, '1 agent', 'agents')} finished`);
     if (this.failedAgents.size) parts.push(`${plural(this.failedAgents.size, '1 agent', 'agents')} failed`);
     if (this.startedAgents.size) parts.push(`${plural(this.startedAgents.size, '1 agent', 'agents')} started`);
-    if (this.otherAgents.size && !this.doneAgents.size && !this.failedAgents.size) parts.push(`${plural(this.otherAgents.size, '1 agent', 'agents')} updated`);
+    if (this.otherAgents.size && !this.doneAgents.size && !this.failedAgents.size) parts.push(
+      `${plural(this.otherAgents.size, '1 agent', 'agents')} updated`);
     if (this.toolsTotal) parts.push(plural(this.toolsTotal, '1 tool', 'tools'));
     if (this.thoughts && !this.toolsTotal && !parts.length) parts.push(plural(this.thoughts, '1 thought', 'thoughts'));
     if (this.hops) parts.push(plural(this.hops, '1 handoff', 'handoffs'));
@@ -319,8 +337,10 @@ class Run {
     return true;
   }
   tick() { if (this.clock && this.since) this.clock.textContent = elapsed(this.since); }
-  unlive() { this.box?.remove(); this.box = null; this.live_ = null; this.node.classList.remove('running'); this.label(); }
-  finish() { if (this.live_) this.unlive(); if (!this.running) return; for (const r of this.rows.values()) r.row.classList.remove('run'); this.running = 0; this.label(); }
+  unlive() { this.box?.remove(); this.box = null; this.live_ = null; this.node.classList.remove('running'); this.label(
+    ); }
+  finish() { if (this.live_) this.unlive(); if (!this.running) return; for (const r of this.rows.values(
+    )) r.row.classList.remove('run'); this.running = 0; this.label(); }
   label() {
     if (this.compact) return this.update();
     const thoughtOnly = this.counts.size === 0;
@@ -328,7 +348,8 @@ class Run {
     let text;
     if (thoughtOnly) text = 'Thought';
     else {
-      const now = this.live_ ? this.liveName : [...this.rows.values()].reverse().find((r) => r.row.classList.contains('run'))?.name;
+      const now = this.live_ ? this.liveName : [...this.rows.values()].reverse().find((r) => r.row.classList.contains(
+        'run'))?.name;
       const counts = new Map(this.counts);
       if (now) counts.set(now, counts.get(now) - 1);
       const parts = [...counts].filter(([, n]) => n > 0).map(([name, n]) => phrase(name, n));
@@ -351,7 +372,8 @@ class Run {
 
 // ---------- cards ----------
 const ASK = ICON.ask, CHEV = ICON.chev;
-const model = (ev) => [ev.model && humanModel(ev.model), ev.effort && humanEffort(ev.effort)].filter(Boolean).join(', ');
+const model = (ev) => [ev.model && humanModel(ev.model), ev.effort && humanEffort(ev.effort)].filter(Boolean).join(
+  ', ');
 const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
 
 function richLive() {
@@ -376,7 +398,8 @@ function richLive() {
   if (liveHtml) { tpl.innerHTML = liveHtml; live.append(tpl.content); }
 }
 function evline(ev, cls, ...parts) {
-  return h('button', { class: `evline ${cls}sl`, type: 'button', dataset: { worker: ev.worker } }, h('span', null, ...parts), svg(CHEV, 20));
+  return h('button', { class: `evline ${cls}sl`, type: 'button', dataset: { worker: ev.worker } }, h('span', null,
+    ...parts), svg(CHEV, 20));
 }
 function threadLine(ev) {
   return h('button', { class: 'evline sl', type: 'button', dataset: { thread: ev.thread } },
@@ -386,7 +409,8 @@ function workerCard(ev) {
   const name = h('b', null, ev.name);
   if (ev.event === 'replied' || ev.event === 'settled') return null;
   if (ev.event === 'summoned') return evline(ev, '', name, h('small', null, model(ev)));
-  if (ev.event === 'failed') return evline(ev, 'failed ', name, ' failed', h('small', null, oneSentence(firstLine(ev.text))));
+  if (ev.event === 'failed') return evline(ev, 'failed ', name, ' failed', h('small', null, oneSentence(firstLine(
+    ev.text))));
   if (ev.event === 'done') {
     const report = h('div', { class: 'report', dataset: { worker: ev.worker } }, evline(ev, '', name, ' finished'));
     if (ev.text) {
@@ -396,10 +420,12 @@ function workerCard(ev) {
     }
     return report;
   }
-  if (ev.event !== 'asking') return h('div', { class: 'note' }, `${ev.name} ${ev.event === 'stopped' ? 'was stopped' : 'was interrupted by a restart'}`);
+  if (ev.event !== 'asking') return h('div', { class: 'note' },
+    `${ev.name} ${ev.event === 'stopped' ? 'was stopped' : 'was interrupted by a restart'}`);
   const badge = h('span', { class: 'badge' }, svg(ASK, 22));
   wearShape(badge, ev.name);
-  const done = h('button', { class: 'btn icon settle', type: 'button', title: 'Mark done', 'aria-label': 'Mark done', dataset: { settle: ev.worker } }, svg(ICON.check, 18));
+  const done = h('button', { class: 'btn icon settle', type: 'button', title: 'Mark done', 'aria-label': 'Mark done',
+    dataset: { settle: ev.worker } }, svg(ICON.check, 18));
   const card = h('div', { class: 'wcard asking', dataset: { worker: ev.worker } },
     h('div', { class: 'head' }, badge, h('div', { class: 'title' }, name), done));
   if (ev.text) {
@@ -451,10 +477,12 @@ function capSet(set, limit) { while (set.size > limit) set.delete(set.values().n
 
 const approvals = new Map(), outcomes = new Map();
 const LOCK = ICON.lock, PLAN = ICON.plan, PEN = ICON.pen, KEY = ICON.key;
-const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled (server restarted)', cancelled: 'Canceled' };
+const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled (server restarted)', cancelled:
+  'Canceled' };
 const SUB = { desktop: 'Desktop action', browser: 'Browser action' };
 function approvalSub(ev) {
-  if (ev.options) return ev.sub || (ev.action === 'edit' ? home((ev.detail || '').split('\n')[0]).split('/').pop() : '');
+  if (ev.options) return ev.sub || (ev.action === 'edit' ? home((ev.detail || '').split('\n')[0]).split('/').pop() :
+    '');
   if (ev.action === 'edit') return home((ev.detail || '').split('\n')[0]);
   if (ev.action !== 'command') return SUB[ev.action] || '';
   const words = new Set((ev.detail || '').split(/[\s'"=]+/));
@@ -474,7 +502,8 @@ function diffBody(detail) {
 function choice(o) {
   const b = h('button', { class: 'choice sl', type: 'button' });
   if (o.kind === 'rule' && o.rule) {
-    b.append(o.label.startsWith('Always') ? 'Always allow ' : 'Allow ', h('code', null, o.rule), ' ', h('small', null, o.where || ''));
+    b.append(o.label.startsWith('Always') ? 'Always allow ' : 'Allow ', h('code', null, o.rule), ' ', h('small', null,
+      o.where || ''));
     if (o.broad) b.append(' ', h('small', { class: 'warn' }, 'Allows arbitrary commands'));
   } else if (o.kind === 'choice') {
     b.append(h('b', null, o.label));
@@ -487,7 +516,8 @@ function choice(o) {
 function secretCard(ev) {
   const s = ev.secret || {};
   const card = h('div', { class: 'wcard approval secret', dataset: { name: s.name || '' } });
-  const title = h('div', { class: 'title' }, h('b', null, `${whoName(ev.who)} requested a secret`), h('span', { class: 'sub' }, s.name ? `saved as ${s.name}` : ''));
+  const title = h('div', { class: 'title' }, h('b', null, `${whoName(ev.who)} requested a secret`), h('span', { class:
+    'sub' }, s.name ? `saved as ${s.name}` : ''));
   const head = h('div', { class: 'head' }, h('span', { class: 'badge' }, svg(KEY, 18)), title);
   const body = h('div', { class: 'body task' });
   if (s.label) body.append(h('b', null, s.label));
@@ -503,7 +533,8 @@ function secretCard(ev) {
   if (s.replaces) box.append(h('p', { class: 'warn' }, `Replaces existing secret ${s.name}.`));
   box.append(field, h('small', null, 'Stored in a private file on the server and never posted to chat.'), err);
   const refuse = h('button', { class: 'btn tonal sl morph', type: 'button' }, 'Refuse');
-  const give = h('button', { class: 'btn filled sl morph', type: 'button', disabled: true }, svg(ICON.check, 20), 'Give');
+  const give = h('button', { class: 'btn filled sl morph', type: 'button', disabled: true }, svg(ICON.check, 20),
+    'Give');
   const foot = h('div', { class: 'foot' }, h('span', { class: 'left' }), refuse, give);
   card.append(head, body, box, foot);
   const buttons = [refuse, give];
@@ -518,7 +549,8 @@ function secretCard(ev) {
     if (inFlight) return;
     busy(true);
     try {
-      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body:
+        JSON.stringify(payload) });
       if (r.status === 401) return toLogin();
       if (r.ok || r.status === 409) { field.value = ''; return; }
       const said = await r.json().catch(() => ({}));
@@ -527,7 +559,8 @@ function secretCard(ev) {
     } catch { snack(`Couldn't ${what}`); }
     busy(false);
   };
-  give.addEventListener('click', () => field.value.trim() && send(`api/approvals/${ev.aid}/secret`, { value: field.value }, 'send it'));
+  give.addEventListener('click', () => field.value.trim() && send(`api/approvals/${ev.aid}/secret`, { value:
+    field.value }, 'send it'));
   refuse.addEventListener('click', () => send(`api/approvals/${ev.aid}`, { decision: 'deny' }, 'send your answer'));
   field.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !s.multiline && !e.isComposing) { e.preventDefault(); give.click(); }
@@ -542,11 +575,13 @@ function approvalCard(ev) {
   if (ev.action === 'secret') return secretCard(ev);
   const perm = Array.isArray(ev.options);
   const question = ev.action === 'question';
-  const card = h('div', { class: `wcard approval${perm ? ' perm' : ''}${ev.action === 'plan' ? ' plan' : ''}${question ? ' question' : ''}` });
+  const card = h('div', { class:
+    `wcard approval${perm ? ' perm' : ''}${ev.action === 'plan' ? ' plan' : ''}${question ? ' question' : ''}` });
   const badge = h('span', { class: 'badge' }, svg(ev.action === 'plan' ? PLAN : question ? ASK : LOCK, 18));
   const actor = whoName(ev.who);
   const who = ev.subagent ? `${actor}'s subagent` : actor;
-  const title = h('div', { class: 'title' }, h('b', null, question ? `${who} asked a question` : `${who} wants to ${ev.target}`));
+  const title = h('div', { class: 'title' }, h('b', null, question ? `${who} asked a question` :
+    `${who} wants to ${ev.target}`));
   const sub = approvalSub(ev);
   if (sub) title.append(h('span', { class: 'sub' }, sub));
   card.append(h('div', { class: 'head' }, badge, title));
@@ -563,7 +598,8 @@ function approvalCard(ev) {
     buttons.forEach((b) => { b.disabled = true; b.classList.toggle('held', b !== btn); });
     const slow = setTimeout(() => { if (!btn) return; btn.classList.add('busy'); btn.append(loader('bare')); }, 200);
     try {
-      await post(`api/approvals/${ev.aid}`, { decision, ...(perm ? { option } : {}), ...(noteText ? { note: noteText } : {}) });
+      await post(`api/approvals/${ev.aid}`, { decision, ...(perm ? { option } : {}), ...(noteText ? { note: noteText } :
+        {}) });
     } catch (e) {
       if (e.message === '409' || outcomes.has(ev.aid)) return;
       buttons.forEach((b) => { b.disabled = false; b.classList.remove('held'); });
@@ -592,16 +628,20 @@ function approvalCard(ev) {
   ok.addEventListener('click', () => answer('approve', 'once', '', ok));
   buttons.push(deny, ok);
   if (perm) {
-    const pen = h('button', { class: 'btn icon sl morph', type: 'button', title: question ? 'Write an answer' : 'Add a note', 'aria-label': question ? 'Write an answer' : 'Add a note' }, svg(PEN, 18));
+    const pen = h('button', { class: 'btn icon sl morph', type: 'button', title: question ? 'Write an answer' :
+      'Add a note', 'aria-label': question ? 'Write an answer' : 'Add a note' }, svg(PEN, 18));
     buttons.push(pen);
     pen.addEventListener('click', () => {
-      const field = h('textarea', { class: 'note', rows: 2, placeholder: question ? `Answer ${actor}` : `Note for ${actor}` });
+      const field = h('textarea', { class: 'note', rows: 2, placeholder: question ? `Answer ${actor}` :
+        `Note for ${actor}` });
       const cancel = h('button', { class: 'btn text sl', type: 'button' }, 'Cancel');
-      const send = h('button', { class: 'btn filled sl', type: 'button' }, question ? 'Answer' : ev.action === 'plan' ? 'Keep planning' : 'Deny with note');
+      const send = h('button', { class: 'btn filled sl', type: 'button' }, question ? 'Answer' : ev.action === 'plan' ?
+        'Keep planning' : 'Deny with note');
       const noteFoot = h('div', { class: 'foot' }, h('span', { class: 'left' }), cancel, send);
       buttons.push(cancel, send);
       cancel.addEventListener('click', () => { field.remove(); noteFoot.remove(); foot.hidden = false; });
-      send.addEventListener('click', () => (question ? answer('approve', 'other', field.value.trim(), send) : answer('deny', 'deny', field.value.trim(), send)));
+      send.addEventListener('click', () => (question ? answer('approve', 'other', field.value.trim(), send) : answer(
+        'deny', 'deny', field.value.trim(), send)));
       foot.hidden = true;
       card.append(field, noteFoot);
       field.focus();
@@ -628,7 +668,8 @@ function settle(done) {
   const outcome = done.outcome;
   card.classList.add('settled', outcome);
   card.querySelectorAll('.secret-value').forEach((f) => { f.value = ''; });
-  card.querySelectorAll('.foot, .choices, textarea.note, .secret-box').forEach((n) => n !== card.querySelector('.foot') && n.remove());
+  card.querySelectorAll('.foot, .choices, textarea.note, .secret-box').forEach((n) => n !== card.querySelector(
+    '.foot') && n.remove());
   const foot = card.querySelector('.foot');
   foot.hidden = false;
   const had = card.contains(document.activeElement);
@@ -637,14 +678,17 @@ function settle(done) {
   if (outcome === 'expired') text = card.expires ? 'Timed out (denied)' : 'No answer (denied)';
   if (outcome === 'approved' && card.classList.contains('plan')) text = 'Approved';
   if (outcome === 'approved' && done.chosen === 'Allow') text = 'Allowed once';
-  else if (outcome === 'approved' && done.chosen) text = done.chosen.replace(/^Always allow/, 'Always allowed').replace(/^Allow /, 'Allowed ');
+  else if (outcome === 'approved' && done.chosen) text = done.chosen.replace(/^Always allow/, 'Always allowed').replace(
+    /^Allow /, 'Allowed ');
   if (outcome === 'denied' && done.by === 'chat') text = 'Denied (replied in chat)';
   else if (outcome === 'denied' && done.note) text = `Denied: “${done.note}”`;
   if (card.classList.contains('question')) {
-    text = { approved: `Answered: ${done.chosen || `“${done.note || ''}”`}`, expired: 'Timed out', denied: done.by === 'chat' ? 'Answered in chat' : 'Skipped' }[outcome] || text;
+    text = { approved: `Answered: ${done.chosen || `“${done.note || ''}”`}`, expired: 'Timed out', denied:
+      done.by === 'chat' ? 'Answered in chat' : 'Skipped' }[outcome] || text;
     card.querySelector('.head')?.remove();
   }
-  if (card.classList.contains('secret')) text = { approved: `Saved as ${card.dataset.name}`, denied: 'Refused', expired: 'Timed out (not given)' }[outcome] || text;
+  if (card.classList.contains('secret')) text = { approved: `Saved as ${card.dataset.name}`, denied: 'Refused', expired:
+    'Timed out (not given)' }[outcome] || text;
   const left = foot.querySelector('.left');
   left.textContent = text;
   left.tabIndex = -1;
@@ -658,31 +702,37 @@ function pic(name, size) {
   if (size?.[0] && size?.[1]) img.style.aspectRatio = `${size[0]} / ${size[1]}`;
   return img;
 }
-const FILE_ICON = { archive: ICON.archive, audio: ICON.audio, video: ICON.video, image: ICON.image, code: ICON.code, doc: ICON.doc };
+const FILE_ICON = { archive: ICON.archive, audio: ICON.audio, video: ICON.video, image: ICON.image, code: ICON.code,
+  doc: ICON.doc };
 const fileIcon = (kind) => FILE_ICON[kind] || FILE_ICON.doc;
 const size = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
-const KIND_LABEL = { pdf: 'PDF', archive: 'Zip', audio: 'Audio', video: 'Video', image: 'Image', code: 'Code', text: 'Text', file: 'File' };
+const KIND_LABEL = { pdf: 'PDF', archive: 'Zip', audio: 'Audio', video: 'Video', image: 'Image', code: 'Code', text:
+  'Text', file: 'File' };
 const KEEP = 30 * 86400;
 export function fileChip(f, t, from = null) {
   const expired = t && Date.now() / 1000 - t > KEEP;
-  const a = h(expired ? 'div' : 'a', { class: `fchip${expired ? ' expired' : ' sl'}`, ...(expired ? {} : { href: `api/uploads/${f.id}`, download: f.name }) });
+  const a = h(expired ? 'div' : 'a', { class: `fchip${expired ? ' expired' : ' sl'}`, ...(expired ? {} : { href:
+    `api/uploads/${f.id}`, download: f.name }) });
   const what = from ? `${from}, ${size(f.size)}` : `${size(f.size)} ${KIND_LABEL[f.kind] || 'File'}`;
   chipBody(a, f.kind, f.name, expired ? `${what} (Expired)` : what, !expired);
   return a;
 }
 function chipBody(a, kind, name, what, arrow) {
-  a.append(h('span', { class: 'ic' }, svg(fileIcon(kind), 20)), h('span', { class: 'txt' }, h('b', null, name), h('small', null, what)));
+  a.append(h('span', { class: 'ic' }, svg(fileIcon(kind), 20)), h('span', { class: 'txt' }, h('b', null, name), h(
+    'small', null, what)));
   if (arrow) a.append(svg(ICON.download, 18));
 }
 function localChip(f) {
-  const a = h(f.path ? 'a' : 'div', { class: `fchip${f.path ? ' sl file-link' : ' expired'}`, ...(f.path ? { href: '#file', dataset: { filePath: f.path }, title: f.path } : {}) });
+  const a = h(f.path ? 'a' : 'div', { class: `fchip${f.path ? ' sl file-link' : ' expired'}`, ...(f.path ? { href:
+    '#file', dataset: { filePath: f.path }, title: f.path } : {}) });
   const label = KIND_LABEL[f.kind] || 'File';
   const what = f.denied ? 'Denied path' : f.size != null ? `${size(f.size)} ${label}` : `${label} (Missing)`;
   chipBody(a, f.kind, f.name || 'file', what, !!f.path);
   return a;
 }
 function localPic(f) {
-  return h('img', { class: 'local-pic', src: `api/local?raw=1&w=thumb&path=${encodeURIComponent(f.path)}`, dataset: { localPath: f.path }, loading: 'lazy', alt: f.name || '' });
+  return h('img', { class: 'local-pic', src: `api/local?raw=1&w=thumb&path=${encodeURIComponent(f.path)}`, dataset: {
+    localPath: f.path }, loading: 'lazy', alt: f.name || '' });
 }
 function sharer(ev, what) {
   if (!ev.from) return [];
@@ -690,7 +740,8 @@ function sharer(ev, what) {
   return [h('small', { class: 'from' }, `${ev.from} ${what}`)];
 }
 function sentFile(ev) {
-  const fig = h('figure', { class: 'shown file' }, ...sharer(ev, 'sent you a file'), fileChip({ ...ev, id: ev.file }, ev.t));
+  const fig = h('figure', { class: 'shown file' }, ...sharer(ev, 'sent you a file'), fileChip({ ...ev, id: ev.file },
+    ev.t));
   if (ev.caption) fig.append(h('figcaption', null, ev.caption));
   return fig;
 }
@@ -704,7 +755,8 @@ function message(ev) {
       h('b', null, ev.from_name || ev.from_worker),
       ev.peer_cap > 0 && ev.peer_hop > 0 ? h('span', { class: 'peer-hop' }, `Hop ${ev.peer_hop}/${ev.peer_cap}`) : null,
       svg(ICON.chev, 14));
-    return h('div', { class: 'msg peer', dataset: { t: ev.t } }, head, h('div', { class: 'peer-body', html: md(String(ev.text || '').replace(PEER_PREFIX, '')) }));
+    return h('div', { class: 'msg peer', dataset: { t: ev.t } }, head, h('div', { class: 'peer-body', html: md(String(
+      ev.text || '').replace(PEER_PREFIX, '')) }));
   }
   const node = h('div', { class: `msg ${ev.type}`, dataset: { t: ev.t } });
   if (ev.type === 'assistant') node.innerHTML = md(ev.text);
@@ -740,7 +792,8 @@ function shown(ev) {
 function limitText(ev) {
   const name = { five_hour: '5-hour', seven_day: 'Weekly' }[ev.window] || ev.window;
   const used = typeof ev.utilization === 'number' ? `${fmtPct(ev.utilization)} used, ` : '';
-  const what = ev.status === 'rejected' ? 'limit reached' : ev.status === 'allowed' ? 'limit cleared' : `${used}ahead of pace`;
+  const what = ev.status === 'rejected' ? 'limit reached' : ev.status === 'allowed' ? 'limit cleared' :
+    `${used}ahead of pace`;
   return `${name} ${what}${ev.resets_at && ev.status !== 'allowed' ? `. Resets ${resets(ev.resets_at)}` : ''}`;
 }
 function resets(t) {
@@ -766,12 +819,14 @@ function hopCard(ev) {
   const hop = ev.hop ?? ev.peer_hop ?? 0, cap = ev.cap ?? ev.peer_cap ?? 0;
   const rawText = ev.type === 'user' ? stripPeerHeader(ev.text) : (ev.text || '');
   const body = h('div', { class: 'hop-body', hidden: true });
-  if (isChan && Array.isArray(ev.recipients) && ev.recipients.length) body.append(h('div', { class: 'hop-sub' }, `To: ${ev.recipients.join(', ')}`));
+  if (isChan && Array.isArray(ev.recipients) && ev.recipients.length) body.append(h('div', { class: 'hop-sub' },
+    `To: ${ev.recipients.join(', ')}`));
   else if (!isChan && ev.channel) body.append(h('div', { class: 'hop-sub' }, `via #${ev.channel}`));
   body.append(h('div', { class: 'hop-text', html: md(rawText) }));
   const chip = h('button', { class: 'hop-chip sl', type: 'button', 'aria-expanded': 'false' },
     h('span', { class: 'hop-ico' }, svg(isChan ? ICONS.Channel : ICONS.Peer, 15)),
-    h('span', { class: 'hop-route' }, h('b', null, from), h('span', { class: 'hop-arrow' }, '→'), h('b', { class: 'hop-dst' }, to)),
+    h('span', { class: 'hop-route' }, h('b', null, from), h('span', { class: 'hop-arrow' }, '→'), h('b', { class:
+      'hop-dst' }, to)),
     ev.rotated ? h('span', { class: 'hop-tag' }, 'rotated') : null,
     hop > 0 && cap > 0 ? h('span', { class: 'hop-meta' }, `${hop}/${cap}`) : null,
     svg(ICON.down, 16, 'chev'));
@@ -803,7 +858,8 @@ function replyable(node, ev, text) {
   capMap(quotable, 600);
   node.classList.add('replyable');
   node.dataset.rid = ev.id;
-  node.append(h('button', { class: 'rbtn sl', type: 'button', title: 'Reply', 'aria-label': 'Reply', dataset: { reply: ev.id } }, svg(REPLY, 16)));
+  node.append(h('button', { class: 'rbtn sl', type: 'button', title: 'Reply', 'aria-label': 'Reply', dataset: { reply:
+    ev.id } }, svg(REPLY, 16)));
 }
 const firstLine = (t) => ((t || '').split('\n').find((x) => x.trim()) || '').replace(/^[#>*\-\s]+/, '').trim();
 function anchor(text, id, lane) {
@@ -970,7 +1026,8 @@ export class Renderer {
   offer(ev) {
     const at = this.target.querySelector(`[data-id="${ev.re}"]`);
     if (!at || at.nextElementSibling?.dataset.ask) return;
-    const b = h('button', { class: 'btn tonal sl offerbtn', type: 'button', dataset: { ask: ev.re } }, svg(THR, 20), h('span', null, 'Ask on the side'));
+    const b = h('button', { class: 'btn tonal sl offerbtn', type: 'button', dataset: { ask: ev.re } }, svg(THR, 20), h(
+      'span', null, 'Ask on the side'));
     at.after(b);
   }
   add(ev) {
@@ -982,7 +1039,8 @@ export class Renderer {
     this.cur = ev.id;
     const compactChat = this.global && this.lane === 'c';
     const hoist = ev.type === 'assistant' && !ev.re_pin && ev.re ? this.hoistTarget(ev.re) : null;
-    if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask')) return;
+    if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' ||
+      ev.name === 'mcp__seimei__ask')) return;
     if (compactChat) {
       if (ev.type === 'tool') {
         const p = this.ensureRunPill(ev);
@@ -1010,7 +1068,8 @@ export class Renderer {
           open.classList.replace('asking', 'asked');
           open.querySelector('.foot')?.remove();
           open.querySelector('.settle')?.remove();
-          const word = ev.event === 'settled' && ev.by === 'user' ? 'Done' : ['replied', 'done', 'settled'].includes(ev.event) ? 'Answered' : 'Closed';
+          const word = ev.event === 'settled' && ev.by === 'user' ? 'Done' : ['replied', 'done', 'settled'].includes(
+            ev.event) ? 'Answered' : 'Closed';
           open.querySelector('.title').append(h('span', { class: 'meta' }, word));
           this.asks.delete(ev.worker);
         }
@@ -1056,7 +1115,8 @@ export class Renderer {
       }
       const node = this.put(message(ev), hoist ? hoist.start : this.before);
       userStart ??= node;
-      if (ev.type === 'assistant' && ev.id != null) { this.byId.set(String(ev.id), { type: 'assistant', node }); capMap(this.byId, 512); }
+      if (ev.type === 'assistant' && ev.id != null) { this.byId.set(String(ev.id), { type: 'assistant', node }); capMap(
+        this.byId, 512); }
       if (ev.type === 'user' && ev.voice) { this.spoken.add(ev.id); capSet(this.spoken, 512); }
       if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
       if (ev.type === 'user') {
@@ -1072,7 +1132,8 @@ export class Renderer {
           node.prepend(anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         }
         hoist.prevBetween = false;
-      } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && ((this.global && said.has(ev.re)) || ev.re_text)) {
+      } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && ((this.global && said.has(ev.re)) ||
+        ev.re_text)) {
         if (ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
         node.prepend(anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         this.between = false;
@@ -1092,7 +1153,8 @@ export class Renderer {
         open.classList.replace('asking', 'asked');
         open.querySelector('.foot')?.remove();
         open.querySelector('.settle')?.remove();
-        const word = ev.event === 'settled' && ev.by === 'user' ? 'Done' : ['replied', 'done', 'settled'].includes(ev.event) ? 'Answered' : 'Closed';
+        const word = ev.event === 'settled' && ev.by === 'user' ? 'Done' : ['replied', 'done', 'settled'].includes(
+          ev.event) ? 'Answered' : 'Closed';
         open.querySelector('.title').append(h('span', { class: 'meta' }, word));
         this.asks.delete(ev.worker);
       }
@@ -1109,10 +1171,12 @@ export class Renderer {
     else if (ev.type === 'file') this.put(sentFile(ev));
     else if (ev.type === 'artifact') this.put(shownArtifact(ev));
     else if (ev.type === 'approval') {
-      const label = ev.action === 'question' ? `${whoName(ev.who)} asked a question` : ev.action === 'secret' ? `${whoName(ev.who)} requested a secret` : `${whoName(ev.who)} wants to ${ev.target}`;
+      const label = ev.action === 'question' ? `${whoName(ev.who)} asked a question` : ev.action === 'secret' ?
+        `${whoName(ev.who)} requested a secret` : `${whoName(ev.who)} wants to ${ev.target}`;
       replyable(this.put(approvalCard(ev)), ev, label);
       this.card = { aid: ev.aid, done: outcomes.get(ev.aid)?.t ?? null };
-    } else if (ev.type === 'rate_limit') this.put(h('div', { class: `note ${ev.status === 'rejected' ? 'error' : 'warn'}` }, limitText(ev)));
+    } else if (ev.type === 'rate_limit') this.put(h('div', { class:
+      `note ${ev.status === 'rejected' ? 'error' : 'warn'}` }, limitText(ev)));
   }
 }
 
@@ -1151,8 +1215,10 @@ function syncWorking() {
   if (!hide && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
 }
 export function render() {
-  const s = !S.online ? (S.awaySince ? 'away' : 'connecting') : !S.session.connected ? 'starting' : waitingApprovals().length ? 'waiting' : S.session.busy ? 'working' : 'idle';
-  const text = { away: '', connecting: 'Connecting…', starting: 'Session starting…', waiting: '', working: 'Working', idle: '' }[s];
+  const s = !S.online ? (S.awaySince ? 'away' : 'connecting') : !S.session.connected ? 'starting' : waitingApprovals(
+    ).length ? 'waiting' : S.session.busy ? 'working' : 'idle';
+  const text = { away: '', connecting: 'Connecting…', starting: 'Session starting…', waiting: '', working: 'Working',
+    idle: '' }[s];
   S.status = { s, text };
   document.body.classList.toggle('offline', !S.online && !!S.awaySince);
   const away = !!(S.awaySince && Date.now() - S.awaySince > 4000 && !S.online);
@@ -1179,7 +1245,8 @@ function scheduleLive() {
   if (document.hidden || frame || liveTimer) return;
   const wait = Math.max(0, STREAM_FLUSH_MS - (performance.now() - liveLastFlush));
   if (wait <= 4) frame = requestAnimationFrame(flushLive);
-  else liveTimer = setTimeout(() => { liveTimer = 0; if (!document.hidden && liveDirty && !frame) frame = requestAnimationFrame(flushLive); }, wait);
+  else liveTimer = setTimeout(() => { liveTimer = 0; if (!document.hidden && liveDirty && !frame) frame =
+    requestAnimationFrame(flushLive); }, wait);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && live && liveDirty) scheduleLive(); });
 export function clearLive() {
@@ -1198,7 +1265,8 @@ export function onDelta(text, lane, re = null) {
     liveRe = typeof re === 'number' && re > 0 ? re : null;
     if (lane === 't') traj.append(live);
     else {
-      const before = liveRe ? (main.hoistTarget(liveRe)?.start || (pending.size && main.lastUser === liveRe ? thread.querySelector(':scope > .msg.user.pending') : null)) : null;
+      const before = liveRe ? (main.hoistTarget(liveRe)?.start || (pending.size && main.lastUser === liveRe ?
+        thread.querySelector(':scope > .msg.user.pending') : null)) : null;
       thread.insertBefore(live, before);
     }
     syncWorking();
@@ -1223,7 +1291,8 @@ function trimLane(box, maxDom = MAX_DOM, trimTo = TRIM_TO) {
     const next = cur.nextElementSibling;
     const id = Number(cur.dataset.id);
     if (id >= cutId) break;
-    const keep = cur.classList.contains('older') || cur.classList.contains('empty') || cur.classList.contains('traj-empty') || cur.classList.contains('live')
+    const keep = cur.classList.contains('older') || cur.classList.contains('empty') || cur.classList.contains(
+      'traj-empty') || cur.classList.contains('live')
       || cur.classList.contains('asking') || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
     if (!keep) { unobserveClips(cur); cur.remove(); removed = true; }
     cur = next;
@@ -1253,19 +1322,23 @@ export function addEvent(ev, replaying = false) {
   if (ev.id && firstId === null) { firstId = ev.id; older.hidden = olderT.hidden = firstId <= 1; }
   if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) removePending(ev.cid);
   if (ev.type === 'assistant' && !ev.command) clearLive();
-  const firstPending = ev.type === 'assistant' && !ev.re_pin && ev.re && !inTraj(ev) && pending.size > 0 && main.lastUser === ev.re
+  const firstPending = ev.type === 'assistant' && !ev.re_pin && ev.re && !inTraj(ev) && pending.size > 0 &&
+    main.lastUser === ev.re
     ? thread.querySelector(':scope > .msg.user.pending') : null;
   if (firstPending) main.before = firstPending;
   try { route(ev); } finally { if (firstPending) main.before = null; }
-  const liveHoisted = live && live.parentNode === thread && liveRe && (main.hoistTarget(liveRe) || (pending.size > 0 && main.lastUser === liveRe));
+  const liveHoisted = live && live.parentNode === thread && liveRe && (main.hoistTarget(liveRe) || (pending.size > 0 &&
+    main.lastUser === liveRe));
   if (live && !liveHoisted) live.parentNode.append(live);
   hello();
   if (stick) {
     if (!replaying) trimLiveDom(false);
     toBottom();
   } else {
-    if (!replaying && (thread.childElementCount > HARD_MAX_DOM || traj.childElementCount > HARD_MAX_DOM)) trimLiveDom(true);
-    if (!replaying && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
+    if (!replaying && (thread.childElementCount > HARD_MAX_DOM || traj.childElementCount > HARD_MAX_DOM)) trimLiveDom(
+      true);
+    if (!replaying && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(
+      ev.event) && inTraj(ev) === (S.lane === 't')) {
       missed++;
       jumpState();
     }
@@ -1283,7 +1356,8 @@ function spoken(ev) {
 }
 function hello() {
   const empty = (t) => {
-    for (let c = t.firstElementChild; c; c = c.nextElementSibling) if (!c.matches('.older, .note.day, .traj-empty, [hidden]')) return false;
+    for (let c = t.firstElementChild; c; c = c.nextElementSibling) if (!c.matches(
+      '.older, .note.day, .traj-empty, [hidden]')) return false;
     return true;
   };
   const isEmpty = empty(thread);
@@ -1324,7 +1398,8 @@ export function resetChat() {
     let cur = box.firstElementChild;
     while (cur) {
       const next = cur.nextElementSibling;
-      const keep = cur === older || cur === olderT || cur.classList.contains('traj-empty') || cur.classList.contains('pending');
+      const keep = cur === older || cur === olderT || cur.classList.contains('traj-empty') || cur.classList.contains(
+        'pending');
       if (!keep) { unobserveClips(cur); cur.remove(); }
       cur = next;
     }
@@ -1368,7 +1443,8 @@ async function loadOlder(limit = 200) {
     try { r.events.forEach((ev) => route(ev, page, pageT)); } finally { batching = false; }
     thread.insertBefore(frag, anchor);
     traj.insertBefore(fragT, anchorT);
-    for (const a of [anchor, anchorT]) if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
+    for (const a of [anchor, anchorT]) if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(
+      -1).t)) a.remove();
     firstId = r.events[0].id;
     older.hidden = olderT.hidden = firstId <= 1;
     log.scrollTop += log.scrollHeight - height;
@@ -1445,7 +1521,8 @@ let outboxRestored = false, flushingOutbox = false;
 function saveOutbox() {
   try {
     const items = [];
-    for (const item of outbox.values()) if ((item.queued || item.failed) && !item.sending.length) items.push({ cid: item.cid, text: item.text, reply: item.reply });
+    for (const item of outbox.values()) if ((item.queued || item.failed) && !item.sending.length) items.push({ cid:
+      item.cid, text: item.text, reply: item.reply });
     if (items.length) localStorage.setItem(OUTBOX_KEY, JSON.stringify(items)); else localStorage.removeItem(OUTBOX_KEY);
   } catch {}
 }
@@ -1462,7 +1539,8 @@ function pendingBubble(cid, text, sending, reply) {
   const node = h('div', { class: 'msg user pending', dataset: { cid } });
   if (reply) node.append(anchor(reply.text, reply.id, reply.lane || 't'));
   const imgs = sending.filter((a) => a.kind === 'image');
-  if (imgs.length) node.append(h('div', { class: `pics n${Math.min(imgs.length, 3)}${text ? '' : ' only'}` }, ...imgs.map((a) => h('img', { class: 'pic', src: a.url }))));
+  if (imgs.length) node.append(h('div', { class: `pics n${Math.min(imgs.length, 3)}${text ? '' : ' only'}` },
+    ...imgs.map((a) => h('img', { class: 'pic', src: a.url }))));
   const docs = sending.filter((a) => a.kind === 'file');
   if (docs.length) node.append(h('div', { class: 'files' }, ...docs.map((a) => h('div', { class: 'fchip' }, a.name))));
   if (text) node.append(document.createTextNode(text));
@@ -1486,7 +1564,8 @@ function attachPendingActions(item, label, showRetry) {
   edit.addEventListener('click', () => {
     const { cid, text, reply } = item;
     removePending(cid);
-    if (text) { input.value = input.value ? `${text}\n${input.value}` : text; autosize(); updateComposer(); saveDraft(true); }
+    if (text) { input.value = input.value ? `${text}\n${input.value}` : text; autosize(); updateComposer(); saveDraft(
+      true); }
     if (reply) replyIn(reply.id); else input.focus();
     hello();
   });
@@ -1518,7 +1597,8 @@ function restoreOutbox(events = []) {
   try { saved = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch { saved = []; }
   if (!Array.isArray(saved) || !saved.length) return;
   const echoed = new Set(events.filter((e) => e.type === 'user' && e.cid).map((e) => e.cid));
-  for (const s of saved) if (s?.cid && s?.text && !echoed.has(s.cid)) queueOffline(s.text, s.reply || null, s.cid, false);
+  for (const s of saved) if (s?.cid && s?.text && !echoed.has(s.cid)) queueOffline(s.text, s.reply || null, s.cid,
+    false);
   saveOutbox();
 }
 async function flushPending() {
@@ -1551,7 +1631,8 @@ async function deliver(text, sending, reply = null, retryCid = null) {
   try {
     await Promise.all(sending.map((a) => a.upload).filter(Boolean));
     if (sending.some((a) => a.kind === 'file' && !a.id)) throw new Error('upload');
-    await post('api/send', { text, cid, reply: reply?.id, images: sending.filter((a) => a.kind === 'image').map((a) => ({ data: a.data })), files: sending.filter((a) => a.kind === 'file').map((a) => a.id) });
+    await post('api/send', { text, cid, reply: reply?.id, images: sending.filter((a) => a.kind === 'image').map((a) => (
+      { data: a.data })), files: sending.filter((a) => a.kind === 'file').map((a) => a.id) });
     item.inflight = false;
   } catch {
     item.inflight = false;
@@ -1582,8 +1663,10 @@ function renderSlashMenu() {
   if (!slashItems.length) return closeSlashMenu();
   slashMenu.replaceChildren();
   slashItems.forEach((cmd, idx) => {
-    const row = h('button', { class: `slash-item sl${idx === slashActive ? ' on' : ''}`, type: 'button', role: 'option', 'aria-selected': idx === slashActive ? 'true' : 'false' },
-      h('span', { class: 'slash-head' }, h('span', { class: 'slash-name' }, `/${cmd.name}`), cmd.args ? h('span', { class: 'slash-args' }, cmd.args) : null),
+    const row = h('button', { class: `slash-item sl${idx === slashActive ? ' on' : ''}`, type: 'button', role: 'option',
+      'aria-selected': idx === slashActive ? 'true' : 'false' },
+      h('span', { class: 'slash-head' }, h('span', { class: 'slash-name' }, `/${cmd.name}`), cmd.args ? h('span', {
+        class: 'slash-args' }, cmd.args) : null),
       cmd.summary ? h('span', { class: 'slash-summary' }, cmd.summary) : null);
     row.addEventListener('mousedown', (e) => e.preventDefault());
     row.addEventListener('mouseenter', () => {
@@ -1631,9 +1714,12 @@ input.addEventListener('input', () => { autosize(); updateComposer(); saveDraft(
 input.addEventListener('blur', () => { closeSlashMenu(); });
 input.addEventListener('keydown', (e) => {
   if (slashMenu && !slashMenu.hidden && slashItems.length && !e.isComposing) {
-    if (e.key === 'ArrowDown') { e.preventDefault(); slashActive = (slashActive + 1) % slashItems.length; renderSlashMenu(); return; }
-    if (e.key === 'ArrowUp') { e.preventDefault(); slashActive = (slashActive - 1 + slashItems.length) % slashItems.length; renderSlashMenu(); return; }
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); slashDismissed = input.value; closeSlashMenu(); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); slashActive = (slashActive + 1) % slashItems.length;
+      renderSlashMenu(); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); slashActive = (slashActive - 1 +
+      slashItems.length) % slashItems.length; renderSlashMenu(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); slashDismissed = input.value; closeSlashMenu();
+      return; }
     if (e.key === 'Tab') { e.preventDefault(); pickSlashCommand(slashItems[slashActive], false); return; }
     if (e.key === 'Enter' && !e.shiftKey) {
       const active = slashItems[slashActive];
@@ -1645,7 +1731,8 @@ input.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && finePointer) { e.preventDefault(); $('composer').requestSubmit(); }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && finePointer) { e.preventDefault(); $(
+    'composer').requestSubmit(); }
 });
 stopBtn.addEventListener('click', async () => {
   if (stopping || !S.session.busy) return;
@@ -1670,7 +1757,8 @@ const toBase64 = (blob) => new Promise((resolve, reject) => {
 });
 const MAX_MODEL_BYTES = 5 << 20;
 function isAnimatedGif(bytes) {
-  if (bytes.length < 14 || bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x38 || (bytes[4] !== 0x37 && bytes[4] !== 0x39) || bytes[5] !== 0x61) return false;
+  if (bytes.length < 14 || bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x38 || (
+    bytes[4] !== 0x37 && bytes[4] !== 0x39) || bytes[5] !== 0x61) return false;
   const packed = bytes[10];
   let i = 13 + ((packed & 0x80) ? 3 * (1 << ((packed & 0x07) + 1)) : 0);
   let frames = 0;
@@ -1716,8 +1804,10 @@ const MAX_FILE = 50 << 20, PICTURE = /^image\/(jpeg|png|webp|gif)$/;
 const isGifFile = (f) => f.type === 'image/gif' || /\.gif$/i.test(f.name || '');
 function uploadFile(f) {
   const isImg = f.type.startsWith('image/') || isGifFile(f);
-  const a = { kind: 'file', name: f.name || 'file', size: f.size, id: null, url: isImg ? URL.createObjectURL(f) : null };
-  a.upload = fetch(`api/upload?name=${encodeURIComponent(a.name)}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f }).then(async (r) => {
+  const a = { kind: 'file', name: f.name || 'file', size: f.size, id: null, url: isImg ? URL.createObjectURL(f) :
+    null };
+  a.upload = fetch(`api/upload?name=${encodeURIComponent(a.name)}`, { method: 'POST', headers: { 'Content-Type':
+    'application/octet-stream' }, body: f }).then(async (r) => {
     if (r.status === 401) toLogin();
     const body = await r.json().catch(() => null);
     if (!r.ok || !body?.id) throw new Error(body?.error || 'upload failed');
@@ -1736,8 +1826,10 @@ async function addFiles(list) {
     try {
       const gif = isGifFile(f);
       if (gif && isAnimatedGif(new Uint8Array(await f.arrayBuffer()))) {
-        if (f.size <= MAX_MODEL_BYTES && pics < 6) attachments.push({ kind: 'image', data: await toBase64(f), url: URL.createObjectURL(f) });
-        else if (f.size > MAX_FILE) main.add({ type: 'system', level: 'error', text: `${f.name} is larger than 50 MB.` });
+        if (f.size <= MAX_MODEL_BYTES && pics < 6) attachments.push({ kind: 'image', data: await toBase64(f), url:
+          URL.createObjectURL(f) });
+        else if (f.size > MAX_FILE) main.add({ type: 'system', level: 'error', text:
+          `${f.name} is larger than 50 MB.` });
         else if (files < 10) attachments.push(uploadFile(f));
       } else if ((PICTURE.test(f.type) || gif) && pics < 6) attachments.push(await prepare(f));
       else if (f.size > MAX_FILE) main.add({ type: 'system', level: 'error', text: `${f.name} is larger than 50 MB.` });
@@ -1756,7 +1848,8 @@ function renderAttachments() {
     if (hasImg) item.append(h('img', { src: a.url, alt: a.name || '' }));
     else item.append(svg(fileIcon(a.fkind), 20), h('span', { class: 'fname' }, a.name));
     const x = h('button', { class: 'remove sl', type: 'button', 'aria-label': 'Remove' }, svg(ICON.close, 14));
-    x.addEventListener('click', () => { if (a.url) URL.revokeObjectURL(a.url); attachments.splice(i, 1); renderAttachments(); });
+    x.addEventListener('click', () => { if (a.url) URL.revokeObjectURL(a.url); attachments.splice(i, 1);
+      renderAttachments(); });
     item.append(x);
     box.append(item);
   });
@@ -1792,7 +1885,8 @@ function onTap(e) {
   const settleBtn = e.target.closest('[data-settle]');
   if (settleBtn) {
     settleBtn.disabled = true;
-    return postJSON(`api/workers/${encodeURIComponent(settleBtn.dataset.settle)}/settle`, {}).then((r) => { if (!r.ok) settleBtn.disabled = false; }, () => { settleBtn.disabled = false; });
+    return postJSON(`api/workers/${encodeURIComponent(settleBtn.dataset.settle)}/settle`, {}).then((r) => { if (
+      !r.ok) settleBtn.disabled = false; }, () => { settleBtn.disabled = false; });
   }
   const card = e.target.closest('.wcard, .report, .evline, .run-agent');
   if (card?.dataset.worker && !e.target.closest('a, .more') && !getSelection().toString()) {
@@ -1819,7 +1913,8 @@ function msgMenu(id) {
   const flat = q.text.replace(/\s+/g, ' ').trim();
   const items = [{ icon: REPLY, label: 'Reply', run: () => replyIn(id) }];
   if (q.type === 'assistant') items.push({ icon: THR, label: 'Ask on the side', run: () => askOnSide(id) });
-  items.push({ icon: COPY, label: 'Copy', run: () => navigator.clipboard?.writeText(q.text).then(() => snack('Copied'), () => null) });
+  items.push({ icon: COPY, label: 'Copy', run: () => navigator.clipboard?.writeText(q.text).then(() => snack('Copied'),
+    () => null) });
   sheetMenu(mdInline(flat.length > 90 ? `${flat.slice(0, 90)}…` : flat), items, { html: true });
 }
 const PRESS = 450;
@@ -1831,7 +1926,8 @@ function pressStart(e) {
   p.timer = setTimeout(() => { p.fired = true; navigator.vibrate?.(12); msgMenu(+node.dataset.rid); }, PRESS);
   press = p;
 }
-function pressMove(e) { if (press && !press.fired && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) pressEnd(); }
+function pressMove(e) { if (press && !press.fired && Math.hypot(e.clientX - press.x,
+  e.clientY - press.y) > 10) pressEnd(); }
 function pressEnd() {
   if (!press) return;
   clearTimeout(press.timer);

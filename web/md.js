@@ -9,22 +9,22 @@ function parseFileUri(raw) {
   let path = body.replace(/^file:\/\//, '');
   try { path = decodeURIComponent(path); } catch {}
   const lm = frag.match(/^L(\d+)(?:-L?(\d+))?$/i);
-  const start = lm ? +lm[1] : 0;
-  const end = lm ? +(lm[2] || lm[1]) : 0;
-  return { path, start, end };
+  return { path, start: lm ? +lm[1] : 0, end: lm ? +(lm[2] || lm[1]) : 0 };
 }
 function fileLink(label, raw) {
   const { path, start, end } = parseFileUri(raw);
   let shown = label;
   if (start && !/[:#]L?\d/.test(shown)) shown += end > start ? `:${start}-${end}` : `:${start}`;
   const range = start ? ` data-file-start="${start}" data-file-end="${end}"` : '';
-  return `<a class="file-link" href="#file" data-file-path="${esc(path)}"${range} title="${esc(path)}">${esc(shown)}</a>`;
+  return `<a class="file-link" href="#file" data-file-path="${esc(path)}"${range} `
+    + `title="${esc(path)}">${esc(shown)}</a>`;
 }
 function fileImage(alt, raw) {
   const { path } = parseFileUri(raw);
   if (!LOCAL_IMG_EXT.test(path)) return fileLink(alt || path.split('/').pop() || 'file', raw);
   const src = `api/local?raw=1&w=thumb&path=${encodeURIComponent(path)}`;
-  return `<img class="pic local-pic" src="${esc(src)}" data-local-path="${esc(path)}" alt="${esc(alt)}" loading="lazy">`;
+  return `<img class="pic local-pic" src="${esc(src)}" data-local-path="${esc(path)}" `
+    + `alt="${esc(alt)}" loading="lazy">`;
 }
 
 function inline(src) {
@@ -50,13 +50,11 @@ function inline(src) {
 const FENCE = /^\s*(```|~~~)/;
 const isMathBlock = (line) => {
   const t = line.trim();
-  if (t.startsWith('$$')) {
+  for (const [open, close] of [['$$', '$$'], ['\\[', '\\]']]) {
+    if (!t.startsWith(open)) continue;
     const rest = t.slice(2);
-    return !rest.includes('$$') || (rest.endsWith('$$') && rest.indexOf('$$') === rest.length - 2 && rest.length > 2);
-  }
-  if (t.startsWith('\\[')) {
-    const rest = t.slice(2);
-    return !rest.includes('\\]') || (rest.endsWith('\\]') && rest.indexOf('\\]') === rest.length - 2 && rest.length > 2);
+    return !rest.includes(close) || (rest.endsWith(close) && rest.indexOf(close) === rest.length - close.length &&
+      rest.length > 2);
   }
   return false;
 };
@@ -70,45 +68,36 @@ const startsBlock = (lines, i) =>
   ITEM.test(lines[i]) || RULE.test(lines[i]) || isTable(lines, i);
 function stripIndent(l, max) {
   let k = 0;
-  while (k < max && k < l.length) {
-    const c = l.charCodeAt(k);
-    if (c === 32 || c === 9) k++;
-    else break;
-  }
+  while (k < max && k < l.length && (l.charCodeAt(k) === 32 || l.charCodeAt(k) === 9)) k++;
   return k ? l.slice(k) : l;
 }
-function cells(row) {
-  return row.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => inline(c.trim()));
-}
+const cells = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => inline(c.trim()));
 function list(lines, i) {
-  const first = i;
-  const base = indent(lines[i]);
+  const first = i, base = indent(lines[i]);
   const ordered = (l) => /^\s*\d/.test(l);
   const tag = ordered(lines[i]) ? 'ol' : 'ul';
   const sameList = (l) => ITEM.test(l) && indent(l) === base && ordered(l) === (tag === 'ol');
   const items = [];
   while (i < lines.length) {
-    const l = lines[i];
-    const m = l.match(ITEM);
+    const l = lines[i], m = l.match(ITEM);
     if (m && m[1].length === base) {
       if (!sameList(l)) break;
       items.push([m[3]]);
     } else if (!l.trim()) {
       const next = lines[i + 1];
       if (next === undefined || !(indent(next) > base || sameList(next))) break;
-    } else if (indent(l) > base && items.length) {
-      items[items.length - 1].push(stripIndent(l, base + 4));
-    } else break;
+    } else if (indent(l) > base && items.length) items[items.length - 1].push(stripIndent(l, base + 4));
+    else break;
     i++;
   }
-  const lis = items.map(([firstLine, ...rest]) => `<li>${inline(firstLine)}${rest.length ? md(rest.join('\n')) : ''}</li>`);
+  const lis = items.map(([firstLine, ...rest]) =>
+    `<li>${inline(firstLine)}${rest.length ? md(rest.join('\n')) : ''}</li>`);
   const start = tag === 'ol' ? parseInt(lines[first].trim(), 10) : 1;
   return [`<${tag}${start > 1 ? ` start="${start}"` : ''}>${lis.join('')}</${tag}>`, i];
 }
 
 export function mdBlocks(src) {
-  const norm = src.replace(/\r\n?/g, '\n');
-  const lines = norm.split('\n');
+  const norm = src.replace(/\r\n?/g, '\n'), lines = norm.split('\n');
   const ends = new Int32Array(lines.length);
   let pos = 0;
   for (let k = 0; k < lines.length; k++) {
@@ -118,6 +107,8 @@ export function mdBlocks(src) {
   }
   const blocks = [];
   let i = 0;
+  const push = (html, lastLine, isList = false) => blocks.push({ html, endChar: ends[lastLine] + (i < lines.length ? 1 :
+    0), isList });
   while (i < lines.length) {
     const line = lines[i];
     let m;
@@ -127,15 +118,13 @@ export function mdBlocks(src) {
       for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) body.push(lines[i]);
       const lastLine = Math.min(i, lines.length - 1);
       i++;
-      blocks.push({ html: `<pre><code>${esc(body.join('\n'))}</code></pre>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
+      push(`<pre><code>${esc(body.join('\n'))}</code></pre>`, lastLine);
     } else if (isMathBlock(line)) {
-      const t = line.trim();
-      const close = t.startsWith('$$') ? '$$' : '\\]';
-      const rest = t.slice(2).trim();
+      const t = line.trim(), close = t.startsWith('$$') ? '$$' : '\\]', rest = t.slice(2).trim();
       if (rest.endsWith(close) && rest.length > close.length) {
         const lastLine = i;
         i++;
-        blocks.push({ html: `<div class="math">${renderMath(rest.slice(0, -close.length), true)}</div>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
+        push(`<div class="math">${renderMath(rest.slice(0, -close.length), true)}</div>`, lastLine);
       } else {
         const body = rest ? [rest] : [];
         for (i++; i < lines.length; i++) {
@@ -148,43 +137,34 @@ export function mdBlocks(src) {
           }
           body.push(lines[i]);
         }
-        const lastLine = Math.min(i - 1, lines.length - 1);
-        blocks.push({ html: `<div class="math">${renderMath(body.join('\n'), true)}</div>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
+        push(`<div class="math">${renderMath(body.join('\n'), true)}</div>`, Math.min(i - 1, lines.length - 1));
       }
     } else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
-      const level = Math.min(m[1].length + 2, 6);
-      const lastLine = i;
+      const level = Math.min(m[1].length + 2, 6), lastLine = i;
       i++;
-      blocks.push({ html: `<h${level}>${inline(m[2])}</h${level}>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
+      push(`<h${level}>${inline(m[2])}</h${level}>`, lastLine);
     } else if (RULE.test(line)) {
       const lastLine = i;
       i++;
-      blocks.push({ html: '<hr>', endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
+      push('<hr>', lastLine);
     } else if (line.startsWith('>')) {
       const body = [];
       while (i < lines.length && lines[i].startsWith('>')) body.push(lines[i++].replace(/^>\s?/, ''));
-      const lastLine = i - 1;
-      blocks.push({ html: `<blockquote>${md(body.join('\n'))}</blockquote>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
+      push(`<blockquote>${md(body.join('\n'))}</blockquote>`, i - 1);
     } else if (isTable(lines, i)) {
-      const head = cells(lines[i]);
-      const rows = [];
+      const head = cells(lines[i]), rows = [];
       for (i += 2; i < lines.length && lines[i].includes('|') && lines[i].trim(); i++) rows.push(cells(lines[i]));
-      const lastLine = i - 1;
       const tr = (cs, t) => `<tr>${cs.map((c) => `<${t}>${c}</${t}>`).join('')}</tr>`;
-      blocks.push({
-        html: `<div class="table"><table><thead>${tr(head, 'th')}</thead><tbody>${rows.map((r) => tr(r, 'td')).join('')}</tbody></table></div>`,
-        endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false,
-      });
+      const tbody = rows.map((r) => tr(r, 'td')).join('');
+      push(`<div class="table"><table><thead>${tr(head, 'th')}</thead><tbody>${tbody}</tbody></table></div>`, i - 1);
     } else if (ITEM.test(line)) {
       const [html, next] = list(lines, i);
       i = next;
-      const lastLine = i - 1;
-      blocks.push({ html, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: true });
+      push(html, i - 1, true);
     } else {
       const para = [line];
       for (i++; i < lines.length && lines[i].trim() && !startsBlock(lines, i); i++) para.push(lines[i]);
-      const lastLine = i - 1;
-      blocks.push({ html: `<p>${para.map(inline).join('<br>')}</p>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
+      push(`<p>${para.map(inline).join('<br>')}</p>`, i - 1);
     }
   }
   return { norm, blocks };
@@ -192,8 +172,5 @@ export function mdBlocks(src) {
 
 export const mdInline = inline;
 export function md(src) {
-  const { blocks } = mdBlocks(src);
-  let out = '';
-  for (let i = 0; i < blocks.length; i++) out += blocks[i].html;
-  return out;
+  return mdBlocks(src).blocks.map((b) => b.html).join('');
 }

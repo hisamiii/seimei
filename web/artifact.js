@@ -1,40 +1,36 @@
 // Sandboxed HTML/SVG artifact cards and modal viewer. At most one iframe exists while the viewer is open and visible.
-import { h, svg, ICON } from './dom.js';
+import { h, button, svg, ICON } from './dom.js';
 import { formatBytes } from './core.js';
 
-function artifactId(ev) {
-  if (ev.artifact) return String(ev.artifact);
-  const url = String(ev.url || '');
-  return url.split('/').pop() || '';
-}
-function artifactUrl(ev) {
+const artifactId = (ev) => (ev.artifact ? String(ev.artifact) : String(ev.url || '').split('/').pop() || '');
+const artifactUrl = (ev) => {
   const id = artifactId(ev);
   return id ? `api/artifacts/${encodeURIComponent(id)}` : '';
-}
+};
 function downloadFilename(ev) {
   const ext = ev.kind === 'svg' ? '.svg' : '.html';
-  const raw = String(ev.title || 'artifact').trim().replace(/[^a-zA-Z0-9._ -]+/g, '_').replace(/^\.+/, '') || 'artifact';
+  const raw = String(ev.title || 'artifact').trim().replace(/[^a-zA-Z0-9._ -]+/g, '_').replace(/^\.+/, '') ||
+    'artifact';
   return raw.toLowerCase().endsWith(ext) ? raw : `${raw}${ext}`;
 }
 
-let modal = null, titleEl = null, pillEl = null, copyBtn = null, dlLink = null, stageEl = null, frame = null, active = null, copyTimer = 0;
+let modal = null, titleEl = null, pillEl = null, copyBtn = null, dlLink = null, stageEl = null, frame = null, active =
+  null, copyTimer = 0;
 
 function ensureModal() {
   if (modal) return;
-  const scrim = h('button', { class: 'art-scrim', type: 'button', 'aria-label': 'Close artifact' });
-  scrim.addEventListener('click', () => closeArtifact());
+  const scrim = h('button', { class: 'art-scrim', 'aria-label': 'Close artifact', onClick: () => closeArtifact() });
   titleEl = h('h2', { class: 'art-title', id: 'art-modal-title' });
   pillEl = h('span', { class: 'art-pill' });
-  copyBtn = h('button', { class: 'btn art-btn sl', type: 'button' }, 'Copy');
-  copyBtn.addEventListener('click', copySource);
+  copyBtn = button('btn art-btn sl', { onClick: copySource }, 'Copy');
   dlLink = h('a', { class: 'btn art-btn sl' }, 'Download');
-  const closeBtn = h('button', { class: 'icon-btn art-close sl', type: 'button', 'aria-label': 'Close' }, svg(ICON.close, 20));
-  closeBtn.addEventListener('click', () => closeArtifact());
-  const head = h('header', { class: 'art-head' },
-    h('div', { class: 'art-info' }, titleEl, pillEl),
+  const closeBtn = button('icon-btn art-close sl', { 'aria-label': 'Close', onClick: () => closeArtifact() }, svg(
+    ICON.close, 20));
+  const head = h('header', { class: 'art-head' }, h('div', { class: 'art-info' }, titleEl, pillEl),
     h('div', { class: 'art-actions' }, copyBtn, dlLink, closeBtn));
   stageEl = h('div', { class: 'art-stage' });
-  modal = h('div', { class: 'art-modal', hidden: true, role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'art-modal-title' },
+  modal = h('div', { class: 'art-modal', hidden: true, role: 'dialog', 'aria-modal': 'true', 'aria-labelledby':
+    'art-modal-title' },
     scrim, h('section', { class: 'art-panel' }, head, stageEl));
   document.body.append(modal);
 }
@@ -49,9 +45,9 @@ function mountFrame() {
   teardownFrame();
   const url = artifactUrl(active);
   if (!url) return;
-  const f = h('iframe', { class: 'art-frame', sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', title: active.title || 'Artifact', src: url });
-  stageEl.replaceChildren(f);
-  frame = f;
+  frame = h('iframe', { class: 'art-frame', sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', title:
+    active.title || 'Artifact', src: url });
+  stageEl.replaceChildren(frame);
 }
 async function copySource() {
   if (!active || !copyBtn) return;
@@ -72,7 +68,8 @@ export function openArtifact(ev) {
   if (!url) return;
   ensureModal();
   const wasOpen = artifactOpen();
-  active = { artifact: artifactId(ev), title: ev.title || 'Artifact', kind: ev.kind === 'svg' ? 'svg' : 'html', size: ev.size || 0, url };
+  active = { artifact: artifactId(ev), title: ev.title || 'Artifact', kind: ev.kind === 'svg' ? 'svg' : 'html', size:
+    ev.size || 0, url };
   titleEl.textContent = active.title;
   pillEl.textContent = active.kind.toUpperCase();
   copyBtn.textContent = 'Copy';
@@ -97,8 +94,8 @@ document.addEventListener('visibilitychange', () => {
 });
 export function artifactCard(ev) {
   const kind = ev.kind === 'svg' ? 'SVG' : 'HTML';
-  const openBtn = h('button', { class: 'btn tonal art-open sl', type: 'button' }, 'Open');
-  openBtn.addEventListener('click', (e) => { e.stopPropagation(); openArtifact(ev); });
+  const openBtn = button('btn tonal art-open sl', { onClick: (e) => { e.stopPropagation(); openArtifact(ev); } },
+    'Open');
   const card = h('div', { class: 'acard sl', role: 'button', tabIndex: 0 },
     h('span', { class: 'ic' }, svg(ICON.artifact, 20)),
     h('span', { class: 'txt' }, h('b', null, ev.title || 'Artifact'),

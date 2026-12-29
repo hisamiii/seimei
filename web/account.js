@@ -1,6 +1,6 @@
-// Settings: fingerprint login, the phone app and its pairing, browser notifications, theme, activity log, secrets, logout.
+// Settings: passkeys, phone pairing, notifications, theme, activity log, secrets, and logout.
 import { deviceName, register, supported, unb64 } from './passkey.js';
-import { $, h, svg, ICON } from './dom.js';
+import { $, h, button, svg, ICON } from './dom.js';
 import { S, brand, whoName, clock, dayKey, dayLabel, when, post, getJSON, toLogin } from './core.js';
 import { ask, sheet, sheetOpen, showSheet, snack } from './ui.js';
 import { main, toBottom } from './chat.js';
@@ -11,6 +11,10 @@ const card = $('fp-card');
 let me = null, sheetReq = 0;
 const staleSheet = (req, view) => req !== sheetReq || S.tab !== 'settings' || (sheetOpen() && sheet.view !== view);
 const FRESH = 'Sign in again to continue';
+const note = (text) => h('p', { class: 'usage-note' }, text);
+const btn = (cls, run, label) => button(cls, { onClick: run }, label);
+const enc = encodeURIComponent;
+const ls = localStorage;
 
 export async function account() {
   const r = await fetch('api/auth/me').then((x) => x.json()).catch(() => null);
@@ -18,7 +22,7 @@ export async function account() {
   renderSettings();
   if (!r?.auth) return;
   let dismissed = false;
-  try { dismissed = localStorage.getItem('seimei.fp-card') === 'no'; } catch {}
+  try { dismissed = ls.getItem('seimei.fp-card') === 'no'; } catch {}
   if (supported() && r.passkeys === 0 && !dismissed) {
     card.hidden = false;
     requestAnimationFrame(toBottom);
@@ -26,18 +30,16 @@ export async function account() {
 }
 
 function renderSettings() {
-  const row = (icon, label, run, { chev = false, danger = false } = {}) => {
-    const b = h('button', { class: `mopt sl${danger ? ' danger' : ''}`, type: 'button' },
-      svg(ICON[icon], 22), h('span', null, label), chev ? svg(ICON.chev, 20, 'chev') : null);
-    b.addEventListener('click', run);
-    return b;
-  };
-  const group = (title, items) => h('section', null,
-    title ? h('h2', { class: 'sgrp-h' }, title) : null, h('div', { class: 'm3x-seg' }, ...items));
+  const row = (icon, label, run, { chev = false, danger = false } = {}) => button(`mopt sl${danger ? ' danger' : ''}`, {
+    onClick: run },
+    svg(ICON[icon], 22), h('span', null, label), chev ? svg(ICON.chev, 20, 'chev') : null);
+  const group = (title, items) => h('section', null, title ? h('h2', { class: 'sgrp-h' }, title) : null, h('div', {
+    class: 'm3x-seg' }, ...items));
   const auth = !!me?.auth;
   const parts = [
     group('Appearance', [row('theme', 'Theme', openThemes, { chev: true })]),
-    group('Server', [row('server', 'Server config', openServerConfig, { chev: true }), row('audit', 'Activity log', openAudit, { chev: true })]),
+    group('Server', [row('server', 'Server config', openServerConfig, { chev: true }), row('audit', 'Activity log',
+      openAudit, { chev: true })]),
   ];
   const device = [];
   if (auth) device.push(row('phone', 'Phone app', openPhones, { chev: true }));
@@ -48,7 +50,8 @@ function renderSettings() {
   parts.push(group('Security', security));
   if (auth) {
     parts.push(group(null, [row('logout', 'Log out', async () => {
-      if (!await ask({ headline: 'Log out?', body: 'You will need your password or passkey to sign back in.', confirm: 'Log out', danger: true })) return;
+      if (!await ask({ headline: 'Log out?', body: 'You will need your password or passkey to sign back in.', confirm:
+        'Log out', danger: true })) return;
       post('api/auth/logout', {}).finally(toLogin);
     }, { danger: true })]));
   }
@@ -59,19 +62,17 @@ async function addPasskey() {
   const r = await register(deviceName()).catch(() => ({ ok: false }));
   if (r.status === 401) return toLogin();
   if (r.ok) card.hidden = true;
-  const text = r.ok ? 'Passkey added' : r.status === 403 ? FRESH : r.exists ? 'A passkey is already set up on this device' : r.cancelled ? null : "Couldn't set up passkey";
+  const text = r.ok ? 'Passkey added' : r.status === 403 ? FRESH : r.exists ?
+    'A passkey is already set up on this device' : r.cancelled ? null : "Couldn't set up passkey";
   if (text) {
     snack(text);
-    if (S.tab === 'chat') {
-      main.add({ type: 'system', level: r.ok || r.exists ? '' : 'error', text });
-      toBottom();
-    }
+    if (S.tab === 'chat') { main.add({ type: 'system', level: r.ok || r.exists ? '' : 'error', text }); toBottom(); }
   }
 }
 $('fp-yes').addEventListener('click', addPasskey);
 $('fp-no').addEventListener('click', () => {
   card.hidden = true;
-  try { localStorage.setItem('seimei.fp-card', 'no'); } catch {}
+  try { ls.setItem('seimei.fp-card', 'no'); } catch {}
 });
 
 const canPush = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
@@ -80,25 +81,24 @@ async function openNotifications() {
   const req = ++sheetReq;
   const info = await getJSON('api/push/web');
   if (!info || staleSheet(req, 'notify')) return;
-  const block = h('div', { class: 'pblock' },
-    h('p', { class: 'usage-note' }, info.on
-      ? 'This browser notifies you when an approval or reply needs your attention while this tab is hidden.'
-      : 'Notify this browser when an approval or reply needs your attention while this tab is hidden.'));
+  const block = h('div', { class: 'pblock' }, note(info.on
+    ? 'This browser notifies you when an approval or reply needs your attention while this tab is hidden.'
+    : 'Notify this browser when an approval or reply needs your attention while this tab is hidden.'));
   const ios = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone;
   if (Notification.permission === 'denied') {
-    block.append(h('p', { class: 'usage-note' }, "Notifications are blocked for this site in the browser's settings"));
+    block.append(note("Notifications are blocked for this site in the browser's settings"));
   } else if (ios && !info.on) {
-    block.append(h('p', { class: 'usage-note' }, 'On iPhone, add this page to the Home Screen first (Share, Add to Home Screen), then turn them on there'));
+    block.append(note(
+      'On iPhone, add this page to the Home Screen first (Share, Add to Home Screen), then turn them on there'));
   } else {
-    const b = h('button', { class: info.on ? 'btn text sl' : 'btn filled sl', type: 'button' }, info.on ? 'Turn off' : 'Turn on');
-    b.addEventListener('click', async () => {
+    const b = button(info.on ? 'btn text sl' : 'btn filled sl', { onClick: async () => {
       b.disabled = true;
       const done = await (info.on ? pushOff() : pushOn(info.vapid)).catch(() => false);
       b.disabled = false;
       if (done === false) return snack(info.on ? "Couldn't turn them off" : "Couldn't turn them on");
       if (!info.on) snack('A test notification is on its way');
       openNotifications();
-    });
+    } }, info.on ? 'Turn off' : 'Turn on');
     block.append(b);
   }
   sheet.body.replaceChildren(h('h2', { class: 'list' }, 'Notifications'), block);
@@ -108,7 +108,8 @@ async function pushOn(vapid) {
   if (await Notification.requestPermission() !== 'granted') return false;
   const reg = await navigator.serviceWorker.register('sw.js', { scope: './' });
   await navigator.serviceWorker.ready;
-  const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(vapid) });
+  const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true,
+    applicationServerKey: unb64(vapid) });
   await post('api/push/web', sub.toJSON());
   return true;
 }
@@ -122,7 +123,8 @@ async function pushOff() {
 function auditWhat(call) {
   let inp = {};
   try { inp = JSON.parse(call.input); } catch { return call.input || ''; }
-  for (const k of ['command', 'file_path', 'path', 'pattern', 'url', 'query', 'description', 'prompt', 'to', 'task', 'worker', 'session']) {
+  for (const k of ['command', 'file_path', 'path', 'pattern', 'url', 'query', 'description', 'prompt', 'to', 'task',
+    'worker', 'session']) {
     if (typeof inp[k] === 'string' && inp[k].trim()) return inp[k].trim().split('\n')[0];
   }
   return call.input === '{}' ? '' : call.input;
@@ -139,13 +141,16 @@ async function openAudit() {
     const row = h('div', { class: c.failed ? 'arow bad' : 'arow', tabIndex: 0 });
     const toggle = () => row.classList.toggle('open');
     row.addEventListener('click', toggle);
-    row.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
-    const top = h('div', { class: 'atop' }, h('time', null, clock(c.t)), h('b', null, whoName(c.who)), h('span', { class: 'tool' }, c.tool.replace(/^mcp__.+?__/, '')));
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
+    });
+    const top = h('div', { class: 'atop' }, h('time', null, clock(c.t)), h('b', null, whoName(c.who)),
+      h('span', { class: 'tool' }, c.tool.replace(/^mcp__.+?__/, '')));
     if (c.failed) top.append(h('span', { class: 'tag' }, 'Failed'));
     row.append(top, h('code', null, auditWhat(c)));
     list.append(row);
   }
-  if (!r.calls.length) list.append(h('p', { class: 'usage-note' }, 'Nothing yet'));
+  if (!r.calls.length) list.append(note('Nothing yet'));
   sheet.body.replaceChildren(h('h2', { class: 'list' }, 'Activity log'), list);
   showSheet('audit');
 }
@@ -156,21 +161,21 @@ async function openSecrets() {
   if (!r || staleSheet(req, 'secrets')) return;
   const list = h('div', { class: 'alist' });
   for (const s of r.secrets) {
-    const del = h('button', { class: 'btn text', type: 'button' }, 'Delete');
-    del.addEventListener('click', async () => {
-      const body = `Deletes the secret file. Running plugins keep cached values until ${brand()} restarts. Revoke it with the provider if compromised.`;
+    const del = btn('btn text', async () => {
+      const body = `Deletes the secret file. Running plugins keep cached values until ${brand()} restarts. `
+        + 'Revoke it with the provider if compromised.';
       if (!await ask({ headline: `Delete ${s.name}?`, body, confirm: 'Delete', danger: true })) return;
-      const ok = await post(`api/secrets/${encodeURIComponent(s.name)}/delete`, {}).then(() => true, () => false);
+      const ok = await post(`api/secrets/${enc(s.name)}/delete`, {}).then(() => true, () => false);
       if (!ok) snack("Couldn't delete it");
       openSecrets();
-    });
-    const from = s.by ? ` from ${s.by}` : '';
+    }, 'Delete');
     list.append(h('div', { class: 'prow' },
-      h('div', { class: 'ptext' }, h('b', null, s.label ? `${s.label} (${s.name})` : s.name), h('span', null, `Given ${when(s.t)}${from}`)), del));
+      h('div', { class: 'ptext' }, h('b', null, s.label ? `${s.label} (${s.name})` : s.name), h('span', null,
+        `Given ${when(s.t)}${s.by ? ` from ${s.by}` : ''}`)), del));
   }
-  const note = 'Secrets requested by agents are stored in private files on the server and never posted to chat.';
-  sheet.body.replaceChildren(h('h2', { class: 'list' }, 'Secrets'), h('p', { class: 'usage-note' }, note),
-    r.secrets.length ? list : h('p', { class: 'usage-note' }, 'None yet'));
+  const text = 'Secrets requested by agents are stored in private files on the server and never posted to chat.';
+  sheet.body.replaceChildren(h('h2', { class: 'list' }, 'Secrets'), note(text), r.secrets.length ? list : note(
+    'None yet'));
   showSheet('secrets');
 }
 
@@ -183,28 +188,27 @@ async function openPhones() {
   if (!app || !devs || staleSheet(req, 'phones')) return;
   clearTimeout(pairTimer);
   pairTimer = 0;
-  const acts = h('div', { class: 'pacts' });
-  const block = h('div', { class: 'pblock' });
+  const acts = h('div', { class: 'pacts' }), block = h('div', { class: 'pblock' });
   if (app.available) {
-    block.append(h('p', { class: 'usage-note' }, `Android ${app.version} (${mb(app.size)})`));
-    acts.append(h('a', { class: 'btn tonal sl', href: 'api/app/seimei.apk', download: 'seimei.apk' }, 'Download the app'));
-  } else block.append(h('p', { class: 'usage-note' }, 'Android APK not available on this server.'));
+    block.append(note(`Android ${app.version} (${mb(app.size)})`));
+    acts.append(h('a', { class: 'btn tonal sl', href: 'api/app/seimei.apk', download: 'seimei.apk' },
+      'Download the app'));
+  } else block.append(note('Android APK not available on this server.'));
 
-  const pairBtn = h('button', { class: 'btn filled sl', type: 'button' }, 'Pair a phone');
   const codeBox = h('div', { class: 'pcode', hidden: true });
-  pairBtn.addEventListener('click', async () => {
+  const pairBtn = btn('btn filled sl', async () => {
     const r = await post('api/devices/pair', {}).catch((e) => {
       if (e.message === '403') snack(FRESH);
       return null;
     });
     if (!r) return;
     pairBtn.hidden = true;
-    const left = h('p', { class: 'usage-note' });
-    const copy = h('button', { class: 'btn text sl', type: 'button' }, 'Copy');
-    copy.addEventListener('click', () => navigator.clipboard?.writeText(location.host).then(() => snack('Copied'), () => null));
-    const addr = h('div', { class: 'paddr' }, h('code', null, location.host), copy);
-    codeBox.replaceChildren(h('p', { class: 'usage-note' }, 'In the app, connect to'), addr,
-      h('p', { class: 'usage-note' }, 'then type this code:'), h('b', null, r.code), left);
+    const left = note('');
+    const copy = btn('btn text sl', () => navigator.clipboard?.writeText(location.host).then(() => snack('Copied'), (
+      ) => null), 'Copy');
+    codeBox.replaceChildren(note('In the app, connect to'), h('div', { class: 'paddr' }, h('code', null, location.host),
+      copy),
+      note('then type this code:'), h('b', null, r.code), left);
     codeBox.hidden = false;
     const tick = () => {
       const s = Math.round(r.expires - Date.now() / 1000);
@@ -213,7 +217,7 @@ async function openPhones() {
       pairTimer = setTimeout(tick, 1000);
     };
     tick();
-  });
+  }, 'Pair a phone');
   acts.append(pairBtn);
   block.append(acts, codeBox);
 
@@ -222,15 +226,15 @@ async function openPhones() {
     const meta = h('div', { class: 'pmeta' }, h('span', null, `Paired ${when(d.created)}`));
     if (d.this) meta.append(h('span', null, 'This phone'));
     else if (d.used) meta.append(h('span', null, `Last seen ${when(d.used)}`));
-    const un = h('button', { class: 'btn text danger sl', type: 'button' }, 'Unpair');
-    un.addEventListener('click', async () => {
-      if (!await ask({ headline: `Unpair ${d.name}?`, body: 'You will need a new pairing code to reconnect it.', confirm: 'Unpair', danger: true })) return;
-      await post(`api/devices/${encodeURIComponent(d.id)}/revoke`, {}).catch(() => null);
+    const un = btn('btn text danger sl', async () => {
+      if (!await ask({ headline: `Unpair ${d.name}?`, body: 'You will need a new pairing code to reconnect it.',
+        confirm: 'Unpair', danger: true })) return;
+      await post(`api/devices/${enc(d.id)}/revoke`, {}).catch(() => null);
       openPhones();
-    });
+    }, 'Unpair');
     list.append(h('div', { class: 'prow' }, h('div', { class: 'ptext' }, h('b', null, d.name), meta), un));
   }
   sheet.body.replaceChildren(h('h2', { class: 'list' }, 'Phone app'), block,
-    h('h3', { class: 'psec' }, 'Paired phones'), devs.devices.length ? list : h('p', { class: 'usage-note' }, 'None yet'));
+    h('h3', { class: 'psec' }, 'Paired phones'), devs.devices.length ? list : note('None yet'));
   showSheet('phones');
 }

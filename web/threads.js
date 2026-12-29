@@ -1,6 +1,7 @@
 // Side threads: their list and archive, and the sheets of a thread's page (details, model, send, shikigami).
-import { $, h, svg, patch, ICON } from './dom.js';
-import { S, hooks, brand, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, harnessItems, harnessLabel, getJSON, postJSON, cap, syncRelativeTimer } from './core.js';
+import { $, h, button, svg, patch, ICON } from './dom.js';
+import { S, hooks, brand, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, harnessItems, harnessLabel,
+  getJSON, postJSON, cap, syncRelativeTimer } from './core.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm, createArchiveView, empty, snack } from './ui.js';
 import { group, fromThread, openWorker, setArchived, threadRows } from './agents.js';
 
@@ -51,7 +52,7 @@ export function showThreads() {
 hooks.threads = () => { if (S.tab === 'threads') refreshAll(true); };
 
 function renderThreads() {
-  if (arch.isOpen()) { arch.render(); return; }
+  if (arch.isOpen()) return arch.render();
   const open = S.threads.map(fromThread);
   const work = open.filter((x) => x.state === 'work');
   const idle = open.filter((x) => x.state !== 'work');
@@ -59,7 +60,8 @@ function renderThreads() {
   if (work.length) parts.push(group('Working', 'work', work));
   if (idle.length) parts.push(group('Idle', 'idle', idle));
   if (S.threadsArchived) parts.push(arch.row(`${S.threadsArchived} thread${S.threadsArchived === 1 ? '' : 's'}`));
-  if (!parts.length) parts.push(empty('No side threads yet', "Start one with the compose button, or open a reply's menu."));
+  if (!parts.length) parts.push(empty('No side threads yet',
+    "Start one with the compose button, or open a reply's menu."));
   patch(page, parts, 'key');
   syncRelativeTimer(page, () => S.tab === 'threads' && !arch.isOpen());
 }
@@ -68,10 +70,8 @@ export function threadDetails(r, changed) {
   const parts = [h('div', { class: 'dhead' }, h('h2', null, r.name), h('div', { class: 'sub' }, 'Side thread'))];
   const tunableModel = !r.shikigami && harnessModels(r, 'thread').length > 0;
   if (tunableModel) {
-    const b = h('button', { class: 'tune-row sl', type: 'button' },
-      h('span', { class: 'tk' }, 'Model'), h('span', { class: 'tv' }, humanModel(r.model)), svg(ICON.chev, 18));
-    b.addEventListener('click', () => modelSheet(r, changed));
-    parts.push(h('div', { class: 'tunes m3x-seg' }, b));
+    parts.push(h('div', { class: 'tunes m3x-seg' }, button('tune-row sl', { onClick: () => modelSheet(r, changed) },
+      h('span', { class: 'tk' }, 'Model'), h('span', { class: 'tv' }, humanModel(r.model)), svg(ICON.chev, 18))));
   }
   const facts = h('dl', { class: 'kv' });
   const fact = (k, v) => { if (v) facts.append(h('dt', null, k), h('dd', null, v)); };
@@ -81,13 +81,11 @@ export function threadDetails(r, changed) {
   parts.push(facts);
   const actions = h('div', { class: 'dactions' });
   if (!r.shikigami) {
-    const make = h('button', { class: 'dbtn sl', type: 'button' }, svg(ICON.agents, 18), h('span', null, 'Make this a shikigami'));
-    make.addEventListener('click', () => shikigamiSheet(r, changed));
-    actions.append(make);
+    actions.append(button('dbtn sl', { onClick: () => shikigamiSheet(r, changed) }, svg(ICON.agents, 18), h('span',
+      null, 'Make this a shikigami')));
   }
-  const archBtn = h('button', { class: 'dbtn tonal sl', type: 'button' }, svg(ICON.arch, 18), h('span', null, r.archived ? 'Unarchive' : 'Archive'));
-  archBtn.addEventListener('click', () => { closeSheet(); setArchived(fromThread(r), !r.archived); });
-  actions.append(archBtn);
+  actions.append(button('dbtn tonal sl', { onClick: () => { closeSheet(); setArchived(fromThread(r), !r.archived); } },
+    svg(ICON.arch, 18), h('span', null, r.archived ? 'Unarchive' : 'Archive')));
   parts.push(actions);
   sheet.body.replaceChildren(...parts);
   showSheet('details');
@@ -113,7 +111,8 @@ function modelSheet(r, changed) {
 }
 
 export async function sendSheet(r) {
-  const box = h('textarea', { class: 'sfield', placeholder: 'Writing a summary…', disabled: true, 'aria-label': `What goes to ${brand()}` });
+  const box = h('textarea', { class: 'sfield', placeholder: 'Writing a summary…', disabled: true, 'aria-label':
+    `What goes to ${brand()}` });
   const { ok, fail } = sheetForm({
     view: 'tsend', title: `Send to ${brand()}`, parts: [box], okLabel: 'Send', disabled: true,
     canSubmit: () => !!box.value.trim(),
@@ -140,10 +139,12 @@ export async function sendSheet(r) {
 async function shikigamiSheet(r, changed) {
   if (!cwd) await refreshAll(true);
   const items = harnessItems();
-  const pick = { harness: (r.harness || S.defaultHarness || items[0]?.id || '').replace(/^acp:/, ''), model: r.model || '', effort: 'high' };
+  const pick = { harness: (r.harness || S.defaultHarness || items[0]?.id || '').replace(/^acp:/, ''), model: r.model ||
+    '', effort: 'high' };
   const field = (tag, cls, value, label) => {
     const f = h(tag, { class: cls, 'aria-label': label, value });
-    if (tag === 'input') f.type = 'text'; else f.rows = 3;
+    if (tag === 'input') f.type = 'text';
+    else f.rows = 3;
     return f;
   };
   const name = field('input', 'sfield', r.name, 'Name');
@@ -161,16 +162,20 @@ async function shikigamiSheet(r, changed) {
       const hObj = S.harnesses?.[pick.harness];
       pick.model = hObj?.default_model && models.includes(hObj.default_model) ? hObj.default_model : (models[0] || '');
     }
-    if (curEfforts.length && !curEfforts.includes(pick.effort)) pick.effort = curEfforts.includes('high') ? 'high' : curEfforts[0];
+    if (curEfforts.length && !curEfforts.includes(pick.effort)) pick.effort = curEfforts.includes('high') ? 'high' :
+      curEfforts[0];
     const nodes = [];
-    if (models.length) nodes.push(h('p', { class: 'lab' }, 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; }, humanModel));
-    if (curEfforts.length) nodes.push(h('p', { class: 'lab' }, 'Effort'), sheetSeg(curEfforts, pick.effort, (v) => { pick.effort = v; }, humanEffort));
+    if (models.length) nodes.push(h('p', { class: 'lab' }, 'Model'), sheetSeg(models, pick.model, (v) => { pick.model =
+      v; }, humanModel));
+    if (curEfforts.length) nodes.push(h('p', { class: 'lab' }, 'Effort'), sheetSeg(curEfforts, pick.effort, (v) => {
+      pick.effort = v; }, humanEffort));
     dynamic.replaceChildren(...nodes);
   }
   syncHarness();
   const parts = [h('p', { class: 'lab' }, 'Name'), name, h('p', { class: 'lab' }, 'Folder'), folder];
   if (items.length > 1) {
-    parts.push(h('p', { class: 'lab' }, 'Harness'), sheetSeg(items.map((x) => x.id), pick.harness, (v) => { pick.harness = v; syncHarness(); }, (id) => harnessLabel(id)));
+    parts.push(h('p', { class: 'lab' }, 'Harness'), sheetSeg(items.map((x) => x.id), pick.harness, (v) => {
+      pick.harness = v; syncHarness(); }, (id) => harnessLabel(id)));
   }
   parts.push(dynamic, h('p', { class: 'lab' }, 'Task'), task);
   const { ok } = sheetForm({

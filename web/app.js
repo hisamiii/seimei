@@ -1,9 +1,12 @@
 // The page: the stream from the server, the destinations, and the header and navigation rail around them.
-import { $, h, svg, ICON } from './dom.js';
-import { S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, getJSON, setHello, createStream } from './core.js';
+import { $, h, button, svg, ICON } from './dom.js';
+import { S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, getJSON, setHello,
+  createStream } from './core.js';
 import { sheetOpen, closeSheet, sheetPop, segmented } from './ui.js';
-import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, setCommands } from './chat.js';
-import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, sessionOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
+import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals,
+  toBottom, showLane, following, nearBottom, goToEvent, setCommands } from './chat.js';
+import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, sessionOpen, closePage,
+  archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showLibrary, setPanels, loadWatches } from './pages.js';
 import { showSearch } from './search.js';
@@ -16,14 +19,12 @@ import './voice.js';
 import { artifactOpen, closeArtifact } from './artifact.js';
 import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
 
-$('drawer-btn').append(svg(ICON.menu, 24));
-$('search-btn').append(svg(ICON.search, 22));
-$('talk').append(svg(ICON.talk, 22));
-$('new-thread').append(svg(ICON.newthread, 22));
+for (const [id, path, size] of [['drawer-btn', ICON.menu, 24], ['search-btn', ICON.search, 22], ['talk', ICON.talk, 22],
+  ['new-thread', ICON.newthread, 22], ['attach', ICON.attach, 22], ['send', ICON.send, 20]]) {
+  $(id).append(svg(path, size));
+}
 $('quote').prepend(svg(ICON.reply, 16));
 $('quote-x').append(svg(ICON.close, 16));
-$('attach').append(svg(ICON.attach, 22));
-$('send').append(svg(ICON.send, 20));
 document.querySelector('#fp-card .badge').append(svg(ICON.passkey, 22));
 
 let lastId = 0, replayingReset = false, commandsLoaded = false, commandsInFlight = false;
@@ -37,24 +38,25 @@ function loadCommands() {
 }
 let raw = [];
 const KEEP_CHAT = 300, KEPT_FOR = 4 * 3600e3;
-const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT), at: Date.now() }), S.session.busy ? 5000 : 2500);
+const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT), at: Date.now() }), S.session.busy ?
+  5000 : 2500);
 
 const TABS = ['chat', 'trajectory', 'tasks', 'search', 'threads', 'agents', 'library', 'usage', 'settings'];
-const TITLES = { trajectory: 'Trajectory', tasks: 'Tasks', search: 'Search', threads: 'Side threads', agents: 'Agents', library: 'Library', usage: 'Usage', settings: 'Settings' };
+const TITLES = { trajectory: 'Trajectory', tasks: 'Tasks', search: 'Search', threads: 'Side threads', agents: 'Agents',
+  library: 'Library', usage: 'Usage', settings: 'Settings' };
 const titleFor = (tab) => (tab === 'chat' ? brand() : TITLES[tab]);
 const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t === 'tasks' ? 'tasks-page' : t)]));
 const SHOW = {
   trajectory: () => showLane('t'),
   tasks: () => { ensureTasks(); renderTasks(); },
-  search: showSearch,
-  threads: showThreads,
-  agents: showAgents,
+  search: showSearch, threads: showThreads, agents: showAgents,
   library: () => showLibrary(),
   usage: renderUsage,
 };
 
 const laneSeg = segmented({
-  values: ['c', 't'], value: 'c', labelOf: (v) => (v === 'c' ? 'Chat' : 'Trajectory'), ariaLabel: 'Chat lane', cls: 'lane-seg',
+  values: ['c', 't'], value: 'c', labelOf: (v) => (v === 'c' ? 'Chat' : 'Trajectory'), ariaLabel: 'Chat lane', cls:
+    'lane-seg',
   onChange: (v) => showLane(v),
 });
 $('lane-seg').append(laneSeg);
@@ -78,7 +80,8 @@ function show(tab) {
   for (const t of TABS) pages[t].hidden = t !== tab;
   document.body.dataset.tab = tab;
   document.body.dataset.lane = S.lane;
-  if (was && was !== tab && !reduced()) pages[tab].animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: 'linear(0, .241, .548, .757, .876, .938, .97, .986, .993, .997, 1)' });
+  if (was && was !== tab && !reduced()) pages[tab].animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing:
+    'linear(0, .241, .548, .757, .876, .938, .97, .986, .993, .997, 1)' });
   if (tab === 'chat') {
     showLane('c');
     if (was !== 'chat' && following()) requestAnimationFrame(toBottom);
@@ -102,7 +105,8 @@ for (const t of TABS) pages[t].addEventListener('scroll', liftSoon, { passive: t
 
 function go(tab) {
   if (tab === S.tab) {
-    pages[tab].scrollTo({ top: tab === 'chat' || tab === 'trajectory' ? pages[tab].scrollHeight : 0, behavior: reduced() ? 'auto' : 'smooth' });
+    pages[tab].scrollTo({ top: tab === 'chat' || tab === 'trajectory' ? pages[tab].scrollHeight : 0, behavior: reduced(
+      ) ? 'auto' : 'smooth' });
     return;
   }
   if (tab === 'chat') {
@@ -123,7 +127,8 @@ nav.thread = openThread;
 nav.agent = openPage;
 nav.threadsArchive = () => {
   const openArch = () => { go('threads'); openThreadsArch(); };
-  if (pageOpen()) thenGo(openArch); else openArch();
+  if (pageOpen()) thenGo(openArch);
+  else openArch();
 };
 nav.chatEvent = (lane, id) => {
   const jump = () => requestAnimationFrame(() => goToEvent(lane, id));
@@ -225,7 +230,8 @@ function handle(ev) {
     raw.push(ev);
     if (raw.length > 2 * KEEP_CHAT) raw = raw.slice(-KEEP_CHAT);
     saveChat();
-    if (!replayingReset && !chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) S.unread = (S.unread || 0) + 1;
+    if (!replayingReset && !chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(
+      ev.type)) S.unread = (S.unread || 0) + 1;
     renderSoon();
   } else if (ev.type === 'reset') {
     replayingReset = true;
@@ -261,7 +267,8 @@ hooks.ensureTasks = ensureTasks;
 
 function sendPresence() {
   const view = document.hidden ? 'hidden' : (sessionOpen() ? 'session' : (pageOpen() ? 'agents' : S.tab));
-  fetch('api/presence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view }), keepalive: document.hidden }).catch(() => null);
+  fetch('api/presence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+    view }), keepalive: document.hidden }).catch(() => null);
 }
 hooks.presence = () => { if (S.online) sendPresence(); };
 const syncHidden = () => document.documentElement.classList.toggle('doc-hidden', document.hidden);
@@ -290,7 +297,8 @@ const stream = createStream({
   onHidden: () => { sendPresence(); keep.flush(); },
   onVisible: () => {
     sendPresence();
-    navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications()).then((ns) => ns?.forEach((n) => n.close())).catch(() => null);
+    navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications()).then((ns) => ns?.forEach((n) =>
+      n.close())).catch(() => null);
   },
   onPageHide: () => keep.flush(),
 });
@@ -332,7 +340,8 @@ async function start() {
   let startWait = 2000;
   while (!kept?.length && !res?.ok && res?.status !== 401) {
     stream.lost();
-    await waitToRetry(document.hidden || navigator.onLine === false ? 60000 : Math.round(startWait * (0.8 + Math.random() * 0.4)));
+    await waitToRetry(document.hidden || navigator.onLine === false ? 60000 : Math.round(startWait * (0.8 + Math.random(
+      ) * 0.4)));
     startWait = Math.min(startWait * 2, 30000);
     if (document.hidden || navigator.onLine === false) continue;
     res = await fetch(url).catch(() => null);
@@ -352,12 +361,12 @@ async function start() {
     S.session = r.state;
     setWorkers({ list: r.workers, total: r.workers.length });
     if (r.threads) setThreads(r.threads);
-    if (Array.isArray(r.panels)) setPanels(r.panels); else loadWatches();
+    if (Array.isArray(r.panels)) setPanels(r.panels);
+    else loadWatches();
     loadTasks();
   }
   autosize();
-  const hash = location.hash;
-  const isDeep = /^#(thread=|worker\/|session\/)/.test(hash);
+  const hash = location.hash, isDeep = /^#(thread=|worker\/|session\/)/.test(hash);
   if (!kept?.length || isDeep) show(isDeep ? 'chat' : hash.slice(1) || 'chat');
   if (isDeep) openFromHash(hash);
   render();

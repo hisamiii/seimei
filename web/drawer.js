@@ -1,5 +1,5 @@
 // The navigation rail: 5 M3E destinations, up to 3 recent threads, and Usage/Settings at the foot.
-import { $, h, svg, patch, ICON } from './dom.js';
+import { $, h, button, svg, patch, ICON } from './dom.js';
 import { S, hooks, brand, fmtPct, reduced, viewing } from './core.js';
 import { overlay, sheetOpen, ring } from './ui.js';
 import { pageOpen, activePage, openDraft } from './agents.js';
@@ -9,14 +9,12 @@ import { tone, primaryUsageWindow } from './usage.js';
 import { artifactOpen } from './artifact.js';
 
 const wrap = $('drawer'), panel = $('drawer-nav'), list = $('drawer-list'), foot = $('drawer-foot');
-const rail = matchMedia('(min-width: 600px)');
-const isRail = () => rail.matches;
+const rail = matchMedia('(min-width: 600px)'), isRail = () => rail.matches;
 export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {}, chatEvent: () => {} };
 let after = null;
 
 const ov = overlay({ wrap, panel, stateKey: 'drawer', animOut: 'drawerOut' });
 export const drawerOpen = () => !isRail() && ov.isOpen();
-
 const isSubswarm = (t) => !!(t.shikigami || t.by === 'seimei' || t.multi || t.kind === 'subswarm');
 const threadAttn = (t) => Number(t.attn || t.asks || 0) || (t.state === 'asking' || t.state === 'failed' ? 1 : 0);
 
@@ -25,28 +23,24 @@ function ensureUI() {
   if (ui) return ui;
   const dest = {};
   const item = (tab, icon, label, trail = null) => {
-    const b = h('button', { class: 'ditem sl', type: 'button', dataset: { go: tab } }, svg(icon, 20), h('span', { class: 'lbl' }, label), trail);
+    const b = button('ditem sl', { dataset: { go: tab } }, svg(icon, 20), h('span', { class: 'lbl' }, label), trail);
     dest[tab] = b;
     return b;
   };
   const tasksCount = h('span', { class: 'dcount' });
-  const dests = [
-    item('chat', ICON.thr, 'Chat'),
-    item('tasks', ICON.tasks, 'Tasks', tasksCount),
-    item('agents', ICON.agents, 'Agents'),
-    item('threads', ICON.thread, 'Threads'),
-    item('library', ICON.files, 'Library'),
-  ];
+  const dests = [item('chat', ICON.thr, 'Chat'), item('tasks', ICON.tasks, 'Tasks', tasksCount), item('agents',
+    ICON.agents, 'Agents'),
+    item('threads', ICON.thread, 'Threads'), item('library', ICON.files, 'Library')];
   const recentsHead = h('div', { class: 'dsec' }, h('span', { class: 'dsec-lbl' }, 'Recents'),
-    h('button', { class: 'dsec-add sl', type: 'button', dataset: { go: 'threads' } }, 'See all'));
+    button('dsec-add sl', { dataset: { go: 'threads' } }, 'See all'));
   const recents = h('div', { class: 'drecents' });
   list.replaceChildren(...dests, recentsHead, recents);
 
-  const usageRing = ring(0, 24);
-  const uFill = usageRing.querySelector('.f');
-  const uTime = h('time', { hidden: true });
-  const usageBtn = h('button', { class: 'ditem sl', type: 'button', dataset: { go: 'usage' } }, usageRing, h('span', { class: 'lbl' }, 'Usage'), uTime);
-  const settingsBtn = h('button', { class: 'ditem sl', type: 'button', dataset: { go: 'settings' } }, svg(ICON.tune, 20), h('span', { class: 'lbl' }, 'Settings'));
+  const usageRing = ring(0, 24), uFill = usageRing.querySelector('.f'), uTime = h('time', { hidden: true });
+  const usageBtn = button('ditem sl', { dataset: { go: 'usage' } }, usageRing, h('span', { class: 'lbl' }, 'Usage'),
+    uTime);
+  const settingsBtn = button('ditem sl', { dataset: { go: 'settings' } }, svg(ICON.tune, 20), h('span', { class:
+    'lbl' }, 'Settings'));
   foot.replaceChildren(usageBtn, settingsBtn);
   ui = { dest, tasksCount, recentsHead, recents, usageBtn, uFill, uTime, settingsBtn };
   return ui;
@@ -54,7 +48,8 @@ function ensureUI() {
 
 function setOn(b, on) {
   b.classList.toggle('on', on);
-  if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  if (on) b.setAttribute('aria-current', 'page');
+  else b.removeAttribute('aria-current');
 }
 function setCount(b, n) {
   let c = b.querySelector(':scope > .dcount');
@@ -66,8 +61,7 @@ function setCount(b, n) {
 
 export function renderDrawer() {
   if (!drawerOpen() && !isRail()) return;
-  const d = ensureUI();
-  const tab = S.tab, open = activePage();
+  const d = ensureUI(), tab = S.tab, open = activePage();
   setOn(d.dest.chat, ['chat', 'trajectory', 'search'].includes(tab) && !open);
   setOn(d.dest.tasks, tab === 'tasks' && !open);
   setOn(d.dest.agents, tab === 'agents' && !open);
@@ -76,20 +70,19 @@ export function renderDrawer() {
   setCount(d.dest.tasks, S.tasksCount || 0);
 
   const live = S.threads.slice(0, 3);
-  const rows = live.map((t) => {
+  patch(d.recents, live.map((t) => {
     const attn = threadAttn(t);
-    return h('button', { class: 'ditem sl', type: 'button', dataset: { key: `t:${t.id}`, thread: t.id } },
-      svg(isSubswarm(t) ? ICON.subswarm : THR, 20), h('span', { class: 'lbl' }, t.name),
-      attn ? h('span', { class: 'dcount warn' }, attn > 99 ? '99+' : String(attn)) : null);
-  });
-  patch(d.recents, rows, 'key');
+    return button('ditem sl', { dataset: { key: `t:${t.id}`, thread: t.id } }, svg(isSubswarm(t) ? ICON.subswarm : THR,
+      20),
+      h('span', { class: 'lbl' }, t.name), attn ? h('span', { class: 'dcount warn' }, attn > 99 ? '99+' : String(
+        attn)) : null);
+  }), 'key');
   d.recentsHead.hidden = !live.length;
   d.recents.hidden = !live.length;
 
   const w = primaryUsageWindow(S.usage);
   const pct = w ? Math.min(Math.max(Number(w.utilization || 0) * 100, 0), 100) : 0;
-  const pctText = w ? fmtPct(w.utilization) : '';
-  const label = w?.label || 'Quota window';
+  const pctText = w ? fmtPct(w.utilization) : '', label = w?.label || 'Quota window';
   const t = !w ? '' : S.usage.status === 'rejected' ? 'bad' : tone(w.utilization);
   setOn(d.usageBtn, tab === 'usage' && !open);
   d.usageBtn.classList.toggle('warn', t === 'warn');
@@ -106,8 +99,7 @@ export function renderDrawer() {
 }
 
 function syncDrawerFade() {
-  const more = list.scrollHeight - list.scrollTop - list.clientHeight > 6;
-  list.classList.toggle('has-more', more);
+  list.classList.toggle('has-more', list.scrollHeight - list.scrollTop - list.clientHeight > 6);
 }
 list.addEventListener('scroll', syncDrawerFade, { passive: true });
 addEventListener('resize', syncDrawerFade);
@@ -115,7 +107,7 @@ hooks.drawer = renderDrawer;
 
 panel.addEventListener('click', (e) => {
   const go = e.target.closest('[data-go]');
-  if (go) { pick(() => nav.go(go.dataset.go)); return; }
+  if (go) return pick(() => nav.go(go.dataset.go));
   const th = e.target.closest('[data-thread]');
   if (th) pick(() => nav.thread(th.dataset.thread));
 });
@@ -145,8 +137,7 @@ export function closeDrawer() {
   }
 }
 export function drawerPop() {
-  const handled = ov.pop();
-  if (!handled) return false;
+  if (!ov.pop()) return false;
   if (ov.isOpen()) return true;
   const run = after;
   after = null;
@@ -169,7 +160,6 @@ if (isRail()) requestAnimationFrame(() => { renderDrawer(); loadWatches(); });
 $('drawer-btn').addEventListener('click', openDrawer);
 $('drawer-scrim').addEventListener('click', closeDrawer);
 
-// Sideways swipe opens the drawer, and one back to the left closes it.
 const SLOP = 10, COMMIT = 56, HOLD = 500;
 let swipe = null;
 function takes(el, right) {
@@ -188,12 +178,12 @@ function endSwipe() {
 function onSwipeMove(e) {
   if (!swipe) return endSwipe();
   if (e.touches.length !== 1) return endSwipe();
-  const p = e.touches[0];
-  const dx = p.clientX - swipe.x, dy = p.clientY - swipe.y;
+  const p = e.touches[0], dx = p.clientX - swipe.x, dy = p.clientY - swipe.y;
   if (!swipe.ours) {
     if (Math.hypot(dx, dy) < SLOP) return;
     const right = dx > 0;
-    if (Math.abs(dx) <= Math.abs(dy) || right === swipe.open || e.timeStamp - swipe.t > HOLD || (!swipe.open && takes(swipe.el, right))) return endSwipe();
+    if (Math.abs(dx) <= Math.abs(dy) || right === swipe.open || e.timeStamp - swipe.t > HOLD || (!swipe.open && takes(
+      swipe.el, right))) return endSwipe();
     swipe.ours = true;
   }
   if (e.cancelable) e.preventDefault();
