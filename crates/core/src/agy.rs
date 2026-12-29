@@ -288,11 +288,6 @@ pub fn held() -> Vec<Held> {
     })
 }
 
-/// Whether a session list key is an `agy` session's.
-pub fn is_key(pid: i64) -> bool {
-    sessions::in_key_band(BAND, pid)
-}
-
 /// The key an `agy` session's row has in the session list: above real pids, dsh keys and Vibe keys, stable across scans.
 pub fn key(sid: &str) -> i64 {
     sessions::synthetic_key(BAND, sid)
@@ -1429,14 +1424,6 @@ fn timeline_from_steps(steps: &[Value], from: Option<u64>) -> Value {
     json!({"events": events, "next": next, "reset": reset})
 }
 
-/// The open question and running call, read now: what the session's page shows under its events.
-pub fn now_open(row: &Live) -> Result<Value, String> {
-    let path = transcript_of(row)?;
-    let db = db_of(row);
-    let steps = read_steps_cached(&path, db.as_deref())?;
-    Ok(brief(&steps))
-}
-
 impl SessionSource for Source {
     fn kind(&self) -> &'static str {
         KIND
@@ -1907,11 +1894,6 @@ pub fn context_used(root: Option<&Path>, sid: &str) -> i64 {
     cursor_for(root, sid).map_or(0, |c| c.context_used)
 }
 
-/// Latest `PLANNER_RESPONSE` token snapshot from an Antigravity transcript.
-pub fn last_step_usage(root: Option<&Path>, sid: &str) -> Option<StepUsage> {
-    cursor_for(root, sid).and_then(|c| c.recent_steps.back().cloned())
-}
-
 /// Cumulative token totals per model from an Antigravity transcript, in the shape `Usage::turn` takes.
 pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
     let c = cursor_for(root, sid)?;
@@ -2116,8 +2098,8 @@ mod tests {
     #[test]
     fn a_key_is_above_every_pid_dsh_and_vibe_key() {
         let k = key("b09262f6-c555-4097-9504-82052424fd98");
-        assert!(is_key(k) && !crate::dsh_web::is_key(k) && !crate::vibe::is_key(k));
-        assert!(!is_key(crate::vibe::key("b09262f6-c555-4097-9504-82052424fd98")));
+        assert!(sessions::in_key_band(BAND, k) && !crate::dsh_web::is_key(k) && !crate::vibe::is_key(k));
+        assert!(!sessions::in_key_band(BAND, crate::vibe::key("b09262f6-c555-4097-9504-82052424fd98")));
         assert_eq!(k, key("b09262f6-c555-4097-9504-82052424fd98"));
     }
 

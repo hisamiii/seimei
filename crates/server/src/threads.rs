@@ -141,13 +141,6 @@ pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
     Ok(ok(app.pool.thread_row(&w)))
 }
 
-pub async fn rename(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
-    app.pool.rename_thread(&w, &as_text(&b["name"])).map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
-    Ok(ok(app.pool.thread_row(&w)))
-}
-
 pub async fn archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
     let w = thread_of(&app, &id)?;
     let b = body(&bytes)?;
