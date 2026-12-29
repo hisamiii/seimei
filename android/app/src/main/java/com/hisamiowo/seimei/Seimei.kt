@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
@@ -67,6 +68,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     var themeMode by mutableStateOf(prefs.themeMode)
         private set
     var accent by mutableStateOf(prefs.accent)
+        private set
+    var flavor by mutableStateOf(prefs.flavor)
         private set
 
     private fun applyHello(hello: JSONObject?) {
@@ -213,7 +216,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     override fun onStreamOpen() {
         awaySince = null
         tasksStale = true
-        if (tab == "chat" && lane == "k") ensureBoard()
+        if (tab == "tasks") ensureBoard()
     }
     override suspend fun onBeforeRestore() {
         if (board == null) {
@@ -526,10 +529,11 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         phase = Phase.Locked
     }
 
-    fun setTheme(name: String? = null, mode: String? = null, accent: String? = null) {
+    fun setTheme(name: String? = null, mode: String? = null, accent: String? = null, flavor: String? = null) {
         if (name != null) { prefs.theme = name; theme = name }
         if (mode != null) { prefs.themeMode = mode; themeMode = mode }
         if (accent != null) { prefs.accent = accent; this.accent = accent }
+        if (flavor != null) { prefs.flavor = flavor; this.flavor = flavor }
     }
 
     /** Hands the server this phone's wallpaper seed, so the web page's Material You matches it.
@@ -631,7 +635,14 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     fun showLane(l: String, key: String? = null) {
         lane = l
         goto = key
+        tab = when (l) {
+            "t" -> "trajectory"
+            "k" -> "tasks"
+            else -> "chat"
+        }
         if (l == "k") ensureBoard()
+        if (l == "c" && page == null) unread = 0
+        presence()
     }
 
     /** A swipe on a message of seimei's or a card, or "Reply in chat" in the trajectory: the next send answers it. */
@@ -724,8 +735,13 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         tab = t
         when (t) {
             "chat" -> {
+                lane = "c"
                 if (page == null) unread = 0
-                if (lane == "k") ensureBoard()
+            }
+            "trajectory" -> lane = "t"
+            "tasks" -> {
+                lane = "k"
+                ensureBoard()
             }
             "agents" -> refreshAll(force = true)
             "threads" -> {
@@ -843,12 +859,43 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     // ---------- watches and search ----------
 
-    fun removeWatch(id: String) {
+    fun panelAction(panelId: String, actionId: String, itemId: String = "") {
         viewModelScope.launch {
             try {
-                api.post("api/watches/$id/remove")
-                watches = watches.filter { it.str("id") != id }
-                snack = "Removed"
+                api.post("api/panels/$panelId/$actionId", if (itemId.isNotEmpty()) JSONObject().put("id", itemId) else JSONObject())
+                if (panelId == "watches" && actionId == "remove") {
+                    watches = watches.filter { it.str("id") != itemId }
+                    snack = "Removed"
+                }
+                loadWatches()
+            } catch (e: HttpError) {
+                if (e.code == 404 && panelId == "watches" && actionId == "remove" && itemId.isNotEmpty()) {
+                    removeWatchLegacy(itemId)
+                } else snack = errorOf(e)
+            } catch (e: IOException) {
+                snack = errorOf(e)
+            }
+        }
+    }
+
+    private suspend fun removeWatchLegacy(id: String) {
+        try {
+            api.post("api/watches/$id/remove")
+            watches = watches.filter { it.str("id") != id }
+            snack = "Removed"
+        } catch (e: IOException) {
+            snack = errorOf(e)
+        }
+    }
+
+    fun removeWatch(id: String) = panelAction("watches", "remove", id)
+
+    /** Retries a failed worker by sending a follow-up turn. */
+    fun workerRetry(id: String) {
+        viewModelScope.launch {
+            try {
+                api.post("api/workers/$id/send", JSONObject().put("text", "Please retry.").put("files", org.json.JSONArray()))
+                snack = "Retrying"
             } catch (e: IOException) {
                 snack = errorOf(e)
             }
@@ -1720,44 +1767,10 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             raw[3] == '8'.code.toByte() && (raw[4] == '7'.code.toByte() || raw[4] == '9'.code.toByte()) &&
             raw[5] == 'a'.code.toByte()
 
-        /** Returns true when [raw] is a GIF87a/GIF89a stream containing more than one image frame. */
-        fun isAnimatedGif(raw: ByteArray): Boolean {
-            if (!isGifBytes(raw) || raw.size < 14) return false
-            val packed = raw[10].toInt() and 0xFF
-            var i = 13 + if ((packed and 0x80) != 0) 3 * (1 shl ((packed and 0x07) + 1)) else 0
-            var frames = 0
-            while (i < raw.size) {
-                when (raw[i].toInt() and 0xFF) {
-                    0x3B -> return false
-                    0x00 -> i++
-                    0x2C -> {
-                        frames++
-                        if (frames > 1) return true
-                        if (i + 10 > raw.size) return false
-                        val lp = raw[i + 9].toInt() and 0xFF
-                        i += 10 + if ((lp and 0x80) != 0) 3 * (1 shl ((lp and 0x07) + 1)) else 0
-                        if (i >= raw.size) return false
-                        i++ // LZW minimum code size
-                        while (i < raw.size) {
-                            val len = raw[i++].toInt() and 0xFF
-                            if (len == 0) break
-                            i += len
-                        }
-                    }
-                    0x21 -> {
-                        if (i + 2 >= raw.size) return false
-                        i += 2 // introducer + label
-                        while (i < raw.size) {
-                            val len = raw[i++].toInt() and 0xFF
-                            if (len == 0) break
-                            i += len
-                        }
-                    }
-                    else -> return false
-                }
-            }
-            return false
-        }
+        /** Returns true when [raw] is an animated GIF via Android's native ImageDecoder (minSdk 30). */
+        fun isAnimatedGif(raw: ByteArray): Boolean = isGifBytes(raw) && runCatching {
+            ImageDecoder.decodeDrawable(ImageDecoder.createSource(raw)) is AnimatedImageDrawable
+        }.getOrDefault(false)
 
         /** Adds a matching image extension when a keyboard/content URI reports a bare display name like "file". */
         fun nameWithExt(name: String, mime: String): String {

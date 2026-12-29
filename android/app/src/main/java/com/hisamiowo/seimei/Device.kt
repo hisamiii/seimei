@@ -39,6 +39,10 @@ class Prefs(ctx: Context) : BasePrefs(ctx, BuildConfig.SERVER) {
     var accent: String?
         get() = str("accent") ?: serverTheme?.optString("accent")?.ifEmpty { null }
         set(v) = put("accent", v)
+    /** Catppuccin dark flavor: mocha, macchiato, or frappe. */
+    var flavor: String
+        get() = str("flavor", "mocha")
+        set(v) = put("flavor", v)
     var seedSent: String?
         get() = str("seedSent")
         set(v) = put("seedSent", v)

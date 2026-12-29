@@ -17,6 +17,10 @@ class ThemeTest {
         assertEquals(MOCHA.primary, cs.surfaceTint)
         assertEquals(MOCHA.surfaceLowest, cs.surfaceDim)
         assertEquals(MOCHA.containerHighest, cs.surfaceBright)
+        assertEquals(Color(0xFF242535), cs.surfaceContainer)
+        assertEquals(Color(0xFF2B2B3D), cs.surfaceContainerHigh)
+        assertEquals(Color(0xFF313244), cs.surfaceContainerHighest)
+        assertEquals(Color(0xFF11111B), cs.onPrimary)
     }
 
     @Test fun oledThemeUsesTrueBlackBaseAndMonotonicElevation() {

@@ -71,21 +71,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.Path
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.TextField
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.requiredSize
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.TextField
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
 
 // The Tasks lane, as on the web page (tasks.js). Now: what needs the user, what runs and how far, and each shikigami's next.
 // All tasks: one row per project; done items fold into "N done", and work done over a day ago goes to the Archived row.
@@ -96,7 +89,8 @@ data class Step(val title: String, val state: String)
 data class Task(val id: String, val title: String, val project: String, val owner: String, val state: String, val worker: String?,
                 val pos: Int = 0, val steps: List<Step> = emptyList(), val doneAt: Double = 0.0,
                 /** Days a parked item (paused, or of a paused project) went untouched, from STALE_DAYS on; else 0. */
-                val stale: Int = 0) {
+                val stale: Int = 0,
+                val note: String = "") {
     val you get() = owner == "you"
     val mine get() = you && state == "open"
     val stepsDone get() = steps.count { it.state == "completed" }
@@ -132,7 +126,8 @@ fun task(t: JSONObject, held: Set<String> = emptySet(), at: Double = System.curr
     return Task(t.str("id"), t.str("title"), t.str("project"), t.str("owner"), state, t.str("worker").ifEmpty { null }, t.optInt("pos"),
         t.optJSONArray("steps").objects().map { Step(it.str("title"), it.str("state")) },
         t.optDouble("done_at", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-        if (parked && idle >= STALE_DAYS * 86400.0) (idle / 86400).toInt() else 0)
+        if (parked && idle >= STALE_DAYS * 86400.0) (idle / 86400).toInt() else 0,
+        t.str("note"))
 }
 
 /** Each shikigami's next: its first open task in queue order. */
@@ -190,6 +185,7 @@ fun TasksTab(vm: Seimei) {
     var doneShown by rememberSaveable { mutableStateOf(listOf<String>()) }
     var pausedShown by rememberSaveable { mutableStateOf(false) }
     var moreMine by rememberSaveable { mutableStateOf(false) }
+    var detailTask by remember { mutableStateOf<Task?>(null) }
     if (vm.taskArchOpen) return TaskArchive(vm, b)
     Column(Modifier.fillMaxSize()) {
         if (b == null || (b.tasks.isEmpty() && b.archived == 0)) {
@@ -210,12 +206,14 @@ fun TasksTab(vm: Seimei) {
         LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp)) {
             item(key = "view") { ViewSwitch(view) { view = it } }
-            if (view == "now") nowItems(vm, nowBoard, moreMine) { moreMine = true }
+            if (view == "now") nowItems(vm, nowBoard, moreMine, onMore = { moreMine = true }, onDetail = { detailTask = it })
             else allItems(vm, b, doneShown, pausedShown,
                 fold = { doneShown = if (it in doneShown) doneShown - it else doneShown + it },
-                paused = { pausedShown = !pausedShown })
+                paused = { pausedShown = !pausedShown },
+                onDetail = { detailTask = it })
         }
     }
+    detailTask?.let { t -> TaskDetailSheet(vm, t) { detailTask = null } }
 }
 
 /** Now / All tasks: shared M3E connected button group. */
@@ -235,40 +233,39 @@ private fun TaskGroupTitle(title: String, n: Int?, color: Color) {
         append(title)
         if (n != null) withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = color.copy(alpha = .75f))) { append("  $n") }
     }, color = color, style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(start = 16.dp, top = 20.dp, bottom = 8.dp).semantics { heading() })
+        modifier = Modifier.padding(start = 4.dp, top = 20.dp, bottom = 8.dp).semantics { heading() })
 }
 
-private fun LazyListScope.group(key: String, rows: List<Pair<String, @Composable (Shape) -> Unit>>, outer: Dp = 20.dp, inner: Dp = 4.dp) {
+private fun LazyListScope.group(key: String, rows: List<Pair<String, @Composable (Shape) -> Unit>>, outer: Dp = 16.dp, inner: Dp = 4.dp) {
     itemsIndexed(rows, key = { _, r -> "$key:${r.first}" }) { i, (_, row) ->
         if (i > 0) Spacer(Modifier.height(2.dp))
         row(segment(i, rows.size, outer, inner))
     }
 }
 
-private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, more: () -> Unit) {
+private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, onMore: () -> Unit, onDetail: (Task) -> Unit) {
     if (n.needs > 0) {
         item(key = "needs") { TaskGroupTitle("Needs you", n.needs, LocalTokens.current.warn) }
         val mine = if (moreMine) n.mine else n.mine.take(1)
         val rows = buildList<Pair<String, @Composable (Shape) -> Unit>> {
-            n.asks.forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "ask", listOf(t.owner, "question"), warm = true) }) }
-            n.review.forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "review", listOf(t.owner, "review"), warm = true) }) }
-            mine.forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "you", listOf("your task"), warm = true) }) }
-            if (n.mine.size > mine.size) add("more" to { s -> More("Show ${n.mine.size - mine.size} more", s, more) })
+            n.asks.forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "ask", listOf(t.owner, "question"), warm = true, onOpen = { onDetail(t) }) }) }
+            n.review.forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "review", listOf(t.owner, "review"), warm = true, onOpen = { onDetail(t) }) }) }
+            mine.forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "you", listOf("your task"), warm = true, onOpen = { onDetail(t) }) }) }
+            if (n.mine.size > mine.size) add("more" to { s -> More("Show ${n.mine.size - mine.size} more", s, onMore) })
         }
-        // Needs you, the hero: its own corner set against the routine groups
-        group("n", rows, 28.dp, 8.dp)
+        group("n", rows)
     } else item(key = "clear") { AllClear(vm) }
     if (n.running.isNotEmpty()) {
         item(key = "running") { TaskGroupTitle("Running", n.running.size, MaterialTheme.colorScheme.primary) }
-        group("r", n.running.map { t -> t.id to { s: Shape -> TaskRow(vm, t, s, "run", listOfNotNull(t.owner, t.current), bar = true) } })
+        group("r", n.running.map { t -> t.id to { s: Shape -> TaskRow(vm, t, s, "run", listOfNotNull(t.owner, t.current), bar = true, onOpen = { onDetail(t) }) } })
     }
     if (n.next.isNotEmpty()) {
         item(key = "next") { TaskGroupTitle("Up next", null, LocalExtra.current.text2) }
-        group("x", n.next.map { t -> t.id to { s: Shape -> TaskRow(vm, t, s, "open", listOf(t.owner)) } })
+        group("x", n.next.map { t -> t.id to { s: Shape -> TaskRow(vm, t, s, "open", listOf(t.owner), onOpen = { onDetail(t) }) } })
     }
 }
 
-private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>, pausedShown: Boolean, fold: (String) -> Unit, paused: () -> Unit) {
+private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>, pausedShown: Boolean, fold: (String) -> Unit, paused: () -> Unit, onDetail: (Task) -> Unit) {
     val nexts = b.nexts
     fun rows(ps: List<Project>) = ps.flatMap { p ->
         val open = vm.boardOpen.optBoolean(p.name)
@@ -276,23 +273,22 @@ private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>
             add("p:${p.name}" to { s -> ProjectRow(p, open, s) { vm.toggleProject(p.name, !open) } })
             if (!open) return@buildList
             fun own(t: Task) = if (t.owner == t.project || t.you) emptyList() else listOf(t.owner)
-            // Done first, quiet and folded, oldest at the top: the timeline runs down into the current item
             if (p.done.isNotEmpty()) {
                 val shown = p.name in doneShown
                 add("f:${p.name}" to { s -> Fold(if (shown) "Hide done" else "${p.done.size} done", s) { fold(p.name) } })
-                if (shown) p.done.asReversed().forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "done", own(t) + "done", inset = true, ref = true) }) }
+                if (shown) p.done.asReversed().forEach { t -> add(t.id to { s -> TaskRow(vm, t, s, "done", own(t) + "done", inset = true, ref = true, onOpen = { onDetail(t) }) }) }
             }
             p.live.forEach { t ->
                 add(t.id to { s ->
                     when {
-                        t.state == "asks" -> TaskRow(vm, t, s, "ask", own(t) + "question", inset = true, warm = true, ref = true)
-                        t.state == "review" -> TaskRow(vm, t, s, "review", own(t) + "review", inset = true, ref = true)
-                        t.state == "running" -> TaskRow(vm, t, s, "run", own(t) + (t.current ?: "running"), inset = true, bar = true, ref = true)
+                        t.state == "asks" -> TaskRow(vm, t, s, "ask", own(t) + "question", inset = true, warm = true, ref = true, onOpen = { onDetail(t) })
+                        t.state == "review" -> TaskRow(vm, t, s, "review", own(t) + "review", inset = true, ref = true, onOpen = { onDetail(t) })
+                        t.state == "running" -> TaskRow(vm, t, s, "run", own(t) + (t.current ?: "running"), inset = true, bar = true, ref = true, onOpen = { onDetail(t) })
                         t.stale > 0 -> TaskRow(vm, t, s, if (t.you) "you" else "open", own(t) + t.state + "untouched ${t.stale} days",
-                            inset = true, ref = !t.you)
-                        t.you -> TaskRow(vm, t, s, "you", listOf(if (t.state == "paused") "paused" else "your task"), inset = true)
+                            inset = true, ref = !t.you, onOpen = { onDetail(t) })
+                        t.you -> TaskRow(vm, t, s, "you", listOf(if (t.state == "paused") "paused" else "your task"), inset = true, onOpen = { onDetail(t) })
                         else -> TaskRow(vm, t, s, "open", own(t) + (if (t.id in nexts) "next" else if (t.state == "paused") "paused" else "open"),
-                            inset = true, ref = true)
+                            inset = true, ref = true, onOpen = { onDetail(t) })
                     }
                 })
             }
@@ -315,7 +311,7 @@ private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>
         val n = held.size
         Column(Modifier.padding(top = 12.dp)) {
             ProjectRow(Project(if (n == 1) "1 paused project" else "$n paused projects", true, emptyList(), emptyList()), pausedShown,
-                if (pausedShown) segment(0, 2, 20.dp, 4.dp) else RoundedCornerShape(20.dp), sub = held.joinToString(", ") { it.name }, onClick = paused)
+                if (pausedShown) segment(0, 2) else RoundedCornerShape(16.dp), sub = held.joinToString(", ") { it.name }, onClick = paused)
         }
     }
     if (pausedShown) {
@@ -323,7 +319,7 @@ private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>
         val rs = rows(held)
         itemsIndexed(rs, key = { _, r -> "h:${r.first}" }) { i, (_, row) ->
             if (i > 0) Spacer(Modifier.height(2.dp))
-            row(if (i == rs.size - 1) RoundedCornerShape(4.dp, 4.dp, 20.dp, 20.dp) else RoundedCornerShape(4.dp))
+            row(if (i == rs.size - 1) RoundedCornerShape(4.dp, 4.dp, 16.dp, 16.dp) else RoundedCornerShape(4.dp))
         }
     }
     if (done > 0) item(key = "archived") { archived() }
@@ -378,10 +374,89 @@ private fun TaskArchive(vm: Seimei, b: Board?) {
     }
 }
 
-/** A row: optional tile, title, supporting line, optional bar. Rows inside an open project are set in by their text. */
+/** Task detail sheet: rendered Markdown title/note, steps checklist, and agent/tick actions. */
+@Composable
+private fun TaskDetailSheet(vm: Seimei, t: Task, done: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val tk = LocalTokens.current
+    val x = LocalExtra.current
+    val heading = if (t.id.startsWith("#")) "Task ${t.id}" else "Task"
+    Sheet(done, heading) {
+        Md(t.title, 16, cs.onSurface)
+        val facts = buildList {
+            if (t.project.isNotEmpty()) add("Project" to t.project)
+            if (t.owner.isNotEmpty()) add("Owner" to if (t.you) "You" else t.owner)
+            add("State" to t.state.cap())
+            if (t.stale > 0) add("Idle" to "${t.stale} days")
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            facts.forEachIndexed { idx, (k, v) -> Fact(k, v, shape = segment(idx, facts.size)) }
+        }
+        if (t.note.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainerHigh).padding(14.dp)) {
+                Md(t.note, 14, x.text2)
+            }
+        }
+        if (t.steps.isNotEmpty()) {
+            Text("Steps (${t.stepsDone} of ${t.steps.size})", style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), color = x.text2)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                t.steps.forEachIndexed { i, step ->
+                    val completed = step.state == "completed"
+                    val active = step.state == "in_progress"
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(i, t.steps.size))
+                            .background(if (active) cs.primaryContainer else cs.surfaceContainerHigh)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            if (completed) Icons.check else if (active) Icons.spark else Icons.clock,
+                            null,
+                            Modifier.size(18.dp),
+                            tint = when {
+                                completed -> tk.ok
+                                active -> cs.onPrimaryContainer
+                                else -> x.text3
+                            },
+                        )
+                        Text(
+                            mdInline(step.title),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                            color = when {
+                                completed -> x.text3
+                                active -> cs.onPrimaryContainer
+                                else -> cs.onSurface
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+        if (t.worker != null) {
+            FilledTonalButton({ done(); vm.openWorker(t.worker) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Icon(Icons.agents, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Open agent")
+            }
+        }
+        if (t.you) {
+            val isDone = t.state == "done"
+            FilledTonalButton({ vm.tick(t.id, !isDone); done() }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Icon(Icons.check, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (isDone) "Reopen task" else "Mark done")
+            }
+        }
+    }
+}
+
+/** A row: consistent 16dp horizontal axis across Now, All tasks, and Archive. */
 @Composable
 private fun TaskRow(vm: Seimei, t: Task, shape: Shape, kind: String, parts: List<String>, warm: Boolean = false, inset: Boolean = false,
-                    bar: Boolean = false, ref: Boolean = false, pad: Dp = if (inset) 32.dp else 16.dp, q: String = "") {
+                    bar: Boolean = false, ref: Boolean = false, pad: Dp = 16.dp, q: String = "", onOpen: (() -> Unit)? = null) {
     val tk = LocalTokens.current
     val x = LocalExtra.current
     val cs = MaterialTheme.colorScheme
@@ -391,9 +466,10 @@ private fun TaskRow(vm: Seimei, t: Task, shape: Shape, kind: String, parts: List
         else -> cs.surfaceContainer
     }
     val sub = if (warm) tk.onWarnContainer.copy(alpha = .72f) else x.text3
+    val clickAction: (() -> Unit)? = onOpen ?: t.worker?.let { w -> { vm.openWorker(w) } }
     SwipeToTick(vm, t, shape) { Row(
         Modifier.fillMaxWidth().heightIn(min = if (inset) 56.dp else 64.dp).clip(shape).background(bg)
-            .then(if (t.worker != null) Modifier.clickable { vm.openWorker(t.worker) } else Modifier)
+            .then(if (clickAction != null) Modifier.clickable(onClick = clickAction) else Modifier)
             .padding(start = pad, end = 16.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -405,12 +481,11 @@ private fun TaskRow(vm: Seimei, t: Task, shape: Shape, kind: String, parts: List
             ShapeTile(t.owner, 40.dp, tileBg) {
                 Icon(if (ask) Icons.question else Icons.review, null, Modifier.size(20.dp), tint = tileFg)
             }
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(12.dp))
         } else if (t.you) {
-            Tick(vm, t, if (inset) Modifier.padding(end = 8.dp) else Modifier.padding(end = 16.dp))
+            Tick(vm, t, Modifier.padding(end = 12.dp))
         }
         Column(Modifier.weight(1f)) {
-            // What needs the user has emphasized titles
             val loud = warm && !inset
             val mark = cs.primary.copy(alpha = .3f)
             val at = if (q.isEmpty()) -1 else t.title.lowercase().indexOf(q)
@@ -423,7 +498,7 @@ private fun TaskRow(vm: Seimei, t: Task, shape: Shape, kind: String, parts: List
             Text(buildAnnotatedString {
                 val all = parts + (if (ref && t.id.startsWith("#")) listOf(t.id) else emptyList())
                 all.forEachIndexed { i, p ->
-                    if (i > 0) append(" · ")
+                    if (i > 0) append(", ")
                     if (p == "next" && i == all.indexOf("next")) withStyle(SpanStyle(color = cs.primary)) { append(p) }
                     else if (p.startsWith("untouched ")) withStyle(SpanStyle(color = tk.warn, fontWeight = FontWeight.Medium)) { append(p) }
                     else append(p)
@@ -489,52 +564,21 @@ private fun Tick(vm: Seimei, t: Task, modifier: Modifier) {
     }
 }
 
-/** Step progress of a running task: wavy active indicator for determinate or 0-of-N running work, plus tabular step count. */
+/** Step progress of a running task: calm native Material 3 linear bar (no infinite wave) + tabular step count. */
 @Composable
 private fun StepBar(t: Task) {
     val cs = MaterialTheme.colorScheme
     val track = LocalTokens.current.containerHighest
-    val f = if (t.steps.isEmpty()) 0f else t.stepsDone.toFloat() / t.steps.size
-    val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
-    val still = reducedMotion() || !started || !LocalTabVisible.current
-    val shift = if (still) null else rememberInfiniteTransition(label = "wave").animateFloat(
-        0f, 1f, infiniteRepeatable(tween(if (f > 0f) 1200 else 1400, easing = LinearEasing)), label = "shift",
-    )
-    val path = remember { Path() }
-    Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f).height(10.dp).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer().drawBehind {
-            val u = 1.dp.toPx()
-            val h = 4 * u
-            val mid = size.height / 2
-            val lam = 40 * u
-            fun drawWave(left: Float, right: Float, phase: Float) {
-                if (right <= left) return
-                clipRect(left, 0f, right, size.height) {
-                    path.rewind()
-                    var x0 = -lam + phase * lam
-                    path.moveTo(x0, mid)
-                    while (x0 < size.width + lam) {
-                        path.cubicTo(x0 + 5 * u, mid - 3.95f * u, x0 + 15 * u, mid - 3.95f * u, x0 + 20 * u, mid)
-                        path.cubicTo(x0 + 25 * u, mid + 3.95f * u, x0 + 35 * u, mid + 3.95f * u, x0 + 40 * u, mid)
-                        x0 += lam
-                    }
-                    drawPath(path, cs.primary, style = Stroke(h, cap = StrokeCap.Round))
-                }
-            }
-            if (f > 0f) {
-                val w = size.width * f
-                val gap = 4 * u
-                drawWave(0f, w, shift?.value ?: 0f)
-                if (size.width - w - gap > 0f) drawRoundRect(track, Offset(w + gap, mid - h / 2), Size(size.width - w - gap, h), CornerRadius(h / 2))
-            } else {
-                drawRoundRect(track, Offset(0f, mid - h / 2), Size(size.width, h), CornerRadius(h / 2))
-                val segW = size.width * 0.34f
-                val p = shift?.value ?: 0f
-                val start = if (still) 0f else -segW + p * (size.width + segW)
-                val end = minOf(size.width, start + segW)
-                drawWave(maxOf(0f, start), end, p)
-            }
-        })
+    val progress = if (t.steps.isEmpty()) 0.18f else (t.stepsDone.toFloat() / t.steps.size).coerceIn(0.06f, 1f)
+    Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        LinearProgressIndicator(
+            progress = { progress },
+            color = cs.primary,
+            trackColor = track,
+            strokeCap = StrokeCap.Round,
+            gapSize = 4.dp,
+            modifier = Modifier.weight(1f).height(6.dp),
+        )
         if (t.steps.isNotEmpty()) {
             Spacer(Modifier.width(12.dp))
             Text("${t.stepsDone} of ${t.steps.size}",
@@ -562,7 +606,7 @@ private fun ProjectRow(p: Project, open: Boolean, shape: Shape, sub: String? = n
                 if (sub != null) append(sub)
                 else if (p.live.isEmpty()) append(if (p.done.size == 1) "1 done" else "${p.done.size} done")
                 else summary(p).forEachIndexed { i, (s, tone) ->
-                    if (i > 0) append(" · ")
+                    if (i > 0) append(", ")
                     when (tone) {
                         "warn" -> withStyle(SpanStyle(color = tk.warn, fontWeight = FontWeight.Medium)) { append(s) }
                         "run" -> withStyle(SpanStyle(color = cs.primary)) { append(s) }
@@ -588,9 +632,9 @@ private fun More(text: String, shape: Shape, onClick: () -> Unit) {
 private fun Fold(text: String, shape: Shape, onClick: () -> Unit) {
     val x = LocalExtra.current
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-        .clickable(onClick = onClick).padding(start = 32.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        .clickable(onClick = onClick).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.check, null, Modifier.size(18.dp), tint = LocalTokens.current.ok)
-        Spacer(Modifier.width(16.dp))
+        Spacer(Modifier.width(12.dp))
         Text(text, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = x.text3)
     }
 }
@@ -602,7 +646,7 @@ private fun AllClear(vm: Seimei) {
     val reduced = reducedMotion()
     val slowSpec = ExpressiveMotion.slowSpatial<Float>()
     val since = remember(vm.board) { vm.board?.let(::board)?.tasks?.maxOfOrNull { it.doneAt }?.takeIf { it > 0 } ?: (System.currentTimeMillis() / 1000.0) }
-    Row(Modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 68.dp).clip(RoundedCornerShape(28.dp)).background(tk.okContainer)
+    Row(Modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 68.dp).clip(RoundedCornerShape(16.dp)).background(tk.okContainer)
         .padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         // The very sunny tile arrives on the slow expressive spring and then stays still at idle.
         val arrive = remember { Animatable(if (reduced) 1f else .4f) }

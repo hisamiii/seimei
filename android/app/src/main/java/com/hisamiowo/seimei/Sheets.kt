@@ -58,20 +58,40 @@ internal fun sheetBottomScrollGuard(): NestedScrollConnection = object : NestedS
         if (available.y < 0f) Velocity(0f, available.y) else Velocity.Zero
 }
 
-/** The web's sheet: 28 corners, drag handle, 20 padding, headline title, a 14 gap, at most 88% tall with IME insets. */
+/** The web's sheet: 28 corners, drag handle, 20 padding, headline title, a 14 gap, optional sticky footer. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun Sheet(onDismiss: () -> Unit, title: String, content: @Composable ColumnScope.() -> Unit) {
+fun Sheet(
+    onDismiss: () -> Unit,
+    title: String,
+    titleAnnotated: androidx.compose.ui.text.AnnotatedString? = null,
+    footer: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val cs = MaterialTheme.colorScheme
     val tall = LocalConfiguration.current.screenHeightDp.dp * .844f - 28.dp
     ModalBottomSheet(onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = cs.surfaceContainer,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         dragHandle = { BottomSheetDefaults.DragHandle(color = cs.outline) }) {
-        Column(Modifier.fillMaxWidth().heightIn(max = tall).nestedScroll(remember { sheetBottomScrollGuard() })
-            .imePadding().navigationBarsPadding().verticalScroll(rememberScrollState())
-            .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Medium)
-            content()
+        Column(Modifier.fillMaxWidth().heightIn(max = tall).imePadding().navigationBarsPadding()) {
+            Column(
+                Modifier.fillMaxWidth().weight(1f, fill = false).nestedScroll(remember { sheetBottomScrollGuard() })
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = if (footer != null) 12.dp else 16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                if (titleAnnotated != null) {
+                    Text(titleAnnotated, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Medium)
+                } else {
+                    Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Medium)
+                }
+                content()
+            }
+            if (footer != null) {
+                Box(Modifier.fillMaxWidth().background(cs.surfaceContainer).padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 14.dp)) {
+                    footer()
+                }
+            }
         }
     }
 }

@@ -76,4 +76,20 @@ class BaseModelTest {
         assertTrue(pg.take(listOf(ev(421L, "msg-421-final")), reset = false))
         assertEquals("msg-421-final", pg.raw.last().getString("text"))
     }
+
+    @Test fun parsePanelsConvertsWatchesPanelToLegacyRows() {
+        val raw = org.json.JSONArray(
+            """[{"id":"watches","title":"Watches","badge":"1","sections":[{"id":"time","title":"Timers","items":[{"id":"w1","title":"Check deploy","subtitle":"seimei","active":false,"meta":{"group":"time","at":1700000000,"every":"1d","running":false},"actions":[{"id":"remove","label":"Remove","style":"danger"}]}]}]}]""",
+        )
+        val panels = parsePanels(raw)
+        assertEquals(1, panels.size)
+        assertEquals("watches", panels[0].id)
+        assertEquals(1, panels[0].itemCount)
+        val rows = watchesFromPanel(panels[0])
+        assertEquals(1, rows.size)
+        assertEquals("w1", rows[0].str("id"))
+        assertEquals("Check deploy", rows[0].str("title"))
+        assertEquals("time", rows[0].str("group"))
+        assertEquals("1d", rows[0].str("every"))
+    }
 }

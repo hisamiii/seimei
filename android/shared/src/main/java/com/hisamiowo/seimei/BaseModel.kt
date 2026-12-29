@@ -123,6 +123,60 @@ class Pending(
     @Volatile internal var inflight = false
 }
 
+/** Declarative plugin UI panel DTOs matching GET /api/panels and SSE "panels" events. */
+data class PanelAction(val id: String, val label: String, val confirm: String = "", val style: String = "")
+data class PanelItem(
+    val id: String, val title: String, val subtitle: String = "", val badge: String = "",
+    val active: Boolean = false, val meta: JSONObject = JSONObject(), val actions: List<PanelAction> = emptyList(),
+)
+data class PanelSection(val id: String, val title: String, val items: List<PanelItem> = emptyList())
+data class Panel(
+    val id: String, val title: String, val icon: String = "", val badge: String = "", val empty: String = "",
+    val sections: List<PanelSection> = emptyList(), val items: List<PanelItem> = emptyList(), val actions: List<PanelAction> = emptyList(),
+) {
+    val itemCount: Int get() = items.size + sections.sumOf { it.items.size }
+}
+
+private fun parsePanelAction(o: JSONObject) =
+    PanelAction(o.str("id"), o.str("label"), o.str("confirm"), o.str("style"))
+
+private fun parsePanelItem(o: JSONObject) = PanelItem(
+    id = o.str("id"), title = o.str("title"), subtitle = o.str("subtitle"), badge = o.str("badge"),
+    active = o.optBoolean("active"), meta = o.optJSONObject("meta") ?: JSONObject(),
+    actions = o.optJSONArray("actions").objects().map(::parsePanelAction),
+)
+
+fun parsePanels(arr: JSONArray?): List<Panel> = arr.objects().map { p ->
+    Panel(
+        id = p.str("id"), title = p.str("title"), icon = p.str("icon"), badge = p.str("badge"), empty = p.str("empty"),
+        sections = p.optJSONArray("sections").objects().map { s ->
+            PanelSection(s.str("id"), s.str("title"), s.optJSONArray("items").objects().map(::parsePanelItem))
+        },
+        items = p.optJSONArray("items").objects().map(::parsePanelItem),
+        actions = p.optJSONArray("actions").objects().map(::parsePanelAction),
+    )
+}
+
+/** Converts a server watches panel back to legacy watch rows for shared views. */
+fun watchesFromPanel(panel: Panel): List<JSONObject> {
+    val rows = ArrayList<JSONObject>()
+    fun addItem(it: PanelItem, fallbackGroup: String) {
+        val m = it.meta
+        val o = JSONObject()
+            .put("id", it.id)
+            .put("title", it.title)
+            .put("sub", it.subtitle)
+            .put("group", m.str("group").ifEmpty { fallbackGroup })
+            .put("running", m.optBoolean("running", it.active))
+        if (m.has("at")) o.put("at", m.optDouble("at", 0.0))
+        if (m.str("every").isNotEmpty()) o.put("every", m.str("every"))
+        rows.add(o)
+    }
+    for (sec in panel.sections) for (it in sec.items) addItem(it, sec.id)
+    for (it in panel.items) addItem(it, "ping")
+    return rows
+}
+
 /** Per-client transport, caching, and memory bounds (phone defaults). */
 data class StreamPolicy(
     val deltaCoalesceMs: Long = 40L,
@@ -297,6 +351,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var cost by mutableStateOf<JSONObject?>(null); protected set
     var costRefreshing by mutableStateOf(false); protected set
     var watches by mutableStateOf<List<JSONObject>>(emptyList()); protected set
+    var panels by mutableStateOf<List<Panel>>(emptyList()); protected set
     var gallery by mutableStateOf<List<JSONObject>?>(null); protected set
     var page by mutableStateOf<Page?>(null); protected set
     var seen by mutableStateOf(try { JSONObject(prefs.seen) } catch (_: JSONException) { JSONObject() }); protected set
@@ -533,6 +588,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         r.optJSONObject("state")?.let(::setState)
         takeWorkers(r.optJSONArray("workers").objects())
         r.optJSONObject("threads")?.let(::takeThreads)
+        r.optJSONArray("panels")?.let(::takePanels)
     }
 
     private suspend fun loadHistory() {
@@ -778,6 +834,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             "threads" -> takeThreads(ev)
             "s" -> pokeSession(ev.optLong("pid").toString())
             "usage" -> usage = ev
+            "panels" -> takePanels(ev.optJSONArray("panels"))
             else -> onExtraStreamEvent(type, ev)
         }
         return false
@@ -1147,7 +1204,25 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         lastCwd = r.str("cwd").ifEmpty { lastCwd }
     }
 
-    fun loadWatches() = launchIo { watches = api.get("api/watches").optJSONArray("watches").objects() }
+    private fun takePanels(arr: JSONArray?) {
+        val parsed = parsePanels(arr)
+        panels = parsed
+        parsed.firstOrNull { it.id == "watches" }?.let { watches = watchesFromPanel(it) }
+    }
+
+    fun loadWatches() = launchIo {
+        try {
+            val r = api.get("api/panels")
+            val arr = r.optJSONArray("panels")
+            if (arr != null) {
+                takePanels(arr)
+                return@launchIo
+            }
+        } catch (_: HttpError) {
+            // Fall back to legacy /api/watches on older servers.
+        }
+        watches = api.get("api/watches").optJSONArray("watches").objects()
+    }
 
     fun loadGallery() = launchIo { gallery = api.get("api/gallery").optJSONArray("items").objects() }
 

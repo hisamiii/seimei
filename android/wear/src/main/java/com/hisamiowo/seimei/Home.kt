@@ -75,6 +75,7 @@ import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.HorizontalPageIndicator
 import androidx.wear.compose.material3.HorizontalPagerScaffold
 import androidx.wear.compose.material3.MaterialTheme
+import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.ScrollIndicator
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -181,42 +182,49 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
     val t = LocalT.current
     val list = rememberLazyListState()
     val lift = rememberLift(false)
-    val rows = vm.items.asReversed()
+    val rows = remember(vm.items) { compactChatItems(vm.items).asReversed() }
     val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "c" } }
-    val livePos = if (liveHere) vm.liveInsertIndex("c") else -1
-    val liveSplit = if (liveHere && livePos >= 0) livePos.coerceIn(0, rows.size) else -1
+    val liveSplit = if (liveHere && vm.liveRe > 0L) {
+        val uIdx = rows.indexOfLast { it is Item.Msg && it.role == "user" && eventIdOf(it) > vm.liveRe }
+        when {
+            uIdx >= 0 -> (uIdx + 1).coerceIn(0, rows.size)
+            vm.pending.isNotEmpty() -> 0
+            else -> -1
+        }
+    } else -1
     val baseLead = (if (liveHere && liveSplit < 0) 1 else 0) + vm.pending.size
     val newest = rows.firstOrNull()
     val follow = rememberFollow(list, if (liveHere) "live" else vm.pending.lastOrNull()?.cid ?: newest?.key, vm.sent,
         force = newest is Item.Approval && newest.outcome == null)
     val open = openCard(rows)
     val openIdx = if (open >= 0) baseLead + open + (if (liveSplit in 0..open) 1 else 0) else -1
-    Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().padding(bottom = PILL_BOTTOM), horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                Log(list, lift, active = active) {
-                    if (liveHere && liveSplit < 0) item("live") { Md(vm.live) }
-                    items(vm.pending.reversed(), key = { "p" + it.cid }) { p ->
-                        Bubble(p.text, dim = !p.failed, failed = p.failed, onClick = if (p.failed) ({ vm.retrySend(p) }) else null)
+    ScreenScaffold(scrollState = list, scrollIndicator = { ScrollIndicator(list, Modifier.align(Alignment.CenterEnd)) }) { _ ->
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().padding(bottom = PILL_BOTTOM), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    Log(list, lift, active = active) {
+                        if (liveHere && liveSplit < 0) item("live") { Md(vm.live) }
+                        items(vm.pending.reversed(), key = { "p" + it.cid }) { p ->
+                            Bubble(p.text, dim = !p.failed, failed = p.failed, onClick = if (p.failed) ({ vm.retrySend(p) }) else null)
+                        }
+                        if (liveSplit >= 0) {
+                            items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                            item("live") { Md(vm.live) }
+                            items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                        } else {
+                            items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                        }
                     }
-                    if (liveSplit >= 0) {
-                        items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
-                        item("live") { Md(vm.live) }
-                        items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
-                    } else {
-                        items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
-                    }
+                    JumpDown(list, follow, openIdx)
                 }
-                JumpDown(list, follow, openIdx)
+                Gap(4.dp)
+                val call = CallService.call
+                if (call != null) CallBar(call, vm)
+                else Composer(vm.draft, vm::edit, "Message ${vm.brand}", "chat", vm, onSend = vm::send, autoDictate = vm.dictateNow, talk = true, autoCall = vm.callNow)
             }
-            Gap(4.dp)
-            val call = CallService.call
-            if (call != null) CallBar(call, vm)
-            else Composer(vm.draft, vm::edit, "Message ${vm.brand}", "chat", vm, onSend = vm::send, autoDictate = vm.dictateNow, talk = true, autoCall = vm.callNow)
+            Header(vm, lift) { T(vm.brand, size = TITLE, weight = FontWeight.Medium, lines = 1) }
+            if (!vm.online && vm.items.isEmpty()) T("Connecting…", Modifier.align(Alignment.Center), SMALL, t.text3)
         }
-        Header(vm, lift) { T(vm.brand, size = TITLE, weight = FontWeight.Medium, lines = 1) }
-        ScrollIndicator(list, Modifier.align(Alignment.CenterEnd))
-        if (!vm.online && vm.items.isEmpty()) T("Connecting…", Modifier.align(Alignment.Center), SMALL, t.text3)
     }
 }
 
@@ -233,19 +241,20 @@ fun TrajectoryPage(vm: Model, active: Boolean, goto: String?, done: () -> Unit) 
     }
     val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "t" } }
     val follow = rememberFollow(list, if (liveHere) "live" else rows.firstOrNull()?.key, 0)
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        Box(Modifier.padding(bottom = PILL_BOTTOM + 4.dp), contentAlignment = Alignment.Center) {
-            Log(list, lift, room = 30.dp, active = active) {
-                if (liveHere) item("live") { Md(vm.live) }
-                items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "t") }
+    ScreenScaffold(scrollState = list, scrollIndicator = { ScrollIndicator(list, Modifier.align(Alignment.CenterEnd)) }) { _ ->
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            Box(Modifier.padding(bottom = PILL_BOTTOM + 4.dp), contentAlignment = Alignment.Center) {
+                Log(list, lift, room = 30.dp, active = active) {
+                    if (liveHere) item("live") { Md(vm.live) }
+                    items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "t") }
+                }
+                JumpDown(list, follow)
             }
-            JumpDown(list, follow)
+            Header(vm, lift) {
+                Ico(Icons.list, 16.dp, LocalT.current.text)
+                T("Trajectory", size = TITLE, weight = FontWeight.Medium, lines = 1)
+            }
         }
-        Header(vm, lift) {
-            Ico(Icons.list, 16.dp, LocalT.current.text)
-            T("Trajectory", size = TITLE, weight = FontWeight.Medium, lines = 1)
-        }
-        ScrollIndicator(list, Modifier.align(Alignment.CenterEnd))
     }
 }
 

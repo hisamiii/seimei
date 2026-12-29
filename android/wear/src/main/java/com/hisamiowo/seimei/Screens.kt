@@ -73,19 +73,30 @@ import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.time.LocalDate
 
-/** Wear M3E list screen backed by ScreenScaffold + TransformingLazyColumn for native curved scroll scaling. */
+/** Wear M3E list screen backed by ScreenScaffold + TransformingLazyColumn with responsive round-bezel insets and ScrollIndicator. */
 @Composable
 fun Screen(
     state: TransformingLazyColumnState = rememberTransformingLazyColumnState(),
-    top: Dp = 36.dp,
-    bottom: Dp = 56.dp,
+    top: Dp? = null,
+    bottom: Dp? = null,
     edgeButton: (@Composable BoxScope.() -> Unit)? = null,
     content: TransformingLazyColumnScope.(TransformationSpec) -> Unit,
 ) {
     val spec = rememberTransformationSpec()
-    val basePad = PaddingValues(start = 14.dp, end = 14.dp, top = top, bottom = bottom)
+    val hInset = bezelHorizontalInset()
+    val basePad = PaddingValues(
+        start = hInset,
+        end = hInset,
+        top = top ?: bezelTopInset(),
+        bottom = bottom ?: bezelBottomInset(edgeButton != null),
+    )
     if (edgeButton != null) {
-        ScreenScaffold(scrollState = state, contentPadding = basePad, edgeButton = edgeButton) { pad ->
+        ScreenScaffold(
+            scrollState = state,
+            contentPadding = basePad,
+            scrollIndicator = { ScrollIndicator(state, Modifier.align(Alignment.CenterEnd)) },
+            edgeButton = edgeButton,
+        ) { pad ->
             TransformingLazyColumn(
                 state = state,
                 contentPadding = pad,
@@ -94,7 +105,11 @@ fun Screen(
             ) { content(spec) }
         }
     } else {
-        ScreenScaffold(scrollState = state, contentPadding = basePad) { pad ->
+        ScreenScaffold(
+            scrollState = state,
+            contentPadding = basePad,
+            scrollIndicator = { ScrollIndicator(state, Modifier.align(Alignment.CenterEnd)) },
+        ) { pad ->
             TransformingLazyColumn(
                 state = state,
                 contentPadding = pad,
@@ -189,7 +204,13 @@ fun Drawer(vm: Model) {
     @Composable
     fun Time(s: String) = T(s, size = SMALL0, color = t.text3, lines = 1, tnum = true)
 
-    Screen(top = 36.dp) { spec ->
+    Screen(
+        edgeButton = {
+            EdgeButton(onClick = { vm.go(Screen.Settings) }, buttonSize = EdgeButtonSize.Small) {
+                Ico(Icons.tune, 18.dp, t.onPrimary, desc = "Settings")
+            }
+        },
+    ) { spec ->
         item("seimei") {
             ListRow(vm.brand, spec, bg = t.primaryContainer, color = t.onPrimaryContainer, lead = { Glyph(20.dp) }) { vm.go(Screen.Home) }
         }
@@ -208,12 +229,11 @@ fun Drawer(vm: Model) {
             ListRow(a.name, spec, lead = { Tile(a, 20.dp) }, trail = { RelativeTimeText(a.since, a.state == "done", t.text3) }) { vm.go(Screen.Agent(a.kind, a.id)) }
         }
         item("r3") { Rule() }
-        item("h-watches") { Head("Watches", spec, Screen.Watches) }
-        items(vm.watches.take(3), key = { "w" + it.str("id") }) { w ->
-            ListRow(w.str("title"), spec, lead = { Ico(Icons.watch[w.str("group")] ?: Icons.watch.getValue("ping"), 18.dp) },
-                trail = if (w.str("group") == "time") ({ CountdownText(w.optDouble("at"), t.text3, render = ::due) }) else null) { vm.go(Screen.Watches) }
+        item("watches") {
+            val wBadge = vm.panels.firstOrNull { it.id == "watches" }?.badge?.ifEmpty { null } ?: vm.watches.size.takeIf { it > 0 }?.toString()
+            ListRow("Watches", spec, lead = { Ico(Icons.watch.getValue("time"), 18.dp) },
+                trail = wBadge?.let { { Time(it) } }) { vm.go(Screen.Watches) }
         }
-        item("r4") { Rule() }
         item("files") { ListRow("Files", spec, lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) } }
         item("r5") { Rule() }
         item("usage") {
@@ -221,7 +241,6 @@ fun Drawer(vm: Model) {
             ListRow("Usage", spec, lead = { UsageRing(w?.optDouble("utilization", 0.0) ?: 0.0, 18.dp) },
                 trail = w?.let { { Time(pct(it.optDouble("utilization"))) } }) { vm.go(Screen.Usage) }
         }
-        item("settings") { ListRow("Settings", spec, lead = { Ico(Icons.tune, 18.dp) }) { vm.go(Screen.Settings) } }
     }
 }
 
@@ -318,27 +337,28 @@ fun AgentPage(vm: Model, pg: Page) {
     // Like the chat: newest at the bottom, and a reader near the end follows it; a sent message or a new question brings it down.
     val follow = rememberFollow(list, Triple(pg.items.lastOrNull()?.key, pg.ask?.str("tool_id"), pg.row.str("question")), pg.sent.size,
         force = pg.ask != null)
-    Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().padding(bottom = PILL_BOTTOM), horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                Log(list, lift, room = 30.dp) {
-                    pg.note?.let { n -> item("note") { T(n, size = SMALL, color = t.warn) } }
-                    val q = pg.row.str("question")
-                    if (pg.kind == "worker" && pg.row.str("state") == "asking" && q.isNotEmpty()) item("wask") {
-                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(t.warnContainer).padding(8.dp)) { Md(q, t.onWarnContainer) }
+    ScreenScaffold(scrollState = list, scrollIndicator = { ScrollIndicator(list, Modifier.align(Alignment.CenterEnd)) }) { _ ->
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().padding(bottom = PILL_BOTTOM), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    Log(list, lift, room = 30.dp) {
+                        pg.note?.let { n -> item("note") { T(n, size = SMALL, color = t.warn) } }
+                        val q = pg.row.str("question")
+                        if (pg.kind == "worker" && pg.row.str("state") == "asking" && q.isNotEmpty()) item("wask") {
+                            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(t.warnContainer).padding(10.dp)) { Md(q, t.onWarnContainer) }
+                        }
+                        pg.ask?.let { ask -> item("ask") { Question(vm, ask) } }
+                        items(pg.sent.reversed(), key = { "p" + it.cid }) { Bubble(it.text, dim = true) }
+                        items(pg.items.asReversed(), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "p") }
                     }
-                    pg.ask?.let { ask -> item("ask") { Question(vm, ask) } }
-                    items(pg.sent.reversed(), key = { "p" + it.cid }) { Bubble(it.text, dim = true) }
-                    items(pg.items.asReversed(), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "p") }
+                    JumpDown(list, follow)
                 }
-                JumpDown(list, follow)
+                Gap(4.dp)
+                Composer(pg.draft, { pg.draft = it }, "Message ${a.name.ifEmpty { "agent" }}", pg.chatKey, vm, onSend = vm::pageSend,
+                    stop = if (runs) ({ vm.workerStop(pg) }) else null)
             }
-            Gap(4.dp)
-            Composer(pg.draft, { pg.draft = it }, "Message ${a.name.ifEmpty { "agent" }}", pg.chatKey, vm, onSend = vm::pageSend,
-                stop = if (runs) ({ vm.workerStop(pg) }) else null)
+            PageHeader(lift, a)
         }
-        PageHeader(lift, a)
-        ScrollIndicator(list, Modifier.align(Alignment.CenterEnd))
     }
 }
 
@@ -367,7 +387,7 @@ private fun BoxScope.PageHeader(lift: Lift, a: Agent) {
             T("  $word", size = LABEL, lines = 1, color = color)
         } else {
             RelativeTimeText(a.since, done = false, color = color, size = LABEL) { ago ->
-                "  " + if (ago == "now") word else "$word · $ago"
+                "  " + if (ago == "now") word else "$word, $ago"
             }
         }
     }

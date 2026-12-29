@@ -194,12 +194,17 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
         "shikigami" -> ShikigamiSheet(vm, pg, back = { view = "details" }, done = close)
         else -> Sheet(close, r.str("name")) {
             Text("Side thread", fontSize = 13.sp, color = LocalExtra.current.text3)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val tunableModel = r.str("shikigami").isEmpty() && vm.modelsFor(r, thread = true).isNotEmpty()
-                if (!tunableModel) Fact("Model", r.str("model"))
-                else TuneFact("Model", r.str("model")) { view = "model" }
-                Fact("Context", r.context()?.let { "$it% used" } ?: "")
-                Fact("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
+            val tunableModel = r.str("shikigami").isEmpty() && vm.modelsFor(r, thread = true).isNotEmpty()
+            val facts = buildList {
+                if (!tunableModel && r.str("model").isNotEmpty()) add("Model" to r.str("model"))
+                r.context()?.let { add("Context" to "$it% used") }
+                add("Started" to atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
+            }
+            val totalRows = facts.size + if (tunableModel) 1 else 0
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                var idx = 0
+                if (tunableModel) TuneFact("Model", r.str("model"), segment(idx++, totalRows)) { view = "model" }
+                for ((k, v) in facts) Fact(k, v, shape = segment(idx++, totalRows))
             }
             if (r.str("shikigami").isEmpty()) FilledTonalButton({ view = "shikigami" }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Icon(Icons.agents, null, Modifier.size(18.dp))
@@ -247,8 +252,11 @@ private fun ModelSheet(vm: Seimei, pg: Page, back: () -> Unit) {
 @Composable
 private fun ShikigamiSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit) {
     LaunchedEffect(Unit) { if (vm.lastCwd.isEmpty()) vm.loadThreads() }
-    val models = vm.modelsFor(pg.row)
-    val efforts = vm.effortsFor(pg.row)
+    val harnessList = remember(vm.harnesses) { vm.harnesses.entries.map { (id, caps) -> id to caps.label.ifEmpty { id.cap() } } }
+    var harness by remember { mutableStateOf(pg.row.str("harness").removePrefix("acp:").ifEmpty { vm.defaultHarness }.ifEmpty { harnessList.firstOrNull()?.first.orEmpty() }) }
+    val probeRow = remember(pg.row, harness) { JSONObject(pg.row.toString()).apply { if (harness.isNotEmpty()) put("harness", harness) } }
+    val models = vm.modelsFor(probeRow)
+    val efforts = vm.effortsFor(probeRow)
     var name by remember { mutableStateOf(pg.row.str("name")) }
     var folder by remember { mutableStateOf<String?>(null) }
     var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { models.firstOrNull() ?: "opus" }) }
@@ -258,6 +266,8 @@ private fun ShikigamiSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> U
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val cwd = folder ?: home(vm.lastCwd).ifEmpty { "~" }
+    LaunchedEffect(models) { if (models.isNotEmpty() && model !in models) model = models.first() }
+    LaunchedEffect(efforts) { if (efforts.isNotEmpty() && effort !in efforts) effort = efforts.first() }
     Sheet(back, "Make this a shikigami") {
         @Composable
         fun ColumnScope.field(label: String, value: String, set: (String) -> Unit, mono: Boolean = false, hint: String = "", lines: Int = 1) {
@@ -269,6 +279,10 @@ private fun ShikigamiSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> U
         }
         field("Name", name, { name = it })
         field("Folder", cwd, { folder = it }, mono = true)
+        if (harnessList.size > 1) {
+            Label("Harness")
+            ConnectedButtonGroup(harnessList, harness, { harness = it })
+        }
         if (models.isNotEmpty()) {
             Label("Model")
             Pills(models, model) { model = it }
@@ -282,6 +296,7 @@ private fun ShikigamiSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> U
         SheetButtons("Summon", !busy && task.isNotBlank(), back) {
             busy = true
             val body = JSONObject().put("name", name.trim()).put("cwd", cwd.trim()).put("model", model).put("task", task.trim())
+            if (harness.isNotEmpty()) body.put("harness", harness)
             if (efforts.isNotEmpty()) body.put("effort", effort)
             scope.launch {
                 error = vm.threadShikigami(pg.id, body)

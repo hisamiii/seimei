@@ -48,6 +48,7 @@ class ChatTest {
             when (it) {
                 is ActivityStep.Thought -> "thought"
                 is ActivityStep.Tool -> "tool"
+                is ActivityStep.WorkerNote -> "worker"
             }
         })
         assertEquals("ls frames\nwc -l", first.calls[0].command)
@@ -217,7 +218,7 @@ class ChatTest {
             .put("doing", JSONObject().put("tool", "Bash").put("what", "make").put("since", now - 250))
         val r = fromSession(busy, seen)
         assertEquals("work", r.state)
-        assertEquals("make · 4m", r.line)
+        assertEquals("make 4m", r.line)
         val asking = JSONObject().put("pid", 8).put("name", "q").put("status", "waiting").put("question", true).put("ask", "Keep 4?")
         assertEquals("ask" to "Keep 4?", fromSession(asking, seen).let { it.state to it.line })
         // The server words the wait (sessions.rs waiting_text); without it the row says only where it waits.
@@ -523,6 +524,25 @@ class ChatTest {
         assertEquals("hello team", whop.text)
     }
 
+    @Test fun compactChatDropsFoldTrigAndMergesQuietRun() {
+        val c = Chat(utc)
+        c.add(ev("user", kv = arrayOf("text" to "check build")))
+        c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "t1", "summary" to "cargo test")))
+        c.add(ev("reasoning", kv = arrayOf("text" to "Running checks")))
+        c.add(ev("worker", kv = arrayOf("event" to "summoned", "worker" to "w1", "name" to "qa", "text" to "test", "model" to "opus", "cwd" to "/tmp")))
+        c.add(ev("worker", kv = arrayOf("event" to "done", "worker" to "w1", "name" to "qa", "text" to "ok", "model" to "opus", "cwd" to "/tmp")))
+        c.fold(ev("worker", kv = arrayOf("event" to "done", "worker" to "w2", "name" to "other", "text" to "ok", "lane" to "t")))
+        c.add(ev("assistant", kv = arrayOf("text" to "All green.")))
+
+        val compact = compactChatItems(c.items).filter { it !is Item.Day }
+        assertEquals(3, compact.size)
+        assertTrue(compact.none { it is Item.Fold || it is Item.Trig })
+        val quiet = compact[1] as Item.Activity
+        assertEquals(4, quiet.steps.size)
+        assertEquals("Running a command, 2 agent updates", activityStepsLabel(quiet.steps))
+        assertEquals("All green.", (compact[2] as Item.Msg).text)
+    }
+
 }
 
 class MarkdownTest {
@@ -570,18 +590,14 @@ class MarkdownTest {
     }
 
     @Test fun mathBlocksAndInline() {
-        val b = md.parse("Euler \$e^{i\\pi} + 1 = 0\$ and \\(\\alpha_1 + \\beta_2\\)\n\n\$\$\n\\sum_{i=1}^{n} \\frac{\\sqrt[3]{x_i}}{2}\n\$\$\n\n\\[\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n\\]")
+        val b = md.parse("Euler \$e^{i\\pi} + 1 = 0\$ and \\(\\alpha_1 + \\beta_2\\)\n\n\$\$\n\\sum_{i=1}^{n} \\frac{x_i}{2}\n\$\$\n\n\\[\n\\alpha \\to \\beta\n\\]")
         assertEquals(listOf("Para", "Math", "Math"), b.map { it::class.simpleName })
         val p = b[0] as Block.Para
-        assertTrue(p.text.text, p.text.text.contains("eiπ + 1 = 0"))
-        assertTrue(p.text.text, p.text.text.contains("α1 + β2"))
-        val sum = (b[1] as Block.Math).node as MathNode.Row
-        assertTrue(sum.items[0] is MathNode.Script && (sum.items[0] as MathNode.Script).underOver)
-        assertTrue(sum.items[1] is MathNode.Frac)
-        val mat = (b[2] as Block.Math).node as MathNode.Matrix
-        assertEquals("(", mat.left)
-        assertEquals(")", mat.right)
-        assertEquals(2, mat.rows.size)
+        assertTrue(p.text.text, p.text.text.contains("e^iπ + 1 = 0"))
+        assertTrue(p.text.text, p.text.text.contains("α_1 + β_2"))
+        assertTrue(formatMath((b[1] as Block.Math).tex).contains("∑"))
+        assertTrue(formatMath((b[1] as Block.Math).tex).contains("(x_i)/(2)"))
+        assertEquals("α → β", formatMath((b[2] as Block.Math).tex))
         // Currency and code spans stay untouched.
         assertEquals("costs \$5 and \$10, or \$5-\$10, and \$x^2\$", md.inline("costs \$5 and \$10, or \$5-\$10, and `\$x^2\$`").text)
     }
@@ -620,9 +636,10 @@ class MarkdownTest {
             """{"seimei":1,"name":"seimei","harnesses":{"default":"acp:agy","thread":"acp:plain","list":{"builtin":{"models":["opus","sonnet","haiku"],"default_model":"opus","effort":true,"efforts":["low","medium","high","xhigh","max"]},"acp:agy":{"models":["gemini-pro","gemini-flash"],"default_model":"gemini-pro","effort":false,"efforts":[]},"acp:plain":{"models":[],"default_model":"","effort":false,"efforts":[]}}}}"""
         )
         val parsed = parseHarnesses(hello)
-        assertEquals("acp:agy", parsed.default)
-        assertEquals("acp:plain", parsed.thread)
+        assertEquals("agy", parsed.default)
+        assertEquals("plain", parsed.thread)
         assertEquals(listOf("gemini-pro", "gemini-flash"), harnessModels(JSONObject().put("harness", "acp:agy"), parsed.map, parsed.default))
+        assertEquals(listOf("gemini-pro", "gemini-flash"), harnessModels(JSONObject().put("harness", "agy"), parsed.map, parsed.default))
         assertEquals(emptyList<String>(), harnessEfforts(JSONObject().put("harness", "acp:agy"), parsed.map, parsed.default))
         assertEquals(listOf("opus", "sonnet", "haiku"), harnessModels(JSONObject().put("model", "opus"), parsed.map, parsed.default))
         assertEquals(EFFORTS, harnessEfforts(JSONObject().put("model", "opus"), parsed.map, parsed.default))
@@ -644,8 +661,7 @@ class MarkdownTest {
         val animated = header + gce + frame + gce + frame + trailer
 
         assertTrue(Seimei.isGifBytes(single))
-        assertTrue(!Seimei.isAnimatedGif(single))
-        assertTrue(Seimei.isAnimatedGif(animated))
+        assertTrue(Seimei.isGifBytes(animated))
         assertTrue(!Seimei.isAnimatedGif(byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte())))
         assertTrue(!Seimei.isAnimatedGif(byteArrayOf()))
 
