@@ -1,7 +1,7 @@
-//! A session on an ACP agent or `codex app-server`: one prompt at a time, the system prompt in a new session's first prompt (or Codex developer instructions), and the agent's updates as [`Ev`]s.
+//! A session on an ACP agent or `codex app-server`: one prompt at a time and updates as [`Ev`]s.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,160 +13,88 @@ use super::{Callbacks, Ev, Fut, Harness, Role, Spec, TurnEnd};
 use crate::util::sh_quote;
 use crate::workers::{THREAD_TOOLS, first_line};
 
-/// Idle pause after the last text chunk before checking whether an Antigravity turn has settled while a background task holds `session/prompt` open.
 const AGY_TEXT_IDLE: Duration = Duration::from_millis(1500);
-/// Grace window after a text chunk during which `Superseded` defers flushing until a non-text boundary or idle pause.
 const STEER_STREAM_GRACE: Duration = Duration::from_millis(500);
 
-pub struct Session {
-    client: acp::Client,
-    label: String,
-    queue: VecDeque<Ev>,
-    /// seimei's system prompt, until a new session's first prompt carries it.
-    prompt: Option<String>,
-    /// A prompt runs: what is sent meanwhile waits for its end.
-    turn: bool,
-    /// Steers sent mid-turn whose superseded prompt has not answered yet: each answer is the steer's model step.
-    steers: usize,
-    /// Interrupt was requested for the active turn; waiting messages are dropped on turn end.
-    stopping: bool,
-    /// A steer triggered session/cancel on a non-steerable agent; the cancelled turn's end delivers waiting messages instead of dropping them.
-    steer_cancel: bool,
-    waiting: Vec<(String, Vec<(String, String)>)>,
-    /// The reply so far, whole once something else comes.
-    reply: String,
-    /// The thought so far, whole once something else comes.
-    thought: String,
-    thinking: bool,
-    /// Codex's latest token use of the thread, for the turn's end, and the model it runs.
-    usage: Option<Value>,
-    model: String,
-    /// The login account a pool helper picked, when the agent has account_command.
-    account: Option<String>,
-    /// Antigravity CLI session: read turn token totals and compaction state from its transcript on disk.
-    is_agy: bool,
-    /// Last seen `CHECKPOINT` count in an Antigravity transcript, to emit `Ev::Compacted` when one lands.
-    agy_checkpoints: usize,
-    /// True while a manual or idle `/compact` turn is running on an Antigravity session.
-    compacting: bool,
-    /// Timestamp of the latest `Update::Text` chunk in `reply`.
-    last_text_at: Option<tokio::time::Instant>,
-    /// Next deadline to flush deferred mid-stream steer boundaries or check an idle settled Antigravity turn.
-    idle_deadline: Option<tokio::time::Instant>,
-    /// Steer boundaries received while text was still streaming; flushed at the next non-text boundary or grace pause.
-    deferred_steps: usize,
-    /// True after an Antigravity turn ended via idle settlement while its `session/prompt` stayed open.
+struct AgyHook {
+    root: Option<PathBuf>,
+    sid: String,
+    checkpoints: usize,
+    settled_step: Option<u64>,
     idle_settled: bool,
-    /// Last Antigravity `PLANNER_RESPONSE` step index already settled, so one step never triggers twice.
-    agy_settled_step: Option<u64>,
-    /// Override for the Antigravity app data root (`None` uses the default root).
-    agy_root: Option<PathBuf>,
-    /// Idle settlement and mid-stream steer deferral timings (shortened in tests).
     idle_flush_after: Duration,
+}
+
+impl AgyHook {
+    async fn init(sid: String) -> Self {
+        let mut h = Self { root: None, sid, checkpoints: 0, settled_step: None, idle_settled: false, idle_flush_after: AGY_TEXT_IDLE };
+        (h.checkpoints, h.settled_step) = h.run(|r, s| (crate::agy::checkpoint_count(r, s), crate::agy::last_settled_planner_step(r, s))).await.unwrap_or((0, None));
+        h
+    }
+    async fn run<T: Send + 'static>(&self, f: impl FnOnce(Option<&Path>, &str) -> T + Send + 'static) -> Option<T> {
+        let (root, sid) = (self.root.clone(), self.sid.clone());
+        tokio::task::spawn_blocking(move || f(root.as_deref(), &sid)).await.ok()
+    }
+}
+
+pub struct Session {
+    client: acp::Client, label: String, queue: VecDeque<Ev>, prompt: Option<String>, turn: bool, steers: usize,
+    stopping: bool, steer_cancel: bool, waiting: Vec<(String, Vec<(String, String)>)>, reply: String, thought: String,
+    thinking: bool, usage: Option<Value>, model: String, account: Option<String>, agy: Option<AgyHook>, compacting: bool,
+    last_text_at: Option<tokio::time::Instant>, idle_deadline: Option<tokio::time::Instant>, deferred_steps: usize,
     steer_stream_grace: Duration,
 }
 
-/// What a pool helper answers for one session: the env to inject, the vars to drop, the account it picked, and a note for the log.
 #[derive(serde::Deserialize, Debug)]
 struct AccountEnv {
     account: Option<String>,
-    #[serde(default)]
-    env: Vec<(String, String)>,
-    #[serde(default)]
-    env_remove: Vec<String>,
-    #[serde(default)]
-    note: String,
+    #[serde(default)] env: Vec<(String, String)>,
+    #[serde(default)] env_remove: Vec<String>,
+    #[serde(default)] note: String,
     error: Option<String>,
 }
 
-/// Run an agent's account helper for one session: `<cmd> env --account <want> --json`. A helper that fails, or that names an error, fails the connect.
+/// Run `<cmd> env --account <want> --json`; fails closed on any error.
 async fn account_env(cmd: &str, want: &str) -> Result<AccountEnv, String> {
     let mut proc = tokio::process::Command::new(cmd);
     proc.args(["env", "--account", want, "--json"]).kill_on_drop(true);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(30), proc.output())
-        .await
+    let out = tokio::time::timeout(Duration::from_secs(30), proc.output()).await
         .map_err(|_| format!("account helper {cmd} timed out"))?
         .map_err(|e| format!("account helper {cmd} did not run: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("account helper {cmd} failed: {}", err.trim()));
-    }
-    let picked: AccountEnv =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("account helper {cmd} answered invalid JSON: {e}"))?;
-    if let Some(err) = picked.error.as_deref()
-        && !err.is_empty()
-    {
-        return Err(format!("account helper {cmd}: {err}"));
-    }
+    if !out.status.success() { return Err(format!("account helper {cmd} failed: {}", String::from_utf8_lossy(&out.stderr).trim())); }
+    let picked: AccountEnv = serde_json::from_slice(&out.stdout).map_err(|e| format!("account helper {cmd} answered invalid JSON: {e}"))?;
+    if let Some(err) = picked.error.as_deref().filter(|e| !e.is_empty()) { return Err(format!("account helper {cmd}: {err}")); }
     Ok(picked)
 }
 
-/// Whether an ACP session/load refusal looks like a transient boot, network or MCP error rather than a missing session.
 pub(crate) fn is_transient_load_error(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
     [
-        "network",
-        "offline",
-        "enotfound",
-        "eai_again",
-        "enetunreach",
-        "ehostunreach",
-        "econnrefused",
-        "econnreset",
-        "etimedout",
-        "dns",
-        "connection refused",
-        "connection reset",
-        "timed out",
-        "timeout",
-        "temporarily unavailable",
-        "service unavailable",
-        "unavailable",
-        "unreachable",
-        "502",
-        "503",
-        "504",
-        "mcp",
-        "fetch failed",
-        "socket hang up",
-        "broken pipe",
-    ]
-    .iter()
-    .any(|needle| low.contains(needle))
+        "network", "offline", "enotfound", "eai_again", "enetunreach", "ehostunreach", "econnrefused", "econnreset",
+        "etimedout", "dns", "connection refused", "connection reset", "timed out", "timeout", "unavailable",
+        "unreachable", "502", "503", "504", "mcp", "fetch failed", "socket hang up", "broken pipe",
+    ].iter().any(|n| low.contains(n))
 }
 
 impl Session {
-    /// Load the session it had, or start a new one when fresh (or when `fallback_fresh` permits).
     pub async fn connect(spec: Spec) -> Result<Session, String> {
         let a = spec.agent.clone().expect("an ACP agent");
         let is_dispatcher = matches!(spec.role, Role::Dispatcher { .. });
-        let own_name = match spec.role {
-            Role::Dispatcher { .. } => Some("seimei"),
-            Role::Worker => Some("shikigami"),
-            Role::Thread => None,
-        };
-        let mut http = Map::new();
-        let mut stdio = Map::new();
+        let own_name = match spec.role { Role::Dispatcher { .. } => Some("seimei"), Role::Worker => Some("shikigami"), Role::Thread => None };
+        let (mut http, mut stdio) = (Map::new(), Map::new());
         if let Some(own) = own_name {
             http.insert(own.into(), Value::Object(spec.own_server.clone()));
             stdio.insert(own.into(), Value::Object(spec.own_stdio_server.clone()));
         }
         http.extend(spec.mcp_servers.clone());
         stdio.extend(spec.mcp_stdio_servers.clone());
-        let mut env = spec.env.clone();
+        let (mut env, mut env_remove, mut account) = (spec.env.clone(), vec![], None);
         env.extend(a.env);
-        // An agent with account_command runs each process under the login a pool helper picks; a helper that fails fails the connect, so a session never silently lands on the default login.
-        let mut env_remove: Vec<String> = vec![];
-        let mut account: Option<String> = None;
         if let Some(cmd) = a.account_command.as_deref() {
-            let want = spec.account.as_deref().unwrap_or("auto");
-            let picked = account_env(cmd, want).await?;
+            let picked = account_env(cmd, spec.account.as_deref().unwrap_or("auto")).await?;
+            (env_remove, account) = (picked.env_remove, picked.account);
             env.extend(picked.env);
-            env_remove.extend(picked.env_remove);
-            account = picked.account;
-            if !picked.note.is_empty() {
-                eprintln!("seimei: {}: account helper: {}", spec.label, picked.note);
-            }
+            if !picked.note.is_empty() { eprintln!("seimei: {}: account helper: {}", spec.label, picked.note); }
         }
         let model = match (spec.explicit_model.as_ref(), a.model.as_ref()) {
             (Some(m), _) if a.models.is_empty() || a.models.iter().any(|x| x == m) => Some(m.clone()),
@@ -174,38 +102,22 @@ impl Session {
             _ => None,
         };
         let is_agy = crate::agy::is_binary(Path::new(&a.command));
-        let agent_name = Path::new(&a.command)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty())
-            .unwrap_or(&a.protocol)
-            .to_string();
+        let agent_name = Path::new(&a.command).file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or(&a.protocol).to_string();
         let mut opts = acp::Options {
-            program: a.command.into(),
-            args: a.args,
-            cwd: spec.cwd.clone(),
-            env,
-            env_remove,
-            mcp_servers: acp_servers(stdio),
-            mcp_http_servers: acp_servers(http),
-            load: (!spec.fresh).then(|| spec.session.clone()),
-            model: model.clone(),
-            // Codex takes the dispatcher's system prompt as developer instructions, on a resumed thread too.
+            program: a.command.into(), args: a.args, cwd: spec.cwd.clone(), env, env_remove,
+            mcp_servers: acp_servers(stdio), mcp_http_servers: acp_servers(http),
+            load: (!spec.fresh).then(|| spec.session.clone()), model: model.clone(),
             instructions: (a.protocol == "codex" && is_dispatcher).then(|| spec.prompt.clone()),
         };
         let mut own = spec.allowed_tools.clone();
-        if let Some(name) = own_name {
-            own.insert(0, format!("mcp__{name}"));
-        }
-        let side = || -> Arc<dyn acp::Handler> { Arc::new(AcpSide { cb: spec.handler.clone(), own: own.clone() }) };
-        let open = async |opts: &acp::Options| match a.protocol.as_str() {
-            "codex" => codex::connect(opts.clone(), side()).await,
-            _ => spec.acp.connect(opts.clone(), side()).await,
+        if let Some(name) = own_name { own.insert(0, format!("mcp__{name}")); }
+        let open = async |opts: &acp::Options| {
+            let side: Arc<dyn acp::Handler> = Arc::new(AcpSide { cb: spec.handler.clone(), own: own.clone() });
+            if a.protocol == "codex" { codex::connect(opts.clone(), side).await } else { acp::Client::connect(opts.clone(), side).await }
         };
         let mut client = match open(&opts).await {
             Ok(c) => c,
-            // Only fall back to a new session when the agent says it cannot load or the saved session is gone.
-            // Transient network, boot, timeout, MCP or crash errors keep the saved session id for reconnect retry.
+            // Only the dispatcher falls back to a fresh session, and never on transient load errors.
             Err(acp::Error::Unsupported(e)) if is_dispatcher && opts.load.is_some() => {
                 eprintln!("seimei: {}: session {} unsupported ({e}); starting a new one", spec.label, spec.session);
                 opts.load = None;
@@ -218,120 +130,45 @@ impl Session {
             }
             Err(e) => return Err(e.to_string()),
         };
-        // A loaded session replays its history, which the event log has already.
         client.drain();
         let prompt = (opts.load.is_none() && opts.instructions.is_none()).then_some(spec.prompt);
-        let fallback_model = if a.protocol == "codex" { "codex".to_string() } else { agent_name };
         let model = model
             .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
             .or_else(|| acp::current_config_model(&client.session))
             .or_else(|| client.session["model"].as_str().map(String::from))
-            .unwrap_or(fallback_model);
-        let (agy_checkpoints, agy_settled_step) = if is_agy {
-            let sid = client.session_id.clone();
-            tokio::task::spawn_blocking(move || {
-                (crate::agy::checkpoint_count(None, &sid), crate::agy::last_settled_planner_step(None, &sid))
-            })
-            .await
-            .unwrap_or((0, None))
-        } else {
-            (0, None)
-        };
+            .unwrap_or_else(|| if a.protocol == "codex" { "codex".into() } else { agent_name });
+        let agy = if is_agy { Some(AgyHook::init(client.session_id.clone()).await) } else { None };
         Ok(Session {
-            client,
-            label: spec.label,
-            queue: VecDeque::new(),
-            prompt,
-            turn: false,
-            steers: 0,
-            stopping: false,
-            steer_cancel: false,
-            waiting: vec![],
-            reply: String::new(),
-            thought: String::new(),
-            thinking: false,
-            usage: None,
-            model,
-            account,
-            is_agy,
-            agy_checkpoints,
-            compacting: false,
-            last_text_at: None,
-            idle_deadline: None,
-            deferred_steps: 0,
-            idle_settled: false,
-            agy_settled_step,
-            agy_root: None,
-            idle_flush_after: AGY_TEXT_IDLE,
-            steer_stream_grace: STEER_STREAM_GRACE,
+            client, label: spec.label, queue: VecDeque::new(), prompt, turn: false, steers: 0, stopping: false,
+            steer_cancel: false, waiting: vec![], reply: String::new(), thought: String::new(), thinking: false,
+            usage: None, model, account, agy, compacting: false, last_text_at: None, idle_deadline: None,
+            deferred_steps: 0, steer_stream_grace: STEER_STREAM_GRACE,
         })
     }
 
-    /// Whether a message sent mid-turn can steer the running turn directly.
-    fn can_steer(&self) -> bool {
-        self.is_agy || self.client.supports_steer()
-    }
+    fn can_steer(&self) -> bool { self.agy.is_some() || self.client.supports_steer() }
 
-    /// Whether a steer-cancel is safe right now: only when a `self.wait`-style tool (name contains "wait") is in flight. Such tools are designed to be interrupted. Any other state (no tool, or a regular tool mid-call) waits for the natural turn end, matching the previous behavior and avoiding races with in-flight replies.
-    fn safe_to_steer_cancel(&self) -> bool {
+    fn try_steer_cancel(&mut self, allow_empty: bool) {
+        if self.steer_cancel || self.waiting.is_empty() { return; }
         let names = self.client.inflight_tool_names();
-        !names.is_empty() && names.iter().all(|name| name.to_lowercase().contains("wait"))
+        let ok = if names.is_empty() { allow_empty } else { names.iter().all(|n| n.to_lowercase().contains("wait")) };
+        if ok { self.steer_cancel = true; let _ = self.client.cancel(); }
     }
 
-    /// Trigger a steer-cancel if steers are queued, it is safe, and not already pending.
-    fn maybe_steer_cancel(&mut self) {
-        if !self.steer_cancel && !self.waiting.is_empty() && self.safe_to_steer_cancel() {
-            self.steer_cancel = true;
-            let _ = self.client.cancel();
-        }
-    }
-
-    /// Trigger a steer-cancel at a step boundary: the last in-flight tool call just completed (inflight transitioned >0 -> 0) and steers are waiting. Only called from the tool-call-completed handler, so inflight was >0 before; never fires on startup when inflight was already 0.
-    fn maybe_steer_cancel_at_boundary(&mut self) {
-        if !self.steer_cancel && !self.waiting.is_empty() && self.client.inflight_tool_names().is_empty() {
-            self.steer_cancel = true;
-            let _ = self.client.cancel();
-        }
-    }
-
-    /// A new turn (or a mid-turn steer) on a message: its text, plus image and audio blocks where the agent takes them.
     fn start(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
-        let mut text = match self.prompt.as_deref() {
-            Some(p) => format!("{p}\n\n{text}"),
-            None => text.to_string(),
-        };
-        let mut blocks: Vec<Value> = vec![];
-        let mut missed_images = 0usize;
+        let mut text = self.prompt.as_deref().map_or_else(|| text.to_string(), |p| format!("{p}\n\n{text}"));
+        let (mut blocks, mut missed) = (vec![], 0usize);
         for (kind, data) in images {
-            if kind.starts_with("audio/") {
-                if self.client.takes_audio() {
-                    blocks.push(json!({"type": "audio", "mimeType": kind, "data": data}));
-                }
-            } else if self.client.takes_images() {
-                blocks.push(json!({"type": "image", "mimeType": kind, "data": data}));
-            } else {
-                missed_images += 1;
-            }
+            if kind.starts_with("audio/") { if self.client.takes_audio() { blocks.push(json!({"type": "audio", "mimeType": kind, "data": data})); } }
+            else if self.client.takes_images() { blocks.push(json!({"type": "image", "mimeType": kind, "data": data})); }
+            else { missed += 1; }
         }
-        if missed_images > 0 {
-            text = format!("[The user attached {missed_images} photo(s), which this agent cannot see.]\n{text}");
-        }
-        let sent = if !blocks.is_empty() {
-            blocks.push(json!({"type": "text", "text": text}));
-            self.client.prompt(blocks)
-        } else {
-            self.client.prompt_text(&text)
-        };
+        if missed > 0 { text = format!("[The user attached {missed} photo(s), which this agent cannot see.]\n{text}"); }
+        let sent = if !blocks.is_empty() { blocks.push(json!({"type": "text", "text": text})); self.client.prompt(blocks) } else { self.client.prompt_text(&text) };
         sent.map_err(|e| e.to_string())?;
-        self.prompt = None;
-        self.stopping = false;
-        self.idle_settled = false;
-        if self.turn {
-            // The running prompt still answers and may still be saying something: the step waits for that answer.
-            self.steers += 1;
-            self.arm_idle_check();
-            return Ok(());
-        }
+        (self.prompt, self.stopping) = (None, false);
+        if let Some(a) = self.agy.as_mut() { a.idle_settled = false; }
+        if self.turn { self.steers += 1; self.arm_idle_check(); return Ok(()); }
         self.said();
         self.flush_thought();
         self.turn = true;
@@ -339,146 +176,96 @@ impl Session {
         Ok(())
     }
 
-    /// Arm or clear the idle deadline for deferred steer steps or Antigravity settled-turn detection.
-    fn arm_idle_check(&mut self) {
-        if self.deferred_steps > 0 {
-            let base = self.last_text_at.unwrap_or_else(tokio::time::Instant::now);
-            self.idle_deadline = Some(base + self.steer_stream_grace);
-        } else if self.is_agy
-            && self.turn
-            && self.steers == 0
-            && !self.compacting
-            && !self.stopping
-            && !self.reply.trim().is_empty()
-        {
-            let base = self.last_text_at.unwrap_or_else(tokio::time::Instant::now);
-            self.idle_deadline = Some(base + self.idle_flush_after);
-        } else {
-            self.idle_deadline = None;
-        }
+    fn can_idle_settle(&self) -> bool {
+        self.agy.is_some() && self.turn && self.steers == 0 && !self.compacting && !self.stopping && !self.reply.trim().is_empty()
     }
 
-    /// Flush mid-stream `Superseded` boundaries once text reaches a non-text boundary or pauses past the grace window.
+    fn arm_idle_check(&mut self) {
+        let base = self.last_text_at.unwrap_or_else(tokio::time::Instant::now);
+        self.idle_deadline = if self.deferred_steps > 0 { Some(base + self.steer_stream_grace) }
+            else if self.can_idle_settle() { Some(base + self.agy.as_ref().unwrap().idle_flush_after) }
+            else { None };
+    }
+
     async fn flush_deferred_steps(&mut self) {
         let n = std::mem::take(&mut self.deferred_steps);
-        if n == 0 {
-            return;
-        }
+        if n == 0 { return; }
         self.said();
         self.flush_thought();
         self.push_usage().await;
-        for _ in 0..n {
-            self.queue.push_back(Ev::Step);
-        }
+        self.queue.extend(std::iter::repeat_with(|| Ev::Step).take(n));
         self.arm_idle_check();
     }
 
-    /// Resume turn tracking when a background task wakes up an idle-settled prompt.
     fn wake_turn(&mut self) {
         if !self.turn {
-            self.idle_settled = false;
+            if let Some(a) = self.agy.as_mut() { a.idle_settled = false; }
             self.turn = true;
             self.queue.push_back(Ev::Step);
         }
     }
 
-    /// Handle an expired idle deadline: flush deferred steer steps, or settle an Antigravity turn whose background task holds `session/prompt` open.
+    async fn boundary(&mut self, wake: bool) {
+        if wake { self.wake_turn(); }
+        self.flush_deferred_steps().await;
+        self.said();
+        self.flush_thought();
+    }
+
     async fn on_idle_deadline(&mut self) {
         self.idle_deadline = None;
-        if self.deferred_steps > 0 {
-            self.flush_deferred_steps().await;
-            return;
-        }
-        if !self.is_agy
-            || !self.turn
-            || self.steers > 0
-            || self.compacting
-            || self.stopping
-            || self.reply.trim().is_empty()
-        {
-            return;
-        }
-        let root = self.agy_root.clone();
-        let sid = self.client.session_id.clone();
-        let reply = self.reply.clone();
-        let settled = tokio::task::spawn_blocking(move || {
-            crate::agy::settled_planner_step(root.as_deref(), &sid, &reply)
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some(step_idx) = settled.filter(|&idx| Some(idx) != self.agy_settled_step) else {
-            // Still generating or WAL not committed yet: check again after another idle interval.
-            self.idle_deadline = Some(tokio::time::Instant::now() + self.idle_flush_after);
+        if self.deferred_steps > 0 { self.flush_deferred_steps().await; return; }
+        if !self.can_idle_settle() { return; }
+        let (reply, agy) = (self.reply.clone(), self.agy.as_ref().unwrap());
+        let settled = agy.run(move |r, s| crate::agy::settled_planner_step(r, s, &reply)).await.flatten();
+        let Some(step_idx) = settled.filter(|&idx| Some(idx) != agy.settled_step) else {
+            self.idle_deadline = Some(tokio::time::Instant::now() + agy.idle_flush_after);
             return;
         };
-        self.agy_settled_step = Some(step_idx);
+        let a = self.agy.as_mut().unwrap();
+        (a.settled_step, a.idle_settled) = (Some(step_idx), true);
         self.said();
         self.flush_thought();
         self.turn = false;
-        self.idle_settled = true;
         self.push_usage().await;
         self.queue.push_back(Ev::End(TurnEnd::default()));
     }
 
-    /// The token use since the last report: the Antigravity transcript's totals, else the agent's last usage update.
     async fn push_usage(&mut self) {
-        let session = self.client.session_id.clone();
-        if self.is_agy {
+        let sid = self.client.session_id.clone();
+        if let Some(agy) = self.agy.as_ref() {
             self.usage = None;
-            let root = self.agy_root.clone();
-            let sid = session.clone();
-            let usage =
-                tokio::task::spawn_blocking(move || crate::agy::session_usage(root.as_deref(), &sid)).await;
-            if let Ok(Some(u)) = usage {
-                self.queue.push_back(Ev::Usage(session, Some(u)));
-            }
+            if let Some(Some(u)) = agy.run(crate::agy::session_usage).await { self.queue.push_back(Ev::Usage(sid, Some(u))); }
         } else if let Some(u) = self.usage.take() {
-            self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model))));
+            self.queue.push_back(Ev::Usage(sid, Some(model_usage(&u, &self.model))));
         }
     }
 
-    /// The reply that streamed, as a whole, once something else comes.
     fn said(&mut self) {
         let text = std::mem::take(&mut self.reply);
         self.last_text_at = None;
-        if self.deferred_steps == 0 {
-            self.idle_deadline = None;
-        }
-        if !text.trim().is_empty() {
-            self.queue.push_back(Ev::Reply(text));
-        }
+        if self.deferred_steps == 0 { self.idle_deadline = None; }
+        if !text.trim().is_empty() { self.queue.push_back(Ev::Reply(text)); }
     }
 
-    /// The thought that streamed, as one update once something else comes.
     fn flush_thought(&mut self) {
         self.thinking = false;
         let text = std::mem::take(&mut self.thought);
-        let text = text.trim();
-        if !text.is_empty() {
-            self.queue.push_back(Ev::Update(text.to_string()));
-        }
+        if !text.trim().is_empty() { self.queue.push_back(Ev::Update(text.trim().to_string())); }
     }
 
     async fn read(&mut self, ev: Event) {
         match ev {
             Event::Update(Update::Text(t)) => {
-                if !t.is_empty() {
-                    self.wake_turn();
-                }
+                if !t.is_empty() { self.wake_turn(); }
                 self.flush_thought();
                 self.reply.push_str(&t);
-                if !t.is_empty() {
-                    self.last_text_at = Some(tokio::time::Instant::now());
-                    self.arm_idle_check();
-                }
+                if !t.is_empty() { self.last_text_at = Some(tokio::time::Instant::now()); self.arm_idle_check(); }
                 self.queue.push_back(Ev::Text(t));
             }
             Event::Update(Update::Thought(t)) => {
                 if !self.thinking {
-                    if t.trim().is_empty() {
-                        return;
-                    }
+                    if t.trim().is_empty() { return; }
                     self.wake_turn();
                     self.flush_deferred_steps().await;
                     self.said();
@@ -488,59 +275,30 @@ impl Session {
                 self.thought.push_str(&t);
             }
             Event::Update(Update::ToolCall(t)) => {
-                self.wake_turn();
-                self.flush_deferred_steps().await;
-                self.said();
-                self.flush_thought();
+                self.boundary(true).await;
                 let (name, input) = shaped(&t);
-                let display = Some(tool_line(&t));
+                let display = Some(tool_line(&t, &name, &input));
                 self.queue.push_back(Ev::Tool { id: t.id, name, input, display, agent: None });
             }
             Event::Update(Update::ToolCallUpdate(t)) if matches!(t.status.as_str(), "completed" | "failed") => {
-                self.wake_turn();
-                self.flush_deferred_steps().await;
-                self.said();
-                self.flush_thought();
-                let error = t.status == "failed";
-                self.queue.push_back(Ev::Result { id: t.id, text: t.content.join("\n"), error });
-                // Step boundary: the last in-flight tool call just completed (>0 -> 0).
-                // If steers are queued, cancel now so they are delivered at this boundary.
-                self.maybe_steer_cancel_at_boundary();
+                self.boundary(true).await;
+                self.queue.push_back(Ev::Result { id: t.id, text: t.content.join("\n"), error: t.status == "failed" });
+                self.try_steer_cancel(true);
             }
-            Event::Update(Update::Plan(entries)) => {
-                self.wake_turn();
-                self.flush_deferred_steps().await;
-                self.said();
-                self.flush_thought();
-                self.queue.push_back(Ev::Plan(entries));
-            }
-            Event::Update(Update::Compacted) => {
-                self.flush_deferred_steps().await;
-                self.said();
-                self.flush_thought();
-                self.queue.push_back(Ev::Compacted);
-            }
+            Event::Update(Update::Plan(entries)) => { self.boundary(true).await; self.queue.push_back(Ev::Plan(entries)); }
+            Event::Update(Update::Compacted) => { self.boundary(false).await; self.queue.push_back(Ev::Compacted); }
             Event::Update(Update::Usage(u)) => self.usage = Some(u),
             Event::Update(Update::RateLimits(snap)) => self.queue.extend(windows(&snap).into_iter().map(Ev::RateLimit)),
             Event::Update(_) => {}
             Event::Superseded(end) => {
-                if let Err(e) = &end {
-                    eprintln!("seimei: {}: a superseded prompt failed: {e}", self.label);
-                }
-                // A boundary no steer waits for is stale: it must not step the turn.
-                if self.steers == 0 {
-                    return;
-                }
+                if let Err(e) = &end { eprintln!("seimei: {}: a superseded prompt failed: {e}", self.label); }
+                if self.steers == 0 { return; }
                 self.steers -= 1;
-                // Mid-stream steer: defer flush and step until a non-text boundary or grace pause so the reply stays whole under its own user message.
-                let mid_stream = !self.reply.trim().is_empty()
-                    && self.last_text_at.is_some_and(|t| t.elapsed() <= self.steer_stream_grace);
-                if mid_stream {
+                if !self.reply.trim().is_empty() && self.last_text_at.is_some_and(|t| t.elapsed() <= self.steer_stream_grace) {
                     self.deferred_steps += 1;
                     self.arm_idle_check();
                     return;
                 }
-                // The old prompt is done: what it said goes out under its own message, then the steer's step starts.
                 self.said();
                 self.flush_thought();
                 self.push_usage().await;
@@ -548,122 +306,66 @@ impl Session {
                 self.arm_idle_check();
             }
             Event::TurnEnd(end) => {
-                // Delayed close of an already idle-settled prompt: ignore so no duplicate turn end fires.
-                if !self.turn
-                    && self.idle_settled
-                    && self.waiting.is_empty()
-                    && self.reply.trim().is_empty()
-                    && self.thought.trim().is_empty()
-                {
-                    self.idle_settled = false;
-                    self.idle_deadline = None;
-                    return;
-                }
-                self.idle_settled = false;
+                let idle_settled = self.agy.as_mut().is_some_and(|a| std::mem::take(&mut a.idle_settled));
                 self.idle_deadline = None;
+                if !self.turn && idle_settled && self.waiting.is_empty() && self.reply.trim().is_empty() && self.thought.trim().is_empty() { return; }
                 self.flush_deferred_steps().await;
-                // A turn that ends before its superseded prompts answered still took the steer: its last reply answers it.
-                if std::mem::take(&mut self.steers) > 0 {
-                    self.queue.push_back(Ev::Step);
-                }
-                // A steer-cancelled turn delivers its waiting messages; a user stop drops them.
+                if std::mem::take(&mut self.steers) > 0 { self.queue.push_back(Ev::Step); }
                 let steer_cancelled = std::mem::take(&mut self.steer_cancel) && end.as_deref() == Ok("cancelled");
                 let cancelled = std::mem::take(&mut self.stopping) || (end.as_deref() == Ok("cancelled") && !steer_cancelled);
                 let succeeded = !cancelled && end.as_deref() == Ok("end_turn");
-                // A thought-only turn (agent_thought_chunk but no agent_message_chunk): surface the thought as the reply.
-                // Only on a cleanly finished turn: a user-cancelled turn interrupted mid-thought keeps the thought log-only.
-                if !cancelled && succeeded && self.reply.trim().is_empty() && !self.thought.trim().is_empty() {
-                    let thought = std::mem::take(&mut self.thought);
+                if succeeded && self.reply.trim().is_empty() && !self.thought.trim().is_empty() {
                     self.thinking = false;
-                    self.reply = format!("[the agent produced only thinking, no visible reply]\n{}", thought.trim());
+                    self.reply = format!("[the agent produced only thinking, no visible reply]\n{}", std::mem::take(&mut self.thought).trim());
                 }
                 self.said();
                 self.flush_thought();
                 self.turn = false;
-                if self.is_agy {
-                    let root = self.agy_root.clone();
-                    let sid = self.client.session_id.clone();
-                    let fallback_cp = self.agy_checkpoints;
-                    let (cp, settled) = tokio::task::spawn_blocking(move || {
-                        (
-                            crate::agy::checkpoint_count(root.as_deref(), &sid),
-                            crate::agy::last_settled_planner_step(root.as_deref(), &sid),
-                        )
-                    })
-                    .await
-                    .unwrap_or((fallback_cp, self.agy_settled_step));
-                    if let Some(idx) = settled {
-                        self.agy_settled_step = Some(idx);
-                    }
-                    let was_compacting = std::mem::take(&mut self.compacting);
-                    if cp > self.agy_checkpoints || (was_compacting && succeeded) {
-                        self.agy_checkpoints = cp;
+                if let Some(agy) = self.agy.as_mut() {
+                    let (cp, settled) = agy.run(|r, s| (crate::agy::checkpoint_count(r, s), crate::agy::last_settled_planner_step(r, s))).await.unwrap_or((agy.checkpoints, agy.settled_step));
+                    if let Some(idx) = settled { agy.settled_step = Some(idx); }
+                    if cp > agy.checkpoints || (std::mem::take(&mut self.compacting) && succeeded) {
+                        agy.checkpoints = cp;
                         self.queue.push_back(Ev::Compacted);
                     }
                 }
                 self.push_usage().await;
-                if (!cancelled && succeeded || steer_cancelled) && !self.waiting.is_empty() {
-                    // What came during the turn goes on as the next one; `continuing` tells workers not to report done yet.
+                if (succeeded || steer_cancelled) && !self.waiting.is_empty() {
                     let waiting = std::mem::take(&mut self.waiting);
-                    let waiting_n = waiting.len();
+                    let n = waiting.len();
                     let text = waiting.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n\n");
-                    let images: Vec<(String, String)> = waiting.into_iter().flat_map(|(_, i)| i).collect();
+                    let images: Vec<_> = waiting.into_iter().flat_map(|(_, i)| i).collect();
                     self.queue.push_back(Ev::End(TurnEnd { continuing: true, ..TurnEnd::default() }));
                     if let Err(e) = self.start(&text, &images) {
-                        let what = if waiting_n == 1 { "message" } else { "messages" };
-                        self.queue.push_back(Ev::End(TurnEnd {
-                            error: Some(format!("the {what} sent during the turn did not go ({e})")),
-                            dropped: waiting_n,
-                            ..TurnEnd::default()
-                        }));
+                        let what = if n == 1 { "message" } else { "messages" };
+                        self.queue.push_back(Ev::End(TurnEnd { error: Some(format!("the {what} sent during the turn did not go ({e})")), dropped: n, ..TurnEnd::default() }));
                     }
                 } else {
-                    let dropped = self.waiting.len();
-                    self.waiting.clear();
-                    let error = match end {
-                        Ok(r) if r == "end_turn" => None,
-                        Ok(r) | Err(r) => Some(r),
-                    };
+                    let dropped = std::mem::take(&mut self.waiting).len();
+                    let error = match end { Ok(r) if r == "end_turn" => None, Ok(r) | Err(r) => Some(r) };
                     self.queue.push_back(Ev::End(TurnEnd { error, dropped, ..TurnEnd::default() }));
                 }
             }
-            Event::Unreadable(line) => {
-                eprintln!("seimei: {}: unreadable line: {}", self.label, crate::util::chars(&line, 200))
-            }
+            Event::Unreadable(line) => eprintln!("seimei: {}: unreadable line: {}", self.label, crate::util::chars(&line, 200)),
         }
     }
 }
 
 impl Harness for Session {
-    fn pid(&self) -> Option<u32> {
-        self.client.pid()
-    }
-
-    fn session_id(&self) -> String {
-        self.client.session_id.clone()
-    }
-
-    fn account(&self) -> Option<String> {
-        self.account.clone()
-    }
-
-    fn resumes(&self) -> bool {
-        self.client.resumes()
-    }
-
-    fn takes_audio(&self) -> bool {
-        self.client.takes_audio()
-    }
-
-    fn can_steer(&self) -> bool {
-        Session::can_steer(self)
-    }
+    fn pid(&self) -> Option<u32> { self.client.pid() }
+    fn session_id(&self) -> String { self.client.session_id.clone() }
+    fn account(&self) -> Option<String> { self.account.clone() }
+    fn resumes(&self) -> bool { self.client.resumes() }
+    fn takes_audio(&self) -> bool { self.client.takes_audio() }
+    fn can_steer(&self) -> bool { Session::can_steer(self) }
+    fn active_model(&self) -> Option<String> { Some(self.model.clone()).filter(|m| !m.is_empty()) }
+    fn available_models(&self) -> Vec<String> { acp::available_config_models(&self.client.session) }
+    fn uses_http_mcp(&self) -> bool { self.client.uses_http_mcp() }
 
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         if self.turn && !self.can_steer() {
             self.waiting.push((text.to_string(), images.to_vec()));
-            // Queue the steer and cancel if a self.wait-style tool is in flight so it is delivered without waiting for the whole prompt.
-            self.maybe_steer_cancel();
+            self.try_steer_cancel(false);
             return Ok(());
         }
         self.start(text, images)
@@ -672,107 +374,47 @@ impl Harness for Session {
     fn recv(&mut self) -> Fut<'_, Option<Ev>> {
         Box::pin(async move {
             loop {
-                if let Some(ev) = self.queue.pop_front() {
-                    return Some(ev);
-                }
-                match self.idle_deadline {
-                    Some(deadline) => {
-                        tokio::select! {
-                            biased;
-                            ev = self.client.recv() => {
-                                let ev = ev?;
-                                self.read(ev).await;
-                            }
-                            _ = tokio::time::sleep_until(deadline) => {
-                                self.on_idle_deadline().await;
-                            }
-                        }
-                    }
-                    None => {
-                        let ev = self.client.recv().await?;
-                        self.read(ev).await;
-                    }
+                if let Some(ev) = self.queue.pop_front() { return Some(ev); }
+                let deadline = self.idle_deadline;
+                tokio::select! {
+                    biased;
+                    ev = self.client.recv() => self.read(ev?).await,
+                    _ = tokio::time::sleep_until(deadline.unwrap_or_else(crate::util::far)), if deadline.is_some() => self.on_idle_deadline().await,
                 }
             }
         })
     }
 
     fn interrupt(&mut self) -> Fut<'_, Result<(), String>> {
-        self.stopping = self.turn;
-        self.steer_cancel = false;
-        self.idle_deadline = None;
+        (self.stopping, self.steer_cancel, self.idle_deadline) = (self.turn, false, None);
         self.waiting.clear();
         Box::pin(async move { self.client.cancel().map_err(|e| e.to_string()) })
     }
 
     fn compact(&mut self) -> Fut<'_, Result<(), String>> {
-        if !self.is_agy {
-            return Box::pin(async { Err("the agent compacts by itself".into()) });
-        }
+        if self.agy.is_none() { return Box::pin(async { Err("the agent compacts by itself".into()) }); }
         self.compacting = true;
-        // Send bare `/compact` only: trailing text after `/compact` causes Antigravity to run an extra model turn.
+        // Send bare `/compact` only: trailing text triggers an extra model turn.
         let res = self.start("/compact", &[]);
-        if res.is_err() {
-            self.compacting = false;
-        }
+        if res.is_err() { self.compacting = false; }
         Box::pin(async move { res })
     }
 
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>> {
-        if !self.is_agy {
-            return Box::pin(async { Ok(0) });
-        }
-        let root = self.agy_root.clone();
-        let sid = self.client.session_id.clone();
-        Box::pin(async move {
-            Ok(tokio::task::spawn_blocking(move || crate::agy::context_used(root.as_deref(), &sid))
-                .await
-                .unwrap_or(0))
-        })
-    }
-
-    fn active_model(&self) -> Option<String> {
-        Some(self.model.clone()).filter(|m| !m.is_empty())
-    }
-
-    fn available_models(&self) -> Vec<String> {
-        acp::available_config_models(&self.client.session)
+        let Some(agy) = self.agy.as_ref() else { return Box::pin(async { Ok(0) }) };
+        let (root, sid) = (agy.root.clone(), agy.sid.clone());
+        Box::pin(async move { Ok(tokio::task::spawn_blocking(move || crate::agy::context_used(root.as_deref(), &sid)).await.unwrap_or(0)) })
     }
 
     fn set_model(&mut self, model: &str) -> Fut<'_, Result<(), String>> {
         let model = model.to_string();
-        Box::pin(async move {
-            self.client.set_model(&model).await.map_err(|e| e.to_string())?;
-            self.model = model;
-            Ok(())
-        })
+        Box::pin(async move { self.client.set_model(&model).await.map_err(|e| e.to_string())?; self.model = model; Ok(()) })
     }
 
-    fn uses_http_mcp(&self) -> bool {
-        self.client.uses_http_mcp()
-    }
-
-    fn recycle_daemon(&mut self) -> Fut<'_, ()> {
-        Box::pin(async move {
-            self.client.evict_daemon().await;
-        })
-    }
-
-    fn clear_queued(&mut self) -> usize {
-        let n = self.waiting.len();
-        self.waiting.clear();
-        self.steer_cancel = false;
-        n
-    }
-
-    fn close(&mut self) -> Fut<'_, ()> {
-        Box::pin(async move {
-            self.client.close().await;
-        })
-    }
+    fn clear_queued(&mut self) -> usize { self.steer_cancel = false; std::mem::take(&mut self.waiting).len() }
+    fn close(&mut self) -> Fut<'_, ()> { Box::pin(async move { self.client.close().await; }) }
 }
 
-/// Human-readable message for ACP non-normal stop reasons.
 pub(crate) fn stop_reason(reason: &str) -> Option<&'static str> {
     match reason {
         "max_tokens" => Some("Ran out of tokens"),
@@ -782,83 +424,43 @@ pub(crate) fn stop_reason(reason: &str) -> Option<&'static str> {
     }
 }
 
-/// Token use as the default harness counts it per model: cache reads apart from input.
 pub(crate) fn model_usage(u: &Value, model: &str) -> Value {
     let t = if u["total"].is_object() { &u["total"] } else { u };
     let n = |k: &str| t[k].as_i64().unwrap_or(0);
     let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);
     let write = t["cacheWriteInputTokens"].as_i64().or_else(|| t["cachedWriteTokens"].as_i64()).unwrap_or(0);
-    json!({model: {
-        "inputTokens": (n("inputTokens") - cached).max(0),
-        "outputTokens": n("outputTokens"),
-        "cacheReadInputTokens": cached,
-        "cacheCreationInputTokens": write,
-    }})
+    json!({model: {"inputTokens": (n("inputTokens") - cached).max(0), "outputTokens": n("outputTokens"), "cacheReadInputTokens": cached, "cacheCreationInputTokens": write}})
 }
 
-/// Codex's rate-limit windows as the default harness's rate-limit events, named apart from that account's windows.
 fn windows(snap: &Value) -> Vec<Value> {
     let reached = !snap["rateLimitReachedType"].is_null();
-    (["primary", "secondary"].iter().map(|k| &snap[*k]))
-        .filter(|w| w["usedPercent"].is_number())
-        .map(|w| {
-            let used = w["usedPercent"].as_f64().unwrap_or(0.0);
-            let name = match w["windowDurationMins"].as_i64() {
-                Some(300) => "Codex 5-hour".to_string(),
-                Some(10080) => "Codex weekly".to_string(),
-                Some(m) => format!("Codex {m}-minute"),
-                None => "Codex".to_string(),
-            };
-            let status = if reached && used >= 100.0 { "rejected" } else { "allowed" };
-            json!({"rateLimitType": name, "status": status, "utilization": used / 100.0, "resetsAt": w["resetsAt"]})
-        })
-        .collect()
+    ["primary", "secondary"].iter().map(|k| &snap[*k]).filter(|w| w["usedPercent"].is_number()).map(|w| {
+        let used = w["usedPercent"].as_f64().unwrap_or(0.0);
+        let name = match w["windowDurationMins"].as_i64() { Some(300) => "Codex 5-hour".into(), Some(10080) => "Codex weekly".into(), Some(m) => format!("Codex {m}-minute"), None => "Codex".into() };
+        json!({"rateLimitType": name, "status": if reached && used >= 100.0 { "rejected" } else { "allowed" }, "utilization": used / 100.0, "resetsAt": w["resetsAt"]})
+    }).collect()
 }
 
-/// The granted plugins as an ACP agent takes them: stdio or Streamable HTTP servers.
 fn acp_servers(servers: Map<String, Value>) -> Vec<acp::McpServer> {
-    let strs = |v: &Value| -> Vec<String> {
-        v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
-    };
-    let pairs = |v: &Value| -> Vec<(String, String)> {
-        (v.as_object().into_iter().flatten())
-            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-            .collect()
-    };
-    (servers.into_iter())
-        .filter_map(|(name, e)| {
-            if let Some(url) = e["url"].as_str() {
-                return Some(acp::McpServer::Http { name, url: url.to_string(), headers: pairs(&e["headers"]) });
-            }
-            let command = e["command"].as_str()?.to_string();
-            Some(acp::McpServer::Stdio { name, command, args: strs(&e["args"]), env: pairs(&e["env"]) })
-        })
-        .collect()
+    let strs = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    let pairs = |v: &Value| v.as_object().into_iter().flatten().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.into()))).collect();
+    servers.into_iter().filter_map(|(name, e)| {
+        if let Some(url) = e["url"].as_str() { Some(acp::McpServer::Http { name, url: url.into(), headers: pairs(&e["headers"]) }) }
+        else { Some(acp::McpServer::Stdio { name, command: e["command"].as_str()?.into(), args: strs(&e["args"]), env: pairs(&e["env"]) }) }
+    }).collect()
 }
 
-/// Single-underscore MCP tool names (`mcp_<server>_<tool>`, or a display title `Run mcp_<server>_<tool>`) normalized to `mcp__<server>__<tool>`.
 fn mcp_name(raw: &str) -> Option<String> {
     let n = raw.trim().strip_prefix("Run ").unwrap_or(raw.trim());
-    if n.starts_with("mcp__") {
-        return Some(n.to_string());
-    }
-    let rest = n.strip_prefix("mcp_")?;
-    let (server, tool) = rest.split_once('_')?;
-    if server.is_empty() || tool.is_empty() {
-        return None;
-    }
-    Some(format!("mcp__{server}__{tool}"))
+    if n.starts_with("mcp__") { return Some(n.into()); }
+    let (server, tool) = n.strip_prefix("mcp_")?.split_once('_')?;
+    (!server.is_empty() && !tool.is_empty()).then(|| format!("mcp__{server}__{tool}"))
 }
 
-/// An ACP tool call in the shape the cards and the audit log know: a command is Bash, a file edit Write, a read Read, a fetch WebFetch.
-/// An agent that calls everything kind other (dsh) is read by its tool's name; what has no such shape keeps its name and raw input.
 pub fn shaped(t: &acp::ToolCall) -> (String, Value) {
     let raw = t.input.clone().unwrap_or(json!({}));
-    if let Some(mcp) = mcp_name(&t.name).or_else(|| mcp_name(&t.title)) {
-        return (mcp, raw);
-    }
-    let named = matches!(t.kind.as_str(), "other" | "");
-    let label = if !t.name.is_empty() { t.name.as_str() } else { t.title.as_str() };
+    if let Some(mcp) = mcp_name(&t.name).or_else(|| mcp_name(&t.title)) { return (mcp, raw); }
+    let (named, label) = (matches!(t.kind.as_str(), "other" | ""), if !t.name.is_empty() { t.name.as_str() } else { t.title.as_str() });
     let kind = match label.to_lowercase().as_str() {
         "bash" | "shell" | "run_command" if named => "execute",
         "write" | "edit" | "str_replace_editor" | "edit_file" | "write_file" if named => "edit",
@@ -867,77 +469,80 @@ pub fn shaped(t: &acp::ToolCall) -> (String, Value) {
         "grep" | "grep_search" if named => return ("Grep".into(), raw),
         "glob" | "find_by_name" if named => return ("Glob".into(), raw),
         "web_search" | "search_web" if named => return ("WebSearch".into(), raw),
-        _ if named && !label.is_empty() => return (label.to_string(), raw),
+        _ if named && !label.is_empty() => return (label.into(), raw),
         _ => t.kind.as_str(),
     };
     let s = |k: &str| raw[k].as_str().filter(|v| !v.is_empty()).map(String::from);
-    let path = ["file_path", "path", "abs_path", "Path", "TargetFile", "AbsolutePath"].iter().find_map(|k| s(k));
-    let cmd = raw.get("command").filter(|v| !v.is_null()).or_else(|| raw.get("CommandLine"));
-    let command = match cmd {
+    let path = FILE_KEYS.iter().find_map(|k| s(k));
+    let cmd = match raw.get("command").filter(|v| !v.is_null()).or_else(|| raw.get("CommandLine")) {
         Some(Value::String(c)) => Some(c.clone()),
-        // Codex sends argv; a shell's -c script is the command itself.
         Some(Value::Array(a)) => {
             let argv: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
             let shell = |p: &str| ["sh", "bash", "zsh", "dash"].contains(&p.rsplit('/').next().unwrap_or(p));
             match argv.as_slice() {
-                [sh, flag, script] if shell(sh) && ["-c", "-lc"].contains(flag) => Some(script.to_string()),
-                _ if argv.len() == a.len() && !a.is_empty() => {
-                    Some(argv.iter().map(|w| sh_quote(w)).collect::<Vec<_>>().join(" "))
-                }
+                [sh, flag, script] if shell(sh) && ["-c", "-lc"].contains(flag) => Some((*script).into()),
+                _ if argv.len() == a.len() && !a.is_empty() => Some(argv.iter().map(|w| sh_quote(w)).collect::<Vec<_>>().join(" ")),
                 _ => None,
             }
         }
         _ => None,
-    };
-    // A command run in another folder (dsh's workdir) is that cd first.
-    let command = match (command, s("workdir")) {
-        (Some(c), Some(wd)) => Some(format!("cd {} && {c}", sh_quote(&wd))),
-        (c, _) => c,
-    };
-    let url = s("url").or_else(|| s("Url"));
-    let query = s("query").or_else(|| s("Query"));
-    match (kind, command, path) {
+    }.map(|c| s("workdir").map_or(c.clone(), |wd| format!("cd {} && {c}", sh_quote(&wd))));
+    match (kind, cmd, path) {
         ("execute", Some(c), _) => ("Bash".into(), json!({"command": c})),
         ("edit" | "delete" | "move", _, Some(p)) => ("Write".into(), json!({"file_path": p})),
         ("read" | "search", _, Some(p)) => ("Read".into(), json!({"file_path": p})),
-        ("search", _, None) if query.is_some() => ("WebSearch".into(), raw),
-        ("fetch", _, _) if url.is_some() => ("WebFetch".into(), json!({"url": url})),
+        ("search", _, None) if s("query").or_else(|| s("Query")).is_some() => ("WebSearch".into(), raw),
+        ("fetch", _, _) if s("url").or_else(|| s("Url")).is_some() => ("WebFetch".into(), json!({"url": s("url").or_else(|| s("Url"))})),
         (kind, _, _) => (if kind.is_empty() { "tool".into() } else { kind.into() }, raw),
     }
 }
 
-/// A tool call as a shikigami's log shows it: its kind and title, or for kind other, its shaped tool and target.
-fn tool_line(t: &acp::ToolCall) -> (String, String) {
-    if !matches!(t.kind.as_str(), "other" | "") {
-        return (t.kind.clone(), t.title.clone());
-    }
-    let (name, input) = shaped(t);
-    let on = ["command", "file_path", "url", "pattern", "query"].iter().find_map(|k| input[k].as_str());
-    let name = if name.is_empty() { "tool".into() } else { name };
-    (name, on.map_or_else(|| t.title.clone(), |v| first_line(v, 160)))
+fn tool_line(t: &acp::ToolCall, shaped_name: &str, shaped_input: &Value) -> (String, String) {
+    if !matches!(t.kind.as_str(), "other" | "") { return (t.kind.clone(), t.title.clone()); }
+    let on = ["command", "file_path", "url", "pattern", "query"].iter().find_map(|k| shaped_input[k].as_str());
+    (if shaped_name.is_empty() { "tool".into() } else { shaped_name.into() }, on.map_or_else(|| t.title.clone(), |v| first_line(v, 160)))
 }
 
-/// What a session's permission mode makes of an ACP request.
 #[derive(Debug, PartialEq)]
-pub enum Mode {
-    Allow,
-    Deny(String),
-    Card,
+pub enum Mode { Allow, Deny(String), Card }
+
+const FILE_KEYS: [&str; 6] = ["file_path", "path", "abs_path", "Path", "TargetFile", "AbsolutePath"];
+const DENY_KEYS: [&str; 9] = ["file_path", "path", "abs_path", "Path", "TargetFile", "AbsolutePath", "SearchPath", "SearchDirectory", "DirectoryPath"];
+const DESTRUCTIVE: [&str; 14] = ["rm -rf", "rm -fr", "git push --force", "git push -f", "git reset --hard", "mkfs", "dd if=", "shutdown", "reboot", "poweroff", "systemctl ", "rc-service ", "sudo ", "doas "];
+
+fn own_or_read(tool: &str, own: &[String]) -> bool {
+    own.iter().any(|p| tool.strip_prefix(p.as_str()).is_some_and(|r| r.is_empty() || r.starts_with("__")))
+        || matches!(tool, "Read" | "Grep" | "Glob" | "job_output" | "job_kill")
 }
 
-/// An ACP agent's request under a session's mode: own tools and reads go on, bypass allows the rest, acceptEdits file edits, and what is left is a card (dontAsk and plan refuse it).
-/// A command or file call without its command or path is a card even in bypass; own holds tool prefixes that never ask.
+fn resolved_paths<'a>(input: &'a Value, cwd: &'a Path, keys: &'a [&'a str]) -> impl Iterator<Item = PathBuf> + 'a {
+    keys.iter().filter_map(move |k| {
+        let p = PathBuf::from(crate::paths::expand(input[*k].as_str().filter(|s| !s.is_empty())?));
+        Some(if p.is_absolute() { p } else { cwd.join(p) })
+    })
+}
+
+fn clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c { Component::CurDir => {} Component::ParentDir => { out.pop(); } o => out.push(o.as_os_str()) }
+    }
+    out
+}
+
+fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
+    !denied.is_empty() && resolved_paths(input, cwd, &DENY_KEYS).any(|p| crate::permissions::path_denied(&p, denied))
+}
+
+fn path_in_workspace(input: &Value, cwd: &Path) -> bool {
+    let root = clean_path(cwd);
+    let mut paths = resolved_paths(input, cwd, &FILE_KEYS).peekable();
+    paths.peek().is_some() && paths.all(|p| clean_path(&p).starts_with(&root))
+}
+
 pub fn acp_mode(mode: &str, tool: &str, own: &[String]) -> Mode {
-    if own.iter().any(|p| tool.strip_prefix(p.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))) {
-        return Mode::Allow;
-    }
-    // dsh's job tools only read or stop a command that was asked for.
-    if matches!(tool, "Read" | "Grep" | "Glob" | "job_output" | "job_kill") {
-        return Mode::Allow;
-    }
-    if matches!(tool, "execute" | "edit" | "delete" | "move" | "read" | "search" | "fetch" | "tool") {
-        return Mode::Card;
-    }
+    if own_or_read(tool, own) { return Mode::Allow; }
+    if matches!(tool, "execute" | "edit" | "delete" | "move" | "read" | "search" | "fetch" | "tool") { return Mode::Card; }
     match mode {
         "bypassPermissions" => Mode::Allow,
         "acceptEdits" if tool == "Write" => Mode::Allow,
@@ -947,184 +552,64 @@ pub fn acp_mode(mode: &str, tool: &str, own: &[String]) -> Mode {
     }
 }
 
-/// Whether an ACP tool call's input targets any path in `[approvals] deny_paths`.
-fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
-    if denied.is_empty() {
-        return false;
-    }
-    const KEYS: [&str; 9] = [
-        "file_path",
-        "path",
-        "abs_path",
-        "Path",
-        "TargetFile",
-        "AbsolutePath",
-        "SearchPath",
-        "SearchDirectory",
-        "DirectoryPath",
-    ];
-    for key in KEYS {
-        let Some(raw) = input[key].as_str().filter(|s| !s.is_empty()) else { continue };
-        let expanded = PathBuf::from(crate::paths::expand(raw));
-        let full = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
-        if crate::permissions::path_denied(&full, denied) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether a file path argument stays inside `cwd` (after resolving relative paths).
-fn path_in_workspace(input: &Value, cwd: &Path) -> bool {
-    const KEYS: [&str; 6] = ["file_path", "path", "abs_path", "Path", "TargetFile", "AbsolutePath"];
-    let mut found = false;
-    for key in KEYS {
-        let Some(raw) = input[key].as_str().filter(|s| !s.is_empty()) else { continue };
-        found = true;
-        let expanded = PathBuf::from(crate::paths::expand(raw));
-        let full = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
-        let norm = normalize_lexical(&full);
-        let root = normalize_lexical(cwd);
-        if !norm.starts_with(&root) {
-            return false;
-        }
-    }
-    found
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Whether a shell command looks destructive or reaches outside the worker workspace.
-fn destructive_or_external_command(cmd: &str) -> bool {
-    let low = cmd.to_ascii_lowercase();
-    const DANGER: [&str; 14] = [
-        "rm -rf",
-        "rm -fr",
-        "git push --force",
-        "git push -f",
-        "git reset --hard",
-        "mkfs",
-        "dd if=",
-        "shutdown",
-        "reboot",
-        "poweroff",
-        "systemctl ",
-        "rc-service ",
-        "sudo ",
-        "doas ",
-    ];
-    DANGER.iter().any(|p| low.contains(p))
-}
-
-/// Worker permission check for ACP/Codex agents: always enforces `deny_paths`, and makes `"auto"` workspace-autonomous.
 pub fn acp_worker_mode(mode: &str, tool: &str, input: &Value, cwd: &Path, own: &[String], denied: &[String]) -> Mode {
-    if path_denied(input, cwd, denied) {
-        return Mode::Deny("path is in [approvals] deny_paths".into());
-    }
+    if path_denied(input, cwd, denied) { return Mode::Deny("path is in [approvals] deny_paths".into()); }
     if mode == "auto" {
-        if own.iter().any(|p| tool.strip_prefix(p.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("__")))
-            || matches!(tool, "Read" | "Grep" | "Glob" | "job_output" | "job_kill")
-        {
-            return Mode::Allow;
-        }
+        if own_or_read(tool, own) { return Mode::Allow; }
         return match tool {
             "Write" if path_in_workspace(input, cwd) => Mode::Allow,
-            "Bash" => {
-                let cmd = input["command"].as_str().unwrap_or("");
-                if cmd.is_empty() || destructive_or_external_command(cmd) { Mode::Card } else { Mode::Allow }
-            }
+            "Bash" => match input["command"].as_str().unwrap_or("") {
+                cmd if !cmd.is_empty() && !DESTRUCTIVE.iter().any(|p| cmd.to_ascii_lowercase().contains(p)) => Mode::Allow,
+                _ => Mode::Card,
+            },
             _ => Mode::Card,
         };
     }
     acp_mode(mode, tool, own)
 }
 
-/// Side-thread permission check for ACP agents: look-up tools only, denied paths blocked, never a card.
 pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String]) -> Mode {
-    if !THREAD_TOOLS.contains(&tool) {
-        return Mode::Deny("side threads are read-only".into());
-    }
-    if path_denied(input, cwd, denied) {
-        return Mode::Deny("that path is denied".into());
-    }
-    Mode::Allow
+    if !THREAD_TOOLS.contains(&tool) { Mode::Deny("side threads are read-only".into()) }
+    else if path_denied(input, cwd, denied) { Mode::Deny("that path is denied".into()) }
+    else { Mode::Allow }
 }
 
-/// Bridges an ACP or Codex agent's requests onto seimei's [`Callbacks`]: permissions, process registration, and questions.
-/// Only the once options are ever picked: an agent's always rules would be rules seimei cannot see.
-struct AcpSide {
-    cb: Arc<dyn Callbacks>,
-    own: Vec<String>,
-}
+struct AcpSide { cb: Arc<dyn Callbacks>, own: Vec<String> }
 
 impl acp::Handler for AcpSide {
     fn permission(&self, req: acp::PermissionRequest) -> BoxFuture<acp::Outcome> {
         let (cb, own) = (self.cb.clone(), self.own.clone());
         Box::pin(async move {
             let pick = |kind: &str| req.options.iter().find(|o| o.kind == kind).map(|o| o.id.clone());
+            // Never pick allow_always: seimei must stay in control of every rule.
             let reject = pick("reject_once").map_or(acp::Outcome::Cancelled, acp::Outcome::Selected);
             let Some(allow) = pick("allow_once") else { return reject };
             let (tool, input) = shaped(&req.tool);
             match cb.check_acp(&tool, &input, &own) {
                 Mode::Allow => return acp::Outcome::Selected(allow),
-                Mode::Deny(why) => {
-                    cb.denied_acp(&tool, &why);
-                    return reject;
-                }
+                Mode::Deny(why) => { cb.denied_acp(&tool, &why); return reject; }
                 Mode::Card => {}
             }
             let ask = PermissionRequest {
-                tool_name: tool,
-                input,
-                tool_use_id: Some(req.tool.id.clone()),
-                description: Some(req.tool.title.clone()).filter(|t| !t.is_empty()),
-                ..PermissionRequest::default()
+                tool_name: tool, input, tool_use_id: Some(req.tool.id.clone()),
+                description: Some(req.tool.title.clone()).filter(|t| !t.is_empty()), ..PermissionRequest::default()
             };
-            match cb.acp_card(ask).await {
-                Permission::Allow { .. } => acp::Outcome::Selected(allow),
-                Permission::Deny { .. } => reject,
-            }
+            match cb.acp_card(ask).await { Permission::Allow { .. } => acp::Outcome::Selected(allow), Permission::Deny { .. } => reject }
         })
     }
 
-    /// Before the session opens: stdio MCP servers start then, and seimei's own checks the process.
-    fn spawned(&self, pid: u32) {
-        self.cb.spawned(pid);
-    }
+    fn spawned(&self, pid: u32) { self.cb.spawned(pid); }
 
-    /// Codex's questions as the question cards AskUserQuestion raises; a skipped one gets no answer.
     fn questions(&self, qs: Vec<acp::Question>) -> BoxFuture<HashMap<String, Vec<String>>> {
         let cb = self.cb.clone();
         Box::pin(async move {
-            if qs.is_empty() {
-                return HashMap::new();
-            }
-            let asked: Vec<Value> = (qs.iter())
-                .map(|q| {
-                    let options: Vec<Value> =
-                        q.options.iter().map(|(l, d)| json!({"label": l, "description": d})).collect();
-                    json!({"question": q.question, "header": q.header, "options": options})
-                })
-                .collect();
-            let Permission::Allow { updated_input: Some(got), .. } = cb.ask(json!({"questions": asked})).await else {
-                return HashMap::new();
-            };
-            (qs.into_iter())
-                .filter_map(|q| Some((q.id, vec![got["answers"][&q.question].as_str()?.to_string()])))
-                .collect()
+            if qs.is_empty() { return HashMap::new(); }
+            let asked: Vec<Value> = qs.iter().map(|q| {
+                let opts: Vec<Value> = q.options.iter().map(|(l, d)| json!({"label": l, "description": d})).collect();
+                json!({"question": q.question, "header": q.header, "options": opts})
+            }).collect();
+            let Permission::Allow { updated_input: Some(got), .. } = cb.ask(json!({"questions": asked})).await else { return HashMap::new(); };
+            qs.into_iter().filter_map(|q| Some((q.id, vec![got["answers"][&q.question].as_str()?.into()]))).collect()
         })
     }
 }
@@ -1162,13 +647,19 @@ mod tests {
         }
         let opts = acp::Options { program: root.join("tests/fakes/acp.py"), cwd: dir.clone(), env, ..acp::Options::default() };
         let client = acp::Client::connect(opts, Arc::new(DummyHandler)).await.unwrap();
+        let agy = is_agy.then(|| AgyHook {
+            root: Some(dir.join("agy-data")),
+            sid: client.session_id.clone(),
+            checkpoints: 0,
+            settled_step: None,
+            idle_settled: false,
+            idle_flush_after: Duration::from_millis(40),
+        });
         let sess = Session {
             client, label: "test".into(), queue: VecDeque::new(), prompt: None, turn: false, steers: 0,
             stopping: false, steer_cancel: false, waiting: vec![], reply: String::new(), thought: String::new(),
-            thinking: false, usage: None, model: "fake".into(), account: None, is_agy, agy_checkpoints: 0,
-            compacting: false, last_text_at: None, idle_deadline: None, deferred_steps: 0, idle_settled: false,
-            agy_settled_step: None, agy_root: is_agy.then(|| dir.join("agy-data")),
-            idle_flush_after: Duration::from_millis(40), steer_stream_grace: Duration::from_millis(60),
+            thinking: false, usage: None, model: "fake".into(), account: None, agy, compacting: false,
+            last_text_at: None, idle_deadline: None, deferred_steps: 0, steer_stream_grace: Duration::from_millis(60),
         };
         FakeSess { sess, dir }
     }
@@ -1286,7 +777,6 @@ mod tests {
         assert!(reply.contains("only thinking") && reply.contains("missing agent configuration"));
         assert!(!evs.iter().any(|ev| matches!(ev, Ev::Update(_))) && evs.iter().any(|ev| matches!(ev, Ev::End(_))) && !s.turn);
 
-        // Normal turn with thought + text emits separately, no marker.
         s.send("next", &[]).unwrap();
         let _ = taken(&mut s);
         s.read(thought("some reasoning")).await;
@@ -1296,7 +786,6 @@ mod tests {
         assert!(evs.iter().any(|ev| matches!(ev, Ev::Reply(t) if t == "a real answer")));
         assert!(!evs.iter().any(|ev| matches!(ev, Ev::Reply(t) if t.contains("only thinking"))));
 
-        // Cancelled mid-thought stays Ev::Update, not promoted.
         s.send("cancelled", &[]).unwrap();
         let _ = taken(&mut s);
         s.read(thought("partial thinking")).await;
@@ -1461,7 +950,7 @@ mod tests {
     #[tokio::test]
     async fn agy_idle_settle_flushes_reply_while_prompt_open_and_handles_wakeup() {
         let mut s = fake("agy-idle", true, true).await;
-        let tr = s.agy_root.as_ref().unwrap().join("brain").join(s.session_id()).join(".system_generated/logs/transcript.jsonl");
+        let tr = s.agy.as_ref().unwrap().root.as_ref().unwrap().join("brain").join(s.session_id()).join(".system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
         s.send("!wait", &[]).unwrap();
         wait_text(&mut s, "Working").await;
@@ -1479,13 +968,13 @@ mod tests {
         write_tr("DONE", Some(json!([])));
         let got: Vec<String> = drain_final(&mut s, 2).await.iter().map(tag_ev).collect();
         assert_eq!(got, ["reply:launched subagent ok", "usage:100", "end:"]);
-        assert!(!s.turn && s.idle_settled);
+        assert!(!s.turn && s.agy.as_ref().unwrap().idle_settled);
 
         s.read(Event::Superseded(Ok("end_turn".into()))).await;
         s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
         assert!(taken(&mut s).is_empty() && !s.turn);
 
-        s.idle_settled = true;
+        s.agy.as_mut().unwrap().idle_settled = true;
         s.read(thought("subagent finished")).await;
         s.read(text("subagent report ready")).await;
         s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
@@ -1507,7 +996,6 @@ mod tests {
         s.read(thought("now handling msg B")).await;
         assert_eq!((taken(&mut s), s.deferred_steps), (vec!["text:02 done".into(), "reply:15:23:02 done".into(), "step".into(), "thinking".into()], 0));
 
-        // Case 2: idle timer flushes deferred steer.
         let mut s2 = fake("midstream-steer-idle", true, false).await;
         s2.send("!wait", &[]).unwrap();
         wait_text(&mut s2, "Working").await;
@@ -1526,7 +1014,6 @@ mod tests {
         assert_eq!((flushed, s2.deferred_steps), (vec!["reply:still talking".into(), "step".into()], 0));
         s2.close().await;
 
-        // Case 3: TurnEnd flushes deferred reply before Step and End.
         s.read(text("alpha")).await;
         s.send("msg D", &[]).unwrap();
         s.read(Event::Superseded(Ok("end_turn".into()))).await;

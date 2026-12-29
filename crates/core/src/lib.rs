@@ -34,6 +34,7 @@ pub mod procfs;
 pub mod sys;
 pub mod push;
 pub mod recall;
+pub mod runtime;
 pub mod search;
 pub mod secrets;
 pub mod sessions;
