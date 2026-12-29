@@ -5,17 +5,17 @@
 //! KWin names windows by uuid; seimei gives each uuid a small number while it runs.
 
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use zbus::zvariant::{OwnedFd as ZFd, OwnedValue, Value as ZVal};
 
 use super::backend::{Backend, Ctx, Emit, Env, Meta, Reach, encode, geometry, model, one_of, running};
-use super::dbus::{Arg, Bus};
-use super::vinput::{MOD_KEYS, Op, char_sym, combo};
-use super::wire::{Args, Conn, fixed, socket_path, string, words};
+use super::dbus;
+use super::wire::{Args, Conn, socket_path, string, words};
 use seimei_core::util::as_text;
 
 const QUERIES: [&str; 3] = ["windows", "desktops", "outputs"];
@@ -53,22 +53,14 @@ struct Desk {
 
 pub struct Kde {
     ctx: Ctx,
-    /// The user's session, or a KWin of seimei's own (the agent display).
     reach: Reach,
     /// Window uuids in the order seimei first saw them: a window's id is its index plus one.
     uuids: Mutex<Vec<String>>,
-    /// The fake input connection and its object, kept between calls.
-    fake: Mutex<Option<(Conn, u32)>>,
 }
 
 impl Kde {
     pub fn new(ctx: Ctx) -> Kde {
-        Kde { ctx, reach: Reach::new("KDE", META.label, None), uuids: Mutex::default(), fake: Mutex::default() }
-    }
-
-    /// A KWin seimei runs itself, reached through env (WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS).
-    pub fn pinned(ctx: Ctx, env: Env) -> Kde {
-        Kde { ctx, reach: Reach::new("KDE", META.label, Some(env)), uuids: Mutex::default(), fake: Mutex::default() }
+        Kde { ctx, reach: Reach::new("KDE", META.label, None), uuids: Mutex::default() }
     }
 
     fn socket(&self) -> Result<PathBuf, String> {
@@ -220,12 +212,11 @@ impl Kde {
         Err(format!("KWin did not add a desktop {name}"))
     }
 
-    /// A ScreenShot2 capture: method, its leading arguments, the options; the image KWin writes into a pipe.
-    fn capture(
+    /// A ScreenShot2 capture over D-Bus: KWin writes raw pixels into a pipe and returns their metadata dictionary.
+    fn capture<B: serde::Serialize + zbus::zvariant::DynamicType>(
         &self,
         method: &str,
-        mut args: Vec<Arg>,
-        opts: Vec<(String, Arg)>,
+        make_body: impl FnOnce(ZFd) -> B,
     ) -> Result<image::DynamicImage, String> {
         let mut fds = [0i32; 2];
         // SAFETY: pipe2 fills two fds or fails.
@@ -234,23 +225,16 @@ impl Kde {
         }
         // SAFETY: both fds are new and owned here from now on.
         let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        args.push(Arg::Dict(opts));
-        args.push(Arg::H(0));
-        let mut bus = Bus::session(&self.env()?, &self.ctx.run)?;
-        let r = bus.call(
-            "org.kde.KWin",
-            "/org/kde/KWin/ScreenShot2",
-            "org.kde.KWin.ScreenShot2",
-            method,
-            &args,
-            &[write.as_raw_fd()],
-            20.0,
-        );
-        drop(write);
-        let r = r?;
+        let conn = dbus::session(&self.env()?, &self.ctx.run)?;
+        let body = make_body(ZFd::from(write));
+        let reply = conn
+            .call_method(Some("org.kde.KWin"), "/org/kde/KWin/ScreenShot2", Some("org.kde.KWin.ScreenShot2"), method, &body)
+            .map_err(|e| e.to_string());
+        drop(body);
+        let dict: HashMap<String, OwnedValue> = reply?.body().deserialize().map_err(|e| e.to_string())?;
         let mut data = vec![];
         std::io::Read::read_to_end(&mut std::fs::File::from(read), &mut data).map_err(|e| e.to_string())?;
-        raw_image(&r[0], data)
+        raw_image(&dbus::dict_to_json(dict), data)
     }
 
     /// The outputs' bounding box in logical pixels.
@@ -268,54 +252,8 @@ impl Kde {
     }
 
     fn area(&self, x: f64, y: f64, w: f64, h: f64) -> Result<image::DynamicImage, String> {
-        let args = vec![Arg::I(x as i32), Arg::I(y as i32), Arg::U(w as u32), Arg::U(h as u32)];
-        self.capture("CaptureArea", args, vec![("include-cursor".into(), Arg::B(false))])
-    }
-}
-
-impl Kde {
-    fn send_input(c: &mut Conn, fi: u32, ops: &[Op]) -> Result<(), String> {
-        let key = |c: &mut Conn, sym: u32, down: bool| c.send(fi, 12, &words(&[sym, down as u32]));
-        for op in ops {
-            match op {
-                Op::Text(t) => {
-                    for ch in t.chars() {
-                        key(c, char_sym(ch), true)?;
-                        key(c, char_sym(ch), false)?;
-                    }
-                }
-                Op::Combo(spec) => {
-                    let (mods, sym) = combo(spec)?;
-                    let held: Vec<u32> = MOD_KEYS.iter().filter(|m| mods & m.0 != 0).map(|m| m.1).collect();
-                    for k in &held {
-                        key(c, *k, true)?;
-                    }
-                    key(c, sym, true)?;
-                    key(c, sym, false)?;
-                    for k in held.iter().rev() {
-                        key(c, *k, false)?;
-                    }
-                }
-                Op::Click { x, y, button, count, .. } => {
-                    c.send(fi, 9, &words(&[fixed(*x), fixed(*y)]))?;
-                    c.sync(|_, _, _| {})?;
-                    for _ in 0..*count {
-                        for state in [1, 0] {
-                            c.send(fi, 2, &words(&[*button as u32, state]))?;
-                            c.sync(|_, _, _| {})?;
-                        }
-                    }
-                }
-                Op::Scroll { x, y, amount, .. } => {
-                    c.send(fi, 9, &words(&[fixed(*x), fixed(*y)]))?;
-                    // Vertical axis, 15 units a wheel click, as libinput reports.
-                    c.send(fi, 3, &words(&[0, fixed(15.0 * *amount as f64)]))?;
-                }
-            }
-            // One round trip per step keeps keys in order with the clients' own handling.
-            c.sync(|_, _, _| {})?;
-        }
-        Ok(())
+        let opts = HashMap::from([("include-cursor", ZVal::Bool(false))]);
+        self.capture("CaptureArea", |fd| (x as i32, y as i32, w as u32, h as u32, opts, fd))
     }
 }
 
@@ -369,34 +307,6 @@ impl Backend for Kde {
     }
     fn ctx(&self) -> &Ctx {
         &self.ctx
-    }
-
-    /// Input through KWin's fake input protocol (the agent display; the user's display uses uinput). x, y of clicks are logical pixels of the whole layout.
-    fn input(&self, ops: &[Op]) -> Result<(), String> {
-        let mut held = self.fake.lock().unwrap();
-        let r = match held.as_mut() {
-            Some((c, fi)) => Self::send_input(c, *fi, ops),
-            None => Err(String::new()),
-        };
-        if r.is_ok() {
-            return r;
-        }
-        // The device lives as long as its connection, and a seat gains its pointer only while it lives: keep it.
-        *held = None;
-        let mut c = self.conn()?;
-        let (fi, v) = c.bind("org_kde_kwin_fake_input", 6)?;
-        if v < 6 {
-            return Err(format!("KWin's fake input is version {v}; typing needs 6 (Plasma 6.1 or later)"));
-        }
-        let mut args = string("seimei");
-        args.extend(string("the desktop plugin drives this display"));
-        c.send(fi, 0, &args)?;
-        c.sync(|_, _, _| {})?;
-        // Clients take a moment to pick up the new pointer.
-        std::thread::sleep(Duration::from_millis(300));
-        let r = Self::send_input(&mut c, fi, ops);
-        *held = Some((c, fi));
-        r
     }
 
     fn env(&self) -> Result<Env, String> {
@@ -589,8 +499,8 @@ impl Backend for Kde {
 
     fn window_shot(&self, wid: i64) -> Result<Vec<u8>, String> {
         let uuid = self.uuid_of(wid)?;
-        let opts = vec![("include-decoration".into(), Arg::B(true)), ("include-cursor".into(), Arg::B(false))];
-        encode(self.capture("CaptureWindow", vec![Arg::S(uuid)], opts)?, 1.0, "png", 0)
+        let opts = HashMap::from([("include-decoration", ZVal::Bool(true)), ("include-cursor", ZVal::Bool(false))]);
+        encode(self.capture("CaptureWindow", |fd| (uuid.as_str(), opts, fd))?, 1.0, "png", 0)
     }
 
     fn events(&self, emit: Emit) -> Result<(), String> {

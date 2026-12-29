@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::vinput::{self, Op};
 use super::wire::socket_path;
 
 const LOCKERS: [&str; 8] = ["swaylock", "hyprlock", "gtklock", "waylock", "i3lock", "xsecurelock", "slock", "physlock"];
@@ -104,14 +103,6 @@ pub trait Backend: Send + Sync {
     }
     fn layouts(&self) -> Result<Option<Value>, String> {
         Ok(None)
-    }
-    /// Input through the compositor's own devices, for a display seimei runs itself (the user's display gets uinput).
-    /// The Wayland virtual keyboard and pointer, unless the backend has its own way.
-    fn input(&self, ops: &[Op]) -> Result<(), String> {
-        let env = self.env()?;
-        let wl =
-            env.iter().find(|(k, _)| k == "WAYLAND_DISPLAY").map(|(_, v)| v.as_str()).ok_or("no Wayland display")?;
-        vinput::run(&socket_path(&self.ctx().run, wl), ops)
     }
     /// Read-only state as compact JSON.
     fn query(&self, what: &str) -> Result<String, String>;

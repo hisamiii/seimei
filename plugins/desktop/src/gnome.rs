@@ -9,8 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::backend::{Backend, Ctx, Emit, Env, Meta, Reach, encode, geometry, model, one_of};
-use super::dbus::{Arg, Bus};
-use super::vinput::{MOD_KEYS, Op, char_sym, combo};
+use super::dbus;
 
 const QUERIES: [&str; 3] = ["windows", "workspaces", "outputs"];
 pub const UUID: &str = "seimei@hisamiowo.xyz";
@@ -46,26 +45,23 @@ impl Gnome {
         Gnome { ctx, reach: Reach::new("GNOME", META.label, None) }
     }
 
-    /// A headless shell seimei runs itself, reached through env.
-    pub fn pinned(ctx: Ctx, env: Env) -> Gnome {
-        Gnome { ctx, reach: Reach::new("GNOME", META.label, Some(env)) }
-    }
-
     /// One request to the extension.
     pub fn call(&self, req: Value) -> Result<Value, String> {
-        let mut bus = Bus::session(&self.env()?, &self.ctx.run)?;
-        let r = bus.call(
-            "org.seimei.Desktop",
-            "/org/seimei/Desktop",
-            "org.seimei.Desktop",
-            "Call",
-            &[Arg::S(req.to_string())],
-            &[],
-            20.0,
-        );
-        let r =
-            r.map_err(|e| if e.contains("ServiceUnknown") || e.contains("UnknownMethod") { missing() } else { e })?;
-        let out: Value = serde_json::from_str(r[0].as_str().unwrap_or("null")).map_err(|e| e.to_string())?;
+        let conn = dbus::session(&self.env()?, &self.ctx.run)?;
+        let reply = conn
+            .call_method(
+                Some("org.seimei.Desktop"),
+                "/org/seimei/Desktop",
+                Some("org.seimei.Desktop"),
+                "Call",
+                &(req.to_string(),),
+            )
+            .map_err(|e| {
+                let s = e.to_string();
+                if s.contains("ServiceUnknown") || s.contains("UnknownMethod") { missing() } else { s }
+            })?;
+        let text: String = reply.body().deserialize().map_err(|e| e.to_string())?;
+        let out: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         match out.get("error").and_then(|e| e.as_str()) {
             Some(e) => Err(e.to_string()),
             None => Ok(out),
@@ -112,50 +108,6 @@ impl Backend for Gnome {
     }
     fn ctx(&self) -> &Ctx {
         &self.ctx
-    }
-
-    /// Input through the extension's virtual devices (the agent display; the user's display uses uinput). x, y of clicks are logical pixels of the whole layout.
-    fn input(&self, ops: &[Op]) -> Result<(), String> {
-        let mut events = vec![];
-        for op in ops {
-            let event = match op {
-                // Enter and Tab are keys, the rest is text an input method commits.
-                Op::Text(t) => {
-                    let mut run = String::new();
-                    for c in t.chars() {
-                        if c != '\n' && c != '\t' {
-                            run.push(c);
-                            continue;
-                        }
-                        if !run.is_empty() {
-                            events.push(json!(["text", std::mem::take(&mut run)]));
-                        }
-                        events.push(json!(["key", char_sym(c), []]));
-                    }
-                    if run.is_empty() {
-                        continue;
-                    }
-                    json!(["text", run])
-                }
-                Op::Combo(spec) => {
-                    let (mods, sym) = combo(spec)?;
-                    let names: Vec<&str> = MOD_KEYS.iter().filter(|m| mods & m.0 != 0).map(|m| m.2).collect();
-                    json!(["key", sym, names])
-                }
-                // evdev buttons to Clutter's: left 1, middle 2, right 3.
-                Op::Click { x, y, button, count, .. } => {
-                    let b = match button {
-                        0x111 => 3,
-                        0x112 => 2,
-                        _ => 1,
-                    };
-                    json!(["click", x, y, b, count])
-                }
-                Op::Scroll { x, y, amount, .. } => json!(["scroll", x, y, amount]),
-            };
-            events.push(event);
-        }
-        self.call(json!({"op": "input", "events": events})).map(drop)
     }
 
     fn env(&self) -> Result<Env, String> {

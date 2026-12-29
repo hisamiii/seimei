@@ -1,26 +1,22 @@
 #![cfg(unix)]
-//! The desktop plugin: drive the user's graphical session (windows, screenshots, keys, clicks, accessibility trees, notifications, the lock screen).
-//! It also remembers the layout across restarts and opens released or lent sessions in windows there.
+//! The desktop plugin: drive the user's graphical session (windows, screenshots, keys, clicks, accessibility trees, the lock screen).
 //! The window manager is a backend: niri, sway, Hyprland, KDE Plasma, GNOME or any X11 WM.
 //! Its tools run inside seimei, which follows the WM's events and knows which windows seimei opened; `seimei plugin desktop` forwards each call.
 
-pub mod agent;
 pub mod backend;
 pub mod dbus;
 pub mod gnome;
 pub mod hyprland;
 pub mod kde;
-pub mod layout;
 pub mod niri;
 pub mod sway;
 pub mod uinput;
-pub mod vinput;
 pub mod wire;
 pub mod x11;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -47,12 +43,11 @@ const STOPPED: &str = "the user pressed the stop key at the desktop; ask them be
 
 const PROMPT: &str = "## Desktop
 Drive the {about} with your desktop tools (start with desktop), not {cli} in Bash: {restarts} can restart, and your shell keeps the old socket.
-{focus}
+- Focus stealing is fine and you may use the user's workspaces, but apps you open for a task go to the \"seimei\" workspace (open_app does that).
 - Closing a window you did not open{ends} {wait} for the user's OK on their phone; ask in chat first when the reason is not obvious.
 - screenshot returns the image's path: Read it when you need to look (show=true puts it in the chat and returns the image).
 - Never type into a window you have not just looked at. Prefer keyboard shortcuts and typing over clicks.
-- The user has a stop key on the {about}. When they press it, your turn ends and desktop input is blocked for a minute: do not resume driving until they say so.
-- After {restarts} restarts or the {about} reboots, {previous} lists what was open before: apps on their workspaces, kitty windows in their folders, Claude session ids. Reopen what the user asks for with open_app.";
+- The user has a stop key on the {about}. When they press it, your turn ends and desktop input is blocked for a minute: do not resume driving until they say so.";
 
 seimei_core::builtin_factory! {
     name: "desktop",
@@ -67,12 +62,6 @@ seimei_core::builtin_factory! {
     make: |own, state| {
         let s = |k: &str| own.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty());
         let d = Desktop::new(s("backend"), Ctx::system(), state, None)?;
-        if let Some(m) = own.get("agent_idle_minutes").and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64))) {
-            d.agent.set_idle(m);
-        }
-        if let Some(b) = s("browser") {
-            d.agent.set_browser(b);
-        }
         eprintln!("seimei: desktop backend: {}", d.b.meta().name);
         Ok(Arc::new(DesktopPlugin(Arc::new(d))))
     },
@@ -102,7 +91,7 @@ impl Builtin for DesktopPlugin {
         Some(self)
     }
 
-    /// Follows the WM's events and keeps the layout; its cards and notes go to seimei.
+    /// Follows the WM's events; its cards and notes go to seimei.
     fn start(self: Arc<Self>, host: Arc<Host>) {
         let d = self.0.clone();
         let h = host.clone();
@@ -111,8 +100,7 @@ impl Builtin for DesktopPlugin {
             note: Box::new(move |t| (h.note)(t)),
             approvals: host.approvals.clone(),
         });
-        tokio::spawn(d.clone().run());
-        tokio::spawn(d.layout());
+        tokio::spawn(d.run());
     }
 }
 
@@ -163,8 +151,6 @@ pub struct Desktop {
     /// The pointer and the keyboard; holding them is driving.
     input: Mutex<(Device, Device)>,
     times: Mutex<Times>,
-    /// The agent display (niri, KDE Plasma, GNOME): a screen of seimei's own for agent apps.
-    pub agent: agent::Agent,
 }
 
 pub(crate) fn number(v: &Value) -> f64 {
@@ -205,7 +191,6 @@ impl Desktop {
             }),
         };
         let driving = ctx.run.join("seimei-driving");
-        let agent = agent::Agent::new(state, ctx.clone(), 30.0);
         let input = (Device::new(true, sink.clone()), Device::new(false, sink));
         Ok(Desktop {
             b: backend::make(name, ctx)?,
@@ -218,7 +203,6 @@ impl Desktop {
             waiting: Mutex::default(),
             input: Mutex::new(input),
             times: Mutex::default(),
-            agent,
         })
     }
 
@@ -238,17 +222,10 @@ impl Desktop {
     /// The prompt section, for the computer called about.
     pub fn prompt(&self, about: &str) -> String {
         let m = self.b.meta();
-        let focus = if matches!(m.name, "niri" | "kde" | "gnome") {
-            "- Work in the agent display (display: \"agent\" on the desktop tools, browser: \"agent\" on the browser tools): it has its own screen, keyboard and pointer, so the user's focus and mouse stay theirs. Touch the user's display only when the task is about something there; then focus stealing is fine, and apps you open go to the \"seimei\" workspace (open_app does that)."
-        } else {
-            "- Focus stealing is fine and you may use the user's workspaces, but apps you open for a task go to the \"seimei\" workspace (open_app does that)."
-        };
         PROMPT
-            .replace("{focus}", focus)
             .replace("{about}", about.split(" (").next().unwrap_or(about))
             .replace("{cli}", m.cli)
             .replace("{restarts}", m.restarts)
-            .replace("{previous}", &self.previous_path().display().to_string())
             .replace("{ends}", &if m.ends.is_empty() { String::new() } else { format!(" and {}", m.ends) })
             .replace("{wait}", if m.ends.is_empty() { "waits" } else { "wait" })
     }
@@ -258,10 +235,10 @@ impl Desktop {
         self.ours.lock().unwrap().keys().copied().collect()
     }
 
-    /// The card a native WM command on the user's display needs: closing a window seimei did not open, or ending the session.
+    /// The card a native WM command needs: closing a window seimei did not open, or ending the session.
     pub fn native_card(&self, tool: &str, inp: &Value) -> Option<Value> {
         let b = &self.b;
-        if tool != b.meta().name || inp["display"] == "agent" {
+        if tool != b.meta().name {
             return None;
         }
         // The same words the command runs with.
@@ -291,7 +268,6 @@ impl Desktop {
 
     /// Follow the WM's events for as long as seimei runs, reconnecting across WM restarts.
     pub async fn run(self: Arc<Self>) {
-        tokio::spawn(self.clone().agent_idle());
         let mut down_since: Option<Instant> = None;
         let label = self.b.meta().label;
         loop {
@@ -457,30 +433,6 @@ impl Desktop {
         Ok((SHOT_EDGE / right.max(bottom)).min(1.0))
     }
 
-    /// The running waybar's height plus its vertical margins, in logical pixels, from its own config.
-    fn bar_height(&self) -> Result<i64, String> {
-        static HEIGHT_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""height"\s*:\s*(\d+)"#).unwrap());
-        static MARGIN_RE: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r#""margin"\s*:\s*"(\d+)(?:\s+\d+)?(?:\s+(\d+))?"#).unwrap());
-        let proc = &self.b.ctx().proc;
-        for p in std::fs::read_dir(proc).map_err(|e| e.to_string())?.flatten() {
-            let Ok(raw) = std::fs::read(p.path().join("cmdline")) else { continue };
-            let argv: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
-            let Some(at) = argv.iter().position(|a| *a == b"-c") else { continue };
-            if !argv[0].ends_with(b"waybar") || at + 1 >= argv.len() {
-                continue;
-            }
-            let conf =
-                std::fs::read_to_string(String::from_utf8_lossy(argv[at + 1]).as_ref()).map_err(|e| e.to_string())?;
-            let height: i64 = HEIGHT_RE.captures(&conf).ok_or("waybar's config has no height")?[1].parse().unwrap_or(0);
-            let margin = MARGIN_RE.captures(&conf);
-            let top: i64 = margin.as_ref().map_or(0, |m| m[1].parse().unwrap_or(0));
-            let bottom = margin.as_ref().and_then(|m| m.get(2)).map_or(top, |b| b.as_str().parse().unwrap_or(0));
-            return Ok(height + top + bottom);
-        }
-        Err("waybar is not running".into())
-    }
-
     /// The whole screen as JPEG, or one window (even on another workspace) as PNG.
     pub fn screenshot(&self, window: Option<i64>) -> Result<(Vec<u8>, &'static str), String> {
         match window {
@@ -502,10 +454,9 @@ impl Desktop {
             Some(t) => {
                 let half = oh.div_euclid(2);
                 match t {
-                    "bar" => (0, 0, ow, self.bar_height()?),
                     "top" => (0, 0, ow, half),
                     "bottom" => (0, half, ow, oh - half),
-                    _ => return Err("target is bar, top or bottom".into()),
+                    _ => return Err("target is top or bottom".into()),
                 }
             }
             None => {
@@ -812,14 +763,9 @@ impl Desktop {
                 );
             }
         }
-        if tool == "agent_display" || args["display"] == "agent" {
-            return self.agent_tool(tool, args, session).await;
-        }
         match tool {
             "screenshot" => self.screenshot_tool(args).await,
-            // mako runs beside wlroots compositors and niri only.
-            "notifications" if matches!(self.b.meta().name, "niri" | "sway" | "hyprland") => notifications(args).await,
-            "clipboard_read" => self.clipboard(None, session).await,
+            "clipboard_read" => self.clipboard(session).await,
             _ => mcp_result(self.text_tool(tool, args).await),
         }
     }
@@ -864,7 +810,7 @@ impl Desktop {
                 "Pressed.".into()
             }
             "click" | "scroll" => self.click_tool(tool, args).await?,
-            "ui_tree" | "ui_action" => self.a11y_tool(tool, args, None).await?,
+            "ui_tree" | "ui_action" => self.a11y_tool(tool, args).await?,
             "unlock_screen" => self.blocking(|d| d.unlock()).await?,
             _ => return Err(format!("no tool {tool}")),
         })
@@ -931,31 +877,31 @@ impl Desktop {
         Ok(if moved { "Moved." } else { "Clicked." }.into())
     }
 
-    /// ui_tree and ui_action on a window of the user's display, or of the agent display when inner is given.
-    async fn a11y_tool(
-        self: &Arc<Self>,
-        tool: &str,
-        args: &Value,
-        inner: Option<Arc<dyn Backend>>,
-    ) -> Result<String, String> {
+    /// Read the user's clipboard after an Approve card, cut at 20000 characters; never logged.
+    async fn clipboard(self: &Arc<Self>, session: &dyn Session) -> Value {
+        let card = json!({"action": "desktop", "target": "read your clipboard",
+                          "detail": "Reads your current clipboard once. Deny if it contains a password or secret."});
+        match session.card(card).await {
+            Ok(o) if o == "approved" => {}
+            Ok(o) => return text(&format!("The user {o} it; the clipboard was not read."), true),
+            Err(e) => return text(&e, true),
+        }
+        mcp_result(self.blocking(|d| read_clipboard(&d.b.env()?)).await)
+    }
+
+    /// ui_tree and ui_action on a window of the user's display.
+    async fn a11y_tool(self: &Arc<Self>, tool: &str, args: &Value) -> Result<String, String> {
         let wid = req_i64(args, "window")?;
-        // A headless agent display's apps are on a session bus of their own, and so is their accessibility bus.
-        let (found, env) = self
-            .blocking(move |d| match &inner {
-                Some(b) => Ok::<_, String>((b.window(wid)?, b.env()?)),
-                None => Ok((d.b.window(wid)?, vec![])),
-            })
-            .await?;
-        let pid = found.ok_or_else(|| format!("no window {wid}"))?["pid"].clone();
-        let pid = as_text(&pid);
+        let found = self.blocking(move |d| d.b.window(wid)).await?;
+        let pid = as_text(&found.ok_or_else(|| format!("no window {wid}"))?["pid"]);
         let r = if tool == "ui_tree" {
             let depth = opt_i64(args, "depth")?.unwrap_or(12).to_string();
             let filter = if truthy(&args["filter"]) { as_text(&args["filter"]) } else { String::new() };
-            a11y(&["tree", &pid, &depth, &filter], env).await
+            a11y(&["tree", &pid, &depth, &filter]).await
         } else if args.get("set_text").is_some_and(|t| !t.is_null()) {
-            a11y(&["set-text", &pid, &req_str(args, "path")?, &as_text(&args["set_text"])], env).await
+            a11y(&["set-text", &pid, &req_str(args, "path")?, &as_text(&args["set_text"])]).await
         } else if args.get("action").is_some_and(|t| !t.is_null()) {
-            a11y(&["act", &pid, &req_str(args, "path")?, &as_text(&args["action"])], env).await
+            a11y(&["act", &pid, &req_str(args, "path")?, &as_text(&args["action"])]).await
         } else {
             return Err("Give action or set_text.".into());
         };
@@ -997,13 +943,13 @@ impl Desktop {
 }
 
 /// The AT-SPI helper on the system Python (it has PyGObject); -I keeps it from importing anything next to it.
-async fn a11y(args: &[&str], env: backend::Env) -> Value {
+async fn a11y(args: &[&str]) -> Value {
     let mut argv = vec!["/usr/bin/python3", "-I", "-W", "ignore", "-c", HELPER];
     argv.extend(args);
     let argv: Vec<String> = argv.into_iter().map(String::from).collect();
     let r = tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        backend::exec(&refs, &env, None, 30.0)
+        backend::exec(&refs, &vec![], None, 30.0)
     })
     .await
     .expect("a11y");
@@ -1019,34 +965,17 @@ async fn a11y(args: &[&str], env: backend::Env) -> Value {
     })
 }
 
-/// Recent mako notifications: what is showing, then the history.
-async fn notifications(args: &Value) -> Value {
-    let limit = match args.get("limit").map_or(Ok(20), int) {
-        Ok(l) => l.max(0) as usize,
-        Err(e) => return text(&e, true),
-    };
-    let mut out = vec![];
-    for (label, cmd) in [("showing", "list"), ("earlier", "history")] {
-        let r = tokio::task::spawn_blocking(move || backend::exec(&["makoctl", cmd, "-j"], &vec![], None, 20.0))
-            .await
-            .expect("makoctl");
-        let (raw, err) = match r {
-            Ok(o) => (o.text(), o.err()),
-            Err(e) => (String::new(), e),
-        };
-        let Some(rows) = backend::mako_rows(&raw) else {
-            return text(if err.trim().is_empty() { "Could not read mako." } else { err.trim() }, true);
-        };
-        // niri's own "Screenshot captured" notices, mostly from seimei's window shots, are noise.
-        let rows = rows.into_iter().filter(|n| !(n["app_name"] == "niri" && n["summary"] == "Screenshot captured"));
-        for n in rows.take(limit) {
-            let app = if truthy(&n["app_name"]) { as_text(&n["app_name"]) } else { "?".into() };
-            let summary = n.get("summary").map_or(String::new(), as_text);
-            let body =
-                if truthy(&n["body"]) { format!(" | {}", chars(&as_text(&n["body"]), 300)) } else { String::new() };
-            out.push(format!("[{label}] {app}: {summary}{body}"));
-        }
+fn read_clipboard(env: &backend::Env) -> Result<String, String> {
+    let types = backend::exec(&["wl-paste", "--list-types"], env, None, 3.0)?.text();
+    if types.trim().is_empty() {
+        return Ok("The clipboard is empty.".into());
     }
-    out.truncate(limit * 2);
-    if out.is_empty() { text("No notifications.", false) } else { text(&out.join("\n"), false) }
+    let texty = |t: &str| t.starts_with("text/") || ["UTF8_STRING", "STRING", "TEXT"].contains(&t);
+    if !types.lines().any(texty) {
+        return Ok(format!("The clipboard holds no text ({}).", types.split_whitespace().collect::<Vec<_>>().join(", ")));
+    }
+    let all = String::from_utf8_lossy(&backend::exec(&["wl-paste", "-n", "-t", "text"], env, None, 3.0)?.stdout).into_owned();
+    let n = all.chars().count();
+    let cut = chars(&all, 20000);
+    Ok(if n > 20000 { format!("{cut}\n[cut at 20000 of {n} characters]") } else { cut })
 }
