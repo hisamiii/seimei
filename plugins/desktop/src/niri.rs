@@ -3,9 +3,15 @@ use seimei_core::plugins::ipc;
 use seimei_core::util::*;
 use serde_json::{Value, json};
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 const QS: [&str; 8] =
     ["outputs", "workspaces", "windows", "focused-window", "focused-output", "layers", "keyboard-layouts", "version"];
+fn win(mut w: Value) -> Value {
+    w["pos"] = w["layout"]["pos_in_scrolling_layout"].clone();
+    w
+}
 pub struct Niri(Base);
 impl Niri {
     pub fn new(c: Ctx) -> Niri {
@@ -37,6 +43,42 @@ impl Niri {
         }
         Ok(r.text().trim().into())
     }
+    fn save_clipboard(env: &Env) -> Option<(String, Vec<u8>)> {
+        let types = exec(&["wl-paste", "--list-types"], env, None, 2.0).ok()?.text();
+        let types: Vec<&str> = types.split_whitespace().collect();
+        let kind = types.iter().find(|t| t.starts_with("text/plain;charset=utf-8")).or(types.first())?.to_string();
+        let data = exec(&["wl-paste", "-n", "-t", &kind], env, None, 3.0).ok()?.stdout;
+        (data.len() < 64 << 20).then_some((kind, data))
+    }
+    fn restore_clipboard(&self, saved: Option<(String, Vec<u8>)>) {
+        let r = match saved {
+            None => self.act(&["spawn", "--", "wl-copy", "--clear"]),
+            Some((kind, data)) => (|| {
+                let path = std::env::temp_dir().join(format!("seimei-clip-{}", token_urlsafe(6)));
+                private_file(&path, &data)?;
+                let p = path.display();
+                self.act(&["spawn-sh", "--", &format!("wl-copy -t {} < {p}; rm -f {p}", sh_quote(&kind))])
+            })(),
+        };
+        if r.is_err() {
+            eprintln!("seimei: could not restore the clipboard");
+        }
+    }
+    fn dismiss_shot_notice(env: &Env, path: &str) {
+        for _ in 0..20 {
+            let Ok(r) = exec(&["makoctl", "list", "-j"], env, None, 2.0) else { return };
+            let Some(shown) = mako_rows(&r.text()) else { return };
+            let mine: Vec<&Value> = shown.iter().filter(|n| n.to_string().contains(path)).collect();
+            if !mine.is_empty() {
+                for n in mine {
+                    let id = if n["id"].is_object() { &n["id"]["data"] } else { &n["id"] };
+                    let _ = exec(&["makoctl", "dismiss", "-n", &as_text(id), "--no-history"], env, None, 2.0);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 fn png(p: &std::path::Path) -> bool {
     let Ok(d) = fs::read(p) else { return false };
@@ -57,10 +99,18 @@ impl Backend for Niri {
     fn env(&self) -> Result<Env, String> {
         let s = self.sock().ok_or("niri is not running")?;
         let mut e = vec![("NIRI_SOCKET".into(), s.display().to_string())];
-        if let Some(w) = s.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('.').nth(1)) {
+        if let Some(w) = s
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.split('.').nth(1))
+            .filter(|w| w.starts_with("wayland-"))
+        {
             e.push(("WAYLAND_DISPLAY".into(), w.into()));
         }
         Ok(e)
+    }
+    fn up(&self) -> bool {
+        self.sock().is_some()
     }
     fn session(&self) -> Option<String> {
         Some(self.sock()?.file_name()?.to_str()?.to_string())
@@ -150,11 +200,13 @@ impl Backend for Niri {
         self.act(&["spawn-sh", "--", s]).map(drop)
     }
     fn shot(&self, w: i64) -> Result<Vec<u8>, String> {
+        let e = self.env()?;
+        let saved = Self::save_clipboard(&e);
         let d = std::env::temp_dir().join(format!("seimei-shot-{}", token_urlsafe(6)));
         fs::create_dir(&d).map_err(|e| e.to_string())?;
         let p = d.join("w.png");
+        let s = p.display().to_string();
         let r = (|| {
-            let s = p.display().to_string();
             self.act(&["screenshot-window", "--id", &w.to_string(), "--write-to-disk", "true", "--path", &s])?;
             for _ in 0..60 {
                 if png(&p) {
@@ -162,9 +214,36 @@ impl Backend for Niri {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err("no shot".into())
+            Err("niri did not write the window shot".into())
         })();
+        self.restore_clipboard(saved);
+        Self::dismiss_shot_notice(&e, &s);
         let _ = fs::remove_dir_all(&d);
         r
+    }
+    fn events(&self, emit: Emit<'_>) -> Result<(), String> {
+        let sock = self.sock().ok_or("niri is not running")?;
+        let mut s = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+        s.write_all(b"\"EventStream\"\n").map_err(|e| e.to_string())?;
+        let mut lines = BufReader::new(s.try_clone().map_err(|e| e.to_string())?).lines();
+        let first = lines.next().ok_or("niri closed the stream")?.map_err(|e| e.to_string())?;
+        serde_json::from_str::<Value>(&first).map_err(|e| e.to_string())?;
+        emit("up", Value::Null);
+        for line in lines {
+            let ev: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let Some((kind, body)) = ev.as_object().and_then(|o| o.iter().next()) else { continue };
+            match kind.as_str() {
+                "WindowsChanged" => {
+                    let ws = body["windows"].as_array().cloned().unwrap_or_default();
+                    emit("windows", Value::Array(ws.into_iter().map(win).collect()));
+                }
+                "WindowOpenedOrChanged" => emit("opened", win(body["window"].clone())),
+                "WindowClosed" => emit("closed", body["id"].clone()),
+                "WindowUrgencyChanged" => emit("urgent", json!([body["id"], body["urgent"]])),
+                _ => {}
+            }
+        }
+        let _ = s.read(&mut [0; 0]);
+        Ok(())
     }
 }

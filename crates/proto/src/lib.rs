@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Clients for Claude Code's stream-json protocol, ACP agents, codex app-server, peer sockets, and daemon sockets.
 
 pub mod acp;

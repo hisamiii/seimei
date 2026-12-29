@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The peers plugin: symmetric HMAC-signed messaging between two seimei servers.
 use openssl::{hash::MessageDigest as MD, pkey::PKey, sha::Sha256, sign::Signer};
 use seimei_core::plugins::args::{mcp_result, opt_i64, opt_str, req_str};

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! HTTP, SSE, and WebSocket server for seimei's web UI, phone app, MCP bridge, and plugin hooks.
 
 pub mod adb;

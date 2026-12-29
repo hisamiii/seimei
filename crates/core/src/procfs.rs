@@ -168,10 +168,7 @@ pub fn descendants(roots: &[i64]) -> Vec<(i64, u64)> {
 }
 
 pub fn kill_pid(pid: i64, sig: i32) {
-    // SAFETY: kill only delivers a signal to the given pid.
-    unsafe {
-        libc::kill(pid as i32, sig);
-    }
+    crate::sys::kill(pid, sig);
 }
 
 pub fn terminate_tree_in(

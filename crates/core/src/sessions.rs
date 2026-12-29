@@ -1478,17 +1478,6 @@ pub fn spawn_detached_argv(argv: &[String], cwd: &str) -> Result<u32, String> {
         c.current_dir(cwd);
     }
     harness::strip_env(&mut c);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid moves the child into a session of its own between fork and exec.
-        unsafe {
-            c.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-    }
     crate::sys::detach_command(&mut c);
     let mut child = c.spawn().map_err(|e| format!("{prog}: {e}"))?;
     let pid = child.id();
@@ -1522,14 +1511,10 @@ pub fn terminate_session_pid(pid: i64, force: bool) -> Result<&'static str, Stri
         return Ok("already exited");
     }
     #[cfg(unix)]
-    // SAFETY: kill delivers a POSIX signal to the validated pid.
-    if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
-        let err = std::io::Error::last_os_error();
-        return if err.raw_os_error() == Some(libc::ESRCH) {
-            Ok("already exited")
-        } else {
-            Err(format!("could not signal pid {pid}: {err}"))
-        };
+    match crate::sys::try_kill(pid, crate::sys::SIGTERM) {
+        Ok(true) => {}
+        Ok(false) => return Ok("already exited"),
+        Err(err) => return Err(format!("could not signal pid {pid}: {err}")),
     }
     #[cfg(not(unix))]
     crate::sys::kill(pid, crate::sys::SIGTERM);

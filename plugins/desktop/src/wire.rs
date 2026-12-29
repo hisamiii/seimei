@@ -56,9 +56,15 @@ impl C {
         c.g = g;
         Ok(c)
     }
-    fn id(&mut self) -> u32 {
+    pub fn id(&mut self) -> u32 {
         self.n += 1;
         self.n
+    }
+    pub fn has(&self, i: &str) -> bool {
+        self.g.iter().any(|x| x.1 == i)
+    }
+    pub fn wait_forever(&self) {
+        self.s.set_read_timeout(None).ok();
     }
     pub fn b(&mut self, i: &str, m: u32) -> Result<(u32, u32), String> {
         let x = self.g.iter().find(|x| x.1 == i).ok_or(format!("no {i}"))?;
@@ -85,9 +91,36 @@ impl C {
         m.extend(a);
         self.s.write_all(&m).map_err(er)
     }
-    fn ev(&mut self) -> Result<(u32, u16, Vec<u8>), String> {
+    pub fn ev(&mut self) -> Result<(u32, u16, Vec<u8>), String> {
         let mut h = [0u8; 8];
         self.s.read_exact(&mut h).map_err(er)?;
+        self.ev_body(h)
+    }
+    pub fn ev_within(&mut self, d: Duration) -> Result<Option<(u32, u16, Vec<u8>)>, String> {
+        self.s.set_read_timeout(Some(d)).ok();
+        let mut h = [0u8; 8];
+        let mut got = 0;
+        while got < 8 {
+            match self.s.read(&mut h[got..]) {
+                Ok(0) => {
+                    self.s.set_read_timeout(None).ok();
+                    return Err("closed".into());
+                }
+                Ok(n) => got += n,
+                Err(e) if got == 0 && matches!(e.kind(), WouldBlock | TimedOut) => {
+                    self.s.set_read_timeout(None).ok();
+                    return Ok(None);
+                }
+                Err(e) => {
+                    self.s.set_read_timeout(None).ok();
+                    return Err(er(e));
+                }
+            }
+        }
+        self.s.set_read_timeout(None).ok();
+        self.ev_body(h).map(Some)
+    }
+    fn ev_body(&mut self, h: [u8; 8]) -> Result<(u32, u16, Vec<u8>), String> {
         let (o, w) = (u(&h[..4]), u(&h[4..8]));
         let (n, op) = ((w >> 16) as usize, (w & 0xffff) as u16);
         if n < 8 {

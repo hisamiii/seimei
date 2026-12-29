@@ -6,28 +6,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod win {
-    pub type Handle = *mut core::ffi::c_void;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-        pub fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
-        pub fn CloseHandle(h: Handle) -> i32;
-    }
     pub fn alive(pid: i64) -> bool {
-        if pid <= 0 || pid > u32::MAX as i64 {
-            return false;
-        }
-        // SAFETY: Win32 query on a handle closed immediately.
-        unsafe {
-            let h = OpenProcess(0x1000, 0, pid as u32);
-            if h.is_null() {
-                return false;
-            }
-            let mut code: u32 = 0;
-            let ok = GetExitCodeProcess(h, &mut code);
-            CloseHandle(h);
-            ok != 0 && code == 259
-        }
+        crate::sys::win_alive(pid)
     }
 }
 

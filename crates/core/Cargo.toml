@@ -5,6 +5,9 @@ edition = "2024"
 license.workspace = true
 publish = false
 
+[features]
+jemalloc = []
+
 [dependencies]
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
@@ -32,3 +35,6 @@ url = "2.5.8"
 webauthn-rs = { version = "0.5.5", features = ["danger-credential-internals", "danger-allow-state-serialisation", "conditional-ui"] }
 webauthn-rs-proto = "0.5.5"
 webp = "0.3.1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["pipe", "process", "termios", "time"] }

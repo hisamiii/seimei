@@ -2,7 +2,6 @@ use super::backend::*;
 use super::wire::{A as P, C, S, W as U};
 use serde_json::{Map, Value, Value::Null, json};
 use std::collections::HashMap;
-use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Mutex;
 use zbus::zvariant::{OwnedFd as ZFd, OwnedValue, Value as ZVal};
 const QS: [&str; 3] = ["windows", "desktops", "outputs"];
@@ -174,13 +173,7 @@ impl Kde {
         m: &str,
         body: impl FnOnce(ZFd) -> B,
     ) -> Result<image::DynamicImage, String> {
-        let mut f = [0i32; 2];
-        // SAFETY: pipe2 fills two fds or fails.
-        if unsafe { libc::pipe2(f.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        // SAFETY: both fds are new and owned here from now on.
-        let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(f[0]), OwnedFd::from_raw_fd(f[1])) };
+        let (rd, wr) = seimei_core::sys::cloexec_pipe().map_err(|e| e.to_string())?;
         let c = dbus_session(&self.env()?, &self.b.c.run)?;
         let b = body(ZFd::from(wr));
         let r = c
@@ -226,40 +219,63 @@ impl Kde {
     fn od(&self) -> Result<Value, String> {
         let mut c = self.cn()?;
         let outs: Vec<(u32, u32)> = c.g.iter().filter(|g| g.1 == "wl_output").map(|g| (g.0, g.2.min(4))).collect();
-        let mut f: Vec<(u32, String, Value)> = vec![];
+        let xdg = c.has("zxdg_output_manager_v1").then(|| c.b("zxdg_output_manager_v1", 3)).transpose()?;
+        let mut f: Vec<(u32, u32, String, Value)> = vec![];
         for (n, v) in outs {
             let o = c.bn(n, "wl_output", v)?;
-            f.push((o, String::new(), output(0, 0, 0, 0, 1)));
+            let x = match xdg {
+                Some((m, _)) => {
+                    let x = c.id();
+                    c.w(m, 1, &U(&[x, o]))?;
+                    x
+                }
+                None => 0,
+            };
+            f.push((o, x, String::new(), output(0, 0, 0, 0, 1)));
         }
         c.y(|obj, op, b| {
             let mut a = P(b, 0);
-            for (o, n, v) in f.iter_mut() {
-                if obj != *o {
-                    continue;
-                }
-                match op {
-                    0 => {
-                        let (x, y) = (a.u() as i32, a.u() as i32);
-                        v["x"] = json!(x);
-                        v["y"] = json!(y);
-                        let _ = (a.u(), a.u(), a.u(), a.s(), a.s(), a.u());
+            for (o, x, n, v) in f.iter_mut() {
+                if obj == *o {
+                    match op {
+                        0 if xdg.is_none() => {
+                            v["x"] = json!(a.u() as i32);
+                            v["y"] = json!(a.u() as i32);
+                        }
+                        1 if xdg.is_none() => {
+                            let (_, w, h) = (a.u(), a.u() as i32, a.u() as i32);
+                            v["width"] = json!(w);
+                            v["height"] = json!(h);
+                        }
+                        3 => v["scale"] = json!(a.u() as i32),
+                        4 => *n = a.s(),
+                        _ => {}
                     }
-                    2 => {
-                        let (_, w, h) = (a.u(), a.u() as i32, a.u() as i32);
-                        let s = v["scale"].as_f64().unwrap_or(1.0).max(1.0);
-                        v["width"] = json!((w as f64 / s).round());
-                        v["height"] = json!((h as f64 / s).round());
+                } else if obj == *x && *x != 0 {
+                    match op {
+                        0 => {
+                            v["x"] = json!(a.u() as i32);
+                            v["y"] = json!(a.u() as i32);
+                        }
+                        1 => {
+                            v["width"] = json!(a.u() as i32);
+                            v["height"] = json!(a.u() as i32);
+                        }
+                        3 => *n = a.s(),
+                        _ => {}
                     }
-                    3 => v["scale"] = json!(a.u() as i32),
-                    4 => *n = a.s(),
-                    _ => {}
                 }
             }
         })?;
         let mut m = Map::new();
-        for (i, (_, mut n, v)) in f.into_iter().enumerate() {
+        for (i, (_, _, mut n, mut v)) in f.into_iter().enumerate() {
             if n.is_empty() {
                 n = format!("output-{i}");
+            }
+            if xdg.is_none() {
+                let s = v["scale"].as_f64().unwrap_or(1.0).max(1.0);
+                v["width"] = json!((v["width"].as_f64().unwrap_or(0.0) / s).round());
+                v["height"] = json!((v["height"].as_f64().unwrap_or(0.0) / s).round());
             }
             m.insert(n, v);
         }
@@ -345,7 +361,7 @@ impl Backend for Kde {
         }
     }
     fn query(&self, w: &str) -> Result<String, String> {
-        self.qm(w, "workspaces", &QS)
+        self.qm(w, "desktops", &QS)
     }
     fn act(&self, a: &[String]) -> Result<String, String> {
         let v: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -424,6 +440,35 @@ impl Backend for Kde {
         let u = self.uid(w)?;
         let o = HashMap::from([("include-decoration", ZVal::Bool(true)), ("include-cursor", ZVal::Bool(false))]);
         encode(self.cp("CaptureWindow", |fd| (u.as_str(), o, fd))?, 1.0, "png", 0)
+    }
+    fn events(&self, emit: Emit<'_>) -> Result<(), String> {
+        let mut c = self.cn()?;
+        let (wm, _) = c.b(WN, 16)?;
+        let (vd, _) = c.b(DN, 2)?;
+        c.y(|_, _, _| {})?;
+        emit("up", Null);
+        let mut wins = self.wins()?;
+        emit("windows", Value::Array(wins.clone()));
+        c.wait_forever();
+        let (now, desks) = self.sn()?;
+        for w in now {
+            c.c(wm, 2, &w.i)?;
+        }
+        for d in desks {
+            c.c(vd, 0, &d.i)?;
+        }
+        loop {
+            let mut next = Some(c.ev()?);
+            while let Some((obj, op, body)) = next {
+                if obj == wm && op == 4 {
+                    let mut a = P(&body, 0);
+                    let (_, uuid) = (a.u(), a.s());
+                    c.c(wm, 2, &uuid)?;
+                }
+                next = c.ev_within(std::time::Duration::from_millis(50))?;
+            }
+            emit_diff(emit, &mut wins, self.wins()?);
+        }
     }
 }
 #[cfg(test)]

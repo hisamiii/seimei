@@ -74,15 +74,15 @@ impl Proc {
             status = child.wait().await.ok();
         } else {
             #[cfg(unix)]
-            if let Some(pid) = self.pid {
+            if let Some(pid) = self.pid.and_then(|p| rustix::process::Pid::from_raw(p as i32)) {
                 // Escalate to SIGKILL if a group member trapped SIGTERM after leader exited on EOF.
                 for _ in 0..20 {
-                    if unsafe { libc::killpg(pid as i32, 0) } != 0 {
+                    if rustix::process::test_kill_process_group(pid).is_err() {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                if unsafe { libc::killpg(pid as i32, 0) } == 0 {
+                if rustix::process::test_kill_process_group(pid).is_ok() {
                     signal(self.pid, true);
                 }
             }
@@ -94,11 +94,9 @@ impl Proc {
 
 #[cfg(unix)]
 fn signal(pid: Option<u32>, kill: bool) {
-    if let Some(pid) = pid {
-        let sig = if kill { libc::SIGKILL } else { libc::SIGTERM };
-        unsafe {
-            libc::killpg(pid as i32, sig);
-        }
+    if let Some(pid) = pid.and_then(|p| rustix::process::Pid::from_raw(p as i32)) {
+        let sig = if kill { rustix::process::Signal::KILL } else { rustix::process::Signal::TERM };
+        let _ = rustix::process::kill_process_group(pid, sig);
     }
 }
 

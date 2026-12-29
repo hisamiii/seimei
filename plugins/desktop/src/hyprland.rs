@@ -2,11 +2,19 @@ use super::backend::*;
 use regex::Regex;
 use seimei_core::util::*;
 use serde_json::{Value, Value::Null, json};
-use std::sync::LazyLock;
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::UnixStream;
+use std::sync::{LazyLock, Mutex};
 const QS: [&str; 7] = ["clients", "workspaces", "monitors", "activewindow", "devices", "layers", "version"];
 const CLOSE: [&str; 5] = ["killactive", "forcekillactive", "closewindow", "killwindow", "forcekillwindow"];
+const WINDOW_EVENTS: [&str; 6] =
+    ["openwindow", "closewindow", "windowtitlev2", "movewindowv2", "activewindowv2", "changefloatingmode"];
 static ADDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"address:(0x[0-9a-fA-F]+)").unwrap());
-pub struct Hyprland(Base);
+pub struct Hyprland {
+    b: Base,
+    urgent: Mutex<HashSet<i64>>,
+}
 fn id(a: &str) -> i64 {
     i64::from_str_radix(a.trim_start_matches("0x").trim_start_matches("0X"), 16).unwrap_or(0)
 }
@@ -18,7 +26,7 @@ fn tv(a: &Value, b: Value) -> Value {
 }
 impl Hyprland {
     pub fn new(c: Ctx) -> Hyprland {
-        Hyprland(Base::new(c, &META, None))
+        Hyprland { b: Base::new(c, &META, None), urgent: Mutex::default() }
     }
     fn en(&self) -> Result<Env, String> {
         Ok(std::env::vars()
@@ -56,7 +64,7 @@ const META: Meta = Meta {
 };
 impl Backend for Hyprland {
     fn base(&self) -> &Base {
-        &self.0
+        &self.b
     }
     fn env(&self) -> Result<Env, String> {
         self.en()
@@ -83,7 +91,7 @@ impl Backend for Hyprland {
                         ws["id"].clone(),
                     );
                     v["is_focused"] = json!(c["address"] == foc);
-                    v["is_urgent"] = json!(false);
+                    v["is_urgent"] = json!(self.urgent.lock().unwrap().contains(&w));
                     v["is_floating"] = json!(truthy(&c["floating"]));
                     v["pos"] = json!(pos);
                     v["rect"] =
@@ -176,5 +184,36 @@ impl Backend for Hyprland {
     }
     fn spawn_sh(&self, s: &str) -> Result<(), String> {
         self.disp(&["exec", &format!("sh {}", script_file(s)?.display())]).map(drop)
+    }
+    fn events(&self, emit: Emit<'_>) -> Result<(), String> {
+        let sig = var(&self.en()?, "HYPRLAND_INSTANCE_SIGNATURE");
+        let sock = sig.map(|s| self.b.c.run.join("hypr").join(s).join(".socket2.sock")).filter(|p| p.exists());
+        let Some(sock) = sock else {
+            return poll_windows(self, emit, std::time::Duration::from_secs(1));
+        };
+        let s = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+        emit("up", Null);
+        emit("windows", Value::Array(self.wins()?));
+        for line in BufReader::new(s).lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            let (kind, data) = line.split_once(">>").unwrap_or((&line, ""));
+            if kind == "urgent" {
+                let wid = id(data);
+                self.urgent.lock().unwrap().insert(wid);
+                emit("urgent", json!([wid, true]));
+            } else if WINDOW_EVENTS.contains(&kind) {
+                if kind == "activewindowv2" && !data.is_empty() && data != "," {
+                    let wid = id(data);
+                    if self.urgent.lock().unwrap().remove(&wid) {
+                        emit("urgent", json!([wid, false]));
+                    }
+                }
+                if kind == "closewindow" {
+                    self.urgent.lock().unwrap().remove(&id(data));
+                }
+                emit("windows", Value::Array(self.wins()?));
+            }
+        }
+        Ok(())
     }
 }

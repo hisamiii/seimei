@@ -610,18 +610,7 @@ impl Watches {
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                c.pre_exec(|| {
-                    libc::setsid();
-                    libc::nice(19);
-                    Ok(())
-                });
-            }
-        }
-        crate::sys::detach_command(&mut c);
+        crate::sys::detach_nice_command(&mut c);
         let mut child = c.spawn().map_err(|e| format!("could not start it: {e}"))?;
         let (pid, ended) = (child.id(), self.ended.clone());
         std::thread::spawn(move || {

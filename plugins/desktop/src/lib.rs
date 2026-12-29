@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 //! Desktop plugin: windows, workspaces, screenshots, input, accessibility and lock screen.
 pub mod backend;
@@ -11,18 +12,20 @@ mod wire;
 use backend::*;
 pub use backend::{Backend, Ctx};
 use seimei_core::plugins::args::*;
-use seimei_core::plugins::{Fut, Session, Windows, int, shot_file};
+use seimei_core::plugins::{Fut, Host, Session, Windows, int, shot_file};
 use seimei_core::tools::text;
 use seimei_core::util::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use uinput::Device;
 pub const WORKSPACE: &str = "seimei";
 const EDGE: f64 = 1568.0;
 const RMAX: usize = 800_000;
+const DOWN_GRACE: Duration = Duration::from_secs(5);
 const HELPER: &str = include_str!("../a11y_helper.py");
 const STOPPED: &str = "the user pressed the stop key at the desktop; ask them before driving the desktop again";
 const LOCKED: &str = "the screen is locked; unlock it first";
@@ -47,7 +50,12 @@ seimei_core::builtin_factory! {
 pub struct DesktopPlugin(pub Arc<Desktop>);
 seimei_core::plugin! {
     DesktopPlugin, call: |this, tool, args, session| { this.0.call(tool, args, session).await },
-    prompt: |this, about| { Some(this.0.prompt(about)) }, variant: |this| { Some(this.0.b.meta().n.to_string()) },
+    prompt: |this, about| { Some(this.0.prompt(about)) },
+    start: |this, host| {
+        this.0.attach(host);
+        tokio::spawn(this.0.clone().run());
+    },
+    variant: |this| { Some(this.0.b.meta().n.to_string()) },
     halt: |this| { this.0.halt() }, windows: |this| { Some(this as Arc<dyn Windows>) },
 }
 impl Windows for DesktopPlugin {
@@ -58,12 +66,21 @@ impl Windows for DesktopPlugin {
         Box::pin(self.0.spawn(cmd, own))
     }
 }
+#[derive(Default)]
+struct Seen {
+    up: Option<bool>,
+    listed: bool,
+    windows: HashMap<i64, Value>,
+}
 pub struct Desktop {
     pub b: Box<dyn Backend>,
     st: PathBuf,
     sec: PathBuf,
     drv: PathBuf,
+    host: OnceLock<Arc<Host>>,
     ours: Mutex<HashMap<i64, Value>>,
+    seen: Mutex<Seen>,
+    waiting: Mutex<Vec<(i64, oneshot::Sender<Value>)>>,
     inp: Mutex<(Device, Device)>,
     times: Mutex<(f64, f64)>,
 }
@@ -95,10 +112,117 @@ impl Desktop {
             st: state.into(),
             sec: state.join("unlock"),
             drv,
+            host: OnceLock::new(),
             ours: Mutex::default(),
+            seen: Mutex::default(),
+            waiting: Mutex::default(),
             inp: Mutex::new(inp),
             times: Mutex::default(),
         })
+    }
+    pub fn attach(&self, host: Arc<Host>) {
+        let _ = self.host.set(host);
+    }
+    fn system(&self, ev: Value, note: Option<&str>) {
+        if let Some(h) = self.host.get() {
+            let _ = h.events.add(ev);
+            if let Some(n) = note {
+                (h.note)(n);
+            }
+        }
+    }
+    pub async fn run(self: Arc<Self>) {
+        let mut down_since: Option<Instant> = None;
+        let label = self.b.meta().l;
+        loop {
+            let me = self.clone();
+            if !tokio::task::spawn_blocking(move || me.b.up()).await.unwrap_or(false) {
+                let since = *down_since.get_or_insert_with(Instant::now);
+                let went = {
+                    let mut seen = self.seen.lock().unwrap();
+                    let went = seen.up == Some(true) && since.elapsed() > DOWN_GRACE;
+                    if went {
+                        seen.up = Some(false);
+                    }
+                    went
+                };
+                if went {
+                    self.ours.lock().unwrap().clear();
+                    let text = format!("Desktop disconnected ({label} is not running).");
+                    let note = format!(
+                        "The desktop went down: {label} is not running, so desktop tools fail until it is back."
+                    );
+                    self.system(json!({"type": "system", "level": "warn", "text": text}), Some(&note));
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            down_since = None;
+            let me = self.clone();
+            let r = tokio::task::spawn_blocking(move || me.b.events(&mut |kind, body| me.event(kind, body))).await;
+            if let Ok(Err(e)) = r {
+                eprintln!("seimei: {label} event stream ended: {e}");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    pub fn event(&self, kind: &str, body: Value) {
+        let mut seen = self.seen.lock().unwrap();
+        match kind {
+            "up" => {
+                seen.listed = false;
+                if seen.up == Some(false) {
+                    let label = self.b.meta().l;
+                    self.system(
+                        json!({"type": "system", "text": "Desktop reconnected."}),
+                        Some(&format!("The desktop is back: {label} is running again.")),
+                    );
+                }
+                seen.up = Some(true);
+            }
+            "windows" => {
+                let list = body.as_array().cloned().unwrap_or_default();
+                let new: Vec<Value> = list
+                    .iter()
+                    .filter(|w| !seen.windows.contains_key(&w["id"].as_i64().unwrap_or(-1)))
+                    .cloned()
+                    .collect();
+                let first = !seen.listed;
+                seen.listed = true;
+                seen.windows = list.into_iter().filter_map(|w| Some((w["id"].as_i64()?, w))).collect();
+                self.ours.lock().unwrap().retain(|wid, _| seen.windows.contains_key(wid));
+                if !first {
+                    new.iter().for_each(|w| self.matched(w));
+                }
+            }
+            "opened" => {
+                let Some(wid) = body["id"].as_i64() else { return };
+                if seen.windows.insert(wid, body.clone()).is_none() {
+                    self.matched(&body);
+                }
+            }
+            "closed" => {
+                if let Some(wid) = body.as_i64() {
+                    seen.windows.remove(&wid);
+                    self.ours.lock().unwrap().remove(&wid);
+                }
+            }
+            "urgent" => {
+                if let Some(w) = body[0].as_i64().and_then(|wid| seen.windows.get_mut(&wid)) {
+                    w["is_urgent"] = body[1].clone();
+                }
+            }
+            _ => {}
+        }
+    }
+    fn matched(&self, w: &Value) {
+        let tree = self.b.ctx().ancestors(w["pid"].as_i64().unwrap_or(0));
+        let mut waiting = self.waiting.lock().unwrap();
+        let (hit, rest): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(pid, _)| tree.contains(pid));
+        *waiting = rest;
+        for (_, tx) in hit {
+            let _ = tx.send(w.clone());
+        }
     }
     pub fn prompt(&self, about: &str) -> String {
         let m = self.b.meta();
@@ -233,10 +357,15 @@ impl Desktop {
         let (me, c) = (self.clone(), cmd.to_string());
         let pid =
             tokio::task::spawn_blocking(move || backend::start(&*me.b, &c)).await.map_err(|e| e.to_string())??;
+        let (tx, mut rx) = oneshot::channel();
+        self.waiting.lock().unwrap().push((pid, tx));
         let ctx = self.b.base().c.clone();
         let mine = |w: &Value| ctx.ancestors(w["pid"].as_i64().unwrap_or(0)).contains(&pid);
         let end = Instant::now() + Duration::from_secs(15);
         let w = loop {
+            if let Ok(w) = rx.try_recv() {
+                break w;
+            }
             let me = self.clone();
             let ws = tokio::task::spawn_blocking(move || me.b.wins()).await.map_err(|e| e.to_string())??;
             if let Some(w) = ws.into_iter().find(|w| mine(w)) {
@@ -245,7 +374,10 @@ impl Desktop {
             if Instant::now() >= end {
                 return Ok(None);
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::select! {
+                Ok(w) = &mut rx => break w,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
         };
         let wid = w["id"].as_i64().unwrap_or(-1);
         self.ours.lock().unwrap().insert(wid, json!({"command": cmd, "pid": pid, "opened": now()}));
@@ -274,7 +406,13 @@ impl Desktop {
         "Desktop input is blocked for a minute: do not drive the desktop again until they say so.".into()
     }
     pub fn window_open(&self, id: &Value) -> Option<bool> {
-        self.b.win(id.as_i64()?).ok().map(|w| w.is_some())
+        let wid = id.as_i64()?;
+        let seen = self.seen.lock().unwrap();
+        if seen.listed {
+            return Some(seen.windows.contains_key(&wid));
+        }
+        drop(seen);
+        self.b.win(wid).ok().map(|w| w.is_some())
     }
     fn target(&self, w: i64) -> Result<Value, String> {
         if now() < self.times.lock().unwrap().1 {

@@ -25,7 +25,7 @@ pub fn runtime_dir() -> PathBuf {
         return d.into();
     }
     let b = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
-    b.unwrap_or_else(|| format!("/tmp/claude-queue-{}", unsafe { libc::getuid() }).into()).join("claude-queue")
+    b.unwrap_or_else(|| format!("/tmp/claude-queue-{}", seimei_core::sys::uid()).into()).join("claude-queue")
 }
 pub fn sock() -> PathBuf {
     runtime_dir().join("cqd.sock")
@@ -185,7 +185,7 @@ impl Gate {
         let procs = std::fs::read_to_string(format!("/sys/fs/cgroup{scope}/cgroup.procs")).unwrap_or_default();
         let pids: Vec<i32> = procs.lines().filter_map(|p| p.parse().ok()).collect();
         for p in &pids {
-            seimei_core::procfs::kill_pid(*p as i64, libc::SIGTERM);
+            seimei_core::procfs::kill_pid(*p as i64, seimei_core::sys::SIGTERM);
         }
         j!({"ok": true, "stopped": pids.len()})
     }

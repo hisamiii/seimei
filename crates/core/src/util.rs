@@ -433,13 +433,7 @@ pub fn trim_heap() {
     if let Some(f) = TRIM_HOOK.get() {
         f();
     }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
-        }
-        unsafe { malloc_trim(0) };
-    }
+    crate::sys::malloc_trim();
 }
 
 pub fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {

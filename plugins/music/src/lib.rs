@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 use seimei_core::plugins::args::{mcp_result, opt_f64};
 use seimei_core::plugins::ipc;

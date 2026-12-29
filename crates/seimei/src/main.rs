@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CLI entrypoint: serve | init | setup | update | version | passwd | passkeys | logout-all | lockdown
 //! | pair | devices | screen-password | worktrees | plugin NAME | mcp | browser-host.
 
@@ -7,42 +8,6 @@ mod update;
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-#[cfg(target_os = "linux")]
-#[repr(transparent)]
-struct MallocConf(*const std::ffi::c_char);
-#[cfg(target_os = "linux")]
-unsafe impl Sync for MallocConf {}
-
-#[cfg(target_os = "linux")]
-#[used]
-#[unsafe(export_name = "_rjem_malloc_conf")]
-static MALLOC_CONF: MallocConf =
-    MallocConf(c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false,thp:never,background_thread:false".as_ptr());
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" {
-    fn _rjem_mallctl(
-        name: *const std::ffi::c_char,
-        oldp: *mut std::ffi::c_void,
-        oldlenp: *mut libc::size_t,
-        newp: *mut std::ffi::c_void,
-        newlen: libc::size_t,
-    ) -> libc::c_int;
-}
-
-#[cfg(target_os = "linux")]
-fn purge_jemalloc() {
-    unsafe {
-        _rjem_mallctl(
-            c"arena.4096.purge".as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        );
-    }
-}
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -175,24 +140,7 @@ fn unreadable(state: &Path, why: &str) -> String {
 fn secret(prompt: &str) -> String {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    #[cfg(unix)]
-    let restore = unsafe {
-        let mut term: libc::termios = std::mem::zeroed();
-        (libc::tcgetattr(0, &mut term) == 0).then(|| {
-            let mut quiet = term;
-            quiet.c_lflag &= !libc::ECHO;
-            libc::tcsetattr(0, libc::TCSANOW, &quiet);
-            term
-        })
-    };
-    let _ = std::io::stdin().read_line(&mut line);
-    #[cfg(unix)]
-    if let Some(term) = restore {
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &term) };
-        eprintln!();
-    }
-    line.trim_end_matches(['\n', '\r']).to_string()
+    seimei_core::sys::read_secret_line()
 }
 
 fn confirmed_secret(prompt: &str, check: impl Fn(&str) -> Option<String>) -> String {
@@ -426,7 +374,7 @@ async fn graceful_close(app: &seimei_server::App) {
 
 fn main() {
     #[cfg(target_os = "linux")]
-    seimei_core::util::on_trim(purge_jemalloc);
+    seimei_core::util::on_trim(seimei_core::sys::purge_jemalloc);
     let a = parse_args();
     match a.command.as_str() {
         "plugin" => {

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -69,13 +68,6 @@ pub struct Device {
     ptr: bool,
     sink: Option<PathBuf>,
 }
-fn io(f: &File, r: u64, a: libc::c_ulong) -> std::io::Result<()> {
-    // SAFETY: the uinput requests take an int or a pointer to a struct that outlives the call.
-    if unsafe { libc::ioctl(f.as_raw_fd(), r as _, a) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
 impl Device {
     pub fn new(ptr: bool, sink: Option<PathBuf>) -> Device {
         Device { f: None, ptr, sink }
@@ -88,30 +80,32 @@ impl Device {
         use std::os::unix::fs::OpenOptionsExt;
         let f = std::fs::OpenOptions::new()
             .write(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(seimei_core::sys::O_NONBLOCK)
             .open("/dev/uinput")
             .map_err(|e| format!("/dev/uinput: {e}"))?;
-        let set = |r: u64, a: libc::c_ulong| io(&f, r, a).map_err(|e| format!("uinput: {e}"));
+        let set = |r: u64, a: u64| seimei_core::sys::uinput_ioctl_int(&f, r, a).map_err(|e| format!("uinput: {e}"));
+        let set_buf =
+            |r: u64, b: &[u8]| seimei_core::sys::uinput_ioctl_buf(&f, r, b).map_err(|e| format!("uinput: {e}"));
         let name: &[u8] = if self.ptr {
             for e in [KEY, REL, ABS] {
-                set(SE, e as _)?;
+                set(SE, e as u64)?;
             }
             for c in [0x110, 0x111, 0x112] {
                 set(SK, c)?;
             }
             for c in [WL, WH] {
-                set(SR, c as _)?;
+                set(SR, c as u64)?;
             }
             for c in [X, Y] {
-                set(SA, c as _)?;
+                set(SA, c as u64)?;
                 let mut a = [0u8; 28];
                 a[0..2].copy_from_slice(&c.to_ne_bytes());
                 a[12..16].copy_from_slice(&(RG as i32).to_ne_bytes());
-                set(AS, a.as_ptr() as _)?;
+                set_buf(AS, &a)?;
             }
             b"seimei pointer"
         } else {
-            set(SE, KEY as _)?;
+            set(SE, KEY as u64)?;
             for c in 1..249 {
                 set(SK, c)?;
             }
@@ -122,7 +116,7 @@ impl Device {
             d[i * 2..i * 2 + 2].copy_from_slice(&v.to_ne_bytes());
         }
         d[8..8 + name.len()].copy_from_slice(name);
-        set(DS, d.as_ptr() as _)?;
+        set_buf(DS, &d)?;
         set(DC, 0)?;
         sl(0.6);
         self.f = Some(f);
@@ -201,7 +195,7 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         if let (Some(f), None) = (&self.f, &self.sink) {
-            let _ = io(f, DD, 0);
+            let _ = seimei_core::sys::uinput_ioctl_int(f, DD, 0);
         }
     }
 }

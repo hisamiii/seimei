@@ -7,7 +7,6 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-libc.workspace = true
 regex = "1.13.1"
 seimei-core = { path = "../../crates/core" }
 serde_json.workspace = true

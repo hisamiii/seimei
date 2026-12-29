@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 #![allow(non_local_definitions)]
 #![allow(unused_must_use)]

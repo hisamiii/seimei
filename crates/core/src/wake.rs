@@ -24,12 +24,7 @@ pub fn span(seconds: f64) -> String {
 
 #[cfg(unix)]
 fn clocks() -> (f64, f64) {
-    let get = |id: libc::clockid_t| {
-        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(id, &mut t) };
-        t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
-    };
-    (get(libc::CLOCK_BOOTTIME), get(libc::CLOCK_MONOTONIC))
+    crate::sys::boot_and_mono_clocks()
 }
 
 #[cfg(not(unix))]

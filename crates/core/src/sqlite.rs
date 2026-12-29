@@ -1,148 +1,171 @@
-//! Dynamic `libsqlite3.so.0` wrapper (`Conn`/`Stmt`/`Param`) with zero link dependencies.
+//! Safe `sqlite3` CLI wrapper (`Conn`/`Stmt`/`Param`) for FTS5 memory indexing with zero `unsafe`.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::Path;
+use std::cell::RefCell;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
-pub(crate) const SQLITE_OK: c_int = 0;
-pub(crate) const SQLITE_CORRUPT: c_int = 11;
-pub(crate) const SQLITE_NOTADB: c_int = 26;
-const SQLITE_ROW: c_int = 100;
-const SQLITE_DONE: c_int = 101;
-const SQLITE_OPEN_RO_URI: c_int = 0x0041;
-const SQLITE_OPEN_RW_CREATE: c_int = 0x0006;
-const SQLITE_TRANSIENT: isize = -1;
+use serde_json::{Map, Value};
 
-pub(crate) type SqlErr = (c_int, String);
+pub(crate) const SQLITE_CORRUPT: i32 = 11;
+pub(crate) const SQLITE_NOTADB: i32 = 26;
 
-macro_rules! sqlite_syms {
-    ($($f:ident : $sym:literal => unsafe extern "C" fn($($a:ty),*) $(-> $r:ty)?;)*) => {
-        pub(crate) struct SqliteApi { $($f: unsafe extern "C" fn($($a),*) $(-> $r)?,)* }
-        impl SqliteApi {
-            #[cfg(not(unix))]
-            fn load() -> Option<Self> { None }
-            #[cfg(unix)]
-            fn load() -> Option<Self> {
-                unsafe fn sym<T: Copy>(h: *mut c_void, n: &CStr) -> Option<T> {
-                    let p = unsafe { libc::dlsym(h, n.as_ptr()) };
-                    (!p.is_null()).then(|| unsafe { std::mem::transmute_copy(&p) })
-                }
-                let h = [c"libsqlite3.so.0", c"libsqlite3.so"].into_iter().find_map(|n| {
-                    let p = unsafe { libc::dlopen(n.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-                    (!p.is_null()).then_some(p)
-                })?;
-                unsafe { Some(Self { $($f: sym(h, $sym)?,)* }) }
-            }
-        }
-    };
-}
+pub(crate) type SqlErr = (i32, String);
+pub(crate) static SQLITE: LazyLock<Option<()>> = LazyLock::new(|| crate::util::on_path("sqlite3").then_some(()));
 
-sqlite_syms! {
-    open_v2: c"sqlite3_open_v2" => unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
-    close_v2: c"sqlite3_close_v2" => unsafe extern "C" fn(*mut c_void) -> c_int;
-    busy_timeout: c"sqlite3_busy_timeout" => unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-    exec: c"sqlite3_exec" => unsafe extern "C" fn(*mut c_void, *const c_char, *const c_void, *mut c_void, *mut *mut c_char) -> c_int;
-    free: c"sqlite3_free" => unsafe extern "C" fn(*mut c_void);
-    errmsg: c"sqlite3_errmsg" => unsafe extern "C" fn(*mut c_void) -> *const c_char;
-    prepare_v2: c"sqlite3_prepare_v2" => unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
-    bind_int64: c"sqlite3_bind_int64" => unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int;
-    bind_text: c"sqlite3_bind_text" => unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int, isize) -> c_int;
-    reset: c"sqlite3_reset" => unsafe extern "C" fn(*mut c_void) -> c_int;
-    clear_bindings: c"sqlite3_clear_bindings" => unsafe extern "C" fn(*mut c_void) -> c_int;
-    step: c"sqlite3_step" => unsafe extern "C" fn(*mut c_void) -> c_int;
-    column_int64: c"sqlite3_column_int64" => unsafe extern "C" fn(*mut c_void, c_int) -> i64;
-    column_double: c"sqlite3_column_double" => unsafe extern "C" fn(*mut c_void, c_int) -> f64;
-    column_text: c"sqlite3_column_text" => unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
-    column_bytes: c"sqlite3_column_bytes" => unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-    finalize: c"sqlite3_finalize" => unsafe extern "C" fn(*mut c_void) -> c_int;
-}
-
-pub(crate) static SQLITE: LazyLock<Option<SqliteApi>> = LazyLock::new(SqliteApi::load);
 pub(crate) enum Param<'a> {
     Str(&'a str),
     I64(i64),
 }
+
 pub(crate) struct Conn {
-    api: &'static SqliteApi,
-    db: *mut c_void,
+    path: PathBuf,
+    readonly: bool,
+    busy_ms: i32,
+    tx: RefCell<Option<String>>,
 }
+
 pub(crate) struct Stmt<'a> {
     conn: &'a Conn,
-    ptr: *mut c_void,
+    sql: String,
+    row: Vec<Value>,
+}
+
+fn quote_sql(s: &str) -> String {
+    if !s.contains('\0') {
+        return format!("'{}'", s.replace('\'', "''"));
+    }
+    s.split('\0').map(|p| format!("'{}'", p.replace('\'', "''"))).collect::<Vec<_>>().join(" || char(0) || ")
+}
+
+fn bind_sql(sql: &str, params: &[Param<'_>]) -> Result<String, SqlErr> {
+    if params.is_empty() {
+        return Ok(sql.to_string());
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + params.len() * 16);
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            out.push('\'');
+            i += 1;
+            if in_str && bytes.get(i) == Some(&b'\'') {
+                out.push('\'');
+                i += 1;
+            } else {
+                in_str = !in_str;
+            }
+            continue;
+        }
+        if !in_str && b == b'?' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                let idx: usize = sql[start..end].parse().map_err(|_| (-1, "invalid sql parameter index".into()))?;
+                let p =
+                    params.get(idx.checked_sub(1).unwrap_or(usize::MAX)).ok_or((-1, "missing sql parameter".into()))?;
+                match p {
+                    Param::Str(s) => out.push_str(&quote_sql(s)),
+                    Param::I64(v) => out.push_str(&v.to_string()),
+                }
+                i = end;
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
 }
 
 impl Conn {
-    pub(crate) fn open(path: &Path, readonly: bool, busy_ms: c_int) -> Result<Self, SqlErr> {
-        let api = SQLITE.as_ref().ok_or_else(|| (-1, "libsqlite3.so.0 is not available".into()))?;
-        let (cpath, flags) = if readonly {
-            (ro_uri(path).ok_or_else(|| (-1, "invalid db path".into()))?, SQLITE_OPEN_RO_URI)
-        } else {
-            if let Some(p) = path.parent() {
-                let _ = std::fs::create_dir_all(p);
-            }
-            (
-                CString::new(path.to_string_lossy().as_bytes()).map_err(|_| (-1, "db path has NUL".into()))?,
-                SQLITE_OPEN_RW_CREATE,
-            )
-        };
-        let mut db = std::ptr::null_mut();
-        let rc = unsafe { (api.open_v2)(cpath.as_ptr(), &mut db, flags, std::ptr::null()) };
-        let conn = Self { api, db };
-        if rc != SQLITE_OK || conn.db.is_null() {
-            return Err((rc, conn.last_error()));
+    pub(crate) fn open(path: &Path, readonly: bool, busy_ms: i32) -> Result<Self, SqlErr> {
+        if SQLITE.is_none() {
+            return Err((-1, "sqlite3 is not available".into()));
         }
-        unsafe { (api.busy_timeout)(conn.db, busy_ms) };
+        if !readonly && let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let conn = Self { path: path.to_path_buf(), readonly, busy_ms: busy_ms.max(0), tx: RefCell::new(None) };
         if !readonly {
-            conn.exec_sql("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+            conn.run_cli("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\n", false)?;
             let _ = crate::util::set_mode(path, 0o600);
         }
         Ok(conn)
     }
 
-    fn last_error(&self) -> String {
-        if self.db.is_null() {
-            return "sqlite handle is null".into();
+    fn run_cli(&self, script: &str, json: bool) -> Result<String, SqlErr> {
+        let mut cmd = Command::new("sqlite3");
+        cmd.arg("-batch").arg("-bail");
+        if self.readonly {
+            cmd.arg("-readonly");
         }
-        let p = unsafe { (self.api.errmsg)(self.db) };
-        if p.is_null() {
-            "unknown sqlite error".into()
-        } else {
-            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        if json {
+            cmd.arg("-json");
         }
+        cmd.arg(&self.path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| (-1, format!("sqlite3: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let header = format!(".timeout {}\n", self.busy_ms);
+            let _ = stdin.write_all(header.as_bytes());
+            let _ = stdin.write_all(script.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+        let out = child.wait_with_output().map_err(|e| (-1, format!("sqlite3: {e}")))?;
+        if !out.status.success() {
+            let code = out.status.code().unwrap_or(-1);
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = if err.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { err };
+            return Err((code, msg));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     pub(crate) fn exec_sql(&self, sql: &str) -> Result<(), SqlErr> {
-        let csql = CString::new(sql).map_err(|_| (-1, "sql contains NUL".into()))?;
-        let mut err = std::ptr::null_mut();
-        let rc = unsafe { (self.api.exec)(self.db, csql.as_ptr(), std::ptr::null(), std::ptr::null_mut(), &mut err) };
-        if rc == SQLITE_OK {
+        let trimmed = sql.trim();
+        if trimmed.eq_ignore_ascii_case("BEGIN IMMEDIATE") {
+            *self.tx.borrow_mut() = Some("BEGIN IMMEDIATE;\n".into());
             return Ok(());
         }
-        let msg = if !err.is_null() {
-            let s = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
-            unsafe { (self.api.free)(err.cast()) };
-            s
-        } else {
-            self.last_error()
-        };
-        Err((rc, msg))
+        if trimmed.eq_ignore_ascii_case("COMMIT") {
+            if let Some(mut buf) = self.tx.borrow_mut().take() {
+                buf.push_str("COMMIT;\n");
+                self.run_cli(&buf, false)?;
+            }
+            return Ok(());
+        }
+        if trimmed.eq_ignore_ascii_case("ROLLBACK") {
+            self.tx.borrow_mut().take();
+            return Ok(());
+        }
+        if let Some(buf) = self.tx.borrow_mut().as_mut() {
+            buf.push_str(trimmed);
+            if !trimmed.ends_with(';') {
+                buf.push(';');
+            }
+            buf.push('\n');
+            return Ok(());
+        }
+        let mut s = trimmed.to_string();
+        if !s.ends_with(';') {
+            s.push(';');
+        }
+        self.run_cli(&s, false).map(drop)
     }
 
     pub(crate) fn prepare(&self, sql: &str) -> Result<Stmt<'_>, SqlErr> {
-        let csql = CString::new(sql).map_err(|_| (-1, "sql contains NUL".into()))?;
-        let mut ptr = std::ptr::null_mut();
-        let rc = unsafe { (self.api.prepare_v2)(self.db, csql.as_ptr(), -1, &mut ptr, std::ptr::null_mut()) };
-        if rc != SQLITE_OK || ptr.is_null() {
-            if !ptr.is_null() {
-                unsafe { (self.api.finalize)(ptr) };
-            }
-            return Err((rc, self.last_error()));
-        }
-        Ok(Stmt { conn: self, ptr })
+        Ok(Stmt { conn: self, sql: sql.to_string(), row: vec![] })
     }
 
     pub(crate) fn exec(&self, sql: &str, params: &[Param<'_>]) -> Result<(), SqlErr> {
-        self.prepare(sql)?.run(params)
+        self.exec_sql(&bind_sql(sql, params)?)
     }
 
     pub(crate) fn query<T>(
@@ -151,95 +174,45 @@ impl Conn {
         params: &[Param<'_>],
         mut f: impl FnMut(&Stmt<'_>) -> T,
     ) -> Result<Vec<T>, SqlErr> {
-        let mut st = self.prepare(sql)?;
-        st.bind_all(params)?;
-        let mut out = Vec::new();
-        loop {
-            match unsafe { (self.api.step)(st.ptr) } {
-                SQLITE_ROW => out.push(f(&st)),
-                SQLITE_DONE => return Ok(out),
-                rc => return Err((rc, self.last_error())),
-            }
+        let mut bound = bind_sql(sql, params)?;
+        if !bound.trim_end().ends_with(';') {
+            bound.push(';');
         }
-    }
-}
-
-impl Drop for Conn {
-    fn drop(&mut self) {
-        if !self.db.is_null() {
-            unsafe { (self.api.close_v2)(self.db) };
+        let raw = self.run_cli(&bound, true)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(vec![]);
         }
-    }
-}
-impl Drop for Stmt<'_> {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe { (self.conn.api.finalize)(self.ptr) };
+        let rows: Vec<Map<String, Value>> =
+            serde_json::from_str(trimmed).map_err(|e| (-1, format!("sqlite3 json: {e}")))?;
+        let mut st = Stmt { conn: self, sql: String::new(), row: vec![] };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            st.row = row.into_values().collect();
+            out.push(f(&st));
         }
+        Ok(out)
     }
 }
 
 impl Stmt<'_> {
-    fn bind_all(&mut self, params: &[Param<'_>]) -> Result<(), SqlErr> {
-        for (i, p) in params.iter().enumerate() {
-            let idx = (i + 1) as c_int;
-            let rc = match p {
-                Param::Str(s) => {
-                    let len = c_int::try_from(s.len()).unwrap_or(c_int::MAX);
-                    let ptr = if len == 0 { c"".as_ptr() } else { s.as_ptr().cast() };
-                    unsafe { (self.conn.api.bind_text)(self.ptr, idx, ptr, len, SQLITE_TRANSIENT) }
-                }
-                Param::I64(v) => unsafe { (self.conn.api.bind_int64)(self.ptr, idx, *v) },
-            };
-            if rc != SQLITE_OK {
-                return Err((-1, self.conn.last_error()));
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn run(&mut self, params: &[Param<'_>]) -> Result<(), SqlErr> {
-        unsafe {
-            (self.conn.api.reset)(self.ptr);
-            (self.conn.api.clear_bindings)(self.ptr);
-        }
-        self.bind_all(params)?;
-        match unsafe { (self.conn.api.step)(self.ptr) } {
-            SQLITE_DONE => Ok(()),
-            rc => Err((rc, self.conn.last_error())),
+        self.conn.exec(&self.sql, params)
+    }
+
+    pub(crate) fn text(&self, col: i32) -> String {
+        match self.row.get(col.max(0) as usize) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(v) => v.to_string(),
         }
     }
 
-    pub(crate) fn text(&self, col: c_int) -> String {
-        let (p, n) =
-            unsafe { ((self.conn.api.column_text)(self.ptr, col), (self.conn.api.column_bytes)(self.ptr, col)) };
-        if p.is_null() || n <= 0 {
-            String::new()
-        } else {
-            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n as usize) }).into_owned()
-        }
+    pub(crate) fn i64(&self, col: i32) -> i64 {
+        self.row.get(col.max(0) as usize).and_then(Value::as_i64).unwrap_or(0)
     }
-    pub(crate) fn i64(&self, col: c_int) -> i64 {
-        unsafe { (self.conn.api.column_int64)(self.ptr, col) }
-    }
-    pub(crate) fn f64(&self, col: c_int) -> f64 {
-        unsafe { (self.conn.api.column_double)(self.ptr, col) }
-    }
-}
 
-pub(crate) fn ro_uri(path: &Path) -> Option<CString> {
-    let raw = path.to_str()?;
-    let mut uri = String::with_capacity(raw.len() + 16);
-    uri.push_str("file:");
-    for ch in raw.chars() {
-        match ch {
-            '%' => uri.push_str("%25"),
-            '?' => uri.push_str("%3f"),
-            '#' => uri.push_str("%23"),
-            '\0' => return None,
-            _ => uri.push(ch),
-        }
+    pub(crate) fn f64(&self, col: i32) -> f64 {
+        self.row.get(col.max(0) as usize).and_then(Value::as_f64).unwrap_or(0.0)
     }
-    uri.push_str("?mode=ro");
-    CString::new(uri).ok()
 }

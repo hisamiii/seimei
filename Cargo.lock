@@ -2056,7 +2056,6 @@ version = "0.3.2"
 dependencies = [
  "axum",
  "futures-util",
- "libc",
  "minisign",
  "minisign-verify",
  "openssl",
@@ -2093,6 +2092,7 @@ dependencies = [
  "openssl",
  "regex",
  "reqwest",
+ "rustix",
  "seimei-proto",
  "serde",
  "serde_json",
@@ -2125,7 +2125,6 @@ version = "0.3.2"
 dependencies = [
  "chrono",
  "image",
- "libc",
  "regex",
  "seimei-core",
  "serde",
@@ -2138,7 +2137,6 @@ dependencies = [
 name = "seimei-plugin-music"
 version = "0.3.2"
 dependencies = [
- "libc",
  "seimei-core",
  "serde_json",
  "tokio",
@@ -2163,7 +2161,6 @@ dependencies = [
 name = "seimei-plugin-queue"
 version = "0.3.2"
 dependencies = [
- "libc",
  "regex",
  "seimei-core",
  "serde_json",
@@ -2186,7 +2183,7 @@ name = "seimei-proto"
 version = "0.3.2"
 dependencies = [
  "agent-client-protocol-schema",
- "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",

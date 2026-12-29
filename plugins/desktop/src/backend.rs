@@ -2,8 +2,10 @@ pub use seimei_core::plugins::ipc::{exec, run_sync as run};
 use seimei_core::util::as_text;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
 const LOCKERS: [&str; 8] = ["swaylock", "hyprlock", "gtklock", "waylock", "i3lock", "xsecurelock", "slock", "physlock"];
@@ -16,7 +18,7 @@ pub struct Ctx {
 }
 impl Ctx {
     pub fn system() -> Ctx {
-        let uid = unsafe { libc::getuid() };
+        let uid = seimei_core::sys::uid();
         let r = std::env::var("XDG_RUNTIME_DIR").ok().filter(|r| !r.is_empty());
         Ctx {
             run: r.map_or_else(|| format!("/run/user/{uid}").into(), PathBuf::from),
@@ -38,6 +40,7 @@ impl Ctx {
 }
 pub type Env = Vec<(String, String)>;
 pub type Ours = HashSet<i64>;
+pub type Emit<'a> = &'a mut dyn FnMut(&str, Value);
 pub struct Meta {
     pub n: &'static str,
     pub l: &'static str,
@@ -80,6 +83,9 @@ pub trait Backend: Send + Sync {
     }
     fn env(&self) -> Result<Env, String> {
         Err(format!("no desktop session ({} is not running)", self.base().m.l))
+    }
+    fn up(&self) -> bool {
+        self.env().is_ok() && self.wins().is_ok()
     }
     fn session(&self) -> Option<String> {
         None
@@ -153,15 +159,46 @@ pub trait Backend: Send + Sync {
         a.push("-");
         run(&a, &self.env()?, None, 20.0)
     }
+    fn events(&self, emit: Emit<'_>) -> Result<(), String> {
+        poll_windows(self, emit, Duration::from_secs(1))
+    }
+}
+pub fn private_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+    f.as_mut().map_err(|e| e.to_string())?.write_all(data).map_err(|e| e.to_string())
+}
+pub fn mako_rows(raw: &str) -> Option<Vec<Value>> {
+    let rows: Value = serde_json::from_str(if raw.is_empty() { "[]" } else { raw }).ok()?;
+    Some(match rows {
+        Value::Array(a) => a,
+        Value::Object(o) => o
+            .get("data")
+            .and_then(|d| d.as_array())
+            .into_iter()
+            .flatten()
+            .flat_map(|g| g.as_array().cloned().unwrap_or_default())
+            .collect(),
+        _ => vec![],
+    })
+}
+pub fn emit_diff(emit: Emit<'_>, wins: &mut Vec<Value>, now: Vec<Value>) {
+    if now != *wins {
+        *wins = now;
+        emit("windows", Value::Array(wins.clone()));
+    }
+}
+pub fn poll_windows<B: Backend + ?Sized>(b: &B, emit: Emit<'_>, interval: Duration) -> Result<(), String> {
+    let mut wins = b.wins()?;
+    emit("up", Value::Null);
+    emit("windows", Value::Array(wins.clone()));
+    loop {
+        std::thread::sleep(interval);
+        emit_diff(emit, &mut wins, b.wins()?);
+    }
 }
 pub fn detach(c: &mut Command) {
-    // SAFETY: setsid moves the child into its own session between fork and exec.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(c, || {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    seimei_core::sys::detach_command(c);
 }
 pub fn running(ctx: &Ctx, f: impl Fn(&str) -> bool) -> bool {
     let Ok(d) = std::fs::read_dir(&ctx.proc) else { return false };

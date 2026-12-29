@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! seimei's state: events, login, files, push, and the checks in front of every tool call.
 
 pub mod adopt;

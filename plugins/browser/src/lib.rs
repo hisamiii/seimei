@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #[cfg(unix)]
 pub mod host;
 #[cfg(not(unix))]
