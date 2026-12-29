@@ -258,79 +258,62 @@ fun UsageTab(vm: Seimei) {
 
 /** M3 Expressive connected button group (48dp touch targets, no checkmarks, spring pill morph). */
 @Composable
-private fun HarnessPicker(list: List<Pair<String, String>>, pick: String, onPick: (String) -> Unit) {
+private fun ConnectedButtonGroup(
+    items: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    fillWidth: Boolean,
+    compact: Boolean,
+) {
     val cs = MaterialTheme.colorScheme
-    val spec = if (reducedMotion()) snap<Dp>() else ExpressiveMotion.fastSpatial()
-    Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        for ((i, h) in list.withIndex()) {
-            val on = h.first == pick
-            val inner by animateDpAsState(if (on) 24.dp else 8.dp, spec, label = "hcorner")
-            val start = if (i == 0) 24.dp else inner
-            val end = if (i == list.lastIndex) 24.dp else inner
-            Box(
-                Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(start, end, end, start))
-                    .background(if (on) cs.primary else cs.surfaceContainer)
-                    .selectable(on, role = Role.RadioButton) { onPick(h.first) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    h.second,
-                    color = if (on) cs.onPrimary else LocalExtra.current.text2,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ScopeToggle(scope: String, weekLabel: String, onScope: (String) -> Unit) {
     val tk = LocalTokens.current
     val spec = if (reducedMotion()) snap<Dp>() else ExpressiveMotion.fastSpatial()
-    val items = listOf("day" to "Today", "week" to weekLabel)
-    Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+    Row(
+        if (fillWidth) Modifier.fillMaxWidth().selectableGroup() else Modifier.selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         for ((i, item) in items.withIndex()) {
-            val on = item.first == scope
-            val inner by animateDpAsState(if (on) 24.dp else 8.dp, spec, label = "scorner")
+            val on = item.first == selected
+            val inner by animateDpAsState(if (on) 24.dp else 8.dp, spec, label = "ccorner")
             val start = if (i == 0) 24.dp else inner
             val end = if (i == items.lastIndex) 24.dp else inner
+            val shape = RoundedCornerShape(start, end, end, start)
+            val bg = if (compact) (if (on) tk.tonal else tk.container) else (if (on) cs.primary else cs.surfaceContainer)
+            val fg = if (compact) (if (on) tk.onTonal else tk.text2) else (if (on) cs.onPrimary else LocalExtra.current.text2)
             val src = remember { MutableInteractionSource() }
+            val outer = (if (fillWidth) Modifier.weight(1f) else Modifier).heightIn(min = 48.dp)
             Box(
-                Modifier
-                    .heightIn(min = 48.dp)
-                    .selectable(on, interactionSource = src, indication = null, role = Role.RadioButton) { onScope(item.first) },
+                if (compact) outer.selectable(on, interactionSource = src, indication = null, role = Role.RadioButton) { onSelect(item.first) }
+                else outer.clip(shape).background(bg).selectable(on, role = Role.RadioButton) { onSelect(item.first) },
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
-                    Modifier
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(start, end, end, start))
-                        .background(if (on) tk.tonal else tk.container)
-                        .indication(src, LocalIndication.current),
+                    if (compact) Modifier.height(36.dp).clip(shape).background(bg).indication(src, LocalIndication.current) else Modifier,
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         item.second,
-                        color = if (on) tk.onTonal else tk.text2,
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp,
+                        color = fg,
+                        fontSize = if (compact) 12.sp else 14.sp,
+                        lineHeight = if (compact) 16.sp else 20.sp,
                         fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 12.dp),
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = if (compact) 0.dp else 12.dp),
                     )
                 }
             }
         }
     }
 }
+
+@Composable
+private fun HarnessPicker(list: List<Pair<String, String>>, pick: String, onPick: (String) -> Unit) =
+    ConnectedButtonGroup(list, pick, onPick, fillWidth = true, compact = false)
+
+@Composable
+private fun ScopeToggle(scope: String, weekLabel: String, onScope: (String) -> Unit) =
+    ConnectedButtonGroup(listOf("day" to "Today", "week" to weekLabel), scope, onScope, fillWidth = false, compact = true)
 
 // ---------- 1. Quota ----------
 

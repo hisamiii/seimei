@@ -710,20 +710,25 @@ fn parse_channels_arg(a: &Value) -> Result<Option<Vec<String>>, String> {
     Ok(provided.then_some(out))
 }
 
+fn parse_u64_val(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn parse_u32_range(a: &Value, key: &str, max: Option<u32>, err: &str) -> Result<Option<u32>, String> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => parse_u64_val(v)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1 && max.is_none_or(|cap| n <= cap))
+            .map(Some)
+            .ok_or_else(|| err.to_string()),
+    }
+}
+
 /// Parses optional `max_channel_messages` within `[1, HARD_MAX_CHANNEL_MESSAGES]`.
 fn parse_max_channel_messages(a: &Value) -> Result<Option<u32>, String> {
-    match a.get("max_channel_messages") {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let parsed = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
-            let cap = crate::workers::HARD_MAX_CHANNEL_MESSAGES;
-            parsed
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| (1..=cap).contains(&n))
-                .map(Some)
-                .ok_or_else(|| format!("max_channel_messages must be an integer between 1 and {cap}."))
-        }
-    }
+    let cap = crate::workers::HARD_MAX_CHANNEL_MESSAGES;
+    parse_u32_range(a, "max_channel_messages", Some(cap), &format!("max_channel_messages must be an integer between 1 and {cap}."))
 }
 
 /// The summon tool as listed: tools.json's with the plan's models and contexts, plus a tools option when plugins can be granted and a harness option when config has ACP agents.
@@ -1165,15 +1170,9 @@ impl Tools {
                 true,
             );
         }
-        let timeout_mins = match a.get("timeout_mins") {
-            None | Some(Value::Null) => None,
-            Some(v) => {
-                let parsed = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
-                match parsed.and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1) {
-                    Some(n) => Some(n),
-                    None => return text("Could not summon: timeout_mins must be a positive integer (minutes).", true),
-                }
-            }
+        let timeout_mins = match parse_u32_range(a, "timeout_mins", None, "Could not summon: timeout_mins must be a positive integer (minutes).") {
+            Ok(n) => n,
+            Err(e) => return text(&e, true),
         };
         let tools = (a["tools"].as_array().into_iter().flatten()).map(as_text).collect();
         let can_message: Vec<String> = match a.get("can_message") {
@@ -1181,21 +1180,15 @@ impl Tools {
             Some(Value::Array(items)) => items.iter().map(as_text).filter(|s| !s.trim().is_empty()).collect(),
             Some(_) => return text("Could not summon: can_message must be a list of worker names or ids.", true),
         };
-        let max_peer_turns = match a.get("max_peer_turns") {
-            None | Some(Value::Null) => None,
-            Some(v) => {
-                let parsed = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
-                let cap = crate::workers::HARD_MAX_PEER_TURNS;
-                match parsed.and_then(|n| u32::try_from(n).ok()).filter(|&n| (1..=cap).contains(&n)) {
-                    Some(n) => Some(n),
-                    None => {
-                        return text(
-                            &format!("Could not summon: max_peer_turns must be an integer between 1 and {cap}."),
-                            true,
-                        );
-                    }
-                }
-            }
+        let cap = crate::workers::HARD_MAX_PEER_TURNS;
+        let max_peer_turns = match parse_u32_range(
+            a,
+            "max_peer_turns",
+            Some(cap),
+            &format!("Could not summon: max_peer_turns must be an integer between 1 and {cap}."),
+        ) {
+            Ok(n) => n,
+            Err(e) => return text(&e, true),
         };
         let channels = match parse_channels_arg(a) {
             Ok(c) => c.unwrap_or_default(),
@@ -1345,11 +1338,7 @@ impl Tools {
             "peek" => {
                 let key = s("worker");
                 let count = a["count"].as_i64().or_else(|| s("count").parse().ok()).unwrap_or(30).max(0) as usize;
-                let parse_usize = |k: &str| {
-                    a.get(k)
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse::<u64>().ok())))
-                        .map(|n| n as usize)
-                };
+                let parse_usize = |k: &str| a.get(k).and_then(parse_u64_val).map(|n| n as usize);
                 let offset = parse_usize("offset");
                 let tail_chars = parse_usize("tail_chars").filter(|&n| n > 0);
                 let Some(w) = self.pool.find(&key) else {

@@ -960,25 +960,15 @@ fn user_text(raw: &str) -> String {
     body.trim().to_string()
 }
 
-/// A media URI as a local path: a plain path as is, a `file://` URI with its %XX escapes decoded.
+/// A media URI as a local path: a plain path as is, a `file://` URI decoded via `url::Url`.
 fn media_path(uri: &str) -> String {
-    let Some(rest) = uri.strip_prefix("file://") else { return uri.to_string() };
-    let b = rest.as_bytes();
-    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
-    while i < b.len() {
-        let hex = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
-        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(c) if b[i] == b'%' => {
-                out.push(c);
-                i += 3;
-            }
-            _ => {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
+    if uri.starts_with("file://")
+        && let Ok(u) = url::Url::parse(uri)
+        && let Ok(p) = u.to_file_path()
+    {
+        return p.to_string_lossy().into_owned();
     }
-    String::from_utf8_lossy(&out).into_owned()
+    uri.to_string()
 }
 
 /// The files a `USER_INPUT` step attaches: path, name, mime, size when the file is there, and a kind.
