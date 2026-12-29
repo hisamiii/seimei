@@ -1,7 +1,7 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, getJSON, setHello } from './util.js';
 import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
-import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
+import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, sessionOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
 import { showSearch } from './search.js';
@@ -23,7 +23,7 @@ let raw = [];
 const KEEP_CHAT = 300;
 // An older copy is not drawn: a night brings about a thousand events, and drawing a copy only to reload it would flash.
 const KEPT_FOR = 4 * 3600e3;
-const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT), at: Date.now() }));
+const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT), at: Date.now() }), S.session.busy ? 5000 : 2500);
 
 // ---------- pages ----------
 
@@ -289,7 +289,7 @@ let connGen = 0;
 let ready = false;
 let awayTimer = 0;
 let lastSeen = 0;
-const SILENT = 40000;
+const SILENT = 75000;
 const RESUME_STALE = 20000;
 const GRACE = 8000;
 const HIDE_SSE_MS = 15000;
@@ -372,7 +372,7 @@ function connect() {
   const gen = ++connGen;
   source?.close();
   lastSeen = Date.now();
-  const es = new EventSource(`api/stream?after=${lastId}`);
+  const es = new EventSource(`api/stream?after=${lastId}&ping=45&cap=250`);
   source = es;
   resetWatchdog();
   es.onopen = () => {
@@ -388,6 +388,7 @@ function connect() {
     lastSeen = Date.now();
     resetWatchdog();
     sendPresence();
+    hooks.flushPending?.();
     render();
   };
   es.onmessage = (e) => {
@@ -439,7 +440,7 @@ function resume() {
   }, GRACE);
 }
 function sendPresence() {
-  const view = document.hidden ? 'hidden' : (pageOpen() ? 'agents' : S.tab);
+  const view = document.hidden ? 'hidden' : (sessionOpen() ? 'session' : (pageOpen() ? 'agents' : S.tab));
   fetch('api/presence', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -447,8 +448,13 @@ function sendPresence() {
     keepalive: document.hidden,
   }).catch(() => null);
 }
+hooks.presence = () => { if (S.online) sendPresence(); };
 const syncHidden = () => document.documentElement.classList.toggle('doc-hidden', document.hidden);
+const syncBlur = () => document.documentElement.classList.toggle('doc-blur', !document.hasFocus());
 syncHidden();
+syncBlur();
+window.addEventListener('blur', syncBlur);
+window.addEventListener('focus', syncBlur);
 document.addEventListener('visibilitychange', () => {
   syncHidden();
   // A hidden page is away: this browser's notifications (if on) take over until it shows again.

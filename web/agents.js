@@ -182,6 +182,8 @@ function changed() {
 }
 
 let agentsTimeTimer = 0;
+export const pageFocused = () => !document.hidden && document.hasFocus();
+export const sessionOpen = () => P?.kind === 'session';
 export function refreshRelativeTimes(root) {
   for (const t of root.querySelectorAll('time[data-since]')) {
     const since = Number(t.dataset.since);
@@ -190,17 +192,31 @@ export function refreshRelativeTimes(root) {
     if (t.textContent !== text) t.textContent = text;
   }
 }
-function syncAgentsTimer() {
-  const on = !document.hidden && S.tab === 'agents' && !arch.isOpen() && !pageOpen();
-  if (on && !agentsTimeTimer) {
-    agentsTimeTimer = setInterval(() => {
-      if (document.hidden || S.tab !== 'agents' || arch.isOpen() || pageOpen()) return syncAgentsTimer();
-      refreshRelativeTimes(page);
-    }, 30000);
-  } else if (!on && agentsTimeTimer) {
-    clearInterval(agentsTimeTimer);
-    agentsTimeTimer = 0;
+// Adaptive relative-time cadence: 30s while any row is <1h old, 60s up to 24h, stopped once all are older.
+export function nextRelativeDelay(root) {
+  const nowS = Date.now() / 1000;
+  let minAge = Infinity;
+  for (const t of root.querySelectorAll('time[data-since]')) {
+    const since = Number(t.dataset.since);
+    if (!since) continue;
+    const age = Math.max(0, nowS - since);
+    if (age < minAge) minAge = age;
   }
+  if (!Number.isFinite(minAge) || minAge >= 86400) return 0;
+  return minAge < 3600 ? 30000 : 60000;
+}
+function syncAgentsTimer() {
+  clearTimeout(agentsTimeTimer);
+  agentsTimeTimer = 0;
+  if (!pageFocused() || S.tab !== 'agents' || arch.isOpen() || pageOpen()) return;
+  const delay = nextRelativeDelay(page);
+  if (!delay) return;
+  agentsTimeTimer = setTimeout(() => {
+    agentsTimeTimer = 0;
+    if (!pageFocused() || S.tab !== 'agents' || arch.isOpen() || pageOpen()) return;
+    refreshRelativeTimes(page);
+    syncAgentsTimer();
+  }, delay);
 }
 
 // ---------- the list ----------
@@ -1074,7 +1090,7 @@ async function poll(soon = false) {
   if (P !== p || run !== pollRun) return;
   if (gone) return composerState();
   if (!r) {
-    if (!document.hidden) {
+    if (!document.hidden && S.online && navigator.onLine !== false) {
       pollTimer = setTimeout(poll, pollBackoff);
       pollBackoff = Math.min(pollBackoff * 2, 30000);
     }
@@ -1091,7 +1107,7 @@ async function poll(soon = false) {
   if (r.session?.session_id) markSeen(r.session);
   stick();
   const nextWait = r.session?.status === 'busy' || r.doing ? POLL_BUSY_MS : POLL_IDLE_MS;
-  if (!document.hidden) pollTimer = setTimeout(poll, nextWait);
+  if (!document.hidden && S.online && navigator.onLine !== false) pollTimer = setTimeout(poll, nextWait);
   if (again) {
     again = false;
     poll();
@@ -1100,10 +1116,10 @@ async function poll(soon = false) {
 
 let liveTickTimer = 0;
 function syncLiveTick() {
-  const on = !document.hidden && !!P?.renderer?.liveAct;
+  const on = pageFocused() && !!P?.renderer?.liveAct;
   if (on && !liveTickTimer) {
     liveTickTimer = setInterval(() => {
-      if (document.hidden || !P?.renderer?.liveAct) return syncLiveTick();
+      if (!pageFocused() || !P?.renderer?.liveAct) return syncLiveTick();
       P.renderer.tick();
     }, 1000);
   } else if (!on && liveTickTimer) {
@@ -1111,6 +1127,17 @@ function syncLiveTick() {
     liveTickTimer = 0;
   }
 }
+
+window.addEventListener('blur', () => {
+  syncLiveTick();
+  syncAgentsTimer();
+});
+window.addEventListener('focus', () => {
+  if (P?.renderer?.liveAct) P.renderer.tick();
+  syncLiveTick();
+  if (S.tab === 'agents' && !arch.isOpen() && !pageOpen()) refreshRelativeTimes(page);
+  syncAgentsTimer();
+});
 
 document.addEventListener('visibilitychange', () => {
   syncLiveTick();
@@ -1629,6 +1656,7 @@ function shown(reopen) {
   sp.hidden = false;
   document.body.classList.add('spage-open');
   syncAgentsTimer();
+  hooks.presence?.();
   const pageHash = P?.id ? (P.kind === 'thread' ? `#thread=${encodeURIComponent(P.id)}` : `#${P.kind}/${encodeURIComponent(P.id)}`) : '';
   if (!reopen && !history.state?.spage) history.pushState({ spage: true }, '', pageHash || location.href);
   else if (pageHash && location.hash !== pageHash) history.replaceState(history.state, '', pageHash);
@@ -1694,6 +1722,7 @@ export function closePage() {
   P?.grow?.disconnect();
   P = null;
   hooks.chrome();
+  hooks.presence?.();
   syncLiveTick();
   const done = () => {
     closing = null;

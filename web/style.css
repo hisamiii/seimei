@@ -234,7 +234,7 @@ body.offline .thread { opacity: .45; transition: opacity .4s; }
 .fab:disabled { background: color-mix(in srgb, var(--text) 12%, transparent); color: color-mix(in srgb, var(--text) 38%, transparent); cursor: default; }
 .fab .square { width: 14px; height: 14px; border-radius: 4px; background: currentColor; }
 .fab.stopping .square { animation: pulse 1s ease-in-out infinite; }
-body.offline .composer { opacity: .5; pointer-events: none; }
+body.offline .composer { opacity: .92; }
 .btn.filled { background: var(--primary); color: var(--on-primary); }
 .btn.tonal { background: var(--tonal); color: var(--on-tonal); }
 .btn.text { background: none; color: var(--primary); padding: 0 14px; min-height: 48px; }
@@ -878,7 +878,7 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 #usage .ustile.sh.work::before { background: var(--primary-container); animation: tile-work 9s linear infinite; animation-delay: inherit; }
 #usage .ustile.sh.ask { color: var(--on-warn); }
 #usage .ustile.sh.ask::before { background: var(--warn); }
-html.doc-hidden #usage .ustile.sh.work::before { animation-play-state: paused; }
+:is(html.doc-hidden, html.doc-blur) #usage .ustile.sh.work::before { animation-play-state: paused; }
 #usage .usmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 #usage .usname { font-size: 16px; line-height: 24px; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #usage .ussub {
@@ -1425,6 +1425,7 @@ code { font-size: 14px; }
 .tile.sh { border-radius: 0; clip-path: var(--me); }
 .tile.sh.work { position: relative; background: none; clip-path: none; color: var(--on-primary); }
 .tile.sh.work::before { content: ""; position: absolute; inset: 0; background: var(--primary); clip-path: var(--me); animation: tile-work 9s linear infinite; animation-delay: inherit; }
+#drawer .tile.sh.work::before { animation: none; }
 .tile.sh.work > svg { position: relative; z-index: 1; animation: none; }
 .tile.sh.idle { background: var(--container-highest); color: var(--text-2); }
 .tile.sh.ask { background: var(--warn); color: var(--on-warn); }
@@ -1452,7 +1453,7 @@ code { font-size: 14px; }
 .allclear .txt { display: flex; flex-direction: column; }
 .allclear b { font: var(--title-m-emph); }
 .allclear .txt span { font: 400 14px/20px var(--sans); }
-html.doc-hidden .loader > i, html.doc-hidden .loader > i::before, html.doc-hidden .tile.sh.work::before, html.doc-hidden .tr.k-run .prog i, html.doc-hidden .tr.k-run .prog i::before, html.doc-hidden .call.run b, html.doc-hidden .tile.work svg, html.doc-hidden .field .live .wait i, html.doc-hidden .fab.stopping .square, html.doc-hidden .field .mic.busy .spin, body.spage-open #log .loader > i, body.spage-open #log .loader > i::before, body.spage-open #log .tr.k-run .prog i, body.spage-open #log .tr.k-run .prog i::before, body.spage-open #log .call.run b, body.spage-open #agents .tile.sh.work::before, body.spage-open #threads .tile.sh.work::before, body.spage-open #watches .tile.sh.work::before {
+:is(html.doc-hidden, html.doc-blur) .loader > i, :is(html.doc-hidden, html.doc-blur) .loader > i::before, :is(html.doc-hidden, html.doc-blur) .tile.sh.work::before, :is(html.doc-hidden, html.doc-blur) #usage .ustile.sh.work::before, :is(html.doc-hidden, html.doc-blur) .tr.k-run .prog i, :is(html.doc-hidden, html.doc-blur) .tr.k-run .prog i::before, :is(html.doc-hidden, html.doc-blur) .prog.ind i, :is(html.doc-hidden, html.doc-blur) .call.run b, :is(html.doc-hidden, html.doc-blur) .tile.work svg, :is(html.doc-hidden, html.doc-blur) .field .live .wait i, :is(html.doc-hidden, html.doc-blur) .fab.stopping .square, :is(html.doc-hidden, html.doc-blur) .field .mic.busy .spin, body.spage-open #log .loader > i, body.spage-open #log .loader > i::before, body.spage-open #log .tr.k-run .prog i, body.spage-open #log .tr.k-run .prog i::before, body.spage-open #log .prog.ind i, body.spage-open #log .call.run b, body.spage-open #agents .tile.sh.work::before, body.spage-open #agents .tile.work svg, body.spage-open #threads .tile.sh.work::before, body.spage-open #watches .tile.sh.work::before, body.spage-open #usage .ustile.sh.work::before {
   animation-play-state: paused;
 }
 .fab {

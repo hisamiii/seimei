@@ -866,7 +866,7 @@ function localChip(f) {
 // A picture a session's prompt attached from the host; a tap opens it in local.js's viewer.
 function localPic(f) {
   const img = el('img', 'local-pic');
-  img.src = `api/local?raw=1&path=${encodeURIComponent(f.path)}`;
+  img.src = `api/local?raw=1&w=thumb&path=${encodeURIComponent(f.path)}`;
   img.dataset.localPath = f.path;
   img.loading = 'lazy';
   img.alt = f.name || '';
@@ -1622,10 +1622,7 @@ export function addEvent(ev, replaying = false) {
     older.hidden = olderT.hidden = firstId <= 1;
   }
   if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
-    const p = pending.get(ev.cid);
-    for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
-    p.remove();
-    pending.delete(ev.cid);
+    removePending(ev.cid);
   }
   if (ev.type === 'assistant') clearLive();
   const firstPending = ev.type === 'assistant' && !ev.re_pin && ev.re && !inTraj(ev) && pending.size > 0 && main.lastUser === ev.re
@@ -1817,14 +1814,12 @@ export function resetChat() {
 }
 
 export function loadHistory(r) {
+  restoreOutbox(r.events);
   batching = true;
   try {
     r.events.forEach((ev) => {
       if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
-        const p = pending.get(ev.cid);
-        for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
-        p.remove();
-        pending.delete(ev.cid);
+        removePending(ev.cid);
       }
       route(ev);
     });
@@ -1955,9 +1950,10 @@ $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = input.value.trim();
   const sending = attachments.splice(0);
-  if ((!text && !sending.length) || !S.online) {
+  if (!text && !sending.length) return;
+  if (!S.online && sending.length) {
     attachments.push(...sending);
-    if (!S.online) snack("You're offline. Draft saved.");
+    snack("You're offline. Draft saved.");
     return;
   }
   sentDictated(text);
@@ -1967,7 +1963,11 @@ $('composer').addEventListener('submit', async (e) => {
   saveDraft(true);
   const reply = replyTo;
   quoteOff();
-  deliver(text, sending, reply);
+  if (!S.online) {
+    queueOffline(text, reply);
+  } else {
+    deliver(text, sending, reply);
+  }
 });
 
 // Reply (hover button, long press, or "Reply in chat" in the trajectory): the next message answers that message or card.
@@ -1985,8 +1985,35 @@ function quoteOff() {
 }
 $('quote-x').addEventListener('click', quoteOff);
 
-// The message shows at once, dimmed, until the server echoes it back; a failed one offers a retry.
+// The message shows at once, dimmed, until the server echoes it back; queued and failed ones auto-retry on reconnect reusing cid.
 const pending = new Map();
+const outbox = new Map();
+const OUTBOX_KEY = 'seimei.outbox';
+let outboxRestored = false;
+let flushingOutbox = false;
+
+function saveOutbox() {
+  try {
+    const items = [];
+    for (const item of outbox.values()) {
+      if ((item.queued || item.failed) && !item.sending.length) {
+        items.push({ cid: item.cid, text: item.text, reply: item.reply });
+      }
+    }
+    if (items.length) localStorage.setItem(OUTBOX_KEY, JSON.stringify(items));
+    else localStorage.removeItem(OUTBOX_KEY);
+  } catch {}
+}
+
+function removePending(cid) {
+  const p = pending.get(cid);
+  if (p) {
+    for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+    p.remove();
+    pending.delete(cid);
+  }
+  if (outbox.delete(cid)) saveOutbox();
+}
 
 function pendingBubble(cid, text, sending, reply) {
   const node = el('div', 'msg user pending');
@@ -2008,10 +2035,104 @@ function pendingBubble(cid, text, sending, reply) {
   return node;
 }
 
+function attachPendingActions(item, label, showRetry) {
+  item.node.querySelector('.failed-acts')?.remove();
+  const row = el('div', 'failed-acts');
+  const msg = el('span', null, label);
+  const edit = el('button', 'retry sl', 'Edit');
+  const del = el('button', 'retry sl', 'Delete');
+  edit.type = del.type = 'button';
+  if (showRetry) {
+    const again = el('button', 'retry sl', 'Retry');
+    again.type = 'button';
+    again.addEventListener('click', () => {
+      const { cid, text, sending, reply } = item;
+      removePending(cid);
+      // Reuse cid so server-side idempotency prevents double-posting after a lost response.
+      deliver(text, sending.filter((a) => a.kind !== 'file' || a.id), reply, cid);
+    });
+    row.append(msg, again, edit, del);
+  } else {
+    row.append(msg, edit, del);
+  }
+  edit.addEventListener('click', () => {
+    const { cid, text, reply } = item;
+    removePending(cid);
+    if (text) {
+      input.value = input.value ? `${text}\n${input.value}` : text;
+      autosize();
+      updateComposer();
+      saveDraft(true);
+    }
+    if (reply) replyIn(reply.id);
+    else input.focus();
+    hello();
+  });
+  del.addEventListener('click', () => {
+    removePending(item.cid);
+    hello();
+  });
+  item.node.append(row);
+}
+
+function queueOffline(text, reply = null, existingCid = null, scroll = true) {
+  const cid = existingCid || Math.random().toString(36).slice(2, 12);
+  if (pending.has(cid)) return;
+  const node = pendingBubble(cid, text, [], reply);
+  node.classList.add('queued');
+  const item = { cid, text, sending: [], reply, node, queued: true, failed: false, inflight: false };
+  pending.set(cid, node);
+  outbox.set(cid, item);
+  attachPendingActions(item, 'Queued. Sends when online.', false);
+  saveOutbox();
+  if (scroll) {
+    if (S.lane !== 'c') showLane('c');
+    thread.append(node);
+    if (live?.parentNode === thread && !liveRe) thread.append(live);
+    hello();
+    toBottom();
+  }
+}
+
+function restoreOutbox(events = []) {
+  if (outboxRestored) return;
+  outboxRestored = true;
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch { saved = []; }
+  if (!Array.isArray(saved) || !saved.length) return;
+  const echoed = new Set(events.filter((e) => e.type === 'user' && e.cid).map((e) => e.cid));
+  for (const s of saved) {
+    if (!s?.cid || !s?.text || echoed.has(s.cid)) continue;
+    queueOffline(s.text, s.reply || null, s.cid, false);
+  }
+  saveOutbox();
+}
+
+async function flushPending() {
+  if (flushingOutbox || !S.online) return;
+  flushingOutbox = true;
+  try {
+    const todo = [...outbox.values()].filter((it) => !it.inflight && (it.queued || it.failed));
+    for (const it of todo) {
+      if (!S.online) break;
+      if (!outbox.has(it.cid)) continue;
+      const ready = it.sending.filter((a) => a.kind !== 'file' || a.id);
+      if (it.sending.some((a) => a.kind === 'file' && !a.id)) continue;
+      removePending(it.cid);
+      await deliver(it.text, ready, it.reply, it.cid);
+    }
+  } finally {
+    flushingOutbox = false;
+  }
+}
+hooks.flushPending = flushPending;
+
 async function deliver(text, sending, reply = null, retryCid = null) {
   const cid = retryCid || Math.random().toString(36).slice(2, 12);
   const node = pendingBubble(cid, text, sending, reply);
+  const item = { cid, text, sending, reply, node, queued: false, failed: false, inflight: true };
   pending.set(cid, node);
+  outbox.set(cid, item);
   if (S.lane !== 'c') showLane('c');
   thread.append(node);
   if (live?.parentNode === thread && !liveRe) thread.append(live);
@@ -2023,43 +2144,14 @@ async function deliver(text, sending, reply = null, retryCid = null) {
     if (sending.some((a) => a.kind === 'file' && !a.id)) throw new Error('upload');
     await post('api/send', { text, cid, reply: reply?.id, images: sending.filter((a) => a.kind === 'image').map((a) => ({ data: a.data })),
       files: sending.filter((a) => a.kind === 'file').map((a) => a.id) });
+    item.inflight = false;
   } catch {
+    item.inflight = false;
     if (!pending.has(cid)) return;
+    item.failed = true;
     node.classList.add('failed');
-    const row = el('div', 'failed-acts');
-    const msg = el('span', null, 'Failed to send.');
-    const again = el('button', 'retry sl', 'Retry');
-    const edit = el('button', 'retry sl', 'Edit');
-    const del = el('button', 'retry sl', 'Delete');
-    again.type = edit.type = del.type = 'button';
-    again.addEventListener('click', () => {
-      pending.delete(cid);
-      node.remove();
-      // Reuse cid so server-side idempotency prevents double-posting after a lost response.
-      deliver(text, sending.filter((a) => a.kind !== 'file' || a.id), reply, cid);
-    });
-    edit.addEventListener('click', () => {
-      pending.delete(cid);
-      for (const img of node.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
-      node.remove();
-      if (text) {
-        input.value = input.value ? `${text}\n${input.value}` : text;
-        autosize();
-        updateComposer();
-        saveDraft(true);
-      }
-      if (reply) replyIn(reply.id);
-      else input.focus();
-      hello();
-    });
-    del.addEventListener('click', () => {
-      pending.delete(cid);
-      for (const img of node.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
-      node.remove();
-      hello();
-    });
-    row.append(msg, again, edit, del);
-    node.append(row);
+    attachPendingActions(item, 'Failed to send.', true);
+    saveOutbox();
   }
 }
 

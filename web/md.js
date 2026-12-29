@@ -30,7 +30,7 @@ function fileLink(label, raw) {
 function fileImage(alt, raw) {
   const { path } = parseFileUri(raw);
   if (!LOCAL_IMG_EXT.test(path)) return fileLink(alt || path.split('/').pop() || 'file', raw);
-  const src = `api/local?raw=1&path=${encodeURIComponent(path)}`;
+  const src = `api/local?raw=1&w=thumb&path=${encodeURIComponent(path)}`;
   return `<img class="pic local-pic" src="${esc(src)}" data-local-path="${esc(path)}" alt="${esc(alt)}" loading="lazy">`;
 }
 

@@ -37,10 +37,59 @@ const STREAM_CHECK_MS = 2000;
 // What the last beeps did, newest last: the panel shows them, with the browser's error when it would not play.
 const tried = [];
 const LABEL = { connecting: 'Connecting…', listening: 'Listening', speaking: 'Speaking', reconnecting: 'Reconnecting…' };
+const RECONNECT_MS = [500, 1000, 2000, 4000, 4000];
 const SILENCE_FRAME = new Int16Array(FRAME);
 let call = null;
 let starting = false;
 let tickTimer = 0;
+
+function voiceWsUrl(c, resume) {
+  const url = new URL('api/voice/ws', location.href);
+  const sp = speed();
+  if (sp) url.searchParams.set('speed', String(sp));
+  url.searchParams.set(resume ? 'resume' : 'call', c.id);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  return url;
+}
+
+function attachSocket(c, resume = false) {
+  const ws = new WebSocket(voiceWsUrl(c, resume));
+  ws.binaryType = 'arraybuffer';
+  c.ws = ws;
+  ws.onopen = () => {
+    if (call !== c || c.ws !== ws) return;
+    c.wasOpen = true;
+    c.retries = 0;
+    if (resume && c.muted) send(c, { type: 'mute', muted: true });
+  };
+  ws.onmessage = (m) => {
+    if (call !== c || c.ws !== ws) return;
+    if (typeof m.data === 'string') return message(c, JSON.parse(m.data));
+    c.got++;
+    play(c, m.data);
+  };
+  ws.onclose = (e) => {
+    if (call !== c || c.ws !== ws) return;
+    if (e.code === 1006 && !c.wasOpen) {
+      // A refused upgrade: the login may be gone.
+      fetch('api/voice').then((r) => { if (r.status === 401) toLogin(); }).catch(() => {});
+      return hangUp("Couldn't start the call");
+    }
+    // Keep audio alive across brief signal drops and resume the server call within its grace window.
+    if (c.wasOpen && e.code !== 1000 && c.retries < RECONNECT_MS.length) {
+      const wait = RECONNECT_MS[c.retries++];
+      c.state = 'reconnecting';
+      label(c);
+      clearTimeout(c.retryTimer);
+      c.retryTimer = setTimeout(() => {
+        c.retryTimer = 0;
+        if (call === c) attachSocket(c, true);
+      }, wait);
+      return;
+    }
+    hangUp(c.wasOpen ? '' : "Couldn't start the call");
+  };
+}
 
 for (let i = 0; i < BARS; i++) lvl.append(document.createElement('i'));
 
@@ -80,21 +129,16 @@ async function start() {
       snack('Allow the microphone to talk');
       return;
     }
-    const url = new URL('api/voice/ws', location.href);
-    const sp = speed();
     showSpeed();
-    if (sp) url.searchParams.set('speed', String(sp));
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(url);
-    ws.binaryType = 'arraybuffer';
     const src = ctx.createMediaStreamSource(stream);
     const proc = ctx.createScriptProcessor(1024, 1, 1);
     const out = ctx.createGain();
     out.connect(ctx.destination);
     const c = {
+      id: `${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`,
       // Where the partner's audio goes: a context and the node to connect to (see PATHS).
       sink: player ? { stream: player, path: 'stream' } : { ctx, out, path: 'page' }, got: 0, peak: -Infinity, beeps: 0, fallback: '',
-      ctx, stream, ws, src, proc, out, t0: performance.now(), since: Date.now() / 1000, down: new Down(ctx.sampleRate), barge: new Barge(BARGE, learned()),
+      ctx, stream, ws: null, wasOpen: false, retries: 0, retryTimer: 0, src, proc, out, t0: performance.now(), since: Date.now() / 1000, down: new Down(ctx.sampleRate), barge: new Barge(BARGE, learned()),
       pending: new Float32Array(0), sources: new Set(), until: 0, muted: false, state: 'connecting',
       levels: Array(BARS).fill(0), mic: 0, heard: 0, lock: null, lastSec: -1,
       // What was scheduled to play, as [start, end, dBFS], for the echo check.
@@ -110,6 +154,7 @@ async function start() {
       }, { once: true });
     };
     call = c;
+    attachSocket(c, false);
     if (player) {
       // The self-test: a stream that will not play, or whose playhead stands still, gives way to Web Audio.
       const back = (why) => {
@@ -124,19 +169,6 @@ async function start() {
     // A ScriptProcessor runs only while connected; it writes silence.
     proc.connect(ctx.destination);
     proc.onaudioprocess = (e) => up(c, e.inputBuffer.getChannelData(0));
-    ws.onmessage = (m) => {
-      if (typeof m.data === 'string') return message(c, JSON.parse(m.data));
-      c.got++;
-      play(c, m.data);
-    };
-    ws.onclose = (e) => {
-      if (call !== c) return;
-      if (e.code === 1006 && c.state === 'connecting') {
-        // A refused upgrade: the login may be gone.
-        fetch('api/voice').then((r) => { if (r.status === 401) toLogin(); }).catch(() => {});
-      }
-      hangUp(c.state === 'connecting' ? "Couldn't start the call" : '');
-    };
     navigator.wakeLock?.request('screen').then((l) => {
       if (call === c) c.lock = l;
       else l.release().catch(() => {});
@@ -151,7 +183,7 @@ async function start() {
 }
 
 const upFrame = (c, pcm) => {
-  if (c.ws.readyState === WebSocket.OPEN) c.ws.send(pcm.buffer);
+  if (c.ws?.readyState === WebSocket.OPEN) c.ws.send(pcm.buffer);
 };
 
 // The microphone: 16 kHz frames up the socket, each one also through the barge-in detection.
@@ -187,7 +219,7 @@ function up(c, x) {
 }
 
 function send(c, msg) {
-  if (c.ws.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify(msg));
+  if (c.ws?.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify(msg));
 }
 
 // The partner's audio, played back to back as it comes.
@@ -330,12 +362,14 @@ function hangUp(why) {
   const c = call;
   if (!c) return;
   call = null;
+  clearTimeout(c.retryTimer);
+  c.retryTimer = 0;
   clearTimeout(tickTimer);
   tickTimer = 0;
   stats(c);
   try { localStorage.setItem(ECHO_KEY, String(c.barge.echo)); } catch {}
   send(c, { type: 'end' });
-  c.ws.close();
+  c.ws?.close();
   c.proc.onaudioprocess = null;
   c.proc.disconnect();
   c.src.disconnect();

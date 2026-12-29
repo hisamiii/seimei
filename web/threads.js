@@ -2,7 +2,7 @@
 // The page itself is the agent page's (agents.js, kind 'thread').
 import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, getJSON, snack, ICON } from './util.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
-import { group, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows, refreshRelativeTimes } from './agents.js';
+import { group, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows, refreshRelativeTimes, pageFocused, nextRelativeDelay } from './agents.js';
 
 // Two speech bubbles: a side conversation.
 export const THR = 'M4.5 4.5h9A1.5 1.5 0 0 1 15 6v5.5A1.5 1.5 0 0 1 13.5 13H8.5L5 16v-3h-.5A1.5 1.5 0 0 1 3 11.5V6a1.5 1.5 0 0 1 1.5-1.5zM18 8.5h1.5A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v3l-3.5-3h-4A1.5 1.5 0 0 1 10 15.5V16';
@@ -94,17 +94,23 @@ function renderThreads() {
 
 let threadsTimeTimer = 0;
 function syncThreadsTimer() {
-  const on = !document.hidden && S.tab === 'threads' && !arch.isOpen();
-  if (on && !threadsTimeTimer) {
-    threadsTimeTimer = setInterval(() => {
-      if (document.hidden || S.tab !== 'threads' || arch.isOpen()) return syncThreadsTimer();
-      refreshRelativeTimes(page);
-    }, 30000);
-  } else if (!on && threadsTimeTimer) {
-    clearInterval(threadsTimeTimer);
+  clearTimeout(threadsTimeTimer);
+  threadsTimeTimer = 0;
+  if (!pageFocused() || S.tab !== 'threads' || arch.isOpen()) return;
+  const delay = nextRelativeDelay(page);
+  if (!delay) return;
+  threadsTimeTimer = setTimeout(() => {
     threadsTimeTimer = 0;
-  }
+    if (!pageFocused() || S.tab !== 'threads' || arch.isOpen()) return;
+    refreshRelativeTimes(page);
+    syncThreadsTimer();
+  }, delay);
 }
+window.addEventListener('blur', syncThreadsTimer);
+window.addEventListener('focus', () => {
+  if (S.tab === 'threads' && !arch.isOpen()) refreshRelativeTimes(page);
+  syncThreadsTimer();
+});
 document.addEventListener('visibilitychange', () => {
   syncThreadsTimer();
   if (!document.hidden && S.tab === 'threads' && !arch.isOpen()) refreshRelativeTimes(page);

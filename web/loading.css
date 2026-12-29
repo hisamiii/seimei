@@ -23,6 +23,10 @@ html.loader-ready .loader > i::before {
 }
 .loader.small { width: 32px; height: 32px; }
 .loader.small > i { width: 24px; height: 24px; }
+:is(html.doc-hidden, html.doc-blur) .loader > i,
+:is(html.doc-hidden, html.doc-blur) .loader > i::before {
+  animation-play-state: paused;
+}
 @keyframes loader-turn { to { transform: rotate(720deg); } }
 /* 7 rows (one per shape transition), 20 steps across 21 columns (col 20 repeats the next row's col 0 so row jumps never flash). */
 @keyframes loader-morph {
