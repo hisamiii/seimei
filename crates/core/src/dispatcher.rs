@@ -264,56 +264,12 @@ mod tests {
 
     #[test]
     fn deliver_appends_topic_cues_with_epoch_cooldown() {
-        let dir = std::env::temp_dir().join(format!("seimei-disp-trig-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _events, _d, mut t) = test_fixture("trig");
         std::fs::write(
             dir.join("triggers.toml"),
             "[[trigger]]\nid = \"eval\"\nkeywords = [\"model-ab\"]\ntext = \"use the real eval suite\"\n",
         )
         .unwrap();
-        let events = std::sync::Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = std::sync::Arc::new(std::sync::Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
-        let usage = std::sync::Arc::new(crate::usage::Usage::new(&dir, None));
-        let approvals = std::sync::Arc::new(crate::approvals::Approvals::new(events.clone()));
-        let audit = std::sync::Arc::new(crate::audit::Audit::new(&dir));
-        let plugins = std::sync::Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = crate::workers::Parts {
-            events: events.clone(),
-            board: board.clone(),
-            usage: usage.clone(),
-            approvals: approvals.clone(),
-            audit: audit.clone(),
-            terminal: String::new(),
-            plugins,
-        };
-        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
-        let push = crate::push::Push::new(
-            events.clone(),
-            None,
-            crate::push::Fcm::new(dir.join("fcm.json")),
-            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let tools = std::sync::Arc::new(crate::tools::Tools {
-            line: Default::default(),
-            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
-            watches: std::sync::Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
-            files: pool.files.clone(),
-            uploads: pool.uploads.clone(),
-            artifacts: pool.artifacts.clone(),
-            pool,
-            worker_events: std::sync::Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
-            events: events.clone(),
-            board,
-            usage: usage.clone(),
-            cost: std::sync::Arc::new(crate::cost::Cost::new(&dir)),
-            secrets: std::sync::Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
-            push,
-            ask: false,
-            offer: Default::default(),
-        });
-        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
-        let d = super::Dispatcher::new(cfg, events, &dir, usage, approvals, audit, tools);
-        let mut t = super::Turns::new(d);
         t.set(Some(true), Some(false));
 
         let first = t.deliver("check model-ab results".into(), vec![], Some(super::Source::User(1))).unwrap();
@@ -383,54 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn coordination_tools_do_not_increment_direct_tools_nudge_in_turns() {
-        let dir = std::env::temp_dir().join(format!("seimei-nudge-turn-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = std::sync::Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = std::sync::Arc::new(std::sync::Mutex::new(crate::tasks::Board::open(
-            &dir.join("tasks.json"),
-            Some(events.clone()),
-        )));
-        let usage = std::sync::Arc::new(crate::usage::Usage::new(&dir, Some(events.clone())));
-        let approvals = std::sync::Arc::new(crate::approvals::Approvals::new(events.clone()));
-        let audit = std::sync::Arc::new(crate::audit::Audit::new(&dir));
-        let plugins = std::sync::Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = crate::workers::Parts {
-            events: events.clone(),
-            board: board.clone(),
-            usage: usage.clone(),
-            approvals: approvals.clone(),
-            audit: audit.clone(),
-            terminal: String::new(),
-            plugins,
-        };
-        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
-        let push = crate::push::Push::new(
-            events.clone(),
-            None,
-            crate::push::Fcm::new(dir.join("fcm.json")),
-            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let tools = std::sync::Arc::new(crate::tools::Tools {
-            line: Default::default(),
-            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
-            watches: std::sync::Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
-            files: pool.files.clone(),
-            uploads: pool.uploads.clone(),
-            artifacts: pool.artifacts.clone(),
-            pool,
-            worker_events: std::sync::Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
-            events: events.clone(),
-            board,
-            usage: usage.clone(),
-            cost: std::sync::Arc::new(crate::cost::Cost::new(&dir)),
-            secrets: std::sync::Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
-            push,
-            ask: false,
-            offer: Default::default(),
-        });
-        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
-        let d = super::Dispatcher::new(cfg, events, &dir, usage, approvals, audit, tools);
-        let mut t = super::Turns::new(d);
+        let (dir, _events, _d, mut t) = test_fixture("nudge");
 
         // 10 pure coordination MCP calls must never increment direct_tools or trigger the nudge.
         for (i, name) in [
@@ -654,52 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn interrupt_clears_pending_messages_online_and_offline() {
-        use std::sync::{Arc, Mutex};
-        let dir = std::env::temp_dir().join(format!("seimei-disp-stop-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
-        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
-        let audit = Arc::new(crate::audit::Audit::new(&dir));
-        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = crate::workers::Parts {
-            events: events.clone(),
-            board: board.clone(),
-            usage: usage.clone(),
-            approvals: approvals.clone(),
-            audit: audit.clone(),
-            terminal: String::new(),
-            plugins,
-        };
-        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
-        let push = crate::push::Push::new(
-            events.clone(),
-            None,
-            crate::push::Fcm::new(dir.join("fcm.json")),
-            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let tools = Arc::new(crate::tools::Tools {
-            line: Default::default(),
-            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
-            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
-            files: pool.files.clone(),
-            uploads: pool.uploads.clone(),
-            artifacts: pool.artifacts.clone(),
-            pool,
-            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
-            events: events.clone(),
-            board,
-            usage: usage.clone(),
-            cost: Arc::new(crate::cost::Cost::new(&dir)),
-            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
-            push,
-            ask: false,
-            offer: Default::default(),
-        });
-        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
-        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
-        let mut t = super::Turns::new(d.clone());
+        let (dir, events, _d, mut t) = test_fixture("stop");
 
         // Offline: a queued message sets busy, and Interrupt drops pending and clears busy.
         t.offline(super::Cmd::Deliver {
@@ -738,52 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn compacting_suppresses_assistant_replies_until_turn_end() {
-        use std::sync::{Arc, Mutex};
-        let dir = std::env::temp_dir().join(format!("seimei-disp-cmp-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
-        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
-        let audit = Arc::new(crate::audit::Audit::new(&dir));
-        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = crate::workers::Parts {
-            events: events.clone(),
-            board: board.clone(),
-            usage: usage.clone(),
-            approvals: approvals.clone(),
-            audit: audit.clone(),
-            terminal: "xterm".into(),
-            plugins,
-        };
-        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
-        let push = crate::push::Push::new(
-            events.clone(),
-            None,
-            crate::push::Fcm::new(dir.join("fcm.json")),
-            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let tools = Arc::new(crate::tools::Tools {
-            line: Default::default(),
-            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
-            watches: Arc::new(crate::watches::Watches::new(&dir.join("watches.json"), push.clone(), Box::new(|_| {}))),
-            files: pool.files.clone(),
-            uploads: pool.uploads.clone(),
-            artifacts: pool.artifacts.clone(),
-            pool,
-            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
-            events: events.clone(),
-            board,
-            usage: usage.clone(),
-            cost: Arc::new(crate::cost::Cost::new(&dir)),
-            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
-            push,
-            ask: false,
-            offer: Default::default(),
-        });
-        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
-        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
-        let mut t = super::Turns::new(d);
+        let (dir, events, _d, mut t) = test_fixture("cmp");
         t.compacting = true;
         let _ = t.handle(super::Ev::Text("leaked summary".into())).await;
         let _ = t.handle(super::Ev::Reply("leaked summary".into())).await;
@@ -798,52 +617,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_interrupt_preserves_compacted_and_continuing_holds_busy() {
-        use std::sync::{Arc, Mutex};
-        let dir = std::env::temp_dir().join(format!("seimei-disp-offline-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
-        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
-        let audit = Arc::new(crate::audit::Audit::new(&dir));
-        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = crate::workers::Parts {
-            events: events.clone(),
-            board: board.clone(),
-            usage: usage.clone(),
-            approvals: approvals.clone(),
-            audit: audit.clone(),
-            terminal: String::new(),
-            plugins,
-        };
-        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
-        let push = crate::push::Push::new(
-            events.clone(),
-            None,
-            crate::push::Fcm::new(dir.join("fcm.json")),
-            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let tools = Arc::new(crate::tools::Tools {
-            line: Default::default(),
-            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
-            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
-            files: pool.files.clone(),
-            uploads: pool.uploads.clone(),
-            artifacts: pool.artifacts.clone(),
-            pool,
-            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
-            events: events.clone(),
-            board,
-            usage: usage.clone(),
-            cost: Arc::new(crate::cost::Cost::new(&dir)),
-            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
-            push,
-            ask: false,
-            offer: Default::default(),
-        });
-        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
-        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
-        let mut t = super::Turns::new(d);
+        let (dir, _events, _d, mut t) = test_fixture("offline");
 
         // Offline deliver + Interrupt must NOT consume state/compacted or double-stack on rolled(true).
         std::fs::write(dir.join("compacted"), "").unwrap();
@@ -878,52 +652,7 @@ mod tests {
     #[tokio::test]
     async fn post_hides_converted_photo_gif_chip_and_delivers_model_path() {
         use serde_json::json;
-        use std::sync::{Arc, Mutex};
-        let dir = std::env::temp_dir().join(format!("seimei-disp-gif-{}", crate::util::uuid4()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
-        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
-        let audit = Arc::new(crate::audit::Audit::new(&dir));
-        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = crate::workers::Parts {
-            events: events.clone(),
-            board: board.clone(),
-            usage: usage.clone(),
-            approvals: approvals.clone(),
-            audit: audit.clone(),
-            terminal: String::new(),
-            plugins,
-        };
-        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
-        let push = crate::push::Push::new(
-            events.clone(),
-            None,
-            crate::push::Fcm::new(dir.join("fcm.json")),
-            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let tools = Arc::new(crate::tools::Tools {
-            line: Default::default(),
-            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
-            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
-            files: pool.files.clone(),
-            uploads: pool.uploads.clone(),
-            artifacts: pool.artifacts.clone(),
-            pool,
-            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
-            events: events.clone(),
-            board,
-            usage: usage.clone(),
-            cost: Arc::new(crate::cost::Cost::new(&dir)),
-            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
-            push,
-            ask: false,
-            offer: Default::default(),
-        });
-        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
-        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
+        let (dir, events, d, _t) = test_fixture("gif");
         let mut rx = d.rx.lock().unwrap().take().unwrap();
 
         // Photo-path animated GIF: shown in ev["images"], converted MP4 hidden from ev["files"] but passed to model.
@@ -1016,53 +745,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_and_held_events_are_not_silently_lost_and_interleaved_reply_keeps_its_re() {
         use serde_json::json;
-        use std::sync::{Arc, Mutex};
-        let dir = std::env::temp_dir().join(format!("seimei-disp-order-{}", crate::util::uuid4()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
-        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
-        let audit = Arc::new(crate::audit::Audit::new(&dir));
-        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = crate::workers::Parts {
-            events: events.clone(),
-            board: board.clone(),
-            usage: usage.clone(),
-            approvals: approvals.clone(),
-            audit: audit.clone(),
-            terminal: String::new(),
-            plugins,
-        };
-        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
-        let push = crate::push::Push::new(
-            events.clone(),
-            None,
-            crate::push::Fcm::new(dir.join("fcm.json")),
-            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        let tools = Arc::new(crate::tools::Tools {
-            line: Default::default(),
-            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
-            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
-            files: pool.files.clone(),
-            uploads: pool.uploads.clone(),
-            artifacts: pool.artifacts.clone(),
-            pool,
-            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
-            events: events.clone(),
-            board,
-            usage: usage.clone(),
-            cost: Arc::new(crate::cost::Cost::new(&dir)),
-            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
-            push,
-            ask: false,
-            offer: Default::default(),
-        });
-        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
-        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
-        let mut t = super::Turns::new(d.clone());
+        let (dir, events, _d, mut t) = test_fixture("order");
         t.set(Some(true), Some(false));
 
         // Turn N starts with user(1), calls a tool, user(3) arrives mid-turn, then turn N replies with re: 1.

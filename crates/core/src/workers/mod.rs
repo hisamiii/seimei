@@ -5649,6 +5649,46 @@ pub(crate) fn retitle(path: &std::path::Path, session_id: &str, title: &str) -> 
 mod tests {
     use super::*;
 
+    struct TestPool {
+        dir: PathBuf,
+        pool: Arc<Pool>,
+        events: Arc<EventLog>,
+        plugins: Arc<Plugins>,
+        approvals: Arc<Approvals>,
+    }
+
+    impl TestPool {
+        fn open_in(dir: PathBuf, mode: &str, terminal: &str, http_base: Option<&str>) -> Self {
+            std::fs::create_dir_all(&dir).unwrap();
+            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+            let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), Some(events.clone()))));
+            let usage = Arc::new(Usage::new(&dir, Some(events.clone())));
+            let approvals = Arc::new(Approvals::new(events.clone()));
+            let audit = Arc::new(Audit::new(&dir));
+            let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+            if let Some(base) = http_base {
+                plugins.set_http_base(base.into());
+            }
+            let parts = Parts {
+                events: events.clone(),
+                board,
+                usage,
+                approvals: approvals.clone(),
+                audit,
+                terminal: terminal.into(),
+                plugins: plugins.clone(),
+            };
+            let pool = Pool::new(&dir, mode, "test", parts).unwrap();
+            Self { dir, pool, events, plugins, approvals }
+        }
+    }
+
+    impl Drop for TestPool {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[test]
     fn a_released_session_is_retitled_in_its_transcript() {
         let dir = std::env::temp_dir().join(format!("seimei-retitle-{}", std::process::id()));
@@ -5667,36 +5707,20 @@ mod tests {
     #[test]
     fn side_registers_root_pid_on_spawned() {
         let dir = std::env::temp_dir().join(format!("seimei-acp-spawned-{}", crate::util::uuid4()));
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let rec = json!([{
-            "id": "w1",
-            "name": "acp-worker",
-            "state": "starting",
-            "task": "hello",
-            "cwd": dir.display().to_string(),
-            "session_id": "s1",
-            "started": false,
-            "created": now(),
-            "updated": now()
+            "id": "w1", "name": "acp-worker", "state": "starting", "task": "hello",
+            "cwd": dir.display().to_string(), "session_id": "s1", "started": false,
+            "created": now(), "updated": now()
         }]);
         std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts =
-            Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins: plugins.clone() };
-        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
-        let w = pool.get("w1").unwrap();
-        let _ = plugins.own_server(&w.name(), Some(&w.id));
+        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        let w = tp.pool.get("w1").unwrap();
+        let _ = tp.plugins.own_server(&w.name(), Some(&w.id));
         let pid = std::process::id();
-        assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid));
+        assert!(!tp.plugins.root_holds(&w.name(), Some(&w.id), pid));
         Side { w: w.clone() }.spawned(pid);
-        assert!(plugins.root_holds(&w.name(), Some(&w.id), pid));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(tp.plugins.root_holds(&w.name(), Some(&w.id), pid));
     }
 
     #[test]
@@ -5715,32 +5739,16 @@ mod tests {
 
     #[tokio::test]
     async fn startup_resumes_starting_workers() {
-        let dir = std::env::temp_dir().join(format!("seimei-startup-starting-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("seimei-startup-starting-{}", uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let rec = json!([{
-            "id": "w1",
-            "name": "booter",
-            "state": "starting",
-            "task": "hello",
-            "cwd": dir.display().to_string(),
-            "session_id": "s1",
-            "started": false,
-            "created": now(),
-            "updated": now()
+            "id": "w1", "name": "booter", "state": "starting", "task": "hello",
+            "cwd": dir.display().to_string(), "session_id": "s1", "started": false,
+            "created": now(), "updated": now()
         }]);
         std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
-        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
-        let resumed = pool.startup();
-        assert_eq!(resumed, vec!["booter".to_string()]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        assert_eq!(tp.pool.startup(), vec!["booter".to_string()]);
     }
 
     #[tokio::test]
@@ -5836,34 +5844,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("seimei-worker-token-{}", crate::util::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let rec = json!([{
-            "id": "w1",
-            "name": "stable",
-            "state": "done",
-            "task": "hello",
-            "cwd": dir.display().to_string(),
-            "session_id": "s1",
-            "started": true,
-            "created": now(),
-            "updated": now()
+            "id": "w1", "name": "stable", "state": "done", "task": "hello",
+            "cwd": dir.display().to_string(), "session_id": "s1", "started": true,
+            "created": now(), "updated": now()
         }]);
         std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        plugins.set_http_base("http://127.0.0.1:8417".into());
-        let parts = Parts {
-            events,
-            board,
-            usage,
-            approvals: approvals.clone(),
-            audit,
-            terminal: "/bin/true".into(),
-            plugins: plugins.clone(),
-        };
-        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let tp = TestPool::open_in(dir, "default", "/bin/true", Some("http://127.0.0.1:8417"));
+        let (pool, plugins, approvals) = (&tp.pool, &tp.plugins, &tp.approvals);
         let w = pool.get("w1").unwrap();
 
         let token_of = || {
@@ -5904,8 +5891,6 @@ mod tests {
             .handle_http_mcp("shikigami", &tok2, json!({"jsonrpc":"2.0","id":3,"method":"ping"}), &approvals)
             .await;
         assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -5914,39 +5899,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let recs = json!([
             {
-                "id": "w1",
-                "name": "alpha",
-                "state": "running",
-                "task": "first",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "session_id": "s1",
-                "started": true,
-                "created": now(),
-                "updated": now()
+                "id": "w1", "name": "alpha", "state": "running", "task": "first",
+                "cwd": dir.display().to_string(), "model": "sonnet", "session_id": "s1",
+                "started": true, "created": now(), "updated": now()
             },
             {
-                "id": "w2",
-                "name": "beta",
-                "state": "running",
-                "task": "second",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "session_id": "s2",
-                "started": true,
-                "created": now(),
-                "updated": now()
+                "id": "w2", "name": "beta", "state": "running", "task": "second",
+                "cwd": dir.display().to_string(), "model": "sonnet", "session_id": "s2",
+                "started": true, "created": now(), "updated": now()
             }
         ]);
         std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: "xterm".into(), plugins };
-        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        let (dir, pool, events) = (&tp.dir, &tp.pool, tp.events.clone());
         let push = crate::push::Push::new(
             events,
             None,
@@ -6089,55 +6054,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let recs = json!([
             {
-                "id": "w1",
-                "name": "agy-gate",
-                "state": "done",
-                "task": "audit",
-                "cwd": dir.display().to_string(),
-                "model": "gemini-4-neon-high",
-                "harness": "acp:agy",
-                "role": "gate",
-                "session_id": "s1",
-                "created": now(),
-                "updated": now()
+                "id": "w1", "name": "agy-gate", "state": "done", "task": "audit",
+                "cwd": dir.display().to_string(), "model": "gemini-4-neon-high",
+                "harness": "acp:agy", "role": "gate", "session_id": "s1",
+                "created": now(), "updated": now()
             },
             {
-                "id": "w2",
-                "name": "def-worker",
-                "state": "done",
-                "task": "build",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "session_id": "s2",
-                "created": now(),
-                "updated": now()
+                "id": "w2", "name": "def-worker", "state": "done", "task": "build",
+                "cwd": dir.display().to_string(), "model": "sonnet", "session_id": "s2",
+                "created": now(), "updated": now()
             }
         ]);
+        let threads = json!([{
+            "id": "t1", "name": "side-thread", "state": "idle", "task": "tangent",
+            "cwd": dir.display().to_string(), "model": "gemini-4-neon-medium",
+            "harness": "acp:agy", "session_id": "s3", "thread": {"parent": "seimei"},
+            "created": now(), "updated": now()
+        }]);
         std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let threads = json!([
-            {
-                "id": "t1",
-                "name": "side-thread",
-                "state": "idle",
-                "task": "tangent",
-                "cwd": dir.display().to_string(),
-                "model": "gemini-4-neon-medium",
-                "harness": "acp:agy",
-                "session_id": "s3",
-                "thread": {"parent": "seimei"},
-                "created": now(),
-                "updated": now()
-            }
-        ]);
         std::fs::write(dir.join("threads.json"), threads.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
-        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        let pool = &tp.pool;
         let _ = pool.agents.set(BTreeMap::from([(
             "agy".into(),
             Agent { command: "/usr/local/bin/agy".into(), protocol: "acp".into(), ..Agent::default() },
@@ -6157,8 +6094,6 @@ mod tests {
         let t1 = pool.thread("t1").unwrap();
         let st1 = t1.spec().unwrap();
         assert!(!st1.env.iter().any(|(k, _)| k == "SEIMEI_WORKER"), "{:?}", st1.env);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -6167,54 +6102,25 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let recs = json!([
             {
-                "id": "w1",
-                "name": "busy",
-                "state": "running",
-                "task": "work",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "context_cap": "256k",
-                "session_id": "s1",
-                "created": now(),
-                "updated": now()
+                "id": "w1", "name": "busy", "state": "running", "task": "work",
+                "cwd": dir.display().to_string(), "model": "sonnet", "context_cap": "256k",
+                "session_id": "s1", "created": now(), "updated": now()
             },
             {
-                "id": "w2",
-                "name": "done-one",
-                "state": "done",
-                "task": "work",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "context_cap": "256k",
-                "session_id": "s2",
-                "created": now(),
-                "updated": now()
+                "id": "w2", "name": "done-one", "state": "done", "task": "work",
+                "cwd": dir.display().to_string(), "model": "sonnet", "context_cap": "256k",
+                "session_id": "s2", "created": now(), "updated": now()
             }
         ]);
+        let threads = json!([{
+            "id": "t1", "name": "side", "state": "idle", "task": "q",
+            "cwd": dir.display().to_string(), "model": "sonnet", "session_id": "s3",
+            "thread": {"parent": "seimei"}, "created": now(), "updated": now()
+        }]);
         std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let threads = json!([
-            {
-                "id": "t1",
-                "name": "side",
-                "state": "idle",
-                "task": "q",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "session_id": "s3",
-                "thread": {"parent": "seimei"},
-                "created": now(),
-                "updated": now()
-            }
-        ]);
         std::fs::write(dir.join("threads.json"), threads.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
-        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        let pool = &tp.pool;
 
         let t1 = pool.thread("t1").unwrap();
         let err = pool.rotate(&t1, "next".into(), None, 5, false).await.err().unwrap();
@@ -6234,8 +6140,6 @@ mod tests {
         assert!(pool.warm_idle.lock().unwrap().order.iter().any(|x| x == "w2"));
         pool.set_archived(&w2, true).unwrap();
         assert!(!pool.warm_idle.lock().unwrap().order.iter().any(|x| x == "w2"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -6288,23 +6192,8 @@ mod tests {
             }
         ]);
         std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        plugins.set_http_base("http://127.0.0.1:8417".into());
-        let parts = Parts {
-            events: events.clone(),
-            board,
-            usage,
-            approvals: approvals.clone(),
-            audit,
-            terminal: "xterm".into(),
-            plugins: plugins.clone(),
-        };
-        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let tp = TestPool::open_in(dir, "default", "xterm", Some("http://127.0.0.1:8417"));
+        let (dir, pool, events, plugins, approvals) = (&tp.dir, &tp.pool, &tp.events, &tp.plugins, &tp.approvals);
         let wa = pool.get("wa").unwrap();
         let wb = pool.get("wb").unwrap();
         let wc = pool.get("wc").unwrap();
@@ -6433,24 +6322,8 @@ mod tests {
                 model: "sonnet".into(),
                 effort: Some("low".into()),
                 context: "256k".into(),
-                subagents: String::new(),
-                project: None,
-                link: None,
-                tools: vec![],
-                mode: None,
-                harness: None,
-                account: None,
-                worktree: None,
-                base_ref: None,
-                quiet: false,
                 ephemeral: true,
-                timeout_mins: None,
-                handoff_from: None,
-                role: None,
                 can_message: vec!["wb".into()],
-                max_peer_turns: None,
-                channels: vec![],
-                max_channel_messages: None,
                 ..Default::default()
             })
             .await
@@ -6590,23 +6463,8 @@ mod tests {
             }
         ]);
         std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        plugins.set_http_base("http://127.0.0.1:8417".into());
-        let parts = Parts {
-            events: events.clone(),
-            board,
-            usage,
-            approvals: approvals.clone(),
-            audit,
-            terminal: "xterm".into(),
-            plugins: plugins.clone(),
-        };
-        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let tp = TestPool::open_in(dir, "default", "xterm", Some("http://127.0.0.1:8417"));
+        let (_dir, pool, _events, plugins, approvals) = (&tp.dir, &tp.pool, &tp.events, &tp.plugins, &tp.approvals);
         let wa = pool.get("wa").unwrap();
         let wb = pool.get("wb").unwrap();
         let wc = pool.get("wc").unwrap();
@@ -6720,30 +6578,17 @@ mod tests {
         let names_c3 = tools_for("scout", "wc").await;
         assert!(!names_c3.iter().any(|n| n == "broadcast_channel"), "{names_c3:?}");
         assert!(!names_c3.iter().any(|n| n == "message_peer"), "{names_c3:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn summon_preserves_explicit_account_and_rotate_carries_it() {
-        let dir = std::env::temp_dir().join(format!("seimei-acct-summon-{}", uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = Parts {
-            events,
-            board,
-            usage,
-            approvals,
-            audit,
-            terminal: "xterm".into(),
-            plugins,
-        };
-        let pool = Pool::new(&dir, "bypassPermissions", "test", parts).unwrap();
+        let tp = TestPool::open_in(
+            std::env::temp_dir().join(format!("seimei-acct-summon-{}", uuid4())),
+            "bypassPermissions",
+            "xterm",
+            None,
+        );
+        let (dir, pool) = (&tp.dir, &tp.pool);
         let args_log = dir.join("helper-args.log");
         let helper = dir.join("account-helper.sh");
         std::fs::write(
@@ -6796,26 +6641,10 @@ mod tests {
                 task: "test explicit account".into(),
                 cwd: dir.display().to_string(),
                 model: "m1".into(),
-                effort: None,
                 context: "256k".into(),
-                subagents: String::new(),
-                project: None,
                 link: Some(task_id),
-                tools: vec![],
-                mode: None,
                 harness: Some("acp:mock".into()),
                 account: Some(" acct3 ".into()),
-                worktree: None,
-                base_ref: None,
-                quiet: false,
-                ephemeral: false,
-                timeout_mins: None,
-                handoff_from: None,
-                role: None,
-                can_message: vec![],
-                max_peer_turns: None,
-                channels: vec![],
-                max_channel_messages: None,
                 ..Default::default()
             })
             .await
@@ -6838,26 +6667,10 @@ mod tests {
                 task: "test blank account".into(),
                 cwd: dir.display().to_string(),
                 model: "m1".into(),
-                effort: None,
                 context: "256k".into(),
-                subagents: String::new(),
-                project: None,
-                link: None,
-                tools: vec![],
-                mode: None,
                 harness: Some("acp:mock".into()),
                 account: Some("  ".into()),
-                worktree: None,
-                base_ref: None,
-                quiet: false,
                 ephemeral: true,
-                timeout_mins: None,
-                handoff_from: None,
-                role: None,
-                can_message: vec![],
-                max_peer_turns: None,
-                channels: vec![],
-                max_channel_messages: None,
                 ..Default::default()
             })
             .await
@@ -6926,26 +6739,10 @@ mod tests {
             task: "do work".into(),
             cwd: repo.display().to_string(),
             model: "m1".into(),
-            effort: None,
             context: "256k".into(),
-            subagents: String::new(),
-            project: None,
-            link: None,
-            tools: vec![],
-            mode: None,
             harness: Some("acp:broken".into()),
-            account: None,
             worktree: Some("feat-retry".into()),
-            base_ref: None,
-            quiet: false,
             ephemeral: true,
-            timeout_mins: None,
-            handoff_from: None,
-            role: None,
-            can_message: vec![],
-            max_peer_turns: None,
-            channels: vec![],
-            max_channel_messages: None,
             ..Default::default()
         };
 
@@ -6990,24 +6787,8 @@ mod tests {
                 model: "opus".into(),
                 effort: Some("low".into()),
                 context: "256k".into(),
-                subagents: String::new(),
-                project: None,
-                link: None,
-                tools: vec![],
-                mode: None,
-                harness: None,
-                account: None,
-                worktree: None,
                 base_ref: Some("origin/main".into()),
-                quiet: false,
                 ephemeral: true,
-                timeout_mins: None,
-                handoff_from: None,
-                role: None,
-                can_message: vec![],
-                max_peer_turns: None,
-                channels: vec![],
-                max_channel_messages: None,
                 ..Default::default()
             })
             .await
