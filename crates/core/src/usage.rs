@@ -3185,6 +3185,7 @@ mod tests {
         assert_eq!(cfg2.commands[0].key, "billing");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn usage_command_hook_multi_window_accounts_ttl_and_failure_isolation() {
         use std::os::unix::fs::PermissionsExt;

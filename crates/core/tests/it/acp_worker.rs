@@ -601,6 +601,7 @@ fn summon_options() {
 }
 
 /// Named locks serialize access FIFO, run `[locks.<name>] check_command`, and fail closed on check failure.
+#[cfg(unix)]
 #[tokio::test]
 async fn named_lock_queues_fifo_runs_check_command_and_fails_closed() {
     use std::os::unix::fs::PermissionsExt;

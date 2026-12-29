@@ -895,20 +895,31 @@ mod restart_tests {
 
     #[test]
     fn restart_argv_prepends_detach_prefix_before_shell_command() {
-        let detach = vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--".into()];
-        let argv = build_restart_argv("systemctl --user restart seimei", &detach);
-        assert_eq!(
-            argv,
-            vec!["systemd-run", "--user", "--scope", "--", "sh", "-c", "systemctl --user restart seimei"]
-        );
-        let bare = build_restart_argv("rc-service seimei restart", &[]);
-        assert_eq!(bare, vec!["sh", "-c", "rc-service seimei restart"]);
+        #[cfg(not(windows))]
+        {
+            let detach = vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--".into()];
+            let argv = build_restart_argv("systemctl --user restart seimei", &detach);
+            assert_eq!(
+                argv,
+                vec!["systemd-run", "--user", "--scope", "--", "sh", "-c", "systemctl --user restart seimei"]
+            );
+            let bare = build_restart_argv("rc-service seimei restart", &[]);
+            assert_eq!(bare, vec!["sh", "-c", "rc-service seimei restart"]);
+        }
+        #[cfg(windows)]
+        {
+            let bare = build_restart_argv("sc stop seimei && sc start seimei", &[]);
+            assert_eq!(bare, vec!["cmd", "/C", "sc stop seimei && sc start seimei"]);
+        }
     }
 }
 
 /// Builds the argv to invoke a configured restart command detached outside seimei's cgroup.
 fn build_restart_argv(cmd: &str, detach: &[String]) -> Vec<String> {
     let mut argv = detach.to_vec();
+    #[cfg(windows)]
+    argv.extend(["cmd".into(), "/C".into(), cmd.to_string()]);
+    #[cfg(not(windows))]
     argv.extend(["sh".into(), "-c".into(), cmd.to_string()]);
     argv
 }
@@ -935,6 +946,7 @@ async fn deferred_restart(app: Arc<seimei_server::App>, restart_cmd: Option<Stri
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
+            seimei_core::sys::detach_command(&mut proc);
             match proc.spawn() {
                 Ok(_) => return,
                 Err(e) => eprintln!("seimei: restart_command failed ({e}); falling back to supervisor exit"),
