@@ -1,863 +1,513 @@
 package com.hisamiowo.seimei
-
-import androidx.compose.animation.core.*
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.*
+import androidx.activity.*
+import androidx.activity.compose.*
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.*
+import androidx.compose.foundation.text.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.*
-import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.*
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.*
+import androidx.compose.ui.text.font.*
+import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.*
-import java.time.LocalDate
-import kotlin.math.abs
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.*
+import com.hisamiowo.seimei.shared.R
 import kotlinx.coroutines.*
-import org.json.JSONObject
-
-private const val RECENT_THREADS = 3
-private const val RECENT_AGENTS = 4
-
-fun drawerNewsCount(vm: Seimei): Int {
-    val agents =
-        (vm.workers.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) }).filter {
-            !it.archived
-        }
-    return agents.count { it.state == "ask" || it.bad } +
-        vm.items.count { it is Item.Approval && it.outcome == null }
+import org.json.*
+import androidx.compose.runtime.LaunchedEffect as q
+import androidx.compose.ui.Modifier as u
+import androidx.compose.foundation.layout.Arrangement as y
+import androidx.compose.ui.Alignment as z
+import androidx.compose.foundation.rememberScrollState as A
+import androidx.compose.foundation.text.KeyboardOptions as D
+import androidx.compose.runtime.remember as E
+import androidx.compose.ui.unit.TextUnit as F
+val SeimeiType=Typography()
+val SeimeiShapes=Shapes()
+@Cp fun isDark(mode:S)=if(mode=="dark")true else if(mode=="light")false else isSystemInDarkTheme()
+@Cp fun SeimeiTheme(a1:S,a2:S,a4:S?,a5:J?=null,a6:S="mocha",a7: Kf){ val G=LocalContext.current
+val H=isDark(a2)
+val t=E(a1,H,a4,a5,a6){themeTokens(G,a1,H,a4,a5,a6)}
+val s=E(t,H){schemeOf(t,H)}
+CompositionLocalProvider(LocalTokens provides t,LocalExtra provides Extra(t.ok,t.warn,t.text2,t.text3)){
+MaterialTheme(s,SeimeiShapes,SeimeiType,a7)}}
+class MainActivity:ComponentActivity(){ val iK:iO by viewModels()
+override fun onCreate(a8:Bundle?){ super.onCreate(a8)
+enableEdgeToEdge()
+lifecycle.addObserver(object :DefaultLifecycleObserver{ override fun onStart(owner:LifecycleOwner)=iK.onStart()
+override fun onStop(owner:LifecycleOwner)=iK.onStop()})
+openTab(intent)
+if(a8==null)takeShare(intent)
+setContent{ SeimeiTheme(iK.theme,iK.themeMode,iK.accent,iK.customTheme,iK.flavor){ val G=isDark(iK.themeMode)
+q(G){ val H=android.graphics.Color.TRANSPARENT
+val N=if(G)SystemBarStyle.dark(H)else SystemBarStyle.light(H,H)
+enableEdgeToEdge(N,N)}
+Surface(Fs,color=SC){ when(iK.phase){ Phase.Pair->if(iK.iR==null)ServerScreen(iK)else PairScreen(iK,this)
+Phase.Locked->LockScreen(iK,this)
+Phase.Ready->AppScreen(iK)}}}}}
+override fun onNewIntent(a9:I){ super.onNewIntent(a9)
+openTab(a9)
+takeShare(a9)}
+fun takeShare(G:I?){ G?:return
+if(G.action!=I.ACTION_SEND&&G.action!=I.ACTION_SEND_MULTIPLE)return
+val H=if(G.action==I.ACTION_SEND)
+listOfNotNull(IntentCompat.getParcelableExtra(G,I.EXTRA_STREAM,U::class.java))
+else IntentCompat.getParcelableArrayListExtra(G,I.EXTRA_STREAM,U::class.java).orEmpty()
+val N=G.getCharSequenceExtra(I.EXTRA_TEXT)?.toString().orEmpty()
+val O=G.getStringExtra(I.EXTRA_SUBJECT).orEmpty()
+val Q=if(O.isNotBlank()&&!N.contains(O))"$O\n$N".hC()else N
+G.action=null
+if(Q.isNotBlank()||H.nn())iK.hM(Shared(Q,H))}
+fun openTab(G:I?){ G?:return
+G.getStringExtra("tab")?.hA{it in TABS}?.fB{iK.show(it)}
+G.getStringExtra("thread")?.hA{it.nn()}?.fB{iK.aS(it)}
+G.removeExtra("thread")
+G.getStringExtra("event")?.toLongOrNull()?.fB{ if(iK.dD=="tasks")iK.show("chat")
+iK.focus=it}
+G.removeExtra("tab")
+G.removeExtra("event")}}
+@Cp fun Glyph(ac:Dp){ Box(M.size(ac),AC){
+Icon(painterResource(R.drawable.ic_seimei_monochrome),null,M.requiredSize(ac*1.8f),tint=OPC)}}
+@Cp fun Mark(af:Int=72){ Box(M.size(af.dp),AC){Glyph((af*0.6f).dp)}}
+@Cp fun da(G:S,H:S,N: @Cp ColumnScope.()->Unit){
+Col(Fs.safeDrawingPadding().imePadding().verticalScroll(A()),h=CH){ Mark()
+Tx(G)
+Tx(H)
+N()}}
+@Cp fun ServerScreen(iK:iO){ var G by ms(iK.iT.rp("https://"))
+da("Server address","Find this in web settings under Phone app."){ OutlinedTextField(G,{ G=it.hC()
+iK.iS=null},label={Tx("Address")},singleLine=true,isError=iK.iS!=null,
+supportingText=iK.iS?.fB{{Tx(it)}},
+keyboardOptions=D(keyboardType=KeyboardType.Uri,autoCorrectEnabled=false,
+imeAction=ImeAction.Go),keyboardActions=KeyboardActions(onGo={iK.cS(G)}), modifier=Fw)
+Button({iK.cS(G)},Fw.ht(56),enabled=!iK.iP&&G.isNotBlank()){
+BusyLabel("Continue",iK.iP,fontSize=16.sp)}}}
+@Cp
+fun dd(G:S,H:Sf,N:S,O:VisualTransformation=VisualTransformation.None,
+Q:TextStyle?=null,keyboardOptions:D=D.Default){
+OutlinedTextField(G,H,label={Tx(N)},singleLine=true,visualTransformation=O,
+textStyle=Q?:LocalTextStyle.current,keyboardOptions=keyboardOptions,modifier=Fw)}
+@Cp fun PairScreen(iK:iO,aw:Activity){ var G by ms("")
+var H by ms("")
+var N by ms(false)
+var O by ms(Build.MODEL?:"phone")
+val Q=if(N)"Your password is never saved on this device." else "In web settings: Phone app, then Pair a device."
+da("Pair this device",Q){ Rw(M,v=CV){
+T1(iK.iR.orEmpty().substringAfter("://"),m=M.weight(1f,false))
+TextButton({iK.eC()},enabled=!iK.iP){Tx("Change")}}
+if(N)dd(H,{H=it},"Password",PasswordVisualTransformation(),
+keyboardOptions=D(keyboardType=KeyboardType.Password,autoCorrectEnabled=false))
+else dd(G,{v->G=v.bI{it.isLetterOrDigit()}.take(8)},"Code",
+keyboardOptions=D(capitalization=KeyboardCapitalization.Characters,autoCorrectEnabled=false))
+FormField("Device name",O,{O=it.take(60)})
+iK.iQ?.fB{Tx(it)}
+Button(onClick={ if(N)iK.pair(aw,O,password=H)else iK.pair(aw,O,code=G)
+},enabled=!iK.iP&&(if(N)H.nn()else G.length==8),
+modifier=Fw.ht(56)){BusyLabel("Pair",iK.iP,fontSize=16.sp)}
+TextButton({ N=!N
+H=""
+iK.iQ=null}){Tx(if(N)"Use code" else "Use password")}}}
+@Cp fun LockScreen(iK:iO,ax:Activity){ val G=E{iK.prefs.keyGuard}
+q(Unit){if(G!=KeyGuard.Open||!iK.iU)iK.unlock(ax)}
+var H by ms("")
+val N={iK.dG(H)}
+Col(Fs.safeDrawingPadding().imePadding().verticalScroll(A()),S14B,CH){ Tx(iK.brand)
+Button({iK.unlock(ax)},Fw.ht(56),enabled=!iK.iP){ Tx(G.button)}
+Tx("or")
+OutlinedTextField(H,{ H=it
+iK.iQ=null},Fw,placeholder={Tx("Password")},singleLine=true,
+visualTransformation=PasswordVisualTransformation(),
+keyboardOptions=D(keyboardType=KeyboardType.Password,autoCorrectEnabled=false,
+imeAction=ImeAction.Go),keyboardActions=KeyboardActions(onGo={N()}))
+FilledTonalButton(N,Fw.ht(56),enabled=!iK.iP){Tx("Log in")}
+iK.iQ?.fB{Tx(it)}}}
+data class Status(val s:S,val text:S)
+fun status(iK:iO):Status=when{ !iK.online&&iK.awaySince!=null->Status("away","")
+!iK.online->Status("connecting","Connecting…")
+!iK.connected->Status("starting","Session starting…")
+iK.waiting>0->Status("waiting","")
+iK.busy->Status("working","Working") else ->Status("idle","")}
+val TABS=fM("chat","trajectory","tasks","search","threads","agents","watches","files","usage","settings")
+val TITLES=mapOf("chat" to "seimei","trajectory" to "Trajectory","tasks" to "Tasks","search" to "Search",
+"threads" to "Side threads","agents" to "Agents","watches" to "Watches","files" to "Files","usage" to "Usage",
+"settings" to "Settings")
+@OptIn(ExperimentalLayoutApi::class)
+@Cp fun AppScreen(iK:iO){ val G=rememberDrawerState(DrawerValue.Closed)
+val H=iI()
+val N=LocalActivity.current
+val O=WindowInsets.isImeVisible
+BackHandler(iK.page==null&&!G.isOpen){ when{ iK.dD!="chat"->iK.show("chat") else ->N?.moveTaskToBack(true)}}
+BackHandler(G.isOpen){H.launch{G.close()}}
+val Q=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){}
+val V=LocalContext.current
+q(Unit){ if(aC.available&&!iK.prefs.bD&&
+V.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED){
+iK.prefs.bD=true
+Q.launch(Manifest.permission.POST_NOTIFICATIONS)}}
+val W=E{SnackbarHostState()}
+val X=iI()
+q(CallService.told){ CallService.told?.fB{iK.tell(it,null)}
+CallService.told=null}
+q(iK.snack){ val t=iK.snack?:return@q
+val Y=iK.eF
+val Z=iK.aW
+iK.snack=null
+iK.eF=null
+iK.aW="Undo"
+X.launch{ W.currentSnackbarData?.dismiss()
+val aa=W.showSnackbar(t,actionLabel=if(Y!=null)Z else null,
+duration=if(Y!=null)SnackbarDuration.Indefinite else SnackbarDuration.Short)
+if(aa==SnackbarResult.ActionPerformed)Y?.invoke()}}
+val Y:(Fn)->Unit={Y->H.launch{G.close()}
+if(iK.page!=null)iK.closePage()
+Y()}
+q(G.isOpen){if(G.isOpen)iK.loadWatches()}
+val Z=LocalUriHandler.current
+val ab=E(Z,iK){ object :UriHandler{ override fun openUri(ay:S){
+if(ay.hQ("file://"))iK.bH(ay)else Z.openUri(ay)}}}
+CompositionLocalProvider(bR provides iK,LocalUriHandler provides ab){
+ModalNavigationDrawer(drawerState=G,gesturesEnabled=iK.page==null, drawerContent={DrawerSheet(iK,Y)}){ Box(Fs){
+Col(Fs.imePadding()){ Header(iK){if(iK.page==null)H.launch{G.open ()}}
+CompositionLocalProvider(LocalTabVisible provides(iK.page==null)){ Box(M.weight(1f).background(SCL)){ when(iK.dD){
+"chat"->fH(iK,"c")
+"trajectory"->fH(iK,"t")
+"tasks"->gC(iK)
+"search"->fP(iK)
+"threads"->eZ(iK)
+"agents"->fR(iK)
+"watches"->WatchesTab(iK)
+"files"->FilesTab(iK)
+"usage"->gB(iK)
+"settings"->SettingsTab(iK)}}}
+val ag=CallService.call
+val ai=iK.dD=="chat"||ag!=null
+Col(M.onSizeChanged{iK.gP=it.height}.background(SCL)){ if(ag!=null)gM(iK)else if(ai)gD(iK)
+if(!O)Spacer(M.navigationBarsPadding())}}
+iK.page?.fB{fS(iK,it)}
+Tx(iK.said,m=M.sz(1).alpha(0f).semantics{liveRegion=LiveRegionMode.Polite})
+val aj=with(LocalDensity.current){(if(iK.page!=null)iK.dR else iK.gP).toDp()}
+SnackbarHost(W,M.align(ABE).then(if(iK.page!=null&&!O)M.navigationBarsPadding()else M)
+.imePadding().padding(PaddingValues(bottom=aj+12.dp)))}}}
+if(iK.jC)fD(iK){iK.jC=false}
+iK.jH?.fB{dC(iK,it){iK.jH=null}}
+iK.jI?.fB{dM(iK,it){iK.jI=null}}
+iK.jJ?.fB{dN(iK,it){iK.jJ=null}}}
+fun harnessLabel(az:S):S?{ val G=az.hC().rp("acp:")
+return if(G.nn())"on $G" else null}
+@Cp fun Header(iK:iO,b0:Fn){ val G=status(iK)
+val (H,N)=if(iK.dD=="chat")G.s to G.text
+else if(!iK.online&&iK.awaySince!=null)"away" to "Offline since ${clock(iK.awaySince!! / 1000.0)}" else "idle" to ""
+val O=N.nn()&&!(iK.dD=="chat"&&(H=="idle"||H=="working"))
+Rw(M.background(C.surface).statusBarsPadding().fw().minH(64),v=CV){ val Q=dh(iK)
+val V=eQ(iK).second>0
+val W=iK.iZ!=null
+val X=when{ Q>0->"Open menu, $Q waiting"
+W->"Open menu, update available" else ->"Open menu"}
+IconButton(b0,Z48){ Rw(M,v=CV){ Icon(IC.menu,X,tint=if(W)PRI else LocalContentColor.current)
+if(Q>0)Tx(if(Q>99)"99+" else "$Q")}}
+Col(M.weight(1f)){ T1(if(iK.dD=="chat")iK.brand else TITLES[iK.dD]!!)
+if(O)Tx(N,max=1,ov=EL)}
+if(iK.dD=="chat"&&iK.voiceOn&&CallService.call==null)cP(iK)
+if(iK.dD=="chat"||iK.dD=="threads")IconButton({iK.bV()},Z48){
+Icon(IC.compose,"New side thread",M.sz(22))}}}
+@Cp fun de(s:S):Color=when(s){ "away"->ERR
+"waiting"->PW
+"working","starting","connecting"->PRI else ->POK}
+val df=3
+val dg=4
+fun dh(ak:iO):Int{
+val G=(ak.workers.map(::fromWorker)+ak.sessions.map{fromSession(it,ak.seen)}).bI{!it.archived}
+return G.count{it.state=="ask"||it.bad}+ak.items.count{it is Item.Approval&&it.outcome==null}}
+@Cp
+fun di(G:S,H:B=false,N:Fn){ LR(bg=if(H)PC else SC,oc=N,h=56.dp){ T1(G)}}
+@Cp fun dj(G:S,H:B,N:Fn){ LR(m=M.semantics{heading()},bg=if(H)PC else SC,oc=N,h=48.dp){Tx(G)}}
+@Cp fun DrawerSheet(iK:iO,b6:(Fn)->Unit){ val G=if(iK.page==null)iK.dD else ""
+ModalDrawerSheet(drawerContainerColor=SCL){ Col(M.weight(1f).verticalScroll(A())){
+di(iK.brand,G=="chat"){b6{iK.show("chat")}}
+for((H,N)in fM("Trajectory" to "trajectory","Tasks" to "tasks","Search" to "search")){
+di(H,G==N){b6{iK.show(N)}}}
+dj("Side threads",G=="threads"){b6{iK.show("threads")}}
+for(t in iK.threads.take(df)){ val H=t.s("id")
+di(t.s("name"),iK.page?.kind=="thread"&&iK.page?.id==H){b6{iK.aS(H)}}}
+if(iK.threadsArchived>0)di("Archived"){ b6{ iK.show("threads")
+iK.aE=true
+iK.loadThreads()}}
+dj("Agents",G=="agents"){b6{iK.show("agents")}}
+val H=(iK.workers.bI{it.s("state")!="released"}.map(::fromWorker)+
+iK.sessions.map{fromSession(it,iK.seen)}).bI{!it.archived}
+val N=H.bI{!it.untitled}
+val O=mapOf("ask" to 0,"work" to 1)
+for(a in (if(N.nn())N else H).sortedWith(compareBy<Agent>{O[it.state]?:2}.thenByDescending{it.since}).take(dg)){
+di(a.name,iK.page?.kind==a.kind&&iK.page?.id==a.id){b6{iK.open (a)}}}
+di("Watches",G=="watches"){b6{iK.show("watches")}}
+di("Files",G=="files"){b6{iK.show("files")}}}
+Col(M.navigationBarsPadding()){ di("Usage",G=="usage"){b6{iK.show("usage")}}
+di("Settings",G=="settings"){b6{iK.show("settings")}}}}}
+@Cp fun WatchesTab(iK:iO){ var G by ms<J?>(null)
+val H=A()
+q(H){snapshotFlow{H.value>0}.collect{iK.lifted=it}}
+if(iK.watches.bB())return EmptyState(IC.watch.getValue("time"),"No watches",
+"Timers and active triggers appear here.")
+Col(Fs.verticalScroll(H)){ for((g,N)in WATCH_GROUPS){ val O=iK.watches.bI{it.s("group")==g}
+if(O.bB())continue
+GroupTitle(N,P3)
+for((i,w)in O.withIndex())dk(w,i,O.size){G=w}}}
+G?.fB{w->SheetScaffold({G=null},w.s("title")){ LR(bg=CT,oc={ G=null
+iK.eL(w.s("id"))}){ Tx("Remove")
+Tx("${iK.brand} will be notified.")}}}}
+@Cp fun dk(w:J,i:Int,n:Int,G:Fn){ val g=w.s("group")
+val H=w.d("at").fB{if(it.isNaN())0.0 else it}
+LR(segment(i,n),M,oc=G){ Rw(M,v=CV){ T1(w.s("title"),m=M.weight(1f))
+val N=if(g=="time")due(H)else if(H>0&&g!="ping")short(H)else ""
+if(N.nn())Tx(N)}
+val N=if(g=="time")fM(w.s("sub"),if(H>0){ val N=H-now()/1000.0
+if(N<=0)"due" else "in "+when{ N<3600->"${maxOf(1, Math.round(N / 60))}m"
+N<86400->"${Math.round(N / 3600)}h" else ->"${Math.round(N / 86400)}d"}
+}else "",w.s("every").fB{if(it.bB())"" else "every $it"}).bI{it.nn()}.hT(", ") else w.s("sub")
+if(N.nn())T1(N)}}
+sealed interface dl{ val key:S
+data class Day(val label:S,override val key:S):dl
+data class Pics(val j:Lst<S>,override val key:S):dl
+data class Doc(val item:J,override val key:S):dl}
+@Cp fun FilesTab(iK:iO){ var G by ms<S?>(null)
+val H=hZ()
+val N=iK.gallery
+if(N==null){ Box(Fs,AC){Loader(40.dp)}
+return}
+if(N.bB())return EmptyState(IC.files,"No files yet","Images and files shared in chat appear here.")
+val O=E(N){ iJ{ for((O,Q)in N.groupBy{dayOf(it.d("t"))}){
+add(dl.Day(dayLabel(Q.first().d("t")),"day:$O"))
+val (V,W)=Q.partition{it.s("type")=="image"}
+V.chunked(3).forEachIndexed{X,Y->add(dl.Pics(Y.map{it.s("file")},"pics:$O:$X"))}
+W.forEachIndexed{X,f->add(dl.Doc(f,"doc:$O:$X:${f.s("file")}:${f.d("t")}"))}}}}
+LazyColumn(Fs,state=H,contentPadding=pv(16,0,16,24),verticalArrangement=S8){ items(O,key={it.key}){Q->
+when(Q){ is dl.Day->Tx(Q.label,M)
+is dl.Pics->Rw(M,S4){ for(an in Q.j)Box(M.weight(1f).aspectRatio(1f).clickable{G=an}){
+dY(iK,an,Fs,crop=true)}
+repeat(3-Q.j.size){Spacer(M.weight(1f))}}
+is dl.Doc->{ val f=Q.item
+Column{ cY(iK,FileRef(f.s("file"),f.s("name"),f.l("bytes"),f.s("kind")),Fw, expired=expired(f.d("t")))
+val V=f.s("from")
+if(V.nn())Tx(V)}}}}}
+G?.fB{gS(iK,it){G=null}}}
+data class dm(val label:S,val badge:S?=null,val run:Fn)
+@Cp fun SettingsTab(iK:iO){ val G=A()
+q(G){snapshotFlow{G.value>0}.collect{iK.lifted=it}}
+var H by ms<S?>(null)
+when(H){ "theme"->fA(iK){H=null}
+"audit"->dO(iK){H=null}
+"notif"->cD(iK){H=null}
+"secrets"->eD(iK){H=null}
+"config"->cK(iK){H=null}}
+var N by ms(false)
+val r=iK.iZ
+val O=fM("Appearance" to fM(dm("Theme"){H="theme"}), "Server" to fM(dm("Server config"){H="config"},
+dm("Activity log"){H="audit"}), "Device" to iJ{ if(aC.available)add(dm("Notifications"){ iK.bJ=null
+H="notif"})
+add(dm(if(r!=null)"Update to ${r.fF}" else "About ${iK.brand}", badge=if(r!=null)"Update available" else null){
+iK.jC=true
+iK.bE()})}, "Security" to fM(dm("Secrets"){H="secrets"}))
+Col(Fs.verticalScroll(G)){ for((Q,V)in O){ GroupTitle(Q,T3)
+GroupedColumn(V.map{W->GroupRow(W.label){s->LR(s,oc=W.run,t={if(W.badge!=null)Tx(W.badge)}){Tx(W.label)}}})
 }
+LR(oc={N=true}){Tx("Log out")}}
+if(N)AlertDialog(onDismissRequest={N=false},title={Tx("Log out?")},
+text={Tx("Locks this session on this device. You can sign back in with your device key or password.")},
+confirmButton={ TextButton({ N=false
+iK.gX()}){Tx("Log out",c=ERR)}},dismissButton={TextButton({N=false}){Tx("Cancel")}})}
+typealias Cp=androidx.compose.runtime.Composable
+val M=u
+val K@Cp get ()=Tk
+val CIR=CircleShape
+val EL=TextOverflow.Ellipsis
+val MONO=FontFamily.Monospace
+val SB=FontWeight.SemiBold
+val FM=FontWeight.Medium
+val FN=FontWeight.Normal
+val FB=FontWeight.Bold
+val CV=z.CenterVertically
+val AC=z.Center
+val CH=z.CenterHorizontally
+val ACS=z.CenterStart
+val AB=z.Bottom
+val AE=z.End
+val AT=z.Top
+val ABE=z.BottomEnd
+val ABS=z.BottomStart
+val TAC=TextAlign.Center
+val TAE=TextAlign.End
+val CT=Color.Transparent
+val S2=y.spacedBy(2.dp)
+val S4=y.spacedBy(4.dp)
+val S6=y.spacedBy(6.dp)
+val S8=y.spacedBy(8.dp)
+val S10=y.spacedBy(10.dp)
+val S12=y.spacedBy(12.dp)
+val S14=y.spacedBy(14.dp)
+val S24=y.spacedBy(24.dp)
+val S14B=y.spacedBy(14.dp,z.Bottom)
+val ARR_END=y.End
+val C@Cp get ()=Colors
+val P@Cp get ()=Palette
+val SC@Cp get ()=C.surfaceContainer
+val SCH@Cp get ()=C.surfaceContainerHigh
+val SCL@Cp get ()=C.surfaceContainerLow
+val SCHi@Cp get ()=C.surfaceContainerHighest
+val PRI@Cp get ()=C.primary
+val PC@Cp get ()=C.primaryContainer
+val OPC@Cp get ()=C.onPrimaryContainer
+val ONP@Cp get ()=C.onPrimary
+val OS@Cp get ()=C.onSurface
+val OSV@Cp get ()=C.onSurfaceVariant
+val OSC@Cp get ()=C.onSecondaryContainer
+val SEC@Cp get ()=C.secondaryContainer
+val ERR@Cp get ()=C.error
+val OEC@Cp get ()=C.onErrorContainer
+val OV@Cp get ()=C.outlineVariant
+val T3@Cp get ()=Tk.text3
+val T2@Cp get ()=Tk.text2
+val TX@Cp get ()=Tk.text
+val TP@Cp get ()=Tk.primary
+val TW@Cp get ()=Tk.warn
+val OW@Cp get ()=Tk.onWarn
+val WC@Cp get ()=Tk.warnContainer
+val OWC@Cp get ()=Tk.onWarnContainer
+val OKC@Cp get ()=Tk.okContainer
+val OOKC@Cp get ()=Tk.onOkContainer
+val TOK@Cp get ()=Tk.ok
+val TE@Cp get ()=Tk.error
+val KEC@Cp get ()=Tk.errorContainer
+val KOEC@Cp get ()=Tk.onErrorContainer
+val KH@Cp get ()=Tk.containerHigh
+val KHH@Cp get ()=Tk.containerHighest
+val P2@Cp get ()=P.text2
+val P3@Cp get ()=P.text3
+val POK@Cp get ()=P.ok
+val PW@Cp get ()=P.warn
+val TL@Cp get ()=Type.titleLarge
+val TM@Cp get ()=Type.titleMedium
+val TS@Cp get ()=Type.titleSmall
+val BL@Cp get ()=Type.bodyLarge
+val BM@Cp get ()=Type.bodyMedium
+val BS@Cp get ()=Type.bodySmall
+val LL@Cp get ()=Type.labelLarge
+val LM@Cp get ()=Type.labelMedium
+val LS@Cp get ()=Type.labelSmall
+fun TextStyle.tn()=copy(fontFeatureSettings="tnum")
+fun rc(n:Int)=RoundedCornerShape(n.dp)
+fun rc(a:Int,b:Int,c:Int,d:Int)=RoundedCornerShape(a.dp,b.dp,c.dp,d.dp)
+fun pv(s:Int=0,t:Int=s,e:Int=s,b:Int=t)=PaddingValues(s.dp,t.dp,e.dp,b.dp)
+fun u.pad(s:Int=0,t:Int=s,e:Int=s,b:Int=t)=padding(s.dp,t.dp,e.dp,b.dp)
+fun u.fw(f:Float)=fillMaxWidth(f)
+fun u.fs()=fillMaxSize()
+fun u.sz(n:Int)=size(n.dp)
+fun u.wd(n:Int)=width(n.dp)
+fun u.ht(n:Int)=height(n.dp)
+fun u.minH(n:Int)=heightIn(min=n.dp)
+fun u.maxH(n:Int)=heightIn(max=n.dp)
+fun u.maxW(n:Int)=widthIn(max=n.dp)
+fun u.cb(c:Color,s:Shape=R16)=clip(s).background(c)
+@Cp fun LR(s:Shape=R16,m:u=M,bg:Color=SC,oc:(Fn)?=null,
+h:Dp=64.dp,p:PaddingValues=pv(12,10),l:(Kf)?=null,
+t:(@Cp RowScope.()->Unit)?=null,c: @Cp ColumnScope.()->Unit)=ListRow(s,m,bg,oc,h,p,l,t,c)
+@Cp fun Gap(w:Int)=Spacer(M.wd(w))
+@Cp fun GapH(h:Int)=Spacer(M.ht(h))
+@Cp fun <T>ms(v:T)=E{hY(v)}
+@Cp fun <T>msk(k:Any?,v:T)=E(k){hY(v)}
+@Cp fun <T>mss(v:T)=rememberSaveable{hY(v)}
+@Cp fun mi(v:Int)=E{mutableIntStateOf(v)}
+fun J?.o(k:S)=this?.optJSONObject(k)
+fun J?.a(k:S)=this?.optJSONArray(k)
+fun J?.oa(k:S)=this?.optJSONArray(k).objects()
+fun J?.s(k:S)=this?.str(k).orEmpty()
+fun J?.i(k:S)=this?.optInt(k)?:0
+fun J?.l(k:S)=this?.optLong(k)?:0L
+fun J?.b(k:S)=this?.optBoolean(k)?:false
+fun J?.d(k:S)=this?.optDouble(k)?:0.0
+fun JA?.os()=this?.objects().orEmpty()
+@Cp fun Tx(s:Any,x:Any?=null,c:Color=CU,m:u=M,fw:FontWeight?=null,
+fs:F=F.Unspecified,lh:F=F.Unspecified,ff:FontFamily?=null,
+ta:TextAlign=TextAlign.Unspecified,max:Int=Int.MAX_VALUE,ov:TextOverflow=TextOverflow.Clip,
+wrap:B=true,st:TextStyle?=null){ val G=if(x is u)x else m
+val H=st?:(x as?TextStyle)?:LocalTextStyle.current
+if(s is AnnotatedString)Text(s,G,color=c,fontSize=fs,fontWeight=fw,fontFamily=ff,textAlign=ta,
+lineHeight=lh,overflow=ov,softWrap=wrap,maxLines=max,style=H)
+else Text(s as S,G,color=c,fontSize=fs,fontWeight=fw,fontFamily=ff,textAlign=ta,lineHeight=lh,
+overflow=ov,softWrap=wrap,maxLines=max,style=H)}
+@Cp fun T1(s:Any,x:Any?=null,c:Color=CU,m:u=M,fw:FontWeight?=null,
+fs:F=F.Unspecified,lh:F=F.Unspecified,ff:FontFamily?=null,
+ta:TextAlign=TextAlign.Unspecified,max:Int=1,ov:TextOverflow=EL,wrap:B=true,
+st:TextStyle?=null)=Tx(s,max=max,ov=ov,wrap=wrap)
+@Cp fun Ic(v:ImageVector,sz:Int=20,tint:Color=CU,b8:S?=null){
+if(tint==CU)Icon(v,b8,M.sz(sz))else Icon(v,b8,M.sz(sz),tint=tint)}
 
-private fun recentAgents(vm: Seimei): List<Agent> {
-    val items =
-        (vm.workers.filter { it.str("state") != "released" }.map(::fromWorker) +
-                vm.sessions.map { fromSession(it, vm.seen) })
-            .filter { !it.archived }
-    val named = items.filter { !it.untitled }
-    val pool = if (named.isNotEmpty()) named else items
-    val rank = mapOf("ask" to 0, "work" to 1)
-    return pool
-        .sortedWith(compareBy<Agent> { rank[it.state] ?: 2 }.thenByDescending { it.since })
-        .take(RECENT_AGENTS)
-}
+typealias Fn=()->Unit
+typealias Sf=(S)->Unit
+typealias Lst<T> =List<T>
+typealias Mo=u
+typealias Kf=@Cp ()->Unit
+val Fw=M.fw()
+val Fs=M.fs()
+val Z48=M.sz(48)
+val H48=M.minH(48)
+val R16=rc(16)
+val IC=Icons
+val CU=Color.Unspecified
+val TU=F.Unspecified
+fun J?.b(k:S,d:B)=this?.optBoolean(k,d)?:d
+fun J?.d(k:S,def:Double)=this?.optDouble(k,def)?:def
+fun J.p(k:S,v:Any?)=put(k,v)
+@Cp inline fun Col(m:Mo=M,v:y.Vertical=y.Top,h:z.Horizontal=z.Start,c:@Cp ColumnScope.()->Unit)=Column(m,v,h,content=c)
+@Cp inline fun Rw(m:Mo=M,h:y.Horizontal=y.Start,v:z.Vertical=CV,c:@Cp RowScope.()->Unit)=Row(m,h,v,content=c)
 
-@Composable private fun Ico(v: ImageVector) = Icon(v, null, Modifier.size(22.dp))
+fun Any.s()=toString()
+fun CharSequence.bB()=isEmpty()
+fun Collection<*>.bB()=isEmpty()
+fun Map<*,*>.bB()=isEmpty()
+fun JA.bB()=length()==0
+fun <T> Iterable<T>.bI(p:(T)->B)=filter(p)
+fun <T> Array<T>.bI(p:(T)->B)=filter(p)
+fun <T> Sequence<T>.bI(p:(T)->B)=filter(p)
+fun <K,V> Map<K,V>.bI(p:(Map.Entry<K,V>)->B)=filter(p)
+fun S.bI(p:(Char)->B)=filter(p)
+inline fun <T> T.hA(p:(T)->B)=takeIf(p)
+fun S.hC()=trim()
+fun S.hP()=lowercase()
+fun S.hQ(p:S)=startsWith(p)
+fun <T> Iterable<T>.hT(sep:S=", ")=joinToString(sep)
+fun <T> Iterable<T>.hT(sep:S,tr:(T)->CharSequence)=joinToString(sep,transform=tr)
 
-@Composable
-private fun DrawerBadge(
-    text: String,
-    color: Color = LocalExtra.current.text3,
-    bold: Boolean = false,
-) {
-    Text(
-        text,
-        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-        fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal,
-        color = color,
-    )
-}
-
-@Composable
-private fun DrawerItem(
-    label: String,
-    icon: @Composable () -> Unit,
-    selected: Boolean = false,
-    sub: String = "",
-    trail: (@Composable () -> Unit)? = null,
-    onClick: () -> Unit,
-) {
-    val cs = MaterialTheme.colorScheme
-    val x = LocalExtra.current
-    ListRow(
-        RoundedCornerShape(24.dp),
-        Modifier.padding(horizontal = 12.dp),
-        bg = if (selected) cs.primaryContainer else cs.surfaceContainer,
-        onClick = onClick,
-        minHeight = 56.dp,
-        padding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        leading = icon,
-        trailing = trail?.let { { it() } },
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelLarge,
-            color = if (selected) cs.onPrimaryContainer else cs.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (sub.isNotEmpty())
-            Text(
-                sub,
-                style = MaterialTheme.typography.bodySmall,
-                color = x.text3,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-    }
-}
-
-@Composable
-private fun DrawerHead(label: String, on: Boolean, onClick: () -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    val x = LocalExtra.current
-    ListRow(
-        RoundedCornerShape(24.dp),
-        Modifier.padding(horizontal = 12.dp).semantics { heading() },
-        bg = if (on) cs.primaryContainer else cs.surfaceContainer,
-        onClick = onClick,
-        minHeight = 48.dp,
-        padding = PaddingValues(start = 16.dp, end = 12.dp),
-        trailing = {
-            Icon(
-                Icons.chev,
-                null,
-                Modifier.size(18.dp),
-                tint = if (on) cs.onPrimaryContainer else x.text3,
-            )
-        },
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = if (on) cs.onPrimaryContainer else x.text2,
-        )
-    }
-}
-
-@Composable
-fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    val tab = if (vm.page == null) vm.tab else ""
-    ModalDrawerSheet(
-        drawerContainerColor = cs.surfaceContainerLow,
-        drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp),
-    ) {
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
-            val n = vm.unread
-            DrawerItem(
-                vm.brand,
-                {
-                    Box(
-                        Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Glyph(16.dp)
-                    }
-                },
-                selected = tab == "chat",
-                trail =
-                    if (n > 0) ({ DrawerBadge(if (n > 99) "99+" else "$n", bold = true) })
-                    else null,
-            ) {
-                pick { vm.show("chat") }
-            }
-            val taskNeeds = remember(vm.board) { vm.board?.let(::board)?.let(::now)?.needs ?: 0 }
-            DrawerItem("Trajectory", { Ico(Icons.clock) }, selected = tab == "trajectory") {
-                pick { vm.show("trajectory") }
-            }
-            DrawerItem(
-                "Tasks",
-                { Ico(Icons.list) },
-                selected = tab == "tasks",
-                trail = if (taskNeeds > 0) ({ DrawerBadge("$taskNeeds", bold = true) }) else null,
-            ) {
-                pick { vm.show("tasks") }
-            }
-            DrawerItem("Search", { Ico(Icons.search) }, selected = tab == "search") {
-                pick { vm.show("search") }
-            }
-            Spacer(Modifier.height(8.dp))
-            DrawerHead("Side threads", tab == "threads") { pick { vm.show("threads") } }
-            for (t in vm.threads.take(RECENT_THREADS)) {
-                val tid = t.str("id")
-                val u = t.optInt("unread")
-                DrawerItem(
-                    t.str("name"),
-                    { Ico(Icons.thread) },
-                    selected = vm.page?.kind == "thread" && vm.page?.id == tid,
-                    trail =
-                        if (u > 0) ({ DrawerBadge(if (u > 99) "99+" else "$u", bold = true) })
-                        else null,
-                ) {
-                    pick { vm.openThread(tid) }
-                }
-            }
-            if (vm.threadsArchived > 0)
-                DrawerItem("Archived", { Ico(Icons.shelf) }) {
-                    pick {
-                        vm.show("threads")
-                        vm.threadArchOpen = true
-                        vm.loadThreads()
-                    }
-                }
-            Spacer(Modifier.height(8.dp))
-            DrawerHead("Agents", tab == "agents") { pick { vm.show("agents") } }
-            for (a in recentAgents(vm)) {
-                DrawerItem(
-                    a.name,
-                    { MiniTile(a) },
-                    selected = vm.page?.kind == a.kind && vm.page?.id == a.id,
-                    sub = if (a.project.isNotEmpty() && a.project != a.name) a.project else "",
-                    trail = {
-                        DrawerBadge(if (a.state == "done") whenText(a.since) else short(a.since))
-                    },
-                ) {
-                    pick { vm.open(a) }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            val watchPanel = vm.panels.firstOrNull { it.id == "watches" }
-            val watchBadge =
-                watchPanel?.badge?.ifEmpty { null } ?: vm.watches.size.takeIf { it > 0 }?.toString()
-            DrawerItem(
-                "Watches",
-                { Ico(Icons.watch.getValue("time")) },
-                selected = tab == "watches",
-                trail = watchBadge?.let { { DrawerBadge(it) } },
-            ) {
-                pick { vm.show("watches") }
-            }
-            DrawerItem("Files", { Ico(Icons.files) }, selected = tab == "files") {
-                pick { vm.show("files") }
-            }
-        }
-        Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
-            Spacer(Modifier.height(8.dp))
-            val w = primaryUsageWindow(vm.usage)
-            DrawerItem(
-                "Usage",
-                { UsageRing(vm) },
-                selected = tab == "usage",
-                trail = w?.let { { DrawerBadge(pct(it.optDouble("utilization"))) } },
-            ) {
-                pick { vm.show("usage") }
-            }
-            DrawerItem(
-                "Settings",
-                { Ico(Icons.tune) },
-                selected = tab == "settings",
-                trail =
-                    if (vm.release != null) ({ DrawerBadge("Update", cs.primary, bold = true) })
-                    else null,
-            ) {
-                pick { vm.show("settings") }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MiniTile(a: Agent) {
-    val t = LocalTokens.current
-    val cs = MaterialTheme.colorScheme
-    val x = LocalExtra.current
-    val (bg, fg) =
-        when (a.state) {
-            "ask" -> t.warn to t.onWarn
-            "work" -> cs.primary to cs.onPrimary
-            "idle" -> t.containerHighest to x.text2
-            else -> cs.surfaceContainerHigh to if (a.bad) cs.error else x.text2
-        }
-    val glyph =
-        when (a.state) {
-            "ask" -> Icons.question
-            "work" -> a.icon ?: if (a.kind == "session") Icons.bash else Icons.pulse
-            "idle" -> a.icon ?: Icons.clock
-            else ->
-                when {
-                    a.bad -> Icons.alert
-                    a.end == "stopped" -> Icons.stopped
-                    a.end == "interrupted" -> Icons.restarted
-                    else -> Icons.check
-                }
-        }
-    if (a.state == "done")
-        Box(
-            Modifier.size(24.dp).clip(CircleShape).background(bg),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(glyph, null, Modifier.size(14.dp), tint = fg)
-        }
-    else
-        ShapeTile(a.name, 24.dp, bg, working = false) {
-            Icon(glyph, null, Modifier.size(14.dp), tint = fg)
-        }
-}
-
-fun due(t: Double): String {
-    if (t <= 0 || t.isNaN()) return ""
-    if (dayOf(t) == LocalDate.now()) return clock(t)
-    return dayOf(t)
-        .dayOfWeek
-        .getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault()) +
-        " " +
-        clock(t)
-}
-
-private fun ahead(t: Double): String {
-    val s = t - System.currentTimeMillis() / 1000.0
-    if (s <= 0) return "due"
-    return "in " +
-        when {
-            s < 3600 -> "${maxOf(1, Math.round(s / 60))}m"
-            s < 86400 -> "${Math.round(s / 3600)}h"
-            else -> "${Math.round(s / 86400)}d"
-        }
-}
-
-private val WATCH_GROUPS =
-    listOf(
-        "time" to "Timers",
-        "exits" to "When it exits",
-        "reboot" to "After reboot",
-        "ping" to "Pings",
-    )
-
-@Composable
-fun WatchesTab(vm: Seimei) {
-    var menu by remember { mutableStateOf<JSONObject?>(null) }
-    val scroll = rememberScrollState()
-    LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
-    if (vm.watches.isEmpty())
-        return EmptyState(
-            Icons.watch.getValue("time"),
-            "No watches",
-            "Timers and active triggers appear here.",
-        )
-    Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(scroll)
-            .padding(start = 12.dp, end = 12.dp, bottom = 24.dp)
-    ) {
-        for ((g, title) in WATCH_GROUPS) {
-            val rows = vm.watches.filter { it.str("group") == g }
-            if (rows.isEmpty()) continue
-            GroupTitle(title, LocalExtra.current.text3)
-            for ((i, w) in rows.withIndex()) WatchRow(w, i, rows.size) { menu = w }
-        }
-    }
-    menu?.let { w ->
-        Sheet({ menu = null }, w.str("title")) {
-            ListRow(
-                RoundedCornerShape(16.dp),
-                bg = Color.Transparent,
-                minHeight = 56.dp,
-                padding = PaddingValues(horizontal = 8.dp),
-                onClick = {
-                    menu = null
-                    vm.removeWatch(w.str("id"))
-                },
-                leading = {
-                    Icon(Icons.trash, null, Modifier.size(22.dp), tint = LocalExtra.current.text2)
-                },
-            ) {
-                Text("Remove", style = MaterialTheme.typography.bodyLarge)
-                Text(
-                    "${vm.brand} will be notified.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = LocalExtra.current.text3,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    val x = LocalExtra.current
-    val g = w.str("group")
-    val at = w.optDouble("at", 0.0).let { if (it.isNaN()) 0.0 else it }
-    val running = w.optBoolean("running")
-    val glyph = Icons.watch[g] ?: Icons.watch.getValue("ping")
-    ListRow(
-        segment(i, n),
-        Modifier.padding(bottom = 2.dp),
-        bg = cs.surfaceContainer,
-        onClick = onClick,
-        minHeight = 64.dp,
-        padding = PaddingValues(start = 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
-        leading = {
-            if (running)
-                ShapeTile("watch-" + w.str("id"), 44.dp, cs.primary, true) {
-                    Icon(glyph, null, Modifier.size(20.dp), tint = cs.onPrimary)
-                }
-            else
-                Box(
-                    Modifier.size(44.dp).clip(CircleShape).background(cs.surfaceContainerHigh),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(glyph, null, Modifier.size(20.dp), tint = x.text2)
-                }
-        },
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                w.str("title"),
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
-            if (time.isNotEmpty())
-                Text(
-                    time,
-                    Modifier.padding(start = 8.dp),
-                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    color = x.text3,
-                )
-        }
-        val sub =
-            if (g == "time")
-                listOf(
-                        w.str("sub"),
-                        if (at > 0) ahead(at) else "",
-                        w.str("every").let { if (it.isEmpty()) "" else "every $it" },
-                    )
-                    .filter { it.isNotEmpty() }
-                    .joinToString(", ")
-            else w.str("sub")
-        if (sub.isNotEmpty())
-            Text(
-                sub,
-                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
-                color = x.text3,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-    }
-}
-
-private sealed interface FileRow {
-    val key: String
-
-    data class Day(val label: String, override val key: String) : FileRow
-
-    data class Pics(val names: List<String>, override val key: String) : FileRow
-
-    data class Doc(val item: JSONObject, override val key: String) : FileRow
-}
-
-@Composable
-fun FilesTab(vm: Seimei) {
-    var zoom by remember { mutableStateOf<String?>(null) }
-    val list = rememberLazyListState()
-    LaunchedEffect(list) {
-        snapshotFlow { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 }
-            .collect { vm.lifted = it }
-    }
-    val items = vm.gallery
-    if (items == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Loader(40.dp) }
-        return
-    }
-    if (items.isEmpty())
-        return EmptyState(
-            Icons.files,
-            "No files yet",
-            "Images and files shared in chat appear here.",
-        )
-    val rows =
-        remember(items) {
-            buildList {
-                for ((dayKey, day) in items.groupBy { dayOf(it.optDouble("t")) }) {
-                    add(FileRow.Day(dayLabel(day.first().optDouble("t")), "day:$dayKey"))
-                    val (images, files) = day.partition { it.str("type") == "image" }
-                    images.chunked(3).forEachIndexed { idx, row ->
-                        add(FileRow.Pics(row.map { it.str("file") }, "pics:$dayKey:$idx"))
-                    }
-                    files.forEachIndexed { idx, f ->
-                        add(
-                            FileRow.Doc(
-                                f,
-                                "doc:$dayKey:$idx:${f.str("file")}:${f.optDouble("t")}",
-                            )
-                        )
-                    }
-                }
-            }
-        }
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        state = list,
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        items(rows, key = { it.key }) { entry ->
-            when (entry) {
-                is FileRow.Day ->
-                    Text(
-                        entry.label,
-                        Modifier.padding(top = 16.dp, bottom = 4.dp),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = LocalExtra.current.text2,
-                    )
-                is FileRow.Pics ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for (name in entry.names) Box(
-                            Modifier.weight(1f)
-                                .aspectRatio(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { zoom = name }
-                        ) {
-                            Picture(vm, name, Modifier.fillMaxSize(), crop = true)
-                        }
-                        repeat(3 - entry.names.size) { Spacer(Modifier.weight(1f)) }
-                    }
-                is FileRow.Doc -> {
-                    val f = entry.item
-                    Column {
-                        FileChip(
-                            vm,
-                            FileRef(
-                                f.str("file"),
-                                f.str("name"),
-                                f.optLong("bytes"),
-                                f.str("kind"),
-                            ),
-                            Modifier.fillMaxWidth(),
-                            expired = expired(f.optDouble("t")),
-                        )
-                        val from = f.str("from")
-                        if (from.isNotEmpty())
-                            Text(
-                                from,
-                                Modifier.padding(start = 12.dp, top = 2.dp),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = LocalExtra.current.text3,
-                            )
-                    }
-                }
-            }
-        }
-    }
-    zoom?.let { Zoom(vm, it) { zoom = null } }
-}
-
-@Composable
-fun SettingsTab(vm: Seimei) {
-    val scroll = rememberScrollState()
-    LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
-    var themes by remember { mutableStateOf(false) }
-    if (themes) ThemeSheet(vm) { themes = false }
-    var audit by remember { mutableStateOf(false) }
-    if (audit) ActivitySheet(vm) { audit = false }
-    var notifications by remember { mutableStateOf(false) }
-    if (notifications) NotificationsSheet(vm) { notifications = false }
-    var secrets by remember { mutableStateOf(false) }
-    if (secrets) SecretsSheet(vm) { secrets = false }
-    var serverConfig by remember { mutableStateOf(false) }
-    if (serverConfig) ServerConfigSheet(vm) { serverConfig = false }
-    var confirmLogout by remember { mutableStateOf(false) }
-    val x = LocalTokens.current
-    val cs = MaterialTheme.colorScheme
-    val r = vm.release
-    val sections =
-        listOf(
-            "Appearance" to listOf(SettingItem("Theme", Icons.palette) { themes = true }),
-            "Server" to
-                listOf(
-                    SettingItem("Server config", Icons.server) { serverConfig = true },
-                    SettingItem("Activity log", Icons.shield) { audit = true },
-                ),
-            "Device" to
-                buildList {
-                    if (Delivery.available)
-                        add(
-                            SettingItem("Notifications", Icons.bell) {
-                                vm.pushTest = null
-                                notifications = true
-                            }
-                        )
-                    add(
-                        SettingItem(
-                            if (r != null) "Update to ${r.version}" else "About ${vm.brand}",
-                            Icons.info,
-                            badge = if (r != null) "Update available" else null,
-                        ) {
-                            vm.about = true
-                            vm.checkUpdate()
-                        }
-                    )
-                },
-            "Security" to listOf(SettingItem("Secrets", Icons.key) { secrets = true }),
-        )
-    Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(scroll)
-            .padding(start = 12.dp, end = 12.dp, bottom = 24.dp)
-    ) {
-        for ((title, rows) in sections) {
-            GroupTitle(title, x.text3)
-            GroupedColumn(
-                rows.map { row ->
-                    GroupRow(row.label) { s -> SettingRow(row, s) }
-                }
-            )
-        }
-        Spacer(Modifier.height(20.dp))
-        ListRow(
-            RoundedCornerShape(16.dp),
-            bg = cs.surfaceContainer,
-            onClick = { confirmLogout = true },
-            minHeight = 56.dp,
-            padding = PaddingValues(horizontal = 16.dp),
-            leading = { Icon(Icons.logout, null, Modifier.size(22.dp), tint = cs.error) },
-        ) {
-            Text(
-                "Log out",
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                color = cs.error,
-            )
-        }
-    }
-    if (confirmLogout)
-        AlertDialog(
-            onDismissRequest = { confirmLogout = false },
-            title = { Text("Log out?") },
-            text = {
-                Text(
-                    "Locks this session on this device. You can sign back in with your device key or password."
-                )
-            },
-            confirmButton = {
-                TextButton({
-                    confirmLogout = false
-                    vm.logOut()
-                }) {
-                    Text("Log out", color = cs.error)
-                }
-            },
-            dismissButton = { TextButton({ confirmLogout = false }) { Text("Cancel") } },
-        )
-}
-
-@Stable
-class SideDrawer(private val scope: CoroutineScope, private val spec: AnimationSpec<Float>) {
-    var progress by mutableFloatStateOf(0f)
-        private set
-
-    var isOpen by mutableStateOf(false)
-        private set
-
-    private var settling: Job? = null
-    internal val takers = ArrayList<Taker>()
-
-    fun open() = settle(true)
-
-    fun close() = settle(false)
-
-    fun settle(open: Boolean, velocity: Float = 0f) {
-        isOpen = open
-        settling?.cancel()
-        settling = scope.launch {
-            animate(progress, if (open) 1f else 0f, velocity, spec) { v, _ -> progress = v }
-        }
-    }
-
-    internal var widthPx = 1f
-
-    fun follow(x: Float) = drag(x / widthPx)
-
-    fun drag(to: Float) {
-        settling?.cancel()
-        progress = to.coerceIn(0f, 1f)
-    }
-}
-
-private data class SettingItem(
-    val label: String,
-    val icon: ImageVector,
-    val badge: String? = null,
-    val run: () -> Unit,
-)
-
-@Composable
-private fun SettingRow(row: SettingItem, shape: Shape) {
-    val x = LocalTokens.current
-    val cs = MaterialTheme.colorScheme
-    val accent = row.badge != null
-    ListRow(
-        shape,
-        bg = cs.surfaceContainer,
-        onClick = row.run,
-        minHeight = 56.dp,
-        padding = PaddingValues(horizontal = 16.dp),
-        leading = {
-            Icon(
-                row.icon,
-                null,
-                Modifier.size(22.dp),
-                tint = if (accent) cs.primary else x.text3,
-            )
-        },
-        trailing = {
-            if (row.badge != null) {
-                Text(
-                    row.badge,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = cs.primary,
-                )
-                Spacer(Modifier.width(6.dp))
-            }
-            Icon(Icons.chev, null, Modifier.size(18.dp), tint = x.text3)
-        },
-    ) {
-        Text(
-            row.label,
-            style = MaterialTheme.typography.bodyLarge,
-            color = if (accent) cs.primary else x.text,
-        )
-    }
-}
-
-@Composable
-fun rememberSideDrawer(): SideDrawer {
-    val scope = rememberCoroutineScope()
-    val spec = if (reducedMotion()) snap<Float>() else ExpressiveMotion.defaultSpatial()
-    return remember(spec) { SideDrawer(scope, spec) }
-}
-
-internal class Taker(val takes: (rightward: Boolean) -> Boolean) {
-    var at: LayoutCoordinates? = null
-}
-
-private val LocalSideDrawer = staticCompositionLocalOf<SideDrawer?> { null }
-
-@Composable
-fun Modifier.ownSwipe(takes: (rightward: Boolean) -> Boolean): Modifier {
-    val drawer = LocalSideDrawer.current ?: return this
-    val now by rememberUpdatedState(takes)
-    val taker = remember { Taker { now(it) } }
-    DisposableEffect(drawer, taker) {
-        drawer.takers += taker
-        onDispose { drawer.takers -= taker }
-    }
-    return onGloballyPositioned { taker.at = it }
-}
-
-@Composable
-fun Modifier.sideScroll(state: ScrollState): Modifier = ownSwipe { right ->
-    if (right) state.canScrollBackward else state.canScrollForward
-}
-    .horizontalScroll(state)
-
-@Composable
-fun SwipeDrawer(state: SideDrawer, sheet: @Composable () -> Unit, content: @Composable () -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val width = minOf(360.dp, maxWidth - 56.dp)
-        val px = with(LocalDensity.current) { width.toPx() }
-        state.widthPx = px
-        var here by remember { mutableStateOf<LayoutCoordinates?>(null) }
-        Box(
-            Modifier.fillMaxSize()
-                .onGloballyPositioned { here = it }
-                .pointerInput(state, px) { swipes(state, px) { here } }
-        ) {
-            CompositionLocalProvider(LocalSideDrawer provides state) { content() }
-            val shown by remember(state) { derivedStateOf { state.progress > 0f } }
-            if (shown) {
-                val scrim = DrawerDefaults.scrimColor
-                Box(
-                    Modifier.fillMaxSize()
-                        .graphicsLayer { alpha = state.progress }
-                        .background(scrim)
-                        .pointerInput(state) { detectTapGestures { state.close() } }
-                        .semantics {
-                            contentDescription = "Close menu"
-                            onClick {
-                                state.close()
-                                true
-                            }
-                        }
-                )
-                Box(
-                    Modifier.width(width)
-                        .fillMaxHeight()
-                        .graphicsLayer { translationX = (state.progress - 1f) * px }
-                        .semantics { paneTitle = "Menu" }
-                ) {
-                    sheet()
-                }
-            }
-        }
-    }
-}
-
-private suspend fun PointerInputScope.swipes(
-    state: SideDrawer,
-    px: Float,
-    here: () -> LayoutCoordinates?,
-) {
-    val fling = 400.dp.toPx()
-    awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        val opening = !state.isOpen
-        val tracker = VelocityTracker()
-        tracker.addPosition(down.uptimeMillis, down.position)
-        var moved = Offset.Zero
-        while (true) {
-            val ev = awaitPointerEvent(PointerEventPass.Initial)
-            val ch = ev.changes.firstOrNull { it.id == down.id }
-            if (ev.changes.size > 1 || ch == null || !ch.pressed || ch.isConsumed)
-                return@awaitEachGesture
-            moved += ch.positionChange()
-            tracker.addPosition(ch.uptimeMillis, ch.position)
-            if (moved.getDistance() < viewConfiguration.touchSlop) continue
-            val right = moved.x > 0
-            if (abs(moved.x) <= abs(moved.y) || right != opening) return@awaitEachGesture
-            if (ch.uptimeMillis - down.uptimeMillis > viewConfiguration.longPressTimeoutMillis)
-                return@awaitEachGesture
-            val at = here()?.takeIf { it.isAttached }?.localToWindow(down.position)
-            if (
-                opening &&
-                    at != null &&
-                    state.takers.any { t ->
-                        t.at?.takeIf { it.isAttached }?.boundsInWindow()?.contains(at) == true &&
-                            t.takes(right)
-                    }
-            )
-                return@awaitEachGesture
-            ch.consume()
-            break
-        }
-        var p = state.progress
-        while (true) {
-            val ev = awaitPointerEvent(PointerEventPass.Initial)
-            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-            tracker.addPosition(ch.uptimeMillis, ch.position)
-            if (!ch.pressed) {
-                ch.consume()
-                break
-            }
-            p += ch.positionChange().x / px
-            ch.consume()
-            state.drag(p)
-        }
-        val v = tracker.calculateVelocity().x
-        val open =
-            when {
-                v > fling -> true
-                v < -fling -> false
-                opening -> state.progress > 1f / 3
-                else -> state.progress > 2f / 3
-            }
-        state.settle(open, v / px)
-    }
-}
+fun <T> Iterable<T>.dI()=firstOrNull()
+fun <T> Iterable<T>.dI(p:(T)->B)=firstOrNull(p)
+fun <T> Array<T>.dI(p:(T)->B)=firstOrNull(p)
+fun <T> Sequence<T>.dI(p:(T)->B)=firstOrNull(p)
+inline fun <T,R> T.fB(f:(T)->R)=let(f)
+fun <T> fM(vararg v:T):Lst<T> =v.toList()
+fun <T> hU():Lst<T> =emptyList()
+fun <T> hY(v:T)=androidx.compose.runtime.mutableStateOf(v)
+@Cp fun hZ()=androidx.compose.foundation.lazy.rememberLazyListState()
+@Cp fun h6()=androidx.compose.foundation.rememberScrollState()
+@Cp fun iI()=androidx.compose.runtime.rememberCoroutineScope()
+inline fun <E> iJ(b:MutableList<E>.()->Unit)=buildList(b)
+typealias iO=Seimei
