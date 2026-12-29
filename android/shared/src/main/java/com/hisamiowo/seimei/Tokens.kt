@@ -1,12 +1,18 @@
 package com.hisamiowo.seimei
 
 import android.content.Context
+import android.content.res.Configuration.UI_MODE_NIGHT_MASK
+import android.content.res.Configuration.UI_MODE_NIGHT_YES
+import android.os.Build
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import org.json.JSONObject
-
-// ---------- themes: the web page's token files (web/themes, bundled as assets), as Compose colors ----------
 
 val THEMES = listOf("catppuccin", "rose-pine", "gruvbox", "nord", "material-you")
 const val CUSTOM_THEME = "custom"
@@ -17,49 +23,90 @@ fun availableThemes(custom: JSONObject?): List<String> =
 fun parseServerTheme(raw: String?): JSONObject? =
     raw?.takeIf { it.isNotBlank() }?.let { runCatching { JSONObject(it) }.getOrNull() }
 
-/** One side (dark or light) of a theme: the same tokens the web page sets as CSS variables. */
+private val KEYS =
+    ("surface surface-low surface-lowest container container-high container-highest " +
+            "primary on-primary primary-container on-primary-container inverse-primary " +
+            "tint tonal on-tonal ok warn error text text-2 text-3 outline " +
+            "warn-container on-warn-container ok-container on-ok-container " +
+            "error-container on-error-container on-warn on-error on-ok")
+        .split(' ')
+
+private fun tokens(values: List<Color>, tints: List<Color>): Tokens =
+    Tokens(KEYS.zip(values).toMap(), tints)
+
+private fun colors(s: String): List<Color> =
+    s.trim().split(Regex("\\s+")).map { Color(0xFF000000 or it.toLong(16)) }
+
+private fun palette(hex: String, tints: List<Color> = emptyList()): Tokens =
+    tokens(colors(hex), tints)
+
 class Tokens(m: Map<String, Color>, val tints: List<Color>) {
     private val m = m.withDefault { Color.Magenta }
-    val surface = this.m.getValue("surface"); val surfaceLow = this.m.getValue("surface-low"); val surfaceLowest = this.m.getValue("surface-lowest")
-    val container = this.m.getValue("container"); val containerHigh = this.m.getValue("container-high")
-    val containerHighest = this.m.getValue("container-highest")
-    val primary = this.m.getValue("primary"); val onPrimary = this.m.getValue("on-primary")
-    val primaryContainer = this.m.getValue("primary-container"); val onPrimaryContainer = this.m.getValue("on-primary-container")
-    val inversePrimary = this.m.getValue("inverse-primary"); val tint = this.m.getValue("tint")
-    val tonal = this.m.getValue("tonal"); val onTonal = this.m.getValue("on-tonal")
-    val ok = this.m.getValue("ok"); val warn = this.m.getValue("warn"); val error = this.m.getValue("error")
-    val text = this.m.getValue("text"); val text2 = this.m.getValue("text-2"); val text3 = this.m.getValue("text-3")
-    val outline = this.m.getValue("outline")
-    val warnContainer = this.m.getValue("warn-container"); val onWarnContainer = this.m.getValue("on-warn-container")
-    val okContainer = this.m.getValue("ok-container"); val onOkContainer = this.m.getValue("on-ok-container")
-    val errorContainer = this.m.getValue("error-container"); val onErrorContainer = this.m.getValue("on-error-container")
-    val onWarn = this.m.getValue("on-warn")
+
+    private fun c(k: String) = m.getValue(k)
+
+    val surface = c("surface")
+    val surfaceLow = c("surface-low")
+    val surfaceLowest = c("surface-lowest")
+    val container = c("container")
+    val containerHigh = c("container-high")
+    val containerHighest = c("container-highest")
+    val primary = c("primary")
+    val onPrimary = c("on-primary")
+    val primaryContainer = c("primary-container")
+    val onPrimaryContainer = c("on-primary-container")
+    val inversePrimary = c("inverse-primary")
+    val tint = c("tint")
+    val tonal = c("tonal")
+    val onTonal = c("on-tonal")
+    val ok = c("ok")
+    val warn = c("warn")
+    val error = c("error")
+    val text = c("text")
+    val text2 = c("text-2")
+    val text3 = c("text-3")
+    val outline = c("outline")
+    val warnContainer = c("warn-container")
+    val onWarnContainer = c("on-warn-container")
+    val okContainer = c("ok-container")
+    val onOkContainer = c("on-ok-container")
+    val errorContainer = c("error-container")
+    val onErrorContainer = c("on-error-container")
+    val onWarn = c("on-warn")
     val onError = m["on-error"] ?: onTone(error)
     val onOk = m["on-ok"] ?: onTone(ok)
 }
 
-private fun srgbLin(c: Float): Double = if (c <= 0.04045f) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+private fun srgbLin(c: Float): Double =
+    if (c <= 0.04045f) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
 
-/** Contrasting foreground color for a solid semantic fill (error, ok, secondary). */
 fun onTone(c: Color): Color {
     val lum = 0.2126 * srgbLin(c.red) + 0.7152 * srgbLin(c.green) + 0.0722 * srgbLin(c.blue)
     return if (lum > 0.179) mix(c, Color.Black, 0.14f) else Color.White
 }
 
-/** Display name from the bundled theme JSON, falling back to a readable label. */
 fun themeDisplayName(ctx: Context, name: String): String =
     runCatching { themeFile(ctx, name).optString("name").ifEmpty { null } }.getOrNull()
         ?: name.replace('-', ' ').replaceFirstChar { it.uppercase() }
 
 fun hex(s: String): Color = Color(("FF" + s.removePrefix("#")).toLong(16))
+
 fun hexOf(c: Color): String = "#%06x".format(c.toArgb() and 0xFFFFFF)
 
 /** t of a, the rest b: the rule contrib/themes.py and theme.js use. */
-fun mix(a: Color, b: Color, t: Float) = Color(a.red * t + b.red * (1 - t), a.green * t + b.green * (1 - t), a.blue * t + b.blue * (1 - t))
+fun mix(a: Color, b: Color, t: Float) =
+    Color(
+        a.red * t + b.red * (1 - t),
+        a.green * t + b.green * (1 - t),
+        a.blue * t + b.blue * (1 - t),
+    )
 
 private val files = mutableMapOf<String, JSONObject>()
+
 fun themeFile(ctx: Context, name: String): JSONObject =
-    files.getOrPut(name) { JSONObject(ctx.assets.open("$name.json").bufferedReader().use { it.readText() }) }
+    files.getOrPut(name) {
+        JSONObject(ctx.assets.open("$name.json").bufferedReader().use { it.readText() })
+    }
 
 private fun tokensOf(o: JSONObject): Tokens {
     val m = mutableMapOf<String, Color>()
@@ -68,60 +115,206 @@ private fun tokensOf(o: JSONObject): Tokens {
     return Tokens(m, List(t?.length() ?: 0) { hex(t!!.getString(it)) })
 }
 
-/** Catppuccin surface ladders (Mocha, Macchiato, Frappe, Latte) with crust/mantle wells and high-contrast primary-on-crust. */
-private val CATPPUCCIN_DARK_LADDER = mapOf(
-    "mocha" to mapOf(
-        "surface-lowest" to "#11111b", "surface-low" to "#181825", "surface" to "#1e1e2e",
-        "container" to "#242535", "container-high" to "#2b2b3d", "container-highest" to "#313244",
-        "text" to "#cdd6f4", "text-2" to "#bac2de", "text-3" to "#a6adc8", "outline" to "#6c7086",
-        "on-primary" to "#11111b",
-    ),
-    "macchiato" to mapOf(
-        "surface-lowest" to "#181926", "surface-low" to "#1e2030", "surface" to "#24273a",
-        "container" to "#2a2d42", "container-high" to "#30344b", "container-highest" to "#363a4f",
-        "text" to "#cad3f5", "text-2" to "#b8c0e0", "text-3" to "#a5adcb", "outline" to "#6e738d",
-        "on-primary" to "#181926",
-    ),
-    "frappe" to mapOf(
-        "surface-lowest" to "#232634", "surface-low" to "#292c3c", "surface" to "#303446",
-        "container" to "#363a4e", "container-high" to "#3c4055", "container-highest" to "#414559",
-        "text" to "#c6d0f5", "text-2" to "#b5bfe2", "text-3" to "#a5adce", "outline" to "#737994",
-        "on-primary" to "#232634",
-    ),
-)
+val CATPPUCCIN_FLAVORS =
+    listOf("mocha" to "Mocha", "macchiato" to "Macchiato", "frappe" to "Frappe")
 
-val CATPPUCCIN_FLAVORS = listOf("mocha" to "Mocha", "macchiato" to "Macchiato", "frappe" to "Frappe")
-
-/** A fixed theme's side, with Catppuccin's accent and optional dark flavor (mocha, macchiato, frappe). */
-fun fixedTokens(ctx: Context, name: String, dark: Boolean, accent: String?, flavor: String = "mocha"): Tokens {
+fun fixedTokens(
+    ctx: Context,
+    name: String,
+    dark: Boolean,
+    accent: String?,
+    flavor: String = "mocha",
+): Tokens {
     val f = themeFile(ctx, name)
     val side = if (dark) "dark" else "light"
     val o = JSONObject(f.getJSONObject(side).toString())
-    val acc = f.optJSONObject("accents")?.optJSONObject(side)?.optJSONObject(accent ?: f.optString("accent"))
+    val acc =
+        f.optJSONObject("accents")
+            ?.optJSONObject(side)
+            ?.optJSONObject(accent ?: f.optString("accent"))
     if (acc != null) for (k in acc.keys()) o.put(k, acc.getString(k))
-    if (name == "catppuccin" && dark) {
-        val ladder = CATPPUCCIN_DARK_LADDER[flavor] ?: CATPPUCCIN_DARK_LADDER.getValue("mocha")
-        for ((k, v) in ladder) o.put(k, v)
-    }
+    if (name == "catppuccin" && dark)
+        f.optJSONObject("flavors")?.optJSONObject(flavor)?.let { fl ->
+            for (k in fl.keys()) if (k != "label") o.put(k, fl.getString(k))
+        }
     return tokensOf(o)
 }
 
-/** A server-configured custom theme's side, or null if malformed. */
 fun customTokens(custom: JSONObject, dark: Boolean): Tokens? {
     val side = custom.optJSONObject(if (dark) "dark" else "light") ?: return null
     return runCatching { tokensOf(side) }.getOrNull()
 }
 
-/** Catppuccin Mocha with mauve-on-crust primary, the default before the files are read (previews, tests). */
-val MOCHA = Tokens(mapOf(
-    "surface" to 0xFF1E1E2E, "surface-low" to 0xFF181825, "surface-lowest" to 0xFF11111B, "container" to 0xFF242535,
-    "container-high" to 0xFF2B2B3D, "container-highest" to 0xFF313244, "primary" to 0xFFCBA6F7, "on-primary" to 0xFF11111B,
-    "primary-container" to 0xFF3D3552, "on-primary-container" to 0xFFECDCFF, "inverse-primary" to 0xFF7028D9, "tint" to 0xFF2A2633,
-    "tonal" to 0xFF35384D, "on-tonal" to 0xFFDFE3FF, "ok" to 0xFFA6E3A1, "warn" to 0xFFFAB387, "error" to 0xFFF38BA8,
-    "text" to 0xFFCDD6F4, "text-2" to 0xFFBAC2DE, "text-3" to 0xFFA6ADC8, "outline" to 0xFF6C7086,
-    "warn-container" to 0xFF45393E, "on-warn-container" to 0xFFFFDCC4, "ok-container" to 0xFF364142, "on-ok-container" to 0xFFC8F3C3,
-    "error-container" to 0xFF45293A, "on-error-container" to 0xFFFFD0DC, "on-warn" to 0xFF3B2313,
-).mapValues { Color(it.value) }, listOf(0xFF89B4FA, 0xFFA6E3A1, 0xFF94E2D5, 0xFFCBA6F7, 0xFFF5C2E7, 0xFFB4BEFE, 0xFFF9E2AF, 0xFF74C7EC,
-    0xFFEBA0AC, 0xFFFAB387).map { Color(it) })
-
+val MOCHA =
+    palette(
+        """
+        181825 11111b 11111b 1e1e2e 26273a 313244 cba6f7 11111b 38304f f2e8ff
+        7028d9 211e30 313244 e4e8ff a6e3a1 fab387 f38ba8 cdd6f4 bac2de a6adc8
+        7f849c 3d3032 ffe0c8 283735 cef6c9 402533 ffd4df 11111b 11111b 11111b
+        """
+            .trimIndent(),
+        colors("89b4fa a6e3a1 94e2d5 cba6f7 f5c2e7 b4befe f9e2af 74c7ec eba0ac fab387"),
+    )
 val LocalTokens = staticCompositionLocalOf { MOCHA }
+
+fun oledTokens(base: Tokens, dark: Boolean): Tokens =
+    palette(
+        if (dark)
+            """
+            000000 000000 000000 121218 1b1b24 252530 cba6f7 000000 282338 efe2ff
+            7028d9 100d14 1e1e29 e4e6f5 a6e3a1 fab387 f38ba8 f0f2fa c2c6d8 9297ad
+            5f6378 2d2018 ffdcc4 1e291d c8f3c3 311c22 ffd0dc 000000 000000 000000
+            """
+                .trimIndent()
+        else
+            """
+            ffffff f5f5fa ececf3 f3f3f8 e8e8f0 dcdce6 8839ef ffffff dfd4f4 4b1f83
+            c9a6f8 f7f1fe e2e4f0 3a3d52 2f801f b54205 be0d33 1c1d24 45475a 5d6075
+            76798c f1ddd4 7f3206 d6e6d9 205016 ebd1db 69081c ffffff ffffff ffffff
+            """
+                .trimIndent(),
+        base.tints,
+    )
+
+/** Material You needs Android 12 (the wallpaper colors); older phones get Catppuccin. */
+val dynamicColors
+    get() = Build.VERSION.SDK_INT >= 31
+
+fun materialTokens(ctx: Context, cs: ColorScheme, dark: Boolean): Tokens {
+    val side = themeFile(ctx, "material-you").getJSONObject(if (dark) "dark" else "light")
+    val ok = hex(side.getString("ok"))
+    val warn = hex(side.getString("warn"))
+    val on = { c: Color -> if (dark) mix(c, Color.White, .46f) else mix(c, Color.Black, .5f) }
+    val box = { c: Color -> if (dark) mix(c, cs.surface, .18f) else mix(c, cs.surface, .14f) }
+    val values =
+        listOf(
+            cs.surface,
+            cs.surfaceContainerLow,
+            cs.surfaceContainerLowest,
+            cs.surfaceContainer,
+            cs.surfaceContainerHigh,
+            cs.surfaceContainerHighest,
+            cs.primary,
+            cs.onPrimary,
+            cs.primaryContainer,
+            cs.onPrimaryContainer,
+            cs.inversePrimary,
+            mix(cs.primary, cs.surface, .07f),
+            cs.secondaryContainer,
+            cs.onSecondaryContainer,
+            ok,
+            warn,
+            cs.error,
+            cs.onSurface,
+            cs.onSurfaceVariant,
+            mix(cs.onSurfaceVariant, cs.surface, .78f),
+            cs.outline,
+            box(warn),
+            on(warn),
+            box(ok),
+            on(ok),
+            cs.errorContainer,
+            cs.onErrorContainer,
+            if (dark) mix(warn, Color.Black, .22f) else Color.White,
+            cs.onError,
+            onTone(ok),
+        )
+    val t = side.getJSONArray("tints")
+    return tokens(values, List(t.length()) { hex(t.getString(it)) })
+}
+
+fun resolveTheme(
+    ctx: Context,
+    name: String,
+    dark: Boolean,
+    accent: String? = null,
+    custom: JSONObject? = null,
+    flavor: String = "mocha",
+    materialYou: Boolean = true,
+): Tokens =
+    when {
+        name == CUSTOM_THEME && custom != null ->
+            customTokens(custom, dark) ?: fixedTokens(ctx, "catppuccin", dark, accent, flavor)
+        name == "oled" -> oledTokens(fixedTokens(ctx, "catppuccin", dark, accent, flavor), dark)
+        name == "material-you" && materialYou && dynamicColors ->
+            materialTokens(
+                ctx,
+                if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx),
+                dark,
+            )
+        else ->
+            fixedTokens(
+                ctx,
+                if (name in THEMES && name != "material-you") name else "catppuccin",
+                dark,
+                accent,
+                flavor,
+            )
+    }
+
+fun notificationAccent(ctx: Context, prefs: BasePrefs): Int = runCatching {
+    val dark =
+        when (prefs.themeMode) {
+            "dark" -> true
+            "light" -> false
+            else -> (ctx.resources.configuration.uiMode and UI_MODE_NIGHT_MASK) == UI_MODE_NIGHT_YES
+        }
+    resolveTheme(
+            ctx,
+            prefs.theme,
+            dark,
+            prefs.accent,
+            prefs.customTheme,
+            prefs.flavor,
+            prefs.allowMaterialYou,
+        )
+        .primary
+        .toArgb()
+}
+    .getOrElse { MOCHA.primary.toArgb() }
+
+fun wallpaperSeed(ctx: Context): String? =
+    if (dynamicColors) hexOf(Color(ctx.getColor(android.R.color.system_accent1_500))) else null
+
+fun schemeOf(t: Tokens, dark: Boolean): ColorScheme {
+    val base = if (dark) darkColorScheme() else lightColorScheme()
+    val secondary = mix(t.primary, t.text2, 0.45f)
+    return base.copy(
+        primary = t.primary,
+        onPrimary = t.onPrimary,
+        primaryContainer = t.primaryContainer,
+        onPrimaryContainer = t.onPrimaryContainer,
+        inversePrimary = t.inversePrimary,
+        secondary = secondary,
+        onSecondary = onTone(secondary),
+        secondaryContainer = t.tonal,
+        onSecondaryContainer = t.onTonal,
+        tertiary = t.warn,
+        onTertiary = t.onWarn,
+        tertiaryContainer = t.warnContainer,
+        onTertiaryContainer = t.onWarnContainer,
+        background = t.surface,
+        onBackground = t.text,
+        surface = t.surface,
+        onSurface = t.text,
+        onSurfaceVariant = t.text2,
+        surfaceVariant = t.containerHigh,
+        surfaceTint = t.primary,
+        surfaceDim = t.surfaceLowest,
+        surfaceBright = t.containerHighest,
+        scrim = Color.Black,
+        surfaceContainerLowest = t.surfaceLowest,
+        surfaceContainerLow = t.surfaceLow,
+        surfaceContainer = t.container,
+        surfaceContainerHigh = t.containerHigh,
+        surfaceContainerHighest = t.containerHighest,
+        inverseSurface = t.text,
+        inverseOnSurface = t.surface,
+        outline = t.outline,
+        outlineVariant = t.containerHighest,
+        error = t.error,
+        onError = t.onError,
+        errorContainer = t.errorContainer,
+        onErrorContainer = t.onErrorContainer,
+    )
+}
