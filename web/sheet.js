@@ -4,12 +4,53 @@ import { $, el, reduced } from './util.js';
 export const sheet = { wrap: $('sheet-wrap'), body: $('sheet-body'), view: null, beforeClose: null };
 const panel = $('sheet');
 const CLOSE_FALLBACK_MS = 220;
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 let closeTimer = null;
 let onEnd = null;
 let backing = false;
 let reopened = false;
+let opener = null;
 
 export const sheetOpen = () => !sheet.wrap.hidden && !sheet.wrap.classList.contains('closing');
+
+function syncA11y(view) {
+  const heading = sheet.body.querySelector('h2, h3, .mwho, .local-name');
+  if (heading) {
+    if (!heading.id) heading.id = 'sheet-title';
+    panel.setAttribute('aria-labelledby', heading.id);
+    panel.removeAttribute('aria-label');
+  } else {
+    panel.removeAttribute('aria-labelledby');
+    panel.setAttribute('aria-label', view || 'Dialog');
+  }
+}
+
+function focusSheet(view) {
+  const textForm = view === 'tsend' || view === 'tshiki';
+  const target = textForm
+    ? sheet.body.querySelector('input:not([disabled]):not([type="hidden"]):not([type="checkbox"]), textarea:not([disabled])')
+    : null;
+  if (target) {
+    target.focus({ preventScroll: true });
+  } else {
+    panel.setAttribute('tabindex', '-1');
+    panel.focus({ preventScroll: true });
+  }
+}
+
+panel.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || !sheetOpen()) return;
+  const items = [...panel.querySelectorAll(FOCUSABLE)].filter((n) => n.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+});
 
 function cancelClose() {
   if (onEnd) {
@@ -27,17 +68,25 @@ function finishClose() {
   cancelClose();
   sheet.wrap.hidden = true;
   sheet.body.replaceChildren();
+  panel.removeAttribute('aria-labelledby');
+  if (opener?.isConnected) opener.focus({ preventScroll: true });
+  opener = null;
 }
 
 export function showSheet(view) {
   const wasOpen = sheetOpen();
   const switched = !wasOpen || sheet.view !== view;
+  if (!wasOpen) opener = document.activeElement;
   cancelClose();
   if (switched) sheet.beforeClose = null;
   sheet.view = view;
   sheet.body.classList.add('scroll');
   sheet.wrap.hidden = false;
-  if (switched) sheet.body.scrollTop = 0;
+  syncA11y(view);
+  if (switched) {
+    sheet.body.scrollTop = 0;
+    requestAnimationFrame(() => { if (sheetOpen()) focusSheet(view); });
+  }
   if (backing) {
     // A close's history.back() is still in flight; re-push once its popstate settles.
     reopened = true;

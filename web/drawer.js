@@ -1,8 +1,8 @@
-// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, side threads, agents, watches, files; usage and settings at its foot.
-import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren, viewing } from './util.js';
-import { fromWorker, fromSession, tile, pageOpen, activePage } from './agents.js';
+// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, threads and subswarms, destinations, usage and settings at its foot.
+import { $, S, hooks, brand, el, svg, fmtPct, reduced, ICON, syncChildren, viewing, getJSON } from './util.js';
+import { pageOpen, activePage, openDraft } from './agents.js';
 import { THR } from './threads.js';
-import { WATCH_ICON, due, loadWatches } from './pages.js';
+import { WATCH_ICON, loadWatches } from './pages.js';
 import { tone, primaryUsageWindow } from './usage.js';
 import { sheetOpen } from './sheet.js';
 import { artifactOpen } from './artifact.js';
@@ -15,11 +15,14 @@ const foot = $('drawer-foot');
 const desktop = matchMedia('(min-width: 1080px)');
 const isRail = () => desktop.matches;
 const CLOSE_FALLBACK_MS = 220;
+const TRAJ = 'M4 12h3.5l2.5-6 4 12 2.5-6H20';
+const TASKS = 'M9 6h11M9 12h11M9 18h11M4 6.5l1.3 1.3L7.5 5.5M4 12.5l1.3 1.3L7.5 11.5M4 18.5l1.3 1.3L7.5 17.5';
 const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 const FILES = 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01';
 const TUNE = 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z';
-// How many recent rows each section shows; its header opens the rest.
-const RECENT = { threads: 3, agents: 4, watches: 3 };
+const AGENTS = 'M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 20a6 6 0 0 1 12 0M16 11a2.5 2.5 0 1 0 0-5M17 20a5 5 0 0 0-3-4.6';
+const SUBSWARM = 'M6 4h3.5A1.5 1.5 0 0 1 11 5.5V9a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 9V5.5A1.5 1.5 0 0 1 6 4zM14.5 4H18a1.5 1.5 0 0 1 1.5 1.5V9A1.5 1.5 0 0 1 18 10.5h-3.5A1.5 1.5 0 0 1 13 9V5.5A1.5 1.5 0 0 1 14.5 4zM6 13.5h3.5A1.5 1.5 0 0 1 11 15v3.5A1.5 1.5 0 0 1 9.5 20H6a1.5 1.5 0 0 1-1.5-1.5V15A1.5 1.5 0 0 1 6 13.5zM14.5 13.5H18a1.5 1.5 0 0 1 1.5 1.5v3.5A1.5 1.5 0 0 1 18 20h-3.5a1.5 1.5 0 0 1-1.5-1.5V15a1.5 1.5 0 0 1 1.5-1.5z';
+const PLUS = 'M12 5v14M5 12h14';
 
 // Set by app.js: where a pick goes (a page, a thread, the threads archive, a search hit in the chat).
 export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {}, chatEvent: () => {} };
@@ -52,7 +55,24 @@ function setOn(b, on) {
   else b.removeAttribute('aria-current');
 }
 
-function setBadge(b, n) {
+// Plain muted trailing count (matches Usage percentage) for passive sidebar numbers.
+function setCount(b, n) {
+  let c = b.querySelector(':scope > .dcount');
+  if (!n) {
+    c?.remove();
+    return;
+  }
+  const text = n > 99 ? '99+' : String(n);
+  if (!c) {
+    c = el('span', 'dcount', text);
+    b.append(c);
+  } else if (c.textContent !== text) {
+    c.textContent = text;
+  }
+}
+
+// Attention badge reserved strictly for items genuinely needing the user (asks or failures).
+function setAttn(b, n) {
   let badge = b.querySelector(':scope > .nbadge');
   if (!n) {
     badge?.remove();
@@ -60,19 +80,11 @@ function setBadge(b, n) {
   }
   const text = n > 99 ? '99+' : String(n);
   if (!badge) {
-    badge = el('i', 'nbadge', text);
+    badge = el('i', 'nbadge attn', text);
     b.append(badge);
   } else if (badge.textContent !== text) {
     badge.textContent = text;
   }
-}
-
-function head(label, run) {
-  const b = el('button', 'dhd sl');
-  b.type = 'button';
-  b.append(el('span', null, label), svg(ICON.chev, 18));
-  b.addEventListener('click', () => pick(run));
-  return b;
 }
 
 function glyph() {
@@ -92,57 +104,69 @@ function usageRing(pct) {
   return s;
 }
 
-function miniTile(x) {
-  const t = tile(x);
-  t.classList.add('mini');
-  return t;
-}
-
-// The agents the user last heard from: what asks and works first, then the newest.
-let recentWorkers = null;
-let recentSessions = null;
-let recentCache = [];
-function recentAgents() {
-  if (recentWorkers === S.workers && recentSessions === S.sessions) return recentCache;
-  recentWorkers = S.workers;
-  recentSessions = S.sessions;
-  // One given to the user (released) is with their sessions now.
-  const items = [...S.workers.filter((w) => w.state !== 'released').map(fromWorker), ...S.sessions.map(fromSession)]
-    .filter((x) => !x.archived);
-  const named = items.filter((x) => !x.untitled);
-  const pool = named.length ? named : items;
-  const rank = { ask: 0, work: 1 };
-  recentCache = pool.sort((a, b) => (rank[a.state] ?? 2) - (rank[b.state] ?? 2) || b.since - a.since).slice(0, RECENT.agents);
-  return recentCache;
-}
+const isSubswarm = (t) => !!(t.shikigami || t.by === 'seimei' || t.multi || t.kind === 'subswarm');
+const threadAttn = (t) => Number(t.attn || t.asks || 0) || (t.state === 'asking' || t.state === 'failed' ? 1 : 0);
+const threadIcon = (t) => svg(isSubswarm(t) ? SUBSWARM : THR, 20);
 
 // Persistent drawer nodes so SSE ticks patch in place without dropping focus or restarting animations.
 let ui = null;
 const threadNodes = new Map();
-const agentNodes = new Map();
-const watchNodes = new Map();
+let archExpanded = false;
+let archRows = null;
+let archFetch = 0;
+
+async function loadArchived() {
+  const gen = ++archFetch;
+  const r = await getJSON('api/threads');
+  if (gen !== archFetch) return;
+  archRows = Array.isArray(r?.threads) ? r.threads.filter((t) => t.archived) : [];
+  renderDrawer();
+}
+
+function toggleArch() {
+  archExpanded = !archExpanded;
+  if (archExpanded && !archRows) loadArchived();
+  renderDrawer();
+}
 
 function ensureUI() {
   if (ui) return ui;
   const seimei = item(glyph(), brand(), { run: () => nav.go('chat') });
   const seimeiLbl = seimei.querySelector('.lbl');
-  const search = item(svg(SEARCH, 22), 'Search', { run: () => nav.go('search') });
-  const hrs = [el('hr'), el('hr'), el('hr'), el('hr')];
-  const hdThreads = head('Side threads', () => nav.go('threads'));
-  const darch = item(svg(ARCH, 22), 'Archived', { cls: 'darch', run: () => nav.threadsArchive() });
-  const hdAgents = head('Agents', () => nav.go('agents'));
-  const hdWatches = head('Watches', () => nav.go('watches'));
-  const files = item(svg(FILES, 22), 'Files', { run: () => nav.go('files') });
+  const dsec = el('div', 'dsec');
+  const dsecLbl = el('button', 'dsec-lbl', 'Threads');
+  dsecLbl.type = 'button';
+  dsecLbl.addEventListener('click', () => pick(() => nav.go('threads')));
+  const dsecAdd = el('button', 'dsec-add sl');
+  dsecAdd.type = 'button';
+  dsecAdd.setAttribute('aria-label', 'New side thread');
+  dsecAdd.append(svg(PLUS, 20));
+  dsecAdd.addEventListener('click', () => pick(() => openDraft()));
+  dsec.append(dsecLbl, dsecAdd);
+  const darchTrail = el('span', 'dtrail');
+  const darchCount = el('span', 'dcount');
+  const darchChev = svg(ICON.chev, 18);
+  darchChev.classList.add('dchev');
+  darchTrail.append(darchCount, darchChev);
+  const darch = item(svg(ARCH, 20), 'Archived', { cls: 'darch', run: toggleArch, trail: darchTrail });
+  darch.setAttribute('aria-expanded', 'false');
+  const trajectory = item(svg(TRAJ, 20), 'Trajectory', { run: () => nav.go('trajectory') });
+  const tasks = item(svg(TASKS, 20), 'Tasks', { run: () => nav.go('tasks') });
+  const search = item(svg(SEARCH, 20), 'Search', { run: () => nav.go('search') });
+  const agents = item(svg(AGENTS, 20), 'Agents', { run: () => nav.go('agents') });
+  const watches = item(svg(WATCH_ICON.time, 20), 'Watches', { run: () => nav.go('watches') });
+  const files = item(svg(FILES, 20), 'Files', { run: () => nav.go('files') });
+  const hrs = [el('hr'), el('hr')];
 
   const uRing = usageRing(0);
   const uFill = uRing.querySelector('.f');
   const uTime = el('time');
   uTime.hidden = true;
   const usage = item(uRing, 'Usage', { trail: uTime, run: () => nav.go('usage') });
-  const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
+  const settings = item(svg(TUNE, 20), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { seimei, seimeiLbl, search, hrs, hdThreads, darch, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { seimei, seimeiLbl, dsec, dsecLbl, dsecAdd, darch, darchCount, darchChev, trajectory, tasks, search, agents, watches, files, hrs, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -155,90 +179,71 @@ export function renderDrawer() {
   const b = brand();
   if (d.seimeiLbl && d.seimeiLbl.textContent !== b) d.seimeiLbl.textContent = b;
   setOn(d.seimei, tab === 'chat' && !open);
-  setBadge(d.seimei, S.unread || 0);
-  setOn(d.search, tab === 'search' && !open);
-  setOn(d.hdThreads, tab === 'threads' && !open);
-  parts.push(d.seimei, d.search, d.hrs[0], d.hdThreads);
+  const chatAttn = hooks.seimeiAttnCount?.() || 0;
+  setAttn(d.seimei, chatAttn);
+  setCount(d.seimei, chatAttn ? 0 : (S.unread || 0));
+  parts.push(d.seimei, d.dsec);
 
   const liveThreads = new Set();
-  for (const t of S.threads.slice(0, RECENT.threads)) {
+  for (const t of S.threads.slice(0, 6)) {
     liveThreads.add(t.id);
+    const iconKey = isSubswarm(t) ? 'sub' : 'user';
     let rec = threadNodes.get(t.id);
     if (!rec) {
-      const node = item(svg(THR, 22), t.name, { run: () => nav.thread(t.id) });
-      rec = { el: node, lbl: node.querySelector('.lbl') };
+      const icon = threadIcon(t);
+      const node = item(icon, t.name, { run: () => nav.thread(t.id) });
+      rec = { el: node, lbl: node.querySelector('.lbl'), icon, iconKey };
       threadNodes.set(t.id, rec);
+    } else if (rec.iconKey !== iconKey) {
+      const nextIcon = threadIcon(t);
+      rec.icon.replaceWith(nextIcon);
+      rec.icon = nextIcon;
+      rec.iconKey = iconKey;
     }
     if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
     setOn(rec.el, open?.kind === 'thread' && open.id === t.id);
-    setBadge(rec.el, t.unread || 0);
+    const attn = threadAttn(t);
+    setAttn(rec.el, attn);
+    setCount(rec.el, attn ? 0 : (t.unread || 0));
     parts.push(rec.el);
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
-  if (S.threadsArchived) parts.push(d.darch);
-  setOn(d.hdAgents, tab === 'agents' && !open);
-  parts.push(d.hrs[1], d.hdAgents);
 
-  const liveAgents = new Set();
-  for (const x of recentAgents()) {
-    const key = `${x.kind}:${x.id}`;
-    liveAgents.add(key);
-    const tileKey = `${x.state}:${!!x.bad}:${x.end || ''}:${x.name}:${x.project || ''}`;
-    const projText = x.project && x.project !== x.name ? x.project : '';
-    const timeText = x.state === 'done' ? when(x.since) : short(x.since);
-    const isActive = open?.kind === x.kind && String(open.id) === String(x.id);
-    let rec = agentNodes.get(key);
-    if (!rec) {
-      const nameEl = el('b', null, x.name);
-      const projEl = el('small', null, projText);
-      const timeEl = el('time', null, timeText);
-      const tEl = miniTile(x);
-      const node = item(tEl, [nameEl, projEl], { cls: `ag ${x.state}`, on: isActive, run: () => nav.agent(x.kind, x.id), trail: timeEl });
-      rec = { el: node, tile: tEl, tileKey, nameEl, projEl, timeEl };
-      agentNodes.set(key, rec);
-    } else {
-      const cls = `ditem sl ag ${x.state}${isActive ? ' on' : ''}`;
-      if (rec.el.className !== cls) rec.el.className = cls;
-      if (isActive) rec.el.setAttribute('aria-current', 'page');
-      else rec.el.removeAttribute('aria-current');
-      if (rec.nameEl.textContent !== x.name) rec.nameEl.textContent = x.name;
-      if (rec.projEl.textContent !== projText) rec.projEl.textContent = projText;
-      if (rec.timeEl.textContent !== timeText) rec.timeEl.textContent = timeText;
-      if (rec.tileKey !== tileKey) {
-        const nextTile = miniTile(x);
-        rec.tile.replaceWith(nextTile);
-        rec.tile = nextTile;
-        rec.tileKey = tileKey;
+  const archCount = S.threadsArchived || archRows?.length || 0;
+  d.darch.hidden = !archCount;
+  d.darchCount.textContent = archCount ? String(archCount) : '';
+  d.darch.classList.toggle('open', archExpanded);
+  d.darch.setAttribute('aria-expanded', String(archExpanded));
+  if (archCount) {
+    parts.push(d.darch);
+    if (archExpanded) {
+      for (const t of archRows || []) {
+        const node = item(threadIcon(t), t.name, { run: () => nav.thread(t.id), cls: 'arch' });
+        setOn(node, open?.kind === 'thread' && open.id === t.id);
+        const attn = threadAttn(t);
+        setAttn(node, attn);
+        setCount(node, attn ? 0 : (t.unread || 0));
+        parts.push(node);
       }
     }
-    parts.push(rec.el);
   }
-  for (const k of [...agentNodes.keys()]) if (!liveAgents.has(k)) agentNodes.delete(k);
-  setOn(d.hdWatches, tab === 'watches' && !open);
-  parts.push(d.hrs[2], d.hdWatches);
 
-  const liveWatches = new Set();
-  for (const w of S.watches.slice(0, RECENT.watches)) {
-    const key = `${w.group || 'ping'}:${w.title}`;
-    liveWatches.add(key);
-    const dueText = w.group === 'time' ? due(w.at) : '';
-    let rec = watchNodes.get(key);
-    if (!rec) {
-      const timeEl = el('time', null, dueText);
-      timeEl.hidden = !dueText;
-      const node = item(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 22), w.title, { run: () => nav.go('watches'), trail: timeEl });
-      rec = { el: node, timeEl };
-      watchNodes.set(key, rec);
-    } else {
-      if (rec.timeEl.textContent !== dueText) rec.timeEl.textContent = dueText;
-      rec.timeEl.hidden = !dueText;
-    }
-    parts.push(rec.el);
-  }
-  for (const k of [...watchNodes.keys()]) if (!liveWatches.has(k)) watchNodes.delete(k);
-  parts.push(d.hrs[3]);
+  parts.push(d.hrs[0]);
+  setOn(d.trajectory, tab === 'trajectory' && !open);
+  setOn(d.tasks, tab === 'tasks' && !open);
+  setCount(d.tasks, S.tasksCount || 0);
+  setOn(d.search, tab === 'search' && !open);
+  setOn(d.agents, tab === 'agents' && !open);
+  parts.push(d.trajectory, d.tasks, d.search, d.agents, d.hrs[1]);
+
+  // Compact 1-row sidebar items: Watches (via /api/panels) and Files with quiet muted counts.
+  const watchPanel = (S.panels || []).find((p) => p && p.id === 'watches');
+  const watchCount = watchPanel?.badge ? Number(watchPanel.badge) || S.watches.length : S.watches.length;
+  setOn(d.watches, tab === 'watches' && !open);
+  setCount(d.watches, watchCount);
   setOn(d.files, tab === 'files' && !open);
-  parts.push(d.files);
+  setCount(d.files, S.filesCount || 0);
+  parts.push(d.watches, d.files);
   syncChildren(list, parts);
   syncDrawerFade();
 

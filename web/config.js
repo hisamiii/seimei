@@ -1,12 +1,14 @@
 // Server config sheet: inspect and save non-secret config.toml sections from Settings.
-import { S, el, getJSON, toLogin, snack, ask, EFFORTS as EFFORT_LEVELS } from './util.js';
+import { S, el, getJSON, toLogin, snack, ask, EFFORTS as EFFORT_LEVELS, harnessItems, harnessLabel } from './util.js';
 import { sheet, sheetOpen, showSheet } from './sheet.js';
 import { applyServerTheme } from './theme.js';
 
 const BUILTIN_PLUGINS = ['desktop', 'browser', 'music', 'queue', 'watch', 'peers'];
-const THEME_PRESETS = ['catppuccin', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
+const THEME_PRESETS = ['catppuccin', 'oled', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
 const THEME_MODES = ['system', 'light', 'dark'];
 const EFFORTS = ['', ...EFFORT_LEVELS];
+const WORKER_PERMS = ['auto', 'bypass', 'ask'];
+const WORKER_PERM_LABELS = { auto: 'Auto (workspace autonomous)', bypass: 'Bypass (hands-off)', ask: 'Ask first' };
 const PERM_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'];
 const PERM_LABELS = {
   default: 'Ask first',
@@ -18,6 +20,7 @@ const PERM_LABELS = {
 };
 const PRESET_LABELS = {
   catppuccin: 'Catppuccin',
+  oled: 'OLED',
   'rose-pine': 'Rosé Pine',
   gruvbox: 'Gruvbox',
   nord: 'Nord',
@@ -94,7 +97,7 @@ function makeDraft(cfg) {
       name: th.name || '',
     },
     dispatcher: {
-      harness: disp.harness || '',
+      harness: String(disp.harness || '').replace(/^acp:/, ''),
       model: disp.model || '',
       effort: disp.effort || '',
       cwd: disp.cwd || '~',
@@ -110,7 +113,10 @@ function makeDraft(cfg) {
       dispatcher: appr.dispatcher || 'default',
       shikigami: appr.shikigami || 'default',
     },
-    workers: { harness: workers.harness || '' },
+    workers: {
+      harness: String(workers.harness || '').replace(/^acp:/, ''),
+      permissions: workers.permissions || 'auto',
+    },
     agents,
     pluginsEnabled: new Set(enabled.filter((p) => BUILTIN_PLUGINS.includes(p))),
     extraPlugins: enabled.filter((p) => !BUILTIN_PLUGINS.includes(p)).join(', '),
@@ -205,7 +211,7 @@ function draftToPayload(d) {
       },
       models: { ...d.models },
       approvals: { ...d.approvals },
-      workers: { harness: d.workers.harness.trim() },
+      workers: { harness: d.workers.harness.trim(), permissions: d.workers.permissions || 'auto' },
       agents,
       plugins: { enabled },
       asr: {
@@ -290,80 +296,25 @@ function sectionBox(title, id, openSecs, buildBody) {
   return det;
 }
 
-function tomlVal(v) {
-  if (typeof v === 'boolean' || typeof v === 'number') return String(v);
-  if (Array.isArray(v)) return `[${v.map((x) => JSON.stringify(String(x))).join(', ')}]`;
-  return JSON.stringify(String(v ?? ''));
-}
-
-function draftToToml(d) {
-  const c = draftToPayload(d).config;
-  const out = [];
-  const sec = (name, obj) => {
-    out.push(`[${name}]`);
-    for (const [k, v] of Object.entries(obj)) {
-      if (v === '' || (Array.isArray(v) && !v.length)) continue;
-      out.push(`${k} = ${tomlVal(v)}`);
-    }
-    out.push('');
-  };
-  sec('server', c.server);
-  sec('host', c.host);
-  if (c.sessions.terminal) sec('sessions', c.sessions);
-  sec('theme', c.theme);
-  sec('dispatcher', c.dispatcher);
-  sec('models', c.models);
-  sec('approvals', c.approvals);
-  if (c.workers.harness) sec('workers', c.workers);
-  for (const [name, a] of Object.entries(c.agents)) sec(`agents.${name}`, a);
-  sec('plugins', c.plugins);
-  const { sources, ...asrRest } = c.asr;
-  sec('asr', asrRest);
-  sec('asr.sources', sources);
-  sec('voice', c.voice);
-  return out.join('\n').trim() + '\n';
-}
-
-function parseTomlValue(raw) {
-  const s = raw.trim();
-  if (s === 'true') return true;
-  if (s === 'false') return false;
-  if (s.startsWith('"') && s.endsWith('"')) {
-    try { return JSON.parse(s); } catch { return s.slice(1, -1); }
-  }
-  if (s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1);
-  if (s.startsWith('[') && s.endsWith(']')) {
-    const inner = s.slice(1, -1).trim();
-    if (!inner) return [];
-    return inner.split(',').map((p) => String(parseTomlValue(p.trim()))).filter(Boolean);
-  }
-  const n = Number(s);
-  return Number.isFinite(n) && s !== '' ? n : s;
-}
-
-function tomlToDraft(text, fallbackCfg) {
-  const cfg = structuredClone(fallbackCfg || {});
-  let cur = cfg;
-  for (const rawLine of String(text || '').split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, '').trim();
-    if (!line) continue;
-    const mSec = line.match(/^\[([^\]]+)\]$/);
-    if (mSec) {
-      cur = cfg;
-      for (const part of mSec[1].split('.').map((p) => p.trim())) {
-        if (!cur[part] || typeof cur[part] !== 'object') cur[part] = {};
-        cur = cur[part];
-      }
-      continue;
-    }
-    const eq = line.indexOf('=');
-    if (eq > 0) {
-      const k = line.slice(0, eq).trim();
-      const v = parseTomlValue(line.slice(eq + 1));
-      cur[k] = v;
+function harnessOptions(d, current) {
+  const seen = new Set(['']);
+  const opts = [''];
+  for (const h of harnessItems()) {
+    if (h.id && !seen.has(h.id)) {
+      seen.add(h.id);
+      opts.push(h.id);
     }
   }
-  return makeDraft(cfg);
+  for (const a of d.agents) {
+    const id = a.name.trim().replace(/^acp:/, '');
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      opts.push(id);
+    }
+  }
+  const cur = String(current || '').replace(/^acp:/, '');
+  if (cur && !seen.has(cur)) opts.push(cur);
+  return opts;
 }
 
 export async function openServerConfig() {
@@ -377,6 +328,7 @@ export async function openServerConfig() {
     baseCfg: data.config || {},
     draft: makeDraft(data.config || {}),
     toml: data.toml || '',
+    serverToml: data.toml || '',
     meta: data.meta || {},
     dirtyForm: false,
     dirtyToml: false,
@@ -418,7 +370,7 @@ export async function openServerConfig() {
       nodes.push(b);
     }
 
-    // Form vs Raw TOML toggle with two-way draft sync.
+    // Form vs Raw TOML toggle: each mode edits the server's canonical /api/config representation directly.
     const seg = el('div', 'tseg');
     seg.setAttribute('role', 'radiogroup');
     seg.setAttribute('aria-label', 'Editor mode');
@@ -427,24 +379,22 @@ export async function openServerConfig() {
       btn.type = 'button';
       btn.setAttribute('role', 'radio');
       btn.setAttribute('aria-checked', String(state.mode === m));
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         if (state.mode === m) return;
-        state.error = null;
-        if (m === 'toml' && state.dirtyForm) {
-          try {
-            state.toml = draftToToml(state.draft);
-            state.dirtyToml = true;
-            state.dirtyForm = false;
-          } catch (e) {
-            state.error = e.message;
-            render({ scrollTop: false });
-            return;
-          }
-        } else if (m === 'form' && state.dirtyToml) {
-          state.draft = tomlToDraft(state.toml, state.baseCfg);
-          state.dirtyForm = true;
+        if (isDirty()) {
+          const ok = await ask({
+            headline: 'Switch editor mode?',
+            body: 'Unsaved edits in this tab will be discarded.',
+            confirm: 'Switch',
+            danger: true,
+          });
+          if (!ok) return;
+          state.draft = makeDraft(state.baseCfg);
+          state.toml = state.serverToml;
+          state.dirtyForm = false;
           state.dirtyToml = false;
         }
+        state.error = null;
         state.mode = m;
         render({ scrollTop: false });
       });
@@ -490,8 +440,9 @@ export async function openServerConfig() {
       }));
 
       nodes.push(sectionBox('Dispatcher & models', 'dispatcher', state.openSecs, (b) => {
+        const hOpts = harnessOptions(d, d.dispatcher.harness);
         b.append(
-          fieldInput('Dispatcher harness', d.dispatcher.harness, (v) => { d.dispatcher.harness = v; markForm(); }, { placeholder: 'default or agent name' }),
+          fieldSelect('Dispatcher harness', d.dispatcher.harness, hOpts, (v) => { d.dispatcher.harness = v; markForm(); }, (v) => (v ? harnessLabel(v) : 'Default')),
           fieldInput('Dispatcher model', d.dispatcher.model, (v) => { d.dispatcher.model = v; markForm(); }, { placeholder: 'uses work model' }),
           fieldSelect('Reasoning effort', d.dispatcher.effort, EFFORTS, (v) => { d.dispatcher.effort = v; markForm(); }, (v) => v || 'Default'),
           fieldInput('Working directory', d.dispatcher.cwd, (v) => { d.dispatcher.cwd = v; markForm(); }, { placeholder: '~' }),
@@ -501,12 +452,13 @@ export async function openServerConfig() {
           fieldSelect('Quick model', d.models.quick, MODEL_TIERS, (v) => { d.models.quick = v; markForm(); }),
           fieldSelect('Max context', d.models.context, CONTEXT_SIZES, (v) => { d.models.context = v; markForm(); }),
           fieldSelect('Dispatcher approvals', d.approvals.dispatcher, PERM_MODES, (v) => { d.approvals.dispatcher = v; markForm(); }, (v) => PERM_LABELS[v] || v),
-          fieldSelect('Shikigami ceiling', d.approvals.shikigami, PERM_MODES, (v) => { d.approvals.shikigami = v; markForm(); }, (v) => PERM_LABELS[v] || v),
+          fieldSelect('Worker permissions', d.workers.permissions, WORKER_PERMS, (v) => { d.workers.permissions = v; markForm(); }, (v) => WORKER_PERM_LABELS[v] || v),
         );
       }));
 
       nodes.push(sectionBox('Agents & workers', 'agents', state.openSecs, (b) => {
-        b.append(fieldInput('Default worker harness', d.workers.harness, (v) => { d.workers.harness = v; markForm(); }, { placeholder: 'default or agent name' }));
+        const wOpts = harnessOptions(d, d.workers.harness);
+        b.append(fieldSelect('Default worker harness', d.workers.harness, wOpts, (v) => { d.workers.harness = v; markForm(); }, (v) => (v ? harnessLabel(v) : 'Default')));
         d.agents.forEach((a, idx) => {
           const card = el('div', 'cfg-sub');
           const head = el('div', 'cfg-sub-hd');
@@ -629,6 +581,7 @@ export async function openServerConfig() {
         state.baseCfg = res.config || {};
         state.draft = makeDraft(state.baseCfg);
         state.toml = res.toml || '';
+        state.serverToml = state.toml;
         state.dirtyForm = false;
         state.dirtyToml = false;
         state.meta = res.meta || state.meta;

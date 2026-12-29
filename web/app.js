@@ -3,18 +3,17 @@ import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView,
 import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, setCommands } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, sessionOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
-import { showWatches, showFiles, setPanels } from './pages.js';
+import { showWatches, showFiles, setPanels, loadWatches } from './pages.js';
 import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
-import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
+import { setTasks, loadTasks, renderTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
 import { account } from './account.js';
 import './local.js';
 import './voice.js';
 import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
 import { artifactOpen, closeArtifact } from './artifact.js';
 import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
-import { initLoader } from './loader.js';
 
 let lastId = 0;
 let replayingReset = false;
@@ -45,26 +44,36 @@ const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT)
 // ---------- pages ----------
 
 // The drawer's destinations; chat is home.
-const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
-const TITLES = { search: 'Search', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
+const TABS = ['chat', 'trajectory', 'tasks', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
+const TITLES = { trajectory: 'Trajectory', tasks: 'Tasks', search: 'Search', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
 const titleFor = (tab) => (tab === 'chat' ? brand() : TITLES[tab]);
-const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
-const SHOW = { search: showSearch, threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
+const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t === 'tasks' ? 'tasks-page' : t)]));
+const SHOW = {
+  trajectory: () => showLane('t'),
+  tasks: () => { ensureTasks(); renderTasks(); },
+  search: showSearch,
+  threads: showThreads,
+  agents: showAgents,
+  watches: showWatches,
+  files: showFiles,
+  usage: renderUsage,
+};
 
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'chat';
   if (pageOpen()) closePage();
   const was = S.tab;
   S.tab = tab;
+  S.lane = tab === 'trajectory' ? 't' : tab === 'tasks' ? 'k' : 'c';
   for (const t of TABS) pages[t].hidden = t !== tab;
   document.body.dataset.tab = tab;
+  document.body.dataset.lane = S.lane;
   // Top level: the new destination fades in; no slide between nav destinations
   if (was && was !== tab && !reduced()) pages[tab].animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: 'linear(0, .241, .548, .757, .876, .938, .97, .986, .993, .997, 1)' });
   if (tab === 'chat') {
+    showLane('c');
     // Back at the bottom only if the reader was following when they left
-    if (was !== 'chat' && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
-    if (S.lane === 't') showLane('t');
-    else if (S.lane === 'k') ensureTasks();
+    if (was !== 'chat' && following()) requestAnimationFrame(toBottom);
   } else SHOW[tab]?.();
   chrome();
   lift();
@@ -72,11 +81,11 @@ function show(tab) {
 }
 
 // The top bar fills with surface-container once its screen has moved off its rest (M3 app bars on scroll).
-// The chat rests at its end; the other pages at their top.
+// Chat and Trajectory rest at their end; the other pages at their top.
 let liftFrame = 0;
 function lift() {
   const sc = pages[S.tab];
-  const off = S.tab === 'chat' && S.lane !== 'k' ? !nearBottom() : sc.scrollTop > 0;
+  const off = S.tab === 'chat' || S.tab === 'trajectory' ? !nearBottom(sc) : sc.scrollTop > 0;
   document.body.classList.toggle('lifted', off);
 }
 hooks.lift = lift;
@@ -88,7 +97,7 @@ for (const t of TABS) pages[t].addEventListener('scroll', liftSoon, { passive: t
 // Chat is home: other pages sit one step of history above it, so the phone's back button returns to the chat.
 function go(tab) {
   if (tab === S.tab) {
-    pages[tab].scrollTo({ top: tab === 'chat' ? pages[tab].scrollHeight : 0, behavior: reduced() ? 'auto' : 'smooth' });
+    pages[tab].scrollTo({ top: tab === 'chat' || tab === 'trajectory' ? pages[tab].scrollHeight : 0, behavior: reduced() ? 'auto' : 'smooth' });
     return;
   }
   if (tab === 'chat') {
@@ -103,6 +112,7 @@ function go(tab) {
   else history.replaceState({ tab }, '', `#${tab}`);
   show(tab);
 }
+hooks.goTab = go;
 
 // What runs once the history entry being left is gone (a page or the drawer closing, then where the user goes).
 let afterPop = null;
@@ -191,10 +201,11 @@ document.addEventListener('keydown', (e) => {
 // News for the user in seimei's chat while it is out of view: the drawer's seimei count, and the badge on a thread page's back button.
 const chatInView = () => S.tab === 'chat' && !pageOpen() && !document.hidden;
 hooks.seimeiNewsCount = () => (chatInView() ? 0 : (S.unread || 0) + waitingApprovals().length);
+hooks.seimeiAttnCount = () => (chatInView() ? 0 : waitingApprovals().length);
 hooks.seimeiNews = () => hooks.seimeiNewsCount() > 0;
 
 function chrome() {
-  const { asks } = agentCounts();
+  const { asks, failed } = agentCounts();
   let s = 'idle', text = '';
   if (S.tab === 'chat') ({ s, text } = S.status);
   // Away: the other pages show the last known state, and say so.
@@ -213,15 +224,14 @@ function chrome() {
   // Idle and working go without saying in the chat (its working line shows a turn); only problems and asks show.
   $('status').hidden = !text || (S.tab === 'chat' && (s === 'idle' || s === 'working'));
 
-  // The menu icon's count badge: unread threads, agents asking, or chat news while out of view.
-  const threadUnread = S.threads.reduce((a, t) => a + (t.unread || 0), 0);
-  const chatNews = S.tab !== 'chat' ? hooks.seimeiNewsCount() : 0;
-  const newsCount = asks + threadUnread + chatNews;
+  // The menu icon's attention badge: only genuine asks, failures, or waiting approvals.
+  const chatAttn = S.tab !== 'chat' ? hooks.seimeiAttnCount() : 0;
+  const attnCount = asks + failed + chatAttn;
   const badge = $('drawer-badge');
-  badge.hidden = !newsCount;
-  badge.textContent = newsCount > 99 ? '99+' : String(newsCount);
-  badge.classList.toggle('attn', asks > 0);
-  $('drawer-btn').setAttribute('aria-label', newsCount ? `Open menu, ${newsCount} new` : 'Open menu');
+  badge.hidden = !attnCount;
+  badge.textContent = attnCount > 99 ? '99+' : String(attnCount);
+  badge.classList.toggle('attn', attnCount > 0);
+  $('drawer-btn').setAttribute('aria-label', attnCount ? `Open menu, ${attnCount} needing attention` : 'Open menu');
   renderDrawer();
 }
 hooks.chrome = chrome;
@@ -398,9 +408,9 @@ function connect() {
     if (gen !== connGen) return;
     replayingReset = false;
     retryDelay = 2000;
-    // The board's changes while away went by on the stream: refresh now if visible, else when the Tasks lane opens.
+    // The board's changes while away went by on the stream: refresh now if visible, else when Tasks opens.
     tasksStale = true;
-    if (S.tab === 'chat' && S.lane === 'k') ensureTasks();
+    if (S.tab === 'tasks') ensureTasks();
     refreshPage();
     S.online = true;
     S.awaySince = null;
@@ -571,6 +581,9 @@ async function start() {
     S.session = r.state;
     setWorkers({ list: r.workers, total: r.workers.length });
     if (r.threads) setThreads(r.threads);
+    if (Array.isArray(r.panels)) setPanels(r.panels);
+    else loadWatches();
+    loadTasks();
   }
   autosize();
   // Deep links (#thread=, #worker/, #session/) open their page cleanly.
@@ -584,5 +597,4 @@ async function start() {
 }
 
 initTheme();
-initLoader();
 start();

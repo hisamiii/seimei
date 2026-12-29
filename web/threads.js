@@ -1,6 +1,6 @@
 // Side threads: their list and archive, and the sheets of a thread's page (details, its model, send to seimei, make it a shikigami).
 // The page itself is the agent page's (agents.js, kind 'thread').
-import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, getJSON, snack, ICON } from './util.js';
+import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, harnessItems, harnessLabel, createArchiveView, getJSON, snack, ICON } from './util.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { group, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows, refreshRelativeTimes, pageFocused, nextRelativeDelay } from './agents.js';
 
@@ -213,9 +213,12 @@ export async function sendSheet(r) {
 // Make this a shikigami: a summon with the thread's text as context; the thread is read-only after.
 async function shikigamiSheet(r, changed) {
   if (!cwd) await refreshAll(true);
-  const models = harnessModels(r);
-  const efforts = harnessEfforts(r);
-  const pick = { model: r.model || models[0] || 'opus', effort: 'high' };
+  const items = harnessItems();
+  const pick = {
+    harness: (r.harness || S.defaultHarness || items[0]?.id || '').replace(/^acp:/, ''),
+    model: r.model || '',
+    effort: 'high',
+  };
   const field = (tag, cls, value, label) => {
     const f = el(tag, cls);
     if (tag === 'input') f.type = 'text';
@@ -229,26 +232,52 @@ async function shikigamiSheet(r, changed) {
   folder.spellcheck = false;
   const task = field('textarea', 'sfield', '', 'Task');
   task.placeholder = 'What it should do';
+
+  const dynamic = el('div', 'shiki-dyn');
+  let curEfforts = [];
+  function syncHarness() {
+    const fake = { ...r, harness: pick.harness };
+    const models = harnessModels(fake);
+    curEfforts = harnessEfforts(fake);
+    if (!models.includes(pick.model)) {
+      const hObj = S.harnesses?.[pick.harness];
+      pick.model = hObj?.default_model && models.includes(hObj.default_model) ? hObj.default_model : (models[0] || '');
+    }
+    if (curEfforts.length && !curEfforts.includes(pick.effort)) {
+      pick.effort = curEfforts.includes('high') ? 'high' : curEfforts[0];
+    }
+    const nodes = [];
+    if (models.length) nodes.push(el('p', 'lab', 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; }, humanModel));
+    if (curEfforts.length) nodes.push(el('p', 'lab', 'Effort'), sheetSeg(curEfforts, pick.effort, (v) => { pick.effort = v; }, humanEffort));
+    dynamic.replaceChildren(...nodes);
+  }
+  syncHarness();
+
   const parts = [el('p', 'lab', 'Name'), name, el('p', 'lab', 'Folder'), folder];
-  if (models.length) parts.push(el('p', 'lab', 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; }, humanModel));
-  if (efforts.length) parts.push(el('p', 'lab', 'Effort'), sheetSeg(efforts, pick.effort, (v) => { pick.effort = v; }, humanEffort));
-  parts.push(el('p', 'lab', 'Task'), task);
+  if (items.length > 1) {
+    parts.push(el('p', 'lab', 'Harness'), sheetSeg(items.map((h) => h.id), pick.harness, (v) => {
+      pick.harness = v;
+      syncHarness();
+    }, (id) => harnessLabel(id)));
+  }
+  parts.push(dynamic, el('p', 'lab', 'Task'), task);
   const { ok } = sheetForm({
     view: 'tshiki',
-    title: 'Make this a shikigami',
+    title: 'Start agent',
     parts,
-    okLabel: 'Summon',
+    okLabel: 'Start',
     disabled: true,
     canSubmit: () => !!task.value.trim(),
     onCancel: () => threadDetails(r, changed),
     onOk: async ({ fail }) => {
       const body = { name: name.value.trim(), cwd: folder.value.trim(), model: pick.model, task: task.value.trim() };
-      if (efforts.length) body.effort = pick.effort;
+      if (pick.harness) body.harness = pick.harness;
+      if (curEfforts.length) body.effort = pick.effort;
       const res = await postJSON(`api/threads/${r.id}/shikigami`, body);
       if (!res.ok) return fail(res.error);
       closeSheet();
       changed(res.thread);
-      snack(`Summoned ${res.name}`, { label: 'Open', run: () => openWorker(res.worker) });
+      snack(`Started ${res.name}`, { label: 'Open', run: () => openWorker(res.worker) });
     },
   });
   task.addEventListener('input', () => { ok.disabled = !task.value.trim(); });

@@ -4,7 +4,7 @@
 // theme-boot.js puts the last tokens back before the first paint.
 
 const KEY = 'seimei.theme', VARS = 'seimei.themeVars', SEED = 'seimei.themeSeed';
-const THEMES = ['catppuccin', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
+const THEMES = ['catppuccin', 'oled', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
 const files = {};
 const dark = matchMedia('(prefers-color-scheme: dark)');
 let serverSeed = load(SEED);
@@ -37,12 +37,13 @@ export function prefs() {
   const base = {
     theme: serverCfg?.preset || 'catppuccin',
     mode: serverCfg?.mode || 'system',
+    flavor: serverCfg?.flavor || 'mocha',
     accent: serverCfg?.accent || null,
     seed: serverCfg?.seed || null,
   };
   const saved = load(KEY) || {};
   const p = { ...base };
-  for (const k of ['theme', 'mode', 'accent', 'seed']) {
+  for (const k of ['theme', 'mode', 'flavor', 'accent', 'seed']) {
     if (saved[k] !== undefined && saved[k] !== null) p[k] = saved[k];
   }
   if (!list.includes(p.theme)) p.theme = list.includes(base.theme) ? base.theme : 'catppuccin';
@@ -112,14 +113,25 @@ async function material(f, isDark, seed) {
   return t;
 }
 
-// The tokens of [name] on one side, with its accent (Catppuccin) or seed (Material You).
+// The tokens of [name] on one side, with its flavor/accent (Catppuccin/OLED) or seed (Material You).
 export async function tokens(name, isDark, p = prefs()) {
   const f = await file(name);
   if (f.dynamic) return material(f, isDark, seedOf(p));
   const side = isDark ? 'dark' : 'light';
   const t = { ...f[side] };
-  const acc = f.accents && (p.accent || f.accent);
-  if (acc && f.accents[side][acc]) Object.assign(t, f.accents[side][acc]);
+  if (isDark && f.flavors && p.flavor && f.flavors[p.flavor]) Object.assign(t, f.flavors[p.flavor]);
+  const accSrc = f.accents ? f : (name === 'oled' ? await file('catppuccin') : null);
+  const acc = accSrc?.accents && (p.accent || f.accent || accSrc.accent);
+  if (acc && accSrc.accents[side][acc]) {
+    Object.assign(t, accSrc.accents[side][acc]);
+    if (name === 'oled') {
+      const s = t.surface;
+      t['on-primary'] = isDark ? '#000000' : '#ffffff';
+      t.tint = mix(t.primary, s, isDark ? .08 : .07);
+      if (isDark) t['primary-container'] = mix(t['primary-container'], s, .75);
+    }
+  }
+  if (isDark && f.flavors && p.flavor && f.flavors[p.flavor]?.['on-primary']) t['on-primary'] = f.flavors[p.flavor]['on-primary'];
   if (!t['on-error']) t['on-error'] = isDark ? mix(t.error, '#000000', .18) : '#ffffff';
   if (!t['on-ok']) t['on-ok'] = isDark ? mix(t.ok, '#000000', .18) : '#ffffff';
   return t;

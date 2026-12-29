@@ -2,8 +2,10 @@
 // Now: what needs the user, what runs and how far, and each shikigami's next.
 // All tasks: one row per project; done items fold into "N done", and work done over a day ago goes to the Archived row.
 // The user ticks their own tasks (with Undo); a task with a shikigami opens its page.
-import { $, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel, ICON, createArchiveView } from './util.js';
+import { $, S, hooks, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel, ICON, createArchiveView } from './util.js';
 import { openWorker, marked } from './agents.js';
+import { md, mdInline } from './md.js';
+import { sheet, showSheet, closeSheet } from './sheet.js';
 
 let board = keep.read('tasks') || { tasks: [], projects: [], archived: 0 };
 const VIEW = 'seimei.tb.view';
@@ -31,16 +33,28 @@ let lastBoardKey = '';
 let swiping = false;
 let deferredRender = false;
 
+function syncTaskCounts() {
+  const live = active();
+  const count = live.length;
+  const needs = live.filter((t) => t.state === 'asks' || t.state === 'review' || mine(t)).length;
+  if (S.tasksCount !== count || S.tasksNeeds !== needs) {
+    S.tasksCount = count;
+    S.tasksNeeds = needs;
+    hooks.drawer?.();
+  }
+}
+
 export function setTasks(b) {
   const moved = (b.archived || 0) !== board.archived;
   const next = { tasks: b.tasks || [], projects: b.projects || [], archived: b.archived || 0 };
   const key = JSON.stringify(next);
   if (key === lastBoardKey && root().childElementCount > 0) return;
   board = next;
+  syncTaskCounts();
   keep.later('tasks', () => board);
   if (arch.isOpen() && moved) loadArch();
   lastBoardKey = key;
-  if (!root().hidden) {
+  if (!$('tasks-page').hidden) {
     if (swiping) deferredRender = true;
     else renderTasks();
   }
@@ -116,16 +130,88 @@ function stale(t) {
 
 const untouched = (days) => el('span', 'sw', `untouched ${days} days`);
 
+const STATE_LABELS = {
+  asks: 'Question',
+  review: 'Needs review',
+  running: 'Running',
+  open: 'Open',
+  paused: 'Paused',
+  done: 'Done',
+};
+
+function taskDetailSheet(t) {
+  const body = [];
+  const headBox = el('div', 'dhead');
+  const h = el('h2');
+  h.innerHTML = mdInline(t.title || 'Task');
+  const subParts = [t.id, STATE_LABELS[t.state] || t.state, t.project, t.owner && t.owner !== t.project && (t.owner === 'you' ? 'Your task' : t.owner)].filter(Boolean);
+  headBox.append(h, el('div', 'sub', subParts.join(', ')));
+  body.push(headBox);
+
+  const notes = t.body || t.description || t.notes || t.detail || '';
+  if (notes) {
+    const desc = el('div', 'tdet-md md-body');
+    desc.innerHTML = md(notes);
+    body.push(desc);
+  }
+
+  const ss = t.steps || [];
+  if (ss.length) {
+    const list = el('div', 'tdet-steps m3x-seg');
+    for (const s of ss) {
+      const done = s.state === 'completed';
+      const cur = s.state === 'in_progress';
+      const item = el('div', `tdet-step${done ? ' done' : cur ? ' run' : ''}`);
+      const ico = svg(done ? ICON.check : cur ? ICON.spark : OPEN_DOT, 16);
+      const txt = el('span');
+      txt.innerHTML = mdInline(s.title || '');
+      item.append(ico, txt);
+      list.append(item);
+    }
+    body.push(list);
+  }
+
+  const info = el('div', 'info-list m3x-seg');
+  const addInfo = (k, v) => {
+    if (!v) return;
+    const r = el('div', 'info-row');
+    r.append(el('span', 'tk', k), el('span', 'tv', v));
+    info.append(r);
+  };
+  addInfo('Project', t.project);
+  addInfo('Owner', t.owner === 'you' ? 'You' : t.owner);
+  addInfo('Status', STATE_LABELS[t.state] || t.state);
+  if (t.done_at) addInfo('Completed', dayLabel(t.done_at));
+  else if (t.updated) addInfo('Updated', dayLabel(t.updated));
+  if (info.childElementCount) body.push(info);
+
+  const acts = el('div', 'dactions');
+  if (t.worker) {
+    const open = el('button', 'dbtn sl', 'Open agent');
+    open.type = 'button';
+    open.addEventListener('click', () => { closeSheet(); openWorker(t.worker); });
+    acts.append(open);
+  }
+  if (t.owner === 'you') {
+    const done = t.state === 'done';
+    const toggle = el('button', `dbtn ${t.worker ? 'tonal ' : ''}sl`, done ? 'Reopen task' : 'Mark done');
+    toggle.type = 'button';
+    toggle.addEventListener('click', () => { closeSheet(); tick(t); });
+    acts.append(toggle);
+  }
+  if (acts.childElementCount) body.push(acts);
+
+  sheet.body.replaceChildren(...body);
+  showSheet('task');
+}
+
 // A row: optional tile, title, supporting line, optional bar
 function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}) {
-  const r = el('div', `tr k-${kind}${cls}`);
-  if (t.worker) {
-    r.classList.add('go');
-    r.tabIndex = 0;
-    r.setAttribute('role', 'button');
-    r.addEventListener('click', () => openWorker(t.worker));
-    r.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openWorker(t.worker); } });
-  }
+  const r = el('div', `tr k-${kind} go${cls}`);
+  r.tabIndex = 0;
+  r.setAttribute('role', 'button');
+  r.addEventListener('click', () => taskDetailSheet(t));
+  r.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); taskDetailSheet(t); } });
   if (tile && kind === 'ask') {
     const tt = el('span', 'tt ask');
     wearShape(tt, t.owner);
@@ -157,7 +243,8 @@ function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}
   }
   const tx = el('span', 'tx');
   const tl = el('span', 'tl');
-  tl.append(...marked(t.title, q));
+  if (q) tl.append(...marked(t.title, q));
+  else tl.innerHTML = mdInline(t.title || '');
   tx.append(tl, sub(parts, cls ? t : null));
   if (run) tx.append(bar(t));
   r.append(tx);
@@ -446,6 +533,7 @@ async function tick(t, undo = true) {
   // Shown at once; the board that comes back over the stream confirms it
   t.state = done ? 'done' : 'open';
   t.done_at = done ? Date.now() / 1000 : null;
+  syncTaskCounts();
   renderTasks();
   try {
     await post(`api/tasks/${encodeURIComponent(t.id.replace(/^#/, ''))}/tick`, { done });

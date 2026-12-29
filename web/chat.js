@@ -1,15 +1,14 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
-import { md, mdBlocks } from './md.js';
-import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
+import { md, mdBlocks, mdInline } from './md.js';
+import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, reduced, flash, autosizeField } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { artifactCard } from './artifact.js';
-import { renderTasks } from './tasks.js';
 import { sentDictated } from './mic.js';
-import { tintLoader } from './loader.js';
 
 const log = $('log');
+const trajLog = $('trajectory');
 const thread = $('thread');
 const traj = $('traj');
 const older = $('older'), olderT = $('older-t'), working = $('working');
@@ -20,28 +19,34 @@ let liveText = '';
 let liveFrozenNodes = 0;
 let liveRe = null;
 
-export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
+const activeLog = () => (S.lane === 't' ? trajLog : log);
+export const nearBottom = (sc = activeLog()) => sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
 // Whether the reader sits at the bottom; content that grows later (pictures loading) keeps them there.
 let pinned = true;
+let pinnedT = true;
 export const toBottom = () => {
   if (S.lane === 'k') return;
-  log.scrollTop = log.scrollHeight;
-  pinned = true;
+  const sc = activeLog();
+  sc.scrollTop = sc.scrollHeight;
+  if (S.lane === 't') pinnedT = true;
+  else pinned = true;
   jumpState();
 };
-export const following = () => S.lane !== 'k' && pinned;
+export const following = () => (S.lane === 't' ? pinnedT : S.lane === 'c' && pinned);
 // Only a move up lets go: a scroll event can come late (a background tab fires it on return), after the thread grew below.
 let lastTop = 0;
+let lastTopT = 0;
 log.addEventListener('scroll', () => {
-  if (S.lane === 'k') {
-    pinned = false;
-    jumpState();
-    return;
-  }
   const sh = log.scrollHeight, st = log.scrollTop, ch = log.clientHeight;
   pinned = (sh - st - ch < 120) || (pinned && st >= lastTop);
   lastTop = st;
-  jumpState(sh, st, ch);
+  if (S.lane === 'c') jumpState(sh, st, ch);
+}, { passive: true });
+trajLog.addEventListener('scroll', () => {
+  const sh = trajLog.scrollHeight, st = trajLog.scrollTop, ch = trajLog.clientHeight;
+  pinnedT = (sh - st - ch < 120) || (pinnedT && st >= lastTopT);
+  lastTopT = st;
+  if (S.lane === 't') jumpState(sh, st, ch);
 }, { passive: true });
 
 // Jump to latest: while the reader is scrolled up, a button above the composer counts the rows that came in below.
@@ -54,22 +59,21 @@ jump.append(svg('M12 5v14M6 13l6 6 6-6', 20), el('span', null, 'Latest'), el('b'
 document.body.append(jump);
 function positionJump() {
   const c = document.getElementById('composer')?.getBoundingClientRect();
-  if (c?.height) jump.style.bottom = `${Math.round(innerHeight - c.top + 28)}px`;
+  if (S.tab === 'chat' && c?.height) jump.style.bottom = `${Math.round(innerHeight - c.top + 28)}px`;
+  else jump.style.bottom = '24px';
 }
 function jumpState(sh, st, ch) {
-  if (pinned) {
-    missed = 0;
+  const isPinned = S.lane === 't' ? pinnedT : pinned;
+  if (isPinned || (S.tab !== 'chat' && S.tab !== 'trajectory')) {
+    if (isPinned) missed = 0;
     if (!jump.hidden) jump.hidden = true;
     return;
   }
-  if (S.lane === 'k') {
-    if (!jump.hidden) jump.hidden = true;
-    return;
-  }
+  const sc = activeLog();
   if (sh === undefined) {
-    sh = log.scrollHeight;
-    st = log.scrollTop;
-    ch = log.clientHeight;
+    sh = sc.scrollHeight;
+    st = sc.scrollTop;
+    ch = sc.clientHeight;
   }
   const show = sh - st - ch > ch / 2;
   const revealed = show && jump.hidden;
@@ -82,23 +86,23 @@ function jumpState(sh, st, ch) {
   if (revealed) positionJump();
 }
 jump.addEventListener('click', () => {
-  const view = log.getBoundingClientRect();
+  const sc = activeLog();
+  const viewRect = sc.getBoundingClientRect();
   const behavior = reduced() ? 'auto' : 'smooth';
   const open = [...(S.lane === 't' ? traj : thread).querySelectorAll('.wcard.approval:not(.settled), .wcard.asking')].pop();
-  if (open && open.getBoundingClientRect().bottom < view.top) {
+  if (open && open.getBoundingClientRect().bottom < viewRect.top) {
     open.scrollIntoView({ block: 'center', behavior });
     return;
   }
-  log.scrollTo({ top: log.scrollHeight, behavior });
+  sc.scrollTo({ top: sc.scrollHeight, behavior });
 });
 addEventListener('resize', () => {
   jumpState();
   if (!jump.hidden) positionJump();
 });
 // Pictures loading, fonts swapping in and card buttons all grow the thread after it is drawn.
-const grow = new ResizeObserver(() => { if (pinned && S.lane !== 'k') log.scrollTop = log.scrollHeight; });
-grow.observe(thread);
-grow.observe(traj);
+new ResizeObserver(() => { if (pinned && S.tab === 'chat') log.scrollTop = log.scrollHeight; }).observe(thread);
+new ResizeObserver(() => { if (pinnedT && S.tab === 'trajectory') trajLog.scrollTop = trajLog.scrollHeight; }).observe(traj);
 
 // ---------- tool activity ----------
 
@@ -344,12 +348,173 @@ class Activity {
 
 // ---------- cards ----------
 
-const loader = (cls = '', color = null) => {
+const loader = (cls = '') => {
   const l = el('span', `loader ${cls}`.trim());
   l.append(el('i'));
-  if (color) tintLoader(l, color);
   return l;
 };
+
+// One quiet expandable pill in default Chat for any contiguous run of non-conversational tools, thoughts, and agent status updates.
+class RunPill {
+  constructor() {
+    this.node = el('div', 'run-pill');
+    this.btn = el('button', 'run-btn sl');
+    this.btn.type = 'button';
+    this.btn.setAttribute('aria-expanded', 'false');
+    this.lead = null;
+    this.leadKey = null;
+    this.lbl = el('span', 'run-lbl');
+    this.chev = svg(ICON.chev, 16);
+    this.chev.classList.add('chev');
+    this.btn.append(this.lbl, this.chev);
+    this.drawer = el('div', 'run-drawer');
+    this.drawer.hidden = true;
+    this.list = el('div', 'run-list');
+    this.trajBtn = el('button', 'run-traj sl');
+    this.trajBtn.type = 'button';
+    this.trajBtn.hidden = true;
+    this.trajBtn.dataset.lane = 't';
+    this.trajBtn.append(el('span', null, 'Open in Trajectory'), svg(ICON.chev, 16));
+    this.drawer.append(this.list, this.trajBtn);
+    this.node.append(this.btn, this.drawer);
+
+    this.doneAgents = new Set();
+    this.failedAgents = new Set();
+    this.startedAgents = new Set();
+    this.otherAgents = new Set();
+    this.toolRows = new Map();
+    this.toolsTotal = 0;
+    this.toolsRunning = 0;
+    this.toolsFailed = 0;
+    this.thoughts = 0;
+    this.hops = 0;
+    this.notes = [];
+    this.trajReplies = 0;
+    this.firstTrajId = null;
+
+    this.btn.addEventListener('click', () => {
+      const open = this.drawer.hidden;
+      this.drawer.hidden = !open;
+      this.node.classList.toggle('open', open);
+      this.btn.setAttribute('aria-expanded', String(open));
+    });
+  }
+
+  noteTraj(id) {
+    if (id && !this.firstTrajId) {
+      this.firstTrajId = id;
+      this.trajBtn.dataset.goto = String(id);
+      this.trajBtn.hidden = false;
+    }
+  }
+
+  addTool(ev) {
+    this.toolsTotal++;
+    this.toolsRunning++;
+    const row = el('div', 'run-row run-tool');
+    const name = ev.name.startsWith('mcp__') ? ev.name.split('__').pop().replace(/_/g, ' ') : ev.name;
+    row.append(svg(iconFor(ev.name), 15), el('b', null, name), el('span', null, ev.summary || ''));
+    this.list.append(row);
+    if (ev.tool_id) this.toolRows.set(ev.tool_id, { row, running: true });
+    this.update();
+  }
+
+  toolResult(ev) {
+    const rec = ev.tool_id && this.toolRows.get(ev.tool_id);
+    if (!rec || !rec.running) return;
+    rec.running = false;
+    this.toolsRunning = Math.max(0, this.toolsRunning - 1);
+    if (ev.error) {
+      this.toolsFailed++;
+      rec.row.classList.add('err');
+    }
+    this.update();
+  }
+
+  addThought(text) {
+    this.thoughts++;
+    const row = el('div', 'run-row run-thought');
+    const span = el('span', null, text);
+    row.append(svg(ICONS.Think, 15), span);
+    this.list.append(row);
+    this.update();
+    return span;
+  }
+
+  addWorker(ev) {
+    const key = ev.worker || ev.name || String(ev.id || Math.random());
+    if (ev.event === 'done') this.doneAgents.add(key);
+    else if (ev.event === 'failed') this.failedAgents.add(key);
+    else if (ev.event === 'summoned') this.startedAgents.add(key);
+    else this.otherAgents.add(key);
+    const row = el('button', `run-row run-agent sl${ev.event === 'failed' ? ' err' : ''}`);
+    row.type = 'button';
+    if (ev.worker) row.dataset.worker = ev.worker;
+    const status = ev.event === 'done' ? 'finished' : ev.event === 'failed' ? 'failed' : ev.event === 'summoned' ? 'started' : (ENDED[ev.event] || ev.event);
+    const detail = ev.event === 'summoned' ? model(ev) : oneSentence(firstLine(ev.text || ''));
+    row.append(el('b', null, ev.name || 'Agent'), el('span', null, detail ? `${status}: ${detail}` : status), svg(ICON.chev, 15));
+    this.list.append(row);
+    this.update();
+  }
+
+  addHop(ev) {
+    this.hops++;
+    const isChan = ev.type === 'channel_message' || !!ev.channel;
+    const from = ev.from_name || ev.from_worker || 'agent';
+    const to = isChan ? `#${ev.channel}` : (ev.to_name || ev.to_worker || 'agent');
+    const row = el('div', 'run-row');
+    row.append(svg(isChan ? ICONS.Channel : ICONS.Peer, 15), el('b', null, `${from} -> ${to}`), el('span', null, firstLine(ev.text || '')));
+    this.list.append(row);
+    this.update();
+  }
+
+  addNote(text, err = false) {
+    if (!text) return;
+    if (!this.notes.includes(text)) this.notes.push(text);
+    const row = el('div', `run-row${err ? ' err' : ''}`);
+    row.append(el('span', null, text));
+    this.list.append(row);
+    this.update();
+  }
+
+  addTrajReply(ev) {
+    this.trajReplies++;
+    const line = firstLine(ev.text || '');
+    if (line) {
+      const row = el('div', 'run-row');
+      row.append(el('span', null, line));
+      this.list.append(row);
+    }
+    this.update();
+  }
+
+  update() {
+    const parts = [];
+    if (this.doneAgents.size) parts.push(`${plural(this.doneAgents.size, '1 agent', 'agents')} finished`);
+    if (this.failedAgents.size) parts.push(`${plural(this.failedAgents.size, '1 agent', 'agents')} failed`);
+    if (this.startedAgents.size) parts.push(`${plural(this.startedAgents.size, '1 agent', 'agents')} started`);
+    if (this.otherAgents.size && !this.doneAgents.size && !this.failedAgents.size) parts.push(`${plural(this.otherAgents.size, '1 agent', 'agents')} updated`);
+    if (this.toolsTotal) parts.push(plural(this.toolsTotal, '1 tool', 'tools'));
+    if (this.thoughts && !this.toolsTotal && !parts.length) parts.push(plural(this.thoughts, '1 thought', 'thoughts'));
+    if (this.hops) parts.push(plural(this.hops, '1 handoff', 'handoffs'));
+    if (!parts.length && this.notes.length) parts.push(this.notes[0]);
+    if (!parts.length && this.trajReplies) parts.push(plural(this.trajReplies, '1 update', 'updates'));
+    if (this.toolsFailed && !this.failedAgents.size) parts.push(`${this.toolsFailed} failed`);
+
+    const err = this.failedAgents.size > 0 || this.toolsFailed > 0;
+    this.btn.classList.toggle('err', err);
+    const nextKey = this.toolsRunning ? 'run' : (this.toolsTotal ? 'tool' : 'note');
+    if (nextKey !== this.leadKey) {
+      const ico = this.toolsRunning ? loader('bare small') : svg(this.toolsTotal ? ICONS.Tool : ICONS.Think, 15);
+      if (this.lead) this.lead.replaceWith(ico);
+      else this.btn.prepend(ico);
+      this.lead = ico;
+      this.leadKey = nextKey;
+    }
+    const text = parts.join(', ') || 'Activity';
+    this.lbl.textContent = this.toolsRunning ? `Working, ${text}` : text;
+  }
+}
 
 // The question glyph of the Agents and Tasks ask tiles
 const ASK = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
@@ -573,7 +738,12 @@ function secretCard(ev) {
   const head = el('div', 'head');
   head.append(badge, title);
   const body = el('div', 'body task');
-  body.append(el('b', null, s.label || ''), el('p', null, s.reason || ''));
+  if (s.label) body.append(el('b', null, s.label));
+  if (s.reason) {
+    const r = el('div', 'md-body');
+    r.innerHTML = md(s.reason);
+    body.append(r);
+  }
   // Typed here, the value is not spoken. A new password to the browser, and the password managers' own opt-outs:
   // none fills the seimei login into it, and none offers to save it.
   const field = el(s.multiline ? 'textarea' : 'input', 'secret-value');
@@ -667,7 +837,10 @@ function approvalCard(ev) {
   else if (perm && ev.action === 'plan') {
     body = el('div', 'body plan');
     body.innerHTML = md(ev.detail || '');
-  } else body = el('div', `body ${question ? 'task' : 'cmd'}`, ev.detail);
+  } else if (question) {
+    body = el('div', 'body task md-body');
+    body.innerHTML = md(ev.detail || '');
+  } else body = el('div', 'body cmd', ev.detail);
   card.append(head, body);
 
   const opts = perm ? ev.options : [{ id: 'deny', label: 'Deny' }, { id: 'once', label: 'Allow' }];
@@ -930,7 +1103,11 @@ function message(ev) {
       docs.forEach((f) => box.append(localChip(f)));
       node.append(box);
     }
-    if (ev.text) node.append(document.createTextNode(ev.text));
+    if (ev.text) {
+      const body = el('div', 'ubody');
+      body.innerHTML = md(ev.text);
+      node.append(body);
+    }
   }
   node.dataset.t = ev.t;
   return node;
@@ -1093,8 +1270,8 @@ export class Renderer {
     this.byId = new Map();
     // Shikigami whose "asks" card is still open: any later event about them settles it.
     this.asks = asks;
-    // Chat: the open fold line, the last message of the user's, and whether something sits after it.
-    this.folded = null;
+    // Chat: the open activity run pill, the last message of the user's, and whether something sits after it.
+    this.runPill = null;
     this.lastUser = null;
     this.between = false;
     // Recent user message anchors so a late reply from an earlier turn renders before the next user message.
@@ -1114,7 +1291,7 @@ export class Renderer {
     this.tools.clear();
     this.notes.clear();
     this.byId.clear();
-    this.folded = null;
+    this.runPill = null;
     this.lastUser = null;
     this.between = false;
     this.users = [];
@@ -1160,32 +1337,75 @@ export class Renderer {
     }
   }
 
-  // An event of the trajectory, seen from the chat: one line per run, naming what happened.
-  // A run with nothing to name (seimei handling the user's sessions on its own, say) leaves no line: the trajectory has it.
-  fold(ev) {
-    if (ev.type === 'tool_result' || ev.type === 'approval_done') return;
-    if (this.card?.done && (ev.t || 0) - this.card.done <= AFTER_CARD) return;
-    const l = foldLabel(ev);
-    if (!l && !this.folded?.node.isConnected) return;
-    this.cur = ev.id;
-    this.daily(ev);
-    if (!this.folded?.node.isConnected) {
-      const node = this.put(el('button', 'fold sl'));
-      node.type = 'button';
-      node.dataset.goto = ev.id;
-      node.dataset.lane = 't';
-      this.folded = { node, reports: [], notes: [] };
+  ensureRunPill(ev) {
+    if (!this.runPill?.node.isConnected) {
+      this.cur = ev.id;
+      this.daily(ev);
+      this.runPill = new RunPill();
+      this.put(this.runPill.node);
       this.activity = null;
       this.between = true;
     }
-    // Shikigami reports are named first; notes only when nothing else happened.
-    const f = this.folded;
-    const list = ev.type === 'worker' ? f.reports : f.notes;
-    if (l && !list.includes(l)) list.push(l);
-    const all = [...f.reports, ...f.notes];
-    const shown = all.slice(0, Math.max(1, Math.min(3, f.reports.length)));
-    const what = shown.join(', ') + (all.length > shown.length ? `${shown.length > 1 ? ',' : ''} and ${all.length - shown.length} more` : '');
-    f.node.replaceChildren(el('span', null, what), el('b', null, 'Trajectory'));
+    return this.runPill;
+  }
+
+  // Non-conversational trajectory events fold into the same contiguous quiet pill in default Chat.
+  fold(ev) {
+    if (ev.type === 'approval_done') return;
+    if (this.card?.done && (ev.t || 0) - this.card.done <= AFTER_CARD) return;
+    if (ev.type === 'tool_result') {
+      this.tools.get(ev.tool_id)?.toolResult?.(ev);
+      return;
+    }
+    if (ev.type === 'tool') {
+      if (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask') return;
+      const p = this.ensureRunPill(ev);
+      p.noteTraj(ev.id);
+      p.addTool(ev);
+      if (ev.tool_id) {
+        this.tools.set(ev.tool_id, p);
+        capMap(this.tools, 512);
+      }
+      return;
+    }
+    if (ev.type === 'reasoning' || ev.type === 'update') {
+      const text = (ev.text || '').trim();
+      if (!text) return;
+      const p = this.ensureRunPill(ev);
+      p.noteTraj(ev.id);
+      const span = p.addThought(text);
+      if (ev.id != null) {
+        this.byId.set(String(ev.id), { type: ev.type, span });
+        capMap(this.byId, 512);
+      }
+      return;
+    }
+    if (ev.type === 'worker') {
+      if (ev.event === 'replied' || ev.event === 'settled') return;
+      const p = this.ensureRunPill(ev);
+      p.noteTraj(ev.id);
+      p.addWorker(ev);
+      return;
+    }
+    if (ev.type === 'peer_message' || ev.type === 'channel_message') {
+      const p = this.ensureRunPill(ev);
+      p.noteTraj(ev.id);
+      p.addHop(ev);
+      return;
+    }
+    if (ev.type === 'system' || ev.type === 'rate_limit') {
+      const l = foldLabel(ev);
+      if (!l) return;
+      const p = this.ensureRunPill(ev);
+      p.noteTraj(ev.id);
+      p.addNote(l, ev.level === 'error' || ev.status === 'rejected');
+      return;
+    }
+    if (ev.type === 'assistant' && ev.re) {
+      const p = this.ensureRunPill(ev);
+      p.noteTraj(ev.id);
+      p.addTrajReply(ev);
+    }
   }
 
   note(ev) {
@@ -1255,25 +1475,66 @@ export class Renderer {
     }
     if (ev.type === 'offer') return this.offer(ev);
     this.cur = ev.id;
+    const compactChat = this.global && this.lane === 'c';
     const hoist = ev.type === 'assistant' && !ev.re_pin && ev.re ? this.hoistTarget(ev.re) : null;
-    if (ev.type !== 'tool_result' && !hoist) this.folded = null;
+    // The summoned and question cards already say it.
+    if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask')) return;
+    // In default Chat, fold contiguous non-conversational tools, thoughts, hops, and non-asking worker lifecycle items into one quiet pill.
+    if (compactChat) {
+      if (ev.type === 'tool') {
+        const p = this.ensureRunPill(ev);
+        p.addTool(ev);
+        if (ev.tool_id) {
+          this.tools.set(ev.tool_id, p);
+          capMap(this.tools, 512);
+        }
+        return;
+      }
+      if (ev.type === 'tool_result') {
+        const t = this.tools.get(ev.tool_id);
+        if (t?.toolResult) t.toolResult(ev);
+        else t?.result?.(ev);
+        return;
+      }
+      if (ev.type === 'update' || ev.type === 'reasoning') {
+        const text = (ev.text || '').trim();
+        if (!text) return;
+        const p = this.ensureRunPill(ev);
+        const span = p.addThought(text);
+        if (ev.id != null) {
+          this.byId.set(String(ev.id), { type: ev.type, span });
+          capMap(this.byId, 512);
+        }
+        return;
+      }
+      if (ev.type === 'peer_message' || ev.type === 'channel_message') {
+        this.ensureRunPill(ev).addHop(ev);
+        return;
+      }
+      if (ev.type === 'worker' && ev.event !== 'asking') {
+        const open = this.asks.get(ev.worker);
+        if (open && ev.event !== 'summoned') {
+          open.classList.replace('asking', 'asked');
+          open.querySelector('.foot')?.remove();
+          open.querySelector('.settle')?.remove();
+          const word = ev.event === 'settled' && ev.by === 'user' ? 'Done' : ['replied', 'done', 'settled'].includes(ev.event) ? 'Answered' : 'Closed';
+          open.querySelector('.title').append(el('span', 'meta', word));
+          this.asks.delete(ev.worker);
+        }
+        if (ev.event === 'replied' || ev.event === 'settled') return;
+        this.ensureRunPill(ev).addWorker(ev);
+        return;
+      }
+    }
+    if (ev.type !== 'tool_result' && !hoist) this.runPill = null;
     if (!hoist) this.daily(ev);
-    // Each dispatcher turn in the trajectory opens with what started it.
+    // Each dispatcher turn in the trajectory opens with what started it (never emit raw wakeup echo lines in default Chat).
     if (this.lane === 't' && ev.turn && ev.turn !== this.turn && ev.type !== 'tool_result') {
       this.turn = ev.turn;
       this.activity?.finish();
       this.activity = null;
       this.trig(ev);
     } else if (this.lane === 't' && !ev.turn) this.turn = null;
-    // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it.
-    if (this.lane === 'c' && !hoist && ev.from && ev.from !== this.from && ev.type !== 'tool_result' && ev.type !== 'user') {
-      this.from = ev.from;
-      this.activity?.finish();
-      this.activity = null;
-      this.trig(ev);
-    } else if (this.lane === 'c' && !hoist && !ev.from) this.from = null;
-    // The summoned and question cards already say it.
-    if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask')) return;
     if (ev.type === 'tool') {
       if (!this.activity) {
         this.activity = new Activity();
@@ -1285,7 +1546,7 @@ export class Renderer {
       return;
     }
     if (ev.type === 'tool_result') {
-      this.tools.get(ev.tool_id)?.result(ev);
+      this.tools.get(ev.tool_id)?.result?.(ev);
       return;
     }
     // Thinking and short updates fold inside the activity drawer chronologically between tool calls.
@@ -1689,103 +1950,36 @@ function hello() {
 // ---------- chat | trajectory ----------
 
 S.lane = 'c';
-// Where each lane was left; null: at the bottom.
-const scrolls = { c: null, t: null, k: 0 };
-
-const LANES = ['c', 't', 'k'];
-// The lane being left, as a still copy of only the visible viewport children so long threads switch instantaneously.
-function slideOut(node, was, dir) {
-  if (reduced()) return;
-  const frame = el('div', 'lane-ghost');
-  frame.setAttribute('aria-hidden', 'true');
-  frame.style.top = `${log.scrollTop}px`;
-  frame.style.height = `${log.clientHeight}px`;
-  const copy = node.cloneNode(false);
-  copy.hidden = false;
-  copy.removeAttribute('id');
-  copy.style.top = `${was.top}px`;
-  copy.style.height = `${was.height}px`;
-  let placed = false;
-  for (const ch of was.visible) {
-    if (!placed && ch.top > 0) {
-      const pad = el('div');
-      pad.style.height = `${ch.top}px`;
-      copy.append(pad);
-    }
-    placed = true;
-    const cloned = ch.el.cloneNode(true);
-    cloned.removeAttribute('id');
-    for (const n of cloned.querySelectorAll('[id]')) n.removeAttribute('id');
-    copy.append(cloned);
-  }
-  frame.append(copy);
-  log.append(frame);
-  leave(frame, `translateX(${-dir * 25}%)`).finished.finally(() => frame.remove());
-  // Shared axis: the old lane is gone in the first third, the new one fades in after it, so the two never mix.
-  frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
-}
 
 export function showLane(lane, goto = null) {
-  if (lane !== S.lane) {
-    // Lateral: the outgoing lane slides out to one side while the incoming one slides in from the other
-    const dir = LANES.indexOf(lane) > LANES.indexOf(S.lane) ? 1 : -1;
-    const out = { c: thread, t: traj, k: $('tasks') }[S.lane];
-    const scroll = log.scrollTop;
-    const viewH = log.clientHeight;
-    const outOffset = out.offsetTop;
-    const visible = [];
-    if (!reduced()) {
-      const lo = scroll - outOffset - 160;
-      const hi = scroll - outOffset + viewH + 160;
-      for (let c = out.firstElementChild; c; c = c.nextElementSibling) {
-        if (c.hidden) continue;
-        const top = c.offsetTop;
-        const bot = top + c.offsetHeight;
-        if (bot >= lo && top <= hi) visible.push({ el: c, top });
-        else if (top > hi) break;
-      }
-    }
-    const was = { top: outOffset - scroll, height: out.offsetHeight, scroll, offset: outOffset, viewH, visible };
-    scrolls[S.lane] = S.lane === 'k' ? log.scrollTop : (pinned ? null : log.scrollTop);
+  const targetTab = lane === 't' ? 'trajectory' : lane === 'k' ? 'tasks' : 'chat';
+  if (S.tab !== targetTab) {
     S.lane = lane;
-    thread.hidden = lane !== 'c';
-    traj.hidden = lane !== 't';
-    $('tasks').hidden = lane !== 'k';
+    hooks.goTab?.(targetTab);
+  } else {
+    S.lane = lane;
     document.body.dataset.lane = lane;
-    for (const [id, l] of [['lt-chat', 'c'], ['lt-traj', 't'], ['lt-tasks', 'k']]) {
-      $(id).classList.toggle('on', l === lane);
-      $(id).setAttribute('aria-selected', String(l === lane));
-    }
-    log.setAttribute('aria-label', { c: 'Chat', t: 'Trajectory', k: 'Tasks' }[lane]);
-    if (lane === 'k') {
-      hooks.ensureTasks?.();
-      renderTasks();
-    }
-    if (live && live.parentNode !== (lane === 't' ? traj : thread)) live.hidden = true;
-    else if (live) live.hidden = false;
-    syncWorking();
-    hello();
-    if (lane === 'k') {
-      log.scrollTop = scrolls.k ?? 0;
-      pinned = false;
-    } else if (scrolls[lane] === null) {
-      toBottom();
-    } else {
-      log.scrollTop = scrolls[lane];
-      pinned = nearBottom();
-    }
+  }
+  if (live) live.hidden = live.parentNode !== (lane === 't' ? traj : thread);
+  syncWorking();
+  hello();
+  if (goto) {
+    requestAnimationFrame(() => {
+      const sc = lane === 't' ? trajLog : log;
+      if (flash(lane === 't' ? traj : thread, goto)) {
+        if (lane === 't') pinnedT = nearBottom(sc);
+        else pinned = nearBottom(sc);
+      }
+      jumpState();
+      hooks.lift?.();
+    });
+  } else if (lane === 't' && pinnedT) {
+    requestAnimationFrame(() => { trajLog.scrollTop = trajLog.scrollHeight; jumpState(); hooks.lift?.(); });
+  } else {
     jumpState();
-    slideOut(out, was, dir);
-    const into = { c: thread, t: traj, k: $('tasks') }[lane];
-    enter(into, `translateX(${dir * 25}%)`);
-    if (!reduced()) into.animate([{ opacity: 0 }, { opacity: 0, offset: 0.25 }, { opacity: 1 }], { duration: 225, easing: 'linear(0, .241, .548, .757, .876, .938, .97, .986, .993, .997, 1)' });
     hooks.lift?.();
   }
-  if (goto && flash(lane === 't' ? traj : thread, goto)) pinned = nearBottom();
 }
-$('lt-chat').addEventListener('click', () => showLane('c'));
-$('lt-traj').addEventListener('click', () => showLane('t'));
-$('lt-tasks').addEventListener('click', () => showLane('k'));
 
 // ---------- history ----------
 
@@ -1854,6 +2048,7 @@ async function loadOlder(limit = 200) {
       return;
     }
     const height = log.scrollHeight;
+    const heightT = trajLog.scrollHeight;
     const anchor = older.nextSibling;
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
     const frag = document.createDocumentFragment();
@@ -1875,6 +2070,7 @@ async function loadOlder(limit = 200) {
     firstId = r.events[0].id;
     older.hidden = olderT.hidden = firstId <= 1;
     log.scrollTop += log.scrollHeight - height;
+    trajLog.scrollTop += trajLog.scrollHeight - heightT;
   } finally {
     loadingOlder = false;
     older.disabled = olderT.disabled = false;
@@ -1895,44 +2091,12 @@ export async function goToEvent(lane, id) {
 
 // ---------- composer ----------
 
-let baseInputH = 0;
-let lastInputH = 0;
-let lastInputLen = 0;
+const inputSize = { base: 0, h: 0, len: 0 };
 export function autosize() {
-  const len = input.value.length;
-  if (!len) {
-    lastInputLen = 0;
-    if (input.style.height) {
-      input.style.height = '';
-      lastInputH = baseInputH || input.offsetHeight;
-      if (pinned) log.scrollTop = log.scrollHeight;
-      if (!jump.hidden) positionJump();
-    }
-    return;
-  }
-  if (!input.offsetHeight) return;
-  if (!baseInputH) baseInputH = input.offsetHeight;
-  if (!lastInputH) lastInputH = input.offsetHeight;
-  let next = lastInputH;
-  if (input.scrollHeight > lastInputH) {
-    next = Math.min(input.scrollHeight, 168);
-  } else if (len <= lastInputLen && lastInputH > baseInputH) {
-    // Lock the wrapper's height during shrink measurement so #log never clamps scrollTop.
-    const field = input.parentElement;
-    const lock = field ? field.offsetHeight : 0;
-    if (field && lock) field.style.minHeight = `${lock}px`;
-    input.style.height = 'auto';
-    next = Math.max(baseInputH, Math.min(input.scrollHeight, 168));
-    input.style.height = `${next}px`;
-    if (field) field.style.minHeight = '';
-  }
-  lastInputLen = len;
-  if (next !== lastInputH) {
-    input.style.height = `${next}px`;
-    lastInputH = next;
+  autosizeField(input, inputSize, 168, () => {
     if (pinned) log.scrollTop = log.scrollHeight;
     if (!jump.hidden) positionJump();
-  }
+  });
 }
 
 // The draft survives reloads; it lives only in this browser.
@@ -2517,7 +2681,7 @@ function onTap(e) {
     settle.disabled = true;
     return fetch(`api/workers/${encodeURIComponent(settle.dataset.settle)}/settle`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then((r) => { if (!r.ok) settle.disabled = false; }, () => { settle.disabled = false; });
   }
-  const card = e.target.closest('.wcard, .report, .evline');
+  const card = e.target.closest('.wcard, .report, .evline, .run-agent');
   if (card?.dataset.worker && !e.target.closest('a, .more') && !getSelection().toString()) {
     // Answer opens the page with its answer field ready
     const go = openWorker(card.dataset.worker);
@@ -2554,7 +2718,9 @@ function msgMenu(id) {
   const opts = [opt(REPLY, 'Reply', () => replyIn(id))];
   if (q.type === 'assistant') opts.push(opt(THR, 'Ask on the side', () => askOnSide(id)));
   opts.push(opt(COPY, 'Copy', () => navigator.clipboard?.writeText(q.text).then(() => snack('Copied'), () => null)));
-  sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}…` : flat), ...opts);
+  const who = el('div', 'mwho');
+  who.innerHTML = mdInline(flat.length > 90 ? `${flat.slice(0, 90)}…` : flat);
+  sheet.body.replaceChildren(who, ...opts);
   showSheet('rowmenu');
 }
 const PRESS = 450;
