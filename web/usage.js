@@ -1,5 +1,5 @@
 // The Usage tab: harness picker, pool-grouped quota, unified sessions, API-equivalent yield, and cache telemetry.
-import { $, S, hooks, brand, el, svg, clock, fmtPct, getJSON, home, wearShape, ICON } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, fmtPct, fmtUsd as usd, harnessItems, harnessLabel, getJSON, home, wearShape, ICON } from './util.js';
 import { nav } from './drawer.js';
 
 const page = $('usage');
@@ -18,11 +18,6 @@ const h = (tag, cls, ...kids) => {
   const e = el(tag, cls);
   for (const k of kids) if (k != null && k !== false) e.append(k);
   return e;
-};
-
-const usd = (n) => {
-  const v = Number(n || 0);
-  return `$${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(2)}`;
 };
 
 const tok = (n) => {
@@ -116,17 +111,31 @@ function harnessMap() {
   const out = new Map();
   const sources = [S.usage?.by_harness, todayData?.by_harness, costData?.by_harness, todayData?.harnesses];
   const titleFor = (k) => {
+    const clean = String(k).replace(/^acp:/, '');
+    if (S.harnesses?.[clean]?.label) return S.harnesses[clean].label;
     for (const src of sources) if (src?.[k]?.title) return src[k].title;
-    return k;
+    return harnessLabel(clean);
   };
   const present = (k) => sources.some((src) => src && Object.prototype.hasOwnProperty.call(src, k));
+  for (const item of harnessItems()) {
+    if (present(item.id) && !out.has(item.id)) out.set(item.id, item.label || titleFor(item.id));
+  }
   for (const ord of [S.usage?.order, todayData?.order, costData?.order]) {
-    for (const k of ord || []) if (present(k) && !out.has(k)) out.set(k, titleFor(k));
+    for (const k of ord || []) {
+      const clean = String(k).replace(/^acp:/, '');
+      if ((present(k) || present(clean)) && !out.has(clean)) out.set(clean, titleFor(k));
+    }
   }
   for (const src of sources) {
-    for (const [k, v] of Object.entries(src || {})) if (!out.has(k)) out.set(k, v.title || k);
+    for (const [k, v] of Object.entries(src || {})) {
+      const clean = String(k).replace(/^acp:/, '');
+      if (!out.has(clean)) out.set(clean, v.title || titleFor(clean));
+    }
   }
-  if (costData?.harness && costData.all?.messages && !out.has(costData.harness)) out.set(costData.harness, costData.harness);
+  if (costData?.harness && costData.all?.messages) {
+    const clean = String(costData.harness).replace(/^acp:/, '');
+    if (!out.has(clean)) out.set(clean, titleFor(clean));
+  }
   return out;
 }
 

@@ -70,8 +70,11 @@ export const S = {
   voice: false,
   onCall: false,
   harnesses: {},
+  harnessList: [],
   defaultHarness: '',
   threadHarness: '',
+  tasksNeeds: 0,
+  filesCount: 0,
 };
 
 // Set by app.js: redraw the header and the drawer after state changes.
@@ -204,6 +207,45 @@ export function duration(sec) {
 }
 
 export const fmtPct = (u) => `${Number(Math.max(0, Number(u || 0) * 100).toFixed(2))}%`;
+export const fmtUsd = (n) => {
+  const v = Number(n || 0);
+  return `$${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(2)}`;
+};
+
+// Shared autosize helper for chat and agent-page composers.
+export function autosizeField(inp, state, maxH = 168, onGrow = null) {
+  const len = inp.value.length;
+  if (!len) {
+    state.len = 0;
+    if (inp.style.height) {
+      inp.style.height = '';
+      state.h = state.base || inp.offsetHeight;
+      onGrow?.();
+    }
+    return;
+  }
+  if (!inp.offsetHeight) return;
+  if (!state.base) state.base = inp.offsetHeight;
+  if (!state.h) state.h = inp.offsetHeight;
+  let next = state.h;
+  if (inp.scrollHeight > state.h) {
+    next = Math.min(inp.scrollHeight, maxH);
+  } else if (len <= (state.len || 0) && state.h > state.base) {
+    const field = inp.parentElement;
+    const lock = field ? field.offsetHeight : 0;
+    if (field && lock) field.style.minHeight = `${lock}px`;
+    inp.style.height = 'auto';
+    next = Math.max(state.base, Math.min(inp.scrollHeight, maxH));
+    inp.style.height = `${next}px`;
+    if (field) field.style.minHeight = '';
+  }
+  state.len = len;
+  if (next !== state.h) {
+    inp.style.height = `${next}px`;
+    state.h = next;
+    onGrow?.();
+  }
+}
 
 export const DEFAULT_MODELS = ['opus', 'sonnet', 'haiku'];
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -213,13 +255,14 @@ export const humanModel = (v) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : '
 
 function parseHarnesses(raw) {
   const out = {};
-  if (!raw || typeof raw !== 'object') return out;
+  const list = [];
+  if (!raw || typeof raw !== 'object') return { out, list };
   const entries = Array.isArray(raw)
     ? raw.filter((v) => v && typeof v === 'object' && v.id).map((v) => [v.id, v])
     : Object.entries(raw);
   for (const [k, v] of entries) {
     if (!v || typeof v !== 'object') continue;
-    const id = k.replace(/^acp:/, '');
+    const id = String(k).replace(/^acp:/, '');
     const models = Array.isArray(v.models) ? v.models.filter((m) => typeof m === 'string' && m) : null;
     const hasEfforts = Array.isArray(v.efforts);
     const effort = hasEfforts ? v.efforts.length > 0
@@ -227,9 +270,20 @@ function parseHarnesses(raw) {
       : typeof v.supports_effort === 'boolean' ? v.supports_effort
       : true;
     const efforts = hasEfforts ? v.efforts.filter((e) => typeof e === 'string' && e) : (effort ? EFFORTS : []);
-    out[id] = { id, label: v.label || id, models, default_model: v.default_model || '', effort, efforts, capabilities: v.capabilities || null };
+    const item = {
+      id,
+      label: v.label || id.charAt(0).toUpperCase() + id.slice(1),
+      models,
+      default_model: v.default_model || '',
+      default_effort: v.default_effort || '',
+      effort,
+      efforts,
+      capabilities: v.capabilities || null,
+    };
+    out[id] = item;
+    list.push(item);
   }
-  return out;
+  return { out, list };
 }
 
 export function setHello(data) {
@@ -237,16 +291,33 @@ export function setHello(data) {
   const h = data.harnesses;
   if (h && typeof h === 'object') {
     const src = Array.isArray(h.items) && h.items.length ? h.items : (h.list && typeof h.list === 'object' ? h.list : h);
-    S.harnesses = parseHarnesses(src);
-    if (typeof h.default === 'string') S.defaultHarness = h.default;
-    if (typeof h.thread === 'string') S.threadHarness = h.thread;
+    const parsed = parseHarnesses(src);
+    S.harnesses = parsed.out;
+    S.harnessList = parsed.list;
+    if (typeof h.default === 'string') S.defaultHarness = h.default.replace(/^acp:/, '');
+    if (typeof h.thread === 'string') S.threadHarness = h.thread.replace(/^acp:/, '');
   }
-  if (typeof data.default_harness === 'string') S.defaultHarness = data.default_harness;
-  else if (!S.defaultHarness && typeof data.harness === 'string') S.defaultHarness = data.harness;
+  if (typeof data.default_harness === 'string') S.defaultHarness = data.default_harness.replace(/^acp:/, '');
+  else if (!S.defaultHarness && typeof data.harness === 'string') S.defaultHarness = data.harness.replace(/^acp:/, '');
   if (Array.isArray(data.models) && !Object.keys(S.harnesses).length) {
     const models = data.models.filter((m) => typeof m === 'string' && m);
-    if (models.length) S.harnesses = { default: { models, effort: true, efforts: EFFORTS } };
+    if (models.length) {
+      const def = { id: 'default', label: 'Default', models, default_model: models[0] || '', default_effort: '', effort: true, efforts: EFFORTS, capabilities: null };
+      S.harnesses = { default: def };
+      S.harnessList = [def];
+    }
   }
+}
+
+export function harnessItems() {
+  return S.harnessList?.length ? S.harnessList : Object.values(S.harnesses || {});
+}
+
+export function harnessLabel(raw) {
+  if (!raw) return '';
+  const id = String(raw).replace(/^acp:/, '');
+  const entry = (S.harnesses || {})[id];
+  return entry?.label || id.charAt(0).toUpperCase() + id.slice(1);
 }
 
 function lookupHarness(map, raw) {

@@ -119,7 +119,8 @@ function watchMenu(w) {
   b.append(svg('M5 7h14M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3', 22), t);
   b.addEventListener('click', async () => {
     closeSheet();
-    const r = await postJSON(`api/watches/${encodeURIComponent(w.id)}/remove`, {});
+    let r = await postJSON('api/panels/watches/remove', { id: w.id });
+    if (!r.ok) r = await postJSON(`api/watches/${encodeURIComponent(w.id)}/remove`, {});
     if (!r.ok) return snack(r.error);
     S.watches = S.watches.filter((x) => x.id !== w.id);
     renderWatches();
@@ -177,6 +178,8 @@ export async function showFiles() {
   const r = await getJSON('api/gallery');
   if (!r) return;
   gallery = r.items;
+  S.filesCount = gallery.length;
+  hooks.drawer?.();
   if (S.tab === 'files') renderFiles();
 }
 

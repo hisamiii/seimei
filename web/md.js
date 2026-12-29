@@ -219,6 +219,8 @@ export function mdBlocks(src) {
   return { norm, blocks };
 }
 
+export const mdInline = inline;
+
 export function md(src) {
   const { blocks } = mdBlocks(src);
   let out = '';

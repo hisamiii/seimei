@@ -11,6 +11,7 @@ function h(tag, cls, ...kids) {
 }
 
 const MODES = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']];
+const FLAVORS = [['mocha', 'Mocha'], ['macchiato', 'Macchiato'], ['frappe', 'Frappe']];
 
 function preview() {
   const card = h('div', 'tcard', h('div', 'tct', 'Run ', el('code', null, 'deploy.sh'), '?'),
@@ -29,7 +30,7 @@ async function tile(name, p) {
   b.setAttribute('aria-pressed', String(p.theme === name));
   b.addEventListener('click', () => set({ theme: name }));
   if (!f.dynamic) {
-    sub.textContent = f[d ? 'dark' : 'light'].label;
+    sub.textContent = d && f.flavors && f.flavors[p.flavor]?.label ? f.flavors[p.flavor].label : f[d ? 'dark' : 'light'].label;
     return b;
   }
   const ph = phoneSeed();
@@ -50,6 +51,22 @@ function seedRow(p) {
   input.addEventListener('change', () => set({ theme: 'material-you', seed: input.value }));
   dot.append(input);
   return h('div', 'trow', el('span', 'trl', 'Seed color'), dot);
+}
+
+function flavorRow(p) {
+  const seg = el('div', 'tseg');
+  seg.setAttribute('role', 'radiogroup');
+  seg.setAttribute('aria-label', 'Catppuccin dark flavor');
+  for (const [k, label] of FLAVORS) {
+    const on = (p.flavor || 'mocha') === k;
+    const b = el('button', `sl${on ? ' on' : ''}`, label);
+    b.type = 'button';
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-checked', String(on));
+    b.addEventListener('click', () => set({ flavor: k }));
+    seg.append(b);
+  }
+  return h('div', 'trow', el('span', 'trl', 'Dark flavor'), seg);
 }
 
 async function accents(p) {
@@ -104,10 +121,12 @@ async function render() {
     b.setAttribute('aria-checked', String(on));
   }
   const grid = h('div', 'tgrid', ...(await Promise.all(availableThemes().map((n) => tile(n, p)))));
-  const extra = p.theme === 'catppuccin' ? await accents(p)
-    : p.theme === 'material-you' && !phoneSeed() ? seedRow(p) : null;
+  const extras = [];
+  if (p.theme === 'catppuccin' && isDark(p)) extras.push(flavorRow(p));
+  if (p.theme === 'catppuccin' || p.theme === 'oled') extras.push(await accents(p));
+  else if (p.theme === 'material-you' && !phoneSeed()) extras.push(seedRow(p));
   if (gen !== renderGen || sheet.view !== 'theme' || !ui.rest.isConnected) return;
-  ui.rest.replaceChildren(grid, ...(extra ? [extra] : []));
+  ui.rest.replaceChildren(grid, ...extras);
 }
 
 export async function openThemes() {

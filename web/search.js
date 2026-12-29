@@ -1,5 +1,6 @@
 // The Search page (api/search): what was said in the chat, the side threads and the shikigami, newest first; a hit opens where it was said.
 import { $, brand, el, svg, clock, dayKey, dayLabel, getJSON, finePointer } from './util.js';
+import { mdInline } from './md.js';
 import { nav } from './drawer.js';
 import { THR } from './threads.js';
 import { openAt } from './agents.js';
@@ -23,7 +24,7 @@ function build() {
   input = el('input');
   input.type = 'search';
   input.placeholder = 'Search';
-  input.setAttribute('aria-label', 'Search the chat, side threads and shikigami');
+  input.setAttribute('aria-label', 'Search chat, side threads, and agents');
   input.addEventListener('input', () => {
     clearTimeout(timer);
     timer = setTimeout(() => find(input.value.trim()), WAIT);
@@ -68,7 +69,7 @@ function place(h) {
     g.setAttribute('aria-hidden', 'true');
     return { icon: g, name: brand(), tag: h.lane === 't' ? 'Trajectory' : '' };
   }
-  return { icon: svg(h.in === 'thread' ? THR : BOT, 20), name: h.name, tag: h.in === 'thread' ? 'Side thread' : 'Shikigami' };
+  return { icon: svg(h.in === 'thread' ? THR : BOT, 20), name: h.name, tag: h.in === 'thread' ? 'Side thread' : 'Agent' };
 }
 
 function row(h) {
@@ -83,7 +84,9 @@ function row(h) {
   top.append(el('time', null, clock(h.t)));
   const sub = el('span', 'sub');
   if (h.type === 'user' || (h.type === 'voice' && h.who === 'user')) sub.append(el('span', 'who', 'You: '));
-  h.parts.forEach((p, i) => sub.append(i % 2 ? el('mark', null, p) : p));
+  const snippet = el('span', 'md-snip');
+  snippet.innerHTML = (h.parts || []).map((p, i) => (i % 2 ? `<mark>${mdInline(p)}</mark>` : mdInline(p))).join('');
+  sub.append(snippet);
   const txt = el('span', 'txt');
   txt.append(top, sub);
   b.append(t, txt);

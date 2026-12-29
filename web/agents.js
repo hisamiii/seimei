@@ -1,6 +1,7 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, harnessLabel, createArchiveView, short, when, getJSON, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash, fmtUsd, autosizeField, plural } from './util.js';
 import { Renderer, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
+import { md, mdInline } from './md.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { current as themeNow } from './theme.js';
 import { THR, threadDetails, sendSheet, threadSeen } from './threads.js';
@@ -128,12 +129,18 @@ function sessionDisplayName(raw, project, kind) {
 }
 
 export function fromWorker(w) {
-  const state = w.state === 'asking' ? 'ask' : ACTIVE.has(w.state) ? 'work' : w.state === 'queued' ? 'idle' : 'done';
+  const hasCard = w.card != null && w.card !== '';
+  const asking = w.state === 'asking' || hasCard;
+  const failed = !asking && (w.state === 'failed' || w.state === 'blocked');
+  const state = asking ? 'ask' : ACTIVE.has(w.state) ? 'work' : w.state === 'queued' ? 'idle' : 'done';
+  const cardLine = hasCard ? `Approval needed: ${String(w.card).replace(/^wants to /, '')}` : '';
   return {
     kind: 'worker', id: w.id, name: w.name, project: w.project, context: w.context, state, since: w.updated,
-    line: state === 'ask' ? (w.question || '') : state === 'work' ? workerLine(w) : (w.blocked_reason || w.summary || stateText(w)),
-    bad: w.state === 'failed' || w.state === 'blocked', end: w.state, archived: !!w.archived, quiet: !!w.quiet, peers: w.can_message || [],
-    find: [w.name, w.task, w.summary, w.lock, w.blocked_reason, w.now && `${w.now.id} ${w.now.title}`],
+    line: asking ? (w.question || cardLine || 'Needs you') : state === 'work' ? workerLine(w) : (w.blocked_reason || w.summary || stateText(w)),
+    bad: failed, card: hasCard ? w.card : null, end: w.state, archived: !!w.archived, quiet: !!w.quiet, peers: w.can_message || [],
+    harness: w.harness || '', model: w.model || '', task: w.task || '', summary: w.summary || '',
+    retryable: failed || w.state === 'stopped' || w.state === 'interrupted',
+    find: [w.name, w.project, w.task, w.summary, w.lock, w.blocked_reason, w.now && `${w.now.id} ${w.now.title}`],
   };
 }
 
@@ -275,7 +282,8 @@ export function row(x, q = '') {
   const hit = q && !x.line.toLowerCase().includes(q) && x.find.find((f) => f && f !== x.name && f.toLowerCase().includes(q));
   const line = el('span', 'line');
   const lineText = hit || x.line || (x.sent ? 'Sent' : '');
-  line.append(...marked(lineText, q));
+  if (q) line.append(...marked(lineText, q));
+  else line.innerHTML = mdInline(lineText);
   sub.append(line);
   const txt = el('span', 'txt');
   txt.append(top, sub);
@@ -406,6 +414,104 @@ function archived() {
     ...S.sessions.filter((s) => s.archived).map(fromSession)].sort((a, b) => b.since - a.since);
 }
 
+const PROJ_OPEN_KEY = 'seimei.ag.proj';
+let projOpen = {};
+try { projOpen = JSON.parse(localStorage.getItem(PROJ_OPEN_KEY) || '{}'); } catch {}
+const peeked = new Set();
+
+// Exception-first priority: asks/cards -> failed -> running -> idle -> done.
+function itemRank(x) {
+  if (x.state === 'ask' || x.card != null) return 0;
+  if (x.bad) return 1;
+  if (x.state === 'work') return 2;
+  if (x.state === 'idle') return 3;
+  return 4;
+}
+
+const sortItems = (a, b) => itemRank(a) - itemRank(b) || (b.since || 0) - (a.since || 0);
+
+function projectSummary(items) {
+  const counts = { ask: 0, fail: 0, work: 0, idle: 0, done: 0 };
+  for (const x of items) {
+    if (x.state === 'ask' || x.card != null) counts.ask++;
+    else if (x.bad) counts.fail++;
+    else if (x.state === 'work') counts.work++;
+    else if (x.state === 'idle') counts.idle++;
+    else counts.done++;
+  }
+  const parts = [];
+  if (counts.ask) parts.push(el('span', 'ps-ask', `${counts.ask} needs you`));
+  if (counts.fail) parts.push(el('span', 'ps-bad', `${counts.fail} failed`));
+  if (counts.work) parts.push(el('span', 'ps-work', `${counts.work} running`));
+  if (counts.idle) parts.push(`${counts.idle} idle`);
+  if (counts.done && parts.length < 2) parts.push(`${counts.done} done`);
+  const wrap = el('span', 'pgrp-sum');
+  parts.slice(0, 3).forEach((p, i) => {
+    if (i) wrap.append(', ');
+    wrap.append(p);
+  });
+  return wrap;
+}
+
+function agentItemRow(x) {
+  const key = `${x.kind}:${x.id}`;
+  const isPeek = peeked.has(key);
+  const wrap = el('div', `ag-item ${x.state}${x.bad ? ' bad' : ''}${isPeek ? ' peek-open' : ''}`);
+  const b = row(x, '');
+  // Inside a project group, avoid repeating the project prefix in every subtitle line.
+  const projSpan = b.querySelector('.sub .proj');
+  if (projSpan) {
+    const next = projSpan.nextSibling;
+    if (next && next.nodeType === Node.TEXT_NODE && next.textContent === ' - ') next.remove();
+    projSpan.remove();
+  }
+  const acts = el('div', 'ag-acts');
+  if (x.line || x.task || x.summary) {
+    const pk = el('button', `ag-act sl${isPeek ? ' on' : ''}`, isPeek ? 'Hide' : 'Peek');
+    pk.type = 'button';
+    pk.setAttribute('aria-expanded', String(isPeek));
+    pk.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (peeked.has(key)) peeked.delete(key);
+      else peeked.add(key);
+      renderAgents();
+    });
+    acts.append(pk);
+  }
+  if (x.kind === 'worker' && x.retryable) {
+    const rt = el('button', 'ag-act retry sl', 'Retry');
+    rt.type = 'button';
+    rt.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      rt.disabled = true;
+      const r = await postJSON(`api/workers/${encodeURIComponent(x.id)}/send`, { text: 'Continue where you left off.' });
+      if (!r.ok) {
+        rt.disabled = false;
+        snack(r.error || "Couldn't retry");
+        return;
+      }
+      snack(`Retrying ${x.name}`);
+      openPage('worker', x.id);
+    });
+    acts.append(rt);
+  }
+  const line = el('div', 'ag-main');
+  line.append(b);
+  if (acts.childElementCount) line.append(acts);
+  wrap.append(line);
+  if (isPeek) {
+    const box = el('div', 'ag-peek');
+    const txt = x.state === 'ask' ? x.line : (x.summary || x.line || x.task || '');
+    const body = el('div', 'ag-peek-md');
+    body.innerHTML = md(txt);
+    box.append(body);
+    const meta = [x.harness && harnessLabel(x.harness), x.model && humanModel(x.model), x.context != null && `${x.context}% ctx`].filter(Boolean).join(', ');
+    if (meta) box.append(el('div', 'ag-peek-meta', meta));
+    wrap.append(box);
+  }
+  return wrap;
+}
+
 function renderAgents() {
   if (arch.isOpen()) {
     const top = page.scrollTop;
@@ -413,34 +519,72 @@ function renderAgents() {
     page.scrollTop = top;
     return;
   }
-  const items = [...S.workers.filter((w) => ACTIVE.has(w.state)).map(fromWorker), ...S.sessions.map(fromSession)]
-    .filter((x) => !x.archived);
-  const by = (st) => items.filter((x) => x.state === st).sort((a, b) => b.since - a.since);
-  const ask = by('ask'), work = by('work'), idle = by('idle');
-  const parts = [];
-  const used = new Set();
-  const track = (list) => { for (const x of list) used.add(`${x.kind}:${x.id}`); return list; };
-  if (ask.length) parts.push(group('Needs you', 'ask', track(ask), '', true));
-  if (work.length) parts.push(group('Working', 'work', track(work), '', true));
-  if (idle.length) parts.push(group('Idle', 'idle', track(idle), '', true));
-  // One given to the user (released) is with their sessions now.
-  const done = (all || S.workers).filter((w) => !ACTIVE.has(w.state) && !w.archived && w.state !== 'released').sort((a, b) => b.updated - a.updated);
-  if (done.length) {
-    const shown = showAll ? done : done.slice(0, 15);
-    parts.push(group('Finished', 'done', track(shown.map(fromWorker)), '', true));
-    if (done.length > shown.length) {
-      const more = el('button', 'older sl', `Show all ${done.length}`);
-      more.type = 'button';
-      more.addEventListener('click', () => { showAll = true; renderAgents(); });
-      parts.push(more);
-    }
+  const activeWorkers = S.workers.filter((w) => ACTIVE.has(w.state) || w.card != null);
+  const activeIds = new Set(activeWorkers.map((w) => w.id));
+  const finishedWorkers = (all || S.workers)
+    .filter((w) => !activeIds.has(w.id) && !w.archived && w.state !== 'released')
+    .sort((a, b) => b.updated - a.updated);
+  const shownFinished = showAll ? finishedWorkers : finishedWorkers.slice(0, 15);
+  const items = [
+    ...activeWorkers.map(fromWorker),
+    ...S.sessions.map(fromSession),
+    ...shownFinished.map(fromWorker),
+  ].filter((x) => !x.archived);
+
+  // Group calmly by project; projects with asks/cards or failures sort first and default open.
+  const byProject = new Map();
+  for (const x of items) {
+    const key = x.project || 'General';
+    if (!byProject.has(key)) byProject.set(key, []);
+    byProject.get(key).push(x);
   }
-  for (const k of rowCache.keys()) if (!used.has(k)) rowCache.delete(k);
+  const projects = [...byProject.entries()].map(([name, list]) => {
+    list.sort(sortItems);
+    const topRank = Math.min(...list.map(itemRank));
+    const latest = Math.max(...list.map((x) => x.since || 0));
+    return { name, list, topRank, latest };
+  }).sort((a, b) => a.topRank - b.topRank || b.latest - a.latest);
+
+  const parts = [];
+  for (const proj of projects) {
+    const urgent = proj.topRank <= 2;
+    const isOpen = proj.name in projOpen ? !!projOpen[proj.name] : (urgent || projects.length <= 2);
+    const sec = el('section', `pgrp${proj.topRank === 0 ? ' ask' : proj.topRank === 1 ? ' bad' : ''}${isOpen ? ' open' : ''}`);
+    const hd = el('button', 'pgrp-hd sl');
+    hd.type = 'button';
+    hd.setAttribute('aria-expanded', String(isOpen));
+    const dot = el('span', 'pgrp-dot');
+    dot.style.background = tint(proj.name === 'General' ? '' : proj.name);
+    const title = el('span', 'pgrp-title');
+    title.append(el('b', null, proj.name), projectSummary(proj.list));
+    const chev = svg(ICON.down, 18);
+    chev.classList.add('chev');
+    hd.append(dot, title, el('span', 'pgrp-cnt', String(proj.list.length)), chev);
+    hd.addEventListener('click', () => {
+      projOpen[proj.name] = !isOpen;
+      try { localStorage.setItem(PROJ_OPEN_KEY, JSON.stringify(projOpen)); } catch {}
+      renderAgents();
+    });
+    sec.append(hd);
+    if (isOpen) {
+      const listEl = el('div', 'pgrp-list m3x-seg');
+      for (const x of proj.list) listEl.append(agentItemRow(x));
+      sec.append(listEl);
+    }
+    parts.push(sec);
+  }
+
+  if (finishedWorkers.length > shownFinished.length) {
+    const more = el('button', 'older sl', `Show all ${finishedWorkers.length} finished`);
+    more.type = 'button';
+    more.addEventListener('click', () => { showAll = true; renderAgents(); });
+    parts.push(more);
+  }
   const archCount = archived().length;
   if (archCount) parts.push(arch.row(`${archCount} archived agent${archCount === 1 ? '' : 's'}`));
   if (!parts.length) {
     const empty = el('div', 'empty');
-    empty.append(el('b', null, 'No shikigami or sessions yet'));
+    empty.append(el('b', null, 'No agents or sessions yet'));
     parts.push(empty);
   }
   const top = page.scrollTop;
@@ -932,38 +1076,9 @@ function unpend(node) {
 }
 
 function autosize() {
-  const inp = P.input;
-  const len = inp.value.length;
-  if (!len) {
-    P.inputLen = 0;
-    if (inp.style.height) {
-      inp.style.height = '';
-      P.inputH = P.baseInputH || inp.offsetHeight;
-      stick();
-    }
-    return;
-  }
-  if (!inp.offsetHeight) return;
-  if (!P.baseInputH) P.baseInputH = inp.offsetHeight;
-  if (!P.inputH) P.inputH = inp.offsetHeight;
-  let next = P.inputH;
-  if (inp.scrollHeight > P.inputH) {
-    next = Math.min(inp.scrollHeight, 160);
-  } else if (len <= (P.inputLen || 0) && P.inputH > P.baseInputH) {
-    const field = inp.parentElement;
-    const lock = field ? field.offsetHeight : 0;
-    if (field && lock) field.style.minHeight = `${lock}px`;
-    inp.style.height = 'auto';
-    next = Math.max(P.baseInputH, Math.min(inp.scrollHeight, 160));
-    inp.style.height = `${next}px`;
-    if (field) field.style.minHeight = '';
-  }
-  P.inputLen = len;
-  if (next !== P.inputH) {
-    inp.style.height = `${next}px`;
-    P.inputH = next;
-    stick();
-  }
+  if (!P) return;
+  P.inputSize ??= { base: 0, h: 0, len: 0 };
+  autosizeField(P.input, P.inputSize, 160, () => stick());
 }
 
 // ---------- the timeline ----------
@@ -1203,7 +1318,6 @@ function seenSoon() {
 document.addEventListener('visibilitychange', () => { if (!document.hidden && P?.kind === 'thread') seenSoon(); });
 
 const fmtTok = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
-const fmtUsd = (n) => `$${n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2)}`;
 
 function workerMetrics(m) {
   const t = m.tokens;
@@ -1224,21 +1338,32 @@ function details() {
   const r = P.row;
   const body = [];
   const titles = el('div', 'dhead');
-  titles.append(el('h2', null, r.name), el('div', 'sub', P.kind === 'worker' ? 'Shikigami' : `Session ${r.kind || ''}`.trim()));
+  const hLabel = r.harness ? harnessLabel(r.harness) : '';
+  const subParts = P.kind === 'worker'
+    ? [r.project && r.project !== r.name && r.project, hLabel, r.state && stateText(r)].filter(Boolean)
+    : [r.project && r.project !== r.name && r.project, r.kind && `${cap(r.kind)} session`].filter(Boolean);
+  titles.append(el('h2', null, r.name));
+  if (subParts.length) titles.append(el('div', 'sub', subParts.join(', ')));
   body.push(titles);
+
   // A permission card it waits on.
   if (P.kind === 'worker' && r.card) {
     const w = el('div', 'dwait');
     w.append(svg(LOCK, 16), el('span', null, `Needs you: ${r.card.replace(/^wants to /, '').split(':')[0]}`));
     body.push(w);
   }
-  // Tunable controls as full-width 48px clickable segmented action rows.
+
+  // Current task with rendered Markdown sits prominently above actions.
+  if (P.kind === 'worker' && r.task) body.push(taskRow(r.task, r.now));
+
+  // Unified M3E 16/4/2 segmented rows for all controls and facts (zero column drift).
   const tunable = P.kind === 'worker' && !['released', 'laptop'].includes(r.state);
   const models = harnessModels(r);
   const efforts = harnessEfforts(r);
   const effort = r.effort || r.effort_now;
-  const effortText = r.effort_next ? `${humanEffort(effort)} → ${humanEffort(r.effort_next)} (next turn)`
+  const effortText = r.effort_next ? `${humanEffort(effort)} -> ${humanEffort(r.effort_next)} (next turn)`
     : effort ? `${humanEffort(effort)}${r.effort || P.kind !== 'worker' ? '' : ' (default)'}` : 'Default';
+
   if (tunable) {
     const tunes = el('div', 'tunes m3x-seg');
     const tuneRow = (k, v) => {
@@ -1251,31 +1376,42 @@ function details() {
     if (models.length) tuneRow('Model', humanModel(r.model));
     if (efforts.length) tuneRow('Effort', effortText);
     tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Default');
-    const quietBtn = el('button', 'tune-row sl');
-    quietBtn.type = 'button';
-    quietBtn.setAttribute('role', 'switch');
-    quietBtn.setAttribute('aria-checked', String(!!r.quiet));
-    quietBtn.append(el('span', 'tk', 'Wakeups'), el('span', 'tv', r.quiet ? 'Muted' : 'On'));
-    quietBtn.addEventListener('click', async () => {
+
+    // Real M3 switch for Wakeups.
+    const swRow = el('label', 'tune-row switch-row sl');
+    const sw = el('input', 'm3-switch');
+    sw.type = 'checkbox';
+    sw.checked = !r.quiet;
+    sw.setAttribute('aria-label', 'Wakeups');
+    sw.addEventListener('change', async () => {
       const p = P;
       if (!p) return;
-      quietBtn.disabled = true;
-      const res = await postJSON(`api/workers/${encodeURIComponent(r.id)}/tune`, { quiet: !r.quiet });
-      quietBtn.disabled = false;
+      sw.disabled = true;
+      const res = await postJSON(`api/workers/${encodeURIComponent(r.id)}/tune`, { quiet: !sw.checked });
+      sw.disabled = false;
       if (P !== p) return;
-      if (!res.ok) return snack(res.error || "Couldn't change it");
+      if (!res.ok) {
+        sw.checked = !r.quiet;
+        return snack(res.error || "Couldn't change it");
+      }
       for (const w of [...S.workers, ...(all || [])]) { if (w.id === r.id) w.quiet = !!res.quiet; }
       P.row = { ...P.row, ...res };
       head();
       changed();
-      details();
     });
-    tunes.append(quietBtn);
+    swRow.append(el('span', 'tk', 'Wakeups'), el('span', 'tv muted', r.quiet ? 'Muted' : 'On'), sw);
+    tunes.append(swRow);
     body.push(tunes);
   }
-  // Read-only facts as a quiet key/value list; actions sit below as buttons.
-  const facts = el('dl', 'kv');
-  const fact = (k, v, cls) => v && facts.append(el('dt', null, k), el('dd', cls, v));
+
+  const infoList = el('div', 'info-list m3x-seg');
+  const fact = (k, v, cls) => {
+    if (!v) return;
+    const item = el('div', 'info-row');
+    item.append(el('span', 'tk', k), el('span', cls ? `tv ${cls}` : 'tv', v));
+    infoList.append(item);
+  };
+  fact('Harness', hLabel);
   fact('Folder', home(r.cwd), 'mono');
   const wt = r.worktree;
   fact('Worktree', wt && `${wt.branch} of ${home(wt.repo)}${wt.removed ? ' (removed)' : ''}`, 'mono');
@@ -1293,14 +1429,14 @@ function details() {
   fact('Linked peers', r.can_message?.length && `${r.can_message.length} linked`);
   fact('Context', r.context != null && `${r.context}% used`);
   fact(P.kind === 'worker' ? 'Started' : 'Last active', cap(atTime(P.kind === 'worker' ? r.created : r.active).replace(/^at /, 'today at ')));
-  // What its run took (crates/core/src/metrics.rs): fetched when the sheet opens, since pricing it takes the server a moment.
   if (P.kind === 'worker') {
     const id = P.id;
     getJSON(`api/workers/${encodeURIComponent(id)}/metrics`).then((m) => {
-      if (m?.metrics && P?.id === id && facts.isConnected) for (const [k, v] of workerMetrics(m.metrics)) fact(k, v);
+      if (m?.metrics && P?.id === id && infoList.isConnected) for (const [k, v] of workerMetrics(m.metrics)) fact(k, v);
     });
   }
-  body.push(facts);
+  if (infoList.childElementCount) body.push(infoList);
+
   const actions = el('div', 'dactions');
   if (P.kind === 'worker' && !['laptop', 'released'].includes(r.state) && r.started !== false) actions.append(laptopButton(r));
   if (P.kind === 'worker' && ACTIVE.has(r.state)) actions.append(stopButton(r, 'worker', P.id));
@@ -1314,7 +1450,6 @@ function details() {
     actions.append(b);
   }
   if (actions.childElementCount) body.push(actions);
-  if (P.kind === 'worker' && r.task) body.push(taskRow(r.task, r.now));
   if (P.kind === 'session') body.push(el('p', 'usage-note', r.via === 'seimei' ? `Relayed via ${brand()} (terminal is read-only).` : r.via === 'job' ? 'Messages go to its background job as your replies, as in the agent view' : r.reach || 'Typed into its terminal on the server'));
   sheet.body.replaceChildren(...body);
   showSheet('details');
@@ -1371,7 +1506,8 @@ function stopButton(w, kind, id) {
   const b = el('button', 'dbtn stop sl');
   b.type = 'button';
   const sq = el('span', 'square');
-  b.append(sq, el('span', null, `Stop ${w.name}`));
+  b.append(sq, el('span', null, 'Stop'));
+  b.setAttribute('aria-label', `Stop ${w.name}`);
   b.addEventListener('click', async () => {
     b.disabled = true;
     const path = kind === 'session' ? `api/sessions/${id}/stop` : `api/workers/${encodeURIComponent(id)}/stop`;
@@ -1401,7 +1537,7 @@ function stopButton(w, kind, id) {
 function laptopButton(w) {
   const b = el('button', 'dbtn sl');
   b.type = 'button';
-  const label = el('span', null, 'Open in a terminal');
+  const label = el('span', null, 'Open in terminal');
   b.append(svg(ICON.laptop, 16), label);
   let armed = false;
   b.addEventListener('click', async () => {
@@ -1419,31 +1555,32 @@ function laptopButton(w) {
     if (r.ok) {
       b.hidden = true;
     } else {
-      label.textContent = 'Open in a terminal';
+      label.textContent = 'Open in terminal';
       sheet.body.append(el('p', 'snote error', `Couldn't open ${w.name} on the server: ${r.error}`));
     }
   });
   return b;
 }
 
-// The task as one tonal row with a preview; tapping it unfolds the whole text.
-// Its board item now when it has one; the summon text, its first task, opens under it.
+// The task as a card with rendered Markdown; opens expanded when concise or expandable when long.
 function taskRow(text, now) {
-  const box = el('div', 'taskd');
+  const box = el('div', 'taskd open');
   const headBtn = el('button', 'taskd-head sl');
   headBtn.type = 'button';
+  headBtn.setAttribute('aria-expanded', 'true');
   const ic = el('span', 'ic');
   ic.append(svg(ICON.list, 18));
   const txt = el('span', 'txt');
-  txt.append(el('b', null, now ? `Now on ${now.id}` : 'Task'), el('span', 'preview', now ? now.title : text));
+  txt.append(el('b', null, now ? `Task ${now.id}` : 'Task'), el('span', 'preview', now ? now.title : text));
   const chev = svg(ICON.down, 20);
   chev.classList.add('chev');
   headBtn.append(ic, txt, chev);
-  const full = el('div', 'full', now ? `${now.title}\n\nFirst task: ${text}` : text);
-  full.hidden = true;
+  const full = el('div', 'full md-body');
+  full.innerHTML = md(now ? `**${now.title}**\n\n${text}` : text);
   headBtn.addEventListener('click', () => {
     full.hidden = !full.hidden;
     box.classList.toggle('open', !full.hidden);
+    headBtn.setAttribute('aria-expanded', String(!full.hidden));
   });
   box.append(headBtn, full);
   return box;

@@ -23,8 +23,6 @@
 <link rel="modulepreload" href="static/tasks.js">
 <link rel="modulepreload" href="static/threads.js">
 <link rel="modulepreload" href="static/theme.js">
-<link rel="modulepreload" href="static/loader.js">
-<link rel="modulepreload" href="static/stream.js">
 <script type="module" src="static/app.js"></script>
 </head>
 <body>
@@ -40,23 +38,10 @@
   </div>
 </header>
 
-<nav class="ltabs" id="ltabs" role="tablist" aria-label="Chat, trajectory, or tasks">
-  <div class="ltabs-inner">
-    <button class="ltab sl on" type="button" role="tab" id="lt-chat" aria-selected="true">Chat</button>
-    <button class="ltab sl" type="button" role="tab" id="lt-traj" aria-selected="false">Trajectory</button>
-    <button class="ltab sl" type="button" role="tab" id="lt-tasks" aria-selected="false">Tasks</button>
-  </div>
-</nav>
-
 <main class="log" id="log" aria-label="Chat">
   <div class="thread" id="thread">
     <button class="older sl" id="older" hidden>Load earlier</button>
   </div>
-  <div class="thread" id="traj" hidden>
-    <button class="older sl" id="older-t" hidden>Load earlier</button>
-    <p class="traj-empty" id="traj-empty">Nothing yet</p>
-  </div>
-  <div class="tasks" id="tasks" hidden></div>
   <div class="hello" id="hello" hidden>
     <span class="hello-mark"><i class="glyph g40" aria-hidden="true"></i></span>
     <b id="hello-name">seimei</b>
@@ -77,6 +62,17 @@
     <p id="away-since">Reconnects on its own</p>
     <button class="sl" id="retry">Try now</button>
   </section>
+</main>
+
+<main class="log" id="trajectory" aria-label="Trajectory" hidden>
+  <div class="thread" id="traj">
+    <button class="older sl" id="older-t" hidden>Load earlier</button>
+    <p class="traj-empty" id="traj-empty">Nothing yet</p>
+  </div>
+</main>
+
+<main class="page" id="tasks-page" aria-label="Tasks" hidden>
+  <div class="tasks" id="tasks"></div>
 </main>
 
 <main class="page" id="search" aria-label="Search" hidden></main>
