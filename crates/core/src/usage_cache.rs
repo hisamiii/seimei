@@ -871,16 +871,17 @@ fn codex_tok4(v: &Value) -> [u64; 4] {
     ]
 }
 
-fn parse_codex_from(
-    path: &Path,
-    start_offset: u64,
-    sid: &mut String,
-    model: &mut String,
-    effort: &mut String,
-    cwd: &mut String,
-    prev_tot: &mut Option<(u64, [u64; 4])>,
-    compacted: &mut bool,
-) -> Option<(Vec<CacheTurn>, u64)> {
+#[derive(Default)]
+struct CodexCursor {
+    sid: String,
+    model: String,
+    effort: String,
+    cwd: String,
+    prev_tot: Option<(u64, [u64; 4])>,
+    compacted: bool,
+}
+
+fn parse_codex_from(path: &Path, start_offset: u64, st: &mut CodexCursor) -> Option<(Vec<CacheTurn>, u64)> {
     let mut file = File::open(path).ok()?;
     if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
         return None;
@@ -892,10 +893,7 @@ fn parse_codex_from(
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        if !buf.ends_with(b"\n") {
+        if n == 0 || !buf.ends_with(b"\n") {
             break;
         }
         offset += n as u64;
@@ -911,37 +909,37 @@ fn parse_codex_from(
         match v["type"].as_str().unwrap_or("") {
             "session_meta" => {
                 if let Some(id) = non_empty("id").or_else(|| non_empty("session_id")) {
-                    *sid = id;
+                    st.sid = id;
                 }
                 if let Some(c) = non_empty("cwd") {
-                    *cwd = c;
+                    st.cwd = c;
                 }
             }
             "turn_context" => {
                 if let Some(m) = non_empty("model") {
-                    *model = m;
+                    st.model = m;
                 }
                 if let Some(e) = non_empty("effort") {
-                    *effort = e;
+                    st.effort = e;
                 }
                 if let Some(c) = non_empty("cwd") {
-                    *cwd = c;
+                    st.cwd = c;
                 }
             }
-            "compacted" => *compacted = true,
+            "compacted" => st.compacted = true,
             "event_msg" => match p["type"].as_str().unwrap_or("") {
-                "context_compacted" => *compacted = true,
+                "context_compacted" => st.compacted = true,
                 "token_count" => {
                     let (tot, last) = (&p["info"]["total_token_usage"], &p["info"]["last_token_usage"]);
                     let [d_in_all, d_cached, d_write, d_out] = if tot.is_object() {
                         let t_total = tot["total_tokens"].as_u64().unwrap_or(0);
                         let cur = codex_tok4(tot);
-                        let delta = match *prev_tot {
+                        let delta = match st.prev_tot {
                             Some((pt, _)) if t_total <= pt => continue,
                             Some((_, prev)) => std::array::from_fn(|i| cur[i].saturating_sub(prev[i])),
                             None => cur,
                         };
-                        *prev_tot = Some((t_total, cur));
+                        st.prev_tot = Some((t_total, cur));
                         delta
                     } else if last.is_object() {
                         codex_tok4(last)
@@ -955,12 +953,12 @@ fn parse_codex_from(
                     let t = v["timestamp"].as_str().and_then(parse_rfc3339).unwrap_or(0.0);
                     turns.push(CacheTurn {
                         t,
-                        model: model.clone(),
+                        model: st.model.clone(),
                         input: d_in_all.saturating_sub(d_cached),
                         cache_read: d_cached,
                         cache_write: d_write,
                         output: d_out,
-                        compacted: std::mem::take(compacted),
+                        compacted: std::mem::take(&mut st.compacted),
                         ..CacheTurn::default()
                     });
                 }
@@ -973,32 +971,34 @@ fn parse_codex_from(
 }
 
 fn seed_codex_cursor(path: &Path, entry: &mut Entry) {
-    let mut sid = entry.sid.clone();
-    let (mut model, mut effort, mut cwd) = (String::new(), String::new(), String::new());
-    let (mut prev_tot, mut compacted) = (None, false);
-    if let Some((_, offset)) =
-        parse_codex_from(path, 0, &mut sid, &mut model, &mut effort, &mut cwd, &mut prev_tot, &mut compacted)
-    {
+    let mut st = CodexCursor { sid: entry.sid.clone(), ..CodexCursor::default() };
+    if let Some((_, offset)) = parse_codex_from(path, 0, &mut st) {
         entry.byte_offset = offset;
-        entry.codex_prev = prev_tot;
-        entry.codex_model = model;
-        entry.codex_effort = effort;
-        entry.codex_cwd = cwd;
-        entry.codex_compacted = compacted;
+        entry.codex_prev = st.prev_tot;
+        entry.codex_model = st.model;
+        entry.codex_effort = st.effort;
+        entry.codex_cwd = st.cwd;
+        entry.codex_compacted = st.compacted;
     }
 }
 
 fn parse_codex_delta(path: &Path, entry: &mut Entry) -> bool {
-    let Some((turns, new_offset)) = parse_codex_from(
-        path,
-        entry.byte_offset,
-        &mut entry.sid,
-        &mut entry.codex_model,
-        &mut entry.codex_effort,
-        &mut entry.codex_cwd,
-        &mut entry.codex_prev,
-        &mut entry.codex_compacted,
-    ) else {
+    let mut st = CodexCursor {
+        sid: std::mem::take(&mut entry.sid),
+        model: std::mem::take(&mut entry.codex_model),
+        effort: std::mem::take(&mut entry.codex_effort),
+        cwd: std::mem::take(&mut entry.codex_cwd),
+        prev_tot: entry.codex_prev,
+        compacted: entry.codex_compacted,
+    };
+    let parsed = parse_codex_from(path, entry.byte_offset, &mut st);
+    entry.sid = st.sid;
+    entry.codex_model = st.model;
+    entry.codex_effort = st.effort;
+    entry.codex_cwd = st.cwd;
+    entry.codex_prev = st.prev_tot;
+    entry.codex_compacted = st.compacted;
+    let Some((turns, new_offset)) = parsed else {
         return false;
     };
     entry.byte_offset = new_offset;
@@ -1019,16 +1019,16 @@ fn parse_codex_delta(path: &Path, entry: &mut Entry) -> bool {
 }
 
 fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
-    let (mut sid, mut model, mut effort, mut cwd) = (fallback_sid.to_string(), String::new(), String::new(), String::new());
-    let (mut prev_tot, mut compacted) = (None, false);
-    let turns = parse_codex_from(path, 0, &mut sid, &mut model, &mut effort, &mut cwd, &mut prev_tot, &mut compacted)
-        .map(|(t, _)| t)
-        .unwrap_or_default();
+    let mut st = CodexCursor { sid: fallback_sid.to_string(), ..CodexCursor::default() };
+    let turns = parse_codex_from(path, 0, &mut st).map(|(t, _)| t).unwrap_or_default();
     let mut sessions = HashMap::new();
-    if !effort.is_empty() || !cwd.is_empty() || !model.is_empty() {
-        sessions.insert(sid.clone(), SessionInfo { model, effort, cwd, ..SessionInfo::default() });
+    if !st.effort.is_empty() || !st.cwd.is_empty() || !st.model.is_empty() {
+        sessions.insert(
+            st.sid.clone(),
+            SessionInfo { model: st.model, effort: st.effort, cwd: st.cwd, ..SessionInfo::default() },
+        );
     }
-    ParsedFile { sid, sessions, turns }
+    ParsedFile { sid: st.sid, sessions, turns }
 }
 
 /// Default timeout for external `usage_command` hooks.

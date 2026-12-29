@@ -3417,8 +3417,10 @@ pub struct Pool {
     /// Lightweight `(session_id -> "shikigami <name>")` index for archived workers so `own_sessions()` stays O(1) without holding full `Record`s.
     archived_sessions: Mutex<HashMap<String, String>>,
     /// Cached `scan_user_events` per worker keyed by `(len, mtime_sec, mtime_nsec)` to avoid rescanning cold `.jsonl` logs.
-    user_ev_cache: Mutex<HashMap<String, ((u64, i64, i64), Vec<Value>)>>,
+    user_ev_cache: Mutex<HashMap<String, UserEvCacheEntry>>,
 }
+
+type UserEvCacheEntry = ((u64, i64, i64), Vec<Value>);
 
 impl Drop for Pool {
     fn drop(&mut self) {
@@ -6198,14 +6200,14 @@ mod tests {
         assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid));
         assert_eq!(token_of(), tok1);
         let ping = plugins
-            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":1,"method":"ping"}), &approvals)
+            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":1,"method":"ping"}), approvals)
             .await;
         assert!(ping.is_ok(), "{ping:?}");
 
         // Archiving revokes the token.
         pool.set_archived(&w, true).unwrap();
         let err = plugins
-            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":2,"method":"ping"}), &approvals)
+            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":2,"method":"ping"}), approvals)
             .await;
         assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
 
@@ -6214,7 +6216,7 @@ mod tests {
         assert_ne!(tok2, tok1);
         w.release().await.unwrap();
         let err = plugins
-            .handle_http_mcp("shikigami", &tok2, json!({"jsonrpc":"2.0","id":3,"method":"ping"}), &approvals)
+            .handle_http_mcp("shikigami", &tok2, json!({"jsonrpc":"2.0","id":3,"method":"ping"}), approvals)
             .await;
         assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
     }
@@ -6272,7 +6274,7 @@ mod tests {
         let outs = flushed(&pool.batch.lock().unwrap());
         assert!(outs.iter().any(|o| matches!(o, Out::Wake(_))), "expected wake for asking: {outs:?}");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6551,12 +6553,12 @@ mod tests {
             .unwrap()
             .to_string();
         let list_a = plugins
-            .handle_http_mcp("shikigami", &tok_a, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), &approvals)
+            .handle_http_mcp("shikigami", &tok_a, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), approvals)
             .await
             .unwrap()
             .unwrap();
         let list_c = plugins
-            .handle_http_mcp("shikigami", &tok_c, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), &approvals)
+            .handle_http_mcp("shikigami", &tok_c, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), approvals)
             .await
             .unwrap()
             .unwrap();
@@ -6713,7 +6715,7 @@ mod tests {
         sess.finish(TurnEnd { result: Some("done".into()), error: None, continuing: false, dropped: 0 }).await;
         assert!(!wa.is_handed_off());
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -7017,7 +7019,7 @@ mod tests {
             ]
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
