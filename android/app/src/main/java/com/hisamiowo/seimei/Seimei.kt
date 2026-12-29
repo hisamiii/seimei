@@ -189,17 +189,32 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     private var backgroundSince = 0L
     private val images = LruCache<String, ImageBitmap>(48)
     private var allFetched = 0L
+    private var tasksStale = true
+    private var lastSavedBoard: String? = null
 
     override val isReady get() = phase == Phase.Ready
     override val clientName = "phone"
-    override fun currentView() = if (page != null) "page" else tab
+    override fun currentView() = when {
+        page?.kind == "session" -> "session"
+        page != null -> "page"
+        else -> tab
+    }
     override fun asrScreen() = if (page != null) "agents" else tab
     override fun onPresenceView(view: String) { Push.onChat = view == "chat"; if (view == "chat") Push.cancel(getApplication(), "reply") }
     override fun onBrandChanged(brand: String) = Push.syncChannels(getApplication())
     override fun onServerThemeChanged() { themeMode = prefs.themeMode; accent = prefs.accent }
     override fun onSpeedChanged(speed: Double) { CallService.call?.changeSpeed(speed) }
-    override fun onStreamOpen() { awaySince = null; loadBoard() }
-    override suspend fun onBeforeRestore() { if (board == null) board = storedBoard.await() }
+    override fun onStreamOpen() {
+        awaySince = null
+        tasksStale = true
+        if (tab == "chat" && lane == "k") ensureBoard()
+    }
+    override suspend fun onBeforeRestore() {
+        if (board == null) {
+            board = storedBoard.await()
+            lastSavedBoard = board?.toString()
+        }
+    }
     override fun onHistoryMeta(r: JSONObject) { if (r.has("harnesses")) applyHello(r) }
     override fun onHistoryLoaded() = shown()
     override fun onChatReset() {
@@ -216,10 +231,6 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         awaySince = null
         // Quiet reconnect: only call the server away if it does not answer within the grace period.
         return scope.launch { delay(GRACE); if (!online && awaySince == null) awaySince = began }
-    }
-
-    override suspend fun prepareStream(freshAuth: Boolean) {
-        viewModelScope.launch { runCatching { api.get("api/hello") }.getOrNull()?.let(::applyHello) }
     }
 
     override fun onStreamError(e: Exception): Boolean? =
@@ -536,7 +547,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         Push.clear(getApplication<Application>())
         installAllowed = Updater.canInstall(getApplication())
         if (phase != Phase.Ready) return
-        if (System.currentTimeMillis() - lastCheck > 60_000) checkUpdate()
+        if (System.currentTimeMillis() - lastCheck > UPDATE_CHECK_INTERVAL_MS) checkUpdate()
         // Back after a while away: lock again.
         if (backgroundSince > 0 && System.currentTimeMillis() - backgroundSince > LOCK_AFTER) return lock()
         connect()
@@ -608,6 +619,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     fun showLane(l: String, key: String? = null) {
         lane = l
         goto = key
+        if (l == "k") ensureBoard()
     }
 
     /** A swipe on a message of seimei's or a card, or "Reply in chat" in the trajectory: the next send answers it. */
@@ -625,13 +637,18 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     private fun takeBoard(b: JSONObject) {
         val moved = b.optInt("archived") != board?.optInt("archived")
+        val snap = b.toString()
         board = b
+        tasksStale = false
         if (taskArchOpen && moved) loadTaskArch()
+        if (snap == lastSavedBoard) return
         boardSave?.cancel()
         boardSave = viewModelScope.launch {
             delay(1200)
-            val snap = board?.toString() ?: return@launch
-            withContext(Dispatchers.IO + NonCancellable) { store.write(Store.TASKS, snap) }
+            val cur = board?.toString() ?: return@launch
+            if (cur == lastSavedBoard) return@launch
+            lastSavedBoard = cur
+            withContext(Dispatchers.IO + NonCancellable) { store.write(Store.TASKS, cur) }
         }
     }
 
@@ -640,10 +657,18 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         boardSave?.cancel()
         boardSave = null
         val snap = board?.toString() ?: return
+        if (snap == lastSavedBoard) return
+        lastSavedBoard = snap
         viewModelScope.launch(Dispatchers.IO + NonCancellable) { store.write(Store.TASKS, snap) }
     }
 
-    /** The whole board, on each connect: changes made while away went by on the stream. */
+    /** Refreshes the task board lazily when the Tasks lane opens after a reconnect. */
+    private fun ensureBoard() {
+        if (!tasksStale || !online) return
+        tasksStale = false
+        loadBoard()
+    }
+
     private fun loadBoard() = launchIo { takeBoard(api.get("api/tasks")) }
 
     /** The user ticks one of their own items off, or back on; shown at once, confirmed by the board that follows. */
@@ -688,6 +713,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         when (t) {
             "chat" -> {
                 if (page == null) unread = 0
+                if (lane == "k") ensureBoard()
             }
             "agents" -> refreshAll(force = true)
             "threads" -> {
@@ -1581,7 +1607,12 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     }
 
     suspend fun localImage(path: String, full: Boolean = false): ImageBitmap? =
-        loadImage("local:$path", "api/local?raw=1&path=${localPathParam(path)}", full, if (full) 4096 else 1600)
+        loadImage(
+            "local:$path",
+            "api/local?raw=1${if (full) "" else "&w=thumb"}&path=${localPathParam(path)}",
+            full,
+            if (full) 4096 else 1600,
+        )
 
     private fun saveToPictures(key: String, displayName: String, mimeName: String, apiPath: String, onError: () -> Unit) {
         if (key in picturesSaving || key in picturesSaved) return
@@ -1718,5 +1749,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
         fun mimeOf(name: String) = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+
+        private const val UPDATE_CHECK_INTERVAL_MS = 12 * 3_600_000L
     }
 }

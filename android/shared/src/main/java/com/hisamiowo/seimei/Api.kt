@@ -40,16 +40,30 @@ class Api(server: String) {
 
     @Volatile
     var token: String? = null
+        set(value) {
+            if (field != value) {
+                field = value
+                clearEtagCache()
+            }
+        }
 
     /** The password sign-in's browser session (name=value), held until the phone is paired.
      * When the lock screen's Log in opened it, it is held until the app locks again. */
     @Volatile
     private var cookie: String? = null
 
-    // The server pings the stream every 15 s, so 40 s of silence means the link is dead.
+    // Bounded weak-ETag cache for GET JSON responses so unchanged polls return 304 Not Modified with zero body bytes.
+    private val etagLock = Any()
+    private val etags = object : LinkedHashMap<String, Pair<String, ByteArray>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, ByteArray>>?) = size > 64
+    }
+
+    private fun clearEtagCache() = synchronized(etagLock) { etags.clear() }
+
+    // The server pings the stream every 45 s (requested via ?ping=45), so 75 s of silence means the link is dead.
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
+        .readTimeout(75, TimeUnit.SECONDS)
         .build()
 
     private fun request(path: String) = Request.Builder().url(base + path).apply {
@@ -66,7 +80,25 @@ class Api(server: String) {
         }
     }
 
-    suspend fun get(path: String) = JSONObject(String(call(request(path).build())))
+    suspend fun get(path: String): JSONObject = withContext(Dispatchers.IO) {
+        val key = base + path
+        val cached = synchronized(etagLock) { etags[key] }
+        val req = request(path).apply {
+            cached?.let { header("If-None-Match", it.first) }
+        }.build()
+        client.newCall(req).execute().use { r ->
+            if (r.code == 304 && cached != null) {
+                return@use JSONObject(String(cached.second, Charsets.UTF_8))
+            }
+            val body = r.body.bytes()
+            if (!r.isSuccessful) throw HttpError(r.code, String(body).take(2000))
+            val tag = r.header("ETag")
+            if (!tag.isNullOrEmpty() && body.size <= 512 * 1024) {
+                synchronized(etagLock) { etags[key] = tag to body }
+            }
+            JSONObject(String(body, Charsets.UTF_8))
+        }
+    }
 
     suspend fun bytes(path: String) = call(request(path).build())
 
@@ -190,7 +222,7 @@ class Api(server: String) {
 
     /** Reads the event stream until it drops; each data line is one JSON event. */
     suspend fun stream(after: Long, onOpen: () -> Unit, onEvent: (JSONObject) -> Unit) = withContext(Dispatchers.IO) {
-        val req = request("api/stream?after=$after").header("Accept", "text/event-stream").build()
+        val req = request("api/stream?after=$after&ping=45&cap=250").header("Accept", "text/event-stream").build()
         val call = client.newCall(req)
         current = call
         val ctx = currentCoroutineContext()

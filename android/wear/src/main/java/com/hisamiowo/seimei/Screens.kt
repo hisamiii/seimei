@@ -49,6 +49,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumnItemScope
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumnScope
@@ -102,20 +105,63 @@ fun Screen(
     }
 }
 
-/** Relative times move on by themselves while awake; paused in ambient mode. */
+/** Adaptive relative timestamp leaf so list screens do not recompose every 30s; paused in ambient/background and stops at 24h. */
 @Composable
-fun ticking(): Long {
+fun RelativeTimeText(
+    since: Double,
+    done: Boolean,
+    color: androidx.compose.ui.graphics.Color,
+    size: androidx.compose.ui.unit.TextUnit = SMALL0,
+    format: (String) -> String = { it },
+) {
     val amb = ambient()
-    return produceState(System.currentTimeMillis(), amb) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val label by produceState(if (done) whenText(since) else short(since), since, done, amb, lifecycle) {
         if (amb) return@produceState
-        while (true) {
-            delay(30_000)
-            value = System.currentTimeMillis()
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = if (done) whenText(since) else short(since)
+                val ageS = maxOf(0L, (System.currentTimeMillis() / 1000.0 - since).toLong())
+                val wait = when {
+                    ageS < 3600L -> 30_000L
+                    ageS < 86_400L -> 15 * 60_000L
+                    else -> break
+                }
+                delay(wait)
+            }
         }
-    }.value
+    }
+    T(format(label), size = size, color = color, lines = 1, tnum = true)
 }
 
-private fun ago(a: Agent) = if (a.state == "done") whenText(a.since) else short(a.since)
+/** Adaptive countdown leaf for timer watches and quota resets; pauses in ambient/background. */
+@Composable
+private fun CountdownText(
+    targetSec: Double,
+    color: androidx.compose.ui.graphics.Color,
+    size: androidx.compose.ui.unit.TextUnit = SMALL0,
+    align: TextAlign? = null,
+    render: (Double) -> String,
+) {
+    val amb = ambient()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val label by produceState(render(targetSec), targetSec, amb, lifecycle) {
+        if (amb) return@produceState
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = render(targetSec)
+                val remS = (targetSec - System.currentTimeMillis() / 1000.0).toLong()
+                val wait = when {
+                    remS <= 0L -> break
+                    remS < 3600L -> 30_000L
+                    else -> 15 * 60_000L
+                }
+                delay(wait)
+            }
+        }
+    }
+    T(label, size = size, color = color, lines = 1, align = align, tnum = true)
+}
 
 // ---------- the drawer ----------
 
@@ -123,7 +169,6 @@ private fun ago(a: Agent) = if (a.state == "done") whenText(a.since) else short(
 @Composable
 fun Drawer(vm: Model) {
     val t = LocalT.current
-    ticking()
     @Composable
     fun TransformingLazyColumnItemScope.Head(label: String, spec: TransformationSpec, to: Screen) {
         Row(
@@ -160,13 +205,13 @@ fun Drawer(vm: Model) {
         item("r2") { Rule() }
         item("h-agents") { Head("Agents", spec, Screen.Agents) }
         items(vm.recentAgents(4), key = { "a" + it.kind + it.id }) { a ->
-            ListRow(a.name, spec, lead = { Tile(a, 20.dp) }, trail = { Time(ago(a)) }) { vm.go(Screen.Agent(a.kind, a.id)) }
+            ListRow(a.name, spec, lead = { Tile(a, 20.dp) }, trail = { RelativeTimeText(a.since, a.state == "done", t.text3) }) { vm.go(Screen.Agent(a.kind, a.id)) }
         }
         item("r3") { Rule() }
         item("h-watches") { Head("Watches", spec, Screen.Watches) }
         items(vm.watches.take(3), key = { "w" + it.str("id") }) { w ->
             ListRow(w.str("title"), spec, lead = { Ico(Icons.watch[w.str("group")] ?: Icons.watch.getValue("ping"), 18.dp) },
-                trail = if (w.str("group") == "time") ({ Time(due(w.optDouble("at"))) }) else null) { vm.go(Screen.Watches) }
+                trail = if (w.str("group") == "time") ({ CountdownText(w.optDouble("at"), t.text3, render = ::due) }) else null) { vm.go(Screen.Watches) }
         }
         item("r4") { Rule() }
         item("files") { ListRow("Files", spec, lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) } }
@@ -215,7 +260,6 @@ fun UsageRing(util: Double, size: Dp) {
 @Composable
 fun Agents(vm: Model) {
     val t = LocalT.current
-    ticking()
     val all = vm.agents()
     fun by(st: String) = all.filter { it.state == st }.sortedByDescending { it.since }
     val groups = listOf(Triple("Needs you", t.warn, by("ask")), Triple("Working", t.primary, by("work")), Triple("Idle", t.text3, by("idle")))
@@ -245,11 +289,11 @@ fun TransformingLazyColumnItemScope.AgentRow(a: Agent, spec: TransformationSpec,
             T(a.name, size = BODY, color = t.onWarnContainer, weight = FontWeight.Bold, lines = 1)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 T(a.line, Modifier.weight(1f), SMALL, t.onWarnContainer, lines = 1)
-                T(ago(a), size = SMALL0, color = t.onWarnContainer.copy(alpha = .8f), lines = 1, tnum = true)
+                RelativeTimeText(a.since, a.state == "done", t.onWarnContainer.copy(alpha = .8f))
             }
         } else {
             T(a.name, Modifier.weight(1f), BODY, t.text, FontWeight.Medium, 1)
-            T(ago(a), size = SMALL0, color = t.text3, lines = 1, tnum = true)
+            RelativeTimeText(a.since, a.state == "done", t.text3)
         }
     }
 }
@@ -259,7 +303,6 @@ fun TransformingLazyColumnItemScope.AgentRow(a: Agent, spec: TransformationSpec,
 @Composable
 fun AgentPage(vm: Model, pg: Page) {
     val t = LocalT.current
-    val now = ticking()
     val a = when (pg.kind) {
         "worker" -> fromWorker(pg.row)
         "thread" -> fromThread(pg.row)
@@ -294,14 +337,14 @@ fun AgentPage(vm: Model, pg: Page) {
             Composer(pg.draft, { pg.draft = it }, "Message ${a.name.ifEmpty { "agent" }}", pg.chatKey, vm, onSend = vm::pageSend,
                 stop = if (runs) ({ vm.workerStop(pg) }) else null)
         }
-        PageHeader(lift, a, now)
+        PageHeader(lift, a)
         ScrollIndicator(list, Modifier.align(Alignment.CenterEnd))
     }
 }
 
 /** The page's head, one line: the name, then its state and age in the state's colour. */
 @Composable
-private fun BoxScope.PageHeader(lift: Lift, a: Agent, now: Long) {
+private fun BoxScope.PageHeader(lift: Lift, a: Agent) {
     val t = LocalT.current
     val visible by remember(lift) { derivedStateOf { lift.fraction() > 0f } }
     if (!visible) return
@@ -311,7 +354,6 @@ private fun BoxScope.PageHeader(lift: Lift, a: Agent, now: Long) {
         "done" -> "Finished"
         else -> "Idle"
     }
-    val ago = short(a.since).also { now }
     val fade = remember(t.surface) { Brush.verticalGradient(0f to t.surface, .8f to t.surface, 1f to t.surface.copy(alpha = 0f)) }
     Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 30.dp).background(fade))
     Row(
@@ -320,8 +362,14 @@ private fun BoxScope.PageHeader(lift: Lift, a: Agent, now: Long) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         T(a.name, Modifier.weight(1f, fill = false), BODY_H, t.text, FontWeight.Medium, 1)
-        T("  " + if (a.state == "done" || ago == "now") word else "$word · $ago", size = LABEL, lines = 1,
-            color = when (a.state) { "ask" -> t.warn; "work" -> t.primary; else -> t.text3 })
+        val color = when (a.state) { "ask" -> t.warn; "work" -> t.primary; else -> t.text3 }
+        if (a.state == "done") {
+            T("  $word", size = LABEL, lines = 1, color = color)
+        } else {
+            RelativeTimeText(a.since, done = false, color = color, size = LABEL) { ago ->
+                "  " + if (ago == "now") word else "$word · $ago"
+            }
+        }
     }
 }
 
@@ -355,7 +403,6 @@ private fun Question(vm: Model, ask: JSONObject) {
 @Composable
 fun Usage(vm: Model) {
     val t = LocalT.current
-    ticking()
     val u = vm.usage
     val today = u?.optJSONObject("today")?.optJSONObject("sessions")
     Screen(top = 36.dp) { spec ->
@@ -447,7 +494,7 @@ private fun Gauge(util: Double, label: String, resets: Double, modifier: Modifie
             T(pct(util), size = SMALL1, color = tone, weight = FontWeight.SemiBold, lines = 1, tnum = true)
         }
         T(label, size = SMALL, weight = FontWeight.SemiBold, lines = 1, align = TextAlign.Center)
-        if (resets > 0) T(resetText(resets).substringAfter(", "), size = LABEL, color = t.text2, lines = 1, align = TextAlign.Center, tnum = true)
+        if (resets > 0) CountdownText(resets, t.text2, size = LABEL, align = TextAlign.Center) { resetText(it).substringAfter(", ") }
     }
 }
 
@@ -478,7 +525,6 @@ private fun TransformingLazyColumnItemScope.ThreadRow(vm: Model, th: JSONObject,
 @Composable
 fun Watches(vm: Model) {
     val t = LocalT.current
-    ticking()
     val groups = listOf("time" to "Timers", "exits" to "When it exits", "reboot" to "After reboot", "ping" to "Pings")
     Screen { spec ->
         if (vm.watches.isEmpty()) item("none") { T("No watches", Modifier.padding(top = 48.dp), BODY, t.text3, align = TextAlign.Center) }
@@ -488,7 +534,7 @@ fun Watches(vm: Model) {
             item("h$g") { Label(title, t.text3) }
             items(rows, key = { "w" + it.str("id") }) { w ->
                 ListRow(w.str("title"), spec, lead = { Ico(Icons.watch[g] ?: Icons.watch.getValue("ping"), 18.dp) },
-                    trail = if (g == "time") ({ T(due(w.optDouble("at")), size = SMALL0, color = t.text3, lines = 1, tnum = true) }) else null)
+                    trail = if (g == "time") ({ CountdownText(w.optDouble("at"), t.text3, render = ::due) }) else null)
             }
         }
     }

@@ -2,6 +2,9 @@ package com.hisamiowo.seimei
 
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -106,9 +109,17 @@ sealed interface Attachment {
     }
 }
 
-/** A message shown before the server echoes it back; a failed one waits for a retry tap. */
-class Pending(val cid: String, val text: String, val sending: List<Attachment> = emptyList(), val reply: ReplyTo? = null) {
+/** A message shown before the server echoes it back; queued or failed ones auto-retry on reconnect reusing cid. */
+class Pending(
+    val cid: String,
+    val text: String,
+    val sending: List<Attachment> = emptyList(),
+    val reply: ReplyTo? = null,
+    queued: Boolean = false,
+) {
+    var queued by mutableStateOf(queued)
     var failed by mutableStateOf(false)
+    @Volatile internal var inflight = false
 }
 
 /** Per-client transport, caching, and memory bounds (phone defaults). */
@@ -117,8 +128,8 @@ data class StreamPolicy(
     val chatSaveDelayMs: Long = 1500L,
     val pageSaveDelayMs: Long = 1000L,
     val capsRefreshMs: Long = 10 * 60_000L,
-    val maxBackoffMs: Long = 10_000L,
-    val jitterBackoff: Boolean = false,
+    val maxBackoffMs: Long = 60_000L,
+    val jitterBackoff: Boolean = true,
     val maxChatEvents: Int = Int.MAX_VALUE,
     val showPageBeforeFetch: Boolean = false,
 )
@@ -296,6 +307,41 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected var stream: Job? = null
     protected var foreground = false
     protected var restored = false
+    private var metaLoaded = false
+    private val storedOutbox = viewModelScope.async(Dispatchers.IO) { if (prefs.device != null) store.read(Store.OUTBOX) else null }
+    private var flushingPending = false
+    // Shared network routing callback: pauses retries with no link and drops stale half-open sockets on wifi <-> cell handoff.
+    private val cm: ConnectivityManager? = runCatching { app.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+    @Volatile protected var network: Network? = null
+    @Volatile protected var routed = false
+    private var routeRegistered = false
+    private val routes = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(n: Network) { viewModelScope.launch { reroute(n) } }
+        override fun onLost(n: Network) { viewModelScope.launch { if (n == network) reroute(null) } }
+    }
+
+    init {
+        routeRegistered = runCatching { cm?.registerDefaultNetworkCallback(routes); cm != null }.getOrDefault(false)
+    }
+
+    override fun onCleared() {
+        if (routeRegistered) runCatching { cm?.unregisterNetworkCallback(routes) }
+        super.onCleared()
+    }
+
+    private fun reroute(n: Network?) {
+        val first = !routed
+        routed = true
+        if (n == network) return
+        network = n
+        runCatching { Log.i("seimei", "route " + (n?.let { transport(cm?.getNetworkCapabilities(it)) } ?: "none")) }
+        if (first) return
+        api.dropConnections()
+        if (n != null && activeTransport && isReady) {
+            connect()
+            wakePage()
+        }
+    }
     protected var chatSave: Job? = null
     protected var chatDirty = false
     protected var draftSave: Job? = null
@@ -320,7 +366,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected abstract val clientName: String
     protected open val policy = StreamPolicy()
     protected open val activeTransport: Boolean get() = foreground
-    protected open val hasNetwork: Boolean get() = true
+    protected open val hasNetwork: Boolean get() = !routed || network != null
 
     protected abstract fun currentView(): String
     protected open fun asrScreen(): String = if (page != null) "agents" else "chat"
@@ -433,7 +479,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     prepareStream(fresh)
                     fresh = false
                     restore()
-                    if (events.isEmpty()) loadHistory() else catchUp()
+                    if (events.isEmpty()) loadHistory()
+                    else if (!metaLoaded) catchUp()
                     api.stream(lastId, onOpen = { ch.trySend(OPEN) }) { ch.trySend(it) }
                 } catch (e: CancellationException) {
                     ch.close()
@@ -464,6 +511,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     }
 
     private fun applyHistoryMeta(r: JSONObject) {
+        metaLoaded = true
         if (r.has("name")) applyBrand(r.optString("name"))
         setServerTheme(r.optJSONObject("theme"))
         onHistoryMeta(r)
@@ -484,7 +532,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         applyHistoryState(r)
         // A send that got through while the connection was down is in the history now.
         val echoed = events.map { it.str("cid") }.toSet()
-        pending.removeAll { it.cid in echoed }
+        if (pending.removeAll { it.cid in echoed }) saveOutbox()
         onHistoryLoaded()
         chatDirty = true
         saveChat()
@@ -494,13 +542,34 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         if (restored) return
         restored = true
         onBeforeRestore()
-        val c = storedChat.await() ?: return
-        if (events.isNotEmpty()) return
-        val evs = c.optJSONArray("events").objects()
-        if (evs.isEmpty()) return
-        events = ArrayList(evs)
-        lastId = events.last().optLong("id")
-        onHistoryLoaded()
+        val c = storedChat.await()
+        if (c != null && events.isEmpty()) {
+            val evs = c.optJSONArray("events").objects()
+            if (evs.isNotEmpty()) {
+                events = ArrayList(evs)
+                lastId = events.last().optLong("id")
+                onHistoryLoaded()
+            }
+        }
+        val box = storedOutbox.await()?.optJSONArray("items")?.objects().orEmpty()
+        if (box.isNotEmpty()) {
+            val echoed = events.mapTo(HashSet()) { it.str("cid") }
+            val have = pending.mapTo(HashSet()) { it.cid }
+            var dropped = false
+            for (o in box) {
+                val cid = o.str("cid")
+                val text = o.str("text")
+                if (cid.isEmpty() || text.isEmpty() || cid in echoed) {
+                    dropped = true
+                    continue
+                }
+                if (cid !in have) {
+                    val reply = o.optJSONObject("reply")?.let { ReplyTo(it.optLong("id"), it.str("text"), it.str("lane").ifEmpty { "c" }) }
+                    pending.add(Pending(cid, text, emptyList(), reply, queued = true))
+                }
+            }
+            if (dropped) saveOutbox()
+        }
     }
 
     private suspend fun catchUp() {
@@ -522,7 +591,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected fun saveChat(now: Boolean = false) {
         if (!chatDirty || events.isEmpty() || prefs.device == null) return
         chatSave?.cancel()
-        chatSave = scheduleWrite(policy.chatSaveDelayMs, now) {
+        val delayMs = if (busy) maxOf(policy.chatSaveDelayMs, 5_000L) else policy.chatSaveDelayMs
+        chatSave = scheduleWrite(delayMs, now) {
             if (!chatDirty || events.isEmpty() || prefs.device == null) return@scheduleWrite null
             chatDirty = false
             val snap = events.takeLast(Store.CHAT_KEEP)
@@ -551,6 +621,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     protected fun resetChatState() {
         restored = true
+        metaLoaded = false
         chatSave?.cancel()
         chatDirty = false
         clearLive()
@@ -648,6 +719,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             val now = System.currentTimeMillis()
             if (now - asrCheckedAt > policy.capsRefreshMs) checkAsr()
             if (now - voiceCheckedAt > policy.capsRefreshMs) checkFlag("api/voice", { voiceOn = it }, { voiceCheckedAt = it })
+            flushPending()
             onStreamOpen()
             return false
         }
@@ -657,7 +729,9 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             if (id <= lastId) return false
             lastId = id
             if (type == "assistant") clearLive()
-            if (type == "user" && ev.str("cid").isNotEmpty()) pending.removeAll { it.cid == ev.str("cid") }
+            if (type == "user" && ev.str("cid").isNotEmpty()) {
+                if (pending.removeAll { it.cid == ev.str("cid") }) saveOutbox()
+            }
             events.add(ev)
             chatDirty = true
             val trimmed = events.size > policy.maxChatEvents
@@ -871,9 +945,14 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     private suspend fun pollSession(pg: Page) {
         while (activeTransport) {
+            if (!hasNetwork) {
+                pg.poke.receive()
+                continue
+            }
             // SSE "s" pokes pg.poke immediately on growth; this timer is only a low-frequency fallback.
-            withTimeoutOrNull(if (online) 15_000L else 4_000L) { pg.poke.receive() }
+            withTimeoutOrNull(if (online) 15_000L else 30_000L) { pg.poke.receive() }
             if (!activeTransport || !isReady) break
+            if (!hasNetwork) continue
             try {
                 val r = fetchSession(pg.id, pg.next, pg.row.str("session_id"), dropOnReset = true)
                 if (page !== pg) return
@@ -1112,41 +1191,96 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     fun asrHint(chat: String, text: String): JSONObject =
         JSONObject().put("client", clientName).put("chat", chat).put("screen", asrScreen()).put("draft", text.takeLast(2000))
 
+    private fun saveOutbox() {
+        if (prefs.device == null) return
+        val arr = JSONArray()
+        for (p in pending) {
+            if ((p.queued || p.failed) && p.sending.isEmpty() && p.text.isNotEmpty()) {
+                val o = JSONObject().put("cid", p.cid).put("text", p.text)
+                p.reply?.let { r -> o.put("reply", JSONObject().put("id", r.id).put("text", r.text).put("lane", r.lane)) }
+                arr.put(o)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+            if (arr.length() > 0) store.write(Store.OUTBOX, JSONObject().put("items", arr).toString())
+            else store.drop(Store.OUTBOX)
+        }
+    }
+
     protected fun sendChat(sending: List<Attachment> = emptyList(), reply: ReplyTo? = null, beforeSend: () -> Unit = {}) {
         val text = draft.trim()
         if (text.isEmpty() && sending.isEmpty()) return
-        if (!online) { snack = "You're offline. Draft saved."; return }
+        if (!online && sending.isNotEmpty()) { snack = "You're offline. Draft saved."; return }
         dictation.sent("chat", text)
         edit("")
         beforeSend()
-        deliver(Pending(UUID.randomUUID().toString().take(12), text, sending, reply))
+        val p = Pending(UUID.randomUUID().toString().take(12), text, sending, reply, queued = !online)
+        if (!online) {
+            pending.add(p)
+            sent++
+            saveOutbox()
+        } else {
+            deliver(p)
+        }
     }
 
     fun dropPending(p: Pending) {
-        pending.remove(p)
+        if (pending.remove(p)) saveOutbox()
     }
 
     fun retry(p: Pending) {
         pending.remove(p)
+        saveOutbox()
         // Reuse the original cid so server-side idempotency prevents double-posting after a lost response.
         deliver(Pending(p.cid, p.text, p.sending.filter { it !is Attachment.Doc || it.id != null }, p.reply))
+    }
+
+    private fun flushPending() {
+        if (flushingPending || !online) return
+        val todo = pending.filter { !it.inflight && (it.queued || it.failed) && it.sending.none { a -> a is Attachment.Doc && a.id == null } }
+        if (todo.isEmpty()) return
+        flushingPending = true
+        viewModelScope.launch {
+            try {
+                for (p in todo) {
+                    if (!online) break
+                    if (p !in pending || p.inflight) continue
+                    p.queued = false
+                    p.failed = false
+                    if (!postPending(p)) break
+                }
+            } finally {
+                flushingPending = false
+            }
+        }
     }
 
     protected fun deliver(p: Pending) {
         pending.add(p)
         sent++
-        viewModelScope.launch {
-            val docs = p.sending.filterIsInstance<Attachment.Doc>()
-            try {
-                docs.forEach { it.job?.join() }
-                if (docs.any { it.id == null }) throw IOException("upload failed")
-                val imgs = JSONArray()
-                p.sending.filterIsInstance<Attachment.Photo>().forEach { imgs.put(JSONObject().put("data", it.data)) }
-                api.post("api/send", JSONObject().put("text", p.text).put("cid", p.cid).put("images", imgs)
-                    .put("files", JSONArray(docs.map { it.id })).apply { p.reply?.let { put("reply", it.id) } })
-            } catch (_: IOException) {
-                if (p in pending) p.failed = true
+        viewModelScope.launch { postPending(p) }
+    }
+
+    private suspend fun postPending(p: Pending): Boolean {
+        p.inflight = true
+        val docs = p.sending.filterIsInstance<Attachment.Doc>()
+        return try {
+            docs.forEach { it.job?.join() }
+            if (docs.any { it.id == null }) throw IOException("upload failed")
+            val imgs = JSONArray()
+            p.sending.filterIsInstance<Attachment.Photo>().forEach { imgs.put(JSONObject().put("data", it.data)) }
+            api.post("api/send", JSONObject().put("text", p.text).put("cid", p.cid).put("images", imgs)
+                .put("files", JSONArray(docs.map { it.id })).apply { p.reply?.let { put("reply", it.id) } })
+            saveOutbox()
+            true
+        } catch (_: IOException) {
+            if (p in pending) {
+                p.failed = true
+                saveOutbox()
             }
+            false
+        } finally {
+            p.inflight = false
         }
     }
 

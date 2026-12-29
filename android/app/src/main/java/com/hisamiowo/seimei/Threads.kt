@@ -59,17 +59,7 @@ import org.json.JSONObject
 
 @Composable
 fun ThreadsTab(vm: Seimei) {
-    // Relative times move on while the screen is visible.
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val now by produceState(System.currentTimeMillis(), lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                value = System.currentTimeMillis()
-                delay(30_000)
-            }
-        }
-    }
-    if (vm.threadArchOpen) return ThreadArchive(vm, now)
+    if (vm.threadArchOpen) return ThreadArchive(vm)
     val (open, work, idle) = remember(vm.threads) {
         val list = vm.threads.map(::fromThread)
         Triple(list, list.filter { it.state == "work" }, list.filter { it.state != "work" })
@@ -91,8 +81,8 @@ fun ThreadsTab(vm: Seimei) {
             item("h-$title") { GroupTitle(title, if (color == 0) MAUVE else LocalExtraText3) }
             itemsIndexed(rows, key = { _, it -> "t-${it.id}" }) { i, a ->
                 val shape = segment(i, rows.size)
-                if (a.state == "idle") SwipeToArchive(a, vm, shape) { AgentRow(a, now, shape = shape, gap = false) { vm.open(a) } }
-                else AgentRow(a, now, shape = shape) { vm.open(a) }
+                if (a.state == "idle") SwipeToArchive(a, vm, shape) { AgentRow(a, shape = shape, gap = false) { vm.open(a) } }
+                else AgentRow(a, shape = shape) { vm.open(a) }
             }
         }
         if (vm.threadsArchived > 0) item("archived") {
@@ -105,7 +95,7 @@ fun ThreadsTab(vm: Seimei) {
 }
 
 @Composable
-private fun ThreadArchive(vm: Seimei, now: Long) {
+private fun ThreadArchive(vm: Seimei) {
     val close = {
         vm.threadArchOpen = false
         vm.threadArchQuery = ""
@@ -137,7 +127,7 @@ private fun ThreadArchive(vm: Seimei, now: Long) {
         }
         itemsIndexed(hits, key = { _, it -> "ta-${it.id}" }) { i, a ->
             val shape = segment(i, hits.size)
-            SwipeToArchive(a, vm, shape) { AgentRow(a, now, q, shape = shape, gap = false) { vm.open(a) } }
+            SwipeToArchive(a, vm, shape) { AgentRow(a, q, shape = shape, gap = false) { vm.open(a) } }
         }
     }
 }

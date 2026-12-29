@@ -134,17 +134,7 @@ fun agentCounts(vm: Seimei): Pair<Int, Int> {
 
 @Composable
 fun AgentsTab(vm: Seimei) {
-    // Relative times move on while the screen is visible.
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val now by produceState(System.currentTimeMillis(), lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                value = System.currentTimeMillis()
-                delay(30_000)
-            }
-        }
-    }
-    if (vm.archOpen) return ArchiveList(vm, now)
+    if (vm.archOpen) return ArchiveList(vm)
     var showAll by remember { mutableStateOf(false) }
     val (items, ask, work, idle) = remember(vm.workers, vm.sessions, vm.seen) {
         val active = (vm.workers.filter { it.str("state") in ACTIVE }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
@@ -172,8 +162,8 @@ fun AgentsTab(vm: Seimei) {
             item("h-$title") { GroupTitle(title, color) }
             itemsIndexed(list, key = { _, it -> "${it.kind}-${it.id}" }) { i, a ->
                 val shape = segment(i, list.size, if (a.state == "ask") 28.dp else 20.dp, if (a.state == "ask") 8.dp else 4.dp)
-                if (a.state == "idle") SwipeToArchive(a, vm, shape) { AgentRow(a, now, shape = shape, gap = false) { vm.open(a) } }
-                else AgentRow(a, now, shape = shape) { vm.open(a) }
+                if (a.state == "idle") SwipeToArchive(a, vm, shape) { AgentRow(a, shape = shape, gap = false) { vm.open(a) } }
+                else AgentRow(a, shape = shape) { vm.open(a) }
             }
         }
         if (done.isNotEmpty()) {
@@ -181,7 +171,7 @@ fun AgentsTab(vm: Seimei) {
             item("h-done") { GroupTitle("Finished", LocalExtraText3) }
             itemsIndexed(shown, key = { _, it -> "done-${it.id}" }) { i, a ->
                 val shape = segment(i, shown.size)
-                SwipeToArchive(a, vm, shape) { AgentRow(a, now, shape = shape, gap = false) { vm.open(a) } }
+                SwipeToArchive(a, vm, shape) { AgentRow(a, shape = shape, gap = false) { vm.open(a) } }
             }
             if (done.size > shown.size) item("all") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -268,7 +258,7 @@ fun ArchivedRow(n: Int, sub: String = "$n archived ${if (n == 1) "agent" else "a
 }
 
 @Composable
-fun ArchiveList(vm: Seimei, now: Long) {
+fun ArchiveList(vm: Seimei) {
     val close = {
         vm.archOpen = false
         vm.archQuery = ""
@@ -300,7 +290,7 @@ fun ArchiveList(vm: Seimei, now: Long) {
         }
         itemsIndexed(hits, key = { _, it -> "arch-${it.kind}-${it.id}" }) { i, a ->
             val shape = segment(i, hits.size)
-            SwipeToArchive(a, vm, shape) { AgentRow(a, now, q, shape = shape, gap = false) { vm.open(a) } }
+            SwipeToArchive(a, vm, shape) { AgentRow(a, q, shape = shape, gap = false) { vm.open(a) } }
         }
     }
 }
@@ -403,8 +393,35 @@ fun AgentTile(a: Agent) {
     }
 }
 
+/** Leaf relative timestamp so list screens do not recompose every 30s; adapts cadence by age and stops at 24h. */
 @Composable
-fun AgentRow(a: Agent, now: Long, query: String = "", shape: Shape = RoundedCornerShape(20.dp), gap: Boolean = true, onClick: () -> Unit) {
+fun RelativeTimeText(
+    since: Double,
+    done: Boolean,
+    style: androidx.compose.ui.text.TextStyle,
+    color: Color,
+    fontWeight: FontWeight? = null,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val label by produceState(if (done) whenText(since) else short(since), since, done, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = if (done) whenText(since) else short(since)
+                val ageS = maxOf(0L, (System.currentTimeMillis() / 1000.0 - since).toLong())
+                val wait = when {
+                    ageS < 3600L -> 30_000L
+                    ageS < 86_400L -> 15 * 60_000L
+                    else -> break
+                }
+                delay(wait)
+            }
+        }
+    }
+    Text(label, style = style, color = color, fontWeight = fontWeight)
+}
+
+@Composable
+fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(20.dp), gap: Boolean = true, onClick: () -> Unit) {
     val t = LocalTokens.current
     val cs = MaterialTheme.colorScheme
     val ask = a.state == "ask"
@@ -435,10 +452,13 @@ fun AgentRow(a: Agent, now: Long, query: String = "", shape: Shape = RoundedCorn
                 }
                 Spacer(Modifier.width(8.dp))
                 // New since you looked: the time in primary, no dot
-                Text(if (a.state == "done") whenText(a.since) else short(a.since).also { now },
+                RelativeTimeText(
+                    since = a.since,
+                    done = a.state == "done",
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = if (a.fresh) cs.primary else if (ask) t.onWarnContainer.copy(alpha = .8f) else LocalExtra.current.text3,
-                    fontWeight = if (a.fresh) FontWeight.Medium else null)
+                    fontWeight = if (a.fresh) FontWeight.Medium else null,
+                )
             }
             Spacer(Modifier.height(3.dp))
             // One paragraph, the project inline, so a wrapped question starts its second line at the edge

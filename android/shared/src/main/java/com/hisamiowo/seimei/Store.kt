@@ -35,8 +35,10 @@ class Store(dir: File) {
         } catch (e: IOException) {
             return
         }
-        if (!existed && key != CHAT && key != TASKS) {
-            val pages = root.listFiles { f -> f.name.endsWith(".json") && f.name != "$CHAT.json" && f.name != "$TASKS.json" }.orEmpty()
+        if (!existed && key != CHAT && key != TASKS && key != OUTBOX) {
+            val pages = root.listFiles { f ->
+                f.name.endsWith(".json") && f.name != "$CHAT.json" && f.name != "$TASKS.json" && f.name != "$OUTBOX.json"
+            }.orEmpty()
             pages.sortedByDescending { it.lastModified() }.drop(PAGES).forEach { it.delete() }
         }
     }
@@ -53,6 +55,8 @@ class Store(dir: File) {
         const val CHAT = "chat"
         /** The task board, whole, as the server last sent it. */
         const val TASKS = "tasks"
+        /** Text-only queued outbound messages waiting for reconnect. */
+        const val OUTBOX = "outbox"
         /** Events the chat keeps; older ones load from the server when scrolled to, as before. */
         const val CHAT_KEEP = 300
         /** Events a page keeps: what the server sends for a page at most. */

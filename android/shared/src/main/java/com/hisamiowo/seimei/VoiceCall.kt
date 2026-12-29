@@ -27,6 +27,7 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -95,6 +96,10 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
     @Volatile private var gen = 0
     @Volatile private var running = true
     @Volatile private var open = false
+    @Volatile private var wasOpen = false
+    @Volatile private var retryCount = 0
+    private val callId = UUID.randomUUID().toString().replace("-", "").take(16)
+    private var retryTask: Runnable? = null
     private val over = AtomicBoolean(false)
     private var ws: WebSocket? = null
     private var rec: AudioRecord? = null
@@ -194,7 +199,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
             unroute()
             return false
         }
-        ws = api.socket(Voice.path(speed), listener)
+        ws = api.socket(Voice.path(speed, callId = callId), listener)
         Thread(::record, "voice-mic").start()
         Thread(::playback, "voice-out").start()
         return true
@@ -516,6 +521,8 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
 
     private fun finish(why: String) {
         if (!over.compareAndSet(false, true)) return
+        retryTask?.let(main::removeCallbacks)
+        retryTask = null
         stats()
         text(Voice.up("end"))
         ws?.close(1000, null)
@@ -529,13 +536,37 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
         }
     }
 
+    private fun tryReconnect(code: Int?, httpCode: Int?): Boolean {
+        if (over.get() || !running || !wasOpen) return false
+        if (code == 1000 || httpCode in setOf(401, 403, 404)) return false
+        val idx = retryCount
+        if (idx >= RECONNECT_MS.size) return false
+        retryCount = idx + 1
+        open = false
+        state = "reconnecting"
+        val wait = RECONNECT_MS[idx]
+        val task = Runnable {
+            retryTask = null
+            if (!over.get() && running) ws = api.socket(Voice.path(speed, resume = callId), listener)
+        }
+        retryTask?.let(main::removeCallbacks)
+        retryTask = task
+        main.postDelayed(task, wait)
+        return true
+    }
+
     private val listener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            open = running
+            if (ws !== webSocket || !running) return
+            val resuming = wasOpen
+            wasOpen = true
+            retryCount = 0
+            open = true
+            if (resuming && muted) text(JSONObject().put("type", "mute").put("muted", true).toString())
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-            if (!running) return
+            if (ws !== webSocket || !running) return
             val s = Voice.samples(bytes.toByteArray())
             if (s.isEmpty()) return
             shelf?.run(s)
@@ -548,6 +579,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (ws !== webSocket) return
             when (val m = VoiceMsg.parse(text)) {
                 is VoiceMsg.State -> {
                     state = m.state
@@ -569,17 +601,20 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            if (ws !== webSocket) return
             webSocket.close(1000, null)
-            finish(if (state == "connecting") "Couldn't start the call" else "")
+            if (!tryReconnect(code, null)) finish(if (!wasOpen) "Couldn't start the call" else "")
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            finish(if (state == "connecting") "Couldn't start the call" else "")
+            if (ws !== webSocket) return
+            if (!tryReconnect(null, response?.code)) finish(if (!wasOpen) "Couldn't start the call" else "")
         }
     }
 
     companion object {
         const val BARS = 26
+        private val RECONNECT_MS = longArrayOf(500L, 1000L, 2000L, 4000L, 4000L)
         private val LABELS = mapOf("connecting" to "Connecting…", "listening" to "Listening", "speaking" to "Speaking", "reconnecting" to "Reconnecting…")
         /** The app's numbers go to the server log this often, and at hang-up. */
         const val STATS_S = 10

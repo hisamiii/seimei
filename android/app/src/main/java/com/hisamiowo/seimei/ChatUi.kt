@@ -700,6 +700,13 @@ fun PendingMsg(p: Pending, vm: Seimei) {
                     TextButton({ vm.editPending(p) }, Modifier.heightIn(min = 48.dp)) { Text("Edit") }
                     TextButton({ vm.dropPending(p) }, Modifier.heightIn(min = 48.dp)) { Text("Delete", color = cs.error) }
                 }
+            } else if (p.queued) {
+                Text("Queued. Sends when online.", style = MaterialTheme.typography.labelMedium, color = cs.onPrimaryContainer.copy(alpha = .75f),
+                    modifier = Modifier.padding(top = 6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ vm.editPending(p) }, Modifier.heightIn(min = 48.dp)) { Text("Edit") }
+                    TextButton({ vm.dropPending(p) }, Modifier.heightIn(min = 48.dp)) { Text("Delete", color = cs.error) }
+                }
             }
         }
     } }

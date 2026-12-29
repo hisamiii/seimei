@@ -80,7 +80,6 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     override val isReady get() = phase == Phase.Ready
     override val clientName = "watch"
     override val activeTransport get() = foreground && !inAmbient
-    override val hasNetwork get() = !routed || network != null
     override val policy = StreamPolicy(
         deltaCoalesceMs = 66L, chatSaveDelayMs = 2500L, pageSaveDelayMs = 1500L,
         capsRefreshMs = 15 * 60_000L, maxBackoffMs = 60_000L, jitterBackoff = true,
@@ -96,7 +95,7 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     override fun currentView(): String = when (val top = stack.last()) {
         Screen.Home -> if (homePage == 0) "chat" else "trajectory"
-        is Screen.Agent -> "page"
+        is Screen.Agent -> if (top.kind == "session") "session" else "page"
         else -> top.toString().lowercase()
     }
 
@@ -162,35 +161,7 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     fun pickTheme(name: String) { theme = name; prefs.theme = name }
 
-    // ---------- foreground, ambient and network routing ----------
-
-    // The route to the server: the phone's Bluetooth proxy, Wi-Fi or the watch's own LTE, as Wear OS picks the default network.
-    private val cm = app.getSystemService(ConnectivityManager::class.java)
-    private var network: Network? = null
-    private var routed = false
-    private val routes = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(n: Network) { viewModelScope.launch { reroute(n) } }
-        override fun onLost(n: Network) { viewModelScope.launch { if (n == network) reroute(null) } }
-    }
-
-    init { cm.registerDefaultNetworkCallback(routes) }
-
-    override fun onCleared() { cm.unregisterNetworkCallback(routes) }
-
-    /**
-     * A new route, or none: the stream over the old one would hang until its read timeout, so it goes now.
-     * On a new route the stream opens again at once, without the backoff's wait.
-     */
-    private fun reroute(n: Network?) {
-        val first = !routed
-        routed = true
-        if (n == network) return
-        network = n
-        Log.i("seimei", "route " + (n?.let { transport(cm.getNetworkCapabilities(it)) } ?: "none"))
-        if (first) return
-        api.dropConnections()
-        if (n != null && activeTransport && isReady) connect()
-    }
+    // ---------- foreground and ambient ----------
 
     fun onStart() {
         foreground = true

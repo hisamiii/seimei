@@ -32,6 +32,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import com.hisamiowo.seimei.shared.R as SharedR
 
 // The status rim (mockup v5): thin arcs in the screen's edge, outside the content's circle.
@@ -62,9 +65,17 @@ fun Rim(vm: Model, usageArc: Boolean = true) {
         }
     }
     val path = remember { android.graphics.Path() }
+    val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
+    val reduced = remember(ctx, started) {
+        android.provider.Settings.Global.getFloat(
+            ctx.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+    }
     Box(Modifier.fillMaxSize()) {
         // Isolate the pulsing ask-arc glow so static arcs and curved text never re-rasterize at 60 fps.
-        if (states.firstOrNull() == "ask" && !ambient()) {
+        if (states.firstOrNull() == "ask" && !ambient() && started && !reduced) {
             AskRimGlow(t.warn)
         }
         Canvas(Modifier.fillMaxSize()) {

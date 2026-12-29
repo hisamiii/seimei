@@ -32,8 +32,14 @@ object Voice {
 
     fun speedText(v: Double?) = "%.1f×".format(java.util.Locale.ROOT, v ?: 1.0)
 
-    /** The socket's path, with the device's speed when it has one. */
-    fun path(speed: Double?) = "api/voice/ws" + if (speed != null && speed in SPEEDS) "?speed=$speed" else ""
+    /** The socket's path, with the device's speed and optional call/resume token for transient WS reconnects. */
+    fun path(speed: Double?, callId: String? = null, resume: String? = null): String {
+        val params = ArrayList<String>(2)
+        if (speed != null && speed in SPEEDS) params.add("speed=$speed")
+        if (!resume.isNullOrEmpty()) params.add("resume=$resume")
+        else if (!callId.isNullOrEmpty()) params.add("call=$callId")
+        return if (params.isEmpty()) "api/voice/ws" else "api/voice/ws?" + params.joinToString("&")
+    }
 
     /** A text frame up: {"type": "barge"}, {"type": "end"}. */
     fun up(type: String) = JSONObject().put("type", type).toString()
