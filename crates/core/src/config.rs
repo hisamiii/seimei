@@ -1,64 +1,29 @@
-//! Server configuration (`config.toml`): parsing, strict validation, secret-safe projection, and comment-preserving atomic saves.
+//! Server configuration (`config.toml`): parsing, strict validation, secret-safe projection, declarative schema, and comment-preserving atomic saves.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::permissions;
-use crate::theme;
-use crate::util;
 use crate::workers::{CONTEXTS, EFFORTS, MODELS, harness};
+use crate::{permissions, theme, util};
 
-/// Managed top-level sections exposed through the config API.
-/// Unknown sections stay untouched on disk and are never returned.
 pub const SECTIONS: [&str; 16] = [
-    "server",
-    "theme",
-    "host",
-    "sessions",
-    "dispatcher",
-    "models",
-    "approvals",
-    "workers",
-    "agents",
-    "usage",
-    "locks",
-    "notify",
-    "hooks",
-    "plugins",
-    "asr",
-    "voice",
+    "server", "theme", "host", "sessions", "dispatcher", "models", "approvals", "workers", "agents", "usage", "locks",
+    "notify", "hooks", "plugins", "asr", "voice",
 ];
-
-/// Sections whose updates apply live without a server restart.
 pub const LIVE_SECTIONS: [&str; 1] = ["theme"];
-
-/// Sections that require a server restart to take effect.
 pub const RESTART_SECTIONS: [&str; 15] = [
-    "server",
-    "host",
-    "sessions",
-    "dispatcher",
-    "models",
-    "approvals",
-    "workers",
-    "agents",
-    "usage",
-    "locks",
-    "notify",
-    "hooks",
-    "plugins",
-    "asr",
-    "voice",
+    "server", "host", "sessions", "dispatcher", "models", "approvals", "workers", "agents", "usage", "locks", "notify",
+    "hooks", "plugins", "asr", "voice",
 ];
-
 pub const BUILTIN_PLUGINS: [&str; 6] = ["desktop", "browser", "music", "queue", "watch", "peers"];
 pub const ASR_MODES: [&str; 2] = ["transcribe", "voice_note"];
 pub const AGENT_PROTOCOLS: [&str; 2] = ["acp", "codex"];
 
 /// config.toml (docs/config.md). The sections other modules read stay tables and go to them as they are.
-#[derive(serde::Deserialize, Default, Debug, Clone)]
+#[derive(Deserialize, Default, Debug, Clone)]
 #[serde(default)]
 pub struct Config {
     pub server: Server,
@@ -79,27 +44,24 @@ pub struct Config {
     pub theme: Option<toml::Table>,
 }
 
-#[derive(serde::Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone)]
 #[serde(default)]
 pub struct Server {
     pub port: u16,
     pub origin: Option<String>,
-    /// User-facing brand name shown in the web UI, apps and notifications.
     pub name: Option<String>,
     pub web: bool,
-    /// The watch's adb relay on 127.0.0.1 (docs/watch-adb.md); 0 turns it off.
     pub adb: u16,
-    /// Optional supervisor command to restart seimei cleanly outside its cgroup; unset exits with 75 for the supervisor.
     pub restart_command: Option<String>,
 }
 
 impl Default for Server {
     fn default() -> Self {
-        Server { port: 8417, origin: None, name: None, web: true, adb: 5590, restart_command: None }
+        Self { port: 8417, origin: None, name: None, web: true, adb: 5590, restart_command: None }
     }
 }
 
-#[derive(serde::Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone)]
 #[serde(default)]
 pub struct Host {
     pub about: String,
@@ -107,73 +69,125 @@ pub struct Host {
 
 impl Default for Host {
     fn default() -> Self {
-        Host { about: "computer".into() }
+        Self { about: "computer".into() }
     }
 }
 
-#[derive(serde::Deserialize, Default, Debug, Clone)]
+#[derive(Deserialize, Default, Debug, Clone)]
 #[serde(default)]
 pub struct Sessions {
     pub terminal: Option<String>,
 }
 
+fn d_str(s: &str) -> String {
+    s.into()
+}
+fn d_true() -> bool {
+    true
+}
+fn d_compact() -> i64 {
+    400_000
+}
+fn d_batch() -> i64 {
+    8
+}
+fn d_preset() -> String {
+    d_str("catppuccin")
+}
+fn d_mode() -> String {
+    d_str("system")
+}
+fn d_tilde() -> String {
+    d_str("~")
+}
+fn d_acp() -> String {
+    d_str("acp")
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct ThemeView {
+    #[serde(default = "d_preset")]
+    preset: String,
+    #[serde(default = "d_mode")]
+    mode: String,
+    accent: String,
+    primary: String,
+    seed: String,
+    name: String,
+    dark: Map<String, Value>,
+    light: Map<String, Value>,
+}
+impl Default for ThemeView {
+    fn default() -> Self {
+        Self { preset: d_preset(), mode: d_mode(), accent: "".into(), primary: "".into(), seed: "".into(), name: "".into(), dark: Map::new(), light: Map::new() }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct DispatcherView {
+    model: String,
+    effort: String,
+    name: String,
+    #[serde(default = "d_tilde")]
+    cwd: String,
+    #[serde(default = "d_compact")]
+    compact_window: i64,
+    #[serde(default = "d_batch")]
+    arrival_batch_secs: i64,
+    harness: String,
+}
+impl Default for DispatcherView {
+    fn default() -> Self {
+        Self { model: "".into(), effort: "".into(), name: "".into(), cwd: d_tilde(), compact_window: d_compact(), arrival_batch_secs: d_batch(), harness: "".into() }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct AgentView {
+    label: String,
+    command: String,
+    args: Vec<String>,
+    #[serde(default = "d_acp")]
+    protocol: String,
+    model: String,
+    models: Vec<String>,
+    efforts: Vec<String>,
+    default_effort: String,
+    #[serde(default = "d_true")]
+    usage: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_command: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_timeout_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_ttl_secs: Option<i64>,
+}
+impl Default for AgentView {
+    fn default() -> Self {
+        Self { label: "".into(), command: "".into(), args: vec![], protocol: d_acp(), model: "".into(), models: vec![], efforts: vec![], default_effort: "".into(), usage: true, usage_command: None, usage_timeout_secs: None, usage_ttl_secs: None }
+    }
+}
+
 /// Returns whether a key under `section` is treated as secret and must never leave the server or be overwritten via the API.
 pub fn is_secret_key(section: &[&str], key: &str) -> bool {
     let low = key.to_ascii_lowercase();
-    if matches!(section.first().copied(), Some("agents" | "plugins" | "notify" | "hooks"))
-        && matches!(low.as_str(), "env" | "headers")
-    {
-        return true;
-    }
-    if matches!(section.first().copied(), Some("asr" | "voice")) && low.ends_with("_file") {
-        return true;
-    }
-    if matches!(
-        low.as_str(),
-        "key" | "key_file" | "auth" | "headers" | "vapid" | "passphrase" | "signing_key" | "private" | "credentials"
-    ) {
-        return true;
-    }
-    if low.ends_with("_key")
-        || low.ends_with("_secret")
-        || low.ends_with("_token")
-        || low.ends_with("_password")
-        || low.ends_with("_passwd")
-        || low.ends_with("_auth")
-        || low.ends_with("_key_file")
-    {
-        return true;
-    }
-    for needle in [
-        "secret",
-        "password",
-        "passwd",
-        "token",
-        "api_key",
-        "apikey",
-        "private_key",
-        "credential",
-        "bearer",
-        "cookie",
-        "authorization",
-    ] {
-        if low.contains(needle) {
-            return true;
-        }
-    }
-    false
+    (matches!(section.first().copied(), Some("agents" | "plugins" | "notify" | "hooks")) && matches!(low.as_str(), "env" | "headers"))
+        || (matches!(section.first().copied(), Some("asr" | "voice")) && low.ends_with("_file"))
+        || matches!(low.as_str(), "key" | "key_file" | "auth" | "headers" | "vapid" | "passphrase" | "signing_key" | "private" | "credentials")
+        || ["_key", "_secret", "_token", "_password", "_passwd", "_auth", "_key_file"].iter().any(|s| low.ends_with(s))
+        || ["secret", "password", "passwd", "token", "api_key", "apikey", "private_key", "credential", "bearer", "cookie", "authorization"].iter().any(|n| low.contains(n))
 }
 
-/// Whether a changed dotted key path applies live without restarting the server.
 pub fn is_live_key(path: &str) -> bool {
-    let top = path.split('.').next().unwrap_or("");
-    LIVE_SECTIONS.contains(&top)
+    LIVE_SECTIONS.contains(&path.split('.').next().unwrap_or(""))
 }
 
 /// Strips secret keys and unmanaged sections from a parsed `config.toml`, collecting the redacted key paths (names only).
 pub fn sanitize_table(raw: &toml::Table) -> (toml::Table, Vec<String>) {
-    let mut out = toml::Table::new();
-    let mut redacted = Vec::new();
+    let (mut out, mut redacted) = (toml::Table::new(), Vec::new());
     for (k, v) in raw {
         if !SECTIONS.contains(&k.as_str()) {
             continue;
@@ -184,8 +198,7 @@ pub fn sanitize_table(raw: &toml::Table) -> (toml::Table, Vec<String>) {
         }
         match v {
             toml::Value::Table(sub) => {
-                let mut path = vec![k.as_str()];
-                let clean = sanitize_subtable(&mut path, sub, &mut redacted);
+                let clean = sanitize_sub(&mut vec![k.as_str()], sub, &mut redacted);
                 if !clean.is_empty() {
                     out.insert(k.clone(), toml::Value::Table(clean));
                 }
@@ -199,53 +212,54 @@ pub fn sanitize_table(raw: &toml::Table) -> (toml::Table, Vec<String>) {
     (out, redacted)
 }
 
-fn sanitize_subtable<'a>(path: &mut Vec<&'a str>, table: &'a toml::Table, redacted: &mut Vec<String>) -> toml::Table {
+fn sanitize_sub<'a>(path: &mut Vec<&'a str>, table: &'a toml::Table, redacted: &mut Vec<String>) -> toml::Table {
     let mut out = toml::Table::new();
     for (k, v) in table {
         if is_secret_key(path, k) {
-            let mut full: Vec<&str> = path.clone();
-            full.push(k.as_str());
-            redacted.push(full.join("."));
-            continue;
-        }
-        match v {
-            toml::Value::Table(sub) => {
-                path.push(k.as_str());
-                let clean = sanitize_subtable(path, sub, redacted);
-                path.pop();
-                if !clean.is_empty() || path.first().copied() == Some("agents") {
-                    out.insert(k.clone(), toml::Value::Table(clean));
-                }
+            redacted.push(format!("{}.{k}", path.join(".")));
+        } else if let toml::Value::Table(sub) = v {
+            path.push(k.as_str());
+            let clean = sanitize_sub(path, sub, redacted);
+            path.pop();
+            if !clean.is_empty() || path.first().copied() == Some("agents") {
+                out.insert(k.clone(), toml::Value::Table(clean));
             }
-            other => {
-                out.insert(k.clone(), other.clone());
-            }
+        } else {
+            out.insert(k.clone(), v.clone());
         }
     }
     out
 }
 
-/// Checks whether a candidate table attempts to set any secret key; returns their dotted paths.
-fn find_secret_keys(table: &toml::Table) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut path = Vec::new();
-    find_secret_keys_rec(&mut path, table, &mut found);
-    found.sort();
-    found
+fn find_secrets<'a>(path: &mut Vec<&'a str>, val: &'a toml::Value, found: &mut Vec<String>) {
+    match val {
+        toml::Value::Table(sub) => {
+            for (k, v) in sub {
+                if is_secret_key(path, k) {
+                    let p = if path.is_empty() { String::new() } else { format!("{}.", path.join(".")) };
+                    found.push(format!("{p}{k}"));
+                } else {
+                    path.push(k.as_str());
+                    find_secrets(path, v, found);
+                    path.pop();
+                }
+            }
+        }
+        toml::Value::Array(items) => items.iter().for_each(|i| find_secrets(path, i, found)),
+        _ => {}
+    }
 }
 
-fn find_secret_keys_rec<'a>(path: &mut Vec<&'a str>, table: &'a toml::Table, found: &mut Vec<String>) {
-    for (k, v) in table {
-        if is_secret_key(path, k) {
-            let mut full = path.clone();
-            full.push(k.as_str());
-            found.push(full.join("."));
-            continue;
-        }
-        path.push(k.as_str());
-        find_secret_keys_in_value(path, v, found);
-        path.pop();
-    }
+fn str_opt(t: Option<&toml::Table>, k: &str) -> String {
+    t.and_then(|m| m.get(k)).and_then(|v| v.as_str()).unwrap_or("").into()
+}
+
+fn str_vec(t: Option<&toml::Table>, k: &str) -> Vec<String> {
+    t.and_then(|m| m.get(k)).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+fn tbl_json(t: Option<&toml::Table>) -> Value {
+    t.and_then(|m| serde_json::to_value(m).ok()).unwrap_or_else(|| json!({}))
 }
 
 /// Builds the effective non-secret structured JSON view for the UI (defaults filled in where omitted on disk).
@@ -255,516 +269,125 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
     let asr = crate::asr::Config::from_toml(cfg.asr.as_ref());
     let voice = crate::voice::Config::from_toml(cfg.voice.as_ref());
 
-    let str_opt = |t: Option<&toml::Table>, k: &str| -> String {
-        t.and_then(|m| m.get(k)).and_then(|v| v.as_str()).unwrap_or("").to_string()
-    };
-    let str_vec = |t: Option<&toml::Table>, k: &str| -> Vec<String> {
-        t.and_then(|m| m.get(k))
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-            .unwrap_or_default()
-    };
-
-    let theme_tbl = cfg.theme.as_ref();
-    let theme_side = |side: &str| -> Value {
-        let mut out = Map::new();
-        if let Some(sub) = theme_tbl.and_then(|t| t.get(side)).and_then(|v| v.as_table()) {
-            for (k, v) in sub {
-                if let Ok(jv) = serde_json::to_value(v) {
-                    out.insert(k.clone(), jv);
-                }
-            }
-        }
-        Value::Object(out)
-    };
-
-    let mut agents_map = Map::new();
-    if let Some(agents) = cfg.agents.as_ref() {
-        for (name, val) in agents {
-            let Some(sub) = val.as_table() else { continue };
-            let mut obj = Map::new();
-            obj.insert("label".into(), json!(str_opt(Some(sub), "label")));
-            obj.insert("command".into(), json!(str_opt(Some(sub), "command")));
-            obj.insert("args".into(), json!(str_vec(Some(sub), "args")));
-            obj.insert(
-                "protocol".into(),
-                json!(sub.get("protocol").and_then(|v| v.as_str()).unwrap_or("acp")),
-            );
-            obj.insert("model".into(), json!(str_opt(Some(sub), "model")));
-            obj.insert("models".into(), json!(str_vec(Some(sub), "models")));
-            obj.insert("efforts".into(), json!(str_vec(Some(sub), "efforts")));
-            obj.insert("default_effort".into(), json!(str_opt(Some(sub), "default_effort")));
-            obj.insert("usage".into(), json!(sub.get("usage").and_then(|v| v.as_bool()).unwrap_or(true)));
-            if let Some(uc) = sub.get("usage_command").and_then(|v| serde_json::to_value(v).ok()) {
-                obj.insert("usage_command".into(), uc);
-            }
-            if let Some(t) = sub.get("usage_timeout_secs").and_then(|v| v.as_integer()) {
-                obj.insert("usage_timeout_secs".into(), json!(t));
-            }
-            if let Some(t) = sub.get("usage_ttl_secs").and_then(|v| v.as_integer()) {
-                obj.insert("usage_ttl_secs".into(), json!(t));
-            }
-            agents_map.insert(name.clone(), Value::Object(obj));
-        }
+    let mut tv: ThemeView = cfg.theme.as_ref().and_then(|t| toml::Value::Table(t.clone()).try_into().ok()).unwrap_or_default();
+    if tv.preset.is_empty() {
+        tv.preset = d_preset();
     }
-
-    let mut plugin_settings = Map::new();
-    for (k, v) in &cfg.plugins {
-        if k == "enabled" {
-            continue;
-        }
-        if let Ok(jv) = serde_json::to_value(v) {
-            plugin_settings.insert(k.clone(), jv);
-        }
+    if tv.mode.is_empty() {
+        tv.mode = d_mode();
     }
-
-    let disp_compact = cfg
-        .dispatcher
-        .get("compact_window")
-        .and_then(|v| v.as_integer())
-        .unwrap_or(400_000);
-    let disp_arrival_batch = cfg
-        .dispatcher
-        .get("arrival_batch_secs")
-        .and_then(|v| v.as_integer())
-        .unwrap_or(8);
-
-    let asr_tbl = cfg.asr.as_ref().and_then(|v| v.as_table());
-    let asr_raw_roots = str_vec(asr_tbl, "roots");
-    let asr_json = json!({
-        "mode": asr.mode,
-        "url": asr.url,
-        "model": asr.model,
-        "fallback": asr.fallback,
-        "google_model": asr.google_model,
-        "google_url": asr.google_url,
-        "language": asr.language,
-        "vocab_max": asr.vocab_max,
-        "zdr": asr.zdr,
-        "deny": asr.deny,
-        "roots": asr_raw_roots,
-        "sources": {
-            "chat": asr.sources.chat,
-            "names": asr.sources.names,
-            "board": asr.sources.board,
-            "window": asr.sources.window,
-            "draft": asr.sources.draft,
-            "auto": asr.sources.auto,
-        },
-    });
-
-    let mut voice_map = Map::new();
-    voice_map.insert("on".into(), json!(voice.on));
-    voice_map.insert("native_audio".into(), json!(voice.native_audio));
-    voice_map.insert("end_native_ms".into(), json!(voice.end_native_ms));
-    voice_map.insert("audio_speed".into(), json!(voice.audio_speed));
-    voice_map.insert("default_language".into(), json!(voice.default_language));
-    voice_map.insert("additional_languages".into(), json!(voice.additional_languages));
-    voice_map.insert("keywords".into(), json!(voice.keywords));
-    voice_map.insert("tts_model".into(), json!(voice.tts_model));
-    voice_map.insert("tts_voice".into(), json!(voice.tts_voice));
-    voice_map.insert("tts_instructions".into(), json!(voice.tts_instructions));
-    voice_map.insert("google_tts_model".into(), json!(voice.google_tts_model));
-    voice_map.insert("google_tts_voice".into(), json!(voice.google_tts_voice));
-    voice_map.insert("google_tts_instructions".into(), json!(voice.google_tts_instructions));
-    voice_map.insert("google_tts_url".into(), json!(voice.google_tts_url));
-    voice_map.insert("heygen_voice".into(), json!(voice.heygen_voice));
-    voice_map.insert("heygen_model".into(), json!(voice.heygen_model));
-    voice_map.insert("heygen_url".into(), json!(voice.heygen_url));
-    voice_map.insert("tts_fallback".into(), json!(voice.tts_fallback));
-    voice_map.insert("end_finished_ms".into(), json!(voice.end_finished_ms));
-    voice_map.insert("end_trailing_ms".into(), json!(voice.end_trailing_ms));
-    voice_map.insert("near_db".into(), json!(voice.near_db));
-    voice_map.insert("floor_db".into(), json!(voice.floor_db));
-
-    let mut root = Map::new();
-    root.insert(
-        "server".into(),
-        json!({
+    let mut dv: DispatcherView = toml::Value::Table(cfg.dispatcher.clone()).try_into().unwrap_or_default();
+    if dv.cwd.is_empty() {
+        dv.cwd = d_tilde();
+    }
+    let agents: BTreeMap<String, AgentView> = cfg
+        .agents
+        .as_ref()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.is_table().then(|| v.clone().try_into().ok().map(|av| (k.clone(), av))).flatten())
+        .collect();
+    let plugin_settings: Map<String, Value> = cfg
+        .plugins
+        .iter()
+        .filter(|(k, _)| k.as_str() != "enabled")
+        .filter_map(|(k, v)| serde_json::to_value(v).ok().map(|jv| (k.clone(), jv)))
+        .collect();
+    let mut asr_json = serde_json::to_value(&asr).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = asr_json.as_object_mut() {
+        obj.insert("roots".into(), json!(str_vec(cfg.asr.as_ref().and_then(|v| v.as_table()), "roots")));
+    }
+    let ctx = CONTEXTS.iter().find(|c| (c.1 - plan.max_context).abs() < 1.0).map_or("1m", |c| c.0);
+    json!({
+        "server": {
             "port": cfg.server.port,
-            "origin": cfg.server.origin.clone().unwrap_or_else(|| format!("http://localhost:{}", cfg.server.port)),
-            "name": cfg.server.name.clone().unwrap_or_default(),
+            "origin": cfg.server.origin.unwrap_or_else(|| format!("http://localhost:{}", cfg.server.port)),
+            "name": cfg.server.name.unwrap_or_default(),
             "web": cfg.server.web,
             "adb": cfg.server.adb,
-            "restart_command": cfg.server.restart_command.clone().unwrap_or_default(),
-        }),
-    );
-    root.insert(
-        "theme".into(),
-        json!({
-            "preset": str_opt(theme_tbl, "preset").if_empty_or("catppuccin"),
-            "mode": str_opt(theme_tbl, "mode").if_empty_or("system"),
-            "accent": str_opt(theme_tbl, "accent"),
-            "primary": str_opt(theme_tbl, "primary"),
-            "seed": str_opt(theme_tbl, "seed"),
-            "name": str_opt(theme_tbl, "name"),
-            "dark": theme_side("dark"),
-            "light": theme_side("light"),
-        }),
-    );
-    root.insert("host".into(), json!({ "about": cfg.host.about }));
-    root.insert("sessions".into(), json!({ "terminal": cfg.sessions.terminal.unwrap_or_default() }));
-    root.insert(
-        "dispatcher".into(),
-        json!({
-            "model": str_opt(Some(&cfg.dispatcher), "model"),
-            "effort": str_opt(Some(&cfg.dispatcher), "effort"),
-            "name": str_opt(Some(&cfg.dispatcher), "name"),
-            "cwd": str_opt(Some(&cfg.dispatcher), "cwd").if_empty_or("~"),
-            "compact_window": disp_compact,
-            "arrival_batch_secs": disp_arrival_batch,
-            "harness": str_opt(Some(&cfg.dispatcher), "harness"),
-        }),
-    );
-    root.insert(
-        "models".into(),
-        json!({
-            "work": plan.work,
-            "routine": plan.routine,
-            "quick": plan.quick,
-            "context": context_label(plan.max_context),
-            "fable": plan.fable,
-        }),
-    );
-    root.insert(
-        "approvals".into(),
-        json!({
+            "restart_command": cfg.server.restart_command.unwrap_or_default(),
+        },
+        "theme": tv,
+        "host": { "about": cfg.host.about },
+        "sessions": { "terminal": cfg.sessions.terminal.unwrap_or_default() },
+        "dispatcher": dv,
+        "models": { "work": plan.work, "routine": plan.routine, "quick": plan.quick, "context": ctx, "fable": plan.fable },
+        "approvals": {
             "dispatcher": permissions::configured(&cfg.approvals, "dispatcher"),
             "shikigami": permissions::configured(&cfg.approvals, "shikigami"),
             "deny_paths": str_vec(Some(&cfg.approvals), "deny_paths"),
-        }),
-    );
-    root.insert(
-        "workers".into(),
-        json!({
+        },
+        "workers": {
             "harness": str_opt(cfg.workers.as_ref(), "harness"),
             "permissions": permissions::worker_permission_label(cfg.workers.as_ref(), &cfg.approvals),
             "brief_prefix": str_opt(cfg.workers.as_ref(), "brief_prefix"),
-        }),
-    );
-    root.insert("agents".into(), Value::Object(agents_map));
-    root.insert(
-        "usage".into(),
-        cfg.usage
-            .as_ref()
-            .and_then(|t| serde_json::to_value(t).ok())
-            .unwrap_or_else(|| json!({})),
-    );
-    root.insert(
-        "locks".into(),
-        cfg.locks
-            .as_ref()
-            .and_then(|t| serde_json::to_value(t).ok())
-            .unwrap_or_else(|| json!({})),
-    );
-    root.insert(
-        "notify".into(),
-        cfg.notify
-            .as_ref()
-            .and_then(|t| serde_json::to_value(t).ok())
-            .unwrap_or_else(|| json!({})),
-    );
-    root.insert(
-        "hooks".into(),
-        cfg.hooks
-            .as_ref()
-            .and_then(|t| serde_json::to_value(t).ok())
-            .unwrap_or_else(|| json!({})),
-    );
-    root.insert(
-        "plugins".into(),
-        json!({
-            "enabled": str_vec(Some(&cfg.plugins), "enabled"),
-            "settings": Value::Object(plugin_settings),
-        }),
-    );
-    root.insert("asr".into(), asr_json);
-    root.insert("voice".into(), Value::Object(voice_map));
-    Value::Object(root)
+        },
+        "agents": agents,
+        "usage": tbl_json(cfg.usage.as_ref()),
+        "locks": tbl_json(cfg.locks.as_ref()),
+        "notify": tbl_json(cfg.notify.as_ref()),
+        "hooks": tbl_json(cfg.hooks.as_ref()),
+        "plugins": { "enabled": str_vec(Some(&cfg.plugins), "enabled"), "settings": plugin_settings },
+        "asr": asr_json,
+        "voice": voice,
+    })
 }
 
-trait StrExt {
-    fn if_empty_or(self, fallback: &str) -> String;
-}
-
-impl StrExt for String {
-    fn if_empty_or(self, fallback: &str) -> String {
-        if self.is_empty() { fallback.into() } else { self }
-    }
-}
-
-fn context_label(max_context: f64) -> &'static str {
-    CONTEXTS.iter().find(|c| (c.1 - max_context).abs() < 1.0).map_or("1m", |c| c.0)
-}
-
-/// Validates a full candidate `config.toml` table before any write touches disk.
-pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
-    let mut errors = Vec::new();
-    let parsed: Config = match toml::Value::Table(table.clone()).try_into() {
-        Ok(c) => c,
-        Err(e) => return Err(vec![format!("invalid config structure: {e}")]),
-    };
-
-    // [server]
-    if parsed.server.port == 0 {
-        errors.push("[server] port must be between 1 and 65535".into());
-    }
-    if let Some(origin) = parsed.server.origin.as_deref()
-        && !origin.is_empty()
-    {
-        match url::Url::parse(origin) {
-            Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => {
-                if !matches!(u.path(), "" | "/") || u.query().is_some() || u.fragment().is_some() {
-                    errors.push("[server] origin must be an http(s) origin without path or query".into());
-                }
-            }
-            _ => errors.push(format!("[server] origin {origin:?} is not a valid http(s) URL")),
-        }
-    }
-    if let Some(name) = parsed.server.name.as_deref() {
-        if name.chars().any(|c| c.is_control()) {
-            errors.push("[server] name must not contain control characters".into());
-        } else if name.chars().count() > 60 {
-            errors.push("[server] name must be 60 characters or fewer".into());
-        }
-    }
-
-    // [theme]
-    if let Some(t) = parsed.theme.as_ref() {
-        validate_theme(t, &mut errors);
-    }
-
-    // [agents]
-    let mut agent_names = BTreeSet::new();
-    if let Some(agents) = parsed.agents.as_ref() {
-        for (name, val) in agents {
-            let Some(sub) = val.as_table() else {
-                errors.push(format!("[agents.{name}] must be a table"));
-                continue;
-            };
-            if name.trim().is_empty() || name.contains(':') || name.chars().any(|c| c.is_whitespace()) {
-                errors.push(format!("[agents.{name}] name must not be empty or contain spaces or ':'"));
-            }
-            let cmd = sub.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if cmd.is_empty() {
-                errors.push(format!("[agents.{name}] command is required"));
-            } else {
-                agent_names.insert(name.clone());
-            }
-            if let Some(v) = sub.get("args")
-                && !is_string_array(v)
-            {
-                errors.push(format!("[agents.{name}] args must be a list of strings"));
-            }
-            if let Some(v) = sub.get("protocol") {
-                match v.as_str() {
-                    Some(p) if AGENT_PROTOCOLS.contains(&p) => {}
-                    _ => errors.push(format!(
-                        "[agents.{name}] protocol must be one of {}",
-                        AGENT_PROTOCOLS.join(", ")
-                    )),
-                }
-            }
-            if let Some(v) = sub.get("model")
-                && !v.is_str()
-            {
-                errors.push(format!("[agents.{name}] model must be a string"));
-            }
-            if let Some(v) = sub.get("models")
-                && !is_string_array(v)
-            {
-                errors.push(format!("[agents.{name}] models must be a list of strings"));
-            }
-            if let Some(v) = sub.get("usage")
-                && !v.is_bool()
-            {
-                errors.push(format!("[agents.{name}] usage must be a boolean"));
-            }
-            if let Some(v) = sub.get("usage_command")
-                && let Err(e) = parse_command_argv(v)
-            {
-                errors.push(format!("[agents.{name}] usage_command: {e}"));
-            }
-            if let Some(v) = sub.get("usage_timeout_secs")
-                && !matches!(v.as_integer(), Some(n) if (1..=120).contains(&n))
-            {
-                errors.push(format!("[agents.{name}] usage_timeout_secs must be between 1 and 120"));
-            }
-            if let Some(v) = sub.get("usage_ttl_secs")
-                && !matches!(v.as_integer(), Some(n) if (5..=3600).contains(&n))
-            {
-                errors.push(format!("[agents.{name}] usage_ttl_secs must be between 5 and 3600"));
-            }
-        }
-    }
-
-    // [usage]
-    if let Some(u) = parsed.usage.as_ref() {
-        validate_usage(u, &mut errors);
-    }
-
-    // [locks]
-    if let Some(l) = parsed.locks.as_ref() {
-        validate_locks(l, &mut errors);
-    }
-
-    // [notify] & [hooks]
-    crate::hooks::validate(parsed.notify.as_ref(), parsed.hooks.as_ref(), &mut errors);
-
-    // [dispatcher]
-    validate_harness(parsed.dispatcher.get("harness"), "[dispatcher] harness", &agent_names, &mut errors);
-    if let Some(v) = parsed.dispatcher.get("effort") {
-        match v.as_str() {
-            Some("") => {}
-            Some(e) if EFFORTS.contains(&e) => {}
-            _ => errors.push(format!("[dispatcher] effort must be one of {}", EFFORTS.join(", "))),
-        }
-    }
-    if let Some(v) = parsed.dispatcher.get("model")
-        && !v.is_str()
-    {
-        errors.push("[dispatcher] model must be a string".into());
-    }
-    if let Some(v) = parsed.dispatcher.get("cwd")
-        && v.as_str().map(str::trim).unwrap_or("").is_empty()
-    {
-        errors.push("[dispatcher] cwd must be a non-empty string".into());
-    }
-    if let Some(v) = parsed.dispatcher.get("compact_window") {
-        match v.as_integer() {
-            Some(n) if n >= 10_000 => {}
-            _ => errors.push("[dispatcher] compact_window must be an integer >= 10000".into()),
-        }
-    }
-    if let Some(v) = parsed.dispatcher.get("arrival_batch_secs") {
-        match v.as_integer() {
-            Some(n) if (0..=300).contains(&n) => {}
-            _ => errors.push("[dispatcher] arrival_batch_secs must be an integer between 0 and 300".into()),
-        }
-    }
-
-    // [workers]
-    if let Some(w) = parsed.workers.as_ref() {
-        validate_harness(w.get("harness"), "[workers] harness", &agent_names, &mut errors);
-        if let Some(v) = w.get("permissions") {
-            match v.as_str() {
-                Some("") => {}
-                Some(p) if permissions::WORKER_PERMISSIONS.contains(&p) => {}
-                _ => errors.push(format!(
-                    "[workers] permissions must be one of {}",
-                    permissions::WORKER_PERMISSIONS.join(", ")
-                )),
-            }
-        }
-    }
-
-    // [models]
-    if let Some(m) = parsed.models.as_ref() {
-        for key in ["work", "routine", "quick"] {
-            if let Some(v) = m.get(key) {
-                match v.as_str() {
-                    Some(s) if MODELS.contains(&s) => {}
-                    _ => errors.push(format!("[models] {key} must be one of {}", MODELS.join(", "))),
-                }
-            }
-        }
-        if let Some(v) = m.get("context") {
-            let valid: Vec<&str> = CONTEXTS.iter().map(|c| c.0).collect();
-            match v.as_str() {
-                Some(s) if valid.contains(&s) => {}
-                _ => errors.push(format!("[models] context must be one of {}", valid.join(", "))),
-            }
-        }
-        if let Some(v) = m.get("fable")
-            && v.as_str().map(str::trim).unwrap_or("").is_empty()
-        {
-            errors.push("[models] fable must be a non-empty string".into());
-        }
-    }
-
-    // [approvals]
-    for key in ["dispatcher", "shikigami"] {
-        if let Some(v) = parsed.approvals.get(key) {
-            match v.as_str() {
-                Some(s) if permissions::MODES.contains(&s) => {}
-                _ => errors.push(format!("[approvals] {key} must be one of {}", permissions::MODES.join(", "))),
-            }
-        }
-    }
-    if let Some(v) = parsed.approvals.get("deny_paths") {
-        match v.as_array() {
-            Some(arr) => {
-                for item in arr {
-                    match item.as_str() {
-                        Some(p) if crate::paths::expand(p).starts_with('/') => {}
-                        _ => errors.push(format!("[approvals] deny_paths entry {item} must be an absolute or ~/ path")),
-                    }
-                }
-            }
-            None => errors.push("[approvals] deny_paths must be a list of paths".into()),
-        }
-    }
-
-    // [plugins]
-    if let Some(v) = parsed.plugins.get("enabled") {
-        match v.as_array() {
-            Some(arr) => {
-                for item in arr {
-                    match item.as_str() {
-                        Some(name)
-                            if !name.is_empty()
-                                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => {}
-                        _ => errors.push(format!(
-                            "[plugins] enabled entry {item} must be a valid plugin name (alphanumeric, '-', '_')"
-                        )),
-                    }
-                }
-            }
-            None => errors.push("[plugins] enabled must be a list of strings".into()),
-        }
-    }
-
-    // [asr]
-    if let Some(v) = parsed.asr.as_ref() {
-        match v.as_table() {
-            Some(t) => validate_asr(t, &mut errors),
-            None => errors.push("[asr] must be a table".into()),
-        }
-    }
-
-    // [voice]
-    if let Some(v) = parsed.voice.as_ref() {
-        match v.as_table() {
-            Some(t) => validate_voice(t, &mut errors),
-            None => errors.push("[voice] must be a table".into()),
-        }
-    }
-
-    if errors.is_empty() { Ok(parsed) } else { Err(errors) }
-}
-
-fn is_string_array(v: &toml::Value) -> bool {
+fn is_str_arr(v: &toml::Value) -> bool {
     v.as_array().is_some_and(|a| a.iter().all(|x| x.is_str()))
+}
+
+fn check_enum(t: &toml::Table, sec: &str, key: &str, allowed: &[&str], allow_empty: bool, errs: &mut Vec<String>) {
+    if let Some(v) = t.get(key)
+        && !matches!(v.as_str(), Some(s) if (allow_empty && s.is_empty()) || allowed.contains(&s))
+    {
+        errs.push(format!("[{sec}] {key} must be one of {}", allowed.join(", ")));
+    }
+}
+
+fn check_int(t: &toml::Table, sec: &str, key: &str, min: i64, max: i64, errs: &mut Vec<String>) {
+    if let Some(v) = t.get(key)
+        && !matches!(v.as_integer(), Some(n) if (min..=max).contains(&n))
+    {
+        errs.push(format!("[{sec}] {key} must be between {min} and {max}"));
+    }
+}
+
+fn check_num(t: &toml::Table, sec: &str, key: &str, min: f64, max: f64, errs: &mut Vec<String>) {
+    if let Some(v) = t.get(key)
+        && !matches!(v.as_float().or_else(|| v.as_integer().map(|i| i as f64)), Some(f) if (min..=max).contains(&f))
+    {
+        errs.push(format!("[{sec}] {key} must be between {min} and {max}"));
+    }
+}
+
+fn check_types(t: &toml::Table, sec: &str, strs: &[&str], bools: &[&str], lists: &[&str], errs: &mut Vec<String>) {
+    for &k in strs {
+        if t.get(k).is_some_and(|v| !v.is_str()) {
+            errs.push(format!("[{sec}] {k} must be a string"));
+        }
+    }
+    for &k in bools {
+        if t.get(k).is_some_and(|v| !v.is_bool()) {
+            errs.push(format!("[{sec}] {k} must be a boolean"));
+        }
+    }
+    for &k in lists {
+        if t.get(k).is_some_and(|v| !is_str_arr(v)) {
+            errs.push(format!("[{sec}] {k} must be a list of strings"));
+        }
+    }
 }
 
 /// Parses a command configured as either a string (shlex-split) or a non-empty array of strings, expanding `~` on argv[0].
 pub fn parse_command_argv(v: &toml::Value) -> Result<Vec<String>, String> {
     let mut parts = match v {
-        toml::Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Err("command must not be empty".into());
-            }
-            shlex::split(trimmed).ok_or_else(|| "unterminated quote in command".to_string())?
-        }
-        toml::Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| "command array must contain only strings".to_string())?;
-                out.push(s.to_string());
-            }
-            out
-        }
+        toml::Value::String(s) if !s.trim().is_empty() => shlex::split(s.trim()).ok_or("unterminated quote in command")?,
+        toml::Value::String(_) => return Err("command must not be empty".into()),
+        toml::Value::Array(arr) => arr
+            .iter()
+            .map(|x| x.as_str().map(String::from).ok_or_else(|| "command array must contain only strings".to_string()))
+            .collect::<Result<Vec<_>, _>>()?,
         _ => return Err("command must be a string or an array of strings".into()),
     };
     if parts.is_empty() || parts[0].trim().is_empty() {
@@ -774,306 +397,292 @@ pub fn parse_command_argv(v: &toml::Value) -> Result<Vec<String>, String> {
     Ok(parts)
 }
 
-fn validate_usage(u: &toml::Table, errors: &mut Vec<String>) {
-    if let Some(v) = u.get("harnesses")
-        && !is_string_array(v)
-    {
-        errors.push("[usage] harnesses must be a list of strings".into());
+/// Validates a full candidate `config.toml` table before any write touches disk.
+pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
+    let mut errs = Vec::new();
+    let parsed: Config = toml::Value::Table(table.clone()).try_into().map_err(|e| vec![format!("invalid config structure: {e}")])?;
+
+    if parsed.server.port == 0 {
+        errs.push("[server] port must be between 1 and 65535".into());
     }
-    if let Some(v) = u.get("timeout_secs")
-        && !matches!(v.as_integer(), Some(n) if (1..=120).contains(&n))
-    {
-        errors.push("[usage] timeout_secs must be between 1 and 120".into());
-    }
-    if let Some(v) = u.get("ttl_secs")
-        && !matches!(v.as_integer(), Some(n) if (5..=3600).contains(&n))
-    {
-        errors.push("[usage] ttl_secs must be between 5 and 3600".into());
-    }
-    if let Some(custom_val) = u.get("custom") {
-        let Some(custom) = custom_val.as_table() else {
-            errors.push("[usage.custom] must be a table".into());
-            return;
-        };
-        for (name, val) in custom {
-            let Some(sub) = val.as_table() else {
-                errors.push(format!("[usage.custom.{name}] must be a table"));
-                continue;
-            };
-            if name.trim().is_empty() || name.contains(':') || name.chars().any(|c| c.is_whitespace()) {
-                errors.push(format!("[usage.custom.{name}] name must not be empty or contain spaces or ':'"));
-            }
-            match sub.get("usage_command").or_else(|| sub.get("command")) {
-                Some(cmd) => {
-                    if let Err(e) = parse_command_argv(cmd) {
-                        errors.push(format!("[usage.custom.{name}] usage_command: {e}"));
-                    }
+    if let Some(origin) = parsed.server.origin.as_deref().filter(|s| !s.is_empty()) {
+        match url::Url::parse(origin) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => {
+                if !matches!(u.path(), "" | "/") || u.query().is_some() || u.fragment().is_some() {
+                    errs.push("[server] origin must be an http(s) origin without path or query".into());
                 }
-                None => errors.push(format!("[usage.custom.{name}] usage_command is required")),
             }
-            if let Some(v) = sub.get("label")
-                && !v.is_str()
-            {
-                errors.push(format!("[usage.custom.{name}] label must be a string"));
-            }
-            if let Some(v) = sub.get("usage").or_else(|| sub.get("enabled"))
-                && !v.is_bool()
-            {
-                errors.push(format!("[usage.custom.{name}] usage must be a boolean"));
-            }
-            if let Some(v) = sub.get("timeout_secs")
-                && !matches!(v.as_integer(), Some(n) if (1..=120).contains(&n))
-            {
-                errors.push(format!("[usage.custom.{name}] timeout_secs must be between 1 and 120"));
-            }
-            if let Some(v) = sub.get("ttl_secs")
-                && !matches!(v.as_integer(), Some(n) if (5..=3600).contains(&n))
-            {
-                errors.push(format!("[usage.custom.{name}] ttl_secs must be between 5 and 3600"));
+            _ => errs.push(format!("[server] origin {origin:?} is not a valid http(s) URL")),
+        }
+    }
+    if let Some(name) = parsed.server.name.as_deref() {
+        if name.chars().any(|c| c.is_control()) {
+            errs.push("[server] name must not contain control characters".into());
+        } else if name.chars().count() > 60 {
+            errs.push("[server] name must be 60 characters or fewer".into());
+        }
+    }
+    if let Some(t) = parsed.theme.as_ref() {
+        validate_theme(t, &mut errs);
+    }
+
+    let mut agents = BTreeSet::new();
+    for (name, val) in parsed.agents.as_ref().into_iter().flatten() {
+        let sec = format!("agents.{name}");
+        let Some(sub) = val.as_table() else {
+            errs.push(format!("[{sec}] must be a table"));
+            continue;
+        };
+        if name.trim().is_empty() || name.contains(':') || name.chars().any(|c| c.is_whitespace()) {
+            errs.push(format!("[{sec}] name must not be empty or contain spaces or ':'"));
+        }
+        if sub.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+            errs.push(format!("[{sec}] command is required"));
+        } else {
+            agents.insert(name.clone());
+        }
+        check_types(sub, &sec, &["model", "label", "default_effort"], &["usage"], &["args", "models", "efforts"], &mut errs);
+        check_enum(sub, &sec, "protocol", &AGENT_PROTOCOLS, false, &mut errs);
+        if let Some(v) = sub.get("usage_command") && let Err(e) = parse_command_argv(v) {
+            errs.push(format!("[{sec}] usage_command: {e}"));
+        }
+        check_int(sub, &sec, "usage_timeout_secs", 1, 120, &mut errs);
+        check_int(sub, &sec, "usage_ttl_secs", 5, 3600, &mut errs);
+    }
+
+    if let Some(u) = parsed.usage.as_ref() {
+        check_types(u, "usage", &[], &[], &["harnesses"], &mut errs);
+        check_int(u, "usage", "timeout_secs", 1, 120, &mut errs);
+        check_int(u, "usage", "ttl_secs", 5, 3600, &mut errs);
+        if let Some(cv) = u.get("custom") {
+            match cv.as_table() {
+                Some(custom) => for (name, val) in custom {
+                    let sec = format!("usage.custom.{name}");
+                    let Some(sub) = val.as_table() else {
+                        errs.push(format!("[{sec}] must be a table"));
+                        continue;
+                    };
+                    if name.trim().is_empty() || name.contains(':') || name.chars().any(|c| c.is_whitespace()) {
+                        errs.push(format!("[{sec}] name must not be empty or contain spaces or ':'"));
+                    }
+                    match sub.get("usage_command").or_else(|| sub.get("command")) {
+                        Some(cmd) => if let Err(e) = parse_command_argv(cmd) { errs.push(format!("[{sec}] usage_command: {e}")); },
+                        None => errs.push(format!("[{sec}] usage_command is required")),
+                    }
+                    check_types(sub, &sec, &["label"], &[], &[], &mut errs);
+                    if sub.get("usage").or_else(|| sub.get("enabled")).is_some_and(|v| !v.is_bool()) {
+                        errs.push(format!("[{sec}] usage must be a boolean"));
+                    }
+                    check_int(sub, &sec, "timeout_secs", 1, 120, &mut errs);
+                    check_int(sub, &sec, "ttl_secs", 5, 3600, &mut errs);
+                },
+                None => errs.push("[usage.custom] must be a table".into()),
             }
         }
     }
-}
-
-fn validate_locks(l: &toml::Table, errors: &mut Vec<String>) {
-    for (name, val) in l {
+    for (name, val) in parsed.locks.as_ref().into_iter().flatten() {
+        let sec = format!("locks.{name}");
         let Some(sub) = val.as_table() else {
-            errors.push(format!("[locks.{name}] must be a table"));
+            errs.push(format!("[{sec}] must be a table"));
             continue;
         };
         if name.trim().is_empty() || name.chars().any(|c| c.is_control()) {
-            errors.push(format!("[locks.{name}] name must not be empty or contain control characters"));
+            errs.push(format!("[{sec}] name must not be empty or contain control characters"));
         }
-        if let Some(cmd) = sub.get("check_command")
-            && let Err(e) = parse_command_argv(cmd)
-        {
-            errors.push(format!("[locks.{name}] check_command: {e}"));
+        if let Some(cmd) = sub.get("check_command") && let Err(e) = parse_command_argv(cmd) {
+            errs.push(format!("[{sec}] check_command: {e}"));
         }
-        if let Some(v) = sub.get("timeout_secs")
-            && !matches!(v.as_integer(), Some(n) if (1..=300).contains(&n))
-        {
-            errors.push(format!("[locks.{name}] timeout_secs must be between 1 and 300"));
+        check_int(sub, &sec, "timeout_secs", 1, 300, &mut errs);
+    }
+    crate::hooks::validate(parsed.notify.as_ref(), parsed.hooks.as_ref(), &mut errs);
+
+    validate_harness(parsed.dispatcher.get("harness"), "[dispatcher] harness", &agents, &mut errs);
+    check_enum(&parsed.dispatcher, "dispatcher", "effort", &EFFORTS, true, &mut errs);
+    check_types(&parsed.dispatcher, "dispatcher", &["model"], &[], &[], &mut errs);
+    if parsed.dispatcher.get("cwd").is_some_and(|v| v.as_str().map(str::trim).unwrap_or("").is_empty()) {
+        errs.push("[dispatcher] cwd must be a non-empty string".into());
+    }
+    if parsed.dispatcher.get("compact_window").is_some_and(|v| !matches!(v.as_integer(), Some(n) if n >= 10_000)) {
+        errs.push("[dispatcher] compact_window must be an integer >= 10000".into());
+    }
+    check_int(&parsed.dispatcher, "dispatcher", "arrival_batch_secs", 0, 300, &mut errs);
+
+    if let Some(w) = parsed.workers.as_ref() {
+        validate_harness(w.get("harness"), "[workers] harness", &agents, &mut errs);
+        check_enum(w, "workers", "permissions", &permissions::WORKER_PERMISSIONS, true, &mut errs);
+    }
+    if let Some(m) = parsed.models.as_ref() {
+        for key in ["work", "routine", "quick"] {
+            check_enum(m, "models", key, &MODELS, false, &mut errs);
+        }
+        check_enum(m, "models", "context", &CONTEXTS.map(|c| c.0), false, &mut errs);
+        if m.get("fable").is_some_and(|v| v.as_str().map(str::trim).unwrap_or("").is_empty()) {
+            errs.push("[models] fable must be a non-empty string".into());
         }
     }
+    for key in ["dispatcher", "shikigami"] {
+        check_enum(&parsed.approvals, "approvals", key, &permissions::MODES, false, &mut errs);
+    }
+    if let Some(v) = parsed.approvals.get("deny_paths") {
+        match v.as_array() {
+            Some(arr) => for item in arr {
+                if !item.as_str().is_some_and(|p| crate::paths::expand(p).starts_with('/')) {
+                    errs.push(format!("[approvals] deny_paths entry {item} must be an absolute or ~/ path"));
+                }
+            },
+            None => errs.push("[approvals] deny_paths must be a list of paths".into()),
+        }
+    }
+    if let Some(v) = parsed.plugins.get("enabled") {
+        match v.as_array() {
+            Some(arr) => for item in arr {
+                if !item.as_str().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+                    errs.push(format!("[plugins] enabled entry {item} must be a valid plugin name (alphanumeric, '-', '_')"));
+                }
+            },
+            None => errs.push("[plugins] enabled must be a list of strings".into()),
+        }
+    }
+    if let Some(v) = parsed.asr.as_ref() {
+        match v.as_table() {
+            Some(t) => validate_asr(t, &mut errs),
+            None => errs.push("[asr] must be a table".into()),
+        }
+    }
+    if let Some(v) = parsed.voice.as_ref() {
+        match v.as_table() {
+            Some(t) => validate_voice(t, &mut errs),
+            None => errs.push("[voice] must be a table".into()),
+        }
+    }
+    if errs.is_empty() { Ok(parsed) } else { Err(errs) }
 }
 
-fn validate_harness(val: Option<&toml::Value>, field: &str, agents: &BTreeSet<String>, errors: &mut Vec<String>) {
+fn validate_harness(val: Option<&toml::Value>, field: &str, agents: &BTreeSet<String>, errs: &mut Vec<String>) {
     let Some(v) = val else { return };
     let Some(h) = v.as_str() else {
-        errors.push(format!("{field} must be a string"));
+        errs.push(format!("{field} must be a string"));
         return;
     };
     let id = crate::harness::canonical_id(h);
-    if id.is_empty() || id == harness::KIND {
-        return;
-    }
-    if agents.contains(id) {
+    if id.is_empty() || id == harness::KIND || agents.contains(id) {
         return;
     }
     if h.starts_with("acp:") || agents.is_empty() {
-        errors.push(format!("{field} references unknown agent {id:?} (define [agents.{id}] first)"));
-        return;
+        errs.push(format!("{field} references unknown agent {id:?} (define [agents.{id}] first)"));
+    } else {
+        let known: Vec<&str> = std::iter::once(harness::KIND).chain(agents.iter().map(String::as_str)).collect();
+        errs.push(format!("{field} must be one of {} (define [agents.{id}] first)", known.join(", ")));
     }
-    let known: Vec<&str> = std::iter::once(harness::KIND).chain(agents.iter().map(String::as_str)).collect();
-    errors.push(format!("{field} must be one of {} (define [agents.{id}] first)", known.join(", ")));
 }
 
-fn validate_theme(t: &toml::Table, errors: &mut Vec<String>) {
-    if let Some(v) = t.get("preset") {
-        match v.as_str() {
-            Some("") => {}
-            Some(p) if theme::PRESETS.contains(&p) => {}
-            _ => errors.push(format!("[theme] preset must be one of {}", theme::PRESETS.join(", "))),
-        }
-    }
-    if let Some(v) = t.get("mode") {
-        match v.as_str() {
-            Some("") => {}
-            Some(m) if theme::MODES.contains(&m) => {}
-            _ => errors.push(format!("[theme] mode must be one of {}", theme::MODES.join(", "))),
-        }
-    }
+fn validate_theme(t: &toml::Table, errs: &mut Vec<String>) {
+    check_enum(t, "theme", "preset", &theme::PRESETS, true, errs);
+    check_enum(t, "theme", "mode", &theme::MODES, true, errs);
+    check_types(t, "theme", &["name"], &[], &[], errs);
     if let Some(v) = t.get("accent") {
-        match v.as_str() {
-            Some("") => {}
-            Some(a) if a.trim().starts_with('#') => {
-                if theme::normalize_hex(a).is_none() {
-                    errors.push(format!("[theme] accent {a:?} is not a valid #RGB or #RRGGBB hex color"));
-                }
-            }
-            Some(a) if theme::CATPPUCCIN_ACCENTS.contains(&a) => {}
-            _ => errors.push("[theme] accent must be a Catppuccin accent name or #RGB/#RRGGBB hex color".into()),
+        let ok = match v.as_str() {
+            Some("") => true,
+            Some(a) if a.trim().starts_with('#') => theme::normalize_hex(a).is_some(),
+            Some(a) => theme::CATPPUCCIN_ACCENTS.contains(&a),
+            None => false,
+        };
+        if !ok {
+            errs.push("[theme] accent must be a Catppuccin accent name or #RGB/#RRGGBB hex color".into());
         }
     }
     for key in ["primary", "seed"] {
-        if let Some(v) = t.get(key) {
-            match v.as_str() {
-                Some("") => {}
-                Some(s) if theme::normalize_hex(s).is_some() => {}
-                _ => errors.push(format!("[theme] {key} must be a valid #RGB or #RRGGBB hex color")),
-            }
+        if t.get(key).is_some_and(|v| !v.as_str().is_some_and(|s| s.is_empty() || theme::normalize_hex(s).is_some())) {
+            errs.push(format!("[theme] {key} must be a valid #RGB or #RRGGBB hex color"));
         }
-    }
-    if let Some(v) = t.get("name")
-        && !v.is_str()
-    {
-        errors.push("[theme] name must be a string".into());
     }
     for side in ["dark", "light"] {
-        if let Some(v) = t.get(side) {
-            match v.as_table() {
-                Some(sub) => validate_theme_side(side, sub, errors),
-                None => errors.push(format!("[theme.{side}] must be a table")),
+        let Some(v) = t.get(side) else { continue };
+        let Some(sub) = v.as_table() else {
+            errs.push(format!("[theme.{side}] must be a table"));
+            continue;
+        };
+        for (k, val) in sub {
+            if k == "label" {
+                if !val.is_str() { errs.push(format!("[theme.{side}] label must be a string")); }
+            } else if k == "tints" {
+                if !val.as_array().is_some_and(|a| a.iter().all(|x| x.as_str().and_then(theme::normalize_hex).is_some())) {
+                    errs.push(format!("[theme.{side}] tints must be a list of #RGB/#RRGGBB colors"));
+                }
+            } else if !theme::is_valid_token(k) {
+                errs.push(format!("[theme.{side}] unknown color token {k:?}"));
+            } else if val.as_str().and_then(theme::normalize_hex).is_none() {
+                errs.push(format!("[theme.{side}] {k} must be a valid #RGB or #RRGGBB hex color"));
             }
         }
     }
 }
 
-fn validate_theme_side(side: &str, sub: &toml::Table, errors: &mut Vec<String>) {
-    for (k, v) in sub {
-        if k == "label" {
-            if !v.is_str() {
-                errors.push(format!("[theme.{side}] label must be a string"));
-            }
-            continue;
-        }
-        if k == "tints" {
-            match v.as_array() {
-                Some(arr) if arr.iter().all(|x| x.as_str().and_then(theme::normalize_hex).is_some()) => {}
-                _ => errors.push(format!("[theme.{side}] tints must be a list of #RGB/#RRGGBB colors")),
-            }
-            continue;
-        }
-        if !theme::is_valid_token(k) {
-            errors.push(format!("[theme.{side}] unknown color token {k:?}"));
-            continue;
-        }
-        match v.as_str().and_then(theme::normalize_hex) {
-            Some(_) => {}
-            None => errors.push(format!("[theme.{side}] {k} must be a valid #RGB or #RRGGBB hex color")),
-        }
-    }
-}
-
-fn validate_asr(t: &toml::Table, errors: &mut Vec<String>) {
-    if let Some(v) = t.get("mode") {
-        match v.as_str() {
-            Some(m) if ASR_MODES.contains(&m) => {}
-            _ => errors.push(format!("[asr] mode must be one of {}", ASR_MODES.join(", "))),
-        }
-    }
-    for key in ["url", "model", "fallback", "google_model", "google_url", "language"] {
-        if let Some(v) = t.get(key)
-            && !v.is_str()
-        {
-            errors.push(format!("[asr] {key} must be a string"));
-        }
-    }
+fn validate_asr(t: &toml::Table, errs: &mut Vec<String>) {
+    check_enum(t, "asr", "mode", &ASR_MODES, false, errs);
+    check_types(t, "asr", &["url", "model", "fallback", "google_model", "google_url", "language"], &["zdr"], &["deny", "roots"], errs);
     for key in ["url", "google_url"] {
-        if let Some(v) = t.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
-            && url::Url::parse(v).is_err()
-        {
-            errors.push(format!("[asr] {key} {v:?} is not a valid URL"));
+        if let Some(u) = t.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) && url::Url::parse(u).is_err() {
+            errs.push(format!("[asr] {key} {u:?} is not a valid URL"));
         }
     }
-    if let Some(v) = t.get("vocab_max") {
-        match v.as_integer() {
-            Some(n) if (0..=1000).contains(&n) => {}
-            _ => errors.push("[asr] vocab_max must be an integer between 0 and 1000".into()),
-        }
-    }
-    if let Some(v) = t.get("zdr")
-        && !v.is_bool()
-    {
-        errors.push("[asr] zdr must be a boolean".into());
-    }
-    for key in ["deny", "roots"] {
-        if let Some(v) = t.get(key)
-            && !is_string_array(v)
-        {
-            errors.push(format!("[asr] {key} must be a list of strings"));
-        }
-    }
+    check_int(t, "asr", "vocab_max", 0, 1000, errs);
     if let Some(v) = t.get("sources") {
         match v.as_table() {
-            Some(src) => {
-                for (k, val) in src {
-                    if !matches!(k.as_str(), "chat" | "names" | "board" | "window" | "draft" | "auto") {
-                        errors.push(format!("[asr.sources] unknown source {k:?}"));
-                    } else if !val.is_bool() {
-                        errors.push(format!("[asr.sources] {k} must be a boolean"));
-                    }
+            Some(src) => for (k, val) in src {
+                if !matches!(k.as_str(), "chat" | "names" | "board" | "window" | "draft" | "auto") {
+                    errs.push(format!("[asr.sources] unknown source {k:?}"));
+                } else if !val.is_bool() {
+                    errs.push(format!("[asr.sources] {k} must be a boolean"));
                 }
-            }
-            None => errors.push("[asr.sources] must be a table".into()),
+            },
+            None => errs.push("[asr.sources] must be a table".into()),
         }
     }
 }
 
-fn validate_voice(t: &toml::Table, errors: &mut Vec<String>) {
-    for key in ["on", "native_audio", "tts_fallback"] {
-        if let Some(v) = t.get(key)
-            && !v.is_bool()
-        {
-            errors.push(format!("[voice] {key} must be a boolean"));
-        }
-    }
-    if let Some(v) = t.get("audio_speed") {
-        match v.as_float().or_else(|| v.as_integer().map(|i| i as f64)) {
-            Some(f) if (0.5..=1.5).contains(&f) => {}
-            _ => errors.push("[voice] audio_speed must be between 0.5 and 1.5".into()),
-        }
-    }
+fn validate_voice(t: &toml::Table, errs: &mut Vec<String>) {
+    check_types(t, "voice", &[], &["on", "native_audio"], &["additional_languages", "keywords"], errs);
+    check_num(t, "voice", "audio_speed", 0.5, 1.5, errs);
     for key in ["end_finished_ms", "end_trailing_ms", "end_native_ms"] {
-        if let Some(v) = t.get(key) {
-            match v.as_integer() {
-                Some(n) if (300..=10_000).contains(&n) => {}
-                _ => errors.push(format!("[voice] {key} must be between 300 and 10000")),
-            }
-        }
+        check_int(t, "voice", key, 300, 10_000, errs);
     }
-    if let Some(v) = t.get("near_db") {
-        match v.as_float().or_else(|| v.as_integer().map(|i| i as f64)) {
-            Some(f) if (3.0..=40.0).contains(&f) => {}
-            _ => errors.push("[voice] near_db must be between 3 and 40".into()),
-        }
-    }
-    if let Some(v) = t.get("floor_db") {
-        match v.as_float().or_else(|| v.as_integer().map(|i| i as f64)) {
-            Some(f) if (-90.0..=-10.0).contains(&f) => {}
-            _ => errors.push("[voice] floor_db must be between -90 and -10".into()),
-        }
-    }
-    for key in ["additional_languages", "keywords"] {
-        if let Some(v) = t.get(key)
-            && !is_string_array(v)
-        {
-            errors.push(format!("[voice] {key} must be a list of strings"));
-        }
-    }
+    check_num(t, "voice", "near_db", 3.0, 40.0, errs);
+    check_num(t, "voice", "floor_db", -90.0, -10.0, errs);
     if let Some(v) = t.get("asr") {
         match v.as_table() {
-            Some(sub) => validate_asr(sub, errors),
-            None => errors.push("[voice.asr] must be a table".into()),
+            Some(sub) => validate_asr(sub, errs),
+            None => errs.push("[voice.asr] must be a table".into()),
         }
     }
-    if let Some(v) = t.get("tts")
-        && !v.is_table()
-    {
-        errors.push("[voice.tts] must be a table".into());
+    if t.get("tts").is_some_and(|v| !v.is_table()) {
+        errs.push("[voice.tts] must be a table".into());
     }
-    for key in ["google_tts_url", "heygen_url"] {
-        if let Some(v) = t.get(key) {
-            match v.as_str() {
-                Some("") => {}
-                Some(u) if u.starts_with("https://") || u.starts_with("http://") => {}
-                _ => errors.push(format!("[voice] {key} must be an http:// or https:// URL")),
-            }
-        }
+    if t.get("google_tts_url").is_some_and(|v| !v.as_str().is_some_and(|u| u.is_empty() || u.starts_with("https://") || u.starts_with("http://"))) {
+        errs.push("[voice] google_tts_url must be an http:// or https:// URL".into());
     }
 }
 
-/// Read-only metadata returned alongside `GET` and `PUT /api/config`.
+/// Declarative config field schema served on `GET /api/config` so clients render forms without hardcoding schemas.
+pub fn field_schema() -> Value {
+    let f = |key: &str, ty: &str| json!({"key": key, "type": ty});
+    let fe = |key: &str, opts: &[&str]| json!({"key": key, "type": "enum", "options": opts});
+    json!([
+        {"section": "server", "live": false, "fields": [f("port", "int"), f("origin", "url"), f("name", "string"), f("web", "bool"), f("adb", "int"), f("restart_command", "string")]},
+        {"section": "theme", "live": true, "fields": [fe("preset", &theme::PRESETS), fe("mode", &theme::MODES), fe("accent", &theme::CATPPUCCIN_ACCENTS), f("primary", "color"), f("seed", "color"), f("name", "string")]},
+        {"section": "host", "live": false, "fields": [f("about", "string")]},
+        {"section": "sessions", "live": false, "fields": [f("terminal", "string")]},
+        {"section": "dispatcher", "live": false, "fields": [f("harness", "harness"), f("model", "string"), fe("effort", &EFFORTS), f("name", "string"), f("cwd", "string"), f("compact_window", "int"), f("arrival_batch_secs", "int")]},
+        {"section": "models", "live": false, "fields": [fe("work", &MODELS), fe("routine", &MODELS), fe("quick", &MODELS), fe("context", &CONTEXTS.map(|c| c.0)), f("fable", "string")]},
+        {"section": "approvals", "live": false, "fields": [fe("dispatcher", &permissions::MODES), fe("shikigami", &permissions::MODES), f("deny_paths", "list")]},
+        {"section": "workers", "live": false, "fields": [f("harness", "harness"), fe("permissions", &permissions::WORKER_PERMISSIONS), f("brief_prefix", "string")]},
+        {"section": "plugins", "live": false, "fields": [fe("enabled", &BUILTIN_PLUGINS), f("settings", "map")]},
+        {"section": "agents", "live": false, "kind": "map", "fields": [f("label", "string"), f("command", "string"), f("args", "list"), fe("protocol", &AGENT_PROTOCOLS), f("model", "string"), f("models", "list"), f("efforts", "list"), f("default_effort", "string"), f("usage", "bool")]},
+        {"section": "asr", "live": false, "fields": [fe("mode", &ASR_MODES), f("url", "url"), f("model", "string"), f("fallback", "string"), f("google_model", "string"), f("google_url", "url"), f("language", "string"), f("vocab_max", "int"), f("zdr", "bool"), f("deny", "list"), f("roots", "list")]},
+        {"section": "voice", "live": false, "fields": [f("on", "bool"), f("native_audio", "bool"), f("audio_speed", "number"), f("default_language", "string"), f("additional_languages", "list"), f("keywords", "list"), f("google_tts_model", "string"), f("google_tts_voice", "string"), f("google_tts_instructions", "string"), f("end_finished_ms", "int"), f("end_trailing_ms", "int"), f("end_native_ms", "int"), f("near_db", "number"), f("floor_db", "number")]},
+    ])
+}
+
 pub fn metadata(path: &Path, exists: bool, redacted: &[String]) -> Value {
     json!({
         "config_path": path.display().to_string(),
@@ -1082,48 +691,32 @@ pub fn metadata(path: &Path, exists: bool, redacted: &[String]) -> Value {
         "restart_sections": RESTART_SECTIONS,
         "redacted": redacted,
         "options": {
-            "theme_presets": theme::PRESETS,
-            "theme_modes": theme::MODES,
-            "catppuccin_accents": theme::CATPPUCCIN_ACCENTS,
-            "permission_modes": permissions::MODES,
-            "efforts": EFFORTS,
-            "models": MODELS,
-            "contexts": CONTEXTS.map(|c| c.0),
-            "builtin_plugins": BUILTIN_PLUGINS,
-            "agent_protocols": AGENT_PROTOCOLS,
-            "default_harness": harness::KIND,
-            "asr_modes": ASR_MODES,
+            "theme_presets": theme::PRESETS, "theme_modes": theme::MODES, "catppuccin_accents": theme::CATPPUCCIN_ACCENTS,
+            "permission_modes": permissions::MODES, "worker_permissions": permissions::WORKER_PERMISSIONS,
+            "efforts": EFFORTS, "models": MODELS, "contexts": CONTEXTS.map(|c| c.0),
+            "builtin_plugins": BUILTIN_PLUGINS, "agent_protocols": AGENT_PROTOCOLS,
+            "default_harness": harness::KIND, "asr_modes": ASR_MODES,
         }
     })
 }
 
-/// Reads and projects `path` for `GET /api/config`.
 pub fn load_view(path: &Path) -> Result<Value, String> {
     let exists = path.exists();
-    let raw_text = if exists {
-        std::fs::read_to_string(path).map_err(|e| format!("could not read config: {e}"))?
-    } else {
-        String::new()
-    };
-    let table: toml::Table = if raw_text.trim().is_empty() {
-        toml::Table::new()
-    } else {
-        toml::from_str(&raw_text).map_err(|e| format!("config.toml parse error: {e}"))?
-    };
+    let raw = if exists { std::fs::read_to_string(path).map_err(|e| format!("could not read config: {e}"))? } else { String::new() };
+    let table: toml::Table = if raw.trim().is_empty() { toml::Table::new() } else { toml::from_str(&raw).map_err(|e| format!("config.toml parse error: {e}"))? };
     Ok(view_from_table(path, exists, &table))
 }
 
 fn view_from_table(path: &Path, exists: bool, table: &toml::Table) -> Value {
     let (sanitized, redacted) = sanitize_table(table);
-    let toml_text = toml::to_string_pretty(&sanitized).unwrap_or_default();
     json!({
         "config": effective_json(&sanitized),
-        "toml": toml_text,
+        "toml": toml::to_string_pretty(&sanitized).unwrap_or_default(),
         "meta": metadata(path, exists, &redacted),
+        "schema": field_schema(),
     })
 }
 
-/// Outcome of a validated, persisted `PUT /api/config`.
 pub struct SaveResult {
     pub changed: Vec<String>,
     pub restart_required: bool,
@@ -1132,38 +725,26 @@ pub struct SaveResult {
 }
 
 /// Applies either a structured `{ "config": {...} }` or raw `{ "toml": "..." }` update to `path`.
-/// Validates completely before touching disk, backs up the previous file to `.bak` (mode 0600), and writes atomically (mode 0600).
 pub fn apply_update(path: &Path, payload: &Value) -> Result<SaveResult, Vec<String>> {
     let exists = path.exists();
-    let existing_text = if exists {
-        std::fs::read_to_string(path).map_err(|e| vec![format!("could not read config: {e}")])?
-    } else {
-        String::new()
-    };
-    let old_table: toml::Table = if existing_text.trim().is_empty() {
-        toml::Table::new()
-    } else {
-        toml::from_str(&existing_text).map_err(|e| vec![format!("existing config.toml does not parse: {e}")])?
-    };
+    let existing = if exists { std::fs::read_to_string(path).map_err(|e| vec![format!("could not read config: {e}")])? } else { String::new() };
+    let old: toml::Table = if existing.trim().is_empty() { toml::Table::new() } else { toml::from_str(&existing).map_err(|e| vec![format!("existing config.toml does not parse: {e}")])? };
 
-    let new_table = if let Some(raw_toml) = payload.get("toml").and_then(|v| v.as_str()) {
-        merge_raw_toml(&old_table, raw_toml)?
-    } else if let Some(cfg_obj) = payload.get("config").and_then(|v| v.as_object()) {
-        merge_structured(&old_table, cfg_obj)?
+    let new_table = if let Some(raw) = payload.get("toml").and_then(|v| v.as_str()) {
+        merge_raw_toml(&old, raw)?
+    } else if let Some(obj) = payload.get("config").and_then(|v| v.as_object()) {
+        merge_structured(&old, obj)?
     } else {
         return Err(vec!["request body must contain a \"config\" object or a \"toml\" string".into()]);
     };
 
     let validated = validate_table(&new_table)?;
-    let changed = diff_tables(&old_table, &new_table);
-
+    let changed = diff_tables(&old, &new_table);
     if !changed.is_empty() {
-        let patched = patch_toml(&existing_text, &old_table, &new_table);
-        // Never write patched text unless it round-trips to the exact validated table.
+        let patched = patch_toml(&existing, &old, &new_table);
         let final_text = match toml::from_str::<toml::Table>(&patched) {
             Ok(reparsed) if reparsed == new_table => patched,
-            _ => toml::to_string_pretty(&new_table)
-                .map_err(|e| vec![format!("could not serialize config: {e}")])?,
+            _ => toml::to_string_pretty(&new_table).map_err(|e| vec![format!("could not serialize config: {e}")])?,
         };
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| vec![format!("could not create config directory: {e}")])?;
@@ -1171,52 +752,38 @@ pub fn apply_update(path: &Path, payload: &Value) -> Result<SaveResult, Vec<Stri
         if exists {
             let mut bak = path.as_os_str().to_owned();
             bak.push(".bak");
-            util::write_file(Path::new(&bak), existing_text.as_bytes())
-                .map_err(|e| vec![format!("could not write config backup: {e}")])?;
+            util::write_file(Path::new(&bak), existing.as_bytes()).map_err(|e| vec![format!("could not write config backup: {e}")])?;
         }
-        util::write_file(path, final_text.as_bytes())
-            .map_err(|e| vec![format!("could not write config.toml: {e}")])?;
+        util::write_file(path, final_text.as_bytes()).map_err(|e| vec![format!("could not write config.toml: {e}")])?;
     }
 
-    let restart_required = changed.iter().any(|k| !is_live_key(k));
-    let theme_cfg = theme::Config::from_toml(validated.theme.as_ref());
-    let view = view_from_table(path, exists || !changed.is_empty(), &new_table);
-    Ok(SaveResult { changed, restart_required, theme: theme_cfg, view })
+    Ok(SaveResult {
+        restart_required: changed.iter().any(|k| !is_live_key(k)),
+        changed,
+        theme: theme::Config::from_toml(validated.theme.as_ref()),
+        view: view_from_table(path, exists || !existing.is_empty() || path.exists(), &new_table),
+    })
 }
 
-fn merge_raw_toml(old_table: &toml::Table, raw_toml: &str) -> Result<toml::Table, Vec<String>> {
-    let submitted: toml::Table =
-        toml::from_str(raw_toml).map_err(|e| vec![format!("TOML syntax error: {e}")])?;
-    let secret_attempts = find_secret_keys(&submitted);
-    if !secret_attempts.is_empty() {
-        return Err(vec![format!(
-            "secret fields cannot be modified through the config API: {}",
-            secret_attempts.join(", ")
-        )]);
+fn merge_raw_toml(old: &toml::Table, raw: &str) -> Result<toml::Table, Vec<String>> {
+    let sub: toml::Table = toml::from_str(raw).map_err(|e| vec![format!("TOML syntax error: {e}")])?;
+    let mut secrets = Vec::new();
+    find_secrets(&mut Vec::new(), &toml::Value::Table(sub.clone()), &mut secrets);
+    secrets.sort();
+    if !secrets.is_empty() {
+        return Err(vec![format!("secret fields cannot be modified through the config API: {}", secrets.join(", "))]);
     }
-    for k in submitted.keys() {
+    for k in sub.keys() {
         if !SECTIONS.contains(&k.as_str()) {
             return Err(vec![format!("unknown top-level section [{k}]")]);
         }
     }
-
-    // Start from unmanaged sections in old_table, then overlay managed sections while preserving all secret keys from old_table.
-    let mut merged = toml::Table::new();
-    for (k, v) in old_table {
-        if !SECTIONS.contains(&k.as_str()) {
-            merged.insert(k.clone(), v.clone());
-        }
-    }
+    let mut merged: toml::Table = old.iter().filter(|(k, _)| !SECTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     for sec in SECTIONS {
-        let old_sub = old_table.get(sec).and_then(|v| v.as_table());
-        let new_sub = submitted.get(sec).and_then(|v| v.as_table());
-        if let Some(sub_val) = submitted.get(sec)
-            && !sub_val.is_table()
-        {
+        if sub.get(sec).is_some_and(|v| !v.is_table()) {
             return Err(vec![format!("[{sec}] must be a table")]);
         }
-        let mut path = vec![sec];
-        let combined = merge_subtable_preserving_secrets(&mut path, old_sub, new_sub);
+        let combined = merge_toml_preserving(&mut vec![sec], old.get(sec).and_then(|v| v.as_table()), sub.get(sec).and_then(|v| v.as_table()));
         if !combined.is_empty() {
             merged.insert(sec.into(), toml::Value::Table(combined));
         }
@@ -1224,391 +791,194 @@ fn merge_raw_toml(old_table: &toml::Table, raw_toml: &str) -> Result<toml::Table
     Ok(merged)
 }
 
-fn merge_subtable_preserving_secrets<'a>(
-    path: &mut Vec<&'a str>,
-    old_sub: Option<&'a toml::Table>,
-    new_sub: Option<&'a toml::Table>,
-) -> toml::Table {
+fn merge_toml_preserving<'a>(path: &mut Vec<&'a str>, old: Option<&'a toml::Table>, new: Option<&'a toml::Table>) -> toml::Table {
     let mut out = toml::Table::new();
-    if let Some(new_t) = new_sub {
-        for (k, v) in new_t {
-            match v {
-                toml::Value::Table(child_new) => {
-                    let child_old = old_sub.and_then(|o| o.get(k)).and_then(|x| x.as_table());
-                    path.push(k.as_str());
-                    let merged_child = merge_subtable_preserving_secrets(path, child_old, Some(child_new));
-                    path.pop();
-                    if !merged_child.is_empty() || path.first().copied() == Some("agents") {
-                        out.insert(k.clone(), toml::Value::Table(merged_child));
-                    }
-                }
-                other => {
-                    out.insert(k.clone(), other.clone());
-                }
+    for (k, v) in new.into_iter().flatten() {
+        if let toml::Value::Table(cn) = v {
+            path.push(k.as_str());
+            let m = merge_toml_preserving(path, old.and_then(|o| o.get(k)).and_then(|x| x.as_table()), Some(cn));
+            path.pop();
+            if !m.is_empty() || path.first().copied() == Some("agents") {
+                out.insert(k.clone(), toml::Value::Table(m));
             }
+        } else {
+            out.insert(k.clone(), v.clone());
         }
     }
-    // Always restore any secret keys that existed on disk under this table.
-    if let Some(old_t) = old_sub {
-        for (k, v) in old_t {
-            if is_secret_key(path, k) {
-                out.insert(k.clone(), v.clone());
-            } else if let toml::Value::Table(child_old) = v
-                && !out.contains_key(k)
-            {
-                // Preserve secret keys nested inside a subtable even if the user omitted its non-secret fields.
-                path.push(k.as_str());
-                let kept_secrets = extract_secrets_only(path, child_old);
-                path.pop();
-                if !kept_secrets.is_empty() {
-                    out.insert(k.clone(), toml::Value::Table(kept_secrets));
-                }
-            }
-        }
-    }
+    restore_secrets(path, old, &mut out);
     out
 }
 
-fn extract_secrets_only<'a>(path: &mut Vec<&'a str>, table: &'a toml::Table) -> toml::Table {
-    let mut out = toml::Table::new();
-    for (k, v) in table {
+fn restore_secrets<'a>(path: &mut Vec<&'a str>, old: Option<&'a toml::Table>, out: &mut toml::Table) {
+    for (k, v) in old.into_iter().flatten() {
         if is_secret_key(path, k) {
             out.insert(k.clone(), v.clone());
-        } else if let toml::Value::Table(sub) = v {
+        } else if let toml::Value::Table(child) = v && !out.contains_key(k) {
             path.push(k.as_str());
-            let nested = extract_secrets_only(path, sub);
+            let mut kept = toml::Table::new();
+            restore_secrets(path, Some(child), &mut kept);
             path.pop();
-            if !nested.is_empty() {
-                out.insert(k.clone(), toml::Value::Table(nested));
+            if !kept.is_empty() {
+                out.insert(k.clone(), toml::Value::Table(kept));
             }
         }
     }
-    out
 }
 
-/// Merges a structured JSON `config` payload into `old_table`, touching only keys whose values actually changed from current effective values.
-fn merge_structured(old_table: &toml::Table, input: &Map<String, Value>) -> Result<toml::Table, Vec<String>> {
-    let (sanitized_old, _) = sanitize_table(old_table);
-    let current = effective_json(&sanitized_old);
-    let mut merged = old_table.clone();
-    let mut errors = Vec::new();
+fn is_clearable(sec: &str, key: &str, v: &Value) -> bool {
+    v.as_str().is_some_and(str::is_empty)
+        && matches!(
+            (sec, key),
+            ("server", "name" | "origin" | "restart_command")
+                | ("sessions", "terminal")
+                | ("dispatcher", "model" | "effort" | "name" | "harness")
+                | ("workers", "harness" | "brief_prefix")
+                | ("theme", "accent" | "primary" | "seed" | "name")
+                | ("voice", "google_tts_instructions")
+        )
+}
+
+fn merge_structured(old: &toml::Table, input: &Map<String, Value>) -> Result<toml::Table, Vec<String>> {
+    let current = effective_json(&sanitize_table(old).0);
+    let (mut merged, mut errs) = (old.clone(), Vec::new());
 
     for (sec, val) in input {
         if !SECTIONS.contains(&sec.as_str()) {
-            errors.push(format!("unknown section {sec:?}"));
+            errs.push(format!("unknown section {sec:?}"));
             continue;
         }
         let Some(obj) = val.as_object() else {
-            errors.push(format!("[{sec}] must be an object"));
+            errs.push(format!("[{sec}] must be an object"));
             continue;
         };
         let cur_sec = current.get(sec).and_then(|v| v.as_object());
-
         if sec == "agents" {
-            merge_agents_section(&mut merged, obj, &mut errors);
-            continue;
-        }
-        if sec == "plugins" {
-            merge_plugins_section(&mut merged, obj, cur_sec, &mut errors);
-            continue;
-        }
-        if sec == "theme" {
-            merge_theme_section(&mut merged, obj, cur_sec, &mut errors);
+            let old_agents = merged.get("agents").and_then(|v| v.as_table()).cloned().unwrap_or_default();
+            let mut next_agents = toml::Table::new();
+            for (name, av) in obj {
+                let Some(sub_obj) = av.as_object() else {
+                    errs.push(format!("[agents.{name}] must be an object"));
+                    continue;
+                };
+                let old_sub = old_agents.get(name).and_then(|v| v.as_table());
+                let mut next = toml::Table::new();
+                for (k, v) in sub_obj {
+                    if is_secret_key(&["agents", name.as_str()], k) {
+                        errs.push(format!("secret field agents.{name}.{k} cannot be modified"));
+                    } else if (k == "model" && v.as_str().is_some_and(str::is_empty))
+                        || (matches!(k.as_str(), "args" | "models" | "efforts") && v.as_array().is_some_and(Vec::is_empty))
+                        || (k == "protocol" && v.as_str() == Some("acp") && old_sub.and_then(|o| o.get("protocol")).is_none())
+                    {
+                        continue;
+                    } else {
+                        insert_json(&mut next, &["agents", name.as_str()], k, v, &mut errs);
+                    }
+                }
+                restore_secrets(&mut vec!["agents", name.as_str()], old_sub, &mut next);
+                next_agents.insert(name.clone(), toml::Value::Table(next));
+            }
+            if next_agents.is_empty() { merged.remove("agents"); } else { merged.insert("agents".into(), toml::Value::Table(next_agents)); }
             continue;
         }
 
         let sec_tbl = ensure_table(&mut merged, sec);
         for (k, v) in obj {
             if is_secret_key(&[sec.as_str()], k) {
-                errors.push(format!("secret field {sec}.{k} cannot be modified through the config API"));
+                errs.push(format!("secret field {sec}.{k} cannot be modified through the config API"));
                 continue;
             }
             if cur_sec.and_then(|c| c.get(k)) == Some(v) {
                 continue;
             }
-            if sec == "asr" && k == "sources" {
-                let Some(src_obj) = v.as_object() else {
-                    errors.push("[asr.sources] must be an object".into());
-                    continue;
-                };
-                let cur_src = cur_sec.and_then(|c| c.get("sources")).and_then(|x| x.as_object());
-                let src_tbl = ensure_table(sec_tbl, "sources");
-                for (sk, sv) in src_obj {
-                    if cur_src.and_then(|c| c.get(sk)) == Some(sv) {
-                        continue;
-                    }
-                    match json_to_toml(sv) {
-                        Ok(tv) => {
-                            src_tbl.insert(sk.clone(), tv);
+            match (sec.as_str(), k.as_str()) {
+                ("plugins", "settings") => if let Some(settings) = v.as_object() {
+                    let cur_s = cur_sec.and_then(|c| c.get("settings")).and_then(|x| x.as_object());
+                    for (name, pv) in settings {
+                        if is_secret_key(&["plugins"], name) {
+                            errs.push(format!("secret field plugins.{name} cannot be modified"));
+                        } else if cur_s.and_then(|c| c.get(name)) == Some(pv) {
+                            continue;
+                        } else if let Some(sub_obj) = pv.as_object() {
+                            let old_sub = sec_tbl.get(name).and_then(|x| x.as_table()).cloned();
+                            let next = merge_json_tbl(&mut vec!["plugins", name.as_str()], old_sub.as_ref(), sub_obj, false, &mut errs);
+                            if next.is_empty() { sec_tbl.remove(name); } else { sec_tbl.insert(name.clone(), toml::Value::Table(next)); }
+                        } else {
+                            errs.push(format!("[plugins.{name}] must be an object"));
                         }
-                        Err(e) => errors.push(format!("[asr.sources] {sk}: {e}")),
                     }
-                }
-                if src_tbl.is_empty() {
-                    sec_tbl.remove("sources");
-                }
-                continue;
-            }
-            if is_clearable_empty(sec, k, v) {
-                sec_tbl.remove(k);
-                continue;
-            }
-            match json_to_toml(v) {
-                Ok(tv) => {
-                    sec_tbl.insert(k.clone(), tv);
-                }
-                Err(e) => errors.push(format!("[{sec}] {k}: {e}")),
+                },
+                ("theme", "dark" | "light") => match v.as_object() {
+                    Some(side) => {
+                        let next = merge_json_tbl(&mut vec!["theme", k.as_str()], None, side, true, &mut errs);
+                        if next.is_empty() { sec_tbl.remove(k); } else { sec_tbl.insert(k.clone(), toml::Value::Table(next)); }
+                    }
+                    None => errs.push(format!("[theme.{k}] must be an object")),
+                },
+                ("asr", "sources") => match v.as_object() {
+                    Some(src_obj) => {
+                        let cur_src = cur_sec.and_then(|c| c.get("sources")).and_then(|x| x.as_object());
+                        let src_tbl = ensure_table(sec_tbl, "sources");
+                        for (sk, sv) in src_obj {
+                            if cur_src.and_then(|c| c.get(sk)) != Some(sv) {
+                                insert_json(src_tbl, &["asr", "sources"], sk, sv, &mut errs);
+                            }
+                        }
+                        if src_tbl.is_empty() { sec_tbl.remove("sources"); }
+                    }
+                    None => errs.push("[asr.sources] must be an object".into()),
+                },
+                _ if is_clearable(sec, k, v) => { sec_tbl.remove(k); }
+                _ => insert_json(sec_tbl, &[sec.as_str()], k, v, &mut errs),
             }
         }
         if sec_tbl.is_empty() {
             merged.remove(sec);
         }
     }
-
-    if errors.is_empty() { Ok(merged) } else { Err(errors) }
+    if errs.is_empty() { Ok(merged) } else { Err(errs) }
 }
 
-fn is_clearable_empty(sec: &str, key: &str, v: &Value) -> bool {
-    let Some(s) = v.as_str() else { return false };
-    if !s.is_empty() {
-        return false;
-    }
-    matches!(
-        (sec, key),
-        ("server", "name" | "origin" | "restart_command")
-            | ("sessions", "terminal")
-            | ("dispatcher", "model" | "effort" | "name" | "harness")
-            | ("workers", "harness" | "brief_prefix")
-            | ("theme", "accent" | "primary" | "seed" | "name")
-            | ("voice", "heygen_voice" | "tts_instructions" | "google_tts_instructions")
-    )
-}
-
-fn merge_theme_section(
-    merged: &mut toml::Table,
-    obj: &Map<String, Value>,
-    cur_sec: Option<&Map<String, Value>>,
-    errors: &mut Vec<String>,
-) {
-    let sec_tbl = ensure_table(merged, "theme");
-    for (k, v) in obj {
-        if is_secret_key(&["theme"], k) {
-            errors.push(format!("secret field theme.{k} cannot be modified"));
-            continue;
-        }
-        if cur_sec.and_then(|c| c.get(k)) == Some(v) {
-            continue;
-        }
-        if k == "dark" || k == "light" {
-            let Some(side_obj) = v.as_object() else {
-                errors.push(format!("[theme.{k}] must be an object"));
-                continue;
-            };
-            let mut next = toml::Table::new();
-            for (tk, tv) in side_obj {
-                if tv.as_str().is_some_and(str::is_empty) {
-                    continue;
-                }
-                match json_to_toml(tv) {
-                    Ok(toml_v) => {
-                        next.insert(tk.clone(), toml_v);
-                    }
-                    Err(e) => errors.push(format!("[theme.{k}] {tk}: {e}")),
-                }
-            }
-            if next.is_empty() {
-                sec_tbl.remove(k);
-            } else {
-                sec_tbl.insert(k.clone(), toml::Value::Table(next));
-            }
-            continue;
-        }
-        if is_clearable_empty("theme", k, v) {
-            sec_tbl.remove(k);
-            continue;
-        }
-        match json_to_toml(v) {
-            Ok(tv) => {
-                sec_tbl.insert(k.clone(), tv);
-            }
-            Err(e) => errors.push(format!("[theme] {k}: {e}")),
-        }
-    }
-    if sec_tbl.is_empty() {
-        merged.remove("theme");
-    }
-}
-
-fn merge_plugins_section(
-    merged: &mut toml::Table,
-    obj: &Map<String, Value>,
-    cur_sec: Option<&Map<String, Value>>,
-    errors: &mut Vec<String>,
-) {
-    let sec_tbl = ensure_table(merged, "plugins");
-    for k in obj.keys() {
-        if is_secret_key(&["plugins"], k) {
-            errors.push(format!("secret field plugins.{k} cannot be modified"));
-        }
-    }
-    if let Some(enabled) = obj.get("enabled")
-        && cur_sec.and_then(|c| c.get("enabled")) != Some(enabled)
-    {
-        match json_to_toml(enabled) {
-            Ok(tv) => {
-                sec_tbl.insert("enabled".into(), tv);
-            }
-            Err(e) => errors.push(format!("[plugins] enabled: {e}")),
-        }
-    }
-    if let Some(settings) = obj.get("settings").and_then(|v| v.as_object()) {
-        let cur_settings = cur_sec.and_then(|c| c.get("settings")).and_then(|v| v.as_object());
-        for (name, val) in settings {
-            if is_secret_key(&["plugins"], name) {
-                errors.push(format!("secret field plugins.{name} cannot be modified"));
-                continue;
-            }
-            if cur_settings.and_then(|c| c.get(name)) == Some(val) {
-                continue;
-            }
-            let Some(sub_obj) = val.as_object() else {
-                errors.push(format!("[plugins.{name}] must be an object"));
-                continue;
-            };
-            let old_sub = sec_tbl.get(name).and_then(|v| v.as_table()).cloned();
-            let mut path = vec!["plugins", name.as_str()];
-            let next = merge_plugin_table(&mut path, old_sub.as_ref(), sub_obj, errors);
-            if next.is_empty() {
-                sec_tbl.remove(name);
-            } else {
-                sec_tbl.insert(name.clone(), toml::Value::Table(next));
-            }
-        }
-    }
-    if sec_tbl.is_empty() {
-        merged.remove("plugins");
-    }
-}
-
-fn merge_plugin_table<'a>(
+fn merge_json_tbl<'a>(
     path: &mut Vec<&'a str>,
-    old_sub: Option<&'a toml::Table>,
-    new_obj: &'a Map<String, Value>,
-    errors: &mut Vec<String>,
+    old: Option<&'a toml::Table>,
+    new: &'a Map<String, Value>,
+    skip_empty: bool,
+    errs: &mut Vec<String>,
 ) -> toml::Table {
     let mut next = toml::Table::new();
-    for (k, v) in new_obj {
+    for (k, v) in new {
         if is_secret_key(path, k) {
-            let mut full = path.clone();
-            full.push(k.as_str());
-            errors.push(format!("secret field {} cannot be modified", full.join(".")));
+            errs.push(format!("secret field {}.{k} cannot be modified", path.join(".")));
+        } else if skip_empty && v.as_str().is_some_and(str::is_empty) {
             continue;
-        }
-        match v {
-            Value::Object(child_obj) => {
-                let child_old = old_sub.and_then(|o| o.get(k)).and_then(|x| x.as_table());
-                path.push(k.as_str());
-                let merged_child = merge_plugin_table(path, child_old, child_obj, errors);
-                path.pop();
-                if !merged_child.is_empty() {
-                    next.insert(k.clone(), toml::Value::Table(merged_child));
-                }
+        } else if let Value::Object(child) = v {
+            path.push(k.as_str());
+            let m = merge_json_tbl(path, old.and_then(|o| o.get(k)).and_then(|x| x.as_table()), child, skip_empty, errs);
+            path.pop();
+            if !m.is_empty() {
+                next.insert(k.clone(), toml::Value::Table(m));
             }
-            other => match json_to_toml(other) {
-                Ok(tv) => {
-                    let mut nested_secrets = Vec::new();
-                    let mut vpath: Vec<&str> = path.clone();
-                    vpath.push(k.as_str());
-                    find_secret_keys_in_value(&mut vpath, &tv, &mut nested_secrets);
-                    if !nested_secrets.is_empty() {
-                        for s in nested_secrets {
-                            errors.push(format!("secret field {s} cannot be modified"));
-                        }
-                        continue;
-                    }
-                    next.insert(k.clone(), tv);
-                }
-                Err(e) => errors.push(format!("[{}] {k}: {e}", path.join("."))),
-            },
+        } else {
+            insert_json(&mut next, path, k, v, errs);
         }
     }
-    // Preserve secret keys (env, headers, secret_file, etc.) at this depth and inside omitted subtables.
-    if let Some(old_t) = old_sub {
-        for (k, v) in old_t {
-            if is_secret_key(path, k) {
-                next.insert(k.clone(), v.clone());
-            } else if let toml::Value::Table(child_old) = v
-                && !next.contains_key(k)
-            {
-                path.push(k.as_str());
-                let kept = extract_secrets_only(path, child_old);
-                path.pop();
-                if !kept.is_empty() {
-                    next.insert(k.clone(), toml::Value::Table(kept));
-                }
-            }
-        }
-    }
+    restore_secrets(path, old, &mut next);
     next
 }
 
-fn find_secret_keys_in_value<'a>(path: &mut Vec<&'a str>, val: &'a toml::Value, found: &mut Vec<String>) {
-    match val {
-        toml::Value::Table(sub) => find_secret_keys_rec(path, sub, found),
-        toml::Value::Array(items) => {
-            for item in items {
-                find_secret_keys_in_value(path, item, found);
+fn insert_json(tbl: &mut toml::Table, path: &[&str], k: &str, v: &Value, errs: &mut Vec<String>) {
+    match toml::Value::deserialize(v) {
+        Ok(tv) => {
+            let (mut nested, mut vp) = (Vec::new(), path.to_vec());
+            vp.push(k);
+            find_secrets(&mut vp, &tv, &mut nested);
+            if nested.is_empty() {
+                tbl.insert(k.to_string(), tv);
+            } else {
+                nested.into_iter().for_each(|s| errs.push(format!("secret field {s} cannot be modified")));
             }
         }
-        _ => {}
-    }
-}
-
-fn merge_agents_section(merged: &mut toml::Table, obj: &Map<String, Value>, errors: &mut Vec<String>) {
-    let old_agents = merged.get("agents").and_then(|v| v.as_table()).cloned().unwrap_or_default();
-    let mut next_agents = toml::Table::new();
-    for (name, val) in obj {
-        let Some(sub_obj) = val.as_object() else {
-            errors.push(format!("[agents.{name}] must be an object"));
-            continue;
-        };
-        let old_sub = old_agents.get(name).and_then(|v| v.as_table());
-        let mut next = toml::Table::new();
-        for (k, v) in sub_obj {
-            if is_secret_key(&["agents", name.as_str()], k) {
-                errors.push(format!("secret field agents.{name}.{k} cannot be modified"));
-                continue;
-            }
-            if k == "model" && v.as_str().is_some_and(str::is_empty) {
-                continue;
-            }
-            if matches!(k.as_str(), "args" | "models") && v.as_array().is_some_and(Vec::is_empty) {
-                continue;
-            }
-            if k == "protocol" && v.as_str() == Some("acp") && old_sub.and_then(|o| o.get("protocol")).is_none() {
-                continue;
-            }
-            match json_to_toml(v) {
-                Ok(tv) => {
-                    next.insert(k.clone(), tv);
-                }
-                Err(e) => errors.push(format!("[agents.{name}] {k}: {e}")),
-            }
-        }
-        // Preserve any secret keys (such as env) on existing agents.
-        if let Some(old_t) = old_sub {
-            for (k, v) in old_t {
-                if is_secret_key(&["agents", name.as_str()], k) {
-                    next.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        next_agents.insert(name.clone(), toml::Value::Table(next));
-    }
-    if next_agents.is_empty() {
-        merged.remove("agents");
-    } else {
-        merged.insert("agents".into(), toml::Value::Table(next_agents));
+        Err(e) => errs.push(format!("[{}] {k}: {e}", path.join("."))),
     }
 }
 
@@ -1619,538 +989,111 @@ fn ensure_table<'a>(parent: &'a mut toml::Table, key: &str) -> &'a mut toml::Tab
     parent.get_mut(key).and_then(|v| v.as_table_mut()).expect("table inserted")
 }
 
-fn json_to_toml(v: &Value) -> Result<toml::Value, String> {
-    match v {
-        Value::Null => Err("null values are not supported in TOML".into()),
-        Value::Bool(b) => Ok(toml::Value::Boolean(*b)),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(toml::Value::Integer(i))
-            } else if let Some(u) = n.as_u64() {
-                i64::try_from(u).map(toml::Value::Integer).map_err(|_| "integer out of range".into())
-            } else if let Some(f) = n.as_f64() {
-                if f.is_finite() { Ok(toml::Value::Float(f)) } else { Err("number must be finite".into()) }
-            } else {
-                Err("invalid number".into())
-            }
-        }
-        Value::String(s) => Ok(toml::Value::String(s.clone())),
-        Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(json_to_toml(item)?);
-            }
-            Ok(toml::Value::Array(out))
-        }
-        Value::Object(map) => {
-            let mut tbl = toml::Table::new();
-            for (k, val) in map {
-                tbl.insert(k.clone(), json_to_toml(val)?);
-            }
-            Ok(toml::Value::Table(tbl))
-        }
-    }
-}
-
-/// Lists all dotted key paths whose values differ between `old` and `new`.
 fn diff_tables(old: &toml::Table, new: &toml::Table) -> Vec<String> {
     let mut changed = Vec::new();
-    let mut prefix = Vec::new();
-    diff_rec(&mut prefix, old, new, &mut changed);
+    diff_rec(&mut Vec::new(), old, new, &mut changed);
     changed.sort();
     changed
 }
 
 fn diff_rec<'a>(prefix: &mut Vec<&'a str>, old: &'a toml::Table, new: &'a toml::Table, out: &mut Vec<String>) {
-    let mut keys: BTreeSet<&'a str> = BTreeSet::new();
-    for k in old.keys() {
-        keys.insert(k.as_str());
-    }
-    for k in new.keys() {
-        keys.insert(k.as_str());
-    }
-    for k in keys {
+    for k in old.keys().chain(new.keys()).map(String::as_str).collect::<BTreeSet<_>>() {
         match (old.get(k), new.get(k)) {
             (Some(toml::Value::Table(a)), Some(toml::Value::Table(b))) => {
                 prefix.push(k);
                 diff_rec(prefix, a, b, out);
                 prefix.pop();
             }
-            (None, Some(toml::Value::Table(b))) if !b.is_empty() => {
+            (None, Some(toml::Value::Table(t))) | (Some(toml::Value::Table(t)), None) if !t.is_empty() => {
                 prefix.push(k);
-                collect_leaf_paths(prefix, b, out);
-                prefix.pop();
-            }
-            (Some(toml::Value::Table(a)), None) if !a.is_empty() => {
-                prefix.push(k);
-                collect_leaf_paths(prefix, a, out);
+                collect_leaves(prefix, t, out);
                 prefix.pop();
             }
             (a, b) if a != b => {
-                let mut full = prefix.clone();
-                full.push(k);
-                out.push(full.join("."));
+                let p = if prefix.is_empty() { String::new() } else { format!("{}.", prefix.join(".")) };
+                out.push(format!("{p}{k}"));
             }
             _ => {}
         }
     }
 }
 
-fn collect_leaf_paths<'a>(prefix: &mut Vec<&'a str>, tbl: &'a toml::Table, out: &mut Vec<String>) {
+fn collect_leaves<'a>(prefix: &mut Vec<&'a str>, tbl: &'a toml::Table, out: &mut Vec<String>) {
     for (k, v) in tbl {
-        match v {
-            toml::Value::Table(sub) if !sub.is_empty() => {
-                prefix.push(k.as_str());
-                collect_leaf_paths(prefix, sub, out);
-                prefix.pop();
-            }
-            _ => {
-                let mut full = prefix.clone();
-                full.push(k.as_str());
-                out.push(full.join("."));
-            }
+        if let toml::Value::Table(sub) = v && !sub.is_empty() {
+            prefix.push(k.as_str());
+            collect_leaves(prefix, sub, out);
+            prefix.pop();
+        } else {
+            out.push(format!("{}.{k}", prefix.join(".")));
         }
     }
 }
 
-// ---------- comment-preserving TOML patcher ----------
-
-/// Flattens a `toml::Table` into section path -> (key -> non-table value, or inline table for leaf maps).
-fn collect_sections(table: &toml::Table) -> BTreeMap<Vec<String>, BTreeMap<String, toml::Value>> {
-    let mut sections: BTreeMap<Vec<String>, BTreeMap<String, toml::Value>> = BTreeMap::new();
-    collect_rec(&[], table, &mut sections);
-    sections
-}
-
-fn collect_rec(
-    path: &[String],
-    table: &toml::Table,
-    sections: &mut BTreeMap<Vec<String>, BTreeMap<String, toml::Value>>,
-) {
-    let mut scalars = BTreeMap::new();
-    for (k, v) in table {
-        match v {
-            toml::Value::Table(sub) if !is_inline_map(path, k) => {
-                let mut next = path.to_vec();
-                next.push(k.clone());
-                collect_rec(&next, sub, sections);
-            }
-            other => {
-                scalars.insert(k.clone(), other.clone());
-            }
-        }
-    }
-    if !scalars.is_empty() || path.first().map(String::as_str) == Some("agents") && path.len() == 2 {
-        sections.insert(path.to_vec(), scalars);
-    }
-}
-
-fn is_inline_map(path: &[String], key: &str) -> bool {
-    matches!(path.first().map(String::as_str), Some("agents" | "plugins")) && matches!(key, "env" | "headers")
-}
-
-fn format_key(k: &str) -> String {
-    if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        k.to_string()
-    } else {
-        serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""))
-    }
-}
-
-fn format_header(path: &[String]) -> String {
-    format!("[{}]", path.iter().map(|s| format_key(s)).collect::<Vec<_>>().join("."))
-}
-
-fn format_kv(key: &str, val: &toml::Value) -> String {
-    let mut t = toml::Table::new();
-    t.insert(key.into(), val.clone());
-    toml::to_string(&t).unwrap_or_else(|_| format!("{} = {val}\n", format_key(key))).trim_end().to_string()
-}
-
-/// Patches `existing` in place to match `new_table` while preserving untouched lines, comments, and secret fields.
+/// Patches `existing` in place via `toml_edit` to match `new_table` while preserving untouched lines, comments, and secret fields.
 pub fn patch_toml(existing: &str, old_table: &toml::Table, new_table: &toml::Table) -> String {
-    let old_secs = collect_sections(old_table);
-    let new_secs = collect_sections(new_table);
-
     if existing.trim().is_empty() {
         return toml::to_string_pretty(new_table).unwrap_or_default();
     }
-
-    let lines: Vec<&str> = existing.lines().collect();
-    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 16);
-    let mut cur_sec: Vec<String> = Vec::new();
-    let mut seen_secs: BTreeSet<Vec<String>> = BTreeSet::new();
-    let mut emitted_keys: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
-    let mut cur_dropped = false;
-
-    let flush_additions = |sec: &Vec<String>,
-                           out: &mut Vec<String>,
-                           new_secs: &BTreeMap<Vec<String>, BTreeMap<String, toml::Value>>,
-                           emitted: &mut BTreeMap<Vec<String>, BTreeSet<String>>| {
-        let Some(new_map) = new_secs.get(sec) else { return };
-        let done = emitted.entry(sec.clone()).or_default();
-        let to_add: Vec<(&String, &toml::Value)> = new_map.iter().filter(|(k, _)| !done.contains(*k)).collect();
-        if to_add.is_empty() {
-            return;
-        }
-        // Insert new keys before trailing blank lines of the current section.
-        let mut trailing_blanks = 0usize;
-        while trailing_blanks < out.len() && out[out.len() - 1 - trailing_blanks].trim().is_empty() {
-            trailing_blanks += 1;
-        }
-        let insert_at = out.len() - trailing_blanks;
-        let mut added = Vec::with_capacity(to_add.len());
-        for (k, v) in to_add {
-            done.insert(k.clone());
-            added.push(format_kv(k, v));
-        }
-        out.splice(insert_at..insert_at, added);
+    let Ok(mut doc) = existing.parse::<toml_edit::DocumentMut>() else {
+        return toml::to_string_pretty(new_table).unwrap_or_default();
     };
-
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            if !cur_dropped {
-                out.push(line.to_string());
-            }
-            i += 1;
-            continue;
-        }
-
-        if let Some(sec_path) = parse_section_header(trimmed) {
-            if !cur_dropped {
-                flush_additions(&cur_sec, &mut out, &new_secs, &mut emitted_keys);
-            }
-            cur_sec = sec_path;
-            seen_secs.insert(cur_sec.clone());
-            // Keep the header if the section still exists directly OR has child subtables in new_secs.
-            let still_alive = new_secs.contains_key(&cur_sec)
-                || new_secs.keys().any(|p| p.len() > cur_sec.len() && p.starts_with(&cur_sec));
-            cur_dropped = !still_alive;
-            if !cur_dropped {
-                out.push(line.to_string());
-            }
-            i += 1;
-            continue;
-        }
-
-        // Key-value assignment (possibly multiline).
-        let span_end = find_value_end(&lines, i);
-        if cur_dropped {
-            i = span_end + 1;
-            continue;
-        }
-        if let Some(key) = parse_assignment_key(trimmed) {
-            let old_val = old_secs.get(&cur_sec).and_then(|m| m.get(&key));
-            let new_val = new_secs.get(&cur_sec).and_then(|m| m.get(&key));
-            emitted_keys.entry(cur_sec.clone()).or_default().insert(key.clone());
-            match (old_val, new_val) {
-                (Some(a), Some(b)) if a == b => {
-                    for l in &lines[i..=span_end] {
-                        out.push((*l).to_string());
-                    }
-                }
-                (_, Some(b)) => {
-                    out.push(format_kv(&key, b));
-                }
-                (_, None) => {
-                    // Key was removed.
-                }
-            }
-        } else {
-            for l in &lines[i..=span_end] {
-                out.push((*l).to_string());
-            }
-        }
-        i = span_end + 1;
+    sync_edit_table(doc.as_table_mut(), old_table, new_table);
+    let mut s = doc.to_string();
+    if !s.ends_with('\n') {
+        s.push('\n');
     }
-
-    if !cur_dropped {
-        flush_additions(&cur_sec, &mut out, &new_secs, &mut emitted_keys);
-    }
-
-    // Append any newly added sections not present in the original file.
-    for (sec, map) in &new_secs {
-        if seen_secs.contains(sec) {
-            continue;
-        }
-        if !out.is_empty() && !out.last().is_some_and(|l| l.trim().is_empty()) {
-            out.push(String::new());
-        }
-        if !sec.is_empty() {
-            out.push(format_header(sec));
-        }
-        for (k, v) in map {
-            out.push(format_kv(k, v));
-        }
-    }
-
-    let mut result = out.join("\n");
-    if !result.ends_with('\n') {
-        result.push('\n');
-    }
-    result
+    s
 }
 
-fn parse_section_header(trimmed: &str) -> Option<Vec<String>> {
-    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
-        return None;
+fn sync_edit_table(edit: &mut toml_edit::Table, old: &toml::Table, new: &toml::Table) {
+    for k in old.keys().filter(|k| !new.contains_key(*k)).cloned().collect::<Vec<_>>() {
+        edit.remove(&k);
     }
-    let rest = &trimmed[1..];
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut esc = false;
-    let mut close = None;
-    for (idx, c) in rest.char_indices() {
-        if in_dq {
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_dq = false;
-            }
-        } else if in_sq {
-            if c == '\'' {
-                in_sq = false;
-            }
-        } else {
-            match c {
-                '"' => in_dq = true,
-                '\'' => in_sq = true,
-                ']' => {
-                    close = Some(idx);
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    let close = close?;
-    let after = rest[close + 1..].trim();
-    if !after.is_empty() && !after.starts_with('#') {
-        return None;
-    }
-    let inner = &rest[..close];
-    parse_dotted_key(inner)
-}
-
-fn parse_assignment_key(trimmed: &str) -> Option<String> {
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut esc = false;
-    let mut eq = None;
-    for (idx, c) in trimmed.char_indices() {
-        if in_dq {
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_dq = false;
-            }
-        } else if in_sq {
-            if c == '\'' {
-                in_sq = false;
-            }
-        } else {
-            match c {
-                '"' => in_dq = true,
-                '\'' => in_sq = true,
-                '=' => {
-                    eq = Some(idx);
-                    break;
-                }
-                '#' => return None,
-                _ => {}
-            }
-        }
-    }
-    let eq = eq?;
-    let parts = parse_dotted_key(trimmed[..eq].trim())?;
-    (parts.len() == 1).then(|| parts.into_iter().next().unwrap())
-}
-
-fn parse_dotted_key(s: &str) -> Option<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut chars = s.trim().chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
+    for (k, nv) in new {
+        if old.get(k) == Some(nv) {
             continue;
         }
-        if c == '"' {
-            chars.next();
-            let mut esc = false;
-            let mut closed = false;
-            for ch in chars.by_ref() {
-                if esc {
-                    cur.push(ch);
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    closed = true;
-                    break;
-                } else {
-                    cur.push(ch);
-                }
-            }
-            if !closed {
-                return None;
-            }
-            parts.push(std::mem::take(&mut cur));
-            while chars.peek().is_some_and(|x| x.is_whitespace()) {
-                chars.next();
-            }
-            if chars.peek() == Some(&'.') {
-                chars.next();
-            } else if chars.peek().is_some() {
-                return None;
-            }
-        } else if c == '\'' {
-            chars.next();
-            let mut closed = false;
-            for ch in chars.by_ref() {
-                if ch == '\'' {
-                    closed = true;
-                    break;
-                }
-                cur.push(ch);
-            }
-            if !closed {
-                return None;
-            }
-            parts.push(std::mem::take(&mut cur));
-            while chars.peek().is_some_and(|x| x.is_whitespace()) {
-                chars.next();
-            }
-            if chars.peek() == Some(&'.') {
-                chars.next();
-            } else if chars.peek().is_some() {
-                return None;
-            }
+        if let (Some(toml::Value::Table(os)), toml::Value::Table(ns)) = (old.get(k), nv)
+            && let Some(et) = edit.get_mut(k).and_then(|i| i.as_table_mut())
+        {
+            sync_edit_table(et, os, ns);
+        } else if let Some(ev) = edit.get_mut(k).and_then(|i| i.as_value_mut())
+            && !nv.is_table()
+        {
+            let mut next = toml_to_edit_val(nv);
+            *next.decor_mut() = ev.decor().clone();
+            *ev = next;
         } else {
-            while let Some(&ch) = chars.peek() {
-                if ch == '.' || ch.is_whitespace() {
-                    break;
-                }
-                cur.push(ch);
-                chars.next();
-            }
-            if cur.is_empty() {
-                return None;
-            }
-            parts.push(std::mem::take(&mut cur));
-            while chars.peek().is_some_and(|x| x.is_whitespace()) {
-                chars.next();
-            }
-            if chars.peek() == Some(&'.') {
-                chars.next();
-            } else if chars.peek().is_some() {
-                return None;
-            }
+            edit.insert(k, toml_to_edit_item(nv));
         }
     }
-    (!parts.is_empty()).then_some(parts)
 }
 
-/// Finds the inclusive end line index of a TOML value starting on `start` (handles multiline strings, arrays, and inline tables).
-fn find_value_end(lines: &[&str], start: usize) -> usize {
-    let mut brackets = 0i32;
-    let mut braces = 0i32;
-    let mut triple_dq = false;
-    let mut triple_sq = false;
-
-    for (idx, line) in lines.iter().enumerate().skip(start) {
-        let b = line.as_bytes();
-        let mut j = if idx == start {
-            match line.find('=') {
-                Some(eq) => eq + 1,
-                None => return start,
+fn toml_to_edit_item(v: &toml::Value) -> toml_edit::Item {
+    match v {
+        toml::Value::Table(t) => {
+            let mut out = toml_edit::Table::new();
+            out.set_implicit(t.values().all(|x| x.is_table()) && !t.is_empty());
+            for (k, val) in t {
+                out.insert(k, toml_to_edit_item(val));
             }
-        } else {
-            0
-        };
-        let mut in_dq = false;
-        let mut in_sq = false;
-        let mut esc = false;
-        while j < b.len() {
-            if triple_dq {
-                if esc {
-                    esc = false;
-                    j += 1;
-                } else if b[j] == b'\\' {
-                    esc = true;
-                    j += 1;
-                } else if b[j..].starts_with(b"\"\"\"") {
-                    triple_dq = false;
-                    j += 3;
-                } else {
-                    j += 1;
-                }
-                continue;
-            }
-            if triple_sq {
-                if b[j..].starts_with(b"'''") {
-                    triple_sq = false;
-                    j += 3;
-                } else {
-                    j += 1;
-                }
-                continue;
-            }
-            if in_dq {
-                if esc {
-                    esc = false;
-                } else if b[j] == b'\\' {
-                    esc = true;
-                } else if b[j] == b'"' {
-                    in_dq = false;
-                }
-                j += 1;
-                continue;
-            }
-            if in_sq {
-                if b[j] == b'\'' {
-                    in_sq = false;
-                }
-                j += 1;
-                continue;
-            }
-            if b[j] == b'#' {
-                break;
-            }
-            if b[j..].starts_with(b"\"\"\"") {
-                triple_dq = true;
-                j += 3;
-                continue;
-            }
-            if b[j..].starts_with(b"'''") {
-                triple_sq = true;
-                j += 3;
-                continue;
-            }
-            match b[j] {
-                b'"' => in_dq = true,
-                b'\'' => in_sq = true,
-                b'[' => brackets += 1,
-                b']' => brackets -= 1,
-                b'{' => braces += 1,
-                b'}' => braces -= 1,
-                _ => {}
-            }
-            j += 1;
+            toml_edit::Item::Table(out)
         }
-        if !triple_dq && !triple_sq && brackets <= 0 && braces <= 0 {
-            return idx;
-        }
+        other => toml_edit::Item::Value(toml_to_edit_val(other)),
     }
-    lines.len().saturating_sub(1)
+}
+
+fn toml_to_edit_val(v: &toml::Value) -> toml_edit::Value {
+    match v {
+        toml::Value::String(s) => toml_edit::Value::from(s.as_str()),
+        toml::Value::Integer(i) => toml_edit::Value::from(*i),
+        toml::Value::Float(f) => toml_edit::Value::from(*f),
+        toml::Value::Boolean(b) => toml_edit::Value::from(*b),
+        toml::Value::Datetime(d) => toml_edit::Value::from(*d),
+        toml::Value::Array(arr) => arr.iter().map(toml_to_edit_val).collect(),
+        toml::Value::Table(t) => t.iter().map(|(k, val)| (k.as_str(), toml_to_edit_val(val))).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -2173,31 +1116,25 @@ mod tests {
 [server]
 port = 8417
 name = "kuro"
-
 [asr]
 key_file = "~/.config/seimei/openrouter-key"
 model = "microsoft/mai-transcribe-2"
-
 [voice]
 on = true
 key_file = "~/.config/phonic/api_key"
 search_key_file = "~/.config/seimei/openrouter-key"
 heygen_key_file = "~/.config/heygen/api_key"
 keywords = ["seimei", "rust"]
-
 [agents.dsh]
 command = "dsh"
 args = ["--profile", "acp"]
 env = { API_KEY = "sk-live-secret", OTHER = "hidden" }
-
 [plugins]
 enabled = ["mytool"]
-
 [plugins.mytool]
 command = "mytool-mcp"
 headers = { Authorization = "Bearer top-secret" }
 env = { TOKEN = "secret-tok" }
-
 [private_extra]
 password_hash = "argon2-secret"
 "#,
@@ -2207,32 +1144,18 @@ password_hash = "argon2-secret"
         let (clean, redacted) = sanitize_table(&raw);
         let dumped = toml::to_string_pretty(&clean).unwrap();
         let view = effective_json(&clean).to_string();
-
-        for leaked in [
-            "openrouter-key",
-            "api_key",
-            "sk-live-secret",
-            "top-secret",
-            "secret-tok",
-            "argon2-secret",
-            "private_extra",
-            "key_file",
-            "headers",
-        ] {
-            assert!(!dumped.contains(leaked), "sanitized TOML leaked {leaked}: {dumped}");
-            assert!(!view.contains(leaked), "effective JSON leaked {leaked}: {view}");
+        for leaked in ["openrouter-key", "api_key", "sk-live-secret", "top-secret", "secret-tok", "argon2-secret", "private_extra", "key_file", "headers"] {
+            assert!(!dumped.contains(leaked) && !view.contains(leaked), "leaked {leaked}");
         }
-        // Legitimate non-secret keys remain visible.
-        assert!(dumped.contains("keywords"));
-        assert!(view.contains("seimei"));
-        assert!(redacted.contains(&"asr.key_file".to_string()));
-        assert!(redacted.contains(&"agents.dsh.env".to_string()));
-        assert!(redacted.contains(&"plugins.mytool.headers".to_string()));
+        assert!(dumped.contains("keywords") && view.contains("seimei"));
+        for k in ["asr.key_file", "agents.dsh.env", "plugins.mytool.headers"] {
+            assert!(redacted.contains(&k.to_string()));
+        }
     }
 
     #[test]
     fn validate_rejects_bad_values() {
-        let cases = [
+        for src in [
             "[server]\nport = 0\n",
             "[server]\norigin = \"ftp://bad\"\n",
             "[theme]\npreset = \"nope\"\n",
@@ -2245,10 +1168,9 @@ password_hash = "argon2-secret"
             "[asr]\nvocab_max = 1500\n",
             "[voice]\naudio_speed = 9.0\n",
             "[agents.bad]\nargs = [\"--x\"]\n",
-        ];
-        for src in cases {
+        ] {
             let t: toml::Table = toml::from_str(src).unwrap();
-            assert!(validate_table(&t).is_err(), "expected validation failure for:\n{src}");
+            assert!(validate_table(&t).is_err(), "expected failure for:\n{src}");
         }
     }
 
@@ -2269,45 +1191,27 @@ command = "dsh"
 env = { TOKEN = "super-secret" }
 "#;
         std::fs::write(&path, initial).unwrap();
-
-        // Reject invalid edit without modifying disk or creating backup.
-        let bad = json!({ "config": { "theme": { "primary": "not-a-color" } } });
-        assert!(apply_update(&path, &bad).is_err());
+        assert!(load_view(&path).unwrap()["schema"].as_array().is_some_and(|a| a.len() >= 10));
+        assert!(apply_update(&path, &json!({ "config": { "theme": { "primary": "not-a-color" } } })).is_err());
+        assert!(apply_update(&path, &json!({ "toml": "[asr]\nkey_file = \"/etc/passwd\"\n" })).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
 
-        // Reject attempt to write a secret key.
-        let secret_edit = json!({ "toml": "[asr]\nkey_file = \"/etc/passwd\"\n" });
-        assert!(apply_update(&path, &secret_edit).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
-
-        // Valid structured edit updates only [server] name and preserves comments and secrets.
         let res = apply_update(&path, &json!({ "config": { "server": { "name": "kuro" } } })).unwrap();
         assert_eq!(res.changed, vec!["server.name"]);
         assert!(res.restart_required);
-
         let after = std::fs::read_to_string(&path).unwrap();
-        assert!(after.contains("# Top comment stays"));
-        assert!(after.contains("port = 8417 # keep port"));
-        assert!(after.contains("name = \"kuro\""));
-        assert!(after.contains("key_file = \"~/.config/seimei/openrouter-key\""));
-        assert!(after.contains("TOKEN = \"super-secret\""));
-
-        #[cfg(unix)]
-        {
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
+        for s in ["# Top comment stays", "port = 8417 # keep port", "name = \"kuro\"", "openrouter-key", "TOKEN = \"super-secret\""] {
+            assert!(after.contains(s), "missing {s} in:\n{after}");
         }
+        #[cfg(unix)]
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let bak = path.with_extension("toml.bak");
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), initial);
         #[cfg(unix)]
         assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o600);
 
-        // Theme-only change does not require a restart.
         let theme_res = apply_update(&path, &json!({ "config": { "theme": { "preset": "nord" } } })).unwrap();
-        assert_eq!(theme_res.changed, vec!["theme.preset"]);
-        assert!(!theme_res.restart_required);
-        assert_eq!(theme_res.theme.preset.as_deref(), Some("nord"));
-
+        assert_eq!((theme_res.changed, theme_res.restart_required, theme_res.theme.preset.as_deref()), (vec!["theme.preset".into()], false, Some("nord")));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -2328,107 +1232,25 @@ max_hops = 2
 description = "Bob"
 "#;
         std::fs::write(&path, initial).unwrap();
-
-        // GET /api/config view redacts nested secret_file consistently.
         let view = load_view(&path).unwrap();
-        assert!(!view.to_string().contains("peer-bob"), "GET view leaked secret_file: {view}");
-        assert!(
-            view["meta"]["redacted"].as_array().unwrap().iter().any(|v| v == "plugins.peers.bob.secret_file"),
-            "{:?}",
-            view["meta"]["redacted"]
-        );
+        assert!(!view.to_string().contains("peer-bob"));
+        assert!(view["meta"]["redacted"].as_array().unwrap().iter().any(|v| v == "plugins.peers.bob.secret_file"));
 
-        // Structured PUT cannot overwrite existing nested secret_file.
-        let overwrite = json!({
-            "config": {
-                "plugins": {
-                    "enabled": ["peers"],
-                    "settings": {
-                        "peers": {
-                            "self_name": "alice",
-                            "bob": {
-                                "url": "https://bob.example.com",
-                                "secret_file": "/etc/passwd",
-                                "max_hops": 2,
-                                "description": "Bob"
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        assert!(apply_update(&path, &overwrite).is_err());
+        let mk = |peers: Value| json!({ "config": { "plugins": { "enabled": ["peers"], "settings": { "peers": peers } } } });
+        assert!(apply_update(&path, &mk(json!({"self_name": "alice", "bob": {"url": "https://bob.example.com", "secret_file": "/etc/passwd", "max_hops": 2}}))).is_err());
+        assert!(apply_update(&path, &mk(json!({"self_name": "alice", "carol": {"url": "https://carol.example.com", "secret_file": "/etc/shadow"}}))).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
 
-        // Structured PUT cannot inject secret_file on a new nested peer either.
-        let inject = json!({
-            "config": {
-                "plugins": {
-                    "enabled": ["peers"],
-                    "settings": {
-                        "peers": {
-                            "self_name": "alice",
-                            "bob": {
-                                "url": "https://bob.example.com",
-                                "max_hops": 2,
-                                "description": "Bob"
-                            },
-                            "carol": {
-                                "url": "https://carol.example.com",
-                                "secret_file": "/etc/shadow"
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        assert!(apply_update(&path, &inject).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
-
-        // Editing a non-secret peer field via structured PUT preserves secret_file and comments on disk.
-        let edit_hops = json!({
-            "config": {
-                "plugins": {
-                    "enabled": ["peers"],
-                    "settings": {
-                        "peers": {
-                            "self_name": "alice",
-                            "bob": {
-                                "url": "https://bob.example.com",
-                                "max_hops": 5,
-                                "description": "Bob"
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        let saved = apply_update(&path, &edit_hops).unwrap();
+        let saved = apply_update(&path, &mk(json!({"self_name": "alice", "bob": {"url": "https://bob.example.com", "max_hops": 5, "description": "Bob"}}))).unwrap();
         assert_eq!(saved.changed, vec!["plugins.peers.bob.max_hops"]);
         let after = std::fs::read_to_string(&path).unwrap();
-        assert!(after.contains("max_hops = 5"), "{after}");
-        assert!(after.contains("secret_file = \"~/.local/share/seimei/secrets/peer-bob\" # keep secret"), "{after}");
+        assert!(after.contains("max_hops = 5") && after.contains("secret_file = \"~/.local/share/seimei/secrets/peer-bob\" # keep secret"));
         assert!(!saved.view.to_string().contains("peer-bob"));
 
-        // Omitting the peer subtable in a partial structured update still preserves its secret_file.
-        let partial = json!({
-            "config": {
-                "plugins": {
-                    "enabled": ["peers"],
-                    "settings": {
-                        "peers": {
-                            "self_name": "alice-2"
-                        }
-                    }
-                }
-            }
-        });
-        let saved2 = apply_update(&path, &partial).unwrap();
+        let saved2 = apply_update(&path, &mk(json!({"self_name": "alice-2"}))).unwrap();
         assert!(saved2.changed.contains(&"plugins.peers.self_name".to_string()));
         let after2 = std::fs::read_to_string(&path).unwrap();
-        assert!(after2.contains("self_name = \"alice-2\""), "{after2}");
-        assert!(after2.contains("secret_file = \"~/.local/share/seimei/secrets/peer-bob\""), "{after2}");
-
+        assert!(after2.contains("self_name = \"alice-2\"") && after2.contains("peer-bob"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -2436,61 +1258,50 @@ description = "Bob"
     fn validate_usage_and_locks_tables() {
         let good: toml::Table = toml::from_str(
             r#"
-            [agents.helper]
-            command = "helper-acp"
-            usage = false
-            usage_command = ["/usr/local/bin/helper-usage", "--json"]
-            usage_timeout_secs = 15
-            usage_ttl_secs = 90
-
-            [usage]
-            harnesses = ["claude", "billing"]
-            timeout_secs = 20
-            ttl_secs = 120
-
-            [usage.custom.billing]
-            label = "API Budget"
-            usage_command = "/usr/local/bin/budget-usage --json"
-            timeout_secs = 10
-            ttl_secs = 60
-
-            [locks.deploy]
-            check_command = ["/usr/local/bin/check-deploy.sh"]
-            timeout_secs = 45
-            "#,
+[agents.helper]
+command = "helper-acp"
+usage = false
+usage_command = ["/usr/local/bin/helper-usage", "--json"]
+usage_timeout_secs = 15
+usage_ttl_secs = 90
+[usage]
+harnesses = ["claude", "billing"]
+timeout_secs = 20
+ttl_secs = 120
+[usage.custom.billing]
+label = "API Budget"
+usage_command = "/usr/local/bin/budget-usage --json"
+timeout_secs = 10
+ttl_secs = 60
+[locks.deploy]
+check_command = ["/usr/local/bin/check-deploy.sh"]
+timeout_secs = 45
+"#,
         )
         .unwrap();
         assert!(validate_table(&good).is_ok(), "{:?}", validate_table(&good));
 
         let bad: toml::Table = toml::from_str(
             r#"
-            [agents.helper]
-            command = "helper-acp"
-            usage = "nope"
-            usage_command = ""
-            usage_timeout_secs = 999
-
-            [usage]
-            harnesses = "not-an-array"
-            ttl_secs = 1
-
-            [usage.custom.broken]
-            label = "Missing command"
-
-            [locks.deploy]
-            check_command = []
-            timeout_secs = 0
-            "#,
+[agents.helper]
+command = "helper-acp"
+usage = "nope"
+usage_command = ""
+usage_timeout_secs = 999
+[usage]
+harnesses = "not-an-array"
+ttl_secs = 1
+[usage.custom.broken]
+label = "Missing command"
+[locks.deploy]
+check_command = []
+timeout_secs = 0
+"#,
         )
         .unwrap();
         let errs = validate_table(&bad).unwrap_err();
-        assert!(errs.iter().any(|e| e.contains("usage must be a boolean")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("usage_command")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("usage_timeout_secs")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("[usage] harnesses")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("[usage] ttl_secs")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("[usage.custom.broken]")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("[locks.deploy] check_command")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("[locks.deploy] timeout_secs")), "{errs:?}");
+        for needle in ["usage must be a boolean", "usage_command", "usage_timeout_secs", "[usage] harnesses", "[usage] ttl_secs", "[usage.custom.broken]", "[locks.deploy] check_command", "[locks.deploy] timeout_secs"] {
+            assert!(errs.iter().any(|e| e.contains(needle)), "missing {needle} in {errs:?}");
+        }
     }
 }
