@@ -1,17 +1,20 @@
-//! Shared stdio JSON-line reader and JSON-RPC 2.0 request/inflight state for ACP, Codex, and Claude Code clients.
+//! Shared stdio JSON-line reader and JSON-RPC 2.0 request/inflight state for agent clients.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::ChildStdout;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::acp::Error;
+
+pub(crate) const MAX_LINE: usize = 16 << 20;
 
 pub(crate) enum Line {
     Data,
@@ -25,8 +28,12 @@ pub(crate) enum Frame<'a> {
     TooLong(usize),
 }
 
-/// One line into `buf`, without its size growing past `max`: a longer line is consumed and reported.
-pub(crate) async fn read_line(r: &mut BufReader<ChildStdout>, buf: &mut Vec<u8>, max: usize) -> std::io::Result<Line> {
+/// One line into `buf`, without its size growing past `max`: a longer line is drained and reported.
+pub(crate) async fn read_line<R: AsyncRead + Unpin>(
+    r: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Line> {
     buf.clear();
     let mut seen = 0usize;
     loop {
@@ -82,17 +89,14 @@ pub(crate) async fn read_json_lines(stdout: ChildStdout, max_line: usize, mut on
 
 pub(crate) enum Waiter {
     Once(oneshot::Sender<Result<Value, String>>),
-    /// A Codex turn (`turn/start`).
     Turn,
-    /// An ACP `session/prompt`.
     Prompt,
 }
 
-/// JSON-RPC 2.0 transport state shared between a single-process [`crate::acp::Client`] and its reader task.
+/// JSON-RPC 2.0 transport state shared between a single-process agent client and its reader task.
 pub(crate) struct Rpc {
     out: mpsc::UnboundedSender<String>,
     pub(crate) pending: Mutex<HashMap<u64, Waiter>>,
-    /// Open requests from the agent: request key -> (JSON-RPC id, abort handle, cancel result).
     pub(crate) inflight: Mutex<HashMap<String, (Value, AbortHandle, Value)>>,
     next: AtomicU64,
 }
@@ -110,11 +114,30 @@ impl Rpc {
         self.next.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    pub(crate) fn call_raw(&self, id: u64, method: &str, params: Value) -> Result<(), Error> {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+    }
+
+    pub(crate) fn notify(&self, method: &str, params: Option<Value>) -> Result<(), Error> {
+        match params {
+            Some(p) => self.send(json!({"jsonrpc": "2.0", "method": method, "params": p})),
+            None => self.send(json!({"jsonrpc": "2.0", "method": method})),
+        }
+    }
+
+    pub(crate) fn reply(&self, id: Value, result: Value) -> Result<(), Error> {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    }
+
+    pub(crate) fn reply_err(&self, id: Value, code: i64, msg: impl Into<String>) -> Result<(), Error> {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg.into()}}))
+    }
+
     pub(crate) async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
         let n = self.id();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(n, Waiter::Once(tx));
-        if self.send(json!({"jsonrpc": "2.0", "id": n, "method": method, "params": params})).is_err() {
+        if self.call_raw(n, method, params).is_err() {
             self.pending.lock().unwrap().remove(&n);
             return Err(Error::Closed);
         }
@@ -129,11 +152,28 @@ impl Rpc {
         }
     }
 
+    /// Spawn a task to answer an agent request; holds the lock across insert so cancellation never races.
+    pub(crate) fn spawn_inflight<F>(self: &Arc<Self>, id: Value, cancel_result: Value, fut: F)
+    where
+        F: Future<Output = Value> + Send + 'static,
+    {
+        let key = id.to_string();
+        let (rpc, id2, key2) = (self.clone(), id.clone(), key.clone());
+        let mut inflight = self.inflight.lock().unwrap();
+        let task = tokio::spawn(async move {
+            let result = fut.await;
+            if rpc.inflight.lock().unwrap().remove(&key2).is_some() {
+                let _ = rpc.reply(id2, result);
+            }
+        });
+        inflight.insert(key, (id, task.abort_handle(), cancel_result));
+    }
+
     pub(crate) fn cancel_inflight(&self) {
         let open: Vec<_> = self.inflight.lock().unwrap().drain().map(|(_, v)| v).collect();
         for (id, task, answer) in open {
             task.abort();
-            let _ = self.send(json!({"jsonrpc": "2.0", "id": id, "result": answer}));
+            let _ = self.reply(id, answer);
         }
     }
 
@@ -154,17 +194,23 @@ pub(crate) fn s(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
 }
 
-pub(crate) fn error_text(e: &Value) -> String {
-    let m = e["message"].as_str().unwrap_or("unknown error");
-    match e.get("data").filter(|d| !d.is_null()) {
-        Some(d) => format!("{m} ({})", d.as_str().map_or_else(|| d.to_string(), String::from)),
-        None => m.to_string(),
+pub(crate) fn short(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
     }
+    s[..end].to_string()
 }
 
 pub(crate) fn response_result(v: &Value) -> Result<Value, String> {
     match v.get("error").filter(|e| !e.is_null()) {
-        Some(e) => Err(error_text(e)),
+        Some(e) => {
+            let m = e["message"].as_str().unwrap_or("unknown error");
+            Err(match e.get("data").filter(|d| !d.is_null()) {
+                Some(d) => format!("{m} ({})", d.as_str().map_or_else(|| d.to_string(), String::from)),
+                None => m.to_string(),
+            })
+        }
         None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
     }
 }

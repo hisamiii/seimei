@@ -3,7 +3,6 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use crate::util::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,28 +10,16 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, mpsc};
 
-use crate::util::now;
+use crate::util::{OpenOptionsExt, has_bytes, now};
 
 pub type Event = Arc<Value>;
-
-/// Events the dispatcher's own turn produces: they go where the turn goes.
 const TURN: [&str; 7] = ["assistant", "update", "tool", "tool_result", "image", "file", "artifact"];
-/// A stalled client loses its stream past this many queued events; it reconnects and replays from its last id.
 const QUEUE: usize = 1024;
-/// Recent events kept parsed in memory per log; older history is read from disk on demand.
 pub const CACHE: usize = 64;
-/// Byte cap for cached events per log so oversized tool outputs do not pin megabytes in RAM.
 const CACHE_BYTES: usize = 256 * 1024;
-/// Initial tail window when reading a cold log's last id from EOF.
-const TAIL_CHUNK: u64 = 8192;
-/// Chunk size for reverse disk reads (`before` and `for_each_line_rev`).
 const REV_CHUNK: u64 = 64 * 1024;
-/// Binary search stops once the byte window is at or below this size.
 const SEEK_WINDOW: u64 = 16 * 1024;
 
-/// The append-only event log (events.jsonl): everything the pages show, with rising ids.
-/// They start at 1, or where a cleared log took over the old one's last id, so clients that resume from that id miss nothing.
-/// Only the recent tail stays parsed in memory; older scrollback and replays read from the file.
 pub struct EventLog {
     inner: Mutex<Inner>,
     subs: Mutex<Vec<mpsc::Sender<Event>>>,
@@ -40,19 +27,15 @@ pub struct EventLog {
     clients: Arc<AtomicUsize>,
     sub_wake: Notify,
 }
-
-/// An external UI client's event stream handle; decrements the live client count when dropped.
 pub struct ClientSub {
     rx: mpsc::Receiver<Event>,
     clients: Arc<AtomicUsize>,
 }
-
 impl ClientSub {
     pub async fn recv(&mut self) -> Option<Event> {
         self.rx.recv().await
     }
 }
-
 impl Drop for ClientSub {
     fn drop(&mut self) {
         self.clients.fetch_sub(1, Ordering::AcqRel);
@@ -68,17 +51,7 @@ struct Inner {
     file: Option<File>,
     file_len: u64,
     write_buf: Vec<u8>,
-    /// The running dispatcher turn: {"lane": "c", "re": id of the user message it answers} or {"lane": "t", "turn":
-    /// id, "why": what started it}; {} between turns. The dispatcher sets it.
     turn: Map<String, Value>,
-}
-
-fn open_append(path: &Path) -> std::io::Result<File> {
-    std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)
-}
-
-fn id(ev: &Value) -> i64 {
-    ev["id"].as_i64().unwrap_or(0)
 }
 
 #[derive(serde::Deserialize)]
@@ -86,27 +59,25 @@ struct IdOnly {
     id: Option<i64>,
 }
 
+fn open_append(path: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+}
+fn id(ev: &Value) -> i64 {
+    ev["id"].as_i64().unwrap_or(0)
+}
 fn parse_id(line: &[u8]) -> Option<i64> {
     serde_json::from_slice::<IdOnly>(line).ok()?.id
 }
 
-use crate::util::has_bytes;
-
-/// Binary searches an append-only JSONL file with rising ids for `target`.
-/// Returns `(lo, hi)` line-aligned byte offsets where every line before `lo` has `id < target` and every line at or after `hi` has `id >= target`.
 fn seek_to_id(file: &mut File, len: u64, target: i64) -> std::io::Result<(u64, u64)> {
     if len <= SEEK_WINDOW * 2 {
         return Ok((0, len));
     }
-    let mut lo = 0u64;
-    let mut hi = len;
-    let mut buf = Vec::with_capacity(8192);
+    let (mut lo, mut hi, mut buf) = (0u64, len, Vec::with_capacity(8192));
     while hi - lo > SEEK_WINDOW {
         let mid = lo + (hi - lo) / 2;
         file.seek(SeekFrom::Start(mid))?;
-        let mut reader = BufReader::with_capacity(8192, &mut *file);
-        let mut pos = mid;
-        // Skip the partial line starting at `mid` unless at offset 0.
+        let (mut reader, mut pos, mut found) = (BufReader::with_capacity(8192, &mut *file), mid, None);
         if mid > 0 {
             buf.clear();
             let n = reader.read_until(b'\n', &mut buf)?;
@@ -115,75 +86,48 @@ fn seek_to_id(file: &mut File, len: u64, target: i64) -> std::io::Result<(u64, u
             }
             pos += n as u64;
         }
-        let mut found = None;
         while pos < hi {
             buf.clear();
-            let line_start = pos;
-            let n = reader.read_until(b'\n', &mut buf)?;
+            let (ls, n) = (pos, reader.read_until(b'\n', &mut buf)?);
             if n == 0 {
                 break;
             }
             pos += n as u64;
-            let trimmed = buf.trim_ascii();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(eid) = parse_id(trimmed) {
-                found = Some((line_start, pos, eid));
+            let tr = buf.trim_ascii();
+            if !tr.is_empty()
+                && let Some(eid) = parse_id(tr)
+            {
+                found = Some((ls, pos, eid));
                 break;
             }
         }
-        let Some((line_start, line_end, eid)) = found else {
-            break;
-        };
+        let Some((ls, le, eid)) = found else { break };
         if eid < target {
-            lo = line_end;
+            lo = le;
         } else {
-            hi = line_start;
+            hi = ls;
         }
     }
     Ok((lo, hi))
 }
 
-/// Walks lines backwards from byte offset `end` down to `floor` in chunks, stopping when `visit` returns false.
-/// Only visits the leading carry at `floor == 0`; at `floor > 0` it may be a cut mid-line.
+/// Walks lines backwards from `end` down to `floor`, stopping when `visit` returns false.
 pub(crate) fn visit_lines_rev(
     file: &mut File,
     floor: u64,
     mut end: u64,
     mut visit: impl FnMut(&[u8]) -> bool,
 ) -> std::io::Result<()> {
-    let mut carry: Vec<u8> = Vec::new();
-    let mut chunk: Vec<u8> = Vec::new();
+    let (mut carry, mut chunk) = (Vec::new(), Vec::new());
     while end > floor {
         let start = end.saturating_sub(REV_CHUNK).max(floor);
-        let take = (end - start) as usize;
-        chunk.resize(take, 0);
+        chunk.resize((end - start) as usize, 0);
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(&mut chunk)?;
         end = start;
-
+        chunk.extend_from_slice(&carry);
+        carry.clear();
         let mut slice = &chunk[..];
-        if !carry.is_empty() {
-            if let Some(nl) = memchr::memrchr(b'\n', slice) {
-                let mut combined = Vec::with_capacity((slice.len() - (nl + 1)) + carry.len());
-                combined.extend_from_slice(&slice[nl + 1..]);
-                combined.extend_from_slice(&carry);
-                carry.clear();
-                let trimmed = combined.trim_ascii();
-                if !trimmed.is_empty() && !visit(trimmed) {
-                    return Ok(());
-                }
-                slice = &slice[..nl];
-            } else {
-                let mut next = Vec::with_capacity(slice.len() + carry.len());
-                next.extend_from_slice(slice);
-                next.extend_from_slice(&carry);
-                carry = next;
-                continue;
-            }
-        }
-
         while let Some(nl) = memchr::memrchr(b'\n', slice) {
             let line = slice[nl + 1..].trim_ascii();
             if !line.is_empty() && !visit(line) {
@@ -191,25 +135,37 @@ pub(crate) fn visit_lines_rev(
             }
             slice = &slice[..nl];
         }
-        if !slice.is_empty() {
-            carry.extend_from_slice(slice);
-        }
+        carry.extend_from_slice(slice);
     }
     if floor == 0 {
-        let trimmed = carry.trim_ascii();
-        if !trimmed.is_empty() {
-            visit(trimmed);
+        let tr = carry.trim_ascii();
+        if !tr.is_empty() {
+            visit(tr);
         }
     }
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
-struct UserLine {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    t: Option<f64>,
-    text: Option<String>,
+fn scan_disk_from(path: &Path, seek_id: Option<i64>, mut visit: impl FnMut(&[u8]) -> bool) {
+    let Ok(mut file) = File::open(path) else { return };
+    if let Some(target) = seek_id.filter(|&t| t > 0)
+        && let Ok(len) = file.metadata().map(|m| m.len())
+        && let Ok((lo, _)) = seek_to_id(&mut file, len, target)
+        && file.seek(SeekFrom::Start(lo)).is_err()
+    {
+        return;
+    }
+    let (mut reader, mut buf) = (BufReader::with_capacity(64 * 1024, file), Vec::new());
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
+            break;
+        }
+        let tr = buf.trim_ascii();
+        if !tr.is_empty() && !visit(tr) {
+            break;
+        }
+    }
 }
 
 fn repair_file(path: &Path, bad: usize) -> std::io::Result<()> {
@@ -222,140 +178,117 @@ fn repair_file(path: &Path, bad: usize) -> std::io::Result<()> {
     );
     std::fs::copy(path, &aside)?;
     let tmp = path.with_extension("jsonl.tmp");
-    let src = File::open(path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, src);
     let mut out = std::io::BufWriter::with_capacity(
         64 * 1024,
         std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?,
     );
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
+    let mut err = None;
+    scan_disk_from(path, None, |line| {
+        if serde_json::from_slice::<serde::de::IgnoredAny>(line).is_ok()
+            && let Err(e) = out.write_all(line).and_then(|_| out.write_all(b"\n"))
+        {
+            err = Some(e);
+            return false;
         }
-        let line = buf.trim_ascii();
-        if !line.is_empty() && serde_json::from_slice::<serde::de::IgnoredAny>(line).is_ok() {
-            out.write_all(line)?;
-            out.write_all(b"\n")?;
-        }
+        true
+    });
+    if let Some(e) = err {
+        return Err(e);
     }
     out.flush()?;
     drop(out);
     std::fs::rename(&tmp, path)
 }
 
-/// Streams non-empty trimmed lines from `path` starting near `seek_id` (if positive); stops when `visit` returns false.
-fn scan_disk_from(path: &Path, seek_id: Option<i64>, mut visit: impl FnMut(&[u8]) -> bool) {
-    let Ok(mut file) = File::open(path) else { return };
-    if let Some(target) = seek_id.filter(|&t| t > 0)
-        && let Ok(len) = file.metadata().map(|m| m.len())
-        && let Ok((lo, _)) = seek_to_id(&mut file, len, target)
-        && file.seek(SeekFrom::Start(lo)).is_err()
-    {
-        return;
-    }
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
-        if n == 0 {
-            break;
-        }
-        let trimmed = buf.trim_ascii();
-        if !trimmed.is_empty() && !visit(trimmed) {
-            break;
-        }
-    }
-}
-
 impl EventLog {
-    /// Loads the log from its tail window. Corrupted lines in the scanned tail (a write cut short by a full disk) are repaired: the original goes to <name>.bad and the log is rewritten without broken lines.
     pub fn open(path: &Path) -> std::io::Result<EventLog> {
         Self::open_with(path, CACHE)
     }
-
-    /// Loads the log without keeping parsed events or an open append FD in memory; seeks from EOF for `last_id`.
     pub fn open_cold(path: &Path) -> std::io::Result<EventLog> {
         Self::open_with(path, 0)
     }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn last_id(&self) -> i64 {
+        self.inner.lock().unwrap().last_id
+    }
+    pub fn flash(&self, ev: Value) {
+        self.fanout(&Arc::new(ev));
+    }
+    pub fn close(&self) {
+        self.subs.lock().unwrap().clear();
+    }
+    pub fn turn(&self) -> Map<String, Value> {
+        self.inner.lock().unwrap().turn.clone()
+    }
+    pub fn set_turn(&self, turn: Map<String, Value>) {
+        self.inner.lock().unwrap().turn = turn;
+    }
+    pub fn to_chat(&self) {
+        self.inner.lock().unwrap().turn_to_chat();
+    }
+    pub fn has_subscribers(&self) -> bool {
+        self.clients.load(Ordering::Acquire) > 0
+    }
+    pub fn before(&self, first: Option<i64>, limit: usize) -> Vec<Event> {
+        self.before_with_last(first, limit).0
+    }
+    pub fn for_each_line(&self, mut visit: impl FnMut(&[u8])) {
+        scan_disk_from(&self.path, None, |t| {
+            visit(t);
+            true
+        });
+    }
+
+    fn fanout(&self, ev: &Event) {
+        self.subs.lock().unwrap().retain(|q| q.try_send(ev.clone()).is_ok());
+    }
 
     fn open_with(path: &Path, cache_cap: usize) -> std::io::Result<EventLog> {
-        let mut events: VecDeque<(Event, usize)> = VecDeque::new();
-        let mut cache_bytes = 0usize;
-        let mut last_id = 0;
-        let mut has_older = false;
+        let (mut events, mut cache_bytes, mut last_id, mut has_older) = (VecDeque::new(), 0usize, 0i64, false);
         match File::open(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
             Ok(mut file) => {
                 let len = file.metadata()?.len();
                 if len > 0 {
-                    let mut window = (if cache_cap > 0 { REV_CHUNK } else { TAIL_CHUNK }).min(len);
-                    let mut buf = Vec::new();
-                    let (collected, found_id, more, missing_nl, bad) = loop {
-                        let start = len.saturating_sub(window);
-                        file.seek(SeekFrom::Start(start))?;
-                        buf.clear();
-                        file.read_to_end(&mut buf)?;
-                        let missing_nl = buf.last() != Some(&b'\n');
-                        // When start > 0, bytes before the first newline may be a cut line; scan only complete lines.
-                        let trusted = if start == 0 {
-                            &buf[..]
-                        } else {
-                            match memchr::memchr(b'\n', &buf) {
-                                Some(pos) => &buf[pos + 1..],
-                                None => &[],
-                            }
-                        };
-                        let mut rev: Vec<(Event, usize)> = Vec::with_capacity(cache_cap.min(CACHE) + 1);
-                        let mut rev_bytes = 0usize;
-                        let mut bad = 0usize;
-                        let mut extra = false;
-                        let mut newest_id = None;
-                        for line in trusted.rsplit(|&b| b == b'\n') {
-                            let trimmed = line.trim_ascii();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            match serde_json::from_slice::<Value>(trimmed) {
-                                Ok(ev) => {
-                                    if cache_cap == 0 {
-                                        newest_id = Some(id(&ev));
-                                        break;
-                                    }
-                                    let sz = trimmed.len();
-                                    if rev.len() < cache_cap && (rev.is_empty() || rev_bytes + sz <= CACHE_BYTES) {
-                                        rev.push((Arc::new(ev), sz));
-                                        rev_bytes += sz;
-                                    } else {
-                                        extra = true;
-                                        if start > 0 {
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(_) => bad += 1,
+                    let mut lb = [0u8; 1];
+                    file.seek(SeekFrom::Start(len - 1))?;
+                    file.read_exact(&mut lb)?;
+                    let (mut rev, mut rev_bytes, mut bad) =
+                        (Vec::with_capacity(cache_cap.min(CACHE) + 1), 0usize, 0usize);
+                    visit_lines_rev(&mut file, 0, len, |line| match serde_json::from_slice::<Value>(line) {
+                        Ok(ev) if cache_cap == 0 => {
+                            last_id = id(&ev);
+                            has_older = true;
+                            false
+                        }
+                        Ok(ev) => {
+                            let sz = line.len();
+                            if rev.len() < cache_cap && (rev.is_empty() || rev_bytes + sz <= CACHE_BYTES) {
+                                rev.push((Arc::new(ev), sz));
+                                rev_bytes += sz;
+                                true
+                            } else {
+                                has_older = true;
+                                false
                             }
                         }
-                        if (cache_cap == 0 && newest_id.is_some()) || extra || start == 0 {
-                            let more = if cache_cap == 0 { newest_id.is_some() } else { extra || start > 0 };
-                            break (rev, newest_id, more, missing_nl, bad);
+                        Err(_) => {
+                            bad += 1;
+                            true
                         }
-                        window = window.saturating_mul(2).min(len);
-                    };
+                    })?;
                     drop(file);
-                    if let Some(id) = found_id.or_else(|| collected.first().map(|(e, _)| id(e))) {
-                        last_id = id;
+                    if let Some((e, _)) = rev.first() {
+                        last_id = id(e);
                     }
-                    has_older = more;
-                    for (ev, sz) in collected.into_iter().rev() {
+                    for (ev, sz) in rev.into_iter().rev() {
                         cache_bytes += sz;
                         events.push_back((ev, sz));
                     }
-                    if bad > 0 || missing_nl {
+                    if bad > 0 || lb[0] != b'\n' {
                         repair_file(path, bad)?;
                     }
                 }
@@ -368,19 +301,18 @@ impl EventLog {
         } else {
             (None, 0, Vec::new())
         };
-        let inner = Mutex::new(Inner {
-            events,
-            cache_cap,
-            cache_bytes,
-            last_id,
-            has_older,
-            file,
-            file_len,
-            write_buf,
-            turn: Map::new(),
-        });
         Ok(EventLog {
-            inner,
+            inner: Mutex::new(Inner {
+                events,
+                cache_cap,
+                cache_bytes,
+                last_id,
+                has_older,
+                file,
+                file_len,
+                write_buf,
+                turn: Map::new(),
+            }),
             subs: Mutex::new(vec![]),
             path: path.into(),
             clients: Arc::new(AtomicUsize::new(0)),
@@ -388,16 +320,10 @@ impl EventLog {
         })
     }
 
-    /// Adjust the in-memory cache cap, evicting older entries when lowered.
     pub fn set_cache(&self, cap: usize) {
         let mut g = self.inner.lock().unwrap();
         g.cache_cap = cap;
-        while g.events.len() > cap {
-            if let Some((_, sz)) = g.events.pop_front() {
-                g.cache_bytes = g.cache_bytes.saturating_sub(sz);
-            }
-            g.has_older = true;
-        }
+        g.evict(cap, 0);
         g.events.shrink_to_fit();
         if cap == 0 {
             g.cache_bytes = 0;
@@ -406,22 +332,7 @@ impl EventLog {
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn last_id(&self) -> i64 {
-        self.inner.lock().unwrap().last_id
-    }
-
-    fn fanout(&self, ev: &Event) {
-        // A full queue drops that client's stream: it ends after what is queued and replays from its last id.
-        let mut subs = self.subs.lock().unwrap();
-        subs.retain(|q| q.try_send(ev.clone()).is_ok());
-    }
-
-    /// Persist an event and send it to every client. A failed append publishes nothing, caches nothing and advances no id.
-    /// The next event reuses the id, which no client has seen, so nothing is skipped.
+    /// Persist an event and fan it out. A failed append publishes nothing, caches nothing and advances no id.
     pub fn add(&self, ev: Value) -> Result<Event, String> {
         let mut g = self.inner.lock().unwrap();
         let Value::Object(mut ev) = ev else { panic!("an event is an object") };
@@ -437,39 +348,30 @@ impl EventLog {
         }
         let ev_bytes = {
             let Inner { file, file_len, write_buf, .. } = &mut *g;
-            // The lazy open above leaves a handle or has returned an error already.
             let file = file.as_mut().ok_or_else(|| format!("{}: no open log file", self.path.display()))?;
             write_buf.clear();
             let _ = serde_json::to_writer(&mut *write_buf, &*ev);
             let ev_bytes = write_buf.len();
             write_buf.push(b'\n');
             let prev = *file_len;
-            if let Err(e) = file.write_all(write_buf) {
-                // No half line: the next event must start on a line of its own.
+            let res = file.write_all(write_buf);
+            if res.is_err() {
                 let _ = file.set_len(prev);
-                if write_buf.capacity() > 64 * 1024 {
-                    write_buf.shrink_to(4096);
-                }
-                return Err(format!("{}: {e}", self.path.display()));
+            } else {
+                *file_len = prev + write_buf.len() as u64;
             }
-            *file_len = prev + write_buf.len() as u64;
             if write_buf.capacity() > 64 * 1024 {
                 write_buf.shrink_to(4096);
             }
+            res.map_err(|e| format!("{}: {e}", self.path.display()))?;
             ev_bytes
         };
         g.last_id = next;
         if g.cache_cap == 0 {
             g.has_older = true;
         } else {
-            while g.events.len() >= g.cache_cap
-                || (!g.events.is_empty() && g.cache_bytes + ev_bytes > CACHE_BYTES)
-            {
-                if let Some((_, sz)) = g.events.pop_front() {
-                    g.cache_bytes = g.cache_bytes.saturating_sub(sz);
-                }
-                g.has_older = true;
-            }
+            let cap = g.cache_cap - 1;
+            g.evict(cap, ev_bytes);
             g.cache_bytes += ev_bytes;
             g.events.push_back((ev.clone(), ev_bytes));
         }
@@ -478,19 +380,12 @@ impl EventLog {
         Ok(ev)
     }
 
-    /// Send a transient event (text deltas, state) that is never stored or replayed.
-    pub fn flash(&self, ev: Value) {
-        self.fanout(&Arc::new(ev));
-    }
-
-    /// Live events from now on, stored and flashed, for internal listeners. A subscriber that falls QUEUE events behind is dropped.
     pub fn subscribe(&self) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel(QUEUE);
         self.subs.lock().unwrap().push(tx);
         rx
     }
 
-    /// Live events for an external UI stream; tracked separately so internal listeners do not defeat idle gating.
     pub fn subscribe_client(&self) -> ClientSub {
         let rx = self.subscribe();
         self.clients.fetch_add(1, Ordering::AcqRel);
@@ -498,42 +393,16 @@ impl EventLog {
         ClientSub { rx, clients: self.clients.clone() }
     }
 
-    /// True while at least one external UI client stream is attached.
-    pub fn has_subscribers(&self) -> bool {
-        self.clients.load(Ordering::Acquire) > 0
-    }
-
-    /// Waits until an external UI client stream attaches.
     pub async fn wait_subscriber(&self) {
         loop {
-            let notified = self.sub_wake.notified();
+            let n = self.sub_wake.notified();
             if self.has_subscribers() {
                 return;
             }
-            notified.await;
+            n.await;
         }
     }
 
-    /// End every open stream, so clients notice a shutdown at once.
-    pub fn close(&self) {
-        self.subs.lock().unwrap().clear();
-    }
-
-    /// The running dispatcher turn, stamped on the events it produces (see Inner::turn).
-    pub fn turn(&self) -> Map<String, Value> {
-        self.inner.lock().unwrap().turn.clone()
-    }
-
-    pub fn set_turn(&self, turn: Map<String, Value>) {
-        self.inner.lock().unwrap().turn = turn;
-    }
-
-    /// An event turn has something for the user: the rest of it shows in the chat, saying what started it.
-    pub fn to_chat(&self) {
-        self.inner.lock().unwrap().turn_to_chat();
-    }
-
-    /// Tool calls a restart cut off never get a result; give them one, so they stop looking busy.
     pub fn close_open_tools(&self, why: &str) -> usize {
         #[derive(serde::Deserialize)]
         struct ToolLine {
@@ -541,93 +410,40 @@ impl EventLog {
             kind: Option<String>,
             tool_id: Option<Value>,
         }
-        let mut done = std::collections::HashSet::new();
-        let mut open = vec![];
-        let mut seen = 0usize;
+        let (mut done, mut open, mut seen) = (std::collections::HashSet::new(), vec![], 0usize);
         self.for_each_line_rev(|line| {
             seen += 1;
             if seen > 2000 {
                 return false;
             }
-            if !has_bytes(line, b"\"tool") {
-                return true;
-            }
-            let Ok(tl) = serde_json::from_slice::<ToolLine>(line) else { return true };
-            let tid = tl.tool_id.unwrap_or(Value::Null);
-            match tl.kind.as_deref() {
-                Some("tool_result") => {
-                    done.insert(tid.to_string());
-                }
-                Some("tool") if !done.contains(&tid.to_string()) => open.push(tid),
-                _ => {}
-            }
-            true
-        });
-        let mut closed = 0usize;
-        for tid in open.iter().rev() {
-            // Only a persisted result closes a tool: a failed append leaves it open for the next restart.
-            if self.add(json!({"type": "tool_result", "tool_id": tid, "error": true, "text": why})).is_ok() {
-                closed += 1;
-            }
-        }
-        closed
-    }
-
-    /// The event with this id.
-    pub fn get(&self, want: i64) -> Option<Event> {
-        let g = self.inner.lock().unwrap();
-        if want <= 0 || want > g.last_id {
-            return None;
-        }
-        if !g.has_older || g.events.front().is_some_and(|(e, _)| id(e) <= want) {
-            let i = g.events.partition_point(|(e, _)| id(e) < want);
-            return g.events.get(i).filter(|(e, _)| id(e) == want).map(|(e, _)| e.clone());
-        }
-        drop(g);
-        let mut found = None;
-        scan_disk_from(&self.path, Some(want), |trimmed| {
-            let Some(eid) = parse_id(trimmed) else { return true };
-            if eid == want {
-                found = serde_json::from_slice::<Value>(trimmed).ok().map(Arc::new);
-                return false;
-            }
-            eid < want
-        });
-        found
-    }
-
-    /// Ids rise but may have gaps (a line lost to a full disk), so this searches rather than counts.
-    pub fn after(&self, last: i64) -> Vec<Event> {
-        let g = self.inner.lock().unwrap();
-        if last >= g.last_id {
-            return vec![];
-        }
-        if !g.has_older || g.events.front().is_some_and(|(e, _)| id(e) <= last) {
-            let start = g.events.partition_point(|(e, _)| id(e) <= last);
-            return g.events.range(start..).map(|(e, _)| e.clone()).collect();
-        }
-        drop(g);
-        let mut out = vec![];
-        scan_disk_from(&self.path, (last > 0).then(|| last.saturating_add(1)), |trimmed| {
-            if let Ok(ev) = serde_json::from_slice::<Value>(trimmed)
-                && id(&ev) > last
+            if has_bytes(line, b"\"tool")
+                && let Ok(tl) = serde_json::from_slice::<ToolLine>(line)
             {
-                out.push(Arc::new(ev));
+                let tid = tl.tool_id.unwrap_or(Value::Null);
+                match tl.kind.as_deref() {
+                    Some("tool_result") => {
+                        done.insert(tid.to_string());
+                    }
+                    Some("tool") if !done.contains(&tid.to_string()) => open.push(tid),
+                    _ => {}
+                }
             }
             true
         });
-        out
+        open.iter()
+            .rev()
+            .filter(|tid| self.add(json!({"type": "tool_result", "tool_id": tid, "error": true, "text": why})).is_ok())
+            .count()
     }
 
-    /// Streams events with id > `after` (and <= `upto` when given); `needle` prefilters raw disk lines before JSON parsing.
-    pub fn for_each_matching(&self, after: i64, upto: Option<i64>, needle: Option<&[u8]>, mut visit: impl FnMut(Value)) {
+    fn visit_after(&self, after: i64, upto: Option<i64>, needle: Option<&[u8]>, mut visit: impl FnMut(Event) -> bool) {
         let g = self.inner.lock().unwrap();
-        if after >= g.last_id {
+        if after >= g.last_id || upto.is_some_and(|u| u <= after) {
             return;
         }
         if !g.has_older || g.events.front().is_some_and(|(e, _)| id(e) <= after) {
             let start = g.events.partition_point(|(e, _)| id(e) <= after);
-            let cached: Vec<Event> = g
+            let cached: Vec<_> = g
                 .events
                 .range(start..)
                 .take_while(|(e, _)| upto.is_none_or(|u| id(e) <= u))
@@ -635,16 +451,28 @@ impl EventLog {
                 .collect();
             drop(g);
             for ev in cached {
-                visit((*ev).clone());
+                if !visit(ev) {
+                    break;
+                }
             }
             return;
         }
         drop(g);
-        scan_disk_from(&self.path, (after > 0).then(|| after.saturating_add(1)), |trimmed| {
-            if needle.is_some_and(|n| !has_bytes(trimmed, n)) {
+        scan_disk_from(&self.path, (after > 0).then(|| after.saturating_add(1)), |tr| {
+            if needle.is_some_and(|n| !has_bytes(tr, n)) {
                 return true;
             }
-            let Ok(ev) = serde_json::from_slice::<Value>(trimmed) else { return true };
+            if let Some(u) = upto
+                && let Some(eid) = parse_id(tr)
+            {
+                if eid <= after {
+                    return true;
+                }
+                if eid > u {
+                    return false;
+                }
+            }
+            let Ok(ev) = serde_json::from_slice::<Value>(tr) else { return true };
             let eid = id(&ev);
             if eid <= after {
                 return true;
@@ -652,74 +480,67 @@ impl EventLog {
             if upto.is_some_and(|u| eid > u) {
                 return false;
             }
-            visit(ev);
-            true
+            visit(Arc::new(ev))
         });
     }
 
-    /// Streams raw JSONL lines from disk from oldest to newest without parsing them into `Value`.
-    pub fn for_each_line(&self, mut visit: impl FnMut(&[u8])) {
-        scan_disk_from(&self.path, None, |trimmed| {
-            visit(trimmed);
+    pub fn get(&self, want: i64) -> Option<Event> {
+        if want <= 0 {
+            return None;
+        }
+        let mut found = None;
+        self.visit_after(want - 1, Some(want), None, |ev| {
+            found = Some(ev);
+            false
+        });
+        found
+    }
+    pub fn after(&self, last: i64) -> Vec<Event> {
+        let mut out = vec![];
+        self.visit_after(last, None, None, |e| {
+            out.push(e);
+            true
+        });
+        out
+    }
+    pub fn for_each_matching(
+        &self,
+        after: i64,
+        upto: Option<i64>,
+        needle: Option<&[u8]>,
+        mut visit: impl FnMut(Value),
+    ) {
+        self.visit_after(after, upto, needle, |ev| {
+            visit((*ev).clone());
             true
         });
     }
-
-    /// Streams raw JSONL lines from disk from newest to oldest, stopping when `visit` returns false.
     pub fn for_each_line_rev(&self, visit: impl FnMut(&[u8]) -> bool) {
-        let Ok(mut file) = File::open(&self.path) else { return };
-        let Ok(len) = file.metadata().map(|m| m.len()) else { return };
-        if len == 0 {
-            return;
+        if let Ok(mut f) = File::open(&self.path)
+            && let Ok(len) = f.metadata().map(|m| m.len())
+            && len > 0
+        {
+            let _ = visit_lines_rev(&mut f, 0, len, visit);
         }
-        let _ = visit_lines_rev(&mut file, 0, len, visit);
     }
-
-    /// Streams only `type == "user"` events (`t` and `text`) without materializing the rest of a worker log.
     pub fn scan_user_events(&self) -> Vec<Value> {
-        let g = self.inner.lock().unwrap();
-        if !g.has_older {
-            return g
-                .events
-                .iter()
-                .filter(|(e, _)| e["type"] == "user")
-                .map(|(e, _)| json!({"type": "user", "t": e["t"], "text": e["text"]}))
-                .collect();
-        }
-        drop(g);
         let mut out = Vec::new();
-        self.for_each_line(|trimmed| {
-            if !has_bytes(trimmed, b"\"type\":\"user\"") && !has_bytes(trimmed, b"\"type\": \"user\"") {
-                return;
-            }
-            if let Ok(u) = serde_json::from_slice::<UserLine>(trimmed)
-                && u.kind.as_deref() == Some("user")
-            {
-                out.push(json!({"type": "user", "t": u.t.unwrap_or(0.0), "text": u.text.unwrap_or_default()}));
-            }
+        self.visit_after(0, None, Some(b"\"user\""), |e| {
+            if e["type"] == "user" { out.push(json!({"type": "user", "t": e["t"].as_f64().unwrap_or(0.0), "text": e["text"].as_str().unwrap_or("")})); }
+            true
         });
         out
     }
 
-    /// Up to `limit` stored events before id `first` (the newest when None), oldest first: the page's scrollback.
-    pub fn before(&self, first: Option<i64>, limit: usize) -> Vec<Event> {
-        self.before_with_last(first, limit).0
-    }
-
-    /// Like `before`, returning the log's `last_id` captured atomically with the snapshot so callers never miss events.
     pub fn before_with_last(&self, first: Option<i64>, limit: usize) -> (Vec<Event>, i64) {
         let g = self.inner.lock().unwrap();
         let snap_last = g.last_id;
         if limit == 0 {
             return (vec![], snap_last);
         }
-        let end = match first {
-            None => g.events.len(),
-            Some(f) => g.events.partition_point(|(e, _)| id(e) < f),
-        };
+        let end = first.map_or(g.events.len(), |f| g.events.partition_point(|(e, _)| id(e) < f));
         if !g.has_older || end >= limit {
-            let out = g.events.range(end.saturating_sub(limit)..end).map(|(e, _)| e.clone()).collect();
-            return (out, snap_last);
+            return (g.events.range(end.saturating_sub(limit)..end).map(|(e, _)| e.clone()).collect(), snap_last);
         }
         drop(g);
         let Ok(mut file) = File::open(&self.path) else { return (vec![], snap_last) };
@@ -728,11 +549,10 @@ impl EventLog {
             return (vec![], snap_last);
         }
         let upper = first.map_or(snap_last.saturating_add(1), |f| f.min(snap_last.saturating_add(1)));
-        // Full-log reads (`usize::MAX`) scan forward once instead of reversing the whole file.
         if limit >= 100_000 {
             let mut out = Vec::new();
-            scan_disk_from(&self.path, None, |trimmed| {
-                let Ok(ev) = serde_json::from_slice::<Value>(trimmed) else { return true };
+            scan_disk_from(&self.path, None, |tr| {
+                let Ok(ev) = serde_json::from_slice::<Value>(tr) else { return true };
                 if id(&ev) >= upper {
                     return false;
                 }
@@ -744,20 +564,14 @@ impl EventLog {
             }
             return (out, snap_last);
         }
-        let stop_at = match first {
-            None => len,
-            Some(f) => seek_to_id(&mut file, len, f).map_or(len, |(_, hi)| hi),
-        };
+        let stop_at = first.map_or(len, |f| seek_to_id(&mut file, len, f).map_or(len, |(_, hi)| hi));
         let mut rev = Vec::with_capacity(limit.min(4096));
         let _ = visit_lines_rev(&mut file, 0, stop_at, |line| {
-            if let Ok(ev) = serde_json::from_slice::<Value>(line) {
-                if id(&ev) >= upper {
-                    return true;
-                }
+            if let Ok(ev) = serde_json::from_slice::<Value>(line)
+                && id(&ev) < upper
+            {
                 rev.push(Arc::new(ev));
-                if rev.len() >= limit {
-                    return false;
-                }
+                return rev.len() < limit;
             }
             true
         });
@@ -765,67 +579,67 @@ impl EventLog {
         (rev, snap_last)
     }
 
-    /// Up to `limit` events with `id > last`, plus `reset = true` when events were skipped or `last` is ahead of head.
     pub fn after_bounded(&self, last: i64, limit: usize) -> (Vec<Event>, bool, i64) {
         let g = self.inner.lock().unwrap();
         let head = g.last_id;
-        if last > head {
+        if last > head || last <= 0 {
             drop(g);
             let (evs, snap_last) = self.before_with_last(None, limit);
-            return (evs, true, snap_last);
+            return (evs, last > head, snap_last);
         }
         if last == head {
             return (vec![], false, head);
         }
-        if last <= 0 {
-            drop(g);
-            let (evs, snap_last) = self.before_with_last(None, limit);
-            return (evs, false, snap_last);
-        }
         if !g.has_older || g.events.front().is_some_and(|(e, _)| id(e) <= last) {
             let start = g.events.partition_point(|(e, _)| id(e) <= last);
-            let avail = g.events.len().saturating_sub(start);
-            if avail > limit {
-                let from = g.events.len() - limit;
-                let out = g.events.range(from..).map(|(e, _)| e.clone()).collect();
-                return (out, true, head);
-            }
-            let out = g.events.range(start..).map(|(e, _)| e.clone()).collect();
-            return (out, false, head);
+            let reset = g.events.len().saturating_sub(start) > limit;
+            return (
+                g.events.range(if reset { g.events.len() - limit } else { start }..).map(|(e, _)| e.clone()).collect(),
+                reset,
+                head,
+            );
         }
         drop(g);
         let (mut tail, snap_last) = self.before_with_last(None, limit.saturating_add(1));
         tail.retain(|e| id(e) > last);
-        if tail.len() > limit {
+        let reset = tail.len() > limit;
+        if reset {
             tail.drain(..tail.len() - limit);
-            return (tail, true, snap_last);
         }
-        (tail, false, snap_last)
+        (tail, reset, snap_last)
     }
 }
 
 impl Inner {
+    fn evict(&mut self, max_len: usize, extra_bytes: usize) {
+        while self.events.len() > max_len
+            || (!self.events.is_empty() && extra_bytes > 0 && self.cache_bytes + extra_bytes > CACHE_BYTES)
+        {
+            if let Some((_, sz)) = self.events.pop_front() {
+                self.cache_bytes = self.cache_bytes.saturating_sub(sz);
+            }
+            self.has_older = true;
+        }
+    }
     fn turn_to_chat(&mut self) {
         if self.turn.get("lane").and_then(Value::as_str) == Some("t") {
-            let why = self.turn.get("why").cloned().unwrap_or(json!(""));
-            let from = self.turn.get("turn").cloned().unwrap_or(Value::Null);
+            let (why, from) = (
+                self.turn.get("why").cloned().unwrap_or(json!("")),
+                self.turn.get("turn").cloned().unwrap_or(Value::Null),
+            );
             self.turn = Map::from_iter([("lane".into(), json!("c")), ("from".into(), from), ("why".into(), why)]);
         }
     }
-
-    /// Where an event shows: lane "t" is the trajectory (what happened on its own: shikigami reports, restarts, notes, and dispatcher turns an event started); the rest is the chat.
-    /// Old events have no lane: chat.
     fn apply_lane(&mut self, ev: &mut Map<String, Value>) {
         if ev.contains_key("lane") {
             return;
         }
-        let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        let (kind, what) =
+            (ev.get("type").and_then(Value::as_str).unwrap_or(""), ev.get("event").and_then(Value::as_str));
         if matches!(kind, "image" | "file" | "artifact") {
             self.turn_to_chat();
         }
-        let what = ev.get("event").and_then(Value::as_str);
         if TURN.contains(&kind) || (kind == "worker" && what == Some("summoned")) {
-            // The answered message only matters on the reply text.
             let keep_re = kind == "assistant" && !ev.contains_key("re");
             for (k, v) in &self.turn {
                 if k != "re" || keep_re {
@@ -834,10 +648,10 @@ impl Inner {
             }
             return;
         }
-        let trajectory = (kind == "worker" && !matches!(what, Some("asking" | "replied" | "settled")))
+        let traj = (kind == "worker" && !matches!(what, Some("asking" | "replied" | "settled")))
             || matches!(kind, "system" | "peer_message")
             || (kind == "rate_limit" && ev.get("status").and_then(Value::as_str) != Some("rejected"));
-        if trajectory {
+        if traj {
             ev.insert("lane".into(), json!("t"));
         }
     }
@@ -858,7 +672,9 @@ mod tests {
             Self { l: EventLog::open(&p).unwrap(), p }
         }
         fn seed(&self, n: i64) {
-            for i in 1..=n { let _ = self.l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap(); }
+            for i in 1..=n {
+                let _ = self.l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
+            }
         }
     }
     impl Drop for TempLog {
@@ -902,7 +718,11 @@ mod tests {
         assert_eq!(l.add(json!({"type": "worker", "event": "done"})).unwrap()["lane"], "t");
         assert!(l.add(json!({"type": "worker", "event": "asking"})).unwrap().get("lane").is_none());
         assert_eq!(l.add(json!({"type": "rate_limit", "status": "allowed"})).unwrap()["lane"], "t");
-        l.set_turn(Map::from_iter([("lane".into(), json!("t")), ("turn".into(), json!(9)), ("why".into(), json!("w"))]));
+        l.set_turn(Map::from_iter([
+            ("lane".into(), json!("t")),
+            ("turn".into(), json!(9)),
+            ("why".into(), json!("w")),
+        ]));
         assert_eq!(l.add(json!({"type": "image", "file": "a.png"})).unwrap()["from"], 9);
         assert_eq!((l.after(5).len(), l.before(Some(3), 10).len(), l.close_open_tools("cut")), (2, 2, 1));
         let again = EventLog::open(&tl.p).unwrap();
@@ -916,7 +736,10 @@ mod tests {
         let l = EventLog::open(&tl.p).unwrap();
         assert_eq!(l.add(json!({"type": "user", "text": "hi"})).unwrap()["id"], 14283);
         let _ = l.add(json!({"type": "assistant", "text": "yo"})).unwrap();
-        assert_eq!((l.after(14282).len(), &l.after(14283)[0]["text"], l.after(0).len(), l.after(14284).is_empty()), (2, &json!("yo"), 3, true));
+        assert_eq!(
+            (l.after(14282).len(), &l.after(14283)[0]["text"], l.after(0).len(), l.after(14284).is_empty()),
+            (2, &json!("yo"), 3, true)
+        );
         assert!(l.get(14283).unwrap()["text"] == "hi" && l.get(14281).is_none() && l.get(1).is_none());
         assert_eq!((l.before(Some(14284), 10).len(), l.before(None, 10).len()), (2, 3));
     }
@@ -940,9 +763,15 @@ mod tests {
         assert!(rx.recv().await.is_none());
     }
 
-    fn cached_len(l: &EventLog) -> usize { l.inner.lock().unwrap().events.len() }
-    fn has_older(l: &EventLog) -> bool { l.inner.lock().unwrap().has_older }
-    fn has_fd(l: &EventLog) -> bool { l.inner.lock().unwrap().file.is_some() }
+    fn cached_len(l: &EventLog) -> usize {
+        l.inner.lock().unwrap().events.len()
+    }
+    fn has_older(l: &EventLog) -> bool {
+        l.inner.lock().unwrap().has_older
+    }
+    fn has_fd(l: &EventLog) -> bool {
+        l.inner.lock().unwrap().file.is_some()
+    }
 
     #[test]
     fn cache_eviction_falls_back_to_disk() {
@@ -955,7 +784,10 @@ mod tests {
         assert_eq!((l.after(0).len(), l.after(n - 5).len(), l.before(None, 80).len()), (n as usize, 5, 80));
         assert_eq!(l.before(Some(10), 5).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![5, 6, 7, 8, 9]);
         let reopened = EventLog::open(&tl.p).unwrap();
-        assert_eq!((cached_len(&reopened), reopened.last_id(), &reopened.get(1).unwrap()["text"]), (CACHE, n, &json!("m1")));
+        assert_eq!(
+            (cached_len(&reopened), reopened.last_id(), &reopened.get(1).unwrap()["text"]),
+            (CACHE, n, &json!("m1"))
+        );
     }
 
     #[test]
@@ -963,11 +795,26 @@ mod tests {
         let tl = TempLog::new("cold");
         tl.seed(5);
         tl.l.set_cache(0);
-        assert_eq!((cached_len(&tl.l), tl.l.last_id(), &tl.l.get(3).unwrap()["text"], tl.l.after(2).len()), (0, 5, &json!("m3"), 3));
+        assert_eq!(
+            (cached_len(&tl.l), tl.l.last_id(), &tl.l.get(3).unwrap()["text"], tl.l.after(2).len()),
+            (0, 5, &json!("m3"), 3)
+        );
         assert_eq!(tl.l.before(Some(4), 2).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![2, 3]);
-        assert_eq!((&tl.l.add(json!({"type": "user", "text": "m6"})).unwrap()["id"], cached_len(&tl.l)), (&json!(6), 0));
+        assert_eq!(
+            (&tl.l.add(json!({"type": "user", "text": "m6"})).unwrap()["id"], cached_len(&tl.l)),
+            (&json!(6), 0)
+        );
         let cold = EventLog::open_cold(&tl.p).unwrap();
-        assert_eq!((cached_len(&cold), cold.last_id(), &cold.get(1).unwrap()["text"], &cold.get(6).unwrap()["text"], cold.after(4).len()), (0, 6, &json!("m1"), &json!("m6"), 2));
+        assert_eq!(
+            (
+                cached_len(&cold),
+                cold.last_id(),
+                &cold.get(1).unwrap()["text"],
+                &cold.get(6).unwrap()["text"],
+                cold.after(4).len()
+            ),
+            (0, 6, &json!("m1"), &json!("m6"), 2)
+        );
         assert_eq!(cold.before(None, 3).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![4, 5, 6]);
     }
 
@@ -979,13 +826,21 @@ mod tests {
             json!({"type": "tool_result", "text": "contains \"type\":\"user\" in output"}),
             json!({"type": "worker", "worker": "w1", "event": "done", "text": "big report"}),
             json!({"type": "user", "text": "second"}),
-        ] { let _ = tl.l.add(ev).unwrap(); }
-        let texts = |l: &EventLog| l.scan_user_events().iter().map(|e| e["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        ] {
+            let _ = tl.l.add(ev).unwrap();
+        }
+        let texts = |l: &EventLog| {
+            l.scan_user_events().iter().map(|e| e["text"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
         assert_eq!(texts(&tl.l), vec!["first", "second"]);
         let cold = EventLog::open_cold(&tl.p).unwrap();
         assert_eq!(texts(&cold), vec!["first", "second"]);
         let mut workers = vec![];
-        cold.for_each_matching(0, Some(3), Some(b"\"worker\""), |e| { if e["type"] == "worker" { workers.push(id(&e)); } });
+        cold.for_each_matching(0, Some(3), Some(b"\"worker\""), |e| {
+            if e["type"] == "worker" {
+                workers.push(id(&e));
+            }
+        });
         assert_eq!(workers, vec![3]);
     }
 
@@ -1008,7 +863,8 @@ mod tests {
 
         let long = base.join("long.jsonl");
         let big = "x".repeat(20_000);
-        let mut raw: String = (1..=20).map(|i| format!("{{\"id\":{i},\"type\":\"user\",\"text\":\"m{i}\"}}\n")).collect();
+        let mut raw: String =
+            (1..=20).map(|i| format!("{{\"id\":{i},\"type\":\"user\",\"text\":\"m{i}\"}}\n")).collect();
         raw.push_str(&format!("{{\"id\":21,\"type\":\"assistant\",\"text\":\"{big}\"}}\n\n   \n\n"));
         std::fs::write(&long, raw).unwrap();
         let l = EventLog::open_cold(&long).unwrap();
@@ -1022,7 +878,11 @@ mod tests {
         assert!(cached_len(&l) == 1 && l.get(23).unwrap()["text"] == "warm");
 
         let broken = base.join("broken.jsonl");
-        std::fs::write(&broken, "{\"id\":1,\"type\":\"user\",\"text\":\"ok\"}\n{\"id\":2,\"type\":\"user\",\"text\":\"cut").unwrap();
+        std::fs::write(
+            &broken,
+            "{\"id\":1,\"type\":\"user\",\"text\":\"ok\"}\n{\"id\":2,\"type\":\"user\",\"text\":\"cut",
+        )
+        .unwrap();
         let l = EventLog::open_cold(&broken).unwrap();
         assert!(l.last_id() == 1 && has_older(&l) && !has_fd(&l) && base.join("broken.jsonl.bad").exists());
         assert_eq!(l.add(json!({"type": "user", "text": "next"})).unwrap()["id"], 2);
@@ -1046,7 +906,10 @@ mod tests {
         let l = Arc::new(EventLog::open(&tl.p).unwrap());
         let _internal = l.subscribe();
         assert!(!l.has_subscribers());
-        let waiter = tokio::spawn({ let l = l.clone(); async move { l.wait_subscriber().await } });
+        let waiter = tokio::spawn({
+            let l = l.clone();
+            async move { l.wait_subscriber().await }
+        });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
         let mut client = l.subscribe_client();
@@ -1068,12 +931,22 @@ mod tests {
         let tl = TempLog::new("order");
         let l = Arc::new(EventLog::open(&tl.p).unwrap());
         let mut rx = l.subscribe();
-        let handles: Vec<_> = (0..4).map(|t| {
-            let l = l.clone();
-            std::thread::spawn(move || { for i in 0..50 { let _ = l.add(json!({"type": "user", "text": format!("{t}-{i}")})).unwrap(); } })
-        }).collect();
-        for h in handles { h.join().unwrap(); }
-        for want in 1..=200 { assert_eq!(id(&rx.recv().await.unwrap()), want); }
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let l = l.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let _ = l.add(json!({"type": "user", "text": format!("{t}-{i}")})).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        for want in 1..=200 {
+            assert_eq!(id(&rx.recv().await.unwrap()), want);
+        }
     }
 
     #[test]
@@ -1086,7 +959,11 @@ mod tests {
         assert_eq!((last, ids(&snap)), (15, vec![11, 12, 13, 14, 15]));
         let (empty, head) = l.before_with_last(None, 0);
         assert!(empty.is_empty() && head == 15);
-        for (after, limit, want_reset, want_ids) in [(10, 5, false, vec![11, 12, 13, 14, 15]), (5, 4, true, vec![12, 13, 14, 15]), (99, 3, true, vec![13, 14, 15])] {
+        for (after, limit, want_reset, want_ids) in [
+            (10, 5, false, vec![11, 12, 13, 14, 15]),
+            (5, 4, true, vec![12, 13, 14, 15]),
+            (99, 3, true, vec![13, 14, 15]),
+        ] {
             let (evs, reset, h) = l.after_bounded(after, limit);
             assert_eq!((reset, h, ids(&evs)), (want_reset, 15, want_ids));
         }

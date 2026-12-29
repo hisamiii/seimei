@@ -1,24 +1,18 @@
-//! A client for `codex app-server` (Codex's JSON-RPC over stdio), driven through the same [`Client`], [`Event`]s and [`Handler`] as an ACP agent.
-//! The thread's id is the session id; `thread/resume` replays nothing. Its methods are checked against `codex app-server generate-json-schema` of Codex 0.163.0, the tested version.
-//! Command and file change approvals (approval policy untrusted) go to the handler as permission requests with an accept and a decline option, and questions (requestUserInput) go there too.
-//! The MCP servers seimei grants go into the thread's config as approved: seimei granted them already. Compaction items, token use and rate limits come out as updates.
+//! A client for `codex app-server` driven through the same [`Client`], [`Event`]s and [`Handler`] as ACP.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
 use tokio::process::ChildStdout;
 use tokio::sync::mpsc;
 
 use crate::acp::{
-    Client, Error, Event, Handler, Options, Outcome, PermissionOption, PermissionRequest, PlanEntry, Question,
-    ToolCall, Update,
+    Client, Error, Event, Handler, McpServer, Options, Outcome, PermissionOption, PermissionRequest, PlanEntry,
+    Question, ToolCall, Update,
 };
-use crate::rpc::{Frame, Rpc, Waiter, read_json_lines, response_result, s};
+use crate::rpc::{Frame, MAX_LINE, Rpc, Waiter, read_json_lines, response_result, s, short};
 
-const MAX_LINE: usize = 16 << 20;
-
-/// The turn that runs: its id once known, and a cancel that came before it was.
 #[derive(Default)]
 struct TurnState {
     running: bool,
@@ -26,34 +20,34 @@ struct TurnState {
     cancel: bool,
 }
 
-/// The turns of a Codex thread, which the client and its reader share.
 #[derive(Default)]
 pub(crate) struct Turn {
     state: Mutex<TurnState>,
-    thread: Mutex<String>,
+    thread: OnceLock<String>,
 }
 
 impl Turn {
-    /// turn/start: its answer names the turn, or fails it. One turn at a time: a caller queues while one runs.
     pub(crate) fn start(&self, rpc: &Rpc, thread: &str, text: &str) -> Result<(), Error> {
         {
             let mut t = self.state.lock().unwrap();
             if t.running {
                 return Err(Error::Refused("a turn is running already".into()));
             }
-            *t = TurnState { running: true, ..TurnState::default() };
+            *t = TurnState { running: true, ..Default::default() };
         }
         let n = rpc.id();
         rpc.pending.lock().unwrap().insert(n, Waiter::Turn);
-        let input = json!([{"type": "text", "text": text, "text_elements": []}]);
-        let params = json!({"threadId": thread, "input": input});
-        rpc.send(json!({"jsonrpc": "2.0", "id": n, "method": "turn/start", "params": params})).inspect_err(|_| {
+        rpc.call_raw(
+            n,
+            "turn/start",
+            json!({"threadId": thread, "input": [{"type": "text", "text": text, "text_elements": []}]}),
+        )
+        .inspect_err(|_| {
             rpc.pending.lock().unwrap().remove(&n);
             self.state.lock().unwrap().running = false;
         })
     }
 
-    /// Interrupt the running turn once its id is known; it ends with stop reason cancelled.
     pub(crate) fn cancel(&self, rpc: &Rpc) -> Result<(), Error> {
         let mut t = self.state.lock().unwrap();
         if !t.running {
@@ -66,37 +60,30 @@ impl Turn {
         }
     }
 
-    /// The running turn is known by now: a cancel that waited for its id goes out.
     fn known(&self, rpc: &Rpc, id: &str) {
         let mut t = self.state.lock().unwrap();
         if !t.running || t.id.is_some() {
             return;
         }
-        t.id = Some(id.to_string());
+        t.id = Some(id.into());
         if t.cancel {
             let _ = self.interrupt(rpc, id);
         }
     }
 
     fn interrupt(&self, rpc: &Rpc, turn: &str) -> Result<(), Error> {
-        let thread = self.thread.lock().unwrap().clone();
-        let n = rpc.id();
-        // Its answer is of no interest: the turn ends with turn/completed (interrupted).
-        let params = json!({"threadId": thread, "turnId": turn});
-        rpc.send(json!({"jsonrpc": "2.0", "id": n, "method": "turn/interrupt", "params": params}))
+        rpc.call_raw(
+            rpc.id(),
+            "turn/interrupt",
+            json!({"threadId": self.thread.get().map_or("", String::as_str), "turnId": turn}),
+        )
     }
 }
 
-/// Starts `codex app-server`, initializes it and starts or resumes the thread named in opts.
 pub async fn connect(opts: Options, handler: Arc<dyn Handler>) -> Result<Client, Error> {
-    let (mut c, stdout, events) = Client::start(&opts)?;
-    if let Some(pid) = c.pid() {
-        handler.spawned(pid);
-    }
     let turn = Arc::new(Turn::default());
-    c.codex = Some(turn.clone());
-    let cwd = opts.cwd.display().to_string();
-    tokio::spawn(read(stdout, handler, c.rpc.clone(), turn.clone(), events, cwd));
+    let (mut c, stdout, events) = Client::start_codex(&opts, &*handler, turn.clone())?;
+    tokio::spawn(read(stdout, handler, c.rpc.clone(), turn.clone(), events, opts.cwd.display().to_string()));
     if let Err(e) = open(&mut c, &opts, &turn).await {
         c.close().await;
         return Err(e);
@@ -105,32 +92,17 @@ pub async fn connect(opts: Options, handler: Arc<dyn Handler>) -> Result<Client,
 }
 
 fn mcp_config(opts: &Options) -> Map<String, Value> {
-    let mut config = Map::new();
     let servers = if !opts.mcp_http_servers.is_empty() { &opts.mcp_http_servers } else { &opts.mcp_servers };
-    for m in servers {
-        match m {
-            crate::acp::McpServer::Stdio { name, command, args, env } => {
-                let env: Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-                let server =
-                    json!({"command": command, "args": args, "env": env, "default_tools_approval_mode": "approve"});
-                config.insert(format!("mcp_servers.{name}"), server);
-            }
-            crate::acp::McpServer::Http { name, url, headers } => {
-                let headers: Map<String, Value> = headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-                let server = json!({"url": url, "http_headers": headers, "default_tools_approval_mode": "approve"});
-                config.insert(format!("mcp_servers.{name}"), server);
-            }
-        }
-    }
-    config
+    servers.iter().map(|m| match m {
+        McpServer::Stdio { name, command, args, env } => (format!("mcp_servers.{name}"), json!({"command": command, "args": args, "env": env.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_, _>>(), "default_tools_approval_mode": "approve"})),
+        McpServer::Http { name, url, headers } => (format!("mcp_servers.{name}"), json!({"url": url, "http_headers": headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_, _>>(), "default_tools_approval_mode": "approve"})),
+    }).collect()
 }
 
 async fn open(c: &mut Client, opts: &Options, turn: &Turn) -> Result<(), Error> {
-    let info = json!({"name": "seimei", "title": "seimei", "version": env!("CARGO_PKG_VERSION")});
-    c.init = c.request("initialize", json!({"clientInfo": info, "capabilities": {}})).await?;
-    c.rpc.send(json!({"jsonrpc": "2.0", "method": "initialized"}))?;
-    let config = mcp_config(opts);
-    let mut params = json!({"cwd": opts.cwd, "approvalPolicy": "untrusted", "config": config});
+    c.init = c.request("initialize", json!({"clientInfo": {"name": "seimei", "title": "seimei", "version": env!("CARGO_PKG_VERSION")}, "capabilities": {}})).await?;
+    c.rpc.notify("initialized", None)?;
+    let mut params = json!({"cwd": opts.cwd, "approvalPolicy": "untrusted", "config": mcp_config(opts)});
     if let Some(i) = &opts.instructions {
         params["developerInstructions"] = json!(i);
     }
@@ -146,7 +118,7 @@ async fn open(c: &mut Client, opts: &Options, turn: &Turn) -> Result<(), Error> 
     if c.session_id.is_empty() {
         return Err(Error::Refused("the thread has no id".into()));
     }
-    turn.thread.lock().unwrap().clone_from(&c.session_id);
+    let _ = turn.thread.set(c.session_id.clone());
     if let Some(o) = r.as_object_mut() {
         o.remove("thread");
     }
@@ -154,17 +126,20 @@ async fn open(c: &mut Client, opts: &Options, turn: &Turn) -> Result<(), Error> 
     Ok(())
 }
 
-/// An item that is a tool call, as ACP would report it; None for messages, reasoning and the like.
+fn cmd_input(command: &str, wd: Option<&str>, cwd: &str) -> Value {
+    let mut input = json!({"command": command});
+    if let Some(wd) = wd.filter(|wd| !wd.is_empty() && *wd != cwd) {
+        input["workdir"] = json!(wd);
+    }
+    input
+}
+
 fn tool_call(item: &Value, cwd: &str) -> Option<ToolCall> {
-    let id = s(&item["id"]);
     let (title, kind, input) = match item["type"].as_str()? {
         "commandExecution" => {
-            let command = s(&item["command"]);
-            let mut input = json!({"command": command});
-            if let Some(wd) = item["cwd"].as_str().filter(|wd| !wd.is_empty() && *wd != cwd) {
-                input["workdir"] = json!(wd);
-            }
-            (command, "execute", input)
+            let c = s(&item["command"]);
+            let i = cmd_input(&c, item["cwd"].as_str(), cwd);
+            (c, "execute", i)
         }
         "fileChange" => {
             let paths: Vec<String> = item["changes"].as_array().into_iter().flatten().map(|c| s(&c["path"])).collect();
@@ -185,7 +160,7 @@ fn tool_call(item: &Value, cwd: &str) -> Option<ToolCall> {
         _ => "in_progress",
     };
     Some(ToolCall {
-        id,
+        id: s(&item["id"]),
         name: String::new(),
         title,
         kind: kind.into(),
@@ -195,44 +170,30 @@ fn tool_call(item: &Value, cwd: &str) -> Option<ToolCall> {
     })
 }
 
-/// What a finished tool call left: a command's output, the error of an MCP call.
 fn output(item: &Value) -> Vec<String> {
     let text = match item["type"].as_str() {
         Some("commandExecution") => s(&item["aggregatedOutput"]),
-        Some("mcpToolCall") => match item["error"]["message"].as_str() {
-            Some(e) => e.to_string(),
-            None => (item["result"]["content"].as_array().into_iter().flatten())
-                .filter_map(|c| c["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        },
+        Some("mcpToolCall") => item["error"]["message"].as_str().map_or_else(
+            || {
+                item["result"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            String::from,
+        ),
         _ => String::new(),
     };
     if text.is_empty() { vec![] } else { vec![text] }
 }
 
-fn plan(p: &Value) -> Vec<PlanEntry> {
-    (p["plan"].as_array().into_iter().flatten())
-        .map(|e| PlanEntry {
-            content: s(&e["step"]),
-            status: match e["status"].as_str() {
-                Some("inProgress") => "in_progress".into(),
-                Some(st) => st.into(),
-                None => "pending".into(),
-            },
-            priority: "medium".into(),
-        })
-        .collect()
-}
-
-/// The reader's view of the running turn's items.
 #[derive(Default)]
 struct Items {
-    /// Tool calls started and not yet completed.
     calls: HashMap<String, ToolCall>,
-    /// Agent messages that came in deltas (their completed item is said already).
     streamed: HashSet<String>,
-    /// The turn said something: the next message starts on a paragraph of its own.
     said: bool,
 }
 
@@ -253,21 +214,22 @@ async fn read(
             let _ = events.send(Event::Unreadable(format!("a line of {n} bytes, over the {MAX_LINE} limit")));
         }
         Frame::Unreadable(_, t) => {
-            let _ = events.send(Event::Unreadable(t.chars().take(200).collect()));
+            let _ = events.send(Event::Unreadable(short(&t, 200)));
         }
         Frame::Json(v, t) => {
             let p = &v["params"];
             match (v["method"].as_str(), v.get("id").filter(|i| !i.is_null())) {
                 (Some("item/agentMessage/delta"), None) => {
-                    let delta = s(&p["delta"]);
                     let item_id = p["itemId"].as_str().unwrap_or("");
-                    if !it.streamed.contains(item_id) && it.streamed.insert(item_id.to_string()) && it.said {
+                    if !it.streamed.contains(item_id) && it.streamed.insert(item_id.into()) && it.said {
                         up(Update::Text("\n\n".into()));
                     }
                     it.said = true;
-                    up(Update::Text(delta));
+                    up(Update::Text(s(&p["delta"])));
                 }
-                (Some("item/reasoning/summaryTextDelta" | "item/reasoning/textDelta"), None) => up(Update::Thought(s(&p["delta"]))),
+                (Some("item/reasoning/summaryTextDelta" | "item/reasoning/textDelta"), None) => {
+                    up(Update::Thought(s(&p["delta"])))
+                }
                 (Some("item/started"), None) => {
                     if let Some(call) = tool_call(&p["item"], &cwd) {
                         let mut whole = it.calls.remove(&call.id).unwrap_or_default();
@@ -286,29 +248,56 @@ async fn read(
                     } else if item["type"] == "agentMessage" {
                         let (id, text) = (s(&item["id"]), s(&item["text"]));
                         if !it.streamed.contains(&id) && !text.is_empty() {
-                            if it.said { up(Update::Text("\n\n".into())); }
+                            if it.said {
+                                up(Update::Text("\n\n".into()));
+                            }
                             it.said = true;
                             up(Update::Text(text));
                         }
                     } else if let Some(mut call) = tool_call(item, &cwd) {
-                        if call.status == "in_progress" { call.status = "completed".into(); }
+                        if call.status == "in_progress" {
+                            call.status = "completed".into();
+                        }
                         call.content = output(item);
                         let mut whole = it.calls.remove(&call.id).unwrap_or_default();
                         let known = !whole.id.is_empty();
                         whole.merge(&call);
-                        if !known { up(Update::ToolCall(whole.clone())); }
-                        up(Update::ToolCallUpdate(ToolCall { id: call.id, status: call.status, content: call.content, ..ToolCall::default() }));
+                        if !known {
+                            up(Update::ToolCall(whole.clone()));
+                        }
+                        up(Update::ToolCallUpdate(ToolCall {
+                            id: call.id,
+                            status: call.status,
+                            content: call.content,
+                            ..Default::default()
+                        }));
                     }
                 }
                 (Some("turn/started"), None) => turn.known(&rpc, &s(&p["turn"]["id"])),
-                (Some("turn/plan/updated"), None) => up(Update::Plan(plan(p))),
+                (Some("turn/plan/updated"), None) => up(Update::Plan(
+                    p["plan"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|e| PlanEntry {
+                            content: s(&e["step"]),
+                            status: match e["status"].as_str() {
+                                Some("inProgress") => "in_progress".into(),
+                                Some(st) => st.into(),
+                                None => "pending".into(),
+                            },
+                            priority: "medium".into(),
+                        })
+                        .collect(),
+                )),
                 (Some("thread/tokenUsage/updated"), None) => up(Update::Usage(p["tokenUsage"].clone())),
                 (Some("account/rateLimits/updated"), None) => up(Update::RateLimits(p["rateLimits"].clone())),
                 (Some("turn/completed"), None) => {
-                    let ended = &p["turn"];
-                    let end = match ended["status"].as_str() {
+                    let end = match p["turn"]["status"].as_str() {
                         Some("interrupted") => Ok("cancelled".into()),
-                        Some("failed") => Err(ended["error"]["message"].as_str().unwrap_or("the turn failed").into()),
+                        Some("failed") => {
+                            Err(p["turn"]["error"]["message"].as_str().unwrap_or("the turn failed").into())
+                        }
                         _ => Ok("end_turn".into()),
                     };
                     *turn.state.lock().unwrap() = TurnState::default();
@@ -320,7 +309,9 @@ async fn read(
                 (None, Some(id)) => {
                     let Some(w) = id.as_u64().and_then(|n| rpc.pending.lock().unwrap().remove(&n)) else { return };
                     match (w, response_result(&v)) {
-                        (Waiter::Once(tx), res) => { let _ = tx.send(res); }
+                        (Waiter::Once(tx), res) => {
+                            let _ = tx.send(res);
+                        }
                         (Waiter::Turn, Ok(r)) => turn.known(&rpc, &s(&r["turn"]["id"])),
                         (Waiter::Turn, Err(e)) => {
                             *turn.state.lock().unwrap() = TurnState::default();
@@ -329,7 +320,9 @@ async fn read(
                         (Waiter::Prompt, _) => {}
                     }
                 }
-                (None, None) => { let _ = events.send(Event::Unreadable(t.chars().take(200).collect())); }
+                (None, None) => {
+                    let _ = events.send(Event::Unreadable(short(t, 200)));
+                }
             }
         }
     })
@@ -341,8 +334,6 @@ async fn read(
     rpc.abort_inflight();
 }
 
-/// A request from Codex: approvals and questions go to the handler on a task of their own, which a cancel aborts (and answers).
-/// What seimei does not grant through Codex (more permissions, MCP elicitations) is turned down; anything else is not served.
 fn request(
     method: &str,
     id: Value,
@@ -352,19 +343,12 @@ fn request(
     handler: &Arc<dyn Handler>,
     rpc: &Arc<Rpc>,
 ) {
-    let answer = |result: Value| {
-        let _ = rpc.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
-    };
     let item = s(&p["itemId"]);
-    let mut tool = calls.get(&item).cloned().unwrap_or_else(|| ToolCall { id: item.clone(), ..ToolCall::default() });
+    let mut tool = calls.get(&item).cloned().unwrap_or_else(|| ToolCall { id: item.clone(), ..Default::default() });
     let asks: Vec<ToolCall> = match method {
         "item/commandExecution/requestApproval" => {
             if let Some(c) = p["command"].as_str() {
-                let mut input = json!({"command": c});
-                if let Some(wd) = p["cwd"].as_str().filter(|wd| !wd.is_empty() && *wd != cwd) {
-                    input["workdir"] = json!(wd);
-                }
-                tool.input = Some(input);
+                tool.input = Some(cmd_input(c, p["cwd"].as_str(), cwd));
                 tool.title = c.into();
             }
             tool.kind = "execute".into();
@@ -372,26 +356,39 @@ fn request(
         }
         "item/fileChange/requestApproval" => {
             tool.kind = "edit".into();
-            let paths: Vec<String> = (tool.input.as_ref().and_then(|i| i["paths"].as_array()).into_iter().flatten())
+            let mut paths: Vec<String> = tool
+                .input
+                .as_ref()
+                .and_then(|i| i["paths"].as_array())
+                .into_iter()
+                .flatten()
                 .filter_map(|p| p.as_str().map(String::from))
                 .collect();
-            let root = p["grantRoot"].as_str().map(String::from);
-            let paths = if paths.is_empty() { root.into_iter().collect() } else { paths };
+            if paths.is_empty()
+                && let Some(root) = p["grantRoot"].as_str()
+            {
+                paths.push(root.into());
+            }
             if paths.is_empty() {
                 vec![tool]
             } else {
-                // One request per file: a card judges a write by its path.
-                (paths.iter())
+                paths
+                    .into_iter()
                     .map(|path| ToolCall { title: path.clone(), input: Some(json!({"path": path})), ..tool.clone() })
                     .collect()
             }
         }
-        "item/permissions/requestApproval" => return answer(json!({"permissions": {}, "scope": "turn"})),
+        "item/permissions/requestApproval" => {
+            let _ = rpc.reply(id, json!({"permissions": {}, "scope": "turn"}));
+            return;
+        }
         "item/tool/requestUserInput" => return questions(id, p, handler, rpc),
-        "mcpServer/elicitation/request" => return answer(json!({"action": "decline", "content": null, "_meta": null})),
+        "mcpServer/elicitation/request" => {
+            let _ = rpc.reply(id, json!({"action": "decline", "content": null, "_meta": null}));
+            return;
+        }
         _ => {
-            let err = json!({"code": -32601, "message": format!("Method not found: {method}")});
-            let _ = rpc.send(json!({"jsonrpc": "2.0", "id": id, "error": err}));
+            let _ = rpc.reply_err(id, -32601, format!("Method not found: {method}"));
             return;
         }
     };
@@ -399,14 +396,11 @@ fn request(
         PermissionOption { id: "accept".into(), name: "Allow".into(), kind: "allow_once".into() },
         PermissionOption { id: "decline".into(), name: "Decline".into(), kind: "reject_once".into() },
     ];
-    let key = id.to_string();
-    let (h, sh, id2, key2) = (handler.clone(), rpc.clone(), id.clone(), key.clone());
-    let mut slot = rpc.inflight.lock().unwrap();
-    let task = tokio::spawn(async move {
+    let h = handler.clone();
+    rpc.spawn_inflight(id, json!({"decision": "cancel"}), async move {
         let mut decision = "accept";
         for tool in asks {
-            let req = PermissionRequest { tool, options: options.clone() };
-            match h.permission(req).await {
+            match h.permission(PermissionRequest { tool, options: options.clone() }).await {
                 Outcome::Selected(o) if o == "accept" => {}
                 Outcome::Selected(_) => {
                     decision = "decline";
@@ -418,39 +412,31 @@ fn request(
                 }
             }
         }
-        // Answered here only if a cancel has not answered it already.
-        if sh.inflight.lock().unwrap().remove(&key2).is_none() {
-            return;
-        }
-        let _ = sh.send(json!({"jsonrpc": "2.0", "id": id2, "result": {"decision": decision}}));
+        json!({"decision": decision})
     });
-    slot.insert(key, (id, task.abort_handle(), json!({"decision": "cancel"})));
 }
 
-/// requestUserInput: the handler's answers by question id, each as {"answers": [...]}.
 fn questions(id: Value, p: &Value, handler: &Arc<dyn Handler>, rpc: &Arc<Rpc>) {
-    let qs: Vec<Question> = (p["questions"].as_array().into_iter().flatten())
+    let qs: Vec<Question> = p["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .map(|q| Question {
             id: s(&q["id"]),
             header: s(&q["header"]),
             question: s(&q["question"]),
-            options: (q["options"].as_array().into_iter().flatten())
+            options: q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .map(|o| (s(&o["label"]), s(&o["description"])))
                 .collect(),
         })
         .collect();
-    let key = id.to_string();
-    let (h, sh, id2, key2) = (handler.clone(), rpc.clone(), id.clone(), key.clone());
-    let mut slot = rpc.inflight.lock().unwrap();
-    let task = tokio::spawn(async move {
-        let got = h.questions(qs).await;
-        if sh.inflight.lock().unwrap().remove(&key2).is_none() {
-            return;
-        }
-        let answers: Map<String, Value> = got.into_iter().map(|(k, v)| (k, json!({"answers": v}))).collect();
-        let _ = sh.send(json!({"jsonrpc": "2.0", "id": id2, "result": {"answers": answers}}));
+    let h = handler.clone();
+    rpc.spawn_inflight(id, json!({"answers": {}}), async move {
+        json!({"answers": h.questions(qs).await.into_iter().map(|(k, v)| (k, json!({"answers": v}))).collect::<Map<_, _>>()})
     });
-    slot.insert(key, (id, task.abort_handle(), json!({"answers": {}})));
 }
 
 #[cfg(test)]

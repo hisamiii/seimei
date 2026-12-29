@@ -34,42 +34,22 @@
      },
      "model": {
       "type": "string",
-      "enum": [
-       "opus",
-       "sonnet",
-       "haiku",
-       "fable"
-      ],
+      "enum": ["opus", "sonnet", "haiku", "fable"],
       "description": "opus for real work, sonnet for routine jobs, haiku for quick lookups, fable for the hardest reasoning work"
      },
      "effort": {
       "type": "string",
-      "enum": [
-       "low",
-       "medium",
-       "high",
-       "xhigh",
-       "max"
-      ],
+      "enum": ["low", "medium", "high", "xhigh", "max"],
       "description": "reasoning effort, picked per task: low (or the haiku model) for lookups; medium for mockups, CSS and config; high for research, kernels and risky or delicate work; xhigh or max only for escalations or tasks seimei judges very important, never for long iterative work"
      },
      "context": {
       "type": "string",
-      "enum": [
-       "200k",
-       "256k",
-       "400k",
-       "1m"
-      ],
+      "enum": ["200k", "256k", "400k", "1m"],
       "description": "where it compacts: 256k or 400k for most tasks; 1m only when the task really needs it"
      },
      "subagent_model": {
       "type": "string",
-      "enum": [
-       "haiku",
-       "sonnet",
-       "opus"
-      ],
+      "enum": ["haiku", "sonnet", "opus"],
       "default": "haiku",
       "description": "model for the shikigami's own subagents; haiku unless a rare case needs more"
      },
@@ -87,14 +67,7 @@
      },
      "mode": {
       "type": "string",
-      "enum": [
-       "default",
-       "acceptEdits",
-       "plan",
-       "auto",
-       "dontAsk",
-       "bypassPermissions"
-      ],
+      "enum": ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"],
       "description": "its permission mode; default: the one set in config. Only the same or stricter (plan first, or only what's allowed)."
      },
      "worktree": {
@@ -124,10 +97,7 @@
      },
      "role": {
       "type": "string",
-      "enum": [
-       "build",
-       "gate"
-      ],
+      "enum": ["build", "gate"],
       "description": "optional worker role: build (default) for implementation or investigation, or gate for a fresh read-only adversarial verification pass"
      },
      "can_message": {
@@ -159,14 +129,7 @@
       "description": "with after: whether to auto-attach upstream final summaries and edited file lists on launch (default true)"
      }
     },
-    "required": [
-     "name",
-     "task",
-     "cwd",
-     "model",
-     "effort",
-     "context"
-    ],
+    "required": ["name", "task", "cwd", "model", "effort", "context"],
     "type": "object"
    },
    "name": "summon"
@@ -224,9 +187,7 @@
       "description": "with full: return only the last N characters of the last message (capped at 131072)"
      }
     },
-    "required": [
-     "worker"
-    ],
+    "required": ["worker"],
     "type": "object"
    },
    "name": "peek"
@@ -266,9 +227,7 @@
       "description": "with rotate: set only after the user OKed more than 5 running workers"
      }
     },
-    "required": [
-     "text"
-    ],
+    "required": ["text"],
     "type": "object"
    },
    "name": "message"
@@ -318,9 +277,7 @@
       "description": "with remove_worktree: drop its changes not committed too"
      }
     },
-    "required": [
-     "worker"
-    ],
+    "required": ["worker"],
     "type": "object"
    },
    "name": "archive"
@@ -329,7 +286,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Change a shikigami's effort, model, wakeup muting and/or shared channel membership without restarting its task: the model from its next request, the effort from its next turn (a running turn finishes first). A new effort keeps the prompt cache; a new model rebuilds it once. Its permission mode is the user's to change, not yours.",
+   "description": "Change a shikigami's effort, model, or wakeup muting without restarting its task: the model from its next request, the effort from its next turn (a running turn finishes first). A new effort keeps the prompt cache; a new model rebuilds it once. Its permission mode is the user's to change, not yours.",
    "inputSchema": {
     "properties": {
      "worker": {
@@ -338,31 +295,18 @@
      },
      "effort": {
       "type": "string",
-      "enum": [
-       "low",
-       "medium",
-       "high",
-       "xhigh",
-       "max"
-      ]
+      "enum": ["low", "medium", "high", "xhigh", "max"]
      },
      "model": {
       "type": "string",
-      "enum": [
-       "opus",
-       "sonnet",
-       "haiku",
-       "fable"
-      ]
+      "enum": ["opus", "sonnet", "haiku", "fable"]
      },
      "quiet": {
       "type": "boolean",
       "description": "when true, its events do not wake you; false restores normal wakeups"
      }
     },
-    "required": [
-     "worker"
-    ],
+    "required": ["worker"],
     "type": "object"
    },
    "name": "tune"
@@ -383,9 +327,7 @@
       "description": "optional one-line caption"
      }
     },
-    "required": [
-     "path"
-    ],
+    "required": ["path"],
     "type": "object"
    },
    "name": "show_image"
@@ -403,9 +345,7 @@
       "description": "optional one-line caption"
      }
     },
-    "required": [
-     "path"
-    ],
+    "required": ["path"],
     "type": "object"
    },
    "name": "send_file"
@@ -423,10 +363,7 @@
      },
      "kind": {
       "type": "string",
-      "enum": [
-       "html",
-       "svg"
-      ],
+      "enum": ["html", "svg"],
       "description": "artifact format: html or svg"
      },
      "content": {
@@ -438,10 +375,7 @@
       "description": "absolute path to an .html or .svg file (mutually exclusive with content)"
      }
     },
-    "required": [
-     "title",
-     "kind"
-    ],
+    "required": ["title", "kind"],
     "type": "object"
    },
    "name": "show_artifact"
@@ -473,9 +407,7 @@
       "default": 3
      }
     },
-    "required": [
-     "session"
-    ],
+    "required": ["session"],
     "type": "object"
    },
    "name": "session_peek"
@@ -494,10 +426,7 @@
       "type": "string"
      }
     },
-    "required": [
-     "session",
-     "text"
-    ],
+    "required": ["session", "text"],
     "type": "object"
    },
    "name": "session_message"
@@ -523,13 +452,7 @@
      },
      "effort": {
       "type": "string",
-      "enum": [
-       "low",
-       "medium",
-       "high",
-       "xhigh",
-       "max"
-      ],
+      "enum": ["low", "medium", "high", "xhigh", "max"],
       "description": "optional reasoning effort for the default harness"
      },
      "title": {
@@ -541,9 +464,7 @@
       "description": "optional initial prompt"
      }
     },
-    "required": [
-     "cwd"
-    ],
+    "required": ["cwd"],
     "type": "object"
    },
    "name": "session_spawn"
@@ -565,9 +486,7 @@
       "description": "use a shorter grace window before SIGKILL"
      }
     },
-    "required": [
-     "session"
-    ],
+    "required": ["session"],
     "type": "object"
    },
    "name": "session_close"
@@ -612,10 +531,7 @@
      },
      "when": {
       "type": "string",
-      "enum": [
-       "idle",
-       "now"
-      ],
+      "enum": ["idle", "now"],
       "default": "idle"
      },
      "name": {
@@ -626,22 +542,11 @@
      },
      "effort": {
       "type": "string",
-      "enum": [
-       "low",
-       "medium",
-       "high",
-       "xhigh",
-       "max"
-      ]
+      "enum": ["low", "medium", "high", "xhigh", "max"]
      },
      "context": {
       "type": "string",
-      "enum": [
-       "200k",
-       "256k",
-       "400k",
-       "1m"
-      ]
+      "enum": ["200k", "256k", "400k", "1m"]
      },
      "close_window": {
       "type": "boolean",
@@ -656,9 +561,7 @@
       "description": "the board project for a new task"
      }
     },
-    "required": [
-     "session"
-    ],
+    "required": ["session"],
     "type": "object"
    },
    "name": "adopt"
@@ -675,9 +578,7 @@
       "description": "the shikigami's id or name"
      }
     },
-    "required": [
-     "worker"
-    ],
+    "required": ["worker"],
     "type": "object"
    },
    "name": "release"
@@ -737,11 +638,7 @@
      },
      "level": {
       "type": "string",
-      "enum": [
-       "silent",
-       "normal",
-       "urgent"
-      ],
+      "enum": ["silent", "normal", "urgent"],
       "default": "normal"
      },
      "key": {
@@ -753,9 +650,7 @@
       "description": "reply ready: the tap opens the chat at your message"
      }
     },
-    "required": [
-     "title"
-    ],
+    "required": ["title"],
     "type": "object"
    },
    "name": "notify"
@@ -781,12 +676,7 @@
     "properties": {
      "action": {
       "type": "string",
-      "enum": [
-       "add",
-       "list",
-       "remove",
-       "after_restart"
-      ]
+      "enum": ["add", "list", "remove", "after_restart"]
      },
      "trigger": {
       "type": "string",
@@ -817,11 +707,7 @@
      },
      "level": {
       "type": "string",
-      "enum": [
-       "silent",
-       "normal",
-       "urgent"
-      ],
+      "enum": ["silent", "normal", "urgent"],
       "default": "normal"
      },
      "key": {
@@ -866,9 +752,7 @@
       "description": "for remove"
      }
     },
-    "required": [
-     "action"
-    ],
+    "required": ["action"],
     "type": "object"
    },
    "name": "watch"
@@ -882,16 +766,7 @@
     "properties": {
      "action": {
       "type": "string",
-      "enum": [
-       "list",
-       "add",
-       "update",
-       "done",
-       "remove",
-       "order",
-       "project",
-       "archive"
-      ]
+      "enum": ["list", "add", "update", "done", "remove", "order", "project", "archive"]
      },
      "id": {
       "type": "string",
@@ -915,14 +790,7 @@
      },
      "state": {
       "type": "string",
-      "enum": [
-       "open",
-       "running",
-       "asks",
-       "review",
-       "paused",
-       "done"
-      ]
+      "enum": ["open", "running", "asks", "review", "paused", "done"]
      },
      "worker": {
       "type": "string"
@@ -948,9 +816,7 @@
       "description": "archive: what to search for"
      }
     },
-    "required": [
-     "action"
-    ],
+    "required": ["action"],
     "type": "object"
    },
    "name": "tasks"
@@ -990,13 +856,7 @@
     "properties": {
      "action": {
       "type": "string",
-      "enum": [
-       "list",
-       "read",
-       "send",
-       "start",
-       "offer"
-      ]
+      "enum": ["list", "read", "send", "start", "offer"]
      },
      "thread": {
       "type": "string",
@@ -1011,9 +871,7 @@
       "description": "start, offer: words copied exactly from a chat message"
      }
     },
-    "required": [
-     "action"
-    ],
+    "required": ["action"],
     "type": "object"
    },
    "name": "threads"
@@ -1041,16 +899,11 @@
          "type": "string"
         }
        },
-       "required": [
-        "label"
-       ]
+       "required": ["label"]
       }
      }
     },
-    "required": [
-     "question",
-     "options"
-    ],
+    "required": ["question", "options"],
     "type": "object"
    },
    "name": "ask"
@@ -1077,9 +930,7 @@
       "default": 8
      }
     },
-    "required": [
-     "q"
-    ],
+    "required": ["q"],
     "type": "object"
    },
    "name": "recall"
@@ -1111,10 +962,7 @@
     "properties": {
      "action": {
       "type": "string",
-      "enum": [
-       "list",
-       "prune"
-      ],
+      "enum": ["list", "prune"],
       "default": "list",
       "description": "list (default) inspects all seimei worktrees; prune removes safe merged/stale ones"
      },
@@ -1160,6 +1008,7 @@
     "version": "1.0.0"
    }
   },
+  "inherit_media": "marked as yours",
   "tools": [
    {
     "description": "Ask the user a question through seimei when only they can decide. End your turn afterwards.",
@@ -1169,9 +1018,7 @@
        "type": "string"
       }
      },
-     "required": [
-      "question"
-     ],
+     "required": ["question"],
      "type": "object"
     },
     "name": "ask"
@@ -1182,96 +1029,17 @@
      "properties": {
       "action": {
        "type": "string",
-       "enum": [
-        "start",
-        "ship"
-       ]
+       "enum": ["start", "ship"]
       },
       "id": {
        "type": "string",
        "description": "#79 or 79"
       }
      },
-     "required": [
-      "action",
-      "id"
-     ],
+     "required": ["action", "id"],
      "type": "object"
     },
     "name": "board"
-   },
-   {
-    "description": "Show the user an image inline in the chat, marked as yours: a screenshot, render or chart saved as PNG, JPEG, WebP or GIF (not SVG).",
-    "inputSchema": {
-     "properties": {
-      "path": {
-       "type": "string",
-       "description": "absolute path of the image file"
-      },
-      "caption": {
-       "type": "string",
-       "description": "optional one-line caption"
-      }
-     },
-     "required": [
-      "path"
-     ],
-     "type": "object"
-    },
-    "name": "show_image"
-   },
-   {
-    "description": "Hand the user a file to download on their phone or page, marked as yours: any type (PDF, archive, log, audio...), up to 50 MB. It shows in the chat as a download chip. For pictures to look at, use show_image.",
-    "inputSchema": {
-     "properties": {
-      "path": {
-       "type": "string",
-       "description": "absolute path of the file"
-      },
-      "caption": {
-       "type": "string",
-       "description": "optional one-line caption"
-      }
-     },
-     "required": [
-      "path"
-     ],
-     "type": "object"
-    },
-    "name": "send_file"
-   },
-   {
-    "description": "Show the user an interactive HTML or SVG artifact in the chat, marked as yours (opens in a sandboxed viewer on tap, up to 2 MB). Pass either content (inline UTF-8 HTML or SVG) or path (absolute path to an .html or .svg file).",
-    "inputSchema": {
-     "properties": {
-      "title": {
-       "type": "string",
-       "description": "short title shown on the preview card"
-      },
-      "kind": {
-       "type": "string",
-       "enum": [
-        "html",
-        "svg"
-       ],
-       "description": "artifact format: html or svg"
-      },
-      "content": {
-       "type": "string",
-       "description": "inline UTF-8 HTML or SVG source (mutually exclusive with path)"
-      },
-      "path": {
-       "type": "string",
-       "description": "absolute path to an .html or .svg file (mutually exclusive with content)"
-      }
-     },
-     "required": [
-      "title",
-      "kind"
-     ],
-     "type": "object"
-    },
-    "name": "show_artifact"
    },
    {
     "description": "Leave seimei a note for after the machine reboots, like your post-reboot checklist or what to resume and how. seimei hears it at its first start on the new boot, with what ran before. It lapses if no reboot comes within a day.",
@@ -1281,35 +1049,30 @@
        "type": "string"
       }
      },
-     "required": [
-      "note"
-     ],
+     "required": ["note"],
      "type": "object"
     },
     "name": "after_reboot"
    },
    {
-    "description": "Message a linked or same-channel peer shikigami directly without waking seimei, or pass worker=\"#<channel>\" to broadcast to a shared channel. Set rotate=true on a single peer to replace it with a fresh context carrying its handoff, board task and worktree. End your turn after handing off; seimei wakes only on final completion, ask, error or hitting a turn/message cap.",
+    "description": "Message a linked peer shikigami directly without waking seimei. Set rotate=true to replace it with a fresh context carrying its handoff, board task and worktree. End your turn after handing off; seimei wakes only on final completion, ask, error or hitting a turn/message cap.",
     "inputSchema": {
      "properties": {
       "worker": {
        "type": "string",
-       "description": "linked or shared-channel peer shikigami id/name, or #<channel> to broadcast"
+       "description": "linked peer shikigami id or name"
       },
       "text": {
        "type": "string",
-       "description": "message for the peer or channel"
+       "description": "message for the peer"
       },
       "rotate": {
        "type": "boolean",
        "default": false,
-       "description": "when true, rotate the single peer into a fresh context round with handoff (requires it to be ended or asking; not supported for #channel)"
+       "description": "when true, rotate the peer into a fresh context round with handoff (requires it to be ended or asking)"
       }
      },
-     "required": [
-      "worker",
-      "text"
-     ],
+     "required": ["worker", "text"],
      "type": "object"
     },
     "name": "message_peer"
@@ -1329,80 +1092,7 @@
     "version": "1.0.0"
    }
   },
-  "tools": [
-   {
-    "description": "Show the user an image in seimei's chat on their phone, marked as from this session: a screenshot, render or chart saved as PNG, JPEG, WebP or GIF (not SVG).",
-    "inputSchema": {
-     "properties": {
-      "path": {
-       "type": "string",
-       "description": "absolute path of the image file"
-      },
-      "caption": {
-       "type": "string",
-       "description": "optional one-line caption"
-      }
-     },
-     "required": [
-      "path"
-     ],
-     "type": "object"
-    },
-    "name": "show_image"
-   },
-   {
-    "description": "Hand the user a file to download from seimei's chat on their phone, marked as from this session: any type (PDF, archive, log, audio...), up to 50 MB. For pictures to look at, use show_image.",
-    "inputSchema": {
-     "properties": {
-      "path": {
-       "type": "string",
-       "description": "absolute path of the file"
-      },
-      "caption": {
-       "type": "string",
-       "description": "optional one-line caption"
-      }
-     },
-     "required": [
-      "path"
-     ],
-     "type": "object"
-    },
-    "name": "send_file"
-   },
-   {
-    "description": "Show the user an interactive HTML or SVG artifact in seimei's chat on their phone, marked as from this session (opens in a sandboxed viewer on tap, up to 2 MB). Pass either content or path.",
-    "inputSchema": {
-     "properties": {
-      "title": {
-       "type": "string",
-       "description": "short title shown on the preview card"
-      },
-      "kind": {
-       "type": "string",
-       "enum": [
-        "html",
-        "svg"
-       ],
-       "description": "artifact format: html or svg"
-      },
-      "content": {
-       "type": "string",
-       "description": "inline UTF-8 HTML or SVG source (mutually exclusive with path)"
-      },
-      "path": {
-       "type": "string",
-       "description": "absolute path to an .html or .svg file (mutually exclusive with content)"
-      }
-     },
-     "required": [
-      "title",
-      "kind"
-     ],
-     "type": "object"
-    },
-    "name": "show_artifact"
-   }
-  ]
+  "inherit_media": "marked as from this session",
+  "tools": []
  }
 }
