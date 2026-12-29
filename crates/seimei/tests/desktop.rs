@@ -21,10 +21,15 @@ mod unix {
         serde_json::{Value as V, from_str as u, json as j},
         std::{
             env, fs as f,
-            io::{BufRead, BufReader as BR, Write},
+            io::{BufRead, BufReader as BR, Read, Write},
+            os::unix::net::{UnixListener, UnixStream},
             path::{Path as P, PathBuf as PB},
             process::{Command as C, Stdio as St, id},
-            sync::{Arc, Mutex},
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread::{self, JoinHandle},
             time::Duration,
         },
     };
@@ -347,5 +352,174 @@ mod unix {
         let aside2 = rt.block_on(d.tick()).unwrap();
         t.q("layout new session sets previous aside", &j!(true), j!(aside2));
         t.q("layout-previous.json exists", &j!(true), j!(d.previous_path().is_file()));
+
+        // Hyprland and Sway session rediscovery and layout rotation across WM restarts.
+        hyprland_and_sway_session_rotation(t, rt);
+    }
+
+    struct FakeSock {
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+        path: PB,
+    }
+
+    impl FakeSock {
+        fn start<F: Fn(UnixStream) + Send + 'static>(path: PB, handle: F) -> Self {
+            if let Some(parent) = path.parent() {
+                f::create_dir_all(parent).unwrap();
+            }
+            let _ = f::remove_file(&path);
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let join = thread::spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            handle(stream);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { stop, join: Some(join), path }
+        }
+    }
+
+    impl Drop for FakeSock {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+            let _ = f::remove_file(&self.path);
+        }
+    }
+
+    fn handle_hyprland(mut s: UnixStream) {
+        let mut buf = [0u8; 256];
+        let Ok(n) = s.read(&mut buf) else { return };
+        if n == 0 {
+            return;
+        }
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let body = match req.trim() {
+            "j/activewindow" => j!({"address": "0x10"}).to_string(),
+            "j/clients" => j!([{
+                "address": "0x10", "mapped": true, "hidden": false,
+                "class": "kitty", "title": "shell", "pid": 1,
+                "workspace": {"id": 1}, "at": [0, 0], "size": [800, 600], "floating": false
+            }])
+            .to_string(),
+            "j/monitors" => j!([{"name": "eDP-1", "activeWorkspace": {"id": 1}}]).to_string(),
+            "j/workspaces" => j!([{"id": 1, "name": "1", "monitor": "eDP-1", "lastwindow": "0x10"}]).to_string(),
+            _ => "ok".to_string(),
+        };
+        let _ = s.write_all(body.as_bytes());
+    }
+
+    fn handle_sway(mut s: UnixStream) {
+        let mut head = [0u8; 14];
+        if s.read_exact(&mut head).is_err() {
+            return;
+        }
+        let size = u32::from_le_bytes(head[6..10].try_into().unwrap()) as usize;
+        let kind = u32::from_le_bytes(head[10..14].try_into().unwrap());
+        let mut payload = vec![0u8; size];
+        if size > 0 && s.read_exact(&mut payload).is_err() {
+            return;
+        }
+        let body = match kind {
+            4 => j!({
+                "type": "root",
+                "nodes": [{
+                    "type": "workspace", "id": 1, "name": "1",
+                    "nodes": [{
+                        "type": "con", "id": 10, "app_id": "kitty", "name": "shell", "pid": 1,
+                        "focused": true, "urgent": false,
+                        "rect": {"x": 0, "y": 0, "width": 800, "height": 600},
+                        "nodes": [], "floating_nodes": []
+                    }],
+                    "floating_nodes": []
+                }],
+                "floating_nodes": []
+            })
+            .to_string(),
+            1 => j!([{"id": 1, "num": 1, "name": "1", "output": "eDP-1", "visible": true}]).to_string(),
+            _ => "[]".to_string(),
+        };
+        let mut msg = b"i3-ipc".to_vec();
+        msg.extend((body.len() as u32).to_le_bytes());
+        msg.extend(kind.to_le_bytes());
+        msg.extend(body.as_bytes());
+        let _ = s.write_all(&msg);
+    }
+
+    fn hyprland_and_sway_session_rotation(t: &mut T, rt: &tokio::runtime::Runtime) {
+        // Hyprland: discover under $XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock and rotate on restart.
+        let hypr_run = t.1.join("r-hypr");
+        let hypr_state = t.1.join("s-hypr");
+        f::create_dir_all(&hypr_run).unwrap();
+        f::create_dir_all(&hypr_state).unwrap();
+        let hypr_ctx = Ctx { run: hypr_run.clone(), proc: t.1.join("p"), home: t.2.clone() };
+        let hypr = Arc::new(D::new(Some("hyprland"), hypr_ctx, &hypr_state, Some(t.0.clone())).unwrap());
+        t.q("hyprland session none when stopped", &V::Null, j!(hypr.b.session()));
+
+        let sig1 = hypr_run.join("hypr/sig-one");
+        f::create_dir_all(&sig1).unwrap();
+        f::write(sig1.join("hyprland.lock"), "1000 wayland-1\n").unwrap();
+        let sock1 = FakeSock::start(sig1.join(".socket.sock"), handle_hyprland);
+        t.q("hyprland session first", &j!("sig-one"), j!(hypr.b.session()));
+        let hypr_aside1 = rt.block_on(hypr.tick()).unwrap();
+        t.q("hyprland first tick not aside", &j!(false), j!(hypr_aside1));
+        let hypr_layout: V = u(&f::read_to_string(hypr_state.join("layout.json")).unwrap()).unwrap();
+        t.q("hyprland layout records session", &j!("sig-one"), hypr_layout["session"].clone());
+
+        drop(sock1);
+        thread::sleep(Duration::from_millis(20));
+        let sig2 = hypr_run.join("hypr/sig-two");
+        f::create_dir_all(&sig2).unwrap();
+        f::write(sig2.join("hyprland.lock"), "2000 wayland-2\n").unwrap();
+        let _sock2 = FakeSock::start(sig2.join(".socket.sock"), handle_hyprland);
+        t.q("hyprland session rediscovered after restart", &j!("sig-two"), j!(hypr.b.session()));
+        let hypr_aside2 = rt.block_on(hypr.tick()).unwrap();
+        t.q("hyprland restart rotates layout", &j!(true), j!(hypr_aside2));
+        let hypr_prev: V = u(&f::read_to_string(hypr.previous_path()).unwrap()).unwrap();
+        let hypr_curr: V = u(&f::read_to_string(hypr_state.join("layout.json")).unwrap()).unwrap();
+        t.q("hyprland previous session preserved", &j!("sig-one"), hypr_prev["session"].clone());
+        t.q("hyprland current session updated", &j!("sig-two"), hypr_curr["session"].clone());
+
+        // Sway: discover under $XDG_RUNTIME_DIR/sway-ipc.*.sock and rotate on restart.
+        let sway_run = t.1.join("r-sway");
+        let sway_state = t.1.join("s-sway");
+        f::create_dir_all(&sway_run).unwrap();
+        f::create_dir_all(&sway_state).unwrap();
+        f::write(sway_run.join("wayland-1"), b"").unwrap();
+        let sway_ctx = Ctx { run: sway_run.clone(), proc: t.1.join("p"), home: t.2.clone() };
+        let sway = Arc::new(D::new(Some("sway"), sway_ctx, &sway_state, Some(t.0.clone())).unwrap());
+        t.q("sway session none when stopped", &V::Null, j!(sway.b.session()));
+
+        let s1 = FakeSock::start(sway_run.join("sway-ipc.1000.100.sock"), handle_sway);
+        t.q("sway session first", &j!("sway-ipc.1000.100.sock"), j!(sway.b.session()));
+        let sway_aside1 = rt.block_on(sway.tick()).unwrap();
+        t.q("sway first tick not aside", &j!(false), j!(sway_aside1));
+        let sway_layout: V = u(&f::read_to_string(sway_state.join("layout.json")).unwrap()).unwrap();
+        t.q("sway layout records session", &j!("sway-ipc.1000.100.sock"), sway_layout["session"].clone());
+
+        drop(s1);
+        thread::sleep(Duration::from_millis(20));
+        let _s2 = FakeSock::start(sway_run.join("sway-ipc.1000.200.sock"), handle_sway);
+        t.q("sway session rediscovered after restart", &j!("sway-ipc.1000.200.sock"), j!(sway.b.session()));
+        let sway_aside2 = rt.block_on(sway.tick()).unwrap();
+        t.q("sway restart rotates layout", &j!(true), j!(sway_aside2));
+        let sway_prev: V = u(&f::read_to_string(sway.previous_path()).unwrap()).unwrap();
+        let sway_curr: V = u(&f::read_to_string(sway_state.join("layout.json")).unwrap()).unwrap();
+        t.q("sway previous session preserved", &j!("sway-ipc.1000.100.sock"), sway_prev["session"].clone());
+        t.q("sway current session updated", &j!("sway-ipc.1000.200.sock"), sway_curr["session"].clone());
     }
 }

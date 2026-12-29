@@ -3,13 +3,23 @@ use regex::Regex;
 use seimei_core::util::*;
 use serde_json::{Value, Value::Null, json};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 const QS: [&str; 7] = ["clients", "workspaces", "monitors", "activewindow", "devices", "layers", "version"];
 const CLOSE: [&str; 5] = ["killactive", "forcekillactive", "closewindow", "killwindow", "forcekillwindow"];
-const WINDOW_EVENTS: [&str; 6] =
-    ["openwindow", "closewindow", "windowtitlev2", "movewindowv2", "activewindowv2", "changefloatingmode"];
+const WINDOW_EVENTS: [&str; 8] = [
+    "openwindow",
+    "closewindow",
+    "windowtitle",
+    "windowtitlev2",
+    "movewindow",
+    "movewindowv2",
+    "activewindowv2",
+    "changefloatingmode",
+];
 static ADDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"address:(0x[0-9a-fA-F]+)").unwrap());
 pub struct Hyprland {
     b: Base,
@@ -28,25 +38,44 @@ impl Hyprland {
     pub fn new(c: Ctx) -> Hyprland {
         Hyprland { b: Base::new(c, &META, None), urgent: Mutex::default() }
     }
-    fn en(&self) -> Result<Env, String> {
-        Ok(std::env::vars()
-            .filter(|(k, v)| {
-                !v.is_empty()
-                    && ["HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY"]
-                        .contains(&k.as_str())
-            })
-            .collect())
+    fn dirs(&self) -> Vec<PathBuf> {
+        let roots = [self.b.c.run.join("hypr"), PathBuf::from("/tmp/hypr")];
+        let mut out = vec![];
+        if let Some(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().filter(|s| !s.is_empty()) {
+            out.extend(roots.iter().map(|r| r.join(&sig)));
+        }
+        let mut found: Vec<(std::time::SystemTime, PathBuf)> = roots
+            .iter()
+            .flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten())
+            .filter_map(|d| Some((d.path().join(".socket.sock").metadata().ok()?.modified().ok()?, d.path())))
+            .collect();
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        for (_, d) in found {
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+        out
     }
-    fn hypr(&self, a: &[&str]) -> Result<String, String> {
-        let mut v = vec!["hyprctl"];
-        v.extend(a);
-        exec(&v, &self.en()?, None, 10.0)?.ok("hyprctl").map(|o| o.text())
+    fn find_dir(&self) -> Option<PathBuf> {
+        self.dirs().into_iter().find(|d| listening(&d.join(".socket.sock")))
+    }
+    fn dir(&self) -> Result<PathBuf, String> {
+        self.find_dir().ok_or_else(|| "no desktop session (Hyprland is not running)".to_string())
+    }
+    fn request(&self, cmd: &str) -> Result<String, String> {
+        let mut s = UnixStream::connect(self.dir()?.join(".socket.sock")).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        s.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+        let mut buf = vec![];
+        s.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
     fn get(&self, w: &str) -> Result<Value, String> {
-        serde_json::from_str(&self.hypr(&["-j", w])?).map_err(|e| e.to_string())
+        serde_json::from_str(&self.request(&format!("j/{w}"))?).map_err(|e| format!("hyprctl {w} is not JSON: {e}"))
     }
     fn disp(&self, a: &[&str]) -> Result<String, String> {
-        let out = self.hypr(&["dispatch", &a.join(" ")])?;
+        let out = self.request(&format!("dispatch {}", a.join(" ")))?;
         let o = out.trim();
         if !o.is_empty() && o != "ok" {
             return Err(o.into());
@@ -67,7 +96,22 @@ impl Backend for Hyprland {
         &self.b
     }
     fn env(&self) -> Result<Env, String> {
-        self.en()
+        let d = self.dir()?;
+        let name = d.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let mut e = vec![("HYPRLAND_INSTANCE_SIGNATURE".to_string(), name)];
+        let run = d.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
+        if run != Path::new("/tmp") {
+            e.push(("XDG_RUNTIME_DIR".into(), run.display().to_string()));
+        }
+        // The compositor's own WAYLAND_DISPLAY, from the lock file in its folder (pid, then the display).
+        let lock = std::fs::read_to_string(d.join("hyprland.lock")).unwrap_or_default();
+        if let Some(wl) = lock.split_whitespace().nth(1) {
+            e.push(("WAYLAND_DISPLAY".into(), wl.into()));
+        }
+        Ok(e)
+    }
+    fn session(&self) -> Option<String> {
+        Some(self.find_dir()?.file_name()?.to_str()?.to_string())
     }
     fn data(&self, what: &str) -> Result<Value, String> {
         match what {
@@ -186,12 +230,7 @@ impl Backend for Hyprland {
         self.disp(&["exec", &format!("sh {}", script_file(s)?.display())]).map(drop)
     }
     fn events(&self, emit: Emit<'_>) -> Result<(), String> {
-        let sig = var(&self.en()?, "HYPRLAND_INSTANCE_SIGNATURE");
-        let sock = sig.map(|s| self.b.c.run.join("hypr").join(s).join(".socket2.sock")).filter(|p| p.exists());
-        let Some(sock) = sock else {
-            return poll_windows(self, emit, std::time::Duration::from_secs(1));
-        };
-        let s = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+        let s = UnixStream::connect(self.dir()?.join(".socket2.sock")).map_err(|e| e.to_string())?;
         emit("up", Null);
         emit("windows", Value::Array(self.wins()?));
         for line in BufReader::new(s).lines() {

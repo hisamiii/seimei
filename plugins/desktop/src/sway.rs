@@ -3,10 +3,42 @@ use regex::Regex;
 use seimei_core::util::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+const MAGIC: &[u8] = b"i3-ipc";
+const RUN_COMMAND: u32 = 0;
+const GET_WORKSPACES: u32 = 1;
+const SUBSCRIBE: u32 = 2;
+const GET_OUTPUTS: u32 = 3;
+const GET_TREE: u32 = 4;
+const GET_VERSION: u32 = 7;
+const GET_INPUTS: u32 = 100;
+const EVENT_WINDOW: u32 = 0x80000003;
 const QS: [&str; 6] = ["windows", "workspaces", "outputs", "inputs", "tree", "version"];
 static CID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\[\s*con_id\s*=\s*"?(\d+)"?\s*\]"#).unwrap());
-pub struct Sway(Base);
+pub struct Sway {
+    b: Base,
+    displays: Mutex<HashMap<PathBuf, String>>,
+}
+fn send(s: &mut UnixStream, kind: u32, payload: &[u8]) -> Result<(), String> {
+    let mut msg = MAGIC.to_vec();
+    msg.extend((payload.len() as u32).to_le_bytes());
+    msg.extend(kind.to_le_bytes());
+    msg.extend(payload);
+    s.write_all(&msg).map_err(|e| e.to_string())
+}
+fn recv(s: &mut UnixStream) -> Result<(u32, Value), String> {
+    let mut head = [0u8; 14];
+    s.read_exact(&mut head).map_err(|_| "sway closed the socket".to_string())?;
+    let size = u32::from_le_bytes(head[6..10].try_into().unwrap()) as usize;
+    let kind = u32::from_le_bytes(head[10..14].try_into().unwrap());
+    let mut body = vec![0; size];
+    s.read_exact(&mut body).map_err(|_| "sway closed the socket".to_string())?;
+    Ok((kind, serde_json::from_slice(&body).map_err(|e| e.to_string())?))
+}
 fn tv(a: &Value, b: Value) -> Value {
     if truthy(a) { a.clone() } else { b }
 }
@@ -42,32 +74,25 @@ fn win(n: &Value, ws: Option<&Value>, i: usize) -> Value {
 }
 impl Sway {
     pub fn new(c: Ctx) -> Sway {
-        Sway(Base::new(c, &META, None))
+        Sway { b: Base::new(c, &META, None), displays: Mutex::default() }
     }
-    fn env(&self) -> Result<Env, String> {
-        let mut e: Env = std::env::vars()
-            .filter(|(k, v)| {
-                !v.is_empty() && ["WAYLAND_DISPLAY", "SWAYSOCK", "XDG_RUNTIME_DIR", "DISPLAY"].contains(&k.as_str())
-            })
-            .collect();
-        if var(&e, "WAYLAND_DISPLAY").is_none() {
-            let s = var(&e, "SWAYSOCK").unwrap_or_default();
-            if let Some(d) = display_in(std::path::Path::new(&s).parent().unwrap_or(std::path::Path::new("/"))) {
-                e.push(("WAYLAND_DISPLAY".into(), d));
-            }
-        }
-        Ok(e)
+    fn socket(&self) -> Option<PathBuf> {
+        let env = std::env::var("SWAYSOCK").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+        env.into_iter()
+            .find(|p| listening(p) && !nested(&self.b.c, p))
+            .or_else(|| session_socket(&self.b.c, "sway-ipc.", ".sock"))
     }
-    fn msg(&self, a: &[&str]) -> Result<String, String> {
-        let mut v = vec!["swaymsg"];
-        v.extend(a);
-        exec(&v, &self.env()?, None, 10.0)?.ok("swaymsg").map(|o| o.text())
+    fn sock(&self) -> Result<PathBuf, String> {
+        self.socket().ok_or_else(|| "no desktop session (sway is not running)".to_string())
     }
-    fn json(&self, a: &[&str]) -> Result<Value, String> {
-        serde_json::from_str(&self.msg(a)?).map_err(|e| e.to_string())
+    fn ipc(&self, kind: u32, payload: &str) -> Result<Value, String> {
+        let mut s = UnixStream::connect(self.sock()?).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        send(&mut s, kind, payload.as_bytes())?;
+        Ok(recv(&mut s)?.1)
     }
     fn cmd(&self, c: &str) -> Result<String, String> {
-        let r = self.json(&[c])?;
+        let r = self.ipc(RUN_COMMAND, c)?;
         let bad: Vec<String> = r
             .as_array()
             .into_iter()
@@ -80,26 +105,61 @@ impl Sway {
         }
         Ok(String::new())
     }
+    fn display(&self, sock: &Path) -> Result<String, String> {
+        if let Some(d) = self.displays.lock().unwrap().get(sock) {
+            return Ok(d.clone());
+        }
+        let dir = sock.parent().unwrap_or(Path::new("/"));
+        let mut d = display_in(dir).unwrap_or_default();
+        if d.is_empty() {
+            let out = std::env::temp_dir().join(format!("seimei-wl-{}", token_urlsafe(6)));
+            std::fs::write(&out, "").map_err(|e| e.to_string())?;
+            self.spawn_sh(&format!("echo \"$WAYLAND_DISPLAY\" > {}", out.display()))?;
+            for _ in 0..40 {
+                d = std::fs::read_to_string(&out).unwrap_or_default().trim().to_string();
+                if !d.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = std::fs::remove_file(&out);
+        }
+        if d.is_empty() {
+            return Err("sway is running, but its Wayland display was not found".into());
+        }
+        self.displays.lock().unwrap().insert(sock.to_path_buf(), d.clone());
+        Ok(d)
+    }
 }
 const META: Meta =
     Meta { n: "sway", l: "sway", cli: "`swaymsg`, grim or ydotool", rs: "sway", ends: "exiting sway", cmd: "swaymsg" };
 impl Backend for Sway {
     fn base(&self) -> &Base {
-        &self.0
+        &self.b
     }
     fn env(&self) -> Result<Env, String> {
-        Sway::env(self)
+        let sock = self.sock()?;
+        // sway's socket sits in its runtime dir, next to its Wayland socket (grim and apps need both).
+        let dir = sock.parent().unwrap_or(Path::new("/")).display().to_string();
+        Ok(vec![
+            ("SWAYSOCK".into(), sock.display().to_string()),
+            ("XDG_RUNTIME_DIR".into(), dir),
+            ("WAYLAND_DISPLAY".into(), self.display(&sock)?),
+        ])
+    }
+    fn session(&self) -> Option<String> {
+        Some(self.socket()?.file_name()?.to_str()?.to_string())
     }
     fn data(&self, what: &str) -> Result<Value, String> {
         match what {
             "windows" => {
-                let t = self.json(&["-t", "get_tree"])?;
+                let t = self.ipc(GET_TREE, "")?;
                 let mut f = vec![];
                 leaves(&t, None, &mut f);
                 Ok(Value::Array(f.into_iter().enumerate().map(|(i, (n, w))| win(n, w, i)).collect()))
             }
             "workspaces" => {
-                let t = self.json(&["-t", "get_tree"])?;
+                let t = self.ipc(GET_TREE, "")?;
                 let mut f = vec![];
                 leaves(&t, None, &mut f);
                 let mut foc: HashMap<String, Value> = HashMap::new();
@@ -111,7 +171,7 @@ impl Backend for Sway {
                         }
                     }
                 }
-                let all = self.json(&["-t", "get_workspaces"])?;
+                let all = self.ipc(GET_WORKSPACES, "")?;
                 Ok(Value::Array(
                     all.as_array()
                         .into_iter()
@@ -131,7 +191,7 @@ impl Backend for Sway {
                 ))
             }
             "outputs" => {
-                let all = self.json(&["-t", "get_outputs"])?;
+                let all = self.ipc(GET_OUTPUTS, "")?;
                 Ok(Value::Object(
                     all.as_array()
                         .into_iter()
@@ -149,7 +209,7 @@ impl Backend for Sway {
                 ))
             }
             "layouts" => {
-                let i = self.json(&["-t", "get_inputs"])?;
+                let i = self.ipc(GET_INPUTS, "")?;
                 let kb = i
                     .as_array()
                     .into_iter()
@@ -169,13 +229,13 @@ impl Backend for Sway {
     }
     fn query(&self, w: &str) -> Result<String, String> {
         let t = match w {
-            "outputs" => "get_outputs",
-            "inputs" => "get_inputs",
-            "tree" => "get_tree",
-            "version" => "get_version",
+            "outputs" => GET_OUTPUTS,
+            "inputs" => GET_INPUTS,
+            "tree" => GET_TREE,
+            "version" => GET_VERSION,
             _ => return self.qm(w, "workspaces", &QS),
         };
-        Ok(self.json(&["-t", t])?.to_string())
+        Ok(self.ipc(t, "")?.to_string())
     }
     fn act(&self, a: &[String]) -> Result<String, String> {
         self.cmd(&a.join(" "))
@@ -214,5 +274,17 @@ impl Backend for Sway {
     }
     fn spawn_sh(&self, s: &str) -> Result<(), String> {
         self.cmd(&format!("exec sh {}", script_file(s)?.display())).map(drop)
+    }
+    fn events(&self, emit: Emit<'_>) -> Result<(), String> {
+        let mut s = UnixStream::connect(self.sock()?).map_err(|e| e.to_string())?;
+        send(&mut s, SUBSCRIBE, br#"["window"]"#)?;
+        recv(&mut s)?;
+        emit("up", Value::Null);
+        emit("windows", Value::Array(self.wins()?));
+        loop {
+            if recv(&mut s)?.0 == EVENT_WINDOW {
+                emit("windows", Value::Array(self.wins()?));
+            }
+        }
     }
 }
