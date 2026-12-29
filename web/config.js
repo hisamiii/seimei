@@ -26,9 +26,6 @@ const PRESET_LABELS = {
 const MODEL_TIERS = ['opus', 'sonnet', 'haiku', 'fable'];
 const CONTEXT_SIZES = ['200k', '256k', '400k', '1m'];
 const PROTOCOLS = ['acp', 'codex'];
-const VOICE_ENGINES = ['phonic', 'direct'];
-const TURN_TAKING = ['eager', 'patient'];
-const INTELLIGENCE = ['standard', 'high'];
 
 let reqSeq = 0;
 
@@ -136,14 +133,9 @@ function makeDraft(cfg) {
     },
     voice: {
       on: !!voice.on,
-      engine: voice.engine || 'phonic',
       native_audio: !!voice.native_audio,
-      voice: voice.voice || '',
-      turn_taking: voice.turn_taking || 'eager',
-      intelligence_level: voice.intelligence_level || 'standard',
       audio_speed: String(voice.audio_speed ?? 1.0),
       default_language: voice.default_language || 'en',
-      idle: String(voice.idle ?? 300),
       google_tts_model: voice.google_tts_model || '',
       google_tts_voice: voice.google_tts_voice || '',
       google_tts_instructions: voice.google_tts_instructions || '',
@@ -228,14 +220,9 @@ function draftToPayload(d) {
       },
       voice: {
         on: !!d.voice.on,
-        engine: d.voice.engine,
         native_audio: !!d.voice.native_audio,
-        voice: d.voice.voice.trim(),
-        turn_taking: d.voice.turn_taking,
-        intelligence_level: d.voice.intelligence_level,
         audio_speed: numField(d.voice.audio_speed, '[voice] audio_speed'),
         default_language: d.voice.default_language.trim(),
-        idle: intField(d.voice.idle, '[voice] idle'),
         google_tts_model: d.voice.google_tts_model.trim(),
         google_tts_voice: d.voice.google_tts_voice.trim(),
         google_tts_instructions: d.voice.google_tts_instructions.trim(),
@@ -595,14 +582,9 @@ export async function openServerConfig() {
           fieldToggle('Context: auto', d.asr.sources.auto, (v) => { d.asr.sources.auto = v; markForm(); }),
           el('h3', 'cfg-subh', 'Voice calls'),
           fieldToggle('Enable voice mode', d.voice.on, (v) => { d.voice.on = v; markForm(); }),
-          fieldSelect('Engine', d.voice.engine, VOICE_ENGINES, (v) => { d.voice.engine = v; markForm(); }),
           fieldToggle('Native audio (zero ASR)', d.voice.native_audio, (v) => { d.voice.native_audio = v; markForm(); }),
-          fieldInput('Voice ID', d.voice.voice, (v) => { d.voice.voice = v; markForm(); }),
-          fieldSelect('Turn taking', d.voice.turn_taking, TURN_TAKING, (v) => { d.voice.turn_taking = v; markForm(); }),
-          fieldSelect('Intelligence', d.voice.intelligence_level, INTELLIGENCE, (v) => { d.voice.intelligence_level = v; markForm(); }),
           fieldInput('Audio speed (0.5-1.5)', d.voice.audio_speed, (v) => { d.voice.audio_speed = v; markForm(); }),
           fieldInput('Default language', d.voice.default_language, (v) => { d.voice.default_language = v; markForm(); }),
-          fieldInput('Idle timeout (s)', d.voice.idle, (v) => { d.voice.idle = v; markForm(); }),
           fieldInput('Google TTS model', d.voice.google_tts_model, (v) => { d.voice.google_tts_model = v; markForm(); }),
           fieldInput('Google TTS voice', d.voice.google_tts_voice, (v) => { d.voice.google_tts_voice = v; markForm(); }),
           fieldInput('Google TTS instructions', d.voice.google_tts_instructions, (v) => { d.voice.google_tts_instructions = v; markForm(); }),

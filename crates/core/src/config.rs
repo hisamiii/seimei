@@ -51,10 +51,6 @@ pub const RESTART_SECTIONS: [&str; 13] = [
 
 pub const BUILTIN_PLUGINS: [&str; 6] = ["desktop", "browser", "music", "queue", "watch", "peers"];
 pub const ASR_MODES: [&str; 2] = ["transcribe", "voice_note"];
-pub const VOICE_ENGINES: [&str; 2] = ["phonic", "direct"];
-pub const VOICE_TURN_TAKING: [&str; 2] = ["eager", "patient"];
-pub const VOICE_INTELLIGENCE: [&str; 2] = ["standard", "high"];
-pub const VOICE_MULTILINGUAL: [&str; 3] = ["auto", "request", "initial"];
 pub const AGENT_PROTOCOLS: [&str; 2] = ["acp", "codex"];
 
 /// config.toml (docs/config.md). The sections other modules read stay tables and go to them as they are.
@@ -209,8 +205,7 @@ fn sanitize_subtable<'a>(path: &mut Vec<&'a str>, table: &'a toml::Table, redact
                 path.push(k.as_str());
                 let clean = sanitize_subtable(path, sub, redacted);
                 path.pop();
-                // Keep empty tables for named agents or explicit pronounce maps, skip empty wrappers caused by redaction.
-                if !clean.is_empty() || path.first().copied() == Some("agents") || k == "pronounce" {
+                if !clean.is_empty() || path.first().copied() == Some("agents") {
                     out.insert(k.clone(), toml::Value::Table(clean));
                 }
             }
@@ -312,13 +307,6 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
         }
     }
 
-    let pronounce_map: Map<String, Value> =
-        voice.pronounce.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-
-    let voice_tbl = cfg.voice.as_ref().and_then(|v| v.as_table());
-    let voice_raw_roots = str_vec(voice_tbl, "roots");
-    let voice_raw_memory = str_opt(voice_tbl, "memory");
-
     let disp_compact = cfg
         .dispatcher
         .get("compact_window")
@@ -356,26 +344,12 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
 
     let mut voice_map = Map::new();
     voice_map.insert("on".into(), json!(voice.on));
-    voice_map.insert("engine".into(), json!(voice.engine));
     voice_map.insert("native_audio".into(), json!(voice.native_audio));
     voice_map.insert("end_native_ms".into(), json!(voice.end_native_ms));
-    voice_map.insert("url".into(), json!(voice.url));
-    voice_map.insert("model".into(), json!(voice.model));
-    voice_map.insert("voice".into(), json!(voice.voice));
-    voice_map.insert("turn_taking".into(), json!(voice.turn_taking));
-    voice_map.insert("intelligence_level".into(), json!(voice.intelligence_level));
     voice_map.insert("audio_speed".into(), json!(voice.audio_speed));
     voice_map.insert("default_language".into(), json!(voice.default_language));
     voice_map.insert("additional_languages".into(), json!(voice.additional_languages));
-    voice_map.insert("multilingual_mode".into(), json!(voice.multilingual_mode));
-    voice_map.insert("idle".into(), json!(voice.idle));
-    voice_map.insert("sections".into(), json!(voice.sections));
-    voice_map.insert("memory".into(), json!(voice_raw_memory));
-    voice_map.insert("roots".into(), json!(voice_raw_roots));
     voice_map.insert("keywords".into(), json!(voice.keywords));
-    voice_map.insert("pronounce".into(), Value::Object(pronounce_map));
-    voice_map.insert("search_url".into(), json!(voice.search_url));
-    voice_map.insert("search_model".into(), json!(voice.search_model));
     voice_map.insert("tts_model".into(), json!(voice.tts_model));
     voice_map.insert("tts_voice".into(), json!(voice.tts_voice));
     voice_map.insert("tts_instructions".into(), json!(voice.tts_instructions));
@@ -1002,46 +976,10 @@ fn validate_voice(t: &toml::Table, errors: &mut Vec<String>) {
             errors.push(format!("[voice] {key} must be a boolean"));
         }
     }
-    if let Some(v) = t.get("engine") {
-        match v.as_str() {
-            Some(e) if VOICE_ENGINES.contains(&e) => {}
-            _ => errors.push(format!("[voice] engine must be one of {}", VOICE_ENGINES.join(", "))),
-        }
-    }
-    if let Some(v) = t.get("turn_taking") {
-        match v.as_str() {
-            Some(s) if VOICE_TURN_TAKING.contains(&s) => {}
-            _ => errors.push(format!("[voice] turn_taking must be one of {}", VOICE_TURN_TAKING.join(", "))),
-        }
-    }
-    if let Some(v) = t.get("intelligence_level") {
-        match v.as_str() {
-            Some(s) if VOICE_INTELLIGENCE.contains(&s) => {}
-            _ => errors.push(format!(
-                "[voice] intelligence_level must be one of {}",
-                VOICE_INTELLIGENCE.join(", ")
-            )),
-        }
-    }
-    if let Some(v) = t.get("multilingual_mode") {
-        match v.as_str() {
-            Some(s) if VOICE_MULTILINGUAL.contains(&s) => {}
-            _ => errors.push(format!(
-                "[voice] multilingual_mode must be one of {}",
-                VOICE_MULTILINGUAL.join(", ")
-            )),
-        }
-    }
     if let Some(v) = t.get("audio_speed") {
         match v.as_float().or_else(|| v.as_integer().map(|i| i as f64)) {
             Some(f) if (0.5..=1.5).contains(&f) => {}
             _ => errors.push("[voice] audio_speed must be between 0.5 and 1.5".into()),
-        }
-    }
-    if let Some(v) = t.get("idle") {
-        match v.as_integer() {
-            Some(n) if (10..=3600).contains(&n) => {}
-            _ => errors.push("[voice] idle must be between 10 and 3600 seconds".into()),
         }
     }
     for key in ["end_finished_ms", "end_trailing_ms", "end_native_ms"] {
@@ -1064,36 +1002,14 @@ fn validate_voice(t: &toml::Table, errors: &mut Vec<String>) {
             _ => errors.push("[voice] floor_db must be between -90 and -10".into()),
         }
     }
-    if let Some(v) = t.get("sections") {
-        match v.as_array() {
-            Some(arr) => {
-                for item in arr {
-                    match item.as_str() {
-                        Some(s) if crate::voice::pack::SECTIONS.contains(&s) => {}
-                        _ => errors.push(format!(
-                            "[voice] sections entries must be in {}",
-                            crate::voice::pack::SECTIONS.join(", ")
-                        )),
-                    }
-                }
-            }
-            None => errors.push("[voice] sections must be a list of strings".into()),
-        }
-    }
-    for key in ["additional_languages", "roots", "keywords"] {
+    for key in ["additional_languages", "keywords"] {
         if let Some(v) = t.get(key)
             && !is_string_array(v)
         {
             errors.push(format!("[voice] {key} must be a list of strings"));
         }
     }
-    if let Some(v) = t.get("pronounce") {
-        match v.as_table() {
-            Some(tbl) if tbl.values().all(|x| x.is_str()) => {}
-            _ => errors.push("[voice] pronounce must be a table of strings".into()),
-        }
-    }
-    for key in ["url", "search_url", "google_tts_url", "heygen_url"] {
+    for key in ["google_tts_url", "heygen_url"] {
         if let Some(v) = t.get(key) {
             match v.as_str() {
                 Some("") => {}
@@ -1124,11 +1040,6 @@ pub fn metadata(path: &Path, exists: bool, redacted: &[String]) -> Value {
             "agent_protocols": AGENT_PROTOCOLS,
             "default_harness": harness::KIND,
             "asr_modes": ASR_MODES,
-            "voice_engines": VOICE_ENGINES,
-            "voice_turn_taking": VOICE_TURN_TAKING,
-            "voice_intelligence": VOICE_INTELLIGENCE,
-            "voice_multilingual": VOICE_MULTILINGUAL,
-            "voice_sections": crate::voice::pack::SECTIONS,
         }
     })
 }
@@ -1274,7 +1185,7 @@ fn merge_subtable_preserving_secrets<'a>(
                     path.push(k.as_str());
                     let merged_child = merge_subtable_preserving_secrets(path, child_old, Some(child_new));
                     path.pop();
-                    if !merged_child.is_empty() || path.first().copied() == Some("agents") || k == "pronounce" {
+                    if !merged_child.is_empty() || path.first().copied() == Some("agents") {
                         out.insert(k.clone(), toml::Value::Table(merged_child));
                     }
                 }
@@ -1416,7 +1327,7 @@ fn is_clearable_empty(sec: &str, key: &str, v: &Value) -> bool {
             | ("dispatcher", "model" | "effort" | "name" | "harness")
             | ("workers", "harness" | "brief_prefix")
             | ("theme", "accent" | "primary" | "seed" | "name")
-            | ("voice", "voice" | "memory" | "heygen_voice" | "tts_instructions" | "google_tts_instructions")
+            | ("voice", "heygen_voice" | "tts_instructions" | "google_tts_instructions")
     )
 }
 
@@ -1782,8 +1693,7 @@ fn collect_rec(
 }
 
 fn is_inline_map(path: &[String], key: &str) -> bool {
-    (path.first().map(String::as_str) == Some("voice") && key == "pronounce")
-        || (matches!(path.first().map(String::as_str), Some("agents" | "plugins")) && matches!(key, "env" | "headers"))
+    matches!(path.first().map(String::as_str), Some("agents" | "plugins")) && matches!(key, "env" | "headers")
 }
 
 fn format_key(k: &str) -> String {

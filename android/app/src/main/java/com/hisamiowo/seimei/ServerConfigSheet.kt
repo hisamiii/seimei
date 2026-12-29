@@ -101,13 +101,8 @@ private data class ConfigDraft(
     val asrSrcAuto: Boolean = true,
     // [voice]
     val voiceOn: Boolean = false,
-    val voiceEngine: String = "phonic",
-    val voiceId: String = "",
-    val voiceTurnTaking: String = "eager",
-    val voiceIntelligence: String = "standard",
     val voiceSpeed: String = "1.0",
     val voiceLanguage: String = "en",
-    val voiceIdle: String = "300",
     val voiceTtsModel: String = "",
     val voiceTtsVoice: String = "",
     val voiceHeygenVoice: String = "",
@@ -202,13 +197,8 @@ private fun parseDraft(cfg: JSONObject): ConfigDraft {
         asrSrcDraft = asrSrc.optBoolean("draft", true),
         asrSrcAuto = asrSrc.optBoolean("auto", true),
         voiceOn = voice.optBoolean("on", false),
-        voiceEngine = voice.optString("engine", "phonic"),
-        voiceId = voice.optString("voice", ""),
-        voiceTurnTaking = voice.optString("turn_taking", "eager"),
-        voiceIntelligence = voice.optString("intelligence_level", "standard"),
         voiceSpeed = voice.optDouble("audio_speed", 1.0).toString(),
         voiceLanguage = voice.optString("default_language", "en"),
-        voiceIdle = voice.optLong("idle", 300L).toString(),
         voiceTtsModel = voice.optString("tts_model", ""),
         voiceTtsVoice = voice.optString("tts_voice", ""),
         voiceHeygenVoice = voice.optString("heygen_voice", ""),
@@ -224,7 +214,6 @@ private fun buildPayload(d: ConfigDraft): Result<JSONObject> {
     val vocabMax = d.asrVocabMax.trim().toIntOrNull() ?: return Result.failure(IllegalArgumentException("[asr] vocab_max must be a number"))
     val voiceSpeed = d.voiceSpeed.trim().toDoubleOrNull()
         ?: return Result.failure(IllegalArgumentException("[voice] audio_speed must be a number"))
-    val voiceIdle = d.voiceIdle.trim().toLongOrNull() ?: return Result.failure(IllegalArgumentException("[voice] idle must be a number"))
 
     val agentsJson = JSONObject()
     for (a in d.agents) {
@@ -321,13 +310,8 @@ private fun buildPayload(d: ConfigDraft): Result<JSONObject> {
             "voice",
             JSONObject()
                 .put("on", d.voiceOn)
-                .put("engine", d.voiceEngine)
-                .put("voice", d.voiceId.trim())
-                .put("turn_taking", d.voiceTurnTaking)
-                .put("intelligence_level", d.voiceIntelligence)
                 .put("audio_speed", voiceSpeed)
                 .put("default_language", d.voiceLanguage.trim())
-                .put("idle", voiceIdle)
                 .put("tts_model", d.voiceTtsModel.trim())
                 .put("tts_voice", d.voiceTtsVoice.trim())
                 .put("heygen_voice", d.voiceHeygenVoice.trim())
@@ -422,13 +406,8 @@ private fun draftToToml(d: ConfigDraft): String = buildString {
     appendLine()
     appendLine("[voice]")
     appendLine("on = ${d.voiceOn}")
-    appendLine("engine = ${tomlStr(d.voiceEngine)}")
-    if (d.voiceId.isNotBlank()) appendLine("voice = ${tomlStr(d.voiceId.trim())}")
-    appendLine("turn_taking = ${tomlStr(d.voiceTurnTaking)}")
-    appendLine("intelligence_level = ${tomlStr(d.voiceIntelligence)}")
     appendLine("audio_speed = ${d.voiceSpeed.trim().ifEmpty { "1.0" }}")
     appendLine("default_language = ${tomlStr(d.voiceLanguage.trim())}")
-    appendLine("idle = ${d.voiceIdle.trim().ifEmpty { "300" }}")
     if (d.voiceTtsModel.isNotBlank()) appendLine("tts_model = ${tomlStr(d.voiceTtsModel.trim())}")
     if (d.voiceTtsVoice.isNotBlank()) appendLine("tts_voice = ${tomlStr(d.voiceTtsVoice.trim())}")
     if (d.voiceHeygenVoice.isNotBlank()) appendLine("heygen_voice = ${tomlStr(d.voiceHeygenVoice.trim())}")
@@ -536,13 +515,8 @@ private fun applyTomlToDraft(toml: String, base: ConfigDraft): ConfigDraft {
             }
             "voice" -> when (k) {
                 "on" -> d = d.copy(voiceOn = b)
-                "engine" -> d = d.copy(voiceEngine = s)
-                "voice" -> d = d.copy(voiceId = s)
-                "turn_taking" -> d = d.copy(voiceTurnTaking = s)
-                "intelligence_level" -> d = d.copy(voiceIntelligence = s)
                 "audio_speed" -> d = d.copy(voiceSpeed = s)
                 "default_language" -> d = d.copy(voiceLanguage = s)
-                "idle" -> d = d.copy(voiceIdle = s)
                 "tts_model" -> d = d.copy(voiceTtsModel = s)
                 "tts_voice" -> d = d.copy(voiceTtsVoice = s)
                 "heygen_voice" -> d = d.copy(voiceHeygenVoice = s)
@@ -862,13 +836,8 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
 
                     Text("Voice calls", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = tk.text2)
                     ToggleRow("Enable voice mode", draft.voiceOn) { draft = draft.copy(voiceOn = it) }
-                    ChipRow("Engine", listOf("phonic", "direct"), draft.voiceEngine) { draft = draft.copy(voiceEngine = it) }
-                    Field("Voice ID", draft.voiceId, { draft = draft.copy(voiceId = it) }, "")
-                    ChipRow("Turn taking", listOf("eager", "patient"), draft.voiceTurnTaking) { draft = draft.copy(voiceTurnTaking = it) }
-                    ChipRow("Intelligence", listOf("standard", "high"), draft.voiceIntelligence) { draft = draft.copy(voiceIntelligence = it) }
                     Field("Audio speed (0.5-1.5)", draft.voiceSpeed, { draft = draft.copy(voiceSpeed = it) }, "1.0")
                     Field("Default language", draft.voiceLanguage, { draft = draft.copy(voiceLanguage = it) }, "en")
-                    Field("Idle timeout (s)", draft.voiceIdle, { draft = draft.copy(voiceIdle = it) }, "300")
                     Field("Direct TTS model", draft.voiceTtsModel, { draft = draft.copy(voiceTtsModel = it) }, "")
                     Field("Direct TTS voice", draft.voiceTtsVoice, { draft = draft.copy(voiceTtsVoice = it) }, "bram")
                     Field("HeyGen voice", draft.voiceHeygenVoice, { draft = draft.copy(voiceHeygenVoice = it) }, "")

@@ -29,5 +29,4 @@ mod share;
 mod steer;
 mod threads;
 mod update;
-mod voice;
 mod voice_direct;

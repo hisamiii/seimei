@@ -10,7 +10,7 @@ import { Stream, streamable } from './stream.js';
 
 const bar = $('callbar'), pill = $('call-pill'), who = $('call-who'), lvl = $('call-level'), time = $('call-time');
 const speedBtn = $('call-speed');
-const mute = $('call-mute'), end = $('call-end'), debug = $('call-debug'), readout = $('call-readout');
+const mute = $('call-mute'), end = $('call-end');
 const BARS = 26;
 // What the speaker has queued starts this far ahead, so a late chunk does not leave a gap.
 const LEAD = 0.06;
@@ -20,22 +20,16 @@ const ECHO_S = 0.3;
 const ECHO_KEY = 'seimei.voiceEcho';
 // The page's own numbers go to the server log this often, and at hang-up.
 const STATS_MS = 10000;
-// The debug panel stays open between calls once opened (a tap on the pill).
-const DEBUG_KEY = 'seimei.voiceDebug';
-// A phone may play nothing from one way out and fine from another: the panel's beeps try each, and the partner follows the last one tried.
-const PATHS = { page: 'the page audio', element: 'an audio element', fresh: 'a new audio context', stream: 'an audio stream' };
 // The stream plays outside the browser's audio graph, so its echo canceller never sees it and the partner hears itself.
 // There the microphone goes up as silence while the partner plays, and this long after, unless the page hears the user over it.
 const GATE_TAIL = 0.3;
 // On such a barge the partner gets the microphone's last this many frames too (300 ms): the words that set it off.
 const GATE_KEEP = 15;
-// How fast the partner talks, kept on this device and sent as audio_speed; a change mid-call goes up too. Phonic sets it when a call starts only.
+// How fast the voice talks, kept on this device and sent as audio_speed; a change mid-call goes up too.
 const SPEED_KEY = 'seimei.voiceSpeed';
 const SPEEDS = [0.9, 1, 1.1, 1.2, 1.3];
 // The stream must have started playing by then, or the call falls back to Web Audio.
 const STREAM_CHECK_MS = 2000;
-// What the last beeps did, newest last: the panel shows them, with the browser's error when it would not play.
-const tried = [];
 const LABEL = { connecting: 'Connecting…', listening: 'Listening', speaking: 'Speaking', reconnecting: 'Reconnecting…' };
 const RECONNECT_MS = [500, 1000, 2000, 4000, 4000];
 const SILENCE_FRAME = new Int16Array(FRAME);
@@ -136,8 +130,8 @@ async function start() {
     out.connect(ctx.destination);
     const c = {
       id: `${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`,
-      // Where the partner's audio goes: a context and the node to connect to (see PATHS).
-      sink: player ? { stream: player, path: 'stream' } : { ctx, out, path: 'page' }, got: 0, peak: -Infinity, beeps: 0, fallback: '',
+      // Where the audio goes: a context and the gain node, or the media stream fallback.
+      sink: player ? { stream: player, path: 'stream' } : { ctx, out, path: 'page' }, got: 0, fallback: '',
       ctx, stream, ws: null, wasOpen: false, retries: 0, retryTimer: 0, src, proc, out, t0: performance.now(), since: Date.now() / 1000, down: new Down(ctx.sampleRate), barge: new Barge(BARGE, learned()),
       pending: new Float32Array(0), sources: new Set(), until: 0, muted: false, state: 'connecting',
       levels: Array(BARS).fill(0), mic: 0, heard: 0, lock: null, lastSec: -1,
@@ -160,7 +154,11 @@ async function start() {
       const back = (why) => {
         if (call !== c || c.sink.stream !== player) return;
         c.fallback = why;
-        route(c, 'page');
+        cut(c);
+        c.sink.stream?.close();
+        c.out.connect(c.ctx.destination);
+        c.sink = { ctx: c.ctx, out: c.out, path: 'page' };
+        c.ctx.resume().catch(() => {});
       };
       started.catch((e) => back(`play() refused, ${e.name}`));
       setTimeout(() => { if (player.now() < 0.2) back(`stood still at ${player.now().toFixed(2)} s`); }, STREAM_CHECK_MS);
@@ -223,13 +221,12 @@ function send(c, msg) {
 }
 
 // The partner's audio, played back to back as it comes.
-function play(c, data, beep = false) {
+function play(c, data) {
   const f = fromPcm16(data);
   if (!f.length) return;
-  c.peak = 20 * Math.log10(Math.max(1 / 32768, f.reduce((m, x) => Math.max(m, Math.abs(x)), 0)));
   if (c.sink.stream) {
     // Only a reply's first chunk counts for the wait: later ones queue behind it.
-    const [a, b] = c.sink.stream.push(new Int16Array(data), !beep && clock(c) >= c.until);
+    const [a, b] = c.sink.stream.push(new Int16Array(data), clock(c) >= c.until);
     c.until = b;
     c.heard = level(f);
     c.played.push([a, b, frameDb(f)]);
@@ -285,7 +282,7 @@ function stats(c) {
   send(c, { type: 'stats', context: c.ctx.state, rate: c.ctx.sampleRate, base_latency: c.ctx.baseLatency, output_latency: c.ctx.outputLatency,
     ...c.stats, echo: Math.round(c.barge.echo * 10) / 10, muted: c.muted, got: c.got, path: c.sink.path, fallback: c.fallback,
     out_state: c.sink.stream ? (c.sink.stream.el.paused ? 'paused' : 'playing') : c.sink.ctx.state, out_time: Math.round(clock(c) * 10) / 10,
-    stream_wait_ms: c.sink.stream?.wait() ?? undefined, stream_stalls: c.sink.stream?.stalls, beeps: c.beeps, agent: navigator.userAgent,
+    stream_wait_ms: c.sink.stream?.wait() ?? undefined, stream_stalls: c.sink.stream?.stalls, agent: navigator.userAgent,
     mic: { echo_cancellation: t.echoCancellation, noise_suppression: t.noiseSuppression, auto_gain: t.autoGainControl, rate: t.sampleRate } });
 }
 
@@ -336,7 +333,6 @@ function tick() {
     return;
   }
   const playing = clock(c) < c.until;
-  if (!debug.hidden) shown(c);
   c.levels.shift();
   c.levels.push(c.muted ? 0 : playing && !c.barge.talking() ? c.heard : c.mic);
   for (let i = 0; i < BARS; i++) {
@@ -376,176 +372,12 @@ function hangUp(why) {
   c.stream.getTracks().forEach((t) => t.stop());
   cut(c);
   c.ctx.close();
-  if (c.sink.ctx && c.sink.ctx !== c.ctx) c.sink.ctx.close();
   c.sink.stream?.close();
-  if (c.audio) {
-    c.audio.pause();
-    c.audio.srcObject = null;
-  }
   c.played = [];
   c.lock?.release().catch(() => {});
   show(false);
-  if (!debug.hidden) shown();
   if (why) snack(why);
   say('Call ended');
-}
-
-// The panel: what the browser is, whether its audio runs, what reached it, and what the beeps did.
-function shown(c = call) {
-  const ua = navigator.userAgent;
-  const b = ua.match(/(Firefox|SamsungBrowser|EdgA|Chrome)\/(\d+)/);
-  const lines = [`${b ? `${b[1]} ${b[2]}` : 'browser?'}${/Android/.test(ua) ? ' on Android' : ''}${c ? ` · out: ${PATHS[c.sink.path]}` : ' · no call, mic closed'}`];
-  if (c) {
-    const s = c.sink.ctx, st = c.sink.stream;
-    if (st) {
-      const ahead = (st.at / st.rate - st.now()) * 1000;
-      lines.push(`stream ${st.el.paused ? 'paused' : 'playing'}, clock ${st.now().toFixed(1)} s, ${ahead.toFixed(0)} ms queued · wait ${st.wait() ?? '-'} ms · stalls ${st.stalls} · mic ${c.ctx.state}`);
-    } else lines.push(`audio ${s.state} at ${s.sampleRate} Hz, clock ${s.currentTime.toFixed(1)} s · mic ${c.ctx.state}${c.fallback ? ` · stream fell back: ${c.fallback}` : ''}`);
-    lines.push(
-      `got ${c.got} chunks, played ${c.stats.chunks} (${c.stats.played.toFixed(1)} s), last peak ${c.peak.toFixed(0)} dBFS`,
-      `barge cuts ${c.stats.barges} · flushes ${c.stats.flushes}${c.sink.stream ? ` · mic gated ${c.stats.gated.toFixed(1)} s` : ''}`);
-  }
-  readout.textContent = [...lines, ...tried.slice(-5)].join('\n');
-}
-
-// A beep's outcome, as the browser reports it.
-function note(text) {
-  tried.push(text);
-  if (tried.length > 20) tried.shift();
-  shown();
-  if (call) send(call, { type: 'stats', beep: text });
-}
-
-// An error's name and message, as short as the browser lets it be.
-const why = (e) => `${e?.name || 'Error'}${e?.message ? `: ${e.message.slice(0, 80)}` : ''}`;
-
-// Watches an audio context for a moment after a beep: a context the browser holds back stays suspended.
-function watch(label, ctx, played) {
-  const t0 = ctx.currentTime;
-  setTimeout(() => note(`${label}: context ${ctx.state}, clock moved ${(ctx.currentTime - t0).toFixed(2)} s${played ? `, element ${typeof played === 'function' ? played() : played}` : ''}`), 400);
-}
-
-// An element's play(), whose refusal says why: NotAllowedError is the browser's autoplay block.
-function playing(el, label, then) {
-  let res = 'pending';
-  el.play().then(() => { res = 'playing'; }, (e) => { res = why(e); note(`${label}: play() refused, ${res}`); });
-  then(() => res);
-}
-
-// Moves the partner's audio to another way out, made in this tap.
-function route(c, path) {
-  if (path === c.sink.path) return;
-  cut(c);
-  if (c.sink.ctx && c.sink.ctx !== c.ctx) c.sink.ctx.close();
-  c.sink.stream?.close();
-  if (c.audio) {
-    c.audio.pause();
-    c.audio.srcObject = null;
-    c.audio = null;
-  }
-  c.out.disconnect();
-  if (path === 'stream') {
-    const stream = new Stream(RATE);
-    stream.start().catch((e) => note(`stream: play() refused, ${why(e)}`));
-    c.sink = { stream, path };
-    return;
-  }
-  if (path === 'fresh') {
-    const ctx = new AudioContext();
-    const out = ctx.createGain();
-    out.connect(ctx.destination);
-    c.sink = { ctx, out, path };
-  } else {
-    if (path === 'element') {
-      const dest = c.ctx.createMediaStreamDestination();
-      c.out.connect(dest);
-      c.audio = new Audio();
-      c.audio.srcObject = dest.stream;
-      c.audio.play().catch((e) => snack(`The audio element won't play: ${e.name}`));
-    } else c.out.connect(c.ctx.destination);
-    c.sink = { ctx: c.ctx, out: c.out, path };
-  }
-  c.sink.ctx.resume().catch(() => {});
-}
-
-// Half a second of 660 Hz at -10 dBFS, as PCM16 at 16 kHz.
-function tone() {
-  const n = RATE / 2, pcm = new Int16Array(n);
-  for (let i = 0; i < n; i++) pcm[i] = 0.3 * 32767 * Math.sin(2 * Math.PI * 660 * i / RATE) * Math.min(1, i / 160, (n - i) / 160);
-  return pcm;
-}
-
-// A beep through one way out. In a call it goes the partner's way and moves the partner there; before a call it uses its own audio, with the mic closed.
-// "file" is a plain WAV in an audio element, with no Web Audio at all; "osc" is an oscillator in a context of its own.
-function beep(path) {
-  const c = call;
-  const label = `${c ? 'in call' : 'no call'}, ${path}`;
-  try {
-    if (path === 'osc') {
-      // The plainest Web Audio there is: a new context with no options, at the device's own rate, and an oscillator.
-      const ctx = new AudioContext();
-      ctx.resume().catch((e) => note(`${label}: resume() refused, ${why(e)}`));
-      const osc = ctx.createOscillator(), gain = ctx.createGain();
-      osc.frequency.value = 660;
-      gain.gain.value = 0.3;
-      osc.connect(gain).connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.5);
-      const t0 = ctx.currentTime;
-      setTimeout(() => note(`${label}: context ${ctx.state} at ${ctx.sampleRate} Hz, clock moved ${(ctx.currentTime - t0).toFixed(2)} s, output latency ${((ctx.outputLatency || 0) * 1000).toFixed(0)} ms`), 400);
-      setTimeout(() => ctx.close(), 1500);
-      return;
-    }
-    if (path === 'file') {
-      // The page's policy plays media from its own address only: no blob URL.
-      const el = new Audio(new URL('beep.wav', import.meta.url));
-      playing(el, label, (res) => setTimeout(() => note(`${label}: element ${res()}, at ${el.currentTime.toFixed(2)} s, paused ${el.paused}`), 400));
-      return;
-    }
-    if (c) {
-      route(c, path);
-      if (c.sink.stream) {
-        const st = c.sink.stream, t0 = st.now();
-        play(c, tone().buffer, true);
-        setTimeout(() => note(`${label}: element ${st.el.paused ? 'paused' : 'playing'}, clock moved ${(st.now() - t0).toFixed(2)} s, stalls ${st.stalls}`), 600);
-        return;
-      }
-      c.sink.ctx.resume().catch(() => {});
-      play(c, tone().buffer, true);
-      watch(label, c.sink.ctx, c.audio ? (c.audio.paused ? 'paused' : 'playing') : '');
-      return;
-    }
-    if (path === 'stream') {
-      const st = new Stream(RATE);
-      st.start().catch((e) => note(`${label}: play() refused, ${why(e)}`));
-      st.push(tone());
-      setTimeout(() => note(`${label}: element ${st.el.paused ? 'paused' : 'playing'}, clock ${st.now().toFixed(2)} s, stalls ${st.stalls}`), 900);
-      setTimeout(() => st.close(), 2000);
-      return;
-    }
-    const ctx = new AudioContext();
-    ctx.resume().catch((e) => note(`${label}: resume() refused, ${why(e)}`));
-    const buf = ctx.createBuffer(1, RATE / 2, RATE);
-    buf.copyToChannel(fromPcm16(tone().buffer), 0);
-    const node = ctx.createBufferSource();
-    node.buffer = buf;
-    let el = null;
-    if (path === 'element') {
-      const dest = ctx.createMediaStreamDestination();
-      node.connect(dest);
-      el = new Audio();
-      el.srcObject = dest.stream;
-      playing(el, label, () => {});
-    } else node.connect(ctx.destination);
-    node.start();
-    watch(label, ctx, el && (() => (el.paused ? 'paused' : 'playing')));
-    setTimeout(() => {
-      if (el) { el.pause(); el.srcObject = null; }
-      ctx.close();
-    }, 1500);
-  } catch (e) {
-    note(`${label}: threw ${why(e)}`);
-  }
 }
 
 function confirmCall() {
@@ -563,14 +395,6 @@ function confirmCall() {
 }
 
 $('talk').addEventListener('click', confirmCall);
-function panel(open) {
-  debug.hidden = !open;
-  if (open) shown();
-}
-$('call-debug-x').addEventListener('click', () => panel(false));
-for (const b of debug.querySelectorAll('[data-beep]')) b.addEventListener('click', () => beep(b.dataset.beep));
-// #voicedebug in the address opens diagnostics explicitly; never auto-open in production.
-if (location.hash === '#voicedebug') panel(true);
 end.addEventListener('click', () => hangUp(''));
 // The device's speed, or null for the server's default.
 function speed() {

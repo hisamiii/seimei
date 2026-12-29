@@ -291,20 +291,14 @@ impl App {
             Box::pin(async move { tools?.handle(msg).await })
         }));
         let reader = tools.clone();
-        let about = disp.about.clone();
         let dispatcher =
             Dispatcher::new(disp, events.clone(), state, usage.clone(), approvals.clone(), audit.clone(), tools);
         let voice = voice.on.then(|| {
-            let p = pool.clone();
             seimei_core::voice::Voice::new(
                 voice,
                 events.clone(),
                 dispatcher.clone(),
-                audit.clone(),
                 Box::new(move |name, a| reader.lookup(name, a)),
-                Box::new(move || p.denied()),
-                state,
-                &about,
                 asr.clone(),
                 line,
             )
@@ -689,7 +683,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/usage", get(usage_view))
         .route("/api/usage/today", get(usage_today))
         .route("/api/cost", get(cost_view))
-        .route("/api/metrics", get(metrics_view))
         .route("/api/audit", get(audit))
         .route("/api/workers", get(workers_all))
         .route("/api/workers/{id}", get(worker_history))
@@ -709,7 +702,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/threads/{id}/post", post(threads::post))
         .route("/api/threads/{id}/seen", post(threads::seen))
         .route("/api/threads/{id}/tune", post(threads::tune))
-        .route("/api/threads/{id}/rename", post(threads::rename))
         .route("/api/threads/{id}/archive", post(threads::archive))
         .route("/api/threads/{id}/shikigami", post(threads::shikigami))
         .route("/api/watches", get(threads::watches))
@@ -2134,10 +2126,6 @@ async fn cost_view(State(app): Shared) -> Response {
         )
     })
     .await
-}
-
-async fn metrics_view(State(app): Shared) -> Response {
-    blocking_json(move || json!({"workers": app.metrics(None)})).await
 }
 
 /// One shikigami's run so far, for the details sheet: kept off the page's own load, since pricing takes a while.

@@ -345,10 +345,6 @@ body:not([data-tab="chat"]) #talk { display: none; }
 .field .time { align-self: center; color: var(--text-2); font: 500 13px var(--sans); font-variant-numeric: tabular-nums; padding: 0 8px 0 2px; }
 .field.fresh { box-shadow: inset 0 0 0 2px var(--primary), 0 0 0 4px var(--primary-container); transition: box-shadow .3s; }
 .callbar { max-width: 720px; margin: 0 auto; display: flex; align-items: center; gap: 8px; padding: 10px 12px 12px; flex-wrap: wrap; }
-.calldebug { max-width: 696px; margin: 10px 12px 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 16px; background: var(--container-high); }
-.calldebug pre { margin: 0; font: 12px/1.5 var(--mono); color: var(--text-2); white-space: pre-wrap; }
-.calldebug .beeps { display: flex; flex-wrap: wrap; gap: 6px; }
-.calldebug button { min-height: 48px; padding: 0 14px; border: 0; border-radius: var(--shape-full); background: var(--tonal); color: var(--on-tonal); font: var(--type-label-l); }
 body:not([data-tab="chat"]) .callbar { background: var(--container); border-radius: var(--shape-xl) var(--shape-xl) 0 0; }
 .callbar .pill {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 18px; border-radius: 28px; background: var(--container-high);
@@ -1673,7 +1669,6 @@ textarea.sfield { min-height: 120px; max-height: 40dvh; overflow-y: auto; }
   .stl, .sfoot { margin-left: 24px; margin-right: 24px; width: auto; }
 }
 @media (min-width: 720px) {
-  .calldebug { margin: 10px auto 0; }
   .sheet-wrap { justify-content: center; padding: 24px 16px; }
   .sheet { border-radius: var(--shape-xl); max-height: min(86dvh, 780px); padding: 0; }
   .sheet:has(.tgrid) { max-width: 860px; }

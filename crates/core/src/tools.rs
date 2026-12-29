@@ -1326,40 +1326,13 @@ impl Tools {
         text(&said, false)
     }
 
-    /// The voice partner's lookups, by their names in voice::lookups. Only the read-only actions named here run; anything else is refused.
+    /// Read-only snapshots used by direct voice ASR context building.
     /// Blocking: run it off the async threads.
-    pub fn lookup(&self, name: &str, a: &Value) -> Value {
-        let heard = arg(a, "name");
-        // The voice partner's deeper read: a count over 0 replaces the default, up to a cap.
-        let count = |default: i64, max: i64| {
-            let c = a["count"].as_i64().or_else(|| arg(a, "count").trim().parse().ok()).unwrap_or(0);
-            if c > 0 { c.min(max) } else { default }
-        };
+    pub fn lookup(&self, name: &str, _a: &Value) -> Value {
         match name {
-            "board" => {
-                let all = self.board.lock().unwrap().text(false);
-                text(&crate::voice::lookups::board(&all, &arg(a, "query")), false)
-            }
-            "shikigami" if heard.trim().is_empty() => self.workers(&json!({})),
-            "shikigami" => {
-                let listing = self.pool.listing();
-                let rows = listing["list"].as_array().cloned().unwrap_or_default();
-                let names: Vec<String> = rows.iter().filter_map(|w| w["name"].as_str().map(String::from)).collect();
-                let Some(found) = crate::voice::lookups::closest(&heard, &names) else {
-                    return text(&format!("No shikigami is called \"{heard}\". Running: {}", names.join(", ")), true);
-                };
-                self.blocking("peek", &json!({"worker": found, "count": count(12, 40)}))
-            }
-            "sessions" if heard.trim().is_empty() => self.blocking("sessions", &json!({})),
-            "sessions" => {
-                let live = sessions::all(&self.pool.own_sessions());
-                let mut names: Vec<String> = live.iter().map(|s| s.name.clone()).collect();
-                names.extend(live.iter().filter_map(|s| self.pool.aliases.of(s)));
-                let Some(found) = crate::voice::lookups::closest(&heard, &names) else {
-                    return text(&format!("No session is called \"{heard}\". Running: {}", names.join(", ")), true);
-                };
-                self.session_peek(&json!({"session": found, "count": count(4, 20)}))
-            }
+            "board" => text(&self.board.lock().unwrap().text(false), false),
+            "shikigami" => self.workers(&json!({})),
+            "sessions" => self.blocking("sessions", &json!({})),
             _ => text(&format!("{name} is not a lookup"), true),
         }
     }
@@ -1446,18 +1419,6 @@ impl Tools {
                     "Not sent: no paired phone with notifications, or the app is in front of the user.".into()
                 };
                 text(&said, false)
-            }
-            "voice_summary" => {
-                let call = a["call"].as_i64().unwrap_or(0);
-                if !self.events.get(call).is_some_and(|e| e["type"] == "voice_end") {
-                    return text("No such call.", true);
-                }
-                let summary = s("text").trim().to_string();
-                if summary.is_empty() {
-                    return text("Not written: the text is empty.", true);
-                }
-                let _ = self.events.add(json!({"type": "voice_summary", "call": call, "summary": summary}));
-                text("Written onto the call's card.", false)
             }
             "end_call" | "mute_call" | "unmute_call" => {
                 if !self.line.on() {

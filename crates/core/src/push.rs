@@ -348,7 +348,7 @@ impl WebPush {
             if addrs.is_empty() {
                 return Err(format!("{host} did not resolve"));
             }
-            if !self.allow_loopback && addrs.iter().any(|a| crate::voice::web::private(a.ip())) {
+            if !self.allow_loopback && addrs.iter().any(|a| crate::util::private_ip(a.ip())) {
                 return Err(format!("push endpoint {host} resolves to a private or loopback address"));
             }
             let mut builder = reqwest::Client::builder()
