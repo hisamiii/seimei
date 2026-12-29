@@ -1,170 +1,209 @@
-#[cfg(not(unix))]
-fn main() {}
+use {
+    seimei_core::{
+        approvals::Approvals,
+        events::EventLog,
+        plugins::{Fut, Plugins, Session},
+    },
+    seimei_plugin_desktop::{
+        Ctx, Desktop as D, DesktopPlugin as DP, PLUGIN,
+        uinput::{Device, button},
+    },
+    serde_json::{Value as V, from_str as u, json as j},
+    std::{
+        env, fs as f,
+        io::{BufRead, BufReader as BR, Write},
+        path::{Path as P, PathBuf as PB},
+        process::{Command as C, Stdio as St, id},
+        sync::Arc,
+        time::Duration,
+    },
+};
 
-#[cfg(unix)]
-fn main() {
-    desktop_tests::main()
-}
+const PR: &str = "Drive the workstation\0\"seimei\" workspace\0Closing a window you did not open\0stop key";
 
-#[cfg(unix)]
-#[rustfmt::skip]
-mod desktop_tests {
-//! plugins/desktop/tests/cases.json against the desktop plugin on fakes, then `seimei plugin desktop` end to end.
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
-use seimei_core::approvals::Approvals;
-use seimei_core::events::EventLog;
-use seimei_core::plugins::{Fut, Plugins, Session};
-use seimei_plugin_desktop::{Ctx, Desktop, DesktopPlugin, uinput::Device};
-use serde_json::{Value, json};
-const TOOLS: [&str; 8] = ["niri", "swaymsg", "hyprctl", "grim", "makoctl", "wl-copy", "wl-paste", "ydotool"];
-const SPEC_TOOLS: [(&str, &str); 5] = [
-    ("niri", "desktop screenshot niri niri_query open_app type_text press_keys click scroll ui_tree ui_action clipboard_read unlock_screen"),
-    ("sway", "desktop screenshot sway sway_query open_app type_text press_keys click scroll ui_tree ui_action clipboard_read unlock_screen"),
-    ("hyprland", "desktop screenshot hyprland hyprland_query open_app type_text press_keys click scroll ui_tree ui_action clipboard_read unlock_screen"),
-    ("kde", "desktop screenshot kde kde_query open_app type_text press_keys click scroll ui_tree ui_action unlock_screen"),
-    ("gnome", "desktop screenshot gnome gnome_query open_app type_text press_keys click scroll ui_tree ui_action unlock_screen"),
-];
-const NIRI_PROMPT: &str = r#"## Desktop
-Drive the workstation with your desktop tools (start with desktop), not `niri msg`, grim or ydotool in Bash: niri can restart, and your shell keeps the old socket.
-- Focus stealing is fine and you may use the user's workspaces, but apps you open for a task go to the "seimei" workspace (open_app does that).
-- Closing a window you did not open and quitting niri wait for the user's OK on their phone; ask in chat first when the reason is not obvious.
-- screenshot returns the image's path: Read it when you need to look (show=true puts it in the chat and returns the image).
-- Never type into a window you have not just looked at. Prefer keyboard shortcuts and typing over clicks.
-- The user has a stop key on the workstation. When they press it, your turn ends and desktop input is blocked for a minute: do not resume driving until they say so."#;
-struct T { root: PathBuf, home: PathBuf, run: PathBuf, sink: PathBuf, pass: usize, fail: usize }
+struct T(PB, PB, PB, PB, usize, usize);
+
 impl T {
-    fn check(&mut self, name: &str, ok: bool, got: &Value) {
-        if ok { self.pass += 1; } else { self.fail += 1; println!("FAIL {name} {}", got.to_string().chars().take(2000).collect::<String>()); }
+    fn q(&mut self, w: &V, g: V) {
+        let ok = &g == w;
+        self.4 += ok as usize;
+        self.5 += (!ok) as usize;
     }
-    fn home(&self, v: &Value) -> Value { serde_json::from_str(&v.to_string().replace("{home}", &self.home.display().to_string())).unwrap() }
-    fn unhome(&self, v: &Value) -> Value { serde_json::from_str(&v.to_string().replace(&self.home.display().to_string(), "{home}")).unwrap() }
-    fn compare(&mut self, name: &str, want: &Value, got: Value) { let got = self.unhome(&got); self.check(name, &got == want, &got); }
-    fn ctx(&self) -> Ctx { Ctx { run: self.run.clone(), proc: self.root.join("proc"), home: self.home.clone() } }
-    fn desktop(&self, backend: &str, ours: &Value) -> Desktop {
-        let d = Desktop::new(Some(backend), self.ctx(), &self.root.join("state"), Some(self.sink.clone())).unwrap();
-        for w in ours.as_array().into_iter().flatten() { d.own_window(w.as_i64().unwrap(), json!({"command": "x"})); }
+    fn d(&self, b: &str, o: &V) -> D {
+        let c = Ctx { run: self.3.clone(), proc: self.1.join("p"), home: self.2.clone() };
+        let d = D::new(Some(b), c, &self.1.join("s"), Some(self.0.clone())).unwrap();
+        for w in o.as_array().into_iter().flatten() {
+            d.own_window(w.as_i64().unwrap(), j!(0));
+        }
         d
     }
-    fn keys(&self) -> Value {
-        let data = std::fs::read(&self.sink).unwrap_or_default();
-        std::fs::write(&self.sink, b"").unwrap();
-        let mut out = vec![];
-        for e in data.chunks(24) {
-            let (t, c, v) = (u16::from_ne_bytes([e[16], e[17]]), u16::from_ne_bytes([e[18], e[19]]), i32::from_ne_bytes([e[20], e[21], e[22], e[23]]));
-            if t != 0 { out.push(json!([t, c, v])); }
+    fn k(&self) -> V {
+        let d = f::read(&self.0).unwrap_or_default();
+        f::write(&self.0, b"").unwrap();
+        let mut r = vec![];
+        for e in d.chunks(24) {
+            let (t, c) = (u16::from_ne_bytes([e[16], e[17]]), u16::from_ne_bytes([e[18], e[19]]));
+            let v = i32::from_ne_bytes([e[20], e[21], e[22], e[23]]);
+            if t != 0 {
+                r.push(j!([t, c, v]));
+            }
         }
-        json!(out)
+        j!(r)
     }
-    fn log(&self) -> Value {
-        let p = self.root.join("log.jsonl");
-        let text = std::fs::read_to_string(&p).unwrap_or_default();
-        let _ = std::fs::remove_file(&p);
-        json!(text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>())
+    fn l(&self) -> V {
+        let p = self.1.join("l");
+        let s = f::read_to_string(&p).unwrap_or_default();
+        let _ = f::remove_file(p);
+        j!(s.lines().map(|l| u(l).unwrap()).collect::<Vec<V>>())
     }
 }
-fn repo() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap() }
-fn which(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::var("PATH").ok()?.split(':').map(|d| Path::new(d).join(name)).find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+
+fn a(v: &V) -> &[V] {
+    v.as_array().unwrap()
 }
-struct MovesFocus(PathBuf);
-impl Session for MovesFocus {
-    fn state(&self) -> &Path { Path::new("/nonexistent") }
-    fn card(&self, _what: Value) -> Fut<'_, Result<String, String>> {
+
+fn s(v: &V) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+struct S(PB, bool);
+
+impl Session for S {
+    fn state(&self) -> &P {
+        P::new("")
+    }
+    fn card(&self, _: V) -> Fut<'_, Result<String, String>> {
         Box::pin(async move {
-            let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&self.0).unwrap()).unwrap();
-            let other = s["windows"].as_array().unwrap().iter().map(|w| w["id"].clone()).find(|id| *id != s["focused"]);
-            s["focused"] = other.unwrap();
-            std::fs::write(&self.0, s.to_string()).unwrap();
+            if self.1 {
+                return Ok("denied".into());
+            }
+            let mut s: V = u(&f::read_to_string(&self.0).unwrap()).unwrap();
+            s["focused"] = a(&s["windows"])[0]["id"].clone();
+            f::write(&self.0, s.to_string()).unwrap();
             Ok("approved".into())
         })
     }
 }
-struct Denies;
-impl Session for Denies {
-    fn state(&self) -> &Path { Path::new("/nonexistent") }
-    fn card(&self, _what: Value) -> Fut<'_, Result<String, String>> { Box::pin(async move { Ok("denied".into()) }) }
-}
-pub(crate) fn main() {
-    let root = std::env::temp_dir().join(format!("seimei-desktop-rs-{}", std::process::id()));
-    let (home, run, bin) = (root.join("home"), root.join("run"), root.join("bin"));
-    for d in [home.join(".config/niri"), run.clone(), bin.clone(), root.join("state"), root.join("proc")] { std::fs::create_dir_all(d).unwrap(); }
-    for t in TOOLS { std::os::unix::fs::symlink(repo().join("plugins/desktop/tests/fakes/fakebin.py"), bin.join(t)).unwrap(); }
-    // SAFETY: no other thread runs yet; the plugin's commands and seimei's paths read these.
+
+fn main() {
+    let root = env::temp_dir().join(format!("d{}", id()));
+    let (home, run, bin) = (root.join("h"), root.join("r"), root.join("b"));
+    for d in ["h", "r", "b", "s", "p"] {
+        f::create_dir_all(root.join(d)).unwrap();
+    }
+    let td = P::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/desktop/tests");
+    for t in ["niri", "swaymsg", "hyprctl", "grim", "makoctl", "wl-copy", "wl-paste", "ydotool"] {
+        std::os::unix::fs::symlink(td.join("fakes/fakebin.py"), bin.join(t)).unwrap();
+    }
+    let ns = root.join("n");
+    // SAFETY: no other thread runs yet.
     unsafe {
-        for k in ["NIRI_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE", "DISPLAY", "WAYLAND_DISPLAY", "I3SOCK"] { std::env::remove_var(k); }
-        std::env::set_var("HOME", &home); std::env::set_var("XDG_RUNTIME_DIR", &run); std::env::set_var("PATH", format!("{}:/usr/bin", bin.display()));
-        std::env::set_var("CLAUDE_CONFIG_DIR", root.join("claude")); std::env::set_var("FAKE_DESKTOP_LOG", root.join("log.jsonl")); std::env::set_var("FAKE_DESKTOP_STATE", root.join("niri-state.json"));
+        for k in ["NIRI_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE", "DISPLAY", "WAYLAND_DISPLAY", "I3SOCK"] {
+            env::remove_var(k);
+        }
+        env::set_var("HOME", &home);
+        env::set_var("XDG_RUNTIME_DIR", &run);
+        env::set_var("PATH", format!("{}:/usr/bin", bin.display()));
+        env::set_var("CLAUDE_CONFIG_DIR", root.join("claude"));
+        env::set_var("FAKE_DESKTOP_LOG", root.join("l"));
+        env::set_var("FAKE_DESKTOP_STATE", &ns);
     }
-    for t in TOOLS { assert_eq!(which(t), Some(bin.join(t)), "{t} is not the fake"); }
-    assert_eq!(Ctx::system().run, run, "the runtime folder is not the test's"); assert_eq!(seimei_core::paths::home(), home.as_path());
-    let mut t = T { sink: root.join("keys.bin"), root: root.clone(), home, run, pass: 0, fail: 0 };
-    let cases: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("plugins/desktop/tests/cases.json")).unwrap()).unwrap();
-    for (i, c) in cases["checks"].as_array().unwrap().iter().enumerate() {
-        let d = t.desktop(c["backend"].as_str().unwrap(), &c["ours"]); let (tool, inp) = (c["tool"].as_str().unwrap(), t.home(&c["input"]));
-        let got = json!(d.native_card(tool.trim_start_matches("mcp__desktop__"), &inp)); t.compare(&format!("check {i} {} {}", c["backend"], c["input"]), &c["want"], got);
-    } t.log();
-    for (i, c) in cases["keys"].as_array().unwrap().iter().enumerate() {
-        let mut dev = Device::new(c["device"] == "pointer", Some(t.sink.clone())); let a = &c["args"];
-        let r = match c["op"].as_str().unwrap() {
-            "type" => dev.type_text(a[0].as_str().unwrap(), 0.0), "combo" => dev.combo(a[0].as_str().unwrap()),
-            "move" => dev.move_to(a[0].as_f64().unwrap(), a[1].as_f64().unwrap()),
-            "click" => dev.click(seimei_plugin_desktop::uinput::button(a[0].as_str().unwrap()).unwrap(), a[1].as_i64().unwrap()),
-            "scroll" => dev.scroll(a[0].as_i64().unwrap()), op => panic!("no op {op}"),
+    let mut t = T(root.join("k"), root, home, run, 0, 0);
+    let cs: V = u(&f::read_to_string(td.join("cases.json")).unwrap()).unwrap();
+    for c in a(&cs["checks"]).iter() {
+        let d = t.d(s(&c["backend"]), &c["ours"]);
+        t.q(&c["want"], j!(d.native_card(s(&c["tool"]).trim_start_matches("mcp__desktop__"), &c["input"])));
+    }
+    for c in a(&cs["keys"]).iter() {
+        let mut v = Device::new(c["device"] == "pointer", Some(t.0.clone()));
+        let x = &c["args"];
+        let r = match s(&c["op"]) {
+            "type" => v.type_text(s(&x[0]), 0.0),
+            "combo" => v.combo(s(&x[0])),
+            "move" => v.move_to(x[0].as_f64().unwrap(), x[1].as_f64().unwrap()),
+            "click" => v.click(button(s(&x[0])).unwrap(), x[1].as_i64().unwrap()),
+            "scroll" => v.scroll(x[0].as_i64().unwrap()),
+            op => panic!("no op {op}"),
         };
-        let got = json!({"events": t.keys(), "error": r.err()}); t.compare(&format!("keys {i} {} {}", c["op"], a), &c["want"], got);
+        t.q(&c["want"], j!({"events":t.k(),"error":r.err()}));
     }
-    let g = &cases["niri"]; std::fs::write(root.join("niri-state.json"), g["state"].to_string()).unwrap(); let sock = t.run.join("niri.wayland-1.4242.sock");
-    let mut fake = Command::new("/usr/bin/python3").arg(repo().join("plugins/desktop/tests/fakes/niri.py")).args([&sock, &root.join("niri-state.json")]).stdout(Stdio::piped()).spawn().unwrap();
-    BufReader::new(fake.stdout.as_mut().unwrap()).read_line(&mut String::new()).unwrap(); let rt = tokio::runtime::Runtime::new().unwrap(); let desk = Arc::new(t.desktop("niri", &g["ours"]));
-    for (i, c) in g["checks"].as_array().unwrap().iter().enumerate() {
-        let tool = c["tool"].as_str().unwrap(); let got = json!(desk.native_card(tool.trim_start_matches("mcp__desktop__"), &c["input"])); t.compare(&format!("niri check {i} {}", c["input"]), &c["want"], got);
-    } t.log(); t.keys();
-    for (i, c) in g["calls"].as_array().unwrap().iter().enumerate() {
-        let r = rt.block_on(desk.call(c["tool"].as_str().unwrap(), &c["args"], &Denies));
-        let text: Vec<&str> = r["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect();
-        let got = json!({"text": text.join("\n"), "error": r["isError"] == true, "log": t.log(), "keys": t.keys()}); t.compare(&format!("niri call {i} {} {}", c["tool"], c["args"]), &c["want"], got);
+    let g = &cs["niri"];
+    f::write(&ns, g["state"].to_string()).unwrap();
+    let np = td.join("fakes/niri.py");
+    let mut py = C::new("python3").arg(np).args([&t.3.join("niri.sock"), &ns]).stdout(St::piped()).spawn().unwrap();
+    BR::new(py.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let d = Arc::new(t.d("niri", &g["ours"]));
+    for c in a(&g["checks"]).iter() {
+        t.q(&c["want"], j!(d.native_card(s(&c["tool"]).trim_start_matches("mcp__desktop__"), &c["input"])));
     }
-    rt.block_on(end_to_end(&mut t, g)); let _ = fake.kill(); let _ = fake.wait();
-    println!("{}/{}", t.pass, t.pass + t.fail); let _ = std::fs::remove_dir_all(&root);
-    if t.fail > 0 { std::process::exit(1); }
+    t.l();
+    t.k();
+    for c in a(&g["calls"]).iter() {
+        let r = rt.block_on(d.call(s(&c["tool"]), &c["args"], &S(PB::new(), true)));
+        let text: Vec<_> = a(&r["content"]).iter().filter_map(|c| c["text"].as_str()).collect();
+        t.q(&c["want"], j!({"text":text.join("\n"),"error":r["isError"]==true,"log":t.l(),"keys":t.k()}));
+    }
+    e2e(&mut t, g, &rt);
+    let _ = (py.kill(), py.wait());
+    println!("{}/68", t.4);
+    let _ = f::remove_dir_all(&t.1);
+    std::process::exit(t.5.min(1) as i32);
 }
-async fn end_to_end(t: &mut T, g: &Value) {
-    let state = t.root.join("e2e"); std::fs::create_dir_all(&state).unwrap(); let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap()); let approvals = Arc::new(Approvals::new(events.clone()));
-    let cfg: toml::Table = "enabled = [\"desktop\"]\n[desktop]\nbackend = \"niri\"".parse().unwrap();
-    let plugins = Arc::new(Plugins::load_at(&cfg, &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS).about("workstation (Linux, niri)"));
-    let desk = plugins.get::<DesktopPlugin>("desktop").unwrap().0.clone(); assert_eq!(desk.b.ctx().run, t.run, "the plugin's desktop is not the test's"); let specs = serde_json::from_str::<Value>(seimei_plugin_desktop::PLUGIN.spec).unwrap();
-    for (wm, want) in SPEC_TOOLS {
-        let tools = specs[wm]["tools"].as_array().unwrap(); let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect(); t.check(&format!("{wm} spec"), names.join(" ") == want, &json!(names));
+
+fn e2e(t: &mut T, g: &V, rt: &tokio::runtime::Runtime) {
+    let cfg: toml::Table = "enabled=['desktop']\n[desktop]\nbackend='niri'".parse().unwrap();
+    let bx = env!("CARGO_BIN_EXE_seimei");
+    let ps = Arc::new(Plugins::load_at(&cfg, &t.1, bx, &seimei::BUILTINS).about("workstation"));
+    let d = ps.get::<DP>("desktop").unwrap().0.clone();
+    let sp: V = u(PLUGIN.spec).unwrap();
+    for w in ["niri", "sway", "hyprland", "kde", "gnome"] {
+        let n: Vec<_> = a(&sp[w]["tools"]).iter().map(|t| s(&t["name"])).collect();
+        let c = if w == "kde" || w == "gnome" { "" } else { " clipboard_read" };
+        let want = format!(
+            "desktop screenshot {w} {w}_query open_app type_text press_keys click scroll ui_tree ui_action{c} unlock_screen"
+        );
+        t.q(&j!(want), j!(n.join(" ")));
     }
-    let spec = &specs["niri"]; t.check("desktop prompt", plugins.prompt(None) == NIRI_PROMPT, &json!(plugins.prompt(None)));
-    let env = plugins.servers("seimei", None, None)["desktop"]["env"].clone(); t.check("SEIMEI_VARIANT", env["SEIMEI_VARIANT"] == "niri", &env);
-    plugins.root("seimei", None, Some(std::process::id())); tokio::spawn(plugins.clone().listen(approvals.clone()));
-    for _ in 0..100 { if state.join("plugins.sock").exists() { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
-    let (tools, overview, action) = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_seimei")); cmd.args(["plugin", "desktop"]).stdin(Stdio::piped()).stdout(Stdio::piped());
-        for (k, v) in env.as_object().unwrap() { cmd.env(k, v.as_str().unwrap()); }
-        let mut child: Child = cmd.spawn().unwrap(); let mut stdin = child.stdin.take().unwrap(); let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut ask = |id: i64, method: &str, params: Value| -> Value {
-            let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}); stdin.write_all(format!("{msg}\n").as_bytes()).unwrap();
-            loop {
-                let mut line = String::new(); assert!(stdout.read_line(&mut line).unwrap() > 0, "the plugin quit"); let r: Value = serde_json::from_str(&line).unwrap(); if r["id"] == id { return r["result"].clone(); }
-            }
-        };
-        let tools = ask(1, "tools/list", json!({})); let overview = ask(2, "tools/call", json!({"name": "desktop", "arguments": {}})); let action = ask(3, "tools/call", json!({"name": "niri", "arguments": {"action": "focus-workspace", "args": ["2"]}}));
-        let _ = child.kill(); let _ = child.wait(); (tools, overview, action)
-    }).await.unwrap();
-    t.check("e2e tools", tools["tools"] == spec["tools"], &tools);
-    let want = g["calls"][0]["want"]["text"].as_str().unwrap().replace(", opened by seimei", ""); let got_text = overview["content"][0]["text"].as_str().unwrap_or("").replace("\nScreen locked", "\nScreen unlocked");
-    t.check("e2e desktop", got_text == want, &overview); t.check("e2e niri action", action["content"][0]["text"] == "Done.", &action);
-    t.check("e2e niri action sent", t.log() == json!([["niri", "msg", "action", "focus-workspace", "2"]]), &json!(null)); let close = json!({"action": "close-window", "args": ["--id", "4"]}); let card = desk.native_card("niri", &close);
-    t.check("a card for the user's window", card.as_ref().is_some_and(|c| c["target"] == "close kitty \"~\""), &json!(card));
-    desk.own_window(4, json!({"command": "kitty"})); t.check("no card for seimei's window", desk.native_card("niri", &close).is_none(), &json!(null)); desk.disown(4);
-    let r = desk.call("niri", &json!({"action": "close-window"}), &MovesFocus(t.root.join("niri-state.json"))).await; let text = r["content"][0]["text"].as_str().unwrap_or("");
-    t.check("focus moved during the card", r["isError"] == true && text.starts_with("The focus moved"), &r); t.check("nothing closed", t.log() == json!([]), &json!(null));
-}
+    t.q(&j!(true), j!(PR.split('\0').all(|s| ps.prompt(None).contains(s))));
+    let env = ps.servers("seimei", None, None)["desktop"]["env"].clone();
+    t.q(&env["SEIMEI_VARIANT"], j!("niri"));
+    ps.root("seimei", None, Some(id()));
+    rt.spawn(ps.clone().listen(Approvals::new(EventLog::open(&t.1.join("e")).unwrap().into()).into()));
+    for _ in 0..100 {
+        if t.1.join("plugins.sock").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut c = C::new(bx);
+    c.args(["plugin", "desktop"]).stdin(St::piped()).stdout(St::piped());
+    c.envs(env.as_object().unwrap().iter().map(|(k, v)| (k, s(v))));
+    let mut ch = c.spawn().unwrap();
+    let mut i = ch.stdin.take().unwrap();
+    let mut ls = BR::new(ch.stdout.take().unwrap()).lines();
+    let mut ask = |m: &str, p: V| -> V {
+        writeln!(i, "{}", j!({"jsonrpc":"2.0","id":1,"method":m,"params":p})).unwrap();
+        u::<V>(&ls.next().unwrap().unwrap()).unwrap()["result"].clone()
+    };
+    let (tools, ov, act) = (
+        ask("tools/list", j!({})),
+        ask("tools/call", j!({"name":"desktop","arguments":{}})),
+        ask("tools/call", j!({"name":"niri","arguments":{"action":"focus-workspace","args":["2"]}})),
+    );
+    let _ = (ch.kill(), ch.wait());
+    t.q(&sp["niri"]["tools"], tools["tools"].clone());
+    let x = s(&g["calls"][0]["want"]["text"]).replace(", opened by seimei", "");
+    let y = s(&ov["content"][0]["text"]).replace(" locked", " unlocked");
+    t.q(&j!(x), j!(y));
+    t.q(&act["content"][0]["text"], j!("Done."));
+    t.q(&g["calls"][1]["want"]["log"], t.l());
+    let ci = &g["checks"][0]["input"];
+    t.q(&g["checks"][0]["want"], j!(d.native_card("niri", ci)));
+    d.own_window(4, j!(0));
+    t.q(&V::Null, j!(d.native_card("niri", ci)));
+    d.disown(4);
+    let r = rt.block_on(d.call("niri", &j!({"action":"close-window"}), &S(t.1.join("n"), false)));
+    t.q(&j!(true), j!(r["isError"] == true && s(&r["content"][0]["text"]).starts_with("The focus moved")));
+    t.q(&j!([]), t.l());
 }

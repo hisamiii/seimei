@@ -1,101 +1,170 @@
-//! niri through its JSON socket; the socket is looked up on every call so seimei outlives restarts.
-use super::backend::{
-    Backend, Ctx, Emit, Env, Meta, Ours, digits, exec, hit_exec, hit_exit, mako_rows, one_of, private_file,
-    session_socket,
-};
-use regex::Regex;
+use super::backend::*;
 use seimei_core::plugins::ipc;
-use seimei_core::util::{as_text, sh_quote, token_urlsafe, truthy};
+use seimei_core::util::*;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::fs;
 use std::time::Duration;
-const QUERIES: [&str; 8] =
+const QS: [&str; 8] =
     ["outputs", "workspaces", "windows", "focused-window", "focused-output", "layers", "keyboard-layouts", "version"];
-#[rustfmt::skip] static DISPLAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^niri\.(wayland-\d+)\.\d+\.sock$").unwrap());
-#[rustfmt::skip] pub struct Niri { ctx: Ctx }
-#[rustfmt::skip] fn down() -> String { "no desktop session (niri is not running)".into() }
-#[rustfmt::skip] fn window(mut w: Value) -> Value { w["pos"] = w["layout"]["pos_in_scrolling_layout"].clone(); w }
-#[rustfmt::skip]
+pub struct Niri(Base);
 impl Niri {
-    pub fn new(ctx: Ctx) -> Niri { Niri { ctx } }
-    fn socket(&self) -> Option<PathBuf> { session_socket(&self.ctx, "niri.", ".sock") }
-    fn ipc(&self, request: &str) -> Result<Value, String> {
-        let sock = self.socket().ok_or_else(down)?;
-        let reply = ipc::request_blocking(&sock, &json!(request), Duration::from_secs(5)).map_err(|e| if let Some(p) = e.strip_prefix("parse: ") { format!("niri: {p}") } else { e })?;
-        if let Some(e) = reply.get("Err") { return Err(as_text(e)); } let ok = reply["Ok"].clone();
-        Ok(match ok.get(request) { Some(v) if ok.is_object() => v.clone(), _ => ok })
+    pub fn new(c: Ctx) -> Niri {
+        Niri(Base::new(c, &META, None))
     }
-    fn act(&self, args: &[&str]) -> Result<String, String> {
-        let mut argv = vec!["niri", "msg", "action"]; argv.extend(args); let r = exec(&argv, &self.env()?, None, 10.0)?;
-        if r.code != 0 { let e = if r.err().is_empty() { r.text() } else { r.err() }; let e = e.trim(); return Err(if e.is_empty() { format!("niri action {} failed", args[0]) } else { e.into() }); } Ok(r.text().trim().into())
+    fn sock(&self) -> Option<std::path::PathBuf> {
+        session_socket(&self.0.c, "niri.", ".sock")
     }
-    fn save_clipboard(env: &Env) -> Option<(String, Vec<u8>)> {
-        let types = exec(&["wl-paste", "--list-types"], env, None, 2.0).ok()?.text(); let types: Vec<&str> = types.split_whitespace().collect(); let kind = types.iter().find(|t| t.starts_with("text/plain;charset=utf-8")).or(types.first())?.to_string();
-        let data = exec(&["wl-paste", "-n", "-t", &kind], env, None, 3.0).ok()?.stdout; (data.len() < 64 << 20).then_some((kind, data))
+    fn ipc(&self, req: &str) -> Result<Value, String> {
+        let s = self.sock().ok_or("niri is not running")?;
+        let r = ipc::request_blocking(&s, &json!(req), Duration::from_secs(5))?;
+        if let Some(e) = r.get("Err") {
+            return Err(as_text(e));
+        }
+        let ok = r["Ok"].clone();
+        Ok(match ok.get(req) {
+            Some(v) if ok.is_object() => v.clone(),
+            _ => ok,
+        })
     }
-    fn restore_clipboard(&self, saved: Option<(String, Vec<u8>)>) {
-        let r = match saved { None => self.act(&["spawn", "--", "wl-copy", "--clear"]), Some((kind, data)) => (|| { let path = std::env::temp_dir().join(format!("seimei-clip-{}", token_urlsafe(6))); private_file(&path, &data)?; self.act(&["spawn-sh", "--", &format!("wl-copy -t {} < {}; rm -f {}", sh_quote(&kind), path.display(), path.display())]) })() };
-        if r.is_err() { eprintln!("seimei: could not restore the clipboard"); }
-    }
-    fn dismiss_shot_notice(env: &Env, path: &str) {
-        for _ in 0..20 {
-            let Ok(r) = exec(&["makoctl", "list", "-j"], env, None, 2.0) else { return }; let Some(shown) = mako_rows(&r.text()) else { return };
-            let mine: Vec<&Value> = shown.iter().filter(|n| n.to_string().contains(path)).collect();
-            if !mine.is_empty() { for n in mine { let id = if n["id"].is_object() { &n["id"]["data"] } else { &n["id"] }; let _ = exec(&["makoctl", "dismiss", "-n", &as_text(id), "--no-history"], env, None, 2.0); } return; }
-            std::thread::sleep(Duration::from_millis(50)); }
+    fn act(&self, a: &[&str]) -> Result<String, String> {
+        let mut v = vec!["niri", "msg", "action"];
+        v.extend(a);
+        let r = exec(&v, &self.env()?, None, 10.0)?;
+        if r.code != 0 {
+            let e = if r.err().is_empty() { r.text() } else { r.err() };
+            let e = e.trim();
+            return Err(if e.is_empty() { a[0].to_string() } else { e.into() });
+        }
+        Ok(r.text().trim().into())
     }
 }
-#[rustfmt::skip] fn png_complete(path: &std::path::Path) -> bool { let Ok(mut f) = std::fs::File::open(path) else { return false }; let Ok(len) = f.metadata().map(|m| m.len()) else { return false }; if len < 8 || f.seek(SeekFrom::End(-8)).is_err() { return false; } let mut tail = [0u8; 8]; f.read_exact(&mut tail).is_ok() && &tail == b"IEND\xaeB`\x82" }
-#[rustfmt::skip] const META: Meta = Meta { name: "niri", label: "niri", cli: "`niri msg`, grim or ydotool", restarts: "niri", ends: "quitting niri", action_cmd: "niri msg action" };
-#[rustfmt::skip]
+fn png(p: &std::path::Path) -> bool {
+    let Ok(d) = fs::read(p) else { return false };
+    d.len() >= 8 && d.ends_with(b"IEND\xaeB`\x82")
+}
+const META: Meta = Meta {
+    n: "niri",
+    l: "niri",
+    cli: "`niri msg`, grim or ydotool",
+    rs: "niri",
+    ends: "quitting niri",
+    cmd: "niri msg action",
+};
 impl Backend for Niri {
-    crate::impl_backend! { this, meta: META, ctx: &this.ctx, env: {
-        let sock = this.socket().ok_or_else(down)?; let mut e = vec![("NIRI_SOCKET".to_string(), sock.display().to_string())];
-        let name = sock.file_name().and_then(|n| n.to_str()).unwrap_or(""); if let Some(m) = DISPLAY.captures(name) { e.push(("WAYLAND_DISPLAY".into(), m[1].to_string())); } Ok(e)
-    }, session: Some(this.socket()?.file_name()?.to_str()?.to_string()) }
-    fn windows(&self) -> Result<Vec<Value>, String> { Ok(self.ipc("Windows")?.as_array().cloned().unwrap_or_default().into_iter().map(window).collect()) }
-    fn workspaces(&self) -> Result<Vec<Value>, String> { Ok(self.ipc("Workspaces")?.as_array().cloned().unwrap_or_default()) }
-    fn outputs(&self) -> Result<Vec<(String, Value)>, String> { let outs = self.ipc("Outputs")?; Ok(outs.as_object().cloned().unwrap_or_default().into_iter().filter(|(_, o)| truthy(&o["logical"])).map(|(n, o)| (n, o["logical"].clone())).collect()) }
-    fn focused_id(&self) -> Option<i64> { self.ipc("FocusedWindow").ok()?["id"].as_i64() }
-    fn layouts(&self) -> Result<Option<Value>, String> { Ok(Some(self.ipc("KeyboardLayouts")?).filter(|v| !v.is_null())) }
-    fn query(&self, what: &str) -> Result<String, String> { if !QUERIES.contains(&what) { return Err(one_of(&QUERIES)); } let r = exec(&["niri", "msg", "--json", what], &self.env()?, None, 10.0)?.ok(&format!("niri msg {what}"))?; let v: Value = serde_json::from_str(&r.text()).map_err(|e| format!("niri msg {what} is not JSON: {e}"))?; Ok(v.to_string()) }
-    fn action(&self, args: &[String]) -> Result<String, String> { self.act(&args.iter().map(String::as_str).collect::<Vec<_>>()) }
-    fn action_hit(&self, args: &[String], ours: &Ours) -> Option<String> {
-        match args.first()?.as_str() {
-            "quit" => hit_exit("quit niri"), "spawn" | "spawn-sh" => hit_exec(&args[1..]),
+    fn base(&self) -> &Base {
+        &self.0
+    }
+    fn env(&self) -> Result<Env, String> {
+        let s = self.sock().ok_or("niri is not running")?;
+        let mut e = vec![("NIRI_SOCKET".into(), s.display().to_string())];
+        if let Some(w) = s.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('.').nth(1)) {
+            e.push(("WAYLAND_DISPLAY".into(), w.into()));
+        }
+        Ok(e)
+    }
+    fn session(&self) -> Option<String> {
+        Some(self.sock()?.file_name()?.to_str()?.to_string())
+    }
+    fn fid(&self) -> Option<i64> {
+        self.ipc("FocusedWindow").ok()?["id"].as_i64()
+    }
+    fn data(&self, w: &str) -> Result<Value, String> {
+        Ok(match w {
+            "windows" => {
+                let mut v = self.ipc("Windows")?;
+                if let Some(a) = v.as_array_mut() {
+                    for w in a {
+                        w["pos"] = w["layout"]["pos_in_scrolling_layout"].clone();
+                    }
+                }
+                v
+            }
+            "workspaces" => self.ipc("Workspaces")?,
+            "outputs" => {
+                let mut o = self.ipc("Outputs")?;
+                if let Some(m) = o.as_object_mut() {
+                    m.retain(|_, v| truthy(&v["logical"]));
+                    for v in m.values_mut() {
+                        *v = v["logical"].clone();
+                    }
+                }
+                o
+            }
+            "layouts" => self.ipc("KeyboardLayouts")?,
+            _ => return Err(one_of(&["windows", "workspaces", "outputs", "layouts"])),
+        })
+    }
+    fn query(&self, w: &str) -> Result<String, String> {
+        if !QS.contains(&w) {
+            return Err(one_of(&QS));
+        }
+        let r = exec(&["niri", "msg", "--json", w], &self.env()?, None, 10.0)?.ok(&format!("niri msg {w}"))?;
+        let v: Value = serde_json::from_str(&r.text()).map_err(|e| e.to_string())?;
+        Ok(v.to_string())
+    }
+    fn act(&self, a: &[String]) -> Result<String, String> {
+        self.act(&a.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+    fn hit(&self, a: &[String], ours: &Ours) -> Option<String> {
+        match a.first()?.as_str() {
+            "quit" => hit_exit("quit niri"),
+            "spawn" | "spawn-sh" => hit_exec(&a[1..]),
             "close-window" => {
-                for (i, a) in args.iter().enumerate() { if a == "--id" && args.get(i + 1).is_some_and(|n| digits(n)) { return self.close_hit(args[i + 1].parse().ok(), ours); } if let Some(n) = a.strip_prefix("--id=").filter(|n| digits(n)) { return self.close_hit(n.parse().ok(), ours); } }
-                self.close_hit(None, ours)
+                let id = a.iter().enumerate().find_map(|(i, x)| {
+                    if x == "--id" {
+                        a.get(i + 1).filter(|n| digits(n)).and_then(|n| n.parse().ok())
+                    } else {
+                        x.strip_prefix("--id=").filter(|n| digits(n)).and_then(|n| n.parse().ok())
+                    }
+                });
+                self.close_hit(id, ours)
             }
             _ => None,
         }
     }
-    fn focus(&self, wid: i64) -> Result<(), String> { self.act(&["focus-window", "--id", &wid.to_string()]).map(drop) }
-    fn move_to_workspace(&self, wid: i64, workspace: &str) -> Result<(), String> { self.act(&["move-window-to-workspace", "--window-id", &wid.to_string(), "--focus", "false", workspace]).map(drop) }
-    fn to_named_workspace(&self, wid: i64, name: &str) -> Result<(), String> {
-        let spaces = self.workspaces()?;
-        if !spaces.iter().any(|s| s["name"] == name) {
-            let w = self.window(wid)?.ok_or_else(|| format!("no window {wid}"))?; let ws = spaces.iter().find(|s| s["id"] == w["workspace_id"]).ok_or("no workspace for the window")?;
-            let last = spaces.iter().filter(|s| s["output"] == ws["output"] && s["active_window_id"].is_null()).max_by_key(|s| s["idx"].as_i64().unwrap_or(0)).ok_or("no empty workspace to name")?; self.act(&["set-workspace-name", "--workspace", &as_text(&last["idx"]), name])?;
-        } self.move_to_workspace(wid, name)
+    fn ctl(&self, op: &str, w: i64, arg: &str) -> Result<(), String> {
+        match op {
+            "focus" => self.act(&["focus-window", "--id", &w.to_string()]).map(drop),
+            "move" => self
+                .act(&["move-window-to-workspace", "--window-id", &w.to_string(), "--focus", "false", arg])
+                .map(drop),
+            "layout" => self.act(&["switch-layout", arg]).map(drop),
+            "named" => {
+                let ss = self.spaces()?;
+                if !ss.iter().any(|s| s["name"] == arg) {
+                    let win = self.win(w)?.ok_or_else(|| format!("no window {w}"))?;
+                    let ws = ss.iter().find(|s| s["id"] == win["workspace_id"]).ok_or("no workspace")?;
+                    let last = ss
+                        .iter()
+                        .filter(|s| s["output"] == ws["output"] && s["active_window_id"].is_null())
+                        .max_by_key(|s| s["idx"].as_i64().unwrap_or(0))
+                        .ok_or("no empty workspace")?;
+                    self.act(&["set-workspace-name", "--workspace", &as_text(&last["idx"]), arg])?;
+                }
+                self.ctl("move", w, arg)
+            }
+            _ => Err(op.into()),
+        }
     }
-    fn switch_layout(&self, idx: i64) -> Result<(), String> { self.act(&["switch-layout", &idx.to_string()]).map(drop) }
-    fn spawn_sh(&self, script: &str) -> Result<(), String> { self.act(&["spawn-sh", "--", script]).map(drop) }
-    fn window_shot(&self, wid: i64) -> Result<Vec<u8>, String> {
-        let (e, saved) = (self.env()?, Self::save_clipboard(&self.env()?)); let dir = std::env::temp_dir().join(format!("seimei-shot-{}", token_urlsafe(6)));
-        std::fs::create_dir(&dir).map_err(|e| e.to_string())?; let path = dir.join("w.png"); let p = path.display().to_string(); let shot = (|| { self.act(&["screenshot-window", "--id", &wid.to_string(), "--write-to-disk", "true", "--path", &p])?; for _ in 0..60 { if path.metadata().is_ok_and(|m| m.len() > 0) && png_complete(&path) { return std::fs::read(&path).map_err(|e| e.to_string()); } std::thread::sleep(Duration::from_millis(50)); } Err("niri did not write the window shot".to_string()) })();
-        self.restore_clipboard(saved); Self::dismiss_shot_notice(&e, &p); let _ = std::fs::remove_file(&path); let _ = std::fs::remove_dir(&dir); shot
+    fn spawn_sh(&self, s: &str) -> Result<(), String> {
+        self.act(&["spawn-sh", "--", s]).map(drop)
     }
-    fn events(&self, emit: Emit) -> Result<(), String> {
-        let mut s = UnixStream::connect(self.socket().ok_or_else(down)?).map_err(|e| e.to_string())?; s.write_all(b"\"EventStream\"\n").map_err(|e| e.to_string())?;
-        let mut lines = BufReader::new(s.try_clone().map_err(|e| e.to_string())?).lines();
-        let first = lines.next().ok_or("niri closed the stream")?.map_err(|e| e.to_string())?; serde_json::from_str::<Value>(&first).map_err(|e| e.to_string())?; emit("up", Value::Null);
-        for line in lines {
-            let ev: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?; let Some((kind, body)) = ev.as_object().and_then(|o| o.iter().next()) else { continue };
-            match kind.as_str() { "WindowsChanged" => emit("windows", Value::Array(body["windows"].as_array().cloned().unwrap_or_default().into_iter().map(window).collect())), "WindowOpenedOrChanged" => emit("opened", window(body["window"].clone())), "WindowClosed" => emit("closed", body["id"].clone()), "WindowUrgencyChanged" => emit("urgent", json!([body["id"], body["urgent"]])), _ => {} }
-        } Ok(())
+    fn shot(&self, w: i64) -> Result<Vec<u8>, String> {
+        let d = std::env::temp_dir().join(format!("seimei-shot-{}", token_urlsafe(6)));
+        fs::create_dir(&d).map_err(|e| e.to_string())?;
+        let p = d.join("w.png");
+        let r = (|| {
+            let s = p.display().to_string();
+            self.act(&["screenshot-window", "--id", &w.to_string(), "--write-to-disk", "true", "--path", &s])?;
+            for _ in 0..60 {
+                if png(&p) {
+                    return fs::read(&p).map_err(|e| e.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err("no shot".into())
+        })();
+        let _ = fs::remove_dir_all(&d);
+        r
     }
 }

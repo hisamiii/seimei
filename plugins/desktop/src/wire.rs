@@ -1,56 +1,114 @@
-//! Minimal Wayland wire client for KWin's Plasma window and virtual desktop protocols.
-use std::io::{Read, Write};
+#![allow(non_snake_case)]
+use std::io::{
+    ErrorKind::{TimedOut, WouldBlock},
+    Read, Write,
+};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
-#[rustfmt::skip] pub struct Global { pub name: u32, pub iface: String, pub version: u32 }
-#[rustfmt::skip] pub struct Conn { sock: UnixStream, next: u32, buf: Vec<u8>, label: String, registry: u32, pub globals: Vec<Global> }
-#[rustfmt::skip] pub fn string(s: &str) -> Vec<u8> { let mut b = (s.len() as u32 + 1).to_le_bytes().to_vec(); b.extend(s.as_bytes()); b.push(0); while b.len() % 4 != 0 { b.push(0); } b }
-#[rustfmt::skip] pub fn words(v: &[u32]) -> Vec<u8> { v.iter().flat_map(|w| w.to_le_bytes()).collect() }
-#[rustfmt::skip] pub struct Args<'a> { b: &'a [u8], at: usize }
-#[rustfmt::skip]
-impl<'a> Args<'a> {
-    pub fn new(b: &'a [u8]) -> Args<'a> { Args { b, at: 0 } }
-    pub fn uint(&mut self) -> u32 { let v = self.b.get(self.at..self.at + 4).map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap())); self.at += 4; v }
-    pub fn int(&mut self) -> i32 { self.uint() as i32 }
-    pub fn bytes(&mut self) -> &'a [u8] { let n = self.uint() as usize; let v = self.b.get(self.at..self.at + n).unwrap_or(&[]); self.at += n.div_ceil(4) * 4; v }
-    pub fn string(&mut self) -> String { let b = self.bytes(); String::from_utf8_lossy(b.strip_suffix(&[0]).unwrap_or(b)).into_owned() }
+pub struct C {
+    s: UnixStream,
+    n: u32,
+    pub g: Vec<(u32, String, u32)>,
 }
-#[rustfmt::skip]
-impl Conn {
-    pub fn open(socket: &Path, label: &str) -> Result<Conn, String> {
-        let sock = UnixStream::connect(socket).map_err(|e| format!("{label}: {e}"))?; sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        let mut c = Conn { sock, next: 2, buf: vec![], label: label.into(), registry: 0, globals: vec![] };
-        c.registry = c.id(); c.send(1, 1, &words(&[c.registry]))?; let reg = c.registry; let mut globals = vec![];
-        c.sync(|obj, op, body| { if obj == reg && op == 0 { let mut a = Args::new(body); let (name, iface, version) = (a.uint(), a.string(), a.uint()); globals.push(Global { name, iface, version }); } })?;
-        c.globals = globals; Ok(c)
+fn u(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b.try_into().unwrap())
+}
+fn er(e: std::io::Error) -> String {
+    if matches!(e.kind(), WouldBlock | TimedOut) { "timed out".into() } else { e.to_string() }
+}
+pub fn S(s: &str) -> Vec<u8> {
+    let mut b = W(&[s.len() as u32 + 1]);
+    b.extend(s.as_bytes());
+    b.resize((b.len() + 4) & !3, 0);
+    b
+}
+pub fn W(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+pub struct A<'a>(pub &'a [u8], pub usize);
+impl<'a> A<'a> {
+    pub fn u(&mut self) -> u32 {
+        let v = self.0.get(self.1..self.1 + 4).map_or(0, u);
+        self.1 += 4;
+        v
     }
-    pub fn wait_forever(&mut self) { self.sock.set_read_timeout(None).ok(); }
-    pub fn id(&mut self) -> u32 { self.next += 1; self.next - 1 }
-    pub fn has(&self, iface: &str) -> bool { self.globals.iter().any(|g| g.iface == iface) }
-    pub fn bind(&mut self, iface: &str, max: u32) -> Result<(u32, u32), String> { let g = self.globals.iter().find(|g| g.iface == iface).ok_or_else(|| format!("{} does not offer {iface}", self.label))?; let (name, version) = (g.name, g.version.min(max)); Ok((self.bind_name(name, iface, version)?, version)) }
-    pub fn bind_name(&mut self, name: u32, iface: &str, version: u32) -> Result<u32, String> { let id = self.id(); let mut args = words(&[name]); args.extend(string(iface)); args.extend(words(&[version, id])); self.send(self.registry, 0, &args)?; Ok(id) }
-    pub fn create(&mut self, obj: u32, op: u16, s: &str) -> Result<u32, String> { let id = self.id(); let mut args = words(&[id]); args.extend(string(s)); self.send(obj, op, &args)?; Ok(id) }
-    pub fn send(&mut self, obj: u32, op: u16, args: &[u8]) -> Result<(), String> { let mut m = words(&[obj, ((8 + args.len() as u32) << 16) | op as u32]); m.extend(args); self.sock.write_all(&m).map_err(|e| e.to_string()) }
-    pub fn event(&mut self) -> Result<(u32, u16, Vec<u8>), String> { loop { if let Some(e) = self.parse()? { return Ok(e); } self.fill()?; } }
-    pub fn event_within(&mut self, d: Duration) -> Result<Option<(u32, u16, Vec<u8>)>, String> {
-        if let Some(e) = self.parse()? { return Ok(Some(e)); }
-        self.sock.set_read_timeout(Some(d)).ok(); let r = self.fill(); self.sock.set_read_timeout(None).ok();
-        match r { Err(e) if e.ends_with("timed out") => Ok(None), Err(e) => Err(e), Ok(()) => self.parse() }
+    pub fn s(&mut self) -> String {
+        let n = self.u() as usize;
+        let v = self.0.get(self.1..self.1 + n).unwrap_or(&[]);
+        self.1 += n.div_ceil(4) * 4;
+        String::from_utf8_lossy(v.strip_suffix(&[0]).unwrap_or(v)).into_owned()
     }
-    fn parse(&mut self) -> Result<Option<(u32, u16, Vec<u8>)>, String> {
-        if self.buf.len() < 8 { return Ok(None); }
-        let obj = u32::from_le_bytes(self.buf[0..4].try_into().unwrap()); let so = u32::from_le_bytes(self.buf[4..8].try_into().unwrap());
-        let (size, op) = ((so >> 16) as usize, (so & 0xffff) as u16); if size < 8 || self.buf.len() < size { return Ok(None); }
-        let body: Vec<u8> = self.buf[8..size].to_vec(); self.buf.drain(..size);
-        if obj == 1 && op == 0 { let mut a = Args::new(&body); let (_, _, text) = (a.uint(), a.uint(), a.string()); return Err(format!("{} refused it: {text}", self.label)); }
-        Ok(Some((obj, op, body)))
+}
+impl C {
+    pub fn open(p: &Path) -> Result<C, String> {
+        let s = UnixStream::connect(p).map_err(er)?;
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut c = C { s, n: 1, g: vec![] };
+        c.w(1, 1, &W(&[2]))?;
+        let mut g = vec![];
+        c.y(|o, op, b| {
+            if o == 2 && op == 0 {
+                let mut a = A(b, 0);
+                g.push((a.u(), a.s(), a.u()));
+            }
+        })?;
+        c.g = g;
+        Ok(c)
     }
-    fn fill(&mut self) -> Result<(), String> {
-        let mut chunk = [0u8; 16384];
-        let n = match self.sock.read(&mut chunk) { Ok(n) => n, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err(format!("{} did not answer: timed out", self.label)), Err(e) => return Err(format!("{} did not answer: {e}", self.label)) };
-        if n == 0 { return Err(format!("{} closed the connection", self.label)); } self.buf.extend(&chunk[..n]); Ok(())
+    fn id(&mut self) -> u32 {
+        self.n += 1;
+        self.n
     }
-    pub fn until(&mut self, callback: u32, mut each: impl FnMut(u32, u16, &[u8])) -> Result<(), String> { loop { let (obj, op, body) = self.event()?; if obj == callback && op == 0 { return Ok(()); } each(obj, op, &body); } }
-    pub fn sync(&mut self, each: impl FnMut(u32, u16, &[u8])) -> Result<(), String> { let cb = self.id(); self.send(1, 0, &words(&[cb]))?; self.until(cb, each) }
+    pub fn b(&mut self, i: &str, m: u32) -> Result<(u32, u32), String> {
+        let x = self.g.iter().find(|x| x.1 == i).ok_or(format!("no {i}"))?;
+        let (n, v) = (x.0, x.2.min(m));
+        Ok((self.bn(n, i, v)?, v))
+    }
+    pub fn bn(&mut self, n: u32, i: &str, v: u32) -> Result<u32, String> {
+        let id = self.id();
+        let mut a = W(&[n]);
+        a.extend(S(i));
+        a.extend(W(&[v, id]));
+        self.w(2, 0, &a)?;
+        Ok(id)
+    }
+    pub fn c(&mut self, o: u32, op: u16, s: &str) -> Result<u32, String> {
+        let id = self.id();
+        let mut a = W(&[id]);
+        a.extend(S(s));
+        self.w(o, op, &a)?;
+        Ok(id)
+    }
+    pub fn w(&mut self, o: u32, op: u16, a: &[u8]) -> Result<(), String> {
+        let mut m = W(&[o, ((8 + a.len() as u32) << 16) | op as u32]);
+        m.extend(a);
+        self.s.write_all(&m).map_err(er)
+    }
+    fn ev(&mut self) -> Result<(u32, u16, Vec<u8>), String> {
+        let mut h = [0u8; 8];
+        self.s.read_exact(&mut h).map_err(er)?;
+        let (o, w) = (u(&h[..4]), u(&h[4..8]));
+        let (n, op) = ((w >> 16) as usize, (w & 0xffff) as u16);
+        if n < 8 {
+            return Err("bad message".into());
+        }
+        let mut b = vec![0u8; n - 8];
+        self.s.read_exact(&mut b).map_err(er)?;
+        if o == 1 && op == 0 {
+            return Err(A(&b, 8).s());
+        }
+        Ok((o, op, b))
+    }
+    pub fn y(&mut self, mut f: impl FnMut(u32, u16, &[u8])) -> Result<(), String> {
+        let cb = self.id();
+        self.w(1, 0, &W(&[cb]))?;
+        loop {
+            let (o, op, b) = self.ev()?;
+            if o == cb && op == 0 {
+                return Ok(());
+            }
+            f(o, op, &b);
+        }
+    }
 }

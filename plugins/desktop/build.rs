@@ -1,10 +1,11 @@
 //! The desktop's MCP spec, one per window manager, in `$OUT_DIR/tools.json`.
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
-#[rustfmt::skip]
 fn main() {
     println!("cargo:rerun-if-changed=tools.json");
-    let src: Value = serde_json::from_str(&std::fs::read_to_string("tools.json").unwrap()).expect("tools.json"); let base = src["tools"].as_array().unwrap(); let mut out = Map::new();
+    let src: Value = serde_json::from_str(&std::fs::read_to_string("tools.json").unwrap()).expect("tools.json");
+    let base = src["tools"].as_array().unwrap();
+    let mut out = Map::new();
     for (wm, own) in src["wms"].as_object().unwrap() {
         let wm_tools = [
             json!({"name": wm, "_meta": {"anthropic/alwaysLoad": true}, "description": own["action_desc"], "inputSchema": {"properties": {"action": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}}, "required": ["action"], "type": "object"}}),
@@ -12,13 +13,24 @@ fn main() {
         ];
         let mut tools = vec![];
         for t in base {
-            if t == "wm" { tools.extend(wm_tools.iter().cloned()); continue; }
+            if t == "wm" {
+                tools.extend(wm_tools.iter().cloned());
+                continue;
+            }
             if t.get("on").is_none_or(|on| on.as_array().unwrap().contains(&json!(wm))) {
-                let mut t = t.clone(); let o = t.as_object_mut().unwrap(); o.remove("on"); let mut desc = o["description"].as_str().unwrap().to_string();
-                if let Some(label) = own["wm"].as_str() { desc = desc.replace("{wm}", label); } o["description"] = json!(desc); tools.push(t);
+                let mut t = t.clone();
+                let o = t.as_object_mut().unwrap();
+                o.remove("on");
+                let mut desc = o["description"].as_str().unwrap().to_string();
+                if let Some(label) = own["wm"].as_str() {
+                    desc = desc.replace("{wm}", label);
+                }
+                o["description"] = json!(desc);
+                tools.push(t);
             }
         }
         out.insert(wm.clone(), json!({"initialize": src["initialize"], "tools": tools}));
     }
-    std::fs::write(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("tools.json"), Value::Object(out).to_string()).unwrap();
+    std::fs::write(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("tools.json"), Value::Object(out).to_string())
+        .unwrap();
 }

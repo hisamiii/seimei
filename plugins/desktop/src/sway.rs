@@ -1,109 +1,218 @@
-//! sway through its i3-compatible IPC socket.
-use super::backend::{
-    Backend, Ctx, Emit, Meta, Ours, Wayland, digits, hit_exec, hit_exit, listening, nested, output, rect_shot,
-    script_file, session_socket, window,
-};
+use super::backend::*;
 use regex::Regex;
-use seimei_core::util::{as_text, token_urlsafe, truthy};
+use seimei_core::util::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
-const MAGIC: &[u8] = b"i3-ipc";
-const RUN_COMMAND: u32 = 0;
-const GET_WORKSPACES: u32 = 1;
-const SUBSCRIBE: u32 = 2;
-const GET_OUTPUTS: u32 = 3;
-const GET_TREE: u32 = 4;
-const GET_VERSION: u32 = 7;
-const GET_INPUTS: u32 = 100;
-const EVENT_WINDOW: u32 = 0x80000003;
-const QUERIES: [&str; 6] = ["windows", "workspaces", "outputs", "inputs", "tree", "version"];
-#[rustfmt::skip] static CON_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\[\s*con_id\s*=\s*"?(\d+)"?\s*\]"#).unwrap());
-#[rustfmt::skip] pub struct Sway { ctx: Ctx, displays: Mutex<HashMap<PathBuf, String>> }
-#[rustfmt::skip] fn send(s: &mut UnixStream, kind: u32, payload: &[u8]) -> Result<(), String> { let mut msg = MAGIC.to_vec(); msg.extend((payload.len() as u32).to_le_bytes()); msg.extend(kind.to_le_bytes()); msg.extend(payload); s.write_all(&msg).map_err(|e| e.to_string()) }
-#[rustfmt::skip]
-fn recv(s: &mut UnixStream) -> Result<(u32, Value), String> {
-    let mut head = [0u8; 14]; s.read_exact(&mut head).map_err(|_| "sway closed the socket".to_string())?; let (size, kind) = (u32::from_le_bytes(head[6..10].try_into().unwrap()) as usize, u32::from_le_bytes(head[10..14].try_into().unwrap()));
-    let mut body = vec![0; size]; s.read_exact(&mut body).map_err(|_| "sway closed the socket".to_string())?; Ok((kind, serde_json::from_slice(&body).map_err(|e| e.to_string())?))
+use std::sync::LazyLock;
+const QS: [&str; 6] = ["windows", "workspaces", "outputs", "inputs", "tree", "version"];
+static CID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\[\s*con_id\s*=\s*"?(\d+)"?\s*\]"#).unwrap());
+pub struct Sway(Base);
+fn tv(a: &Value, b: Value) -> Value {
+    if truthy(a) { a.clone() } else { b }
 }
-#[rustfmt::skip]
-fn leaves<'a>(node: &'a Value, ws: Option<&'a Value>, out: &mut Vec<(&'a Value, Option<&'a Value>)>) {
-    let ws = if node["type"] == "workspace" { Some(node) } else { ws }; let kids: Vec<&Value> = node["nodes"].as_array().into_iter().flatten().chain(node["floating_nodes"].as_array().into_iter().flatten()).collect();
-    if kids.is_empty() && (node["type"] == "con" || node["type"] == "floating_con") && (truthy(&node["pid"]) || truthy(&node["window"])) { out.push((node, ws)); }
-    for k in kids { leaves(k, ws, out); }
+fn leaves<'a>(n: &'a Value, ws: Option<&'a Value>, o: &mut Vec<(&'a Value, Option<&'a Value>)>) {
+    let ws = if n["type"] == "workspace" { Some(n) } else { ws };
+    let ks: Vec<&Value> = n["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(n["floating_nodes"].as_array().into_iter().flatten())
+        .collect();
+    if ks.is_empty()
+        && (n["type"] == "con" || n["type"] == "floating_con")
+        && (truthy(&n["pid"]) || truthy(&n["window"]))
+    {
+        o.push((n, ws));
+    }
+    for k in ks {
+        leaves(k, ws, o);
+    }
 }
-#[rustfmt::skip]
-fn win(n: &Value, ws: Option<&Value>, order: usize) -> Value {
-    let props = &n["window_properties"]; let or = |a: &Value, b: &Value| if truthy(a) { a.clone() } else { b.clone() };
-    let app = or(&n["app_id"], &or(&props["class"], &json!(""))); let ws_id = ws.filter(|w| w["name"] != "__i3_scratch").map_or(Value::Null, |w| w["id"].clone()); let mut w = window(n["id"].clone(), app, or(&n["name"], &json!("")), n["pid"].clone(), ws_id);
-    w["is_focused"] = json!(truthy(&n["focused"])); w["is_urgent"] = json!(truthy(&n["urgent"])); w["is_floating"] = json!(n["type"] == "floating_con");
-    w["pos"] = json!([order]); w["rect"] = n["rect"].clone(); w
+fn win(n: &Value, ws: Option<&Value>, i: usize) -> Value {
+    let p = &n["window_properties"];
+    let app = tv(&n["app_id"], tv(&p["class"], json!("")));
+    let wid = ws.filter(|w| w["name"] != "__i3_scratch").map_or(Value::Null, |w| w["id"].clone());
+    let mut w = window(n["id"].clone(), app, tv(&n["name"], json!("")), n["pid"].clone(), wid);
+    w["is_focused"] = json!(truthy(&n["focused"]));
+    w["is_urgent"] = json!(truthy(&n["urgent"]));
+    w["is_floating"] = json!(n["type"] == "floating_con");
+    w["pos"] = json!([i]);
+    w["rect"] = n["rect"].clone();
+    w
 }
-#[rustfmt::skip]
 impl Sway {
-    pub fn new(ctx: Ctx) -> Sway { Sway { ctx, displays: Mutex::default() } }
-    fn socket(&self) -> Option<PathBuf> { let env = std::env::var("SWAYSOCK").ok().filter(|s| !s.is_empty()).map(PathBuf::from); env.into_iter().find(|p| listening(p) && !nested(&self.ctx, p)).or_else(|| session_socket(&self.ctx, "sway-ipc.", ".sock")) }
-    fn sock(&self) -> Result<PathBuf, String> { self.socket().ok_or_else(|| "no desktop session (sway is not running)".to_string()) }
-    fn ipc(&self, kind: u32, payload: &str) -> Result<Value, String> { let mut s = UnixStream::connect(self.sock()?).map_err(|e| e.to_string())?; s.set_read_timeout(Some(Duration::from_secs(5))).ok(); send(&mut s, kind, payload.as_bytes())?; Ok(recv(&mut s)?.1) }
-    fn command(&self, cmd: &str) -> Result<String, String> {
-        let replies = self.ipc(RUN_COMMAND, cmd)?; let bad: Vec<String> = replies.as_array().into_iter().flatten().filter(|r| !truthy(&r["success"])).map(|r| if truthy(&r["error"]) { as_text(&r["error"]) } else { "failed".into() }).collect();
-        if !bad.is_empty() { return Err(bad.join("; ")); } Ok(String::new())
+    pub fn new(c: Ctx) -> Sway {
+        Sway(Base::new(c, &META, None))
     }
-    fn display(&self, sock: &Path) -> Result<String, String> {
-        if let Some(d) = self.displays.lock().unwrap().get(sock) { return Ok(d.clone()); }
-        let dir = sock.parent().unwrap_or(Path::new("/")); let mut d = Wayland::display_in(dir).unwrap_or_default();
-        if d.is_empty() {
-            let out = std::env::temp_dir().join(format!("seimei-wl-{}", token_urlsafe(6))); std::fs::write(&out, "").map_err(|e| e.to_string())?;
-            self.spawn_sh(&format!("echo \"$WAYLAND_DISPLAY\" > {}", out.display()))?;
-            for _ in 0..40 { d = std::fs::read_to_string(&out).unwrap_or_default().trim().to_string(); if !d.is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
-            let _ = std::fs::remove_file(&out);
-        } if d.is_empty() { return Err("sway is running, but its Wayland display was not found".into()); } self.displays.lock().unwrap().insert(sock.to_path_buf(), d.clone()); Ok(d)
+    fn env(&self) -> Result<Env, String> {
+        let mut e: Env = std::env::vars()
+            .filter(|(k, v)| {
+                !v.is_empty() && ["WAYLAND_DISPLAY", "SWAYSOCK", "XDG_RUNTIME_DIR", "DISPLAY"].contains(&k.as_str())
+            })
+            .collect();
+        if var(&e, "WAYLAND_DISPLAY").is_none() {
+            let s = var(&e, "SWAYSOCK").unwrap_or_default();
+            if let Some(d) = display_in(std::path::Path::new(&s).parent().unwrap_or(std::path::Path::new("/"))) {
+                e.push(("WAYLAND_DISPLAY".into(), d));
+            }
+        }
+        Ok(e)
+    }
+    fn msg(&self, a: &[&str]) -> Result<String, String> {
+        let mut v = vec!["swaymsg"];
+        v.extend(a);
+        exec(&v, &self.env()?, None, 10.0)?.ok("swaymsg").map(|o| o.text())
+    }
+    fn json(&self, a: &[&str]) -> Result<Value, String> {
+        serde_json::from_str(&self.msg(a)?).map_err(|e| e.to_string())
+    }
+    fn cmd(&self, c: &str) -> Result<String, String> {
+        let r = self.json(&[c])?;
+        let bad: Vec<String> = r
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| !truthy(&r["success"]))
+            .map(|r| if truthy(&r["error"]) { as_text(&r["error"]) } else { "failed".into() })
+            .collect();
+        if !bad.is_empty() {
+            return Err(bad.join("; "));
+        }
+        Ok(String::new())
     }
 }
-#[rustfmt::skip] const META: Meta = Meta { name: "sway", label: "sway", cli: "`swaymsg`, grim or ydotool", restarts: "sway", ends: "exiting sway", action_cmd: "swaymsg" };
-#[rustfmt::skip]
+const META: Meta =
+    Meta { n: "sway", l: "sway", cli: "`swaymsg`, grim or ydotool", rs: "sway", ends: "exiting sway", cmd: "swaymsg" };
 impl Backend for Sway {
-    crate::impl_backend! { this, meta: META, ctx: &this.ctx, env: {
-        let sock = this.sock()?; let dir = sock.parent().unwrap_or(Path::new("/")); let mut e = vec![("SWAYSOCK".into(), sock.display().to_string())];
-        e.extend(Wayland { run: dir.to_path_buf() }.env(&this.display(&sock)?)); Ok(e)
-    }, session: Some(this.socket()?.file_name()?.to_str()?.to_string()) }
-    fn windows(&self) -> Result<Vec<Value>, String> { let tree = self.ipc(GET_TREE, "")?; let mut found = vec![]; leaves(&tree, None, &mut found); Ok(found.into_iter().enumerate().map(|(i, (n, ws))| win(n, ws, i)).collect()) }
-    fn workspaces(&self) -> Result<Vec<Value>, String> {
-        let tree = self.ipc(GET_TREE, "")?; let mut found = vec![]; leaves(&tree, None, &mut found); let mut focus: HashMap<String, Value> = HashMap::new();
-        for (n, ws) in found { if let Some(ws) = ws { let key = ws["id"].to_string(); if truthy(&n["focused"]) || !focus.contains_key(&key) { focus.insert(key, n["id"].clone()); } } }
-        let all = self.ipc(GET_WORKSPACES, "")?; Ok(all.as_array().into_iter().flatten().map(|w| {
-            let num = w["num"].as_i64().unwrap_or(-1); let name = if w["name"].as_str() == Some(&num.to_string()) { Value::Null } else { w["name"].clone() };
-            json!({"id": w["id"], "idx": if num >= 0 { json!(num) } else { Value::Null }, "name": name, "output": w["output"], "is_active": truthy(&w["visible"]), "active_window_id": focus.get(&w["id"].to_string()).cloned().unwrap_or(Value::Null)})
-        }).collect())
+    fn base(&self) -> &Base {
+        &self.0
     }
-    fn outputs(&self) -> Result<Vec<(String, Value)>, String> {
-        let all = self.ipc(GET_OUTPUTS, "")?; Ok(all.as_array().into_iter().flatten().filter(|o| truthy(&o["active"])).map(|o| { let r = &o["rect"]; let scale = if truthy(&o["scale"]) { o["scale"].clone() } else { json!(1) }; (as_text(&o["name"]), output(r["x"].clone(), r["y"].clone(), r["width"].clone(), r["height"].clone(), scale)) }).collect())
+    fn env(&self) -> Result<Env, String> {
+        Sway::env(self)
     }
-    fn layouts(&self) -> Result<Option<Value>, String> {
-        let inputs = self.ipc(GET_INPUTS, "")?; let kb = inputs.as_array().into_iter().flatten().find(|i| i["type"] == "keyboard" && truthy(&i["xkb_layout_names"])); Ok(kb.map(|k| { let idx = if truthy(&k["xkb_active_layout_index"]) { k["xkb_active_layout_index"].clone() } else { json!(0) }; json!({"names": k["xkb_layout_names"], "current_idx": idx}) }))
+    fn data(&self, what: &str) -> Result<Value, String> {
+        match what {
+            "windows" => {
+                let t = self.json(&["-t", "get_tree"])?;
+                let mut f = vec![];
+                leaves(&t, None, &mut f);
+                Ok(Value::Array(f.into_iter().enumerate().map(|(i, (n, w))| win(n, w, i)).collect()))
+            }
+            "workspaces" => {
+                let t = self.json(&["-t", "get_tree"])?;
+                let mut f = vec![];
+                leaves(&t, None, &mut f);
+                let mut foc: HashMap<String, Value> = HashMap::new();
+                for (n, w) in f {
+                    if let Some(w) = w {
+                        let k = w["id"].to_string();
+                        if truthy(&n["focused"]) || !foc.contains_key(&k) {
+                            foc.insert(k, n["id"].clone());
+                        }
+                    }
+                }
+                let all = self.json(&["-t", "get_workspaces"])?;
+                Ok(Value::Array(
+                    all.as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|w| {
+                            let num = w["num"].as_i64().unwrap_or(-1);
+                            let name = if w["name"].as_str() == Some(&num.to_string()) {
+                                Value::Null
+                            } else {
+                                w["name"].clone()
+                            };
+                            json!({"id": w["id"], "idx": if num >= 0 { json!(num) } else { Value::Null }, "name": name,
+                           "output": w["output"], "is_active": truthy(&w["visible"]),
+                           "active_window_id": foc.get(&w["id"].to_string()).cloned().unwrap_or(Value::Null)})
+                        })
+                        .collect(),
+                ))
+            }
+            "outputs" => {
+                let all = self.json(&["-t", "get_outputs"])?;
+                Ok(Value::Object(
+                    all.as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|o| truthy(&o["active"]))
+                        .map(|o| {
+                            let r = &o["rect"];
+                            let s = if truthy(&o["scale"]) { o["scale"].clone() } else { json!(1) };
+                            (
+                                as_text(&o["name"]),
+                                output(r["x"].clone(), r["y"].clone(), r["width"].clone(), r["height"].clone(), s),
+                            )
+                        })
+                        .collect(),
+                ))
+            }
+            "layouts" => {
+                let i = self.json(&["-t", "get_inputs"])?;
+                let kb = i
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|i| i["type"] == "keyboard" && truthy(&i["xkb_layout_names"]));
+                Ok(kb.map_or(Value::Null, |k| {
+                    let idx = if truthy(&k["xkb_active_layout_index"]) {
+                        k["xkb_active_layout_index"].clone()
+                    } else {
+                        json!(0)
+                    };
+                    json!({"names": k["xkb_layout_names"], "current_idx": idx})
+                }))
+            }
+            _ => Err(one_of(&["windows", "workspaces", "outputs", "layouts"])),
+        }
     }
-    fn query(&self, what: &str) -> Result<String, String> { let kind = match what { "outputs" => GET_OUTPUTS, "inputs" => GET_INPUTS, "tree" => GET_TREE, "version" => GET_VERSION, _ => return self.query_model(what, "workspaces", &QUERIES) }; Ok(self.ipc(kind, "")?.to_string()) }
-    fn action(&self, args: &[String]) -> Result<String, String> { self.command(&args.join(" ")) }
-    fn action_hit(&self, args: &[String], ours: &Ours) -> Option<String> {
-        for part in args.join(" ").split([';', ',']) {
-            let words: Vec<&str> = part.split_whitespace().collect();
-            if words.iter().any(|w| ["exec", "exec_always"].contains(w)) { return hit_exec(&[part.trim().to_string()]); }
-            if words.contains(&"exit") { return hit_exit("exit sway"); }
-            if words.contains(&"kill") { if let Some(m) = CON_ID.captures(part) { return self.close_hit(m[1].parse().ok(), ours); } if let (Some(a), Some(b)) = (part.find('['), part.find(']')) { return Some(format!("close the windows matching {}", &part[a..(b + 1).max(a)])); } return self.close_hit(None, ours); }
-        } None
+    fn query(&self, w: &str) -> Result<String, String> {
+        let t = match w {
+            "outputs" => "get_outputs",
+            "inputs" => "get_inputs",
+            "tree" => "get_tree",
+            "version" => "get_version",
+            _ => return self.qm(w, "workspaces", &QS),
+        };
+        Ok(self.json(&["-t", t])?.to_string())
     }
-    fn focus(&self, wid: i64) -> Result<(), String> { self.command(&format!("[con_id={wid}] focus")).map(drop) }
-    fn move_to_workspace(&self, wid: i64, workspace: &str) -> Result<(), String> { let ws = if digits(workspace) { format!("number {workspace}") } else { json!(workspace).to_string() }; self.command(&format!("[con_id={wid}] move container to workspace {ws}")).map(drop) }
-    fn switch_layout(&self, idx: i64) -> Result<(), String> { self.command(&format!("input type:keyboard xkb_switch_layout {idx}")).map(drop) }
-    fn spawn_sh(&self, script: &str) -> Result<(), String> { self.command(&format!("exec sh {}", script_file(script)?.display())).map(drop) }
-    fn window_shot(&self, wid: i64) -> Result<Vec<u8>, String> { rect_shot(self, wid) }
-    fn events(&self, emit: Emit) -> Result<(), String> {
-        let mut s = UnixStream::connect(self.sock()?).map_err(|e| e.to_string())?; send(&mut s, SUBSCRIBE, br#"["window"]"#)?; recv(&mut s)?;
-        emit("up", Value::Null); emit("windows", Value::Array(self.windows()?));
-        loop { if recv(&mut s)?.0 == EVENT_WINDOW { emit("windows", Value::Array(self.windows()?)); } }
+    fn act(&self, a: &[String]) -> Result<String, String> {
+        self.cmd(&a.join(" "))
+    }
+    fn hit(&self, a: &[String], ours: &Ours) -> Option<String> {
+        for p in a.join(" ").split([';', ',']) {
+            let ws: Vec<&str> = p.split_whitespace().collect();
+            if ws.iter().any(|w| ["exec", "exec_always"].contains(w)) {
+                return hit_exec(&[p.trim().to_string()]);
+            }
+            if ws.contains(&"exit") {
+                return hit_exit("exit sway");
+            }
+            if ws.contains(&"kill") {
+                if let Some(m) = CID.captures(p) {
+                    return self.close_hit(m[1].parse().ok(), ours);
+                }
+                if let (Some(x), Some(y)) = (p.find('['), p.find(']')) {
+                    return Some(format!("close the windows matching {}", &p[x..(y + 1).max(x)]));
+                }
+                return self.close_hit(None, ours);
+            }
+        }
+        None
+    }
+    fn ctl(&self, op: &str, w: i64, arg: &str) -> Result<(), String> {
+        match op {
+            "focus" => self.cmd(&format!("[con_id={w}] focus")).map(drop),
+            "move" | "named" => {
+                let ws = if digits(arg) { format!("number {arg}") } else { json!(arg).to_string() };
+                self.cmd(&format!("[con_id={w}] move container to workspace {ws}")).map(drop)
+            }
+            "layout" => self.cmd(&format!("input type:keyboard xkb_switch_layout {arg}")).map(drop),
+            _ => Err(op.into()),
+        }
+    }
+    fn spawn_sh(&self, s: &str) -> Result<(), String> {
+        self.cmd(&format!("exec sh {}", script_file(s)?.display())).map(drop)
     }
 }
