@@ -1415,6 +1415,9 @@ enum Cmd {
     Close(oneshot::Sender<()>),
 }
 
+/// Default seconds to coalesce clean shikigami finishes while sibling workers still run (`[dispatcher] arrival_batch_secs`).
+const ARRIVAL_BATCH_SECS: u64 = 8;
+
 /// The dispatcher's settings from config.toml ([dispatcher], [approvals] dispatcher, [host] about).
 #[derive(Clone)]
 pub struct Config {
@@ -1430,6 +1433,8 @@ pub struct Config {
     pub about: String,
     pub compact_window: i64,
     compact_window_explicit: bool,
+    /// Seconds to hold clean shikigami completions while siblings still run (0 disables).
+    pub arrival_batch_secs: u64,
     /// The default harness, or "acp:<name>" for an [agents.<name>] entry.
     pub harness: String,
 }
@@ -1460,6 +1465,18 @@ impl Config {
             known
         });
         let explicit_model = s("model").filter(|m| !m.is_empty()).map(|m| plan.model_id(&m));
+        let arrival_batch_secs = match disp.get("arrival_batch_secs") {
+            None => ARRIVAL_BATCH_SECS,
+            Some(v) => match v.as_integer() {
+                Some(n) if (0..=300).contains(&n) => n as u64,
+                _ => {
+                    eprintln!(
+                        "seimei: [dispatcher] arrival_batch_secs must be 0..=300; using {ARRIVAL_BATCH_SECS}"
+                    );
+                    ARRIVAL_BATCH_SECS
+                }
+            },
+        };
         Config {
             name: s("name").unwrap_or_else(|| if dev { "seimei-dev" } else { "seimei" }.into()),
             model: explicit_model.clone().unwrap_or_else(|| plan.model_id(&plan.work)),
@@ -1470,6 +1487,7 @@ impl Config {
             about: about.into(),
             compact_window,
             compact_window_explicit,
+            arrival_batch_secs,
             harness: s("harness").unwrap_or_else(|| "claude".into()), // lint: allow scoped-name
         }
     }
@@ -2198,6 +2216,8 @@ struct Turns {
     /// Notes for the next message, each "\0key\0text" or plain.
     notes: Vec<String>,
     notes_due: Option<Instant>,
+    /// Clean shikigami completions held briefly while siblings still run so bursts wake in one turn.
+    arrivals: ArrivalBatcher,
     idle_due: Option<Instant>,
     /// The start of a streaming reply, held until it shows whether it is marked.
     head: Option<String>,
@@ -2276,8 +2296,105 @@ fn send_or_requeue(pending: &mut Vec<Content>, c: Content, h: &mut dyn Harness) 
     Ok(())
 }
 
+/// Coalesces clean shikigami completion wakes while sibling workers still run.
+/// Wakes immediately when the last sibling ends, on any failure/ask/urgent event, or on user input.
+struct ArrivalBatcher {
+    entries: Vec<String>,
+    due: Option<Instant>,
+    window: Duration,
+}
+
+impl ArrivalBatcher {
+    fn new(window: Duration) -> Self {
+        Self { entries: Vec::new(), due: None, window }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.due = None;
+    }
+
+    /// Splits a `[seimei] ...` wake payload into individual event entries, handling both single and `Events:\n- ...` forms.
+    fn split_entries(text: &str) -> Vec<String> {
+        let body = text.strip_prefix("[seimei] ").unwrap_or(text).trim();
+        if let Some(rest) = body.strip_prefix("Events:\n") {
+            let mut out: Vec<String> = Vec::new();
+            for line in rest.lines() {
+                if let Some(item) = line.strip_prefix("- ") {
+                    out.push(item.to_string());
+                } else if let Some(last) = out.last_mut() {
+                    last.push('\n');
+                    last.push_str(line);
+                }
+            }
+            out
+        } else if body.is_empty() {
+            Vec::new()
+        } else {
+            vec![body.to_string()]
+        }
+    }
+
+    /// True only when every entry is a clean shikigami completion (`shikigami <name> (<id>) finished...`).
+    fn is_clean_arrival(text: &str) -> bool {
+        let entries = Self::split_entries(text);
+        if entries.is_empty() {
+            return false;
+        }
+        entries.iter().all(|entry| {
+            let first = entry.lines().next().unwrap_or("");
+            let Some(rest) = first.strip_prefix("shikigami ") else { return false };
+            let Some((_, after_id)) = rest.split_once(") ") else { return false };
+            after_id.starts_with("finished")
+        })
+    }
+
+    fn format_bundled(entries: Vec<String>) -> String {
+        if entries.len() == 1 {
+            format!("[seimei] {}", entries[0])
+        } else {
+            let list = entries.iter().map(|e| format!("- {e}")).collect::<Vec<_>>().join("\n");
+            format!("[seimei] {} shikigami finished:\n{list}", entries.len())
+        }
+    }
+
+    /// Records a clean completion wake; returns `Some(bundled_text)` when it must fire immediately.
+    fn push_clean(&mut self, text: &str, running: usize, now: Instant) -> Option<String> {
+        let entries = Self::split_entries(text);
+        if entries.is_empty() {
+            return None;
+        }
+        self.entries.extend(entries);
+        if self.window.is_zero() || running == 0 {
+            return self.flush();
+        }
+        if self.due.is_none() {
+            self.due = Some(now + self.window);
+        }
+        None
+    }
+
+    /// Drains all held completions into one bundled `[seimei]` wake message.
+    fn flush(&mut self) -> Option<String> {
+        self.due = None;
+        if self.entries.is_empty() {
+            return None;
+        }
+        Some(Self::format_bundled(std::mem::take(&mut self.entries)))
+    }
+}
+
 impl Turns {
     fn new(d: Arc<Dispatcher>) -> Turns {
+        let batch_window = Duration::from_secs(d.cfg.arrival_batch_secs);
         Turns {
             events: d.events.clone(),
             d,
@@ -2289,6 +2406,7 @@ impl Turns {
             deferred_delivers: std::collections::VecDeque::new(),
             notes: vec![],
             notes_due: None,
+            arrivals: ArrivalBatcher::new(batch_window),
             idle_due: None,
             head: None,
             in_text: false,
@@ -2445,6 +2563,7 @@ impl Turns {
         }
         loop {
             let notes_due = self.notes_due;
+            let arrival_due = self.arrivals.due();
             let idle_due = self.idle_due;
             tokio::select! {
                 cmd = rx.recv() => match cmd {
@@ -2452,6 +2571,7 @@ impl Turns {
                         self.pending.clear();
                         self.pending_raw_user.clear();
                         self.deferred_delivers.clear();
+                        self.arrivals.clear();
                         if self.connected && self.busy {
                             self.stopping = true;
                             if let Err(e) = h.interrupt().await {
@@ -2520,6 +2640,17 @@ impl Turns {
                         }
                     },
                 },
+                _ = sleep_until(arrival_due.unwrap_or_else(crate::util::far)), if arrival_due.is_some() && !self.compacting => {
+                    if let Some(bundled) = self.arrivals.flush() {
+                        let body = bundled.strip_prefix("[seimei] ").unwrap_or(&bundled);
+                        let src = Some(Source::Event(why(body), class(body)));
+                        if let Some(c) = self.deliver(bundled, vec![], src)
+                            && let Err(e) = send_or_requeue(&mut self.pending, c, h)
+                        {
+                            return e;
+                        }
+                    }
+                }
                 _ = sleep_until(notes_due.unwrap_or_else(crate::util::far)), if notes_due.is_some() && !self.compacting => {
                     // Notes waited HOLD with no turn to ride on: they go now, as a turn of their own.
                     self.notes_due = None;
@@ -2547,6 +2678,7 @@ impl Turns {
             self.pending.clear();
             self.pending_raw_user.clear();
             self.deferred_delivers.clear();
+            self.arrivals.clear();
             self.inputs.clear();
             self.stopping = false;
             if self.busy {
@@ -2564,7 +2696,30 @@ impl Turns {
     /// A command; the message to write, if any.
     fn command(&mut self, cmd: Cmd) -> Option<Content> {
         match cmd {
-            Cmd::Deliver { text, images, src } => self.deliver(text, images, src),
+            Cmd::Deliver { text, images, src } => {
+                let is_user = matches!(src, Some(Source::User(_)));
+                if is_user {
+                    // User input wakes immediately; ride any held completions onto this turn.
+                    if let Some(bundled) = self.arrivals.flush() {
+                        let body = bundled.strip_prefix("[seimei] ").unwrap_or(&bundled);
+                        self.notes.push(body.to_string());
+                    }
+                    return self.deliver(text, images, src);
+                }
+                if self.d.cfg.arrival_batch_secs > 0 && ArrivalBatcher::is_clean_arrival(&text) {
+                    let running = self.d.tools.pool.running();
+                    let bundled = self.arrivals.push_clean(&text, running, Instant::now())?;
+                    let body = bundled.strip_prefix("[seimei] ").unwrap_or(&bundled);
+                    let src = Some(Source::Event(why(body), class(body)));
+                    return self.deliver(bundled, images, src);
+                }
+                // Failures, asks, abnormal stops, and other urgent events wake at once, carrying any held finishes.
+                let text = match self.arrivals.flush() {
+                    Some(bundled) => format!("{bundled}\n\n{text}"),
+                    None => text,
+                };
+                self.deliver(text, images, src)
+            }
             Cmd::Note { text, key } => {
                 let text = match key {
                     Some(k) => {
@@ -2580,6 +2735,14 @@ impl Turns {
                 self.notes.push(text);
                 if self.notes_due.is_none() {
                     self.notes_due = Some(Instant::now() + HOLD);
+                }
+                // If the last sibling stopped (sent as a note), flush held clean completions immediately.
+                if !self.arrivals.is_empty() && self.d.tools.pool.running() == 0
+                    && let Some(bundled) = self.arrivals.flush()
+                {
+                    let body = bundled.strip_prefix("[seimei] ").unwrap_or(&bundled);
+                    let src = Some(Source::Event(why(body), class(body)));
+                    return self.deliver(bundled, vec![], src);
                 }
                 None
             }
@@ -3155,5 +3318,66 @@ impl Turns {
             }
             let _ = self.events.add(ev);
         }
+    }
+}
+
+#[cfg(test)]
+mod arrival_batch_tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_clean_finishes_while_siblings_run() {
+        let mut b = ArrivalBatcher::new(Duration::from_secs(8));
+        let t0 = Instant::now();
+        let w1 = "[seimei] shikigami worker-a (aaa11111) finished: built module a";
+        let w2 = "[seimei] shikigami worker-b (bbb22222) finished: built module b";
+        assert!(ArrivalBatcher::is_clean_arrival(w1));
+        assert!(ArrivalBatcher::is_clean_arrival(w2));
+
+        // Both finish while a 3rd sibling is still running -> held, deadline anchored at t0 + 8s.
+        assert!(b.push_clean(w1, 2, t0).is_none());
+        let due1 = b.due().expect("timer armed");
+        assert_eq!(due1, t0 + Duration::from_secs(8));
+        assert!(b.push_clean(w2, 1, t0 + Duration::from_secs(3)).is_none());
+        assert_eq!(b.due(), Some(due1));
+
+        // Timer fires -> single coalesced wake with both siblings.
+        let out = b.flush().expect("coalesced wake");
+        assert!(out.starts_with("[seimei] 2 shikigami finished:\n"), "got: {out}");
+        assert!(out.contains("worker-a (aaa11111) finished"));
+        assert!(out.contains("worker-b (bbb22222) finished"));
+        assert!(b.due().is_none());
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn wakes_immediately_for_last_worker_or_failure_or_ask_or_disabled() {
+        let t0 = Instant::now();
+        let w1 = "[seimei] shikigami worker-a (aaa11111) finished: ok";
+        let w2 = "[seimei] shikigami worker-b (bbb22222) finished: ok";
+        let fail = "[seimei] shikigami worker-c (ccc33333) failed: boom";
+        let ask = "[seimei] shikigami worker-d (ddd44444) asks: which port?";
+        let interrupted = "[seimei] shikigami worker-e (eee55555) was interrupted by a restart";
+
+        // Failure, ask, and abnormal stop are never held as clean arrivals.
+        assert!(!ArrivalBatcher::is_clean_arrival(fail));
+        assert!(!ArrivalBatcher::is_clean_arrival(ask));
+        assert!(!ArrivalBatcher::is_clean_arrival(interrupted));
+
+        // Last running worker (running == 0) wakes at 0ms and coalesces with any previously held sibling.
+        let mut b = ArrivalBatcher::new(Duration::from_secs(8));
+        assert!(b.push_clean(w1, 1, t0).is_none());
+        let bundled = b.push_clean(w2, 0, t0 + Duration::from_secs(1)).expect("instant wake on last worker");
+        assert!(bundled.starts_with("[seimei] 2 shikigami finished:\n"));
+        assert!(b.due().is_none());
+
+        // Single last worker (running == 0) wakes at 0ms with original single-entry format.
+        let single = b.push_clean(w1, 0, t0).expect("instant wake");
+        assert_eq!(single, w1);
+
+        // Disabled (window == 0) always wakes at 0ms even when siblings still run.
+        let mut off = ArrivalBatcher::new(Duration::ZERO);
+        let immediate = off.push_clean(w1, 3, t0).expect("disabled batcher wakes immediately");
+        assert_eq!(immediate, w1);
     }
 }

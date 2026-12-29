@@ -324,6 +324,11 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
         .get("compact_window")
         .and_then(|v| v.as_integer())
         .unwrap_or(400_000);
+    let disp_arrival_batch = cfg
+        .dispatcher
+        .get("arrival_batch_secs")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(8);
 
     let asr_tbl = cfg.asr.as_ref().and_then(|v| v.as_table());
     let asr_raw_roots = str_vec(asr_tbl, "roots");
@@ -422,6 +427,7 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
             "name": str_opt(Some(&cfg.dispatcher), "name"),
             "cwd": str_opt(Some(&cfg.dispatcher), "cwd").if_empty_or("~"),
             "compact_window": disp_compact,
+            "arrival_batch_secs": disp_arrival_batch,
             "harness": str_opt(Some(&cfg.dispatcher), "harness"),
         }),
     );
@@ -625,6 +631,12 @@ pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
         match v.as_integer() {
             Some(n) if n >= 10_000 => {}
             _ => errors.push("[dispatcher] compact_window must be an integer >= 10000".into()),
+        }
+    }
+    if let Some(v) = parsed.dispatcher.get("arrival_batch_secs") {
+        match v.as_integer() {
+            Some(n) if (0..=300).contains(&n) => {}
+            _ => errors.push("[dispatcher] arrival_batch_secs must be an integer between 0 and 300".into()),
         }
     }
 

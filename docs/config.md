@@ -28,6 +28,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `name` | `seimei` | its session's name in Claude Code's registry |
 | | `cwd` | `~` | its working folder |
 | | `compact_window` | 400000 | tokens at which its context compacts |
+| | `arrival_batch_secs` | 8 | seconds to batch sibling finishes (0 disables) |
 | | `harness` | `claude` | Claude Code, or `acp:<name>` for an `[agents]` entry |
 | `[models]` | `work` | `opus` | real work, and the default shikigami model |
 | | `routine` | `sonnet` | routine jobs |
