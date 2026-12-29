@@ -314,3 +314,44 @@ async fn push_ws_and_sse_stream_deliver_events() {
     let got = String::from_utf8_lossy(&buf[..n]);
     assert!(got.contains("text/event-stream") && got.contains("data: "), "{got}");
 }
+
+#[tokio::test]
+async fn threads_rename_and_metrics_endpoints() {
+    let fx = Fx::new("ren", false, None, Default::default()).await;
+
+    let (st, m) = fx.get_json("/api/metrics", &[]).await;
+    assert_eq!(st, 200);
+    assert!(m["workers"].is_array(), "{m}");
+
+    let (st, _, created) = fx.post_json("/api/threads", &[], json!({"text": "check rename"})).await;
+    assert_eq!(st, 200, "{created}");
+    let id = created["thread"]["id"].as_str().unwrap().to_string();
+
+    let (st_bad, _, _) = fx.post_json(&format!("/api/threads/{id}/rename"), &[], json!({"name": "   "})).await;
+    assert_eq!(st_bad, 400);
+
+    let mut sub = fx.app.events.subscribe();
+    let (st_ok, _, row) =
+        fx.post_json(&format!("/api/threads/{id}/rename"), &[], json!({"name": "Renamed Side Thread"})).await;
+    assert_eq!(st_ok, 200, "{row}");
+    assert_eq!(row["name"].as_str(), Some("Renamed Side Thread"));
+
+    let mut saw_threads_sse = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), sub.recv()).await {
+        if ev["type"] == "threads" && ev.to_string().contains("Renamed Side Thread") {
+            saw_threads_sse = true;
+            break;
+        }
+    }
+    assert!(saw_threads_sse, "rename did not broadcast SSE threads event");
+
+    let (st_list, listed) = fx.get_json("/api/threads", &[]).await;
+    assert_eq!(st_list, 200);
+    assert!(
+        listed["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == json!(id) && t["name"] == json!("Renamed Side Thread"))
+    );
+}

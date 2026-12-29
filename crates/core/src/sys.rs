@@ -80,6 +80,29 @@ pub fn cloexec_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::Own
     rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(Into::into)
 }
 
+/// Create a close-on-exec anonymous in-memory file (Linux `memfd_create`).
+#[cfg(target_os = "linux")]
+pub fn memfd_create(name: &std::ffi::CStr) -> std::io::Result<std::os::fd::OwnedFd> {
+    rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC).map_err(Into::into)
+}
+
+/// Send `data` along with `fds` (`SCM_RIGHTS`) over a Unix stream socket in a single `sendmsg`.
+#[cfg(unix)]
+pub fn send_fds(
+    sock: &std::os::unix::net::UnixStream,
+    data: &[u8],
+    fds: &[std::os::fd::BorrowedFd<'_>],
+) -> std::io::Result<()> {
+    let iov = [std::io::IoSlice::new(data)];
+    let mut space = vec![std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))];
+    let mut buf = rustix::net::SendAncillaryBuffer::new(&mut space);
+    if !buf.push(rustix::net::SendAncillaryMessage::ScmRights(fds)) {
+        return Err(std::io::Error::other("ancillary buffer too small"));
+    }
+    let n = rustix::net::sendmsg(sock, &iov, &mut buf, rustix::net::SendFlags::empty())?;
+    if n == data.len() { Ok(()) } else { Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "short sendmsg")) }
+}
+
 /// Return `(CLOCK_BOOTTIME, CLOCK_MONOTONIC)` in seconds.
 #[cfg(unix)]
 pub fn boot_and_mono_clocks() -> (f64, f64) {

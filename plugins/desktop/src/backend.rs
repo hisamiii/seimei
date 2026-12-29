@@ -67,6 +67,11 @@ pub trait Backend: Send + Sync {
         &self.base().c
     }
     fn data(&self, what: &str) -> Result<Value, String>;
+    fn input(&self, ops: &[super::vinput::Op]) -> Result<(), String> {
+        let env = self.env()?;
+        let wl = var(&env, "WAYLAND_DISPLAY").ok_or("no Wayland display")?;
+        super::vinput::run(&wl_socket(&self.ctx().run, &wl), ops)
+    }
     fn query(&self, what: &str) -> Result<String, String>;
     fn act(&self, args: &[String]) -> Result<String, String>;
     fn hit(&self, args: &[String], ours: &Ours) -> Option<String> {

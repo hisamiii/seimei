@@ -1,8 +1,10 @@
 use super::backend::*;
-use super::wire::{A as P, C, S, W as U};
+use super::vinput::{MOD_KEYS, Op, char_sym, combo};
+use super::wire::{A as P, C, S, W as U, fixed};
 use serde_json::{Map, Value, Value::Null, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 use zbus::zvariant::{OwnedFd as ZFd, OwnedValue, Value as ZVal};
 const QS: [&str; 3] = ["windows", "desktops", "outputs"];
 const WN: &str = "org_kde_plasma_window_management";
@@ -34,11 +36,57 @@ struct D {
 }
 pub struct Kde {
     b: Base,
+    pinned: Option<Env>,
     u: Mutex<Vec<String>>,
+    fake: Mutex<Option<(C, u32)>>,
 }
 impl Kde {
     pub fn new(c: Ctx) -> Kde {
-        Kde { b: Base::new(c, &META, None), u: Mutex::default() }
+        Kde { b: Base::new(c, &META, None), pinned: None, u: Mutex::default(), fake: Mutex::default() }
+    }
+    pub fn pinned(c: Ctx, env: Env) -> Kde {
+        Kde { b: Base::new(c, &META, None), pinned: Some(env), u: Mutex::default(), fake: Mutex::default() }
+    }
+    fn send_input(c: &mut C, fi: u32, ops: &[Op]) -> Result<(), String> {
+        let key = |c: &mut C, sym: u32, down: bool| c.w(fi, 12, &U(&[sym, down as u32]));
+        for op in ops {
+            match op {
+                Op::Text(t) => {
+                    for ch in t.chars() {
+                        key(c, char_sym(ch), true)?;
+                        key(c, char_sym(ch), false)?;
+                    }
+                }
+                Op::Combo(spec) => {
+                    let (mods, sym) = combo(spec)?;
+                    let held: Vec<u32> = MOD_KEYS.iter().filter(|m| mods & m.0 != 0).map(|m| m.1).collect();
+                    for k in &held {
+                        key(c, *k, true)?;
+                    }
+                    key(c, sym, true)?;
+                    key(c, sym, false)?;
+                    for k in held.iter().rev() {
+                        key(c, *k, false)?;
+                    }
+                }
+                Op::Click { x, y, button, count, .. } => {
+                    c.w(fi, 9, &U(&[fixed(*x), fixed(*y)]))?;
+                    c.y(|_, _, _| {})?;
+                    for _ in 0..*count {
+                        for state in [1, 0] {
+                            c.w(fi, 2, &U(&[*button as u32, state]))?;
+                            c.y(|_, _, _| {})?;
+                        }
+                    }
+                }
+                Op::Scroll { x, y, amount, .. } => {
+                    c.w(fi, 9, &U(&[fixed(*x), fixed(*y)]))?;
+                    c.w(fi, 3, &U(&[0, fixed(15.0 * *amount as f64)]))?;
+                }
+            }
+            c.y(|_, _, _| {})?;
+        }
+        Ok(())
     }
     fn cn(&self) -> Result<C, String> {
         C::open(&wl_socket(&self.b.c.run, &var(&self.env()?, "WAYLAND_DISPLAY").unwrap_or_default()))
@@ -311,7 +359,34 @@ impl Backend for Kde {
     fn base(&self) -> &Base {
         &self.b
     }
+    fn input(&self, ops: &[Op]) -> Result<(), String> {
+        let mut held = self.fake.lock().unwrap();
+        let r = match held.as_mut() {
+            Some((c, fi)) => Self::send_input(c, *fi, ops),
+            None => Err(String::new()),
+        };
+        if r.is_ok() {
+            return r;
+        }
+        *held = None;
+        let mut c = self.cn()?;
+        let (fi, v) = c.b("org_kde_kwin_fake_input", 6)?;
+        if v < 6 {
+            return Err(format!("KWin's fake input is version {v}; typing needs 6 (Plasma 6.1 or later)"));
+        }
+        let mut args = S("seimei");
+        args.extend(S("the desktop plugin drives this display"));
+        c.w(fi, 0, &args)?;
+        c.y(|_, _, _| {})?;
+        std::thread::sleep(Duration::from_millis(300));
+        let r = Self::send_input(&mut c, fi, ops);
+        *held = Some((c, fi));
+        r
+    }
     fn env(&self) -> Result<Env, String> {
+        if let Some(e) = &self.pinned {
+            return Ok(e.clone());
+        }
         let mut e: Env = std::env::vars()
             .filter(|(k, v)| {
                 !v.is_empty()
@@ -325,12 +400,15 @@ impl Backend for Kde {
                     .contains(&k.as_str())
             })
             .collect();
-        if var(&e, "WAYLAND_DISPLAY").is_none() {
-            if let Some(d) = display_in(&self.b.c.run) {
-                e.push(("WAYLAND_DISPLAY".into(), d));
-            }
+        if var(&e, "WAYLAND_DISPLAY").is_none()
+            && let Some(d) = display_in(&self.b.c.run)
+        {
+            e.push(("WAYLAND_DISPLAY".into(), d));
         }
         Ok(e)
+    }
+    fn session(&self) -> Option<String> {
+        Some(format!("kde/{}", var(&self.env().ok()?, "WAYLAND_DISPLAY")?))
     }
     fn locked(&self) -> bool {
         running(&self.b.c, |c| c.starts_with("kscreenlocker_g"))

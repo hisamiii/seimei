@@ -12,13 +12,22 @@ fn win(mut w: Value) -> Value {
     w["pos"] = w["layout"]["pos_in_scrolling_layout"].clone();
     w
 }
-pub struct Niri(Base);
+pub struct Niri {
+    base: Base,
+    pinned: Option<std::path::PathBuf>,
+}
 impl Niri {
     pub fn new(c: Ctx) -> Niri {
-        Niri(Base::new(c, &META, None))
+        Niri { base: Base::new(c, &META, None), pinned: None }
+    }
+    pub fn pinned(c: Ctx, socket: std::path::PathBuf) -> Niri {
+        Niri { base: Base::new(c, &META, None), pinned: Some(socket) }
     }
     fn sock(&self) -> Option<std::path::PathBuf> {
-        session_socket(&self.0.c, "niri.", ".sock")
+        match &self.pinned {
+            Some(p) => listening(p).then(|| p.clone()),
+            None => session_socket(&self.base.c, "niri.", ".sock"),
+        }
     }
     fn ipc(&self, req: &str) -> Result<Value, String> {
         let s = self.sock().ok_or("niri is not running")?;
@@ -94,7 +103,7 @@ const META: Meta = Meta {
 };
 impl Backend for Niri {
     fn base(&self) -> &Base {
-        &self.0
+        &self.base
     }
     fn env(&self) -> Result<Env, String> {
         let s = self.sock().ok_or("niri is not running")?;

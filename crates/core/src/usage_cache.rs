@@ -381,6 +381,7 @@ pub struct HarnessCache {
     parse: ParseFileFn,
     last_sync: Option<Instant>,
     last_root: Option<PathBuf>,
+    last_roots: Option<Vec<PathBuf>>,
     rescan: Duration,
 }
 impl HarnessCache {
@@ -391,6 +392,7 @@ impl HarnessCache {
             parse: parse_agy_transcript,
             last_sync: None,
             last_root: None,
+            last_roots: None,
             rescan: HARNESS_RESCAN,
         }
     }
@@ -401,6 +403,18 @@ impl HarnessCache {
             parse: parse_codex_transcript,
             last_sync: None,
             last_root: None,
+            last_roots: None,
+            rescan: HARNESS_RESCAN,
+        }
+    }
+    pub fn vibe(path: PathBuf) -> HarnessCache {
+        HarnessCache {
+            inner: TranscriptCache::open(Some(path), false, false),
+            collect: collect_vibe,
+            parse: parse_vibe_transcript,
+            last_sync: None,
+            last_root: None,
+            last_roots: None,
             rescan: HARNESS_RESCAN,
         }
     }
@@ -420,13 +434,38 @@ impl HarnessCache {
         self.inner.sync((self.collect)(root), self.parse);
         self.last_sync = Some(Instant::now());
         self.last_root = Some(root.to_path_buf());
+        self.last_roots = None;
+    }
+    fn sync_roots(&mut self, roots: &[PathBuf]) {
+        if self.last_roots.as_deref() == Some(roots)
+            && self.last_sync.is_some_and(|t| t.elapsed() < self.rescan)
+            && self.inner.files.is_some()
+        {
+            return;
+        }
+        let mut paths = Vec::new();
+        for root in roots {
+            paths.extend((self.collect)(root));
+        }
+        self.inner.sync(paths, self.parse);
+        self.last_sync = Some(Instant::now());
+        self.last_root = None;
+        self.last_roots = Some(roots.to_vec());
     }
     pub fn rollup(&mut self, root: &Path, day: f64, week: f64) -> HarnessRollup {
         self.sync_root(root);
         self.inner.rollup(day, week)
     }
+    pub fn rollup_many(&mut self, roots: &[PathBuf], day: f64, week: f64) -> HarnessRollup {
+        self.sync_roots(roots);
+        self.inner.rollup(day, week)
+    }
     pub fn all_sessions(&mut self, root: &Path) -> HashMap<String, Spend> {
         self.sync_root(root);
+        self.inner.sessions_in(0.0, f64::INFINITY)
+    }
+    pub fn all_sessions_many(&mut self, roots: &[PathBuf]) -> HashMap<String, Spend> {
+        self.sync_roots(roots);
         self.inner.sessions_in(0.0, f64::INFINITY)
     }
 }
@@ -592,6 +631,235 @@ fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
     let mut sessions = HashMap::new();
     if !effort.is_empty() || !cwd.is_empty() || !model.is_empty() {
         sessions.insert(sid.clone(), SessionInfo { model, effort, cwd, ..SessionInfo::default() });
+    }
+    ParsedFile { sid, sessions, turns }
+}
+pub fn is_vibe_binary(program: &Path) -> bool {
+    program.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "vibe" || n.starts_with("vibe-"))
+}
+pub fn default_vibe_home() -> PathBuf {
+    if let Ok(dir) = std::env::var("VIBE_HOME")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(crate::paths::expand(&dir));
+    }
+    PathBuf::from(crate::paths::expand("~/.vibe"))
+}
+pub fn default_vibe_pool_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("SEIMEI_VIBE_POOL")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(crate::paths::expand(&dir));
+    }
+    if let Ok(data) = std::env::var("XDG_DATA_HOME")
+        && !data.is_empty()
+    {
+        return PathBuf::from(crate::paths::expand(&data)).join("seimei/vibe-accounts");
+    }
+    PathBuf::from(crate::paths::expand("~/.local/share/seimei/vibe-accounts"))
+}
+pub fn vibe_roots(vibe_home: &Path, pool_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if !vibe_home.as_os_str().is_empty() && vibe_home.is_dir() {
+        roots.push(vibe_home.to_path_buf());
+    }
+    if !pool_dir.as_os_str().is_empty()
+        && let Ok(rd) = std::fs::read_dir(pool_dir)
+    {
+        let mut extras: Vec<PathBuf> =
+            rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.join("logs/session").is_dir()).collect();
+        extras.sort();
+        for p in extras {
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+pub fn default_vibe_roots() -> Vec<PathBuf> {
+    vibe_roots(&default_vibe_home(), &default_vibe_pool_dir())
+}
+fn collect_vibe(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut paths = vec![];
+    let unified = root.join("logs/session/unified");
+    for e in std::fs::read_dir(&unified).into_iter().flatten().flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let sid = e.file_name().to_string_lossy().into_owned();
+        let dir = e.path();
+        let summary = dir.join("listing-summary.json");
+        if summary.is_file() {
+            paths.push((summary, sid));
+            continue;
+        }
+        let mut journals: Vec<PathBuf> = std::fs::read_dir(dir.join("journal"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|je| je.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "jsonl"))
+            .collect();
+        journals.sort();
+        for j in journals {
+            paths.push((j, sid.clone()));
+        }
+    }
+    paths
+}
+fn vibe_ms_to_sec(v: &Value) -> f64 {
+    match v.as_f64() {
+        Some(n) if n > 1e12 => n / 1000.0,
+        Some(n) if n > 0.0 => n,
+        _ => 0.0,
+    }
+}
+fn parse_vibe_summary(path: &Path, fallback_sid: &str) -> ParsedFile {
+    let Ok(file) = std::fs::File::open(path) else {
+        return ParsedFile { sid: fallback_sid.to_string(), sessions: HashMap::new(), turns: vec![] };
+    };
+    let Ok(v) = serde_json::from_reader::<_, Value>(std::io::BufReader::new(file)) else {
+        return ParsedFile { sid: fallback_sid.to_string(), sessions: HashMap::new(), turns: vec![] };
+    };
+    let (entry, sess, meta) = (&v["entry"], &v["entry"]["session"], &v["entry"]["metadata"]);
+    let sid = entry["session_id"]
+        .as_str()
+        .or_else(|| sess["id"].as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_sid)
+        .to_string();
+    let title = sess["title"].as_str().unwrap_or("").to_string();
+    let cwd = meta["cwd"].as_str().or_else(|| meta["origin_cwd"].as_str()).unwrap_or("").to_string();
+    let model = meta["active_model"].as_str().unwrap_or("").to_string();
+    let effort = meta["reasoning_effort"].as_str().unwrap_or("").to_string();
+    let created = vibe_ms_to_sec(&sess["createdAt"]);
+    let updated = vibe_ms_to_sec(&sess["updatedAt"]);
+    let t = if updated > 0.0 { updated } else { created };
+    let tu = &sess["tokenUsage"];
+    let in_all = tu["inputTokens"].as_u64().unwrap_or(0);
+    let cached = tu["cachedInputTokens"].as_u64().unwrap_or(0);
+    let out = tu["outputTokens"].as_u64().unwrap_or(0);
+    let mut turns = Vec::new();
+    if in_all > 0 || cached > 0 || out > 0 {
+        turns.push(CacheTurn {
+            t,
+            model: model.clone(),
+            input: in_all.saturating_sub(cached),
+            cache_read: cached,
+            cache_write: 0,
+            output: out,
+            ..CacheTurn::default()
+        });
+    }
+    let mut sessions = HashMap::new();
+    sessions.insert(
+        sid.clone(),
+        SessionInfo {
+            title,
+            model,
+            effort,
+            cwd,
+            first_ts: if created > 0.0 { created } else { t },
+            last_ts: if updated > 0.0 { updated } else { t },
+        },
+    );
+    ParsedFile { sid, sessions, turns }
+}
+fn parse_vibe_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
+    if path.file_name().and_then(|n| n.to_str()) == Some("listing-summary.json") {
+        return parse_vibe_summary(path, fallback_sid);
+    }
+    let mut sid = fallback_sid.to_string();
+    let (mut title, mut model, mut effort, mut cwd) = (String::new(), String::new(), String::new(), String::new());
+    let (mut first_ts, mut last_ts) = (0.0f64, 0.0f64);
+    if let Some(meta_path) = path.parent().and_then(Path::parent).map(|d| d.join("meta.json"))
+        && let Ok(mf) = std::fs::File::open(meta_path)
+        && let Ok(m) = serde_json::from_reader::<_, Value>(std::io::BufReader::new(mf))
+    {
+        if let Some(id) = m["session_id"].as_str().filter(|s| !s.is_empty()) {
+            sid = id.to_string();
+        }
+        if let Some(t) = m["title"].as_str() {
+            title = t.to_string();
+        }
+        if let Some(c) = m["environment"]["working_directory"].as_str().or_else(|| m["origin_directory"].as_str()) {
+            cwd = c.to_string();
+        }
+        if let Some(mo) = m["config"]["active_model"].as_str().or_else(|| m["config"]["model_name"].as_str()) {
+            model = mo.to_string();
+        }
+        if let Some(st) = m["start_time"].as_str().and_then(parse_rfc3339) {
+            first_ts = st;
+        }
+        if let Some(et) = m["end_time"].as_str().and_then(parse_rfc3339) {
+            last_ts = et;
+        }
+    }
+    let mut turns: Vec<CacheTurn> = Vec::new();
+    let mut cur_t = if last_ts > 0.0 { last_ts } else { first_ts };
+    let _ = scan_jsonl(path, 0, &[b"\"action_result\"", b"\"projection_delta\""], |v, _| {
+        match v["type"].as_str().unwrap_or("") {
+            "projection_delta" => {
+                let comp = &v["payload"]["session_api"]["agent_config"]["completion"];
+                if let Some(m) = comp["model"].as_str().filter(|s| !s.is_empty()) {
+                    model = m.to_string();
+                }
+                if let Some(e) = comp["reasoning_effort"].as_str().filter(|s| !s.is_empty()) {
+                    effort = e.to_string();
+                }
+                for d in v["payload"]["delta"].as_array().into_iter().flatten() {
+                    let s = &d["state"]["session"];
+                    if let Some(ti) = s["title"].as_str().filter(|x| !x.is_empty()) {
+                        title = ti.to_string();
+                    }
+                    let u = vibe_ms_to_sec(&s["updatedAt"]);
+                    if u > 0.0 {
+                        cur_t = u;
+                        last_ts = last_ts.max(u);
+                        if first_ts == 0.0 {
+                            first_ts = u;
+                        }
+                        if let Some(last) = turns.last_mut()
+                            && last.t == 0.0
+                        {
+                            last.t = u;
+                        }
+                    }
+                    let c = vibe_ms_to_sec(&s["createdAt"]);
+                    if c > 0.0 && (first_ts == 0.0 || c < first_ts) {
+                        first_ts = c;
+                    }
+                }
+            }
+            "action_result" => {
+                let u = &v["payload"]["result"]["result"]["usage"];
+                if !u.is_object() {
+                    return;
+                }
+                let in_all = u["input_tokens"].as_u64().unwrap_or(0);
+                let cached = u["cached_input_tokens"].as_u64().unwrap_or(0);
+                let write = u["cache_write_tokens"].as_u64().unwrap_or(0);
+                let out = u["output_tokens"].as_u64().unwrap_or(0);
+                if in_all == 0 && cached == 0 && write == 0 && out == 0 {
+                    return;
+                }
+                turns.push(CacheTurn {
+                    t: cur_t,
+                    model: model.clone(),
+                    input: in_all.saturating_sub(cached),
+                    cache_read: cached,
+                    cache_write: write,
+                    output: out,
+                    ..CacheTurn::default()
+                });
+            }
+            _ => {}
+        }
+    });
+    let mut sessions = HashMap::new();
+    if !title.is_empty() || !model.is_empty() || !effort.is_empty() || !cwd.is_empty() || first_ts > 0.0 {
+        sessions.insert(sid.clone(), SessionInfo { title, model, effort, cwd, first_ts, last_ts });
     }
     ParsedFile { sid, sessions, turns }
 }
@@ -785,6 +1053,74 @@ mod tests {
             ("5_hour", 0.125, "weekly")
         );
         assert!(parse_command_usage(r#"{"error":"nope"}"#).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn vibe_cache_parses_summary_and_journal_fallback_and_roundtrips() {
+        let base = std::env::temp_dir().join(format!("seimei-vibe-uc-{}", crate::util::uuid4()));
+        let (home, pool_acct, cache_path) = (base.join("vibe"), base.join("pool/acct1"), base.join("vibe-cache.json"));
+        let at = crate::util::now();
+        let (ms_start, ms_end) = (((at - 180.0) * 1000.0) as u64, ((at - 60.0) * 1000.0) as u64);
+        let s1_dir = home.join("logs/session/unified/vs-1");
+        std::fs::create_dir_all(&s1_dir).unwrap();
+        std::fs::write(
+            s1_dir.join("listing-summary.json"),
+            json!({
+                "entry": {
+                    "session_id": "vs-1",
+                    "session": {
+                        "id": "vs-1",
+                        "title": "Audit Build",
+                        "createdAt": ms_start,
+                        "updatedAt": ms_end,
+                        "tokenUsage": {"inputTokens": 200_000, "cachedInputTokens": 180_000, "outputTokens": 4_000}
+                    },
+                    "metadata": {"cwd": "/tmp/proj", "active_model": "mistral-5-0-flash", "reasoning_effort": "high"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let s2_dir = pool_acct.join("logs/session/unified/vs-2");
+        std::fs::create_dir_all(s2_dir.join("journal")).unwrap();
+        let j_lines = [
+            json!({
+                "type": "projection_delta",
+                "payload": {
+                    "session_api": {"agent_config": {"completion": {"model": "mistral-5-0-nano", "reasoning_effort": "max"}}},
+                    "delta": [{"state": {"session": {"title": "Pool Task", "createdAt": ms_start, "updatedAt": ms_end}}}]
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "action_result",
+                "payload": {"result": {"result": {"usage": {"input_tokens": 50_000, "cached_input_tokens": 40_000, "output_tokens": 1_000}}}}
+            })
+            .to_string(),
+            "{truncated".to_string(),
+        ];
+        std::fs::write(s2_dir.join("journal/0001.jsonl"), j_lines.join("\n") + "\n").unwrap();
+        let day = crate::cost::day_start(at);
+        let roots = vec![home, pool_acct];
+        let mut c = HarnessCache::vibe(cache_path.clone());
+        let r = c.rollup_many(&roots, day, at - 7.0 * 86400.0);
+        assert_eq!(r.sessions_day.len(), 2);
+        let s1 = r.sessions_day.iter().find(|s| s.sid == "vs-1").unwrap();
+        assert_eq!(
+            (s1.title.as_str(), s1.model.as_str(), s1.effort.as_str(), s1.cwd.as_str()),
+            ("Audit Build", "mistral-5-0-flash", "high", "/tmp/proj")
+        );
+        assert_eq!((s1.spend.input, s1.spend.cache_read, s1.spend.output), (20_000, 180_000, 4_000));
+        assert!(s1.spend.usd > 0.0);
+        let s2 = r.sessions_day.iter().find(|s| s.sid == "vs-2").unwrap();
+        assert_eq!(
+            (s2.title.as_str(), s2.model.as_str(), s2.effort.as_str()),
+            ("Pool Task", "mistral-5-0-nano", "max")
+        );
+        assert_eq!((s2.spend.input, s2.spend.cache_read, s2.spend.output), (10_000, 40_000, 1_000));
+        let mut c2 = HarnessCache::vibe(cache_path);
+        let r2 = c2.rollup_many(&roots, day, at - 7.0 * 86400.0);
+        assert_eq!(r2.sessions_day.len(), 2);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

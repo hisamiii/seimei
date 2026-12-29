@@ -30,6 +30,11 @@ const EXTRA: &[(&[&str], [f64; 5])] = &[
     (&["o3", "gpt-4.1"], [2.0, 2.0, 2.0, 0.5, 8.0]),
     (&["gpt-4.1-mini"], [0.4, 0.4, 0.4, 0.1, 1.6]),
     (&["gpt-oss-120b"], [0.15, 0.15, 0.15, 0.015, 0.6]),
+    (&["mistral-5-0-flash", "mistral-5-flash", "mistral-flash-5-0"], [0.21, 0.21, 0.21, 0.025, 0.6]),
+    (&["mistral-5-0-nano", "mistral-5-nano", "mistral-nano-5-0"], [0.105, 0.105, 0.105, 0.0125, 0.3]),
+    (&["mistral-large-4"], [2.0, 2.0, 2.0, 0.2, 6.0]),
+    (&["mistral-medium", "mistral-vibe-cli", "devstral-medium", "devstral"], [0.4, 0.4, 0.4, 0.04, 2.0]),
+    (&["devstral-small"], [0.1, 0.1, 0.1, 0.01, 0.3]),
 ];
 const US_ONLY: f64 = 1.1;
 const WEB_SEARCH: f64 = 10.0 / 1000.0;

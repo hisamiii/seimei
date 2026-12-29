@@ -1,0 +1,831 @@
+//! The agent display: a nested niri in a window of the user's niri on the "seimei" workspace, or on KDE Plasma and GNOME a headless KWin or GNOME Shell on a bus of its own.
+//! Agent apps get input through its own seat, so the user's focus, pointer and clipboard stay theirs.
+//! Started on demand, stopped after a stretch without use, adopted again after a seimei restart.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::backend::{Backend, Ctx, Env, detach, listening, newest};
+use super::gnome::{self, Gnome};
+use super::kde::Kde;
+use super::niri::Niri;
+use super::vinput::Op;
+use super::{Desktop, Session, int, label, native, uinput};
+use seimei_core::plugins::args::mcp_result;
+use seimei_core::procfs;
+use seimei_core::tools::text;
+use seimei_core::util::{as_text, chars, sh_quote, truthy};
+
+/// seimei's own config for the inner niri. repeat-rate 0: a virtual keyboard's keys must not repeat.
+const CONFIG: &str = r#"// seimei's agent display: written by seimei on every start.
+input {
+    keyboard {
+        repeat-rate 0
+    }
+}
+animations {
+    off
+}
+prefer-no-csd
+hotkey-overlay {
+    skip-at-startup
+}
+screenshot-path null
+layout {
+    gaps 0
+    default-column-width { proportion 1.0; }
+    focus-ring {
+        off
+    }
+}
+"#;
+
+/// Firefox settings of the agent browser: no first-run pages, no saved logins, the sideloaded extension on.
+const BROWSER_PREFS: &str = r#"user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.page", 0);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("browser.tabs.warnOnClose", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("signon.rememberSignons", false);
+user_pref("extensions.autoDisableScopes", 0);
+user_pref("extensions.enabledScopes", 15);
+user_pref("widget.wayland.vsync.enabled", false);
+user_pref("layout.frame_rate", 10);
+"#;
+
+const HEADLESS: &str = "seimei-agent";
+const SIZE: (u32, u32) = (1280, 800);
+const GECKO_BROWSERS: [&str; 4] = ["firefox", "firefox-esr", "librewolf", "floorp"];
+const NOT_RUNNING: &str = "The agent display is not running; open_app with display: \"agent\" starts it.";
+
+/// The running agent display: its compositor, that compositor's pid, and what its apps carry in their environment.
+#[derive(Clone)]
+pub struct Up {
+    pub b: Arc<dyn Backend>,
+    pub pid: i64,
+    pub mark: String,
+    pub nested: bool,
+}
+
+pub struct Agent {
+    dir: PathBuf,
+    ctx: Ctx,
+    idle: Mutex<Duration>,
+    browser: Mutex<Option<String>>,
+    up: Mutex<Option<Up>>,
+    used: Mutex<Instant>,
+    idle_reaped: AtomicBool,
+    starting: tokio::sync::Mutex<()>,
+}
+
+fn uses_profile(args: &[String], profile: &str) -> bool {
+    if profile.is_empty() {
+        return false;
+    }
+    let norm = profile.trim_end_matches('/');
+    for (i, a) in args.iter().enumerate() {
+        if matches!(a.as_str(), "--profile" | "-profile")
+            && args.get(i + 1).is_some_and(|v| v.trim_end_matches('/') == norm)
+        {
+            return true;
+        }
+        if let Some(rest) = a.strip_prefix("--profile=").or_else(|| a.strip_prefix("-profile="))
+            && rest.trim_end_matches('/') == norm
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn profile_pids(ctx: &Ctx, profile: &Path) -> Vec<i64> {
+    let target = profile.display().to_string();
+    let self_pid = i64::from(std::process::id());
+    procfs::pids_in(&ctx.proc)
+        .into_iter()
+        .filter(|&pid| pid > 1 && pid != self_pid && uses_profile(&procfs::cmdline_in(&ctx.proc, pid), &target))
+        .collect()
+}
+
+fn members(ctx: &Ctx, up: &Up) -> Vec<i64> {
+    let mark = up.mark.as_bytes();
+    let self_pid = i64::from(std::process::id());
+    let mut out = vec![up.pid];
+    for pid in procfs::pids_in(&ctx.proc) {
+        if pid > 1 && pid != up.pid && pid != self_pid && procfs::env_has_in(&ctx.proc, pid, mark) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// The memory the agent display and its apps use (proportional set size), in MB.
+pub fn memory(ctx: &Ctx, up: &Up) -> i64 {
+    let kb: i64 = procfs::descendants_in(&ctx.proc, &members(ctx, up))
+        .iter()
+        .filter_map(|(p, _)| std::fs::read_to_string(ctx.proc.join(format!("{p}/smaps_rollup"))).ok())
+        .filter_map(|s| s.lines().find(|l| l.starts_with("Pss:"))?.split_whitespace().nth(1)?.parse::<i64>().ok())
+        .sum();
+    kb / 1024
+}
+
+impl Agent {
+    pub fn new(state: &Path, ctx: Ctx, idle_minutes: f64) -> Agent {
+        Agent {
+            dir: state.join("agent-display"),
+            ctx,
+            idle: Mutex::new(Duration::from_secs_f64(idle_minutes.max(1.0) * 60.0)),
+            browser: Mutex::new(None),
+            up: Mutex::default(),
+            used: Mutex::new(Instant::now()),
+            idle_reaped: AtomicBool::new(false),
+            starting: Default::default(),
+        }
+    }
+
+    pub fn set_browser(&self, cmd: &str) {
+        *self.browser.lock().unwrap() = Some(cmd.to_string());
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.join("config.kdl")
+    }
+
+    pub fn profile(&self) -> PathBuf {
+        self.dir.join("browser")
+    }
+
+    fn find(&self) -> Option<Up> {
+        self.find_nested().or_else(|| self.find_headless())
+    }
+
+    fn find_nested(&self) -> Option<Up> {
+        let conf = self.config().display().to_string();
+        for sock in newest(&self.ctx.run, "niri.", ".sock") {
+            let name = sock.file_name()?.to_str()?.to_string();
+            let mut parts = name.trim_end_matches(".sock").rsplitn(2, '.');
+            let (Some(pid_str), Some(_)) = (parts.next(), parts.next()) else { continue };
+            let Ok(pid) = pid_str.parse::<i64>() else { continue };
+            if !procfs::cmdline_text_in(&self.ctx.proc, pid).contains(&conf) || !listening(&sock) {
+                continue;
+            }
+            return Some(Up {
+                b: Arc::new(Niri::pinned(self.ctx.clone(), sock.clone())),
+                pid,
+                mark: format!("NIRI_SOCKET={}", sock.display()),
+                nested: true,
+            });
+        }
+        None
+    }
+
+    fn find_headless(&self) -> Option<Up> {
+        let text = std::fs::read_to_string(self.dir.join("headless")).ok()?;
+        let (pid_str, bus) = text.trim().split_once(' ')?;
+        let pid: i64 = pid_str.parse().ok()?;
+        let line = procfs::cmdline_text_in(&self.ctx.proc, pid);
+        let desk = if line.contains("kwin_wayland") {
+            "KDE"
+        } else if line.contains("gnome-shell") {
+            "GNOME"
+        } else {
+            return None;
+        };
+        if !listening(&self.ctx.run.join(HEADLESS)) {
+            return None;
+        }
+        let env: Env = [
+            ("WAYLAND_DISPLAY", HEADLESS),
+            ("DBUS_SESSION_BUS_ADDRESS", bus),
+            ("XDG_CURRENT_DESKTOP", desk),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("DISPLAY", ""),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let b: Arc<dyn Backend> = if desk == "KDE" {
+            Arc::new(Kde::pinned(self.ctx.clone(), env))
+        } else {
+            Arc::new(Gnome::pinned(self.ctx.clone(), env))
+        };
+        Some(Up { b, pid, mark: format!("WAYLAND_DISPLAY={HEADLESS}"), nested: false })
+    }
+
+    pub fn current(&self) -> Option<Up> {
+        let mut up = self.up.lock().unwrap();
+        if up.as_ref().is_some_and(|u| u.b.up()) {
+            return up.clone();
+        }
+        *up = self.find();
+        up.clone()
+    }
+
+    pub fn set_idle(&self, minutes: f64) {
+        *self.idle.lock().unwrap() = Duration::from_secs_f64(minutes.max(1.0) * 60.0);
+    }
+
+    pub fn touch(&self) {
+        *self.used.lock().unwrap() = Instant::now();
+        self.idle_reaped.store(false, Ordering::Relaxed);
+    }
+
+    fn idle_reaped(&self) -> bool {
+        self.idle_reaped.load(Ordering::Relaxed)
+    }
+
+    fn mark_idle_reaped(&self) {
+        self.idle_reaped.store(true, Ordering::Relaxed);
+    }
+
+    fn collect_pids(&self, up: Option<&Up>) -> Vec<(i64, u64)> {
+        let mut roots = profile_pids(&self.ctx, &self.profile());
+        if let Some(u) = up {
+            roots.extend(members(&self.ctx, u));
+        }
+        procfs::descendants_in(&self.ctx.proc, &roots)
+    }
+
+    fn orphan_browser_pids(&self) -> Vec<(i64, u64)> {
+        let roots = profile_pids(&self.ctx, &self.profile());
+        if roots.is_empty() {
+            return vec![];
+        }
+        procfs::descendants_in(&self.ctx.proc, &roots)
+    }
+
+    pub fn idle(&self) -> bool {
+        self.used.lock().unwrap().elapsed() > *self.idle.lock().unwrap()
+    }
+
+    pub async fn start(&self, desk: &Arc<Desktop>) -> Result<Up, String> {
+        let _one = self.starting.lock().await;
+        self.touch();
+        if let Some(up) = self.current() {
+            return Ok(up);
+        }
+        match desk.b.meta().n {
+            "niri" => self.start_nested(desk).await,
+            name @ ("kde" | "gnome") => {
+                let me = desk.clone();
+                tokio::task::spawn_blocking(move || me.agent.start_headless(name)).await.map_err(|e| e.to_string())?
+            }
+            _ => Err(format!("the agent display needs niri, KDE Plasma or GNOME; this desktop is {}", desk.b.meta().l)),
+        }
+    }
+
+    pub fn start_headless(&self, desk: &str) -> Result<Up, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let state = self.dir.join("headless");
+        let _ = std::fs::remove_file(&state);
+        let (w, h) = SIZE;
+        let (setup, compositor) = match desk {
+            "kde" => (
+                String::new(),
+                format!(
+                    "kwin_wayland --virtual --width {w} --height {h} --socket {HEADLESS} --no-lockscreen --no-global-shortcuts"
+                ),
+            ),
+            _ => {
+                gnome::install_extension(&self.ctx.home)?;
+                let profile = self.dir.join("dconf-profile");
+                std::fs::write(&profile, "user-db:seimei_agent\n").map_err(|e| e.to_string())?;
+                (
+                    format!(
+                        "export DCONF_PROFILE={}; gsettings set org.gnome.shell enabled-extensions \"['{}']\"; ",
+                        sh_quote(&profile.display().to_string()),
+                        gnome::UUID
+                    ),
+                    format!(
+                        "gnome-shell --headless --virtual-monitor {w}x{h} --wayland --no-x11 --wayland-display {HEADLESS}"
+                    ),
+                )
+            }
+        };
+        let script = format!(
+            "{setup}echo \"$$ $DBUS_SESSION_BUS_ADDRESS\" > {}; exec {compositor}",
+            sh_quote(&state.display().to_string())
+        );
+        let log = std::fs::File::create(self.dir.join("headless.log")).map_err(|e| e.to_string())?;
+        let mut c = std::process::Command::new("dbus-run-session");
+        c.args(["--", "sh", "-c", &script])
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log);
+        detach(&mut c);
+        let mut child = c.spawn().map_err(|e| format!("dbus-run-session: {e}"))?;
+        std::thread::spawn(move || child.wait());
+        for _ in 0..150 {
+            if let Some(up) = self.current().filter(|u| u.b.wins().is_ok()) {
+                return Ok(up);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(format!("the agent display did not come up in 15 s; see {}", self.dir.join("headless.log").display()))
+    }
+
+    async fn start_nested(&self, desk: &Arc<Desktop>) -> Result<Up, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        std::fs::write(self.config(), CONFIG).map_err(|e| e.to_string())?;
+        let me = desk.clone();
+        let before = tokio::task::spawn_blocking(move || me.b.fid()).await.unwrap_or(None);
+        let cmd = format!("env -u DISPLAY vblank_mode=0 niri -c {}", sh_quote(&self.config().display().to_string()));
+        let win = desk.spawn(&cmd, true).await?;
+        let me = desk.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(prev) = before
+                && me.b.fid() != Some(prev)
+            {
+                let _ = me.b.ctl("focus", prev, "");
+            }
+            if let Some(wid) = win.as_ref().and_then(|w| w["id"].as_i64()) {
+                let id = wid.to_string();
+                for a in [
+                    &["move-window-to-floating", "--id", &id][..],
+                    &["set-window-width", "--id", &id, "1280"],
+                    &["set-window-height", "--id", &id, "800"],
+                ] {
+                    let _ = me.b.act(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                }
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        for _ in 0..100 {
+            if let Some(up) = self.current() {
+                return Ok(up);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err("the agent display did not come up in 10 s".into())
+    }
+
+    pub fn stop(&self) -> String {
+        let Some(up) = self.current() else {
+            let orphans = self.orphan_browser_pids();
+            if orphans.is_empty() {
+                return "The agent display is not running.".into();
+            }
+            procfs::terminate_tree_in(
+                &self.ctx.proc,
+                &orphans,
+                || self.orphan_browser_pids(),
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+            );
+            return "Stopped orphaned agent browser processes.".into();
+        };
+        let mut tracked: HashMap<i64, u64> = self.collect_pids(Some(&up)).into_iter().collect();
+        if up.nested {
+            let _ = up.b.act(&["quit".into(), "--skip-confirmation".into()]);
+        } else {
+            procfs::kill_pid(up.pid, seimei_core::sys::SIGTERM);
+            let _ = std::fs::remove_file(self.dir.join("headless"));
+        }
+        for _ in 0..30 {
+            tracked.extend(self.collect_pids(Some(&up)));
+            if !tracked.iter().any(|(&p, &s)| procfs::alive_with_start_in(&self.ctx.proc, p, s)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let initial: Vec<(i64, u64)> = tracked.into_iter().collect();
+        procfs::terminate_tree_in(
+            &self.ctx.proc,
+            &initial,
+            || self.collect_pids(Some(&up)),
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        );
+        *self.up.lock().unwrap() = None;
+        "Stopped the agent display and its apps.".into()
+    }
+
+    pub fn status(&self) -> String {
+        let Some(up) = self.current() else {
+            return "The agent display is not running. open_app with display: agent starts it.".into();
+        };
+        let size = match geometry(&up) {
+            Ok((w, h, _)) => format!("{w}x{h}"),
+            Err(_) => "?".into(),
+        };
+        let wins = up.b.wins().map_or(0, |w| w.len());
+        let left = self.idle.lock().unwrap().saturating_sub(self.used.lock().unwrap().elapsed()).as_secs().div_ceil(60);
+        format!(
+            "The agent display runs: {size} logical, {wins} window{}, {} MB with its apps; it stops after {left} more idle minutes.",
+            if wins == 1 { "" } else { "s" },
+            memory(&self.ctx, &up)
+        )
+    }
+
+    fn browser_pid(&self, up: &Up) -> Option<i64> {
+        let target = self.profile().display().to_string();
+        members(&self.ctx, up)
+            .into_iter()
+            .skip(1)
+            .find(|&p| uses_profile(&procfs::cmdline_in(&self.ctx.proc, p), &target))
+    }
+
+    pub fn browser(&self, up: &Up, xpi: &Path, sock: &Path) -> Result<bool, String> {
+        if self.browser_pid(up).is_some() {
+            return Ok(false);
+        }
+        let orphans = self.orphan_browser_pids();
+        if !orphans.is_empty() {
+            procfs::terminate_tree_in(
+                &self.ctx.proc,
+                &orphans,
+                || self.orphan_browser_pids(),
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+            );
+        }
+        let id = extension_id(&self.ctx.home)?;
+        if !xpi.exists() {
+            return Err(format!(
+                "the agent browser installs the seimei extension from {}, which is missing: save seimei.xpi from the release page there",
+                xpi.display()
+            ));
+        }
+        let profile = self.profile();
+        std::fs::create_dir_all(profile.join("extensions")).map_err(|e| e.to_string())?;
+        std::fs::write(profile.join("user.js"), BROWSER_PREFS).map_err(|e| e.to_string())?;
+        let dest = profile.join("extensions").join(format!("{id}.xpi"));
+        let new = std::fs::read(xpi).map_err(|e| e.to_string())?;
+        if std::fs::read(&dest).ok().as_ref() != Some(&new) {
+            std::fs::write(&dest, &new).map_err(|e| e.to_string())?;
+        }
+        let pick = match self.browser.lock().unwrap().as_deref() {
+            Some(cmd) => sh_quote(cmd),
+            None => format!(
+                "\"$({})\"",
+                GECKO_BROWSERS.iter().map(|b| format!("command -v {b}")).collect::<Vec<_>>().join(" || ")
+            ),
+        };
+        let line = format!(
+            "SEIMEI_BROWSER_SOCK={} exec {pick} --no-remote --profile {}",
+            sh_quote(&sock.display().to_string()),
+            sh_quote(&profile.display().to_string())
+        );
+        up.b.spawn_sh(&line)?;
+        Ok(true)
+    }
+}
+
+fn extension_id(home: &Path) -> Result<String, String> {
+    for dir in [".mozilla/native-messaging-hosts", ".config/mozilla/native-messaging-hosts"] {
+        let Ok(text) = std::fs::read_to_string(home.join(dir).join("seimei.json")) else { continue };
+        let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+        if let Some(id) = v["allowed_extensions"][0].as_str() {
+            return Ok(id.into());
+        }
+    }
+    Err("the browser connector is not installed (no native-messaging host manifest)".into())
+}
+
+fn geometry(up: &Up) -> Result<(f64, f64, f64), String> {
+    let outs = up.b.outs()?;
+    let o = &outs.first().ok_or("the agent display has no output")?.1;
+    let (w, h) = (super::num(&o["width"]), super::num(&o["height"]));
+    Ok((w, h, (super::EDGE / w.max(h)).min(1.0)))
+}
+
+fn overview(up: &Up) -> Result<String, String> {
+    let (w, h, _) = geometry(up)?;
+    let how = if up.nested { "each window fills it; the focused one is shown" } else { "headless, windows float" };
+    let mut lines = vec![format!("Agent display: {w}x{h} logical ({how})")];
+    let wins = up.b.wins()?;
+    if wins.is_empty() {
+        lines.push("  no windows".into());
+    }
+    for w in wins {
+        let focused = if truthy(&w["is_focused"]) { " [focused]" } else { "" };
+        lines.push(format!("  window {}{focused}", label(&w)));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn joins_users_browser(command: &str) -> bool {
+    let first = command.split_whitespace().next().unwrap_or("");
+    let name = first.rsplit('/').next().unwrap_or(first);
+    GECKO_BROWSERS.iter().any(|b| name.starts_with(b)) && !command.contains("--no-remote")
+}
+
+impl Desktop {
+    pub(super) async fn agent_idle(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if !self.agent.idle() {
+                continue;
+            }
+            let me = self.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if me.agent.current().is_some() {
+                    eprintln!("seimei: agent display idle: {}", me.agent.stop());
+                    me.agent.mark_idle_reaped();
+                } else if !me.agent.idle_reaped() {
+                    if !me.agent.orphan_browser_pids().is_empty() {
+                        eprintln!("seimei: agent display idle: {}", me.agent.stop());
+                    }
+                    me.agent.mark_idle_reaped();
+                }
+            })
+            .await;
+        }
+    }
+
+    pub async fn agent_browser(self: &Arc<Self>, sock: &Path) -> Result<bool, String> {
+        let up = self.agent.start(self).await?;
+        let (me, sock) = (self.clone(), sock.to_path_buf());
+        tokio::task::spawn_blocking(move || me.agent.browser(&up, &me.st.join("seimei.xpi"), &sock))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    pub(super) async fn agent_tool(self: &Arc<Self>, tool: &str, args: &Value, session: &dyn Session) -> Value {
+        self.agent.touch();
+        mcp_result(match tool {
+            "agent_display" => match args["go"].as_str().unwrap_or("status") {
+                "start" => match self.agent.start(self).await {
+                    Ok(_) => Ok(self.blocking(|d| d.agent.status()).await),
+                    Err(e) => Err(e),
+                },
+                "stop" => Ok(self.blocking(|d| d.agent.stop()).await),
+                _ => Ok(self.blocking(|d| d.agent.status()).await),
+            },
+            "open_app" => self.agent_open(args).await,
+            _ => {
+                let Some(up) = self.blocking(|d| d.agent.current()).await else { return text(NOT_RUNNING, true) };
+                match tool {
+                    "screenshot" => {
+                        let a = args.clone();
+                        return self.deliver(self.blocking(move |d| d.agent_shot(&up, &a)).await, args);
+                    }
+                    "clipboard_read" => return self.clipboard(Some(up), session).await,
+                    "ui_tree" | "ui_action" => self.a11y_tool(tool, args, Some(up.b.clone())).await,
+                    _ => {
+                        let (a, t) = (args.clone(), tool.to_string());
+                        self.blocking(move |d| d.agent_sync(&up, &t, &a)).await
+                    }
+                }
+            }
+        })
+    }
+
+    fn agent_focus(&self, up: &Up, wid: i64) -> Result<(), String> {
+        if up.b.win(wid)?.is_none() {
+            return Err(format!("no window {wid} in the agent display"));
+        }
+        if up.b.fid() != Some(wid) {
+            up.b.ctl("focus", wid, "")?;
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Ok(())
+    }
+
+    fn agent_drive(&self, up: &Up, window: &Value) -> Result<(), String> {
+        if self.halted() {
+            return Err(super::STOPPED.into());
+        }
+        if !window.is_null() {
+            self.agent_focus(up, int(window)?)?;
+        }
+        Ok(())
+    }
+
+    fn agent_sync(&self, up: &Up, tool: &str, a: &Value) -> Result<String, String> {
+        let need = |k: &str| a.get(k).filter(|v| !v.is_null()).ok_or_else(|| format!("{k} is missing"));
+        match tool {
+            "desktop" => overview(up),
+            t if t == up.b.meta().n => native(&*up.b, need("action")?, &a["args"]),
+            t if t.strip_suffix("_query") == Some(up.b.meta().n) => up.b.query(&as_text(need("what")?)),
+            "type_text" => {
+                self.agent_drive(up, need("window")?)?;
+                up.b.input(&[Op::Text(as_text(need("text")?))]).map(|_| "Typed.".into())
+            }
+            "press_keys" => {
+                self.agent_drive(up, need("window")?)?;
+                let ops: Vec<Op> =
+                    need("keys")?.as_array().into_iter().flatten().map(|k| Op::Combo(as_text(k))).collect();
+                up.b.input(&ops).map(|_| "Pressed.".into())
+            }
+            "click" | "scroll" => {
+                self.agent_drive(up, &a["window"])?;
+                let (w, h, scale) = geometry(up)?;
+                let (x, y) = (super::num(need("x")?) / scale, super::num(need("y")?) / scale);
+                let op = if tool == "scroll" {
+                    Op::Scroll { x, y, w, h, amount: int(need("amount")?)? }
+                } else {
+                    let name = a.get("button").map_or("left".into(), as_text);
+                    let button = uinput::button(&name).ok_or_else(|| format!("no button {name}"))?;
+                    Op::Click { x, y, w, h, button, count: a.get("count").map_or(Ok(1), int)? }
+                };
+                let done = match &op {
+                    Op::Scroll { .. } => "Scrolled.",
+                    Op::Click { count: 0, .. } => "Moved.",
+                    _ => "Clicked.",
+                };
+                up.b.input(&[op]).map(|_| done.into())
+            }
+            _ => Err(format!("{tool} works on the user's display only")),
+        }
+    }
+
+    fn agent_shot(&self, up: &Up, a: &Value) -> Result<(Vec<u8>, String, String), String> {
+        if let Some(w) = a.get("window").filter(|w| !w.is_null()) {
+            self.agent_focus(up, int(w)?)?;
+        }
+        let (_, _, scale) = geometry(up)?;
+        if let Some(r) = a["region"].as_array().filter(|r| r.len() == 4) {
+            let v: Vec<i64> = r.iter().map(|n| (super::num(n) / scale).round() as i64).collect();
+            if v[2] <= 0 || v[3] <= 0 {
+                return Err("region is [x, y, w, h] with a positive width and height".into());
+            }
+            let geo = format!("{},{} {}x{}", v[0], v[1], v[2], v[3]);
+            let mut shot = (up.b.region(&geo, 1.0, "png", 0)?, "image/png");
+            if shot.0.len() > super::RMAX {
+                shot = (up.b.region(&geo, 1.0, "jpeg", 80)?, "image/jpeg");
+            }
+            return Ok((shot.0, shot.1.into(), format!("Agent display region {geo} at full resolution.")));
+        }
+        let note = "Agent display; click and scroll with display: \"agent\" take pixels of this image.".to_string();
+        Ok((up.b.screen(scale, 80)?, "image/jpeg".into(), note))
+    }
+
+    async fn agent_open(self: &Arc<Self>, args: &Value) -> Result<String, String> {
+        let command = as_text(args.get("command").filter(|c| !c.is_null()).ok_or("command is missing")?);
+        if joins_users_browser(&command) {
+            return Err("Firefox started here would open in the user's running Firefox. Use the browser tools with browser: \"agent\": they run the agent browser in the agent display.".into());
+        }
+        let up = self.agent.start(self).await?;
+        let w = self.blocking(move |d| d.agent_spawn(&up, &command)).await?;
+        Ok(match w {
+            Some(w) => format!(
+                "Opened window {} in the agent display: {} \"{}\".",
+                as_text(&w["id"]),
+                as_text(&w["app_id"]),
+                as_text(&w["title"])
+            ),
+            None => "Started in the agent display, but no window of its own showed up within 15 s.".into(),
+        })
+    }
+
+    fn agent_spawn(&self, up: &Up, command: &str) -> Result<Option<Value>, String> {
+        let pid = super::backend::start(&*up.b, command)?;
+        for _ in 0..75 {
+            let wins = up.b.wins()?;
+            let mine =
+                wins.into_iter().find(|w| self.agent.ctx.ancestors(w["pid"].as_i64().unwrap_or(0)).contains(&pid));
+            if mine.is_some() {
+                return Ok(mine);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn clipboard(self: &Arc<Self>, inner: Option<Up>, session: &dyn Session) -> Value {
+        if inner.is_none() {
+            let card = json!({"action": "desktop", "target": "read your clipboard",
+                              "detail": "Reads your current clipboard once. Deny if it contains a password or secret."});
+            match session.card(card).await {
+                Ok(o) if o == "approved" => {}
+                Ok(o) => return text(&format!("The user {o} it; the clipboard was not read."), true),
+                Err(e) => return text(&e, true),
+            }
+        }
+        mcp_result(
+            self.blocking(move |d| {
+                let env = match &inner {
+                    Some(up) => up.b.env()?,
+                    None => d.b.env()?,
+                };
+                read_clipboard(&env)
+            })
+            .await,
+        )
+    }
+}
+
+fn read_clipboard(env: &super::backend::Env) -> Result<String, String> {
+    let types = super::backend::exec(&["wl-paste", "--list-types"], env, None, 3.0)?.text();
+    if types.trim().is_empty() {
+        return Ok("The clipboard is empty.".into());
+    }
+    let texty = |t: &str| t.starts_with("text/") || ["UTF8_STRING", "STRING", "TEXT"].contains(&t);
+    if !types.lines().any(texty) {
+        return Ok(format!(
+            "The clipboard holds no text ({}).",
+            types.split_whitespace().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let out = super::backend::exec(&["wl-paste", "-n", "-t", "text"], env, None, 3.0)?;
+    let all = String::from_utf8_lossy(&out.stdout).into_owned();
+    let n = all.chars().count();
+    let cut = chars(&all, 20000);
+    Ok(if n > 20000 { format!("{cut}\n[cut at 20000 of {n} characters]") } else { cut })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn uses_profile_matches_only_exact_agent_profile() {
+        let target = "/tmp/state/agent-display/browser";
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(uses_profile(&argv(&["/usr/lib64/firefox/firefox", "--no-remote", "--profile", target]), target));
+        assert!(uses_profile(&argv(&["firefox", "-profile", "/tmp/state/agent-display/browser/"]), target));
+        assert!(uses_profile(&argv(&["firefox", "--profile=/tmp/state/agent-display/browser"]), target));
+        assert!(!uses_profile(&argv(&["/usr/lib64/firefox/firefox"]), target));
+        assert!(!uses_profile(&argv(&["firefox", "--profile", "/home/u/.mozilla/firefox/default"]), target));
+        assert!(!uses_profile(&argv(&["firefox", "--profile", "/tmp/state/agent-display/browser2"]), target));
+        assert!(!uses_profile(&argv(&["grep", target]), target));
+    }
+
+    #[test]
+    fn proc_stat_reads_current_process() {
+        let ctx = Ctx { run: PathBuf::from("/tmp"), proc: PathBuf::from("/proc"), home: PathBuf::from("/tmp") };
+        let pid = i64::from(std::process::id());
+        let st = procfs::stat_in(&ctx.proc, pid).expect("current proc stat");
+        assert!(st.ppid > 0);
+        assert!(st.state != 'Z' && st.state != 'X');
+        assert!(st.start > 0);
+        assert!(procfs::alive_with_start_in(&ctx.proc, pid, st.start));
+        assert!(!procfs::alive_with_start_in(&ctx.proc, pid, st.start.wrapping_add(1)));
+    }
+
+    #[test]
+    fn stop_reaps_sigterm_ignoring_agent_browser_and_children_only() {
+        let root = std::env::temp_dir().join(format!("seimei-agent-reap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (run, home, state) = (root.join("run"), root.join("home"), root.join("state"));
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let ctx = Ctx { run, proc: PathBuf::from("/proc"), home };
+        let agent = Agent::new(&state, ctx.clone(), 30.0);
+        let profile = agent.profile().display().to_string();
+        let other = root.join("user-profile").display().to_string();
+        let script = "import signal, subprocess, sys, time\n\
+                      signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+                      c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n\
+                      print(c.pid, flush=True)\n\
+                      time.sleep(60)\n";
+        let mut fake = Guard(
+            Command::new("/usr/bin/python3")
+                .args(["-c", script, "--no-remote", "--profile", &profile])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(fake.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let child_pid: i64 = line.trim().parse().expect("child pid");
+        let child_start = procfs::stat_in(&ctx.proc, child_pid).expect("child running").start;
+        let fake_pid = i64::from(fake.0.id());
+        let fake_start = procfs::stat_in(&ctx.proc, fake_pid).expect("fake running").start;
+        let mut decoy = Guard(
+            Command::new("/usr/bin/python3")
+                .args(["-c", "import time; time.sleep(60)", "--profile", &other])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let decoy_pid = i64::from(decoy.0.id());
+        let decoy_start = procfs::stat_in(&ctx.proc, decoy_pid).expect("decoy running").start;
+        let msg = agent.stop();
+        assert_eq!(msg, "Stopped orphaned agent browser processes.");
+        assert!(!procfs::alive_with_start_in(&ctx.proc, fake_pid, fake_start), "agent browser survived stop");
+        assert!(!procfs::alive_with_start_in(&ctx.proc, child_pid, child_start), "agent browser child survived stop");
+        assert!(procfs::alive_with_start_in(&ctx.proc, decoy_pid, decoy_start), "decoy browser was killed");
+        assert_eq!(agent.stop(), "The agent display is not running.");
+        let _ = decoy.0.kill();
+        let _ = decoy.0.wait();
+        let _ = fake.0.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

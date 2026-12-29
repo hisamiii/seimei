@@ -653,10 +653,10 @@ function renderEvent(ev, { approvals, onReply, onQuoteClick, showTrajReply = fal
   const [t, ds] = [ev.type, { id: ev.id || '' }];
   if (t === 'user') {
     const [imgs, files] = [ev.images || [], ev.files || ev.attachments || []];
-    const att = (imgs.length || files.length) && h('div.row.wrap',
+    const att = (imgs.length || files.length) ? h('div.row.wrap',
       ...imgs.map((im) => imgEl(typeof im === 'string' ? im : im.file || im.name, 'attachment')),
       ...files.map((f) => fileEl(typeof f === 'string' ? f : f.id || f.file,
-        typeof f === 'string' ? f : f.name || f.file || 'file')));
+        typeof f === 'string' ? f : f.name || f.file || 'file'))) : null;
     return h('article.msg.user', { dataset: { ...ds, cid: ev.cid || '' } },
       ev.quote && quoteChip(ev.quote, () => ev.quote_id && onQuoteClick?.(ev.quote_id, ev.quote_lane)),
       att, ev.text || '', !!ev.t && h('time.time', fmtTime(ev.t)));

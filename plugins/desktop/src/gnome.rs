@@ -1,4 +1,5 @@
 use super::backend::*;
+use super::vinput::{MOD_KEYS, Op, char_sym, combo};
 use serde_json::{Value, json};
 use std::fs;
 const QS: [&str; 3] = ["windows", "workspaces", "outputs"];
@@ -16,13 +17,19 @@ pub fn install_extension(home: &std::path::Path) -> Result<std::path::PathBuf, S
     fs::write(d.join("extension.js"), E).map_err(e)?;
     Ok(d)
 }
-pub struct Gnome(Base);
+pub struct Gnome {
+    base: Base,
+    pinned: Option<Env>,
+}
 impl Gnome {
     pub fn new(c: Ctx) -> Gnome {
-        Gnome(Base::new(c, &META, Some("GNOME")))
+        Gnome { base: Base::new(c, &META, Some("GNOME")), pinned: None }
+    }
+    pub fn pinned(c: Ctx, env: Env) -> Gnome {
+        Gnome { base: Base::new(c, &META, Some("GNOME")), pinned: Some(env) }
     }
     fn call(&self, req: Value) -> Result<Value, String> {
-        let r = dbus_session(&self.env()?, &self.0.c.run)?
+        let r = dbus_session(&self.env()?, &self.base.c.run)?
             .call_method(Some(D), "/org/seimei/Desktop", Some(D), "Call", &(req.to_string(),))
             .map_err(e)?;
         let t: String = r.body().deserialize().map_err(e)?;
@@ -30,7 +37,7 @@ impl Gnome {
         if let Some(e) = o.get("error").and_then(Value::as_str) { Err(e.to_string()) } else { Ok(o) }
     }
     fn shot(&self, mut req: Value) -> Result<Vec<u8>, String> {
-        let p = self.0.c.run.join(format!("{}.png", seimei_core::util::token_urlsafe(6)));
+        let p = self.base.c.run.join(format!("{}.png", seimei_core::util::token_urlsafe(6)));
         req["op"] = json!("shot");
         req["path"] = json!(p.display().to_string());
         let r = self.call(req);
@@ -53,9 +60,52 @@ const META: Meta = Meta {
 };
 impl Backend for Gnome {
     fn base(&self) -> &Base {
-        &self.0
+        &self.base
+    }
+    fn input(&self, ops: &[Op]) -> Result<(), String> {
+        let mut events = vec![];
+        for op in ops {
+            let event = match op {
+                Op::Text(t) => {
+                    let mut run = String::new();
+                    for c in t.chars() {
+                        if c != '\n' && c != '\t' {
+                            run.push(c);
+                            continue;
+                        }
+                        if !run.is_empty() {
+                            events.push(json!(["text", std::mem::take(&mut run)]));
+                        }
+                        events.push(json!(["key", char_sym(c), []]));
+                    }
+                    if run.is_empty() {
+                        continue;
+                    }
+                    json!(["text", run])
+                }
+                Op::Combo(spec) => {
+                    let (mods, sym) = combo(spec)?;
+                    let names: Vec<&str> = MOD_KEYS.iter().filter(|m| mods & m.0 != 0).map(|m| m.2).collect();
+                    json!(["key", sym, names])
+                }
+                Op::Click { x, y, button, count, .. } => {
+                    let b = match button {
+                        0x111 => 3,
+                        0x112 => 2,
+                        _ => 1,
+                    };
+                    json!(["click", x, y, b, count])
+                }
+                Op::Scroll { x, y, amount, .. } => json!(["scroll", x, y, amount]),
+            };
+            events.push(event);
+        }
+        self.call(json!({"op": "input", "events": events})).map(drop)
     }
     fn env(&self) -> Result<Env, String> {
+        if let Some(e) = &self.pinned {
+            return Ok(e.clone());
+        }
         let mut e: Env = std::env::vars()
             .filter(|(k, v)| {
                 !v.is_empty()
@@ -69,12 +119,15 @@ impl Backend for Gnome {
                     .contains(&k.as_str())
             })
             .collect();
-        if var(&e, "WAYLAND_DISPLAY").is_none() {
-            if let Some(d) = display_in(&self.0.c.run) {
-                e.push(("WAYLAND_DISPLAY".into(), d));
-            }
+        if var(&e, "WAYLAND_DISPLAY").is_none()
+            && let Some(d) = display_in(&self.base.c.run)
+        {
+            e.push(("WAYLAND_DISPLAY".into(), d));
         }
         Ok(e)
+    }
+    fn session(&self) -> Option<String> {
+        Some(format!("gnome/{}", var(&self.env().ok()?, "WAYLAND_DISPLAY")?))
     }
     fn locked(&self) -> bool {
         self.call(json!({"op": "locked"})).is_ok_and(|v| v == true)

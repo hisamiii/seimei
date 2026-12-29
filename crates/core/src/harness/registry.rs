@@ -96,6 +96,9 @@ pub fn label_for(id: &str, command: Option<&str>) -> String {
     if id == crate::agy::KIND || command.is_some_and(|c| crate::agy::is_binary(Path::new(c))) {
         return crate::agy::TITLE.into();
     }
+    if id == crate::vibe::KIND || command.is_some_and(|c| crate::usage_cache::is_vibe_binary(Path::new(c))) {
+        return "Vibe".into();
+    }
     match id {
         "codex" => "Codex".into(),
         "vibe" => "Vibe".into(),
@@ -147,6 +150,7 @@ impl HarnessRegistry {
         });
         for (name, a) in agents.into_iter().flatten() {
             let is_agy = crate::agy::is_binary(Path::new(&a.command));
+            let is_vibe = crate::usage_cache::is_vibe_binary(Path::new(&a.command));
             let label = a
                 .label
                 .as_deref()
@@ -173,7 +177,13 @@ impl HarnessRegistry {
                     account: a.account_command.is_some(),
                     resume: true,
                 },
-                usage_key: if is_agy { crate::agy::KIND.into() } else { name.clone() },
+                usage_key: if is_agy {
+                    crate::agy::KIND.into()
+                } else if is_vibe {
+                    crate::vibe::KIND.into()
+                } else {
+                    name.clone()
+                },
                 agent: Some(a.clone()),
             });
         }

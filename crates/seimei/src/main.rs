@@ -506,6 +506,12 @@ fn main() {
     {
         app.usage.enable_agy(poll);
     }
+    if app.usage.is_harness_active(seimei_core::vibe::KIND)
+        && !app.usage.has_command(seimei_core::vibe::KIND)
+        && let Some(poll) = seimei_core::usage::vibe_quota_config(&agents)
+    {
+        app.usage.enable_vibe(poll);
+    }
     let _ = app.pool.agents.set(agents);
     if let Some(h) = w_harness {
         let _ = app.pool.default_harness.set(h);

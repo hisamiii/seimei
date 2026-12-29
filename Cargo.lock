@@ -2132,6 +2132,7 @@ dependencies = [
  "rustix",
  "seimei-proto",
  "serde",
+ "serde_cbor_2",
  "serde_json",
  "shlex",
  "similar",

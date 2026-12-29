@@ -33,11 +33,12 @@ mod unix {
     const NIRI_PROMPT: &str = concat!(
         "## Desktop\n",
         "Drive the workstation with your desktop tools (start with desktop), not `niri msg`, grim or ydotool in Bash: niri can restart, and your shell keeps the old socket.\n",
-        "- Focus stealing is fine and you may use the user's workspaces, but apps you open for a task go to the \"seimei\" workspace (open_app does that).\n",
+        "- Work in the agent display (display: \"agent\" on the desktop tools, browser: \"agent\" on the browser tools): it has its own screen, keyboard and pointer, so the user's focus and mouse stay theirs. Touch the user's display only when the task is about something there; then focus stealing is fine, and apps you open go to the \"seimei\" workspace (open_app does that).\n",
         "- Closing a window you did not open and quitting niri wait for the user's OK on their phone; ask in chat first when the reason is not obvious.\n",
         "- screenshot returns the image's path: Read it when you need to look (show=true puts it in the chat and returns the image).\n",
         "- Never type into a window you have not just looked at. Prefer keyboard shortcuts and typing over clicks.\n",
-        "- The user has a stop key on the workstation. When they press it, your turn ends and desktop input is blocked for a minute: do not resume driving until they say so."
+        "- The user has a stop key on the workstation. When they press it, your turn ends and desktop input is blocked for a minute: do not resume driving until they say so.\n",
+        "- After niri restarts or the workstation reboots, {previous} lists what was open before: apps on their workspaces, kitty windows in their folders, Claude session ids. Reopen what the user asks for with open_app."
     );
 
     struct T(PB, PB, PB, PB, usize, usize);
@@ -218,13 +219,15 @@ mod unix {
         let sp: V = u(PLUGIN.spec).unwrap();
         for w in ["niri", "sway", "hyprland", "kde", "gnome"] {
             let n: Vec<_> = a(&sp[w]["tools"]).iter().map(|t| s(&t["name"])).collect();
-            let c = if w == "kde" || w == "gnome" { "" } else { " clipboard_read" };
+            let ag = if matches!(w, "niri" | "kde" | "gnome") { " agent_display" } else { "" };
+            let mc = if matches!(w, "niri" | "sway" | "hyprland") { " notifications clipboard_read" } else { "" };
             let want = format!(
-                "desktop screenshot {w} {w}_query open_app type_text press_keys click scroll ui_tree ui_action{c} unlock_screen"
+                "desktop screenshot {w} {w}_query open_app{ag} type_text press_keys click scroll ui_tree ui_action{mc} unlock_screen"
             );
             t.q(&format!("{w} spec"), &j!(want), j!(n.join(" ")));
         }
-        t.q("desktop prompt", &j!(NIRI_PROMPT), j!(ps.prompt(None)));
+        let want_prompt = NIRI_PROMPT.replace("{previous}", &d.previous_path().display().to_string());
+        t.q("desktop prompt", &j!(want_prompt), j!(ps.prompt(None)));
         let env = ps.servers("seimei", None, None)["desktop"]["env"].clone();
         t.q("SEIMEI_VARIANT", &env["SEIMEI_VARIANT"], j!("niri"));
         ps.root("seimei", None, Some(id()));
@@ -306,5 +309,43 @@ mod unix {
             &j!(true),
             j!(a(&shot_log).iter().any(|x| x[0] == "niri" && x.to_string().contains("wl-copy"))),
         );
+
+        // Notifications tool reads makoctl list + history.
+        let notif = rt.block_on(d.call("notifications", &j!({"limit": 10}), &S(PB::new(), true)));
+        t.q("notifications ok", &j!(false), j!(notif["isError"] == true));
+        let notif_log = t.l();
+        t.q(
+            "notifications calls makoctl list and history",
+            &j!(true),
+            j!(a(&notif_log).iter().any(|x| x[0] == "makoctl" && x[1] == "list")
+                && a(&notif_log).iter().any(|x| x[0] == "makoctl" && x[1] == "history")),
+        );
+
+        // Agent display status + display="agent" dispatch when not running.
+        let ag_status = rt.block_on(d.call("agent_display", &j!({"go": "status"}), &S(PB::new(), true)));
+        t.q(
+            "agent_display status",
+            &j!(true),
+            j!(ag_status["isError"] != true && s(&ag_status["content"][0]["text"]).contains("not running")),
+        );
+        let ag_desk = rt.block_on(d.call("desktop", &j!({"display": "agent"}), &S(PB::new(), true)));
+        t.q("display=agent when stopped errors cleanly", &j!(true), j!(ag_desk["isError"] == true));
+        t.q(
+            "display=agent native_card skipped",
+            &V::Null,
+            j!(d.native_card("niri", &j!({"display": "agent", "action": "close-window", "args": ["--id", "4"]}))),
+        );
+
+        // Layout snapshot writes layout.json and rotates to layout-previous.json on a new WM session.
+        let aside1 = rt.block_on(d.tick()).unwrap();
+        t.q("layout first tick not aside", &j!(false), j!(aside1));
+        let layout_file = t.1.join("layout.json");
+        t.q("layout.json written", &j!(true), j!(layout_file.is_file()));
+        let mut old: V = u(&f::read_to_string(&layout_file).unwrap()).unwrap();
+        old["session"] = j!("niri.wayland-0.1111.sock");
+        f::write(&layout_file, old.to_string()).unwrap();
+        let aside2 = rt.block_on(d.tick()).unwrap();
+        t.q("layout new session sets previous aside", &j!(true), j!(aside2));
+        t.q("layout-previous.json exists", &j!(true), j!(d.previous_path().is_file()));
     }
 }

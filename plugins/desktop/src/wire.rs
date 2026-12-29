@@ -26,6 +26,9 @@ pub fn S(s: &str) -> Vec<u8> {
 pub fn W(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
+pub fn fixed(v: f64) -> u32 {
+    ((v * 256.0).round() as i32) as u32
+}
 pub struct A<'a>(pub &'a [u8], pub usize);
 impl<'a> A<'a> {
     pub fn u(&mut self) -> u32 {
@@ -90,6 +93,11 @@ impl C {
         let mut m = W(&[o, ((8 + a.len() as u32) << 16) | op as u32]);
         m.extend(a);
         self.s.write_all(&m).map_err(er)
+    }
+    pub fn send_fd(&mut self, o: u32, op: u16, a: &[u8], fd: std::os::fd::BorrowedFd<'_>) -> Result<(), String> {
+        let mut m = W(&[o, ((8 + a.len() as u32) << 16) | op as u32]);
+        m.extend(a);
+        seimei_core::sys::send_fds(&self.s, &m, &[fd]).map_err(er)
     }
     pub fn ev(&mut self) -> Result<(u32, u16, Vec<u8>), String> {
         let mut h = [0u8; 8];

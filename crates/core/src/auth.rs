@@ -493,6 +493,28 @@ impl Auth {
     pub fn passkeys(&self) -> Vec<Key> {
         self.lock().data.passkeys.clone()
     }
+    fn stored_passkey(rec: &Key) -> Option<Passkey> {
+        if let Some(pk) = &rec.passkey {
+            return Some(pk.clone());
+        }
+        let id = b64url_decode(&rec.id)?;
+        let cose = b64url_decode(&rec.public_key)?;
+        let value: serde_cbor_2::Value = serde_cbor_2::from_slice(&cose).ok()?;
+        let cred = Credential {
+            cred_id: id.into(),
+            cred: COSEKey::try_from(&value).ok()?,
+            counter: rec.sign_count as u32,
+            transports: None,
+            user_verified: true,
+            backup_eligible: rec.backup_eligible,
+            backup_state: false,
+            registration_policy: webauthn_rs_proto::UserVerificationPolicy::Required,
+            extensions: Default::default(),
+            attestation: ParsedAttestation { data: ParsedAttestationData::None, metadata: AttestationMetadata::None },
+            attestation_format: AttestationFormat::None,
+        };
+        Some(Passkey::from(cred))
+    }
     fn json_err(e: impl std::fmt::Display) -> AuthError {
         AuthError(e.to_string())
     }
@@ -532,8 +554,10 @@ impl Auth {
         };
         let reg: RegisterPublicKeyCredential = serde_json::from_value(credential.clone()).map_err(Self::json_err)?;
         let pk = w.finish_passkey_registration(&reg, &state).map_err(Self::json_err)?;
-        let (id, public_key) = (b64url(pk.cred_id().as_ref()), serde_json::to_string(&pk).unwrap_or_default());
         let cred: Credential = pk.clone().into();
+        let id = b64url(cred.cred_id.as_ref());
+        let public_key =
+            cbor_cose(&cred.cred).map(|c| b64url(&c)).unwrap_or_else(|| serde_json::to_string(&pk).unwrap_or_default());
         let mut g = self.lock();
         g.data.passkeys.push(Key {
             id: id.clone(),
@@ -569,7 +593,7 @@ impl Auth {
             return err("unknown or expired challenge");
         };
         let Some(rec) = rec else { return err("unknown passkey") };
-        let pk = rec.passkey.clone().ok_or_else(|| AuthError("unreadable passkey".into()))?;
+        let pk = Self::stored_passkey(&rec).ok_or_else(|| AuthError("unreadable passkey".into()))?;
         let reg: PublicKeyCredential = serde_json::from_value(credential.clone()).map_err(Self::json_err)?;
         let res =
             w.finish_discoverable_authentication(&reg, state, &[DiscoverableKey::from(&pk)]).map_err(Self::json_err)?;
@@ -828,9 +852,62 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     cookie_value(headers, name).map(String::from)
 }
+/// A COSE key back to its CBOR bytes, in the shape py_webauthn stored (kty, alg, then the key's own fields).
+fn cbor_cose(key: &COSEKey) -> Option<Vec<u8>> {
+    use serde_cbor_2::Value as C;
+    let alg = C::Integer(key.type_ as i128);
+    let mut m = BTreeMap::new();
+    match &key.key {
+        COSEKeyType::EC_EC2(k) => {
+            m.insert(C::Integer(1), C::Integer(2));
+            m.insert(C::Integer(3), alg);
+            m.insert(C::Integer(-1), C::Integer(k.curve.clone() as i128));
+            m.insert(C::Integer(-2), C::Bytes(k.x.to_vec()));
+            m.insert(C::Integer(-3), C::Bytes(k.y.to_vec()));
+        }
+        COSEKeyType::RSA(k) => {
+            m.insert(C::Integer(1), C::Integer(3));
+            m.insert(C::Integer(3), alg);
+            m.insert(C::Integer(-1), C::Bytes(k.n.to_vec()));
+            m.insert(C::Integer(-2), C::Bytes(k.e.to_vec()));
+        }
+        COSEKeyType::EC_OKP(k) => {
+            m.insert(C::Integer(1), C::Integer(1));
+            m.insert(C::Integer(3), alg);
+            m.insert(C::Integer(-1), C::Integer(k.curve.clone() as i128));
+            m.insert(C::Integer(-2), C::Bytes(k.x.to_vec()));
+        }
+    }
+    serde_cbor_2::to_vec(&C::Map(m)).ok()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_stored_py_webauthn_key_loads() {
+        let group = openssl::ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec = openssl::ec::EcKey::generate(&group).unwrap();
+        let (mut bx, mut by) = (openssl::bn::BigNum::new().unwrap(), openssl::bn::BigNum::new().unwrap());
+        let mut ctx = openssl::bn::BigNumContext::new().unwrap();
+        ec.public_key().affine_coordinates(&group, &mut bx, &mut by, &mut ctx).unwrap();
+        let (x, y) = (bx.to_vec_padded(32).unwrap(), by.to_vec_padded(32).unwrap());
+        let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+        cose.extend(x);
+        cose.extend([0x22, 0x58, 0x20]);
+        cose.extend(y);
+        let rec: Key =
+            serde_json::from_value(json!({"id": b64url(b"cred"), "public_key": b64url(&cose), "sign_count": 4}))
+                .unwrap();
+        assert!(rec.passkey.is_none());
+        let pk = Auth::stored_passkey(&rec).expect("loads");
+        let cred: Credential = pk.into();
+        assert_eq!(cred.counter, 4);
+        let back = cbor_cose(&cred.cred).unwrap();
+        assert_eq!(
+            serde_cbor_2::from_slice::<serde_cbor_2::Value>(&back).unwrap(),
+            serde_cbor_2::from_slice::<serde_cbor_2::Value>(&cose).unwrap()
+        );
+    }
     fn headers(token: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert("cookie", format!("seimei={token}").parse().unwrap());

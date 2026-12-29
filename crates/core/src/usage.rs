@@ -5,20 +5,23 @@ use crate::events::EventLog;
 use crate::sessions::Own;
 use crate::usage_cache::{
     CommandUsage, CommandUsageRunner, CommandWindow, DEFAULT_USAGE_CMD_TIMEOUT, DEFAULT_USAGE_CMD_TTL, HarnessCache,
-    HarnessRollup, SessionSummary, UsageCommandSpec,
+    HarnessRollup, SessionSummary, UsageCommandSpec, default_vibe_home, default_vibe_pool_dir, is_vibe_binary,
 };
-use crate::util::{append_line, local_time, now, read_json, save_json};
+use crate::util::{append_line, local_time, now, parse_rfc3339, read_json, save_json};
+use crate::vibe;
 use crate::workers::{Agent, harness};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 const CODEX_KIND: &str = "codex";
+const VIBE_QUOTA_TIMEOUT: Duration = Duration::from_secs(15);
 const FLAGGED_MIN_TOKENS: u64 = 100_000;
 const FLAGGED_HIT_THRESHOLD: f64 = 0.75;
 const WARN_AT: [f64; 2] = [0.8, 0.95];
@@ -35,8 +38,12 @@ const WINDOWS: [(&str, &str, f64); 5] = [
     ("seven_day_sonnet", "Weekly (Sonnet)", WEEK),
     ("seven_day_oauth_apps", "Weekly (OAuth)", WEEK),
 ];
-const PROVIDERS: [(&str, bool, Option<&str>); 3] =
-    [(harness::KIND, true, None), (agy::KIND, false, Some(agy::KIND)), (CODEX_KIND, false, Some(CODEX_KIND))];
+const PROVIDERS: [(&str, bool, Option<&str>); 4] = [
+    (harness::KIND, true, None),
+    (agy::KIND, false, Some(agy::KIND)),
+    (CODEX_KIND, false, Some(CODEX_KIND)),
+    (vibe::KIND, false, Some(vibe::KIND)),
+];
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AgyCacheState {
     #[serde(flatten)]
@@ -63,6 +70,8 @@ struct HarnessUsage {
     error: Option<String>,
     error_at: Option<f64>,
     title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool_summary: Option<Value>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -198,26 +207,402 @@ pub struct SessionMeta {
     pub followups_user: usize,
     pub asks: usize,
 }
+/// How to query Vibe's live quota via an `account_command` helper or the default Vibe login.
+#[derive(Clone, Debug)]
+pub struct VibeQuotaPoll {
+    pub account_command: Option<PathBuf>,
+    pub pool_dir: PathBuf,
+    pub vibe_home: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+
+/// Resolve Vibe quota polling when a Vibe agent is configured or local Vibe/pool directories exist.
+pub fn vibe_quota_config(agents: &BTreeMap<String, Agent>) -> Option<VibeQuotaPoll> {
+    let pool_dir = default_vibe_pool_dir();
+    let vibe_home = default_vibe_home();
+    for (name, agent) in agents {
+        if name == vibe::KIND || is_vibe_binary(Path::new(&agent.command)) {
+            return Some(VibeQuotaPoll {
+                account_command: agent.account_command.as_deref().map(PathBuf::from),
+                pool_dir,
+                vibe_home,
+                env: agent.env.clone(),
+            });
+        }
+    }
+    if vibe_home.is_dir() || pool_dir.is_dir() {
+        return Some(VibeQuotaPoll { account_command: None, pool_dir, vibe_home, env: vec![] });
+    }
+    None
+}
+
+fn r2_pct(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+fn fmt_vibe_account_detail(
+    weekly_pct: Option<f64>,
+    limited: bool,
+    payg: bool,
+    known: bool,
+    needs_login: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if needs_login {
+        parts.push("Needs login".into());
+    } else if !known {
+        parts.push("No quota reading yet".into());
+    } else if limited {
+        parts.push("Limit reached".into());
+    } else if let Some(wp) = weekly_pct {
+        if wp >= 100.0 && !payg {
+            parts.push("Weekly limit reached".into());
+        } else {
+            parts.push(format!("Weekly {wp:.1}%"));
+        }
+    }
+    if payg && !needs_login {
+        parts.push("Pay-as-you-go".into());
+    }
+    parts.join(" · ")
+}
+
+fn find_vibe_window(row: &Value, name: &str, at: f64) -> Option<(f64, Option<f64>)> {
+    for w in row["windows"].as_array()? {
+        if w["name"].as_str() != Some(name) {
+            continue;
+        }
+        let pct = w["usage_percentage"].as_f64()?;
+        let resets_at = w["resets_at"].as_str().and_then(parse_rfc3339).filter(|&t| t > 0.0);
+        if resets_at.is_some_and(|r| r <= at) {
+            continue;
+        }
+        return Some((pct, resets_at));
+    }
+    None
+}
+
+/// Parse an `account_command status --json` payload into `windows`, status, and aggregate `pool_summary`.
+pub fn parse_vibe_pool_status(raw: &Value) -> Option<(Map<String, Value>, String, Value)> {
+    parse_vibe_pool_inner(raw, true)
+}
+
+fn parse_vibe_pool_inner(raw: &Value, include_accounts_pool: bool) -> Option<(Map<String, Value>, String, Value)> {
+    let accounts = raw["accounts"].as_array()?;
+    if accounts.is_empty() {
+        return None;
+    }
+    let active = raw["active"].as_object();
+    let at = now();
+    let (mut total_limit, mut total_used, mut total_remaining) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut known_pct_sum, mut known_pct_n) = (0.0f64, 0u64);
+    let (mut week_pct_sum, mut week_pct_n) = (0.0f64, 0u64);
+    let mut active_procs = 0u64;
+    let (mut next_future_reset, mut next_any_reset, mut next_week_reset): (Option<f64>, Option<f64>, Option<f64>) =
+        (None, None, None);
+    let (mut all_exhausted, mut any_known) = (true, false);
+    let (mut acct_rows, mut acct_windows) = (Vec::with_capacity(accounts.len()), Vec::with_capacity(accounts.len()));
+    for row in accounts {
+        let Some(name) = row["name"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let used_pct = row["usage_percentage"].as_f64();
+        let known = row["known"].as_bool().unwrap_or(used_pct.is_some());
+        let limit = row["initial_budget"].as_f64().filter(|&v| v > 0.0);
+        let used = used_pct.and_then(|p| limit.map(|l| (l * (p / 100.0)).max(0.0)));
+        let remaining = used_pct.and_then(|p| limit.map(|l| (l * (1.0 - p / 100.0).max(0.0)).max(0.0)));
+        let resets_at = row["reset_at"].as_str().and_then(parse_rfc3339).filter(|&t| t > 0.0);
+        let payg = row["payg_enabled"].as_bool().or_else(|| row["vibe_payg_enabled"].as_bool()).unwrap_or(false);
+        let plan_name = row["plan_name"].as_str().unwrap_or("").to_string();
+        let live_procs = active.and_then(|m| m.get(name)).and_then(Value::as_u64).unwrap_or(0);
+        let age_s = row["age_s"].as_f64();
+        let limited_until = row["limited_until"].as_f64().filter(|&t| t > at);
+        let needs_login = row["needs_login"].as_bool().unwrap_or(false);
+        let weekly = find_vibe_window(row, "week", at);
+        let weekly_pct = weekly.map(|(p, _)| p);
+        let weekly_reset = weekly.and_then(|(_, r)| r);
+        active_procs += live_procs;
+        let acct_exhausted = needs_login
+            || limited_until.is_some()
+            || used_pct.is_some_and(|p| p >= 100.0 && !payg)
+            || weekly_pct.is_some_and(|p| p >= 100.0 && !payg);
+        if let Some(p) = used_pct {
+            any_known = true;
+            known_pct_sum += p.clamp(0.0, 100.0);
+            known_pct_n += 1;
+        }
+        if let Some(wp) = weekly_pct {
+            any_known = true;
+            week_pct_sum += wp.clamp(0.0, 100.0);
+            week_pct_n += 1;
+            if let Some(r) = weekly_reset {
+                next_week_reset = Some(next_week_reset.map_or(r, |cur| cur.min(r)));
+            }
+        }
+        if known && !acct_exhausted {
+            all_exhausted = false;
+        }
+        if let (Some(u), Some(l), Some(rem)) = (used, limit, remaining) {
+            total_used += u;
+            total_limit += l;
+            total_remaining += rem;
+        }
+        if let Some(r) = resets_at {
+            next_any_reset = Some(next_any_reset.map_or(r, |cur| cur.min(r)));
+            if r > at {
+                next_future_reset = Some(next_future_reset.map_or(r, |cur| cur.min(r)));
+            }
+        }
+        let util = used_pct.map_or(0.0, |p| (p / 100.0).clamp(0.0, 1.0));
+        let detail = fmt_vibe_account_detail(weekly_pct, limited_until.is_some(), payg, known, needs_login);
+        acct_rows.push(json!({
+            "name": name, "known": known, "needs_login": needs_login,
+            "used_pct": used_pct.map(r2_pct), "weekly_pct": weekly_pct.map(r2_pct),
+            "used": used.map(r2_pct), "limit": limit.map(r2_pct), "remaining": remaining.map(r2_pct),
+            "resets_at": resets_at, "weekly_resets_at": weekly_reset,
+            "payg": payg, "live_procs": live_procs, "plan_name": plan_name,
+            "age_s": age_s, "limited_until": limited_until,
+        }));
+        acct_windows.push((
+            format!("account_{name}"),
+            json!({
+                "label": name, "group": "Accounts", "window": "monthly", "utilization": util,
+                "resets_at": if weekly_pct.is_some_and(|p| p >= 100.0 && !payg) { weekly_reset.or(resets_at) } else { resets_at },
+                "used": used.map(r2_pct), "limit": limit.map(r2_pct), "remaining": remaining.map(r2_pct),
+                "payg": payg, "live_procs": live_procs, "plan_name": plan_name,
+                "known": known, "needs_login": needs_login, "detail": detail,
+            }),
+        ));
+    }
+    if acct_rows.is_empty() {
+        return None;
+    }
+    let overall_used_pct = if total_limit > 0.0 {
+        (total_used / total_limit * 100.0).clamp(0.0, 100.0)
+    } else if known_pct_n > 0 {
+        (known_pct_sum / known_pct_n as f64).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let next_reset = next_future_reset.or(next_any_reset);
+    let status = if any_known && all_exhausted { "rejected" } else { "allowed" };
+    let mut primary_detail_parts = Vec::new();
+    if acct_rows.len() > 1 {
+        primary_detail_parts.push(format!("{} accounts", acct_rows.len()));
+    } else if acct_rows[0]["payg"].as_bool().unwrap_or(false) {
+        primary_detail_parts.push("Pay-as-you-go".into());
+    }
+    let agg_detail = primary_detail_parts.join(" · ");
+    let mut windows = Map::new();
+    if week_pct_n > 0 {
+        let overall_week_pct = (week_pct_sum / week_pct_n as f64).clamp(0.0, 100.0);
+        windows.insert(
+            "seven_day".into(),
+            json!({
+                "label": "Vibe weekly", "group": "Vibe", "window": "weekly",
+                "utilization": (overall_week_pct / 100.0).clamp(0.0, 1.0),
+                "resets_at": next_week_reset, "active_procs": active_procs,
+                "account_count": acct_rows.len(), "detail": agg_detail,
+            }),
+        );
+    }
+    windows.insert(
+        "monthly".into(),
+        json!({
+            "label": "Vibe monthly", "group": "Vibe", "window": "monthly",
+            "utilization": (overall_used_pct / 100.0).clamp(0.0, 1.0),
+            "resets_at": next_reset,
+            "used": (total_limit > 0.0).then(|| r2_pct(total_used)),
+            "limit": (total_limit > 0.0).then(|| r2_pct(total_limit)),
+            "remaining": (total_limit > 0.0).then(|| r2_pct(total_remaining)),
+            "active_procs": active_procs, "account_count": acct_rows.len(),
+            "detail": if week_pct_n == 0 { agg_detail } else { String::new() },
+        }),
+    );
+    if include_accounts_pool {
+        for (k, w) in acct_windows {
+            windows.insert(k, w);
+        }
+    }
+    let summary = json!({
+        "total_used": (total_limit > 0.0).then(|| r2_pct(total_used)),
+        "total_limit": (total_limit > 0.0).then(|| r2_pct(total_limit)),
+        "total_remaining": (total_limit > 0.0).then(|| r2_pct(total_remaining)),
+        "overall_used_pct": r2_pct(overall_used_pct),
+        "overall_week_pct": (week_pct_n > 0).then(|| r2_pct(week_pct_sum / week_pct_n as f64)),
+        "next_reset": next_reset, "next_week_reset": next_week_reset,
+        "active_procs": active_procs, "account_count": acct_rows.len(), "accounts": acct_rows,
+    });
+    Some((windows, status.into(), summary))
+}
+
+/// Parse a single default-login billing read into `windows`, status, and `pool_summary`.
+pub fn parse_vibe_single_account(raw: &Value) -> Option<(Map<String, Value>, String, Value)> {
+    raw["usage_percentage"].as_f64()?;
+    let mut row = raw.as_object()?.clone();
+    row.insert("name".into(), json!("default"));
+    row.insert("known".into(), json!(true));
+    parse_vibe_pool_inner(&json!({"accounts": [Value::Object(row)], "active": {}}), false)
+}
+
+fn enrolled_vibe_accounts(pool_dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(pool_dir.join("accounts.json")) else { return vec![] };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return vec![] };
+    let mut names: Vec<String> = v["accounts"].as_object().into_iter().flatten().map(|(k, _)| k.clone()).collect();
+    names.sort();
+    names
+}
+
+fn read_vibe_pool_cache(pool_dir: &Path, names: &[String]) -> Option<(Map<String, Value>, String, Value)> {
+    let text = std::fs::read_to_string(pool_dir.join("usage-cache.json")).ok()?;
+    let cache = serde_json::from_str::<Value>(&text).ok()?;
+    let at = now();
+    let mut rows = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(entry) = cache.get(name).and_then(Value::as_object) {
+            let mut row = entry.clone();
+            row.insert("name".into(), json!(name));
+            row.insert("known".into(), json!(entry.contains_key("usage_percentage")));
+            if let Some(f) = entry.get("fetched_at").and_then(Value::as_f64) {
+                row.insert("age_s".into(), json!(((at - f).max(0.0) * 10.0).round() / 10.0));
+            }
+            rows.push(Value::Object(row));
+        } else {
+            rows.push(json!({"name": name, "known": false}));
+        }
+    }
+    parse_vibe_pool_status(&json!({"accounts": rows, "active": {}}))
+}
+
+fn find_vibe_python() -> Option<PathBuf> {
+    if let Ok(py) = std::env::var("VIBE_PYTHON")
+        && !py.is_empty()
+    {
+        let p = PathBuf::from(crate::paths::expand(&py));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let tools = PathBuf::from(crate::paths::expand("~/.local/share/uv/tools"));
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(tools)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("mistral-vibe") {
+                let p = e.path().join("bin/python");
+                p.is_file().then_some(p)
+            } else {
+                None
+            }
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+/// Query Vibe's live quota via an enrolled account pool helper or read-only default login check.
+pub async fn fetch_vibe_quota(cfg: &VibeQuotaPoll) -> Result<Option<(Map<String, Value>, String, Value)>, String> {
+    let names = enrolled_vibe_accounts(&cfg.pool_dir);
+    if !names.is_empty() {
+        if let Some(ref script) = cfg.account_command
+            && script.is_file()
+        {
+            let mut cmd = tokio::process::Command::new(script);
+            cmd.args(["--pool", &cfg.pool_dir.to_string_lossy(), "status", "--refresh", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            for (k, v) in &cfg.env {
+                cmd.env(k, v);
+            }
+            if let Ok(Ok(out)) = tokio::time::timeout(VIBE_QUOTA_TIMEOUT, cmd.output()).await
+                && out.status.success()
+                && let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
+                && let Some(parsed) = parse_vibe_pool_status(&v)
+            {
+                return Ok(Some(parsed));
+            }
+        }
+        return Ok(read_vibe_pool_cache(&cfg.pool_dir, &names));
+    }
+    if !cfg.vibe_home.is_dir() {
+        return Ok(None);
+    }
+    let Some(python) = find_vibe_python() else { return Ok(None) };
+    // Read-only billing query; never modifies VIBE_HOME or prints tokens.
+    const SCRIPT: &str = r#"import asyncio, json, os
+async def main():
+    from vibe.app_server._billing import HttpBillingGateway
+    from vibe.core.platform_auth._mistral import default_platform_credentials
+    creds = default_platform_credentials("MISTRAL_API_KEY")
+    res = await HttpBillingGateway().read(
+        api_base=os.environ.get("VIBE_POOL_API_BASE", "https://api.mistral.ai/v1"),
+        credentials=creds,
+        with_budget=True,
+    )
+    out = {}
+    if res.subscription is not None:
+        out["plan_name"] = res.subscription.plan_name
+        out["vibe_payg_enabled"] = res.subscription.vibe_payg_enabled
+    if res.budget is not None and res.budget.vibe_budget is not None:
+        b = res.budget.vibe_budget
+        out["usage_percentage"] = b.usage_percentage
+        if b.included is not None:
+            out["included"] = b.included
+        if b.initial_budget is not None:
+            out["initial_budget"] = b.initial_budget
+        out["reset_at"] = b.reset_at
+        out["payg_enabled"] = b.payg_enabled
+        if b.windows:
+            out["windows"] = [
+                {"name": w.name, "usage_percentage": w.usage_percentage, "resets_at": w.resets_at}
+                for w in b.windows
+            ]
+    print(json.dumps(out))
+asyncio.run(main())"#;
+    let mut cmd = tokio::process::Command::new(&python);
+    cmd.args(["-c", SCRIPT])
+        .env("VIBE_HOME", &cfg.vibe_home)
+        .env("VIBE_CLI_OIDC_ENABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in &cfg.env {
+        cmd.env(k, v);
+    }
+    let out = match tokio::time::timeout(VIBE_QUOTA_TIMEOUT, cmd.output()).await {
+        Ok(Ok(o)) if o.status.success() => o,
+        _ => return Ok(None),
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else { return Ok(None) };
+    Ok(parse_vibe_single_account(&v))
+}
+
 enum QuotaPoller {
     Agy { poll: QuotaPoll, last: tokio::sync::Mutex<f64>, dirty: AtomicBool },
+    Vibe { poll: VibeQuotaPoll, last: tokio::sync::Mutex<f64>, dirty: AtomicBool },
     Command(Arc<CommandUsageRunner>),
 }
 impl QuotaPoller {
     fn key(&self) -> &str {
         match self {
             QuotaPoller::Agy { .. } => agy::KIND,
+            QuotaPoller::Vibe { .. } => vibe::KIND,
             QuotaPoller::Command(r) => &r.spec.key,
         }
     }
     fn min_tick(&self) -> Duration {
         match self {
-            QuotaPoller::Agy { .. } => AGY_POLL,
+            QuotaPoller::Agy { .. } | QuotaPoller::Vibe { .. } => AGY_POLL,
             QuotaPoller::Command(r) => r.spec.ttl.max(Duration::from_secs(30)),
         }
     }
     fn mark_dirty(&self) {
-        if let QuotaPoller::Agy { dirty, .. } = self {
-            dirty.store(true, Ordering::Release);
+        match self {
+            QuotaPoller::Agy { dirty, .. } | QuotaPoller::Vibe { dirty, .. } => dirty.store(true, Ordering::Release),
+            QuotaPoller::Command(_) => {}
         }
     }
     async fn fetch_agy_if_due(&self, min_age: f64) -> Result<Option<(Map<String, Value>, String)>, String> {
@@ -231,6 +616,26 @@ impl QuotaPoller {
             Ok(res) => {
                 *last = now();
                 Ok(Some(res))
+            }
+            Err(e) => {
+                if was_dirty {
+                    dirty.store(true, Ordering::Release);
+                }
+                Err(e)
+            }
+        }
+    }
+    async fn fetch_vibe_if_due(&self, min_age: f64) -> Result<Option<(Map<String, Value>, String, Value)>, String> {
+        let QuotaPoller::Vibe { poll, last, dirty } = self else { return Ok(None) };
+        let mut last = last.lock().await;
+        if min_age > 0.0 && *last > 0.0 && now() - *last < min_age {
+            return Ok(None);
+        }
+        let was_dirty = dirty.swap(false, Ordering::AcqRel);
+        match fetch_vibe_quota(poll).await {
+            Ok(res) => {
+                *last = now();
+                Ok(res)
             }
             Err(e) => {
                 if was_dirty {
@@ -438,6 +843,7 @@ impl Usage {
         let mut caches = BTreeMap::new();
         caches.insert(agy::KIND, Mutex::new(HarnessCache::agy(state.join("agy-usage-cache.json"))));
         caches.insert(CODEX_KIND, Mutex::new(HarnessCache::codex(state.join("codex-usage-cache.json"))));
+        caches.insert(vibe::KIND, Mutex::new(HarnessCache::vibe(state.join("vibe-usage-cache.json"))));
         Usage {
             path,
             log: state.join("rate-limits.jsonl"),
@@ -517,6 +923,17 @@ impl Usage {
             dirty: AtomicBool::new(true),
         }));
     }
+    pub fn enable_vibe(&self, cfg: VibeQuotaPoll) {
+        let mut pollers = self.pollers.lock().unwrap();
+        if pollers.iter().any(|p| matches!(p.as_ref(), QuotaPoller::Vibe { .. })) {
+            return;
+        }
+        pollers.push(Arc::new(QuotaPoller::Vibe {
+            poll: cfg,
+            last: tokio::sync::Mutex::new(0.0),
+            dirty: AtomicBool::new(true),
+        }));
+    }
     pub fn nudge(&self) {
         let pollers = self.pollers.lock().unwrap();
         if pollers.is_empty() {
@@ -535,6 +952,16 @@ impl Usage {
         self.set_windows(agy::KIND, windows, &status, agy::KIND);
         Ok(true)
     }
+    pub async fn refresh_vibe(&self, min_age: f64) -> Result<bool, String> {
+        let poller =
+            self.pollers.lock().unwrap().iter().find(|p| matches!(p.as_ref(), QuotaPoller::Vibe { .. })).cloned();
+        let Some(p) = poller else { return Ok(false) };
+        let Some((windows, status, summary)) = p.fetch_vibe_if_due(min_age).await? else { return Ok(false) };
+        self.record_windows(vibe::KIND, windows, vibe::KIND, &status, vibe::KIND, |h| {
+            h.pool_summary = Some(summary);
+        });
+        Ok(true)
+    }
     async fn poll_one(&self, p: &QuotaPoller, min_age: f64, only_dirty: bool, force: bool) {
         match p {
             QuotaPoller::Agy { dirty, .. } => {
@@ -543,6 +970,20 @@ impl Usage {
                 }
                 match p.fetch_agy_if_due(min_age).await {
                     Ok(Some((w, st))) => self.set_windows(agy::KIND, w, &st, agy::KIND),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("seimei: usage: {e}"),
+                }
+            }
+            QuotaPoller::Vibe { dirty, .. } => {
+                if only_dirty && !dirty.load(Ordering::Acquire) {
+                    return;
+                }
+                match p.fetch_vibe_if_due(min_age).await {
+                    Ok(Some((w, st, summary))) => {
+                        self.record_windows(vibe::KIND, w, vibe::KIND, &st, vibe::KIND, |h| {
+                            h.pool_summary = Some(summary);
+                        })
+                    }
                     Ok(None) => {}
                     Err(e) => eprintln!("seimei: usage: {e}"),
                 }
@@ -728,11 +1169,14 @@ impl Usage {
                 .collect();
             let has_wk = windows.get("seven_day").and_then(|w| w["resets_at"].as_f64()).is_some_and(|r| r > 0.0);
             let source = if is_cmd && h.source.is_null() { json!("command") } else { h.source.clone() };
-            let entry = json!({
+            let mut entry = json!({
                 "title": self.display_title(&k, h), "source": source, "windows": windows, "status": h.status,
                 "updated": h.updated.map_or(Value::Null, |u| json!(u)), "pools": pools, "week_label": week_label(has_wk),
                 "accounts": accounts, "error": if has_error { h.error.clone() } else { None }, "error_at": if has_error { h.error_at } else { None },
             });
+            if let Some(ps) = &h.pool_summary {
+                entry["pool_summary"] = ps.clone();
+            }
             by.insert(k, entry);
         }
         let order: Vec<String> = self.active.get().cloned().unwrap_or_else(|| by.keys().cloned().collect());
@@ -784,13 +1228,20 @@ impl Usage {
         }
         if hits.is_empty() { None } else { Some(format!("Quota heads-up: {}.", hits.join(", "))) }
     }
-    pub fn extra_sessions(&self, agy_root: &Path, codex_root: &Path) -> HashMap<String, Spend> {
+    pub fn extra_sessions(&self, agy_root: &Path, codex_root: &Path, vibe_roots: &[PathBuf]) -> HashMap<String, Spend> {
         let mut out: HashMap<String, Spend> = HashMap::new();
         for (key, root) in [(agy::KIND, agy_root), (CODEX_KIND, codex_root)] {
             if let Some(cache) = self.caches.get(key) {
                 for (sid, s) in cache.lock().unwrap().all_sessions(root) {
                     out.entry(sid).or_default().merge(&s);
                 }
+            }
+        }
+        if !vibe_roots.is_empty()
+            && let Some(cache) = self.caches.get(vibe::KIND)
+        {
+            for (sid, s) in cache.lock().unwrap().all_sessions_many(vibe_roots) {
+                out.entry(sid).or_default().merge(&s);
             }
         }
         out
@@ -1024,6 +1475,7 @@ impl Usage {
         cost: &Cost,
         agy_root: &Path,
         codex_root: &Path,
+        vibe_roots: &[PathBuf],
         at: f64,
         day: f64,
     ) -> Vec<HarnessWindow> {
@@ -1045,6 +1497,16 @@ impl Usage {
                         .get(agy::KIND)
                         .map(|c| c.lock().unwrap().rollup(agy_root, day, week))
                         .unwrap_or_default(),
+                    Some(vibe::KIND) => {
+                        if vibe_roots.is_empty() {
+                            HarnessRollup::default()
+                        } else {
+                            self.caches
+                                .get(vibe::KIND)
+                                .map(|c| c.lock().unwrap().rollup_many(vibe_roots, day, week))
+                                .unwrap_or_default()
+                        }
+                    }
                     Some(_) => {
                         if codex_root.as_os_str().is_empty() {
                             HarnessRollup::default()
@@ -1061,29 +1523,31 @@ impl Usage {
             .collect()
     }
     pub fn today(&self, cost: &Cost, agy_root: &Path, own: &Own) -> Value {
-        self.today_enriched(cost, agy_root, Path::new(""), own, &HashMap::new())
+        self.today_enriched(cost, agy_root, Path::new(""), &[], own, &HashMap::new())
     }
     pub fn today_enriched(
         &self,
         cost: &Cost,
         agy_root: &Path,
         codex_root: &Path,
+        vibe_roots: &[PathBuf],
         own: &Own,
         meta: &HashMap<String, SessionMeta>,
     ) -> Value {
-        self.today_enriched_with(cost, agy_root, codex_root, own, |_| meta.clone())
+        self.today_enriched_with(cost, agy_root, codex_root, vibe_roots, own, |_| meta.clone())
     }
     pub fn today_enriched_with(
         &self,
         cost: &Cost,
         agy_root: &Path,
         codex_root: &Path,
+        vibe_roots: &[PathBuf],
         own: &Own,
         meta_for: impl FnOnce(&HashSet<String>) -> HashMap<String, SessionMeta>,
     ) -> Value {
         let at = now();
         let day = crate::cost::day_start(at);
-        let rollups = self.harness_rollups(cost, agy_root, codex_root, at, day);
+        let rollups = self.harness_rollups(cost, agy_root, codex_root, vibe_roots, at, day);
         let mut wanted = HashSet::new();
         for h in &rollups {
             for s in h.5.sessions_day.iter().chain(h.5.sessions_week.iter()) {
@@ -1137,10 +1601,17 @@ impl Usage {
         let order: Vec<String> = self.active.get().cloned().unwrap_or_else(|| by_harness.keys().cloned().collect());
         json!({"type": "usage_today", "day_start": day, "order": order, "harnesses": harnesses, "sessions": sessions, "by_harness": by_harness})
     }
-    pub fn cost_all(&self, cost: &Cost, agy_root: &Path, codex_root: &Path, own: &Own) -> Value {
+    pub fn cost_all(
+        &self,
+        cost: &Cost,
+        agy_root: &Path,
+        codex_root: &Path,
+        vibe_roots: &[PathBuf],
+        own: &Own,
+    ) -> Value {
         let at = now();
         let day = crate::cost::day_start(at);
-        let rollups = self.harness_rollups(cost, agy_root, codex_root, at, day);
+        let rollups = self.harness_rollups(cost, agy_root, codex_root, vibe_roots, at, day);
         let mut doc = if let Some((_, _, week, has_wk, _, rollup)) = rollups.iter().find(|h| h.0 == harness::KIND) {
             cost.summary_from(rollup, day, *week, *has_wk)
         } else {
@@ -1177,6 +1648,19 @@ impl Usage {
                 &cache.lock().unwrap().rollup(agy_root, day, day).sessions_day,
                 own,
                 Some(agy_root),
+                &mut rows,
+            );
+        }
+        let vibe_roots = crate::usage_cache::default_vibe_roots();
+        if self.is_harness_active(vibe::KIND)
+            && !vibe_roots.is_empty()
+            && let Some(cache) = self.caches.get(vibe::KIND)
+        {
+            push_summary_rows(
+                vibe::KIND,
+                &cache.lock().unwrap().rollup_many(&vibe_roots, day, day).sessions_day,
+                own,
+                None,
                 &mut rows,
             );
         }
@@ -2048,5 +2532,26 @@ mod tests {
             (cfg.active_harnesses, cfg.custom_titles.get("billing").map(String::as_str), cfg.commands.len()),
             (vec!["claude".into(), "alpha".into(), "billing".into()], Some("Cloud Budget"), 1)
         );
+    }
+    #[test]
+    fn vibe_pool_status_and_single_account_parse() {
+        let raw = json!({
+            "accounts": [
+                {"name": "a1", "usage_percentage": 40.0, "initial_budget": 100.0, "payg_enabled": false,
+                 "windows": [{"name": "week", "usage_percentage": 25.0, "resets_at": "2099-01-01T00:00:00Z"}]},
+                {"name": "a2", "usage_percentage": 60.0, "initial_budget": 100.0, "payg_enabled": true}
+            ],
+            "active": {"a1": 1}
+        });
+        let (wins, status, summary) = parse_vibe_pool_status(&raw).expect("parses pool");
+        assert_eq!(status, "allowed");
+        assert_eq!(wins["monthly"]["utilization"], 0.5);
+        assert_eq!(wins["seven_day"]["utilization"], 0.25);
+        assert!(wins.contains_key("account_a1") && wins.contains_key("account_a2"));
+        assert_eq!(summary["account_count"], 2);
+        let single = parse_vibe_single_account(&json!({"usage_percentage": 35.0, "initial_budget": 50.0})).unwrap();
+        assert_eq!(single.1, "allowed");
+        assert_eq!(single.0["monthly"]["utilization"], 0.35);
+        assert!(!single.0.contains_key("account_default"));
     }
 }

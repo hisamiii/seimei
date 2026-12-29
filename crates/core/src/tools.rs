@@ -691,6 +691,7 @@ impl Tools {
             "session_message" => self.tool_session_message(a).await,
             "usage" => {
                 let _ = self.usage.refresh_agy(60.0).await;
+                let _ = self.usage.refresh_vibe(60.0).await;
                 let me = self.clone();
                 tokio::task::spawn_blocking(move || {
                     text(&me.usage.report(Some(&me.cost), &me.pool.own_sessions()), false)

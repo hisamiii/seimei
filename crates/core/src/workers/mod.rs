@@ -2861,9 +2861,11 @@ impl Pool {
     pub fn metrics(&self, cost: &Cost, events: &WorkerEvents, only: Option<&str>) -> Vec<Value> {
         cost.refresh();
         let mut spend = cost.sessions(0.0, f64::INFINITY);
-        for (sid, s) in
-            self.usage.extra_sessions(&crate::agy::default_root(), &crate::usage_cache::default_codex_root())
-        {
+        for (sid, s) in self.usage.extra_sessions(
+            &crate::agy::default_root(),
+            &crate::usage_cache::default_codex_root(),
+            &crate::usage_cache::default_vibe_roots(),
+        ) {
             spend.entry(sid).or_default().merge(&s);
         }
         let (by_worker, at) = (events.get(), now());

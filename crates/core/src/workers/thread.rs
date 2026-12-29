@@ -330,6 +330,19 @@ impl Pool {
         }
     }
 
+    pub fn rename_thread(&self, w: &Worker, name: &str) -> Result<(), String> {
+        let name = chars(name.trim(), 60);
+        if name.is_empty() {
+            return Err("Name is required.".into());
+        }
+        w.edit(|r| {
+            r.name = name;
+            r.thread.as_mut().expect("a thread").named = true;
+        });
+        self.changed_threads();
+        Ok(())
+    }
+
     pub fn set_thread_archived(&self, w: &Worker, on: bool) -> std::io::Result<()> {
         self.archive.set(&format!("t:{}", w.id), on)?;
         self.events.flash(self.thread_listing());

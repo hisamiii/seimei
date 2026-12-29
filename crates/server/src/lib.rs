@@ -1013,7 +1013,19 @@ pub fn router(app: Arc<App>) -> Router {
         }))
         .route("/api/usage/today", get(usage_today))
         .route("/api/cost", get(|State(a): Shared| async move {
-            blocking_json(move || a.usage.cost_all(&a.cost, &agy::default_root(), &usage_cache::default_codex_root(), &a.pool.own_sessions())).await
+            blocking_json(move || {
+                a.usage.cost_all(
+                    &a.cost,
+                    &agy::default_root(),
+                    &usage_cache::default_codex_root(),
+                    &usage_cache::default_vibe_roots(),
+                    &a.pool.own_sessions(),
+                )
+            })
+            .await
+        }))
+        .route("/api/metrics", get(|State(a): Shared| async move {
+            blocking_json(move || json!({"workers": a.pool.metrics(&a.cost, &a.worker_events, None)})).await
         }))
         .route("/api/audit", get(|State(a): Shared, Query(q): Query<HashMap<String, String>>| async move {
             let n = q.q_u64("limit").unwrap_or(200).clamp(1, 1000) as usize;
@@ -1763,6 +1775,7 @@ async fn usage_today(State(app): Shared) -> Response {
             &app.cost,
             &agy::default_root(),
             &usage_cache::default_codex_root(),
+            &usage_cache::default_vibe_roots(),
             &own,
             |wanted| {
                 let mut m = app.pool.session_meta_for(&app.worker_events, Some(wanted));
@@ -1982,6 +1995,11 @@ async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
         }
         "tune" => {
             w.tune(None, Some(&as_text(&body(&bytes)?["model"])), None, "the user").await.map_err(ApiError::bad)?;
+            Ok(ok(app.pool.thread_row(&w)))
+        }
+        "rename" => {
+            let b = body(&bytes)?;
+            app.pool.rename_thread(&w, &as_text(&b["name"])).map_err(ApiError::bad)?;
             Ok(ok(app.pool.thread_row(&w)))
         }
         "archive" => {

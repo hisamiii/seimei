@@ -33,8 +33,33 @@ pub fn button(n: &str) -> Option<u16> {
         _ => None,
     }
 }
+/// Named keys of `press_keys`: names, evdev code, and XKB keysym (0 for modifiers handled via modifier bits).
+pub const NAMED_KEYS: [(&[&str], u16, u32); 23] = [
+    (&["esc", "escape"], 1, 0xff1b),
+    (&["backspace"], 14, 0xff08),
+    (&["tab"], 15, 0xff09),
+    (&["enter", "return"], 28, 0xff0d),
+    (&["ctrl", "control"], 29, 0),
+    (&["shift"], 42, 0),
+    (&["alt"], 56, 0),
+    (&["space"], 57, 0x20),
+    (&["capslock"], 58, 0xffe5),
+    (&["super", "meta", "win"], 125, 0),
+    (&["altgr"], 100, 0),
+    (&["home"], 102, 0xff50),
+    (&["up"], 103, 0xff52),
+    (&["pageup", "pgup"], 104, 0xff55),
+    (&["left"], 105, 0xff51),
+    (&["right"], 106, 0xff53),
+    (&["end"], 107, 0xff57),
+    (&["down"], 108, 0xff54),
+    (&["pagedown", "pgdn"], 109, 0xff56),
+    (&["insert"], 110, 0xff63),
+    (&["delete", "del"], 111, 0xffff),
+    (&["menu"], 139, 0xff67),
+    (&["print"], 99, 0xff61),
+];
 const ROWS: &str = "1234567890-=\t!@#$%^&*()_+\t2\nqwertyuiop[]\tQWERTYUIOP{}\t16\nasdfghjkl;'`\tASDFGHJKL:\"~\t30\n\\zxcvbnm,./\t|ZXCVBNM<>?\t43";
-const NAMED: &str = "esc,escape=1\nbackspace=14\ntab=15\nenter,return=28\nctrl,control=29\nshift=42\nalt=56\nspace=57\ncapslock=58\nsuper,meta,win=125\naltgr=100\nhome=102\nup=103\npageup,pgup=104\nleft=105\nright=106\nend=107\ndown=108\npagedown,pgdn=109\ninsert=110\ndelete,del=111\nmenu=139\nprint=99\nf1=59\nf2=60\nf3=61\nf4=62\nf5=63\nf6=64\nf7=65\nf8=66\nf9=67\nf10=68\nf11=87\nf12=88";
 static CH: LazyLock<HashMap<char, (u16, bool)>> = LazyLock::new(|| {
     let mut m = HashMap::from([(' ', (57, false)), ('\n', (28, false)), ('\t', (15, false))]);
     for l in ROWS.lines() {
@@ -49,12 +74,13 @@ static CH: LazyLock<HashMap<char, (u16, bool)>> = LazyLock::new(|| {
 });
 static KS: LazyLock<HashMap<String, u16>> = LazyLock::new(|| {
     let mut m = HashMap::new();
-    for l in NAMED.lines() {
-        let (ns, c) = l.rsplit_once('=').unwrap();
-        let c: u16 = c.parse().unwrap();
-        for n in ns.split(',') {
-            m.insert(n.into(), c);
+    for (ns, c, _) in NAMED_KEYS {
+        for n in ns {
+            m.insert((*n).into(), c);
         }
+    }
+    for (i, c) in [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88].into_iter().enumerate() {
+        m.insert(format!("f{}", i + 1), c);
     }
     for (c, (k, sh)) in CH.iter() {
         if !sh && !c.is_whitespace() {

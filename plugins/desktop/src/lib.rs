@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 //! Desktop plugin: windows, workspaces, screenshots, input, accessibility and lock screen.
+pub mod agent;
 pub mod backend;
 pub mod gnome;
 mod hyprland;
 mod kde;
+mod layout;
 mod niri;
 mod sway;
 pub mod uinput;
+pub mod vinput;
 mod wire;
 use backend::*;
 pub use backend::{Backend, Ctx};
@@ -32,11 +35,12 @@ const LOCKED: &str = "the screen is locked; unlock it first";
 const PROMPT: &str = concat!(
     "## Desktop\n",
     "Drive the {about} with your desktop tools (start with desktop), not {cli} in Bash: {restarts} can restart, and your shell keeps the old socket.\n",
-    "- Focus stealing is fine and you may use the user's workspaces, but apps you open for a task go to the \"seimei\" workspace (open_app does that).\n",
+    "{focus}\n",
     "- Closing a window you did not open{ends} {wait} for the user's OK on their phone; ask in chat first when the reason is not obvious.\n",
     "- screenshot returns the image's path: Read it when you need to look (show=true puts it in the chat and returns the image).\n",
     "- Never type into a window you have not just looked at. Prefer keyboard shortcuts and typing over clicks.\n",
-    "- The user has a stop key on the {about}. When they press it, your turn ends and desktop input is blocked for a minute: do not resume driving until they say so."
+    "- The user has a stop key on the {about}. When they press it, your turn ends and desktop input is blocked for a minute: do not resume driving until they say so.\n",
+    "- After {restarts} restarts or the {about} reboots, {previous} lists what was open before: apps on their workspaces, kitty windows in their folders, Claude session ids. Reopen what the user asks for with open_app."
 );
 seimei_core::builtin_factory! {
     name: "desktop", what: "the desktop: windows, workspaces, screenshots, keyboard and mouse",
@@ -44,6 +48,12 @@ seimei_core::builtin_factory! {
     hosted: true, prompt: "", spec: include_str!(concat!(env!("OUT_DIR"), "/tools.json")), make: |own, state| {
         let s = |k: &str| own.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty());
         let d = Desktop::new(s("backend"), Ctx::system(), state, None)?;
+        if let Some(m) = own.get("agent_idle_minutes").and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64))) {
+            d.agent.set_idle(m);
+        }
+        if let Some(b) = s("browser") {
+            d.agent.set_browser(b);
+        }
         eprintln!("seimei: desktop backend: {}", d.b.meta().n); Ok(Arc::new(DesktopPlugin(Arc::new(d))))
     },
 }
@@ -54,6 +64,8 @@ seimei_core::plugin! {
     start: |this, host| {
         this.0.attach(host);
         tokio::spawn(this.0.clone().run());
+        tokio::spawn(this.0.clone().layout());
+        tokio::spawn(this.0.clone().agent_idle());
     },
     variant: |this| { Some(this.0.b.meta().n.to_string()) },
     halt: |this| { this.0.halt() }, windows: |this| { Some(this as Arc<dyn Windows>) },
@@ -74,6 +86,7 @@ struct Seen {
 }
 pub struct Desktop {
     pub b: Box<dyn Backend>,
+    pub agent: agent::Agent,
     st: PathBuf,
     sec: PathBuf,
     drv: PathBuf,
@@ -98,6 +111,10 @@ fn argv(a: &Value, args: &Value) -> Vec<String> {
     v.extend(args.as_array().into_iter().flatten().map(as_text));
     v
 }
+fn native(b: &dyn Backend, a: &Value, args: &Value) -> Result<String, String> {
+    let v = argv(a, args);
+    b.act(&v).map(|o| if o.is_empty() { "Done.".into() } else { o })
+}
 impl Desktop {
     pub fn new(name: Option<&str>, ctx: Ctx, state: &Path, sink: Option<PathBuf>) -> Result<Desktop, String> {
         let name = match name {
@@ -106,9 +123,11 @@ impl Desktop {
                 .ok_or("no niri, sway, Hyprland, KDE Plasma or GNOME session found; set [plugins.desktop] backend")?,
         };
         let drv = ctx.run.join("seimei-driving");
+        let agent = agent::Agent::new(state, ctx.clone(), 30.0);
         let inp = (Device::new(true, sink.clone()), Device::new(false, sink));
         Ok(Desktop {
             b: backend::make(name, ctx)?,
+            agent,
             st: state.into(),
             sec: state.join("unlock"),
             drv,
@@ -226,10 +245,17 @@ impl Desktop {
     }
     pub fn prompt(&self, about: &str) -> String {
         let m = self.b.meta();
+        let focus = if matches!(m.n, "niri" | "kde" | "gnome") {
+            "- Work in the agent display (display: \"agent\" on the desktop tools, browser: \"agent\" on the browser tools): it has its own screen, keyboard and pointer, so the user's focus and mouse stay theirs. Touch the user's display only when the task is about something there; then focus stealing is fine, and apps you open go to the \"seimei\" workspace (open_app does that)."
+        } else {
+            "- Focus stealing is fine and you may use the user's workspaces, but apps you open for a task go to the \"seimei\" workspace (open_app does that)."
+        };
         PROMPT
             .replace("{about}", about.split(" (").next().unwrap_or(about))
             .replace("{cli}", m.cli)
             .replace("{restarts}", m.rs)
+            .replace("{focus}", focus)
+            .replace("{previous}", &self.previous_path().display().to_string())
             .replace("{ends}", &if m.ends.is_empty() { String::new() } else { format!(" and {}", m.ends) })
             .replace("{wait}", if m.ends.is_empty() { "waits" } else { "wait" })
     }
@@ -237,7 +263,7 @@ impl Desktop {
         self.ours.lock().unwrap().keys().copied().collect()
     }
     pub fn native_card(&self, tool: &str, inp: &Value) -> Option<Value> {
-        if tool != self.b.meta().n {
+        if tool != self.b.meta().n || inp["display"] == "agent" {
             return None;
         }
         let a = argv(&inp["action"], &inp["args"]);
@@ -405,6 +431,9 @@ impl Desktop {
         let _ = std::fs::remove_file(&self.drv);
         "Desktop input is blocked for a minute: do not drive the desktop again until they say so.".into()
     }
+    pub fn halted(&self) -> bool {
+        now() < self.times.lock().unwrap().1
+    }
     pub fn window_open(&self, id: &Value) -> Option<bool> {
         let wid = id.as_i64()?;
         let seen = self.seen.lock().unwrap();
@@ -543,9 +572,13 @@ impl Desktop {
                 );
             }
         }
+        if tool == "agent_display" || args["display"] == "agent" {
+            return self.agent_tool(tool, args, session).await;
+        }
         match tool {
             "screenshot" => self.shot_tool(args).await,
-            "clipboard_read" => self.clipboard(session).await,
+            "notifications" if matches!(self.b.meta().n, "niri" | "sway" | "hyprland") => notifications(args).await,
+            "clipboard_read" => self.clipboard(None, session).await,
             _ => mcp_result(self.text_tool(tool, args).await),
         }
     }
@@ -555,11 +588,7 @@ impl Desktop {
             "desktop" => self.blocking(|d| d.overview()).await?,
             t if t == n => {
                 let (a, r) = (req(args, "action")?.clone(), args["args"].clone());
-                self.blocking(move |d| {
-                    let v = argv(&a, &r);
-                    d.b.act(&v).map(|o| if o.is_empty() { "Done.".into() } else { o })
-                })
-                .await?
+                self.blocking(move |d| native(&*d.b, &a, &r)).await?
             }
             t if t == format!("{n}_query") => {
                 let what = args.get("what").map_or(String::new(), as_text);
@@ -604,10 +633,28 @@ impl Desktop {
                     if moved { "Moved." } else { "Clicked." }.into()
                 }
             }
-            "ui_tree" | "ui_action" => self.a11y_tool(tool, args).await?,
+            "ui_tree" | "ui_action" => self.a11y_tool(tool, args, None).await?,
             "unlock_screen" => self.blocking(|d| d.unlock()).await?,
             _ => return Err(format!("no tool {tool}")),
         })
+    }
+    fn deliver(&self, shot: Result<(Vec<u8>, String, String), String>, args: &Value) -> Value {
+        let (data, mime, mut note) = match shot {
+            Ok(s) => s,
+            Err(e) => return text(&e, true),
+        };
+        if truthy(&args["show"]) {
+            let files = seimei_core::files::Files::new(&self.st);
+            if let Err(e) = files.save(&data) {
+                return text(&e, true);
+            }
+            note += " Shown to the user.";
+            return json!({"content": [{"type": "image", "data": b64(&data), "mimeType": mime}, {"type": "text", "text": note}]});
+        }
+        match shot_file(&self.st.join("shots"), &data, &mime) {
+            Ok(p) => text(&format!("{}\n{note}", p.display()), false),
+            Err(e) => text(&e, true),
+        }
     }
     async fn shot_tool(self: &Arc<Self>, args: &Value) -> Value {
         let win = args.get("window").cloned().unwrap_or(Value::Null);
@@ -640,49 +687,24 @@ impl Desktop {
             };
             Ok::<_, String>((d, m.to_string(), note))
         };
-        let (data, mime, mut note) = match shot.await {
-            Ok(s) => s,
-            Err(e) => return text(&e, true),
-        };
-        if truthy(&args["show"]) {
-            let files = seimei_core::files::Files::new(&self.st);
-            if let Err(e) = files.save(&data) {
-                return text(&e, true);
-            }
-            note += " Shown to the user.";
-            return json!({"content": [{"type": "image", "data": b64(&data), "mimeType": mime}, {"type": "text", "text": note}]});
-        }
-        match shot_file(&self.st.join("shots"), &data, &mime) {
-            Ok(p) => text(&format!("{}\n{note}", p.display()), false),
-            Err(e) => text(&e, true),
-        }
+        self.deliver(shot.await, args)
     }
-    async fn clipboard(self: &Arc<Self>, session: &dyn Session) -> Value {
-        let card = json!({"action": "desktop", "target": "read your clipboard", "detail": "Reads your current clipboard once. Deny if it contains a password or secret."});
-        match session.card(card).await {
-            Ok(o) if o == "approved" => {}
-            Ok(o) => return text(&format!("The user {o} it; the clipboard was not read."), true),
-            Err(e) => return text(&e, true),
-        }
-        mcp_result(
-            self.blocking(|d| {
-                let all = String::from_utf8_lossy(
-                    &backend::exec(&["wl-paste", "-n", "-t", "text"], &d.b.env()?, None, 3.0)?.stdout,
-                )
-                .into_owned();
-                if all.trim().is_empty() {
-                    return Ok("The clipboard is empty.".into());
-                }
-                let n = all.chars().count();
-                let cut = chars(&all, 20000);
-                Ok(if n > 20000 { format!("{cut}\n[cut at 20000 of {n} characters]") } else { cut })
-            })
-            .await,
-        )
-    }
-    async fn a11y_tool(self: &Arc<Self>, tool: &str, args: &Value) -> Result<String, String> {
+    async fn a11y_tool(
+        self: &Arc<Self>,
+        tool: &str,
+        args: &Value,
+        over: Option<Arc<dyn Backend>>,
+    ) -> Result<String, String> {
         let w = req_i64(args, "window")?;
-        let pid = as_text(&self.blocking(move |d| d.b.win(w)).await?.ok_or_else(|| format!("no window {w}"))?["pid"]);
+        let pid = as_text(
+            &self
+                .blocking(move |d| match over {
+                    Some(b) => b.win(w),
+                    None => d.b.win(w),
+                })
+                .await?
+                .ok_or_else(|| format!("no window {w}"))?["pid"],
+        );
         let r = if tool == "ui_tree" {
             let depth = opt_i64(args, "depth")?.unwrap_or(12).to_string();
             let f = if truthy(&args["filter"]) { as_text(&args["filter"]) } else { String::new() };
@@ -699,6 +721,37 @@ impl Desktop {
         }
         Ok(r.to_string())
     }
+}
+/// Recent mako notifications: what is showing, then the history.
+async fn notifications(args: &Value) -> Value {
+    let limit = match args.get("limit").map_or(Ok(20), int) {
+        Ok(l) => l.max(0) as usize,
+        Err(e) => return text(&e, true),
+    };
+    let mut out = vec![];
+    for (label, cmd) in [("showing", "list"), ("earlier", "history")] {
+        let r = tokio::task::spawn_blocking(move || backend::exec(&["makoctl", cmd, "-j"], &[], None, 20.0))
+            .await
+            .expect("makoctl");
+        let (raw, err) = match r {
+            Ok(o) => (o.text(), o.err()),
+            Err(e) => (String::new(), e),
+        };
+        let Some(rows) = backend::mako_rows(&raw) else {
+            return text(if err.trim().is_empty() { "Could not read mako." } else { err.trim() }, true);
+        };
+        // niri's own "Screenshot captured" notices, mostly from seimei's window shots, are noise.
+        let rows = rows.into_iter().filter(|n| !(n["app_name"] == "niri" && n["summary"] == "Screenshot captured"));
+        for n in rows.take(limit) {
+            let app = if truthy(&n["app_name"]) { as_text(&n["app_name"]) } else { "?".into() };
+            let summary = n.get("summary").map_or(String::new(), as_text);
+            let body =
+                if truthy(&n["body"]) { format!(" | {}", chars(&as_text(&n["body"]), 300)) } else { String::new() };
+            out.push(format!("[{label}] {app}: {summary}{body}"));
+        }
+    }
+    out.truncate(limit * 2);
+    if out.is_empty() { text("No notifications.", false) } else { text(&out.join("\n"), false) }
 }
 async fn a11y(args: &[&str]) -> Value {
     let mut a: Vec<String> =

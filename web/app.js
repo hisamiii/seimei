@@ -708,7 +708,7 @@ function renderDrawer() {
     }),
     h('hr'), head('Watches', 'watches'),
     ...(S.watches || []).slice(0, 3).map((w) => item(svg(WATCH_IC[w.group] || ICON.notify, 22), w.title, {
-      trail: w.group === 'time' && w.at && h('time', dueClock(w.at)), run: () => goTab('watches'),
+      trail: w.group === 'time' && !!w.at && h('time', dueClock(w.at)), run: () => goTab('watches'),
     })),
     h('hr'), tabItem(svg(ICON.files, 22), 'Files', 'files'));
 
