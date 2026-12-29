@@ -7,15 +7,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
-use tokio::io::BufReader;
 use tokio::process::ChildStdout;
 use tokio::sync::mpsc;
 
 use crate::acp::{
-    Client, Error, Event, Handler, Options, Outcome, PermissionOption, PermissionRequest, PlanEntry, Question, Rpc,
-    ToolCall, Update, Waiter, error_text, s,
+    Client, Error, Event, Handler, Options, Outcome, PermissionOption, PermissionRequest, PlanEntry, Question,
+    ToolCall, Update,
 };
-use crate::client::{Line, read_line};
+use crate::rpc::{Frame, Rpc, Waiter, read_json_lines, response_result, s};
 
 const MAX_LINE: usize = 16 << 20;
 
@@ -245,146 +244,101 @@ async fn read(
     events: mpsc::UnboundedSender<Event>,
     cwd: String,
 ) {
-    let mut r = BufReader::with_capacity(1 << 16, stdout);
-    let mut buf = Vec::new();
     let mut it = Items::default();
     let up = |u: Update| {
         let _ = events.send(Event::Update(u));
     };
-    loop {
-        match read_line(&mut r, &mut buf, MAX_LINE).await {
-            Ok(Line::Eof) | Err(_) => break,
-            Ok(Line::TooLong(n)) => {
-                let _ = events.send(Event::Unreadable(format!("a line of {n} bytes, over the {MAX_LINE} limit")));
-            }
-            Ok(Line::Data) => {
-                let text = String::from_utf8_lossy(&buf);
-                let t = text.trim();
-                if t.is_empty() {
-                    continue;
+    read_json_lines(stdout, MAX_LINE, |frame| match frame {
+        Frame::TooLong(n) => {
+            let _ = events.send(Event::Unreadable(format!("a line of {n} bytes, over the {MAX_LINE} limit")));
+        }
+        Frame::Unreadable(_, t) => {
+            let _ = events.send(Event::Unreadable(t.chars().take(200).collect()));
+        }
+        Frame::Json(v, t) => {
+            let p = &v["params"];
+            match (v["method"].as_str(), v.get("id").filter(|i| !i.is_null())) {
+                (Some("item/agentMessage/delta"), None) => {
+                    let delta = s(&p["delta"]);
+                    let item_id = p["itemId"].as_str().unwrap_or("");
+                    if !it.streamed.contains(item_id) && it.streamed.insert(item_id.to_string()) && it.said {
+                        up(Update::Text("\n\n".into()));
+                    }
+                    it.said = true;
+                    up(Update::Text(delta));
                 }
-                let Ok(v) = serde_json::from_str::<Value>(t) else {
-                    let _ = events.send(Event::Unreadable(t.chars().take(200).collect()));
-                    continue;
-                };
-                let p = &v["params"];
-                match (v["method"].as_str(), v.get("id").filter(|i| !i.is_null())) {
-                    (Some("item/agentMessage/delta"), None) => {
-                        let delta = s(&p["delta"]);
-                        let item_id = p["itemId"].as_str().unwrap_or("");
-                        let is_new = !it.streamed.contains(item_id) && it.streamed.insert(item_id.to_string());
-                        if is_new && it.said {
-                            up(Update::Text("\n\n".into()));
+                (Some("item/reasoning/summaryTextDelta" | "item/reasoning/textDelta"), None) => up(Update::Thought(s(&p["delta"]))),
+                (Some("item/started"), None) => {
+                    if let Some(call) = tool_call(&p["item"], &cwd) {
+                        let mut whole = it.calls.remove(&call.id).unwrap_or_default();
+                        let first = whole.id.is_empty();
+                        whole.merge(&call);
+                        it.calls.insert(call.id.clone(), whole.clone());
+                        if first {
+                            up(Update::ToolCall(whole));
                         }
-                        it.said = true;
-                        up(Update::Text(delta));
-                    }
-                    (Some("item/reasoning/summaryTextDelta" | "item/reasoning/textDelta"), None) => {
-                        up(Update::Thought(s(&p["delta"])));
-                    }
-                    (Some("item/started"), None) => {
-                        if let Some(call) = tool_call(&p["item"], &cwd) {
-                            let mut whole = it.calls.remove(&call.id).unwrap_or_default();
-                            let first = whole.id.is_empty();
-                            whole.merge(&call);
-                            it.calls.insert(call.id.clone(), whole.clone());
-                            if first {
-                                up(Update::ToolCall(whole));
-                            }
-                        }
-                    }
-                    (Some("item/completed"), None) => {
-                        let item = &p["item"];
-                        if item["type"] == "contextCompaction" {
-                            up(Update::Compacted);
-                        } else if item["type"] == "agentMessage" {
-                            let id = s(&item["id"]);
-                            let text = s(&item["text"]);
-                            if !it.streamed.contains(&id) && !text.is_empty() {
-                                if it.said {
-                                    up(Update::Text("\n\n".into()));
-                                }
-                                it.said = true;
-                                up(Update::Text(text));
-                            }
-                        } else if let Some(mut call) = tool_call(item, &cwd) {
-                            if call.status == "in_progress" {
-                                call.status = "completed".into();
-                            }
-                            call.content = output(item);
-                            let mut whole = it.calls.remove(&call.id).unwrap_or_default();
-                            let known = !whole.id.is_empty();
-                            whole.merge(&call);
-                            if !known {
-                                up(Update::ToolCall(whole.clone()));
-                            }
-                            up(Update::ToolCallUpdate(ToolCall {
-                                id: call.id.clone(),
-                                status: call.status.clone(),
-                                content: call.content.clone(),
-                                ..ToolCall::default()
-                            }));
-                        }
-                    }
-                    (Some("turn/started"), None) => turn.known(&rpc, &s(&p["turn"]["id"])),
-                    (Some("turn/plan/updated"), None) => up(Update::Plan(plan(p))),
-                    (Some("thread/tokenUsage/updated"), None) => up(Update::Usage(p["tokenUsage"].clone())),
-                    (Some("account/rateLimits/updated"), None) => up(Update::RateLimits(p["rateLimits"].clone())),
-                    (Some("turn/completed"), None) => {
-                        let ended = &p["turn"];
-                        let end = match ended["status"].as_str() {
-                            Some("interrupted") => Ok("cancelled".into()),
-                            Some("failed") => {
-                                Err(ended["error"]["message"].as_str().unwrap_or("the turn failed").into())
-                            }
-                            _ => Ok("end_turn".into()),
-                        };
-                        *turn.state.lock().unwrap() = TurnState::default();
-                        it = Items::default();
-                        let _ = events.send(Event::TurnEnd(end));
-                    }
-                    (Some(_), None) => {}
-                    (Some(m), Some(id)) => {
-                        request(m, id.clone(), p, &it.calls, &cwd, &handler, &rpc);
-                    }
-                    (None, Some(id)) => {
-                        let Some(w) = id.as_u64().and_then(|n| rpc.pending.lock().unwrap().remove(&n)) else {
-                            continue;
-                        };
-                        let res = match v.get("error").filter(|e| !e.is_null()) {
-                            Some(e) => Err(error_text(e)),
-                            None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
-                        };
-                        match (w, res) {
-                            (Waiter::Once(tx), res) => {
-                                let _ = tx.send(res);
-                            }
-                            (Waiter::Turn, Ok(r)) => turn.known(&rpc, &s(&r["turn"]["id"])),
-                            (Waiter::Turn, Err(e)) => {
-                                *turn.state.lock().unwrap() = TurnState::default();
-                                let _ = events.send(Event::TurnEnd(Err(e)));
-                            }
-                            (Waiter::NewSession { .. } | Waiter::OrphanSession | Waiter::Prompt(_), _) => {}
-                        }
-                    }
-                    (None, None) => {
-                        let _ = events.send(Event::Unreadable(t.chars().take(200).collect()));
                     }
                 }
+                (Some("item/completed"), None) => {
+                    let item = &p["item"];
+                    if item["type"] == "contextCompaction" {
+                        up(Update::Compacted);
+                    } else if item["type"] == "agentMessage" {
+                        let (id, text) = (s(&item["id"]), s(&item["text"]));
+                        if !it.streamed.contains(&id) && !text.is_empty() {
+                            if it.said { up(Update::Text("\n\n".into())); }
+                            it.said = true;
+                            up(Update::Text(text));
+                        }
+                    } else if let Some(mut call) = tool_call(item, &cwd) {
+                        if call.status == "in_progress" { call.status = "completed".into(); }
+                        call.content = output(item);
+                        let mut whole = it.calls.remove(&call.id).unwrap_or_default();
+                        let known = !whole.id.is_empty();
+                        whole.merge(&call);
+                        if !known { up(Update::ToolCall(whole.clone())); }
+                        up(Update::ToolCallUpdate(ToolCall { id: call.id, status: call.status, content: call.content, ..ToolCall::default() }));
+                    }
+                }
+                (Some("turn/started"), None) => turn.known(&rpc, &s(&p["turn"]["id"])),
+                (Some("turn/plan/updated"), None) => up(Update::Plan(plan(p))),
+                (Some("thread/tokenUsage/updated"), None) => up(Update::Usage(p["tokenUsage"].clone())),
+                (Some("account/rateLimits/updated"), None) => up(Update::RateLimits(p["rateLimits"].clone())),
+                (Some("turn/completed"), None) => {
+                    let ended = &p["turn"];
+                    let end = match ended["status"].as_str() {
+                        Some("interrupted") => Ok("cancelled".into()),
+                        Some("failed") => Err(ended["error"]["message"].as_str().unwrap_or("the turn failed").into()),
+                        _ => Ok("end_turn".into()),
+                    };
+                    *turn.state.lock().unwrap() = TurnState::default();
+                    it = Items::default();
+                    let _ = events.send(Event::TurnEnd(end));
+                }
+                (Some(_), None) => {}
+                (Some(m), Some(id)) => request(m, id.clone(), p, &it.calls, &cwd, &handler, &rpc),
+                (None, Some(id)) => {
+                    let Some(w) = id.as_u64().and_then(|n| rpc.pending.lock().unwrap().remove(&n)) else { return };
+                    match (w, response_result(&v)) {
+                        (Waiter::Once(tx), res) => { let _ = tx.send(res); }
+                        (Waiter::Turn, Ok(r)) => turn.known(&rpc, &s(&r["turn"]["id"])),
+                        (Waiter::Turn, Err(e)) => {
+                            *turn.state.lock().unwrap() = TurnState::default();
+                            let _ = events.send(Event::TurnEnd(Err(e)));
+                        }
+                        (Waiter::Prompt, _) => {}
+                    }
+                }
+                (None, None) => { let _ = events.send(Event::Unreadable(t.chars().take(200).collect())); }
             }
         }
-        if buf.capacity() > 256 * 1024 {
-            buf = Vec::new();
-        }
-    }
-    // The server is gone: a turn still running ends, requests fail (their senders drop).
+    })
+    .await;
     rpc.pending.lock().unwrap().clear();
     if std::mem::take(&mut *turn.state.lock().unwrap()).running {
         let _ = events.send(Event::TurnEnd(Err("the agent exited".into())));
     }
-    for (_, (_, task, _)) in rpc.inflight.lock().unwrap().drain() {
-        task.abort();
-    }
+    rpc.abort_inflight();
 }
 
 /// A request from Codex: approvals and questions go to the handler on a task of their own, which a cancel aborts (and answers).

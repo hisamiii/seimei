@@ -12,6 +12,7 @@ mod message;
 mod options;
 pub mod peer;
 mod proc;
+mod rpc;
 
 pub use client::{BoxFuture, Client, Error, Handler, Permission, PermissionRequest};
 pub use message::{

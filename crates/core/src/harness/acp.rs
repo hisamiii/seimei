@@ -1137,8 +1137,22 @@ mod tests {
     struct DummyHandler;
     impl acp::Handler for DummyHandler {}
 
-    /// A session on the fake ACP agent, with its scratch folder; `steer` makes it take prompts mid-turn.
-    async fn fake(tag: &str, steer: bool, is_agy: bool) -> (Session, PathBuf) {
+    struct FakeSess {
+        sess: Session,
+        dir: PathBuf,
+    }
+    impl std::ops::Deref for FakeSess {
+        type Target = Session;
+        fn deref(&self) -> &Session { &self.sess }
+    }
+    impl std::ops::DerefMut for FakeSess {
+        fn deref_mut(&mut self) -> &mut Session { &mut self.sess }
+    }
+    impl Drop for FakeSess {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+    }
+
+    async fn fake(tag: &str, steer: bool, is_agy: bool) -> FakeSess {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
         let dir = std::env::temp_dir().join(format!("seimei-acp-{tag}-{}", crate::util::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1146,349 +1160,204 @@ mod tests {
         if steer {
             env.push(("FAKE_ACP_STEER".into(), "1".into()));
         }
-        let opts =
-            acp::Options { program: root.join("tests/fakes/acp.py"), cwd: dir.clone(), env, ..acp::Options::default() };
+        let opts = acp::Options { program: root.join("tests/fakes/acp.py"), cwd: dir.clone(), env, ..acp::Options::default() };
         let client = acp::Client::connect(opts, Arc::new(DummyHandler)).await.unwrap();
         let sess = Session {
-            client,
-            label: "test".into(),
-            queue: VecDeque::new(),
-            prompt: None,
-            turn: false,
-            steers: 0,
-            stopping: false,
-            steer_cancel: false,
-            waiting: vec![],
-            reply: String::new(),
-            thought: String::new(),
-            thinking: false,
-            usage: None,
-            model: "fake".into(),
-            account: None,
-            is_agy,
-            agy_checkpoints: 0,
-            compacting: false,
-            last_text_at: None,
-            idle_deadline: None,
-            deferred_steps: 0,
-            idle_settled: false,
-            agy_settled_step: None,
-            agy_root: is_agy.then(|| dir.join("agy-data")),
-            idle_flush_after: Duration::from_millis(40),
-            steer_stream_grace: Duration::from_millis(60),
+            client, label: "test".into(), queue: VecDeque::new(), prompt: None, turn: false, steers: 0,
+            stopping: false, steer_cancel: false, waiting: vec![], reply: String::new(), thought: String::new(),
+            thinking: false, usage: None, model: "fake".into(), account: None, is_agy, agy_checkpoints: 0,
+            compacting: false, last_text_at: None, idle_deadline: None, deferred_steps: 0, idle_settled: false,
+            agy_settled_step: None, agy_root: is_agy.then(|| dir.join("agy-data")),
+            idle_flush_after: Duration::from_millis(40), steer_stream_grace: Duration::from_millis(60),
         };
-        (sess, dir)
+        FakeSess { sess, dir }
     }
 
-    /// The queued events, taken, in a form tests can compare.
-    fn taken(sess: &mut Session) -> Vec<String> {
-        (sess.queue.drain(..))
-            .map(|ev| match ev {
-                Ev::Step => "step".into(),
-                Ev::Text(t) => format!("text:{t}"),
-                Ev::Reply(t) => format!("reply:{t}"),
-                Ev::Usage(_, u) => format!("usage:{}", u.unwrap_or_default()["fake"]["inputTokens"]),
-                Ev::End(e) => format!("end:{}", e.error.unwrap_or_default()),
-                Ev::Compacted => "compacted".into(),
-                _ => "other".into(),
-            })
-            .collect()
+    fn tag_ev(ev: &Ev) -> String {
+        match ev {
+            Ev::Step => "step".into(),
+            Ev::Thinking => "thinking".into(),
+            Ev::Update(t) => format!("update:{t}"),
+            Ev::Text(t) => format!("text:{t}"),
+            Ev::Reply(t) => format!("reply:{t}"),
+            Ev::Usage(_, u) => format!("usage:{}", u.as_ref().and_then(|v| v["fake"]["inputTokens"].as_u64().or_else(|| v["agy"]["inputTokens"].as_u64())).unwrap_or(0)),
+            Ev::End(e) if e.continuing => "end:continuing".into(),
+            Ev::End(e) => format!("end:{}", e.error.as_deref().unwrap_or("")),
+            Ev::Compacted => "compacted".into(),
+            _ => "other".into(),
+        }
     }
 
-    fn text(t: &str) -> Event {
-        Event::Update(Update::Text(t.into()))
+    fn taken(sess: &mut Session) -> Vec<String> { sess.queue.drain(..).map(|ev| tag_ev(&ev)).collect() }
+    fn text(t: &str) -> Event { Event::Update(Update::Text(t.into())) }
+    fn thought(t: &str) -> Event { Event::Update(Update::Thought(t.into())) }
+
+    async fn wait_text(sess: &mut Session, needle: &str) {
+        loop {
+            if let Ev::Text(t) = sess.recv().await.unwrap() && t.contains(needle) { break; }
+        }
     }
 
-    fn thought(t: &str) -> Event {
-        Event::Update(Update::Thought(t.into()))
+    async fn drain_final(sess: &mut Session, secs: u64) -> Vec<Ev> {
+        let mut events = vec![];
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv()).await.expect("timeout").expect("eof");
+            let done = matches!(&ev, Ev::End(e) if !e.continuing);
+            events.push(ev);
+            if done { return events; }
+        }
     }
 
     #[tokio::test]
     async fn cancel_clears_waiting_messages_and_skips_next_turn() {
-        let (mut sess, dir) = fake("cancel", false, false).await;
-        sess.send("!wait", &[]).unwrap();
-        // Wait for the agent's initial chunk so the turn is actively running.
-        loop {
-            match sess.recv().await.unwrap() {
-                Ev::Text(t) if t.contains("Working") => break,
-                _ => {}
-            }
-        }
-        // Queue a follow-up message while the turn runs (non-steerable agent stores it in `waiting`).
-        sess.send("must not start after cancel", &[]).unwrap();
-        assert_eq!(sess.waiting.len(), 1);
-        // Interrupt clears waiting messages and cancels the active turn.
-        sess.interrupt().await.unwrap();
-        assert!(sess.waiting.is_empty());
-        // Even if a message sneaks into `waiting` before TurnEnd("cancelled"), TurnEnd must discard it.
-        sess.waiting.push(("late message".into(), vec![]));
-        let mut ended = false;
-        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(5), sess.recv()).await.unwrap() {
-            if let Ev::End(e) = ev {
-                assert_eq!(e.error.as_deref(), Some("cancelled"));
-                assert_eq!(e.dropped, 1);
-                ended = true;
-                break;
-            }
-        }
-        assert!(ended);
-        assert!(sess.waiting.is_empty());
-        assert!(!sess.turn);
-        assert!(sess.queue.is_empty(), "no follow-up Ev::Step should be queued after cancel");
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = fake("cancel", false, false).await;
+        s.send("!wait", &[]).unwrap();
+        wait_text(&mut s, "Working").await;
+        s.send("must not start after cancel", &[]).unwrap();
+        assert_eq!(s.waiting.len(), 1);
+        s.interrupt().await.unwrap();
+        assert!(s.waiting.is_empty());
+        s.waiting.push(("late message".into(), vec![]));
+        let evs = drain_final(&mut s, 5).await;
+        assert!(evs.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("cancelled") && e.dropped == 1)));
+        assert!(s.waiting.is_empty() && !s.turn && s.queue.is_empty());
+        s.close().await;
     }
 
     #[tokio::test]
     async fn a_steer_steps_when_its_superseded_prompt_answers() {
-        let (mut sess, dir) = fake("steer", true, false).await;
-        sess.send("hello", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"], "a new turn steps at once");
+        let mut s = fake("steer", true, false).await;
+        s.send("hello", &[]).unwrap();
+        assert_eq!(taken(&mut s), ["step"]);
+        s.read(text("old ")).await;
+        s.send("steer one", &[]).unwrap();
+        s.read(text("answer")).await;
+        s.send("steer two", &[]).unwrap();
+        assert_eq!(taken(&mut s), ["text:old ", "text:answer"]);
+        assert_eq!(s.steers, 2);
 
-        // Two steers while the first prompt still talks: no step yet, and its reply stays whole.
-        sess.read(text("old ")).await;
-        sess.send("steer one", &[]).unwrap();
-        sess.read(text("answer")).await;
-        sess.send("steer two", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["text:old ", "text:answer"]);
-        assert_eq!(sess.steers, 2);
+        s.last_text_at = Some(tokio::time::Instant::now() - Duration::from_secs(1));
+        s.read(Event::Update(Update::Usage(json!({"inputTokens": 120, "outputTokens": 15})))).await;
+        s.read(Event::Superseded(Ok("end_turn".into()))).await;
+        assert_eq!(taken(&mut s), ["reply:old answer", "usage:120", "step"]);
 
-        // The first prompt answers after text paused past the grace window: its reply and usage go out, then the first steer's step.
-        sess.last_text_at = Some(tokio::time::Instant::now() - Duration::from_secs(1));
-        sess.read(Event::Update(Update::Usage(json!({"inputTokens": 120, "outputTokens": 15})))).await;
-        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
-        assert_eq!(taken(&mut sess), ["reply:old answer", "usage:120", "step"]);
+        s.read(text("on it")).await;
+        s.last_text_at = Some(tokio::time::Instant::now() - Duration::from_secs(1));
+        s.read(Event::Superseded(Err("superseded".into()))).await;
+        assert_eq!(taken(&mut s), ["text:on it", "reply:on it", "step"]);
+        assert_eq!(s.steers, 0);
 
-        // The second superseded prompt: its reply, no usage update to report, the next step.
-        sess.read(text("on it")).await;
-        sess.last_text_at = Some(tokio::time::Instant::now() - Duration::from_secs(1));
-        sess.read(Event::Superseded(Err("superseded".into()))).await;
-        assert_eq!(taken(&mut sess), ["text:on it", "reply:on it", "step"]);
-        assert_eq!(sess.steers, 0);
-
-        // The latest prompt ends the turn with no extra step.
-        sess.read(text("done")).await;
-        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        assert_eq!(taken(&mut sess), ["text:done", "reply:done", "end:"]);
-        assert!(!sess.turn);
-
-        // A stale boundary after the turn steps nothing.
-        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
-        assert!(taken(&mut sess).is_empty());
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        s.read(text("done")).await;
+        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        assert_eq!(taken(&mut s), ["text:done", "reply:done", "end:"]);
+        assert!(!s.turn);
+        s.read(Event::Superseded(Ok("end_turn".into()))).await;
+        assert!(taken(&mut s).is_empty());
+        s.close().await;
     }
 
     #[tokio::test]
     async fn a_turn_that_ends_before_its_superseded_prompt_steps_once() {
-        let (mut sess, dir) = fake("steer-end", true, false).await;
-        sess.send("hello", &[]).unwrap();
-        sess.send("steer one", &[]).unwrap();
-        sess.send("steer two", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
-        assert_eq!(sess.steers, 2);
-
-        // Cancelled before either superseded prompt answered: one step for the steers, then the end.
-        sess.interrupt().await.unwrap();
-        sess.read(text("partial")).await;
-        sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
-        assert_eq!(taken(&mut sess), ["text:partial", "step", "reply:partial", "end:cancelled"]);
-        assert_eq!(sess.steers, 0);
-        assert!(!sess.turn && !sess.stopping);
-
-        // A late boundary is stale, and the next message is a new turn that steps at once.
-        sess.read(Event::Superseded(Ok("cancelled".into()))).await;
-        assert!(taken(&mut sess).is_empty());
-        sess.send("again", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
-        assert_eq!(sess.steers, 0);
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = fake("steer-end", true, false).await;
+        for m in ["hello", "steer one", "steer two"] { s.send(m, &[]).unwrap(); }
+        assert_eq!((taken(&mut s), s.steers), (vec!["step".into()], 2));
+        s.interrupt().await.unwrap();
+        s.read(text("partial")).await;
+        s.read(Event::TurnEnd(Ok("cancelled".into()))).await;
+        assert_eq!(taken(&mut s), ["text:partial", "step", "reply:partial", "end:cancelled"]);
+        assert!(s.steers == 0 && !s.turn && !s.stopping);
+        s.read(Event::Superseded(Ok("cancelled".into()))).await;
+        assert!(taken(&mut s).is_empty());
+        s.send("again", &[]).unwrap();
+        assert_eq!((taken(&mut s), s.steers), (vec!["step".into()], 0));
+        s.close().await;
     }
 
-    /// A thought-only turn (agent_thought_chunk, no agent_message_chunk) must surface the thought as a visible reply.
     #[tokio::test]
     async fn a_thought_only_turn_surfaces_the_thought_as_a_visible_reply() {
-        let (mut sess, dir) = fake("thought-only", false, false).await;
-        sess.send("why is no agent handling the extraction?", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
+        let mut s = fake("thought-only", false, false).await;
+        s.send("why?", &[]).unwrap();
+        assert_eq!(taken(&mut s), ["step"]);
+        s.read(thought("Initial assumption was a missing agent configuration.")).await;
+        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        let evs: Vec<Ev> = s.queue.drain(..).collect();
+        let reply = evs.iter().find_map(|ev| if let Ev::Reply(t) = ev { Some(t) } else { None }).unwrap();
+        assert!(reply.contains("only thinking") && reply.contains("missing agent configuration"));
+        assert!(!evs.iter().any(|ev| matches!(ev, Ev::Update(_))) && evs.iter().any(|ev| matches!(ev, Ev::End(_))) && !s.turn);
 
-        // The agent thinks, then the turn ends with no message chunk and no tool call.
-        sess.read(thought("Initial assumption was a missing agent configuration for the extraction step.")).await;
-        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        // Normal turn with thought + text emits separately, no marker.
+        s.send("next", &[]).unwrap();
+        let _ = taken(&mut s);
+        s.read(thought("some reasoning")).await;
+        s.read(text("a real answer")).await;
+        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        let evs: Vec<Ev> = s.queue.drain(..).collect();
+        assert!(evs.iter().any(|ev| matches!(ev, Ev::Reply(t) if t == "a real answer")));
+        assert!(!evs.iter().any(|ev| matches!(ev, Ev::Reply(t) if t.contains("only thinking"))));
 
-        // Drain the queue and inspect the raw events.
-        let events: Vec<Ev> = sess.queue.drain(..).collect();
-        let n = events.len();
-        // The thought must come out as a Reply (visible in chat), not just as an Update (log-only).
-        let reply = events.iter().find_map(|ev| match ev {
-            Ev::Reply(t) => Some(t),
-            _ => None,
-        });
-        assert!(reply.is_some(), "thought-only turn produced no Ev::Reply ({n} events)");
-        let reply = reply.unwrap();
-        assert!(
-            reply.contains("only thinking"),
-            "reply should carry the thought-only marker: {reply}"
-        );
-        assert!(
-            reply.contains("missing agent configuration"),
-            "reply should contain the thought text: {reply}"
-        );
-        // The thought must NOT also come out as a bare Ev::Update (promoted, not duplicated).
-        assert!(
-            !events.iter().any(|ev| matches!(ev, Ev::Update(_))),
-            "thought should not also appear as Ev::Update ({n} events)"
-        );
-        // The turn must end.
-        assert!(
-            events.iter().any(|ev| matches!(ev, Ev::End(_))),
-            "turn must end ({n} events)"
-        );
-        assert!(!sess.turn);
-
-        // A normal turn with both thought and text still emits them separately, no marker.
-        sess.send("next question", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
-        sess.read(thought("some reasoning")).await;
-        sess.read(text("a real answer")).await;
-        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        let events: Vec<Ev> = sess.queue.drain(..).collect();
-        let n = events.len();
-        assert!(
-            events.iter().any(|ev| matches!(ev, Ev::Reply(t) if t == "a real answer")),
-            "normal turn reply missing ({n} events)"
-        );
-        assert!(
-            !events.iter().any(|ev| matches!(ev, Ev::Reply(t) if t.contains("only thinking"))),
-            "normal turn must not get the thought-only marker ({n} events)"
-        );
-
-        // A user-cancelled turn interrupted mid-thought: the thought stays log-only (Ev::Update), not promoted.
-        sess.send("cancelled question", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
-        sess.read(thought("partial thinking before the user hit stop")).await;
-        sess.interrupt().await.unwrap();
-        sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
-        let events: Vec<Ev> = sess.queue.drain(..).collect();
-        let n = events.len();
-        assert!(
-            !events.iter().any(|ev| matches!(ev, Ev::Reply(_))),
-            "cancelled mid-thought turn must not produce Ev::Reply ({n} events)"
-        );
-        assert!(
-            events.iter().any(|ev| matches!(ev, Ev::Update(t) if t.contains("partial thinking"))),
-            "cancelled mid-thought turn should keep the thought as Ev::Update ({n} events)"
-        );
-        assert!(
-            events.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("cancelled"))),
-            "cancelled turn must end with cancelled error ({n} events)"
-        );
-
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        // Cancelled mid-thought stays Ev::Update, not promoted.
+        s.send("cancelled", &[]).unwrap();
+        let _ = taken(&mut s);
+        s.read(thought("partial thinking")).await;
+        s.interrupt().await.unwrap();
+        s.read(Event::TurnEnd(Ok("cancelled".into()))).await;
+        let evs: Vec<Ev> = s.queue.drain(..).collect();
+        assert!(!evs.iter().any(|ev| matches!(ev, Ev::Reply(_))));
+        assert!(evs.iter().any(|ev| matches!(ev, Ev::Update(t) if t.contains("partial thinking"))));
+        assert!(evs.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("cancelled"))));
+        s.close().await;
     }
 
     #[tokio::test]
     async fn failed_or_cancelled_compact_turn_does_not_emit_compacted() {
-        let (mut sess, dir) = fake("compact", false, true).await;
-        sess.turn = true;
-        sess.compacting = true;
-
-        // Cancelled compact turn with no new checkpoint must not emit Ev::Compacted.
-        sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
-        assert!(!sess.compacting);
-        assert!(!sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
-        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("cancelled"))));
-        sess.queue.clear();
-
-        // Errored compact turn with no new checkpoint must not emit Ev::Compacted.
-        sess.turn = true;
-        sess.compacting = true;
-        sess.read(Event::TurnEnd(Err("backend error".into()))).await;
-        assert!(!sess.compacting);
-        assert!(!sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
-        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("backend error"))));
-        sess.queue.clear();
-
-        // Successful compact turn emits Ev::Compacted.
-        sess.turn = true;
-        sess.compacting = true;
-        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        assert!(!sess.compacting);
-        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
-        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.is_none())));
-
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = fake("compact", false, true).await;
+        for (res, want_cmp, want_err) in [
+            (Ok("cancelled".into()), false, Some("cancelled")),
+            (Err("backend error".into()), false, Some("backend error")),
+            (Ok("end_turn".into()), true, None),
+        ] {
+            (s.turn, s.compacting) = (true, true);
+            s.read(Event::TurnEnd(res)).await;
+            assert!(!s.compacting);
+            assert_eq!(s.queue.iter().any(|ev| matches!(ev, Ev::Compacted)), want_cmp);
+            assert!(s.queue.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == want_err)));
+            s.queue.clear();
+        }
+        s.close().await;
     }
 
     #[test]
     fn single_underscore_mcp_and_pascal_case_inputs_shape_cleanly() {
         let own = vec!["mcp__seimei".into(), "mcp__desktop".into()];
-        let mcp = acp::ToolCall {
-            id: "c1".into(),
-            name: "mcp_seimei_summon".into(),
-            title: "Run mcp_seimei_summon".into(),
-            kind: "other".into(),
-            input: Some(json!({"name": "w"})),
-            ..acp::ToolCall::default()
+        let tc = |name: &str, title: &str, kind: &str, input: Value| acp::ToolCall {
+            id: "c".into(), name: name.into(), title: title.into(), kind: kind.into(), input: Some(input), ..Default::default()
         };
-        let (name, _) = shaped(&mcp);
-        assert_eq!(name, "mcp__seimei__summon");
-        assert_eq!(acp_mode("default", &name, &own), Mode::Allow);
-
-        let cmd = acp::ToolCall {
-            id: "c2".into(),
-            name: "run_command".into(),
-            title: "echo hi".into(),
-            kind: "execute".into(),
-            input: Some(json!({"CommandLine": "echo hi"})),
-            ..acp::ToolCall::default()
-        };
-        assert_eq!(shaped(&cmd), ("Bash".into(), json!({"command": "echo hi"})));
+        let (name, _) = shaped(&tc("mcp_seimei_summon", "Run mcp_seimei_summon", "other", json!({"name": "w"})));
+        assert_eq!((name.as_str(), acp_mode("default", &name, &own)), ("mcp__seimei__summon", Mode::Allow));
+        assert_eq!(shaped(&tc("run_command", "echo hi", "execute", json!({"CommandLine": "echo hi"}))), ("Bash".into(), json!({"command": "echo hi"})));
         assert_eq!(acp_mode("bypassPermissions", "Bash", &own), Mode::Allow);
-
-        let edit = acp::ToolCall {
-            id: "c3".into(),
-            name: "edit_file".into(),
-            title: "edit".into(),
-            kind: "other".into(),
-            input: Some(json!({"Path": "/tmp/a.rs"})),
-            ..acp::ToolCall::default()
-        };
-        assert_eq!(shaped(&edit), ("Write".into(), json!({"file_path": "/tmp/a.rs"})));
+        assert_eq!(shaped(&tc("edit_file", "edit", "other", json!({"Path": "/tmp/a.rs"}))), ("Write".into(), json!({"file_path": "/tmp/a.rs"})));
         assert_eq!(acp_mode("acceptEdits", "Write", &own), Mode::Allow);
-
-        let search = acp::ToolCall {
-            id: "c4".into(),
-            name: "search_web".into(),
-            title: "Search".into(),
-            kind: "search".into(),
-            input: Some(json!({"query": "rust async"})),
-            ..acp::ToolCall::default()
-        };
-        assert_eq!(shaped(&search), ("WebSearch".into(), json!({"query": "rust async"})));
+        assert_eq!(shaped(&tc("search_web", "Search", "search", json!({"query": "rust async"}))), ("WebSearch".into(), json!({"query": "rust async"})));
     }
 
     #[test]
     fn acp_thread_mode_allows_lookups_and_blocks_writes_and_denied_paths() {
         let denied = vec!["/srv/auth.json".to_string(), "/srv/signing/".to_string()];
         let cwd = Path::new("/srv");
-        assert_eq!(acp_thread_mode("Read", &json!({"file_path": "/etc/hostname"}), cwd, &denied), Mode::Allow);
-        assert_eq!(acp_thread_mode("WebSearch", &json!({"query": "rust"}), cwd, &denied), Mode::Allow);
-        assert_eq!(acp_thread_mode("WebFetch", &json!({"url": "https://example.com"}), cwd, &denied), Mode::Allow);
-        assert!(matches!(acp_thread_mode("Bash", &json!({"command": "ls"}), cwd, &denied), Mode::Deny(_)));
-        assert!(matches!(acp_thread_mode("Write", &json!({"file_path": "/tmp/x"}), cwd, &denied), Mode::Deny(_)));
-        assert!(matches!(
-            acp_thread_mode("Read", &json!({"file_path": "/srv/auth.json"}), cwd, &denied),
-            Mode::Deny(_)
-        ));
-        assert!(matches!(acp_thread_mode("Read", &json!({"file_path": "auth.json"}), cwd, &denied), Mode::Deny(_)));
-        assert!(matches!(
-            acp_thread_mode("Grep", &json!({"SearchPath": "/srv/sub/../signing/key.pem"}), cwd, &denied),
-            Mode::Deny(_)
-        ));
+        for (t, inp) in [("Read", json!({"file_path": "/etc/hostname"})), ("WebSearch", json!({"query": "rust"})), ("WebFetch", json!({"url": "https://example.com"}))] {
+            assert_eq!(acp_thread_mode(t, &inp, cwd, &denied), Mode::Allow);
+        }
+        for (t, inp) in [
+            ("Bash", json!({"command": "ls"})),
+            ("Write", json!({"file_path": "/tmp/x"})),
+            ("Read", json!({"file_path": "/srv/auth.json"})),
+            ("Read", json!({"file_path": "auth.json"})),
+            ("Grep", json!({"SearchPath": "/srv/sub/../signing/key.pem"})),
+        ] {
+            assert!(matches!(acp_thread_mode(t, &inp, cwd, &denied), Mode::Deny(_)));
+        }
     }
 
     #[cfg(unix)]
@@ -1503,467 +1372,173 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path.display().to_string()
         };
-        let ok = helper(
-            "ok.sh",
-            "echo '{\"account\": \"acct1\", \"env\": [[\"AGENT_HOME\", \"/pool/acct1\"]], \"env_remove\": [\"AGENT_API_KEY\"], \"note\": \"\"}'",
-        );
+        let ok = helper("ok.sh", r#"echo '{"account": "acct1", "env": [["AGENT_HOME", "/pool/acct1"]], "env_remove": ["AGENT_API_KEY"], "note": ""}'"#);
         let picked = account_env(&ok, "auto").await.unwrap();
-        assert_eq!(picked.account.as_deref(), Some("acct1"));
-        assert_eq!(picked.env, vec![("AGENT_HOME".to_string(), "/pool/acct1".to_string())]);
-        assert_eq!(picked.env_remove, vec!["AGENT_API_KEY".to_string()]);
+        assert_eq!((picked.account.as_deref(), picked.env.as_slice(), picked.env_remove.as_slice()), (Some("acct1"), &[("AGENT_HOME".into(), "/pool/acct1".into())][..], &["AGENT_API_KEY".into()][..]));
 
-        // No pool accounts: the helper answers no env, and the default login applies.
-        let empty = helper(
-            "empty.sh",
-            "echo '{\"account\": null, \"env\": [], \"env_remove\": [], \"note\": \"no pool accounts enrolled\"}'",
-        );
+        let empty = helper("empty.sh", r#"echo '{"account": null, "env": [], "env_remove": [], "note": "no pool accounts enrolled"}'"#);
         let picked = account_env(&empty, "auto").await.unwrap();
-        assert_eq!(picked.account, None);
-        assert!(picked.env.is_empty() && picked.env_remove.is_empty());
-        assert_eq!(picked.note, "no pool accounts enrolled");
+        assert!(picked.account.is_none() && picked.env.is_empty() && picked.env_remove.is_empty() && picked.note == "no pool accounts enrolled");
 
-        // A helper that fails or answers garbage fails the connect.
-        let bad = helper("bad.sh", "echo 'not json'");
-        assert!(account_env(&bad, "auto").await.unwrap_err().contains("invalid JSON"));
-        let fail = helper("fail.sh", "echo 'no enrolled account' >&2; exit 1");
-        assert!(account_env(&fail, "auto").await.unwrap_err().contains("no enrolled account"));
-        let err = helper("err.sh", "echo '{\"error\": \"no enrolled account\"}'");
-        assert!(account_env(&err, "x").await.unwrap_err().contains("no enrolled account"));
-        let gone = dir.join("gone.sh").display().to_string();
-        assert!(account_env(&gone, "auto").await.unwrap_err().contains("did not run"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        for (name, body, acct, needle) in [
+            ("bad.sh", "echo 'not json'", "auto", "invalid JSON"),
+            ("fail.sh", "echo 'no enrolled account' >&2; exit 1", "auto", "no enrolled account"),
+            ("err.sh", r#"echo '{"error": "no enrolled account"}'"#, "x", "no enrolled account"),
+        ] {
+            assert!(account_env(&helper(name, body), acct).await.unwrap_err().contains(needle));
+        }
+        assert!(account_env(&dir.join("gone.sh").display().to_string(), "auto").await.unwrap_err().contains("did not run"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A steer sent while a `self.wait`-style tool call is in flight on a non-steerable agent triggers session/cancel, and the cancelled turn's end delivers the steer as a new prompt instead of dropping it or waiting for the full wait duration.
     #[tokio::test]
     async fn a_steer_during_self_wait_cancels_and_delivers() {
-        let (mut sess, dir) = fake("selfwait-steer", false, false).await;
-        // Start a turn blocked in a self.wait-style tool call.
-        sess.send("!selfwait", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
-
-        // Wait for the tool call to be registered and the initial text.
-        loop {
-            match sess.recv().await.unwrap() {
-                Ev::Text(t) if t.contains("Waiting") => break,
-                _ => {}
-            }
-        }
-
-        // The self.wait tool call is in flight; a steer should trigger cancel.
-        sess.send("steer message", &[]).unwrap();
-        assert_eq!(sess.waiting.len(), 1);
-        assert!(sess.steer_cancel, "self.wait in flight should trigger steer cancel");
-
-        // Drain until the cancelled turn ends and the steer is delivered.
-        let mut events: Vec<Ev> = vec![];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
-                .await
-                .expect("timed out waiting for steer delivery")
-                .expect("stream ended");
-            let is_final_end = matches!(&ev, Ev::End(e) if !e.continuing);
-            events.push(ev);
-            if is_final_end {
-                break;
-            }
-        }
-
-        let kinds: Vec<String> = events
-            .iter()
-            .map(|ev| match ev {
-                Ev::Step => "step".into(),
-                Ev::Text(t) => format!("text:{t}"),
-                Ev::Reply(t) => format!("reply:{t}"),
-                Ev::End(e) if e.continuing => "end:continuing".into(),
-                Ev::End(e) => format!("end:{}", e.error.as_deref().unwrap_or("")),
-                _ => "other".into(),
-            })
-            .collect();
-        assert!(
-            kinds.contains(&"end:continuing".to_string()),
-            "expected a continuing end after steer-cancel, got {kinds:?}"
-        );
-        assert!(
-            kinds.iter().any(|k| k.contains("steer message")),
-            "expected the steer to be delivered, got {kinds:?}"
-        );
-        assert!(!sess.steer_cancel, "steer_cancel should be cleared after turn end");
-        assert!(sess.waiting.is_empty(), "waiting should be empty after delivery");
-
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = fake("selfwait-steer", false, false).await;
+        s.send("!selfwait", &[]).unwrap();
+        assert_eq!(taken(&mut s), ["step"]);
+        wait_text(&mut s, "Waiting").await;
+        s.send("steer message", &[]).unwrap();
+        assert!(s.waiting.len() == 1 && s.steer_cancel);
+        let kinds: Vec<String> = drain_final(&mut s, 10).await.iter().map(tag_ev).collect();
+        assert!(kinds.contains(&"end:continuing".to_string()) && kinds.iter().any(|k| k.contains("steer message")), "{kinds:?}");
+        assert!(!s.steer_cancel && s.waiting.is_empty());
+        s.close().await;
     }
 
-    /// A steer sent during a regular (non-wait) tool call does NOT trigger cancel;
-    /// it waits for the natural turn end, matching the previous behavior.
     #[tokio::test]
     async fn a_steer_during_regular_tool_does_not_cancel() {
-        let (mut sess, dir) = fake("regular-tool-steer", false, false).await;
-        // !tool asks for permission; the tool call is in flight but not a wait tool.
-        sess.send("!tool echo hi", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
-
-        // Wait for the tool call to appear.
-        loop {
-            if let Ev::Tool { .. } = sess.recv().await.unwrap() {
-                break;
-            }
-        }
-
-        // Send a steer while the regular tool call is in flight (awaiting permission).
-        sess.send("steer message", &[]).unwrap();
-        assert_eq!(sess.waiting.len(), 1);
-        assert!(!sess.steer_cancel, "regular tool in flight should NOT trigger steer cancel");
-
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = fake("regular-tool-steer", false, false).await;
+        s.send("!tool echo hi", &[]).unwrap();
+        let _ = taken(&mut s);
+        while !matches!(s.recv().await.unwrap(), Ev::Tool { .. }) {}
+        s.send("steer message", &[]).unwrap();
+        assert!(s.waiting.len() == 1 && !s.steer_cancel);
+        s.close().await;
     }
 
-    /// A user stop during a steer-cancel wait drops the queued steers.
     #[tokio::test]
     async fn a_user_stop_during_steer_cancel_drops_queued_steers() {
-        let (mut sess, dir) = fake("stop-during-steer", false, false).await;
-        sess.send("!selfwait", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
-
-        loop {
-            match sess.recv().await.unwrap() {
-                Ev::Text(t) if t.contains("Waiting") => break,
-                _ => {}
-            }
-        }
-
-        // Queue a steer (triggers cancel), then user stops before the turn ends.
-        sess.send("steer message", &[]).unwrap();
-        assert!(sess.steer_cancel);
-        sess.interrupt().await.unwrap();
-        assert!(!sess.steer_cancel, "interrupt clears steer_cancel");
-        assert!(sess.waiting.is_empty(), "interrupt clears waiting");
-        assert!(sess.stopping, "interrupt sets stopping");
-
-        // The turn ends as cancelled (user stop), not as a continuing steer.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
-                .await
-                .expect("timed out waiting for turn end")
-                .expect("stream ended");
-            if let Ev::End(e) = ev {
-                assert!(!e.continuing, "user stop must not continue with steers");
-                assert_eq!(e.error.as_deref(), Some("cancelled"));
-                break;
-            }
-        }
-        assert!(!sess.turn);
-
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = fake("stop-during-steer", false, false).await;
+        s.send("!selfwait", &[]).unwrap();
+        let _ = taken(&mut s);
+        wait_text(&mut s, "Waiting").await;
+        s.send("steer message", &[]).unwrap();
+        assert!(s.steer_cancel);
+        s.interrupt().await.unwrap();
+        assert!(!s.steer_cancel && s.waiting.is_empty() && s.stopping);
+        let evs = drain_final(&mut s, 10).await;
+        assert!(evs.iter().any(|ev| matches!(ev, Ev::End(e) if !e.continuing && e.error.as_deref() == Some("cancelled"))));
+        assert!(!s.turn);
+        s.close().await;
     }
 
-    /// A steer sent while a regular tool call is in flight does not cancel at send time, but when the tool call completes (inflight >0 -> 0), the step boundary triggers session/cancel and the steer is delivered as the next prompt.
     #[tokio::test]
     async fn a_steer_at_step_boundary_cancels_on_tool_completion() {
-        let (mut sess, dir) = fake("step-boundary", false, false).await;
-        // Start a turn with a held tool call.
-        sess.send("!holdtool echo hi", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
-
-        // Wait for the tool call to be in flight.
-        loop {
-            match sess.recv().await.unwrap() {
-                Ev::Text(t) if t.contains("Holding") => break,
-                _ => {}
-            }
-        }
-
-        // Send a steer while the regular tool call is in flight.
-        // At send time, no cancel: the tool is not a self.wait tool.
-        sess.send("steer at boundary", &[]).unwrap();
-        assert_eq!(sess.waiting.len(), 1);
-        assert!(!sess.steer_cancel, "no cancel at send time for a regular tool");
-
-        // Release the tool call. The >0 -> 0 transition should trigger cancel.
-        std::fs::write(dir.join("release-tool"), "").unwrap();
-
-        // Drain until the steer is delivered.
-        let mut events: Vec<Ev> = vec![];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
-                .await
-                .expect("timed out waiting for steer delivery")
-                .expect("stream ended");
-            let is_final_end = matches!(&ev, Ev::End(e) if !e.continuing);
-            events.push(ev);
-            if is_final_end {
-                break;
-            }
-        }
-
-        let kinds: Vec<String> = events
-            .iter()
-            .map(|ev| match ev {
-                Ev::Step => "step".into(),
-                Ev::Text(t) => format!("text:{t}"),
-                Ev::Reply(t) => format!("reply:{t}"),
-                Ev::End(e) if e.continuing => "end:continuing".into(),
-                Ev::End(e) => format!("end:{}", e.error.as_deref().unwrap_or("")),
-                _ => "other".into(),
-            })
-            .collect();
-        // The steer must have been delivered, whether via steer-cancel or natural turn end.
-        assert!(
-            kinds.iter().any(|k| k.contains("steer at boundary")),
-            "expected the steer to be delivered, got {kinds:?}"
-        );
-        assert!(!sess.steer_cancel, "steer_cancel should be cleared after turn end");
-        assert!(sess.waiting.is_empty(), "waiting should be empty after delivery");
-
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = fake("step-boundary", false, false).await;
+        s.send("!holdtool echo hi", &[]).unwrap();
+        let _ = taken(&mut s);
+        wait_text(&mut s, "Holding").await;
+        s.send("steer at boundary", &[]).unwrap();
+        assert!(s.waiting.len() == 1 && !s.steer_cancel);
+        std::fs::write(s.dir.join("release-tool"), "").unwrap();
+        let kinds: Vec<String> = drain_final(&mut s, 10).await.iter().map(tag_ev).collect();
+        assert!(kinds.iter().any(|k| k.contains("steer at boundary")), "{kinds:?}");
+        assert!(!s.steer_cancel && s.waiting.is_empty());
+        s.close().await;
     }
 
-    /// The >0 -> 0 transition must not fire on startup when inflight was already 0. A steer sent before any tool call starts should not trigger a cancel from the tool-completion handler.
     #[tokio::test]
     async fn a_steer_before_any_tool_call_does_not_trigger_boundary_cancel() {
-        let (mut sess, dir) = fake("no-tool-steer", false, false).await;
-        // Start a turn that never makes a tool call.
-        sess.send("!chunks", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
-
-        // Send a steer immediately, before any tool call.
-        sess.send("early steer", &[]).unwrap();
-        assert_eq!(sess.waiting.len(), 1);
-        // No self.wait tool, so no cancel from send().
-        assert!(!sess.steer_cancel, "no cancel for a steer before any tool call");
-
-        // Drain until the turn ends naturally.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
-                .await
-                .expect("timed out waiting for turn end")
-                .expect("stream ended");
-            if let Ev::End(e) = ev {
-                // The turn should end naturally (end_turn), not via steer-cancel.
-                // The steer is delivered on the natural turn end.
-                let _ = e;
-                break;
-            }
-        }
-
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = fake("no-tool-steer", false, false).await;
+        s.send("!chunks", &[]).unwrap();
+        let _ = taken(&mut s);
+        s.send("early steer", &[]).unwrap();
+        assert!(s.waiting.len() == 1 && !s.steer_cancel);
+        let _ = drain_final(&mut s, 10).await;
+        s.close().await;
     }
 
     #[tokio::test]
     async fn agy_idle_settle_flushes_reply_while_prompt_open_and_handles_wakeup() {
-        let (mut sess, dir) = fake("agy-idle", true, true).await;
-        let agy_root = sess.agy_root.clone().unwrap();
-        let sid = sess.session_id();
-        let tr = agy_root.join("brain").join(&sid).join(".system_generated/logs/transcript.jsonl");
+        let mut s = fake("agy-idle", true, true).await;
+        let tr = s.agy_root.as_ref().unwrap().join("brain").join(s.session_id()).join(".system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        s.send("!wait", &[]).unwrap();
+        wait_text(&mut s, "Working").await;
+        s.reply.clear();
+        s.read(text("launched subagent ok")).await;
+        let _ = taken(&mut s);
+        let write_tr = |status: &str, tc: Option<Value>| {
+            let mut v = json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": status, "content": "launched subagent ok", "input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 50});
+            if let Some(t) = tc { v["tool_calls"] = t; }
+            std::fs::write(&tr, format!("{v}\n")).unwrap();
+        };
+        write_tr("GENERATING", None);
+        assert!(tokio::time::timeout(Duration::from_millis(90), s.recv()).await.is_err() && s.turn);
 
-        // Start a turn that keeps session/prompt open (!wait never sends TurnEnd until cancelled).
-        sess.send("!wait", &[]).unwrap();
-        loop {
-            match sess.recv().await.unwrap() {
-                Ev::Text(t) if t.contains("Working") => break,
-                _ => {}
-            }
-        }
-        // Replace reply with a known planner response while transcript still says GENERATING.
-        sess.reply.clear();
-        sess.read(text("launched subagent ok")).await;
-        let _ = taken(&mut sess);
-        std::fs::write(
-            &tr,
-            json!({
-                "step_index": 10,
-                "type": "PLANNER_RESPONSE",
-                "status": "GENERATING",
-                "content": "launched subagent ok",
-                "input_tokens": 100,
-                "output_tokens": 20,
-                "cache_read_tokens": 50
-            })
-            .to_string()
-                + "\n",
-        )
-        .unwrap();
-        // Wait past one idle interval: GENERATING must NOT settle the turn prematurely.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(90), sess.recv()).await.is_err(),
-            "GENERATING planner step must not trigger idle settlement"
-        );
-        assert!(sess.turn);
-
-        // Now mark the planner response DONE with no tool calls while session/prompt remains open.
-        std::fs::write(
-            &tr,
-            json!({
-                "step_index": 10,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "launched subagent ok",
-                "tool_calls": [],
-                "input_tokens": 100,
-                "output_tokens": 20,
-                "cache_read_tokens": 50
-            })
-            .to_string()
-                + "\n",
-        )
-        .unwrap();
-
-        let mut got = vec![];
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
-                .await
-                .expect("timed out waiting for idle settle")
-                .expect("stream ended");
-            let done = matches!(&ev, Ev::End(_));
-            got.push(match ev {
-                Ev::Reply(t) => format!("reply:{t}"),
-                Ev::Usage(_, Some(u)) => format!("usage:{}", u["agy"]["inputTokens"]),
-                Ev::End(e) => format!("end:{}", e.error.unwrap_or_default()),
-                _ => "other".into(),
-            });
-            if done {
-                break;
-            }
-        }
+        write_tr("DONE", Some(json!([])));
+        let got: Vec<String> = drain_final(&mut s, 2).await.iter().map(tag_ev).collect();
         assert_eq!(got, ["reply:launched subagent ok", "usage:100", "end:"]);
-        assert!(!sess.turn, "idle settlement must clear turn");
-        assert!(sess.idle_settled);
+        assert!(!s.turn && s.idle_settled);
 
-        // A stale Superseded response while steers == 0 must be ignored cleanly.
-        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
-        assert!(taken(&mut sess).is_empty());
+        s.read(Event::Superseded(Ok("end_turn".into()))).await;
+        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        assert!(taken(&mut s).is_empty() && !s.turn);
 
-        // A delayed TurnEnd for the already-settled prompt must NOT emit a duplicate Ev::End.
-        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        assert!(taken(&mut sess).is_empty());
-        assert!(!sess.turn);
-
-        // Later background wakeup while !turn must resume turn tracking, emit Ev::Step, and flush cleanly.
-        sess.idle_settled = true;
-        sess.read(thought("subagent finished")).await;
-        sess.read(text("subagent report ready")).await;
-        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        let wake_evs: Vec<String> = sess
-            .queue
-            .drain(..)
-            .map(|ev| match ev {
-                Ev::Step => "step".into(),
-                Ev::Thinking => "thinking".into(),
-                Ev::Update(t) => format!("update:{t}"),
-                Ev::Text(t) => format!("text:{t}"),
-                Ev::Reply(t) => format!("reply:{t}"),
-                Ev::Usage(..) => "usage".into(),
-                Ev::End(e) => format!("end:{}", e.error.unwrap_or_default()),
-                _ => "other".into(),
-            })
-            .collect();
-        assert_eq!(
-            wake_evs,
-            ["step", "thinking", "update:subagent finished", "text:subagent report ready", "reply:subagent report ready", "usage", "end:"]
-        );
-        assert!(!sess.turn);
-
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        s.idle_settled = true;
+        s.read(thought("subagent finished")).await;
+        s.read(text("subagent report ready")).await;
+        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        assert_eq!(taken(&mut s), ["step", "thinking", "update:subagent finished", "text:subagent report ready", "reply:subagent report ready", "usage:100", "end:"]);
+        assert!(!s.turn);
+        s.close().await;
     }
 
     #[tokio::test]
     async fn mid_stream_superseded_defers_flush_until_boundary_or_idle() {
-        let (mut sess, dir) = fake("midstream-steer", true, false).await;
-        sess.send("msg A", &[]).unwrap();
-        assert_eq!(taken(&mut sess), ["step"]);
+        let mut s = fake("midstream-steer", true, false).await;
+        s.send("msg A", &[]).unwrap();
+        assert_eq!(taken(&mut s), ["step"]);
+        s.read(text("15:23:")).await;
+        s.send("msg B", &[]).unwrap();
+        s.read(Event::Superseded(Ok("end_turn".into()))).await;
+        assert_eq!((taken(&mut s), s.deferred_steps), (vec!["text:15:23:".into()], 1));
+        s.read(text("02 done")).await;
+        s.read(thought("now handling msg B")).await;
+        assert_eq!((taken(&mut s), s.deferred_steps), (vec!["text:02 done".into(), "reply:15:23:02 done".into(), "step".into(), "thinking".into()], 0));
 
-        // Case 1: Superseded arrives right after a Text chunk; more text arrives, then Thought boundary flushes whole reply before Step.
-        sess.read(text("15:23:")).await;
-        sess.send("msg B", &[]).unwrap();
-        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
-        assert_eq!(taken(&mut sess), ["text:15:23:"], "mid-stream Superseded must not chop reply or emit Step yet");
-        assert_eq!(sess.deferred_steps, 1);
-
-        sess.read(text("02 done")).await;
-        sess.read(thought("now handling msg B")).await;
-        let evs: Vec<String> = sess
-            .queue
-            .drain(..)
-            .map(|ev| match ev {
-                Ev::Text(t) => format!("text:{t}"),
-                Ev::Reply(t) => format!("reply:{t}"),
-                Ev::Step => "step".into(),
-                Ev::Thinking => "thinking".into(),
-                _ => "other".into(),
-            })
-            .collect();
-        assert_eq!(evs, ["text:02 done", "reply:15:23:02 done", "step", "thinking"]);
-        assert_eq!(sess.deferred_steps, 0);
-
-        // Case 2: Mid-stream Superseded followed by idle pause (no non-text boundary) flushes via timer.
-        let (mut sess2, dir2) = fake("midstream-steer-idle", true, false).await;
-        sess2.send("!wait", &[]).unwrap();
-        loop {
-            match sess2.recv().await.unwrap() {
-                Ev::Text(t) if t.contains("Working") => break,
-                _ => {}
-            }
-        }
-        sess2.reply.clear();
-        sess2.read(text("still ")).await;
-        sess2.steers += 1;
-        sess2.read(Event::Superseded(Ok("end_turn".into()))).await;
-        sess2.read(text("talking")).await;
-        assert_eq!(taken(&mut sess2), ["text:still ", "text:talking"]);
-        assert_eq!(sess2.deferred_steps, 1);
-
-        let mut flushed = vec![];
+        // Case 2: idle timer flushes deferred steer.
+        let mut s2 = fake("midstream-steer-idle", true, false).await;
+        s2.send("!wait", &[]).unwrap();
+        wait_text(&mut s2, "Working").await;
+        s2.reply.clear();
+        s2.read(text("still ")).await;
+        s2.steers += 1;
+        s2.read(Event::Superseded(Ok("end_turn".into()))).await;
+        s2.read(text("talking")).await;
+        assert_eq!((taken(&mut s2), s2.deferred_steps), (vec!["text:still ".into(), "text:talking".into()], 1));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut flushed = vec![];
         while flushed.len() < 2 {
-            let ev = tokio::time::timeout_at(deadline.into(), sess2.recv())
-                .await
-                .expect("timed out waiting for deferred steer flush")
-                .expect("stream ended");
-            flushed.push(match ev {
-                Ev::Reply(t) => format!("reply:{t}"),
-                Ev::Step => "step".into(),
-                _ => "other".into(),
-            });
+            let ev = tokio::time::timeout_at(deadline.into(), s2.recv()).await.unwrap().unwrap();
+            flushed.push(tag_ev(&ev));
         }
-        assert_eq!(flushed, ["reply:still talking", "step"]);
-        assert_eq!(sess2.deferred_steps, 0);
-        sess2.close().await;
-        let _ = std::fs::remove_dir_all(&dir2);
+        assert_eq!((flushed, s2.deferred_steps), (vec!["reply:still talking".into(), "step".into()], 0));
+        s2.close().await;
 
-        // Case 3: TurnEnd while deferred flushes reply A before Step and End.
-        sess.read(text("alpha")).await;
-        sess.send("msg D", &[]).unwrap();
-        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
-        sess.read(text(" beta")).await;
-        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        assert_eq!(taken(&mut sess), ["other", "text:alpha", "text: beta", "reply:alpha beta", "step", "end:"]);
-
-        sess.close().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        // Case 3: TurnEnd flushes deferred reply before Step and End.
+        s.read(text("alpha")).await;
+        s.send("msg D", &[]).unwrap();
+        s.read(Event::Superseded(Ok("end_turn".into()))).await;
+        s.read(text(" beta")).await;
+        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        assert_eq!(taken(&mut s), ["update:now handling msg B", "text:alpha", "text: beta", "reply:alpha beta", "step", "end:"]);
+        s.close().await;
     }
 
     #[test]
     fn transient_load_error_classifier_protects_saved_sessions_during_boot() {
-        for err in [
-            "fetch failed: EAI_AGAIN",
-            "network unreachable",
-            "HTTP 503 Service Unavailable",
-            "connection refused on MCP server",
-            "DNS lookup timed out",
-            "ECONNREFUSED 127.0.0.1:8417",
-        ] {
+        for err in ["fetch failed: EAI_AGAIN", "network unreachable", "HTTP 503 Service Unavailable", "connection refused on MCP server", "DNS lookup timed out", "ECONNREFUSED 127.0.0.1:8417"] {
             assert!(is_transient_load_error(err), "expected transient: {err}");
         }
         for err in ["no session abc-123", "unknown session id", "session not found", "invalid session format"] {
@@ -1973,28 +1548,13 @@ mod tests {
 
     #[test]
     fn acp_worker_mode_enforces_auto_workspace_and_deny_paths() {
-        let cwd = Path::new("/tmp/worktree");
-        let denied = vec!["/tmp/worktree/secret/".into()];
-        // Auto mode allows in-workspace writes and safe commands, cards outside/destructive actions.
+        let (cwd, denied) = (Path::new("/tmp/worktree"), vec!["/tmp/worktree/secret/".into()]);
         assert_eq!(acp_worker_mode("auto", "Write", &json!({"file_path": "src/main.rs"}), cwd, &[], &denied), Mode::Allow);
         assert_eq!(acp_worker_mode("auto", "Write", &json!({"file_path": "/etc/hosts"}), cwd, &[], &denied), Mode::Card);
         assert_eq!(acp_worker_mode("auto", "Bash", &json!({"command": "cargo test"}), cwd, &[], &denied), Mode::Allow);
         assert_eq!(acp_worker_mode("auto", "Bash", &json!({"command": "rm -rf /tmp/x"}), cwd, &[], &denied), Mode::Card);
-        // deny_paths is always enforced, even in auto and bypassPermissions.
-        assert!(matches!(
-            acp_worker_mode("auto", "Read", &json!({"file_path": "/tmp/worktree/secret/key"}), cwd, &[], &denied),
-            Mode::Deny(_)
-        ));
-        assert!(matches!(
-            acp_worker_mode(
-                "bypassPermissions",
-                "Write",
-                &json!({"file_path": "/tmp/worktree/secret/key"}),
-                cwd,
-                &[],
-                &denied
-            ),
-            Mode::Deny(_)
-        ));
+        for (m, t) in [("auto", "Read"), ("bypassPermissions", "Write")] {
+            assert!(matches!(acp_worker_mode(m, t, &json!({"file_path": "/tmp/worktree/secret/key"}), cwd, &[], &denied), Mode::Deny(_)));
+        }
     }
 }

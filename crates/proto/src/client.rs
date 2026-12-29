@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -18,6 +17,7 @@ use tokio::task::AbortHandle;
 use crate::message::{Message, short};
 use crate::options::Options;
 use crate::proc::Proc;
+use crate::rpc::{Frame, read_json_lines};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -294,42 +294,6 @@ impl Client {
     }
 }
 
-pub(crate) enum Line {
-    Data,
-    TooLong(usize),
-    Eof,
-}
-
-/// One line into [buf], without its size growing past [max]: a longer line is consumed and reported.
-pub(crate) async fn read_line(r: &mut BufReader<ChildStdout>, buf: &mut Vec<u8>, max: usize) -> std::io::Result<Line> {
-    buf.clear();
-    let mut seen = 0usize;
-    loop {
-        let avail = r.fill_buf().await?;
-        if avail.is_empty() {
-            return Ok(match seen {
-                0 => Line::Eof,
-                n if n > max => Line::TooLong(n),
-                _ => Line::Data,
-            });
-        }
-        let (n, done) = match avail.iter().position(|&b| b == b'\n') {
-            Some(i) => (i + 1, true),
-            None => (avail.len(), false),
-        };
-        seen += n;
-        if seen <= max {
-            buf.extend_from_slice(&avail[..n]);
-        } else {
-            buf.clear();
-        }
-        r.consume(n);
-        if done {
-            return Ok(if seen > max { Line::TooLong(seen) } else { Line::Data });
-        }
-    }
-}
-
 async fn read(
     stdout: ChildStdout,
     max: usize,
@@ -339,67 +303,39 @@ async fn read(
     msgs: mpsc::UnboundedSender<Message>,
 ) {
     let inflight: Inflight = Arc::default();
-    let mut r = BufReader::with_capacity(1 << 16, stdout);
-    let mut buf = Vec::new();
-    loop {
-        match read_line(&mut r, &mut buf, max).await {
-            Ok(Line::Eof) | Err(_) => break,
-            Ok(Line::TooLong(n)) => {
-                let _ = msgs.send(Message::Unreadable {
-                    error: format!("a line of {n} bytes, over the {max} limit"),
-                    line: String::new(),
-                });
-            }
-            Ok(Line::Data) => {
-                let text = String::from_utf8_lossy(&buf);
-                let t = text.trim();
-                if !t.is_empty() {
-                    match serde_json::from_str::<Value>(t) {
-                        Err(e) => {
-                            let _ = msgs.send(Message::Unreadable { error: e.to_string(), line: short(t) });
-                        }
-                        Ok(v) => match v.get("type").and_then(Value::as_str) {
-                            Some("control_response") => {
-                                let resp = v.get("response").cloned().unwrap_or(Value::Null);
-                                let id = resp.get("request_id").and_then(Value::as_str).unwrap_or("");
-                                if let Some(tx) = pending.lock().unwrap().remove(id) {
-                                    let _ = tx.send(
-                                        if resp.get("subtype").and_then(Value::as_str) == Some("error") {
-                                            Err(resp
-                                                .get("error")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("Unknown error")
-                                                .to_string())
-                                        } else {
-                                            Ok(resp.get("response").cloned().unwrap_or_else(|| json!({})))
-                                        },
-                                    );
-                                }
-                            }
-                            Some("control_request") => {
-                                let id = v.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();
-                                let req = v.get("request").cloned().unwrap_or(Value::Null);
-                                control(id, req, &handler, &out, &inflight);
-                            }
-                            Some("control_cancel_request") => {
-                                let id = v.get("request_id").and_then(Value::as_str).unwrap_or("");
-                                if let Some(h) = inflight.lock().unwrap().remove(id) {
-                                    h.abort();
-                                }
-                            }
-                            _ => {
-                                let _ = msgs.send(Message::from_value_with_raw(v, Some(t)));
-                            }
-                        },
-                    }
+    read_json_lines(stdout, max, |frame| match frame {
+        Frame::TooLong(n) => {
+            let _ = msgs.send(Message::Unreadable { error: format!("a line of {n} bytes, over the {max} limit"), line: String::new() });
+        }
+        Frame::Unreadable(error, t) => {
+            let _ = msgs.send(Message::Unreadable { error, line: short(&t) });
+        }
+        Frame::Json(v, t) => match v.get("type").and_then(Value::as_str) {
+            Some("control_response") => {
+                let resp = v.get("response").cloned().unwrap_or(Value::Null);
+                let id = resp.get("request_id").and_then(Value::as_str).unwrap_or("");
+                if let Some(tx) = pending.lock().unwrap().remove(id) {
+                    let _ = tx.send(if resp.get("subtype").and_then(Value::as_str) == Some("error") {
+                        Err(resp.get("error").and_then(Value::as_str).unwrap_or("Unknown error").to_string())
+                    } else {
+                        Ok(resp.get("response").cloned().unwrap_or_else(|| json!({})))
+                    });
                 }
             }
-        }
-        if buf.capacity() > 256 * 1024 {
-            buf = Vec::new();
-        }
-    }
-    // Claude Code is gone: whoever waits on it hears so, and its requests to us end.
+            Some("control_request") => {
+                let id = v.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();
+                control(id, v.get("request").cloned().unwrap_or(Value::Null), &handler, &out, &inflight);
+            }
+            Some("control_cancel_request") => {
+                let id = v.get("request_id").and_then(Value::as_str).unwrap_or("");
+                if let Some(h) = inflight.lock().unwrap().remove(id) {
+                    h.abort();
+                }
+            }
+            _ => { let _ = msgs.send(Message::from_value_with_raw(v, Some(t))); }
+        },
+    })
+    .await;
     for (_, tx) in pending.lock().unwrap().drain() {
         let _ = tx.send(Err("Claude Code exited".into()));
     }

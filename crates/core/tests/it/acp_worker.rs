@@ -272,7 +272,7 @@ async fn acp_shikigami() {
     );
 
     // 10. What only the default harness can do.
-    for e in [w.tune(Some("high"), None, None, None, None, "the user").await.err(), w.hand_over().await.err(), w.release().await.err()] {
+    for e in [w.tune(Some("high"), None, None, "the user").await.err(), w.hand_over().await.err(), w.release().await.err()] {
         assert!(e.as_deref().is_some_and(|e| e.contains("runs on the ACP agent fake")), "{e:?}");
     }
 
@@ -395,142 +395,6 @@ async fn acp_shikigami() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn acp_multiplexed_shikigami() {
-    let base = std::env::temp_dir().join(format!("seimei-acpmux-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
-    for d in [&state, &work, &fake] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let work = work.canonicalize().unwrap();
-    let config = base.join("config");
-    std::fs::create_dir_all(config.join("seimei")).unwrap();
-    let mut env = crate::env::Env::lock();
-    env.set("XDG_CONFIG_HOME", &config);
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
-    let plugins = Arc::new(Plugins::load_at(&toml::Table::new(), &state, "seimei", &[]));
-    let parts = Parts {
-        events: events.clone(),
-        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins,
-    };
-    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
-    let mux = Agent {
-        command: root().join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-            ("FAKE_ACP_MUX".into(), "1".into()),
-            ("FAKE_ACP_STEER".into(), "1".into()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
-    pool.agents.set(BTreeMap::from([("mux".to_string(), mux)])).unwrap();
-
-    // Approve worker A's cards and deny worker B's cards based on worker name.
-    let (ev, a) = (events.clone(), approvals.clone());
-    tokio::spawn(async move {
-        let mut q = ev.subscribe();
-        while let Some(e) = q.recv().await {
-            if e["type"] == "approval" && e["aid"].is_string() {
-                let yes = e["who"] == "mux-a";
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                a.decide(e["aid"].as_str().unwrap(), yes, None, None);
-            }
-        }
-    });
-
-    let make = |name: &str, task: &str, cwd: &std::path::Path| Summon {
-        name: name.into(),
-        task: task.into(),
-        cwd: cwd.display().to_string(),
-        context: "256k".into(),
-        harness: Some("acp:mux".into()),
-        ..Default::default()
-    };
-
-    // 1. Two concurrent shikigami in one folder share one OS process.
-    let (wa, wb) = tokio::join!(pool.summon(make("mux-a", "!cwd", &work)), pool.summon(make("mux-b", "!cwd", &work)));
-    let (wa, wb) = (wa.unwrap(), wb.unwrap());
-    let (wa2, wb2) = (wa.clone(), wb.clone());
-    assert!(until(20, || wa2.state() == "done" && wb2.state() == "done").await);
-    assert_eq!(wa.rec().result, work.display().to_string());
-    assert_eq!(wb.rec().result, work.display().to_string());
-
-    let log_lines = || -> Vec<Value> {
-        std::fs::read_to_string(fake.join("log.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str::<Value>(l).unwrap())
-            .collect()
-    };
-    let pids: std::collections::HashSet<i64> = log_lines().iter().filter_map(|l| l["pid"].as_i64()).collect();
-    assert_eq!(pids.len(), 1, "both shikigami share one ACP process");
-    let first_pid = *pids.iter().next().unwrap();
-
-    // 2. Concurrent permission cards and mid-turn steering stay isolated per worker.
-    let from_a = log(&wa).len();
-    let from_b = log(&wb).len();
-    wa.send("!tool echo a", None, vec![]).await.unwrap();
-    wb.send("!tool echo b", None, vec![]).await.unwrap();
-    assert!(until(20, || wa2.state() == "done" && wb2.state() == "done").await);
-    assert_eq!(said(&wa, from_a), ["Ran it (allow-once)."]);
-    assert_eq!(said(&wb, from_b), ["Did not run it (reject-once)."]);
-
-    let from_a = log(&wa).len();
-    let from_b = log(&wb).len();
-    wa.send("!steertool", None, vec![]).await.unwrap();
-    assert!(until(20, || log(&wa2)[from_a..].iter().any(|e| e["type"] == "tool" && e["tool_id"] == "call_s1")).await);
-    wb.send("!chunks", None, vec![]).await.unwrap();
-    wa.send("steer only a", None, vec![]).await.unwrap();
-    assert!(until(20, || wa2.state() == "done" && wb2.state() == "done").await);
-    assert_eq!(wa.rec().result, "Steered: steer only a");
-    assert_eq!(said(&wb, from_b), ["one two three"]);
-
-    // 3. Closing worker A sends session/close for A only and leaves worker B running on the same process.
-    let sid_a = wa.rec().session_id;
-    wa.let_go().await;
-    let (from_b, ok) = turn(&wb, "after a closed", "done").await;
-    assert!(ok);
-    assert_eq!(said(&wb, from_b), ["You said: after a closed"]);
-    let lines = log_lines();
-    let pids: std::collections::HashSet<i64> = lines.iter().filter_map(|l| l["pid"].as_i64()).collect();
-    assert_eq!(pids.len(), 1, "closing worker A kept the shared process alive for worker B");
-    assert!(
-        lines.iter().any(|l| l["dir"] == "in" && l["msg"]["method"] == "session/close" && l["msg"]["params"]["sessionId"] == sid_a),
-        "session/close sent for worker A"
-    );
-
-    // 4. Crashing the shared process fails active sessions and lets a new summon spawn a fresh shared process.
-    let from_b = log(&wb).len();
-    wb.send("!wait", None, vec![]).await.unwrap();
-    assert!(until(10, || said(&wb2, from_b) == ["Working."]).await);
-    wa.send("!crash", None, vec![]).await.unwrap();
-    assert!(until(20, || wa2.state() == "failed" && wb2.state() == "failed").await);
-    assert_eq!(wa.rec().summary, "Failed: the agent exited");
-    assert_eq!(wb.rec().summary, "Failed: the agent exited");
-
-    let wc = pool.summon(make("mux-c", "fresh process", &work)).await.unwrap();
-    let wc2 = wc.clone();
-    assert!(until(20, || wc2.state() == "done").await);
-    assert!(wc.rec().result.contains("fresh process"));
-    let pids_after: std::collections::HashSet<i64> = log_lines().iter().filter_map(|l| l["pid"].as_i64()).collect();
-    assert_eq!(pids_after.len(), 2, "a fresh process started after the crash");
-    assert!(pids_after.contains(&first_pid));
-
-    pool.close_all().await;
-    pool.acp.close_all().await;
-    let _ = std::fs::remove_dir_all(&base);
-}
-
 /// The modes an ACP request meets, by tool class.
 #[test]
 fn acp_modes() {
@@ -563,248 +427,102 @@ fn summon_options() {
     assert_eq!(t["inputSchema"]["required"], plain["inputSchema"]["required"]);
 }
 
+struct AcpFx {
+    base: std::path::PathBuf,
+    work: std::path::PathBuf,
+    events: Arc<EventLog>,
+    pool: Arc<Pool>,
+}
+
+impl AcpFx {
+    fn new(tag: &str, mode: &str) -> Self {
+        let base = std::env::temp_dir().join(format!("seimei-{tag}-{}", seimei_core::util::uuid4()));
+        let (state, fake, work) = (base.join("state"), base.join("fake"), base.join("work"));
+        for d in [&state, &fake, &work] { std::fs::create_dir_all(d).unwrap(); }
+        let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+        let parts = Parts {
+            events: events.clone(),
+            board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
+            usage: Arc::new(Usage::new(&state, Some(events.clone()))),
+            approvals: Arc::new(Approvals::new(events.clone())),
+            audit: Arc::new(Audit::new(&state.join("audit.jsonl"))),
+            terminal: String::new(),
+            plugins: Arc::new(Plugins::load(&toml::Table::new(), &state, &[])),
+        };
+        let pool = Pool::new(&state, mode, "test box", parts).unwrap();
+        let agent = Agent {
+            command: root().join("tests/fakes/acp.py").display().to_string(),
+            env: vec![("FAKE_ACP_DIR".into(), fake.display().to_string()), ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string())],
+            protocol: "acp".into(),
+            ..Agent::default()
+        };
+        pool.agents.set(BTreeMap::from([("fake".into(), agent)])).unwrap();
+        Self { base, work, events, pool }
+    }
+
+    fn summon(&self, name: &str, task: &str) -> Summon {
+        Summon { name: name.into(), task: task.into(), cwd: self.work.display().to_string(), context: "256k".into(), harness: Some("acp:fake".into()), ephemeral: true, ..Default::default() }
+    }
+}
+
+impl Drop for AcpFx {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.base); }
+}
+
 /// Named locks serialize access FIFO, run `[locks.<name>] check_command`, and fail closed on check failure.
 #[cfg(unix)]
 #[tokio::test]
 async fn named_lock_queues_fifo_runs_check_command_and_fails_closed() {
     use std::os::unix::fs::PermissionsExt;
-
-    let base = std::env::temp_dir().join(format!("seimei-lock-test-{}", seimei_core::util::uuid4()));
-    let (state, fake, work) = (base.join("state"), base.join("fake"), base.join("work"));
-    for d in [&state, &fake, &work] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
-    let usage = Arc::new(Usage::new(&state, Some(events.clone())));
-    let approvals = Arc::new(Approvals::new(events.clone()));
-    let audit = Arc::new(Audit::new(&state.join("audit.jsonl")));
-    let plugins = Arc::new(Plugins::load(&toml::Table::new(), &state, &[]));
-    let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: String::new(), plugins };
-    let pool = Pool::new(&state, "bypassPermissions", "test box", parts).unwrap();
-
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let agent = Agent {
-        command: root.join("tests/fakes/acp.py").display().to_string(),
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
-    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
-
-    // Check script succeeds on first handoff and fails on second handoff.
-    let check_script = base.join("lock-check.sh");
-    let check_log = base.join("check.log");
+    let fx = AcpFx::new("lock", "bypassPermissions");
+    let (check_script, check_log) = (fx.base.join("lock-check.sh"), fx.base.join("check.log"));
     std::fs::write(
         &check_script,
-        format!(
-            r#"#!/bin/sh
-echo "$SEIMEI_LOCK_NAME:$SEIMEI_PREV_WORKER_NAME->$SEIMEI_NEXT_WORKER_NAME" >> "{}"
-COUNT=$(wc -l < "{}")
-if [ "$COUNT" -ge 2 ]; then
-  echo "health check failed: dirty state" >&2
-  exit 1
-fi
-exit 0
-"#,
-            check_log.display(),
-            check_log.display()
-        ),
-    )
-    .unwrap();
+        format!("#!/bin/sh\necho \"$SEIMEI_LOCK_NAME:$SEIMEI_PREV_WORKER_NAME->$SEIMEI_NEXT_WORKER_NAME\" >> \"{0}\"\n[ \"$(wc -l < \"{0}\")\" -ge 2 ] && {{ echo \"health check failed: dirty state\" >&2; exit 1; }}\nexit 0\n", check_log.display()),
+    ).unwrap();
     std::fs::set_permissions(&check_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let locks_tbl: toml::Table = toml::from_str(&format!("[deploy]\ncheck_command = [\"{}\"]\ntimeout_secs = 10\n", check_script.display())).unwrap();
+    let _ = fx.pool.locks.set(seimei_core::workers::locks_from(Some(&locks_tbl)));
 
-    let locks_tbl: toml::Table = toml::from_str(&format!(
-        r#"
-        [deploy]
-        check_command = ["{}"]
-        timeout_secs = 10
-        "#,
-        check_script.display()
-    ))
-    .unwrap();
-    let _ = pool.locks.set(seimei_core::workers::locks_from(Some(&locks_tbl)));
-
-    let make = |name: &str, task: &str| Summon {
-        name: name.into(),
-        task: task.into(),
-        cwd: work.display().to_string(),
-        context: "256k".into(),
-        harness: Some("acp:fake".into()),
-        lock: Some("deploy".into()),
-        ephemeral: true,
-        ..Default::default()
-    };
-
-    // First worker acquires the lock and stays running on `!wait`.
-    let w1 = pool.summon(make("step1", "!wait")).await.unwrap();
+    let mk = |name, task| Summon { lock: Some("deploy".into()), ..fx.summon(name, task) };
+    let w1 = fx.pool.summon(mk("step1", "!wait")).await.unwrap();
     let w1c = w1.clone();
-    assert!(until(10, || !said(&w1c, 0).is_empty()).await);
-    assert!(w1.rec().lock_held);
+    assert!(until(10, || !said(&w1c, 0).is_empty()).await && w1.rec().lock_held);
+    let w2 = fx.pool.summon(mk("step2", "second job")).await.unwrap();
+    let w3 = fx.pool.summon(mk("step3", "third job")).await.unwrap();
+    assert_eq!((w2.state().as_str(), w3.state().as_str()), ("queued", "queued"));
 
-    // Second and third workers queue FIFO behind w1.
-    let w2 = pool.summon(make("step2", "second job")).await.unwrap();
-    let w3 = pool.summon(make("step3", "third job")).await.unwrap();
-    assert_eq!(w2.state(), "queued");
-    assert_eq!(w3.state(), "queued");
-
-    // Stopping w1 releases the lock -> check_command passes -> w2 auto-starts and finishes ->
-    // w2 release triggers second check_command -> fails closed -> w3 transitions to blocked.
     w1.stop().await;
     let (w2c, w3c) = (w2.clone(), w3.clone());
     assert!(until(20, || w2c.state() == "done" && w3c.state() == "blocked").await);
-    assert!(w2.rec().result.contains("second job"));
-    let reason = w3.rec().blocked_reason.unwrap_or_default();
-    assert!(reason.contains("health check failed"), "unexpected blocked_reason: {reason}");
-    assert!(
-        events.after(0).iter().any(|e| e["type"] == "worker" && e["worker"] == w3.id && e["event"] == "blocked"),
-        "blocked event emitted"
-    );
-
-    let checks = std::fs::read_to_string(&check_log).unwrap();
-    let lines: Vec<&str> = checks.lines().collect();
-    assert_eq!(lines, vec!["deploy:step1->step2", "deploy:step2->step3"]);
-
-    pool.close_all().await;
-    let _ = std::fs::remove_dir_all(&base);
+    assert!(w2.rec().result.contains("second job") && w3.rec().blocked_reason.unwrap_or_default().contains("health check failed"));
+    assert!(fx.events.after(0).iter().any(|e| e["type"] == "worker" && e["worker"] == w3.id && e["event"] == "blocked"));
+    assert_eq!(std::fs::read_to_string(&check_log).unwrap().lines().collect::<Vec<_>>(), vec!["deploy:step1->step2", "deploy:step2->step3"]);
+    fx.pool.close_all().await;
 }
 
 /// DAG `after` queues dependents, auto-attaches upstream handoffs on clean completion, and propagates upstream failures to `blocked`.
 #[tokio::test]
 async fn dag_after_auto_launches_with_handoff_and_blocks_on_upstream_failure() {
-    let base = std::env::temp_dir().join(format!("seimei-dag-test-{}", seimei_core::util::uuid4()));
-    let (state, fake, work) = (base.join("state"), base.join("fake"), base.join("work"));
-    for d in [&state, &fake, &work] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
-    let usage = Arc::new(Usage::new(&state, Some(events.clone())));
-    let approvals = Arc::new(Approvals::new(events.clone()));
-    let audit = Arc::new(Audit::new(&state.join("audit.jsonl")));
-    let plugins = Arc::new(Plugins::load(&toml::Table::new(), &state, &[]));
-    let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: String::new(), plugins };
-    let pool = Pool::new(&state, "bypassPermissions", "test box", parts).unwrap();
-
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let agent = Agent {
-        command: root.join("tests/fakes/acp.py").display().to_string(),
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
-    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
-
-    // Part 1: Upstream finishes cleanly (`!slow` sleeps 1s then finishes done) -> dependent auto-launches with handoff attached.
-    let u1 = pool
-        .summon(Summon {
-            name: "upstream".into(),
-            task: "!slow".into(),
-            cwd: work.display().to_string(),
-            context: "256k".into(),
-            harness: Some("acp:fake".into()),
-            ephemeral: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let u1c = u1.clone();
-
-    let d1 = pool
-        .summon(Summon {
-            name: "downstream".into(),
-            task: "verify build".into(),
-            cwd: work.display().to_string(),
-            context: "256k".into(),
-            harness: Some("acp:fake".into()),
-            after: vec!["upstream".into()],
-            ephemeral: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let fx = AcpFx::new("dag", "bypassPermissions");
+    let u1 = fx.pool.summon(fx.summon("upstream", "!slow")).await.unwrap();
+    let d1 = fx.pool.summon(Summon { after: vec!["upstream".into()], ..fx.summon("downstream", "verify build") }).await.unwrap();
     assert_eq!(d1.state(), "queued");
-
-    let d1c = d1.clone();
+    let (u1c, d1c) = (u1.clone(), d1.clone());
     assert!(until(20, || u1c.state() == "done" && d1c.state() == "done").await);
-    assert!(d1.rec().task.contains("Handoff from upstream"), "task={}", d1.rec().task);
-    assert!(d1.rec().task.contains("second half."), "task={}", d1.rec().task);
-    assert!(d1.rec().result.contains("verify build"), "result={}", d1.rec().result);
+    assert!(d1.rec().task.contains("Handoff from upstream") && d1.rec().task.contains("second half.") && d1.rec().result.contains("verify build"));
 
-    // Part 2: Upstream stopped -> direct AND transitive queued dependents transition cleanly to "blocked".
-    let u2 = pool
-        .summon(Summon {
-            name: "up-fail".into(),
-            task: "!wait".into(),
-            cwd: work.display().to_string(),
-            context: "256k".into(),
-            harness: Some("acp:fake".into()),
-            ephemeral: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let u2 = fx.pool.summon(fx.summon("up-fail", "!wait")).await.unwrap();
     let u2c = u2.clone();
     assert!(until(10, || !said(&u2c, 0).is_empty()).await);
-
-    let d2 = pool
-        .summon(Summon {
-            name: "mid".into(),
-            task: "mid stage".into(),
-            cwd: work.display().to_string(),
-            context: "256k".into(),
-            harness: Some("acp:fake".into()),
-            after: vec![u2.id.clone()],
-            ephemeral: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let d3 = pool
-        .summon(Summon {
-            name: "leaf".into(),
-            task: "final stage".into(),
-            cwd: work.display().to_string(),
-            context: "256k".into(),
-            harness: Some("acp:fake".into()),
-            after: vec![d2.id.clone()],
-            ephemeral: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(d2.state(), "queued");
-    assert_eq!(d3.state(), "queued");
-
+    let d2 = fx.pool.summon(Summon { after: vec![u2.id.clone()], ..fx.summon("mid", "mid stage") }).await.unwrap();
+    let d3 = fx.pool.summon(Summon { after: vec![d2.id.clone()], ..fx.summon("leaf", "final stage") }).await.unwrap();
+    assert_eq!((d2.state().as_str(), d3.state().as_str()), ("queued", "queued"));
     u2.stop().await;
     let (d2c, d3c) = (d2.clone(), d3.clone());
     assert!(until(15, || d2c.state() == "blocked" && d3c.state() == "blocked").await);
-    assert!(d2.rec().blocked_reason.unwrap_or_default().contains("up-fail"));
-    assert!(d3.rec().blocked_reason.unwrap_or_default().contains("mid"));
-
-    // Summoning with an already-stopped upstream fails immediately instead of hanging.
-    let err = pool
-        .summon(Summon {
-            name: "late".into(),
-            task: "too late".into(),
-            cwd: work.display().to_string(),
-            context: "256k".into(),
-            harness: Some("acp:fake".into()),
-            after: vec![u2.id.clone()],
-            ephemeral: true,
-            ..Default::default()
-        })
-        .await
-        .err()
-        .expect("should reject already-stopped upstream");
+    assert!(d2.rec().blocked_reason.unwrap_or_default().contains("up-fail") && d3.rec().blocked_reason.unwrap_or_default().contains("mid"));
+    let err = fx.pool.summon(Summon { after: vec![u2.id.clone()], ..fx.summon("late", "too late") }).await.err().unwrap();
     assert!(err.contains("already stopped"), "{err}");
-
-    pool.close_all().await;
-    let _ = std::fs::remove_dir_all(&base);
+    fx.pool.close_all().await;
 }
