@@ -1,19 +1,15 @@
 pub mod fix;
 pub mod google;
 pub mod vocab;
-use crate::{
-    paths::{expand, home},
-    util::append_line,
-};
+use crate::paths::{expand, home};
+use crate::util::append_line;
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use vocab::{Dict, Tagged};
 const JUNK: [&str; 9] = ["", "thank you.", "thank you", "thanks.", "thanks for watching.", "you", "you.", "bye.", "."];
 const SENT_MAX: u64 = 10 << 20;
@@ -81,13 +77,11 @@ fn de_vocab<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
 impl Config {
     pub fn from_toml(t: Option<&toml::Value>) -> Config {
         let mut c: Config = t.cloned().and_then(|v| v.try_into().ok()).unwrap_or_default();
-        c.key_file = expand(&c.key_file.to_string_lossy()).into();
+        let exp = |p: &Path| -> PathBuf { expand(&p.to_string_lossy()).into() };
+        c.key_file = exp(&c.key_file);
         c.url = c.url.trim_end_matches('/').to_string();
-        c.google_key_file = c
-            .google_key_file
-            .filter(|p| !p.to_string_lossy().trim().is_empty())
-            .map(|p| expand(&p.to_string_lossy()).into());
-        c.roots = c.roots.iter().map(|p| expand(&p.to_string_lossy()).into()).collect();
+        c.google_key_file = c.google_key_file.filter(|p| !p.to_string_lossy().trim().is_empty()).map(|p| exp(&p));
+        c.roots = c.roots.iter().map(|p| exp(p)).collect();
         c
     }
 }
@@ -145,15 +139,15 @@ impl Asr {
     pub fn new(cfg: Config, state: &Path) -> Arc<Asr> {
         let dir = state.join("asr");
         let _ = std::fs::create_dir_all(&dir);
-        Arc::new(Asr { dict: Mutex::new(None), cfg, dir, repos: Mutex::default(), sent: Mutex::default() })
+        Arc::new(Asr { cfg, dir, dict: Mutex::new(None), repos: Mutex::default(), sent: Mutex::default() })
     }
     pub fn dir(&self) -> &Path {
         &self.dir
     }
     pub fn google_key(&self) -> Option<String> {
         let key = std::fs::read_to_string(self.cfg.google_key_file.as_ref()?).ok()?;
-        let trimmed = key.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
+        let key = key.trim();
+        (!key.is_empty()).then(|| key.to_string())
     }
     pub fn google_enabled(&self) -> bool {
         self.google_key().is_some()
@@ -174,8 +168,8 @@ impl Asr {
         api_key: String,
         terms: Vec<String>,
     ) -> google::LiveConfig {
+        let l = ctx.language.as_deref().unwrap_or(&self.cfg.language);
         let langs = if languages.is_empty() {
-            let l = ctx.language.as_deref().unwrap_or(&self.cfg.language);
             if l.is_empty() || l == "auto" { vec![] } else { vec![l.to_string()] }
         } else {
             languages.to_vec()
@@ -201,11 +195,7 @@ impl Asr {
     }
     fn dict(&self) -> Arc<Dict> {
         let mut g = self.dict.lock().unwrap();
-        if let Some((d, at)) = g.as_mut() {
-            *at = Instant::now();
-            return d.clone();
-        }
-        let d = Arc::new(Dict::load(&self.dir));
+        let d = g.as_ref().map(|(d, _)| d.clone()).unwrap_or_else(|| Arc::new(Dict::load(&self.dir)));
         *g = Some((d.clone(), Instant::now()));
         d
     }
@@ -213,9 +203,7 @@ impl Asr {
         let mut g = self.dict.lock().unwrap();
         if g.as_ref().is_some_and(|(_, at)| at.elapsed() >= DICT_IDLE) {
             *g = None;
-            let mut repos = self.repos.lock().unwrap();
-            repos.clear();
-            repos.shrink_to_fit();
+            *self.repos.lock().unwrap() = HashMap::new();
         }
     }
     pub fn list(&self, ctx: &Context) -> (Tagged, String) {
@@ -273,38 +261,7 @@ impl Asr {
         language: &str,
     ) -> Result<Value, String> {
         let key = std::fs::read_to_string(&self.cfg.key_file).map_err(|e| format!("key: {e}"))?;
-        let rule = bias_rule(model);
-        let mut body = json!({"model": model, "language": language, "input_audio": {"data": audio, "format": "wav"}});
-        if rule.json {
-            body["response_format"] = json!("json");
-        }
-        let mut provider = serde_json::Map::new();
-        if let Some((w, desc)) = words
-            && rule.kind != BiasKind::None
-        {
-            let cap: Vec<&str> = w.iter().map(String::as_str).take(rule.cap).collect();
-            match rule.kind {
-                BiasKind::Keyterms => body["keyterms"] = json!(cap),
-                BiasKind::AzurePhraseList => {
-                    provider.insert("options".into(), json!({"azure": {"phraseList": {"phrases": cap}}}));
-                }
-                BiasKind::MistralContextBias => {
-                    let bias = std::iter::once(desc).chain(cap).collect::<Vec<_>>().join(",");
-                    let opts: serde_json::Map<String, Value> = ["mistral", "mistral/zdr", "mistral/us", "mistral/eu"]
-                        .iter()
-                        .map(|t| (t.to_string(), json!({"context_bias": bias})))
-                        .collect();
-                    provider.insert("options".into(), Value::Object(opts));
-                }
-                BiasKind::None => {}
-            }
-        }
-        if self.cfg.zdr {
-            provider.insert("zdr".into(), json!(true));
-        }
-        if !provider.is_empty() {
-            body["provider"] = Value::Object(provider);
-        }
+        let body = request_body(&self.cfg, model, audio, words, language);
         let r = crate::util::http_client()
             .post(format!("{}/audio/transcriptions", self.cfg.url))
             .timeout(ASR_TIMEOUT)
@@ -401,25 +358,19 @@ impl Asr {
     }
     pub fn clean(&self, raw: &str, terms: &[String]) -> fix::Fixed {
         let fixed = fix::apply_fixes(raw, &fix::load_fixes(&self.dir.join("fixes")));
-        let auto = vocab::read_lines(&self.dir.join("words-auto.txt"));
-        let mut f = fix::fix(&self.dict(), &fixed, terms, &auto);
+        let mut f = fix::fix(&self.dict(), &fixed, terms, &vocab::read_lines(&self.dir.join("words-auto.txt")));
         f.text = fix::capital(&f.text, terms);
         f
     }
     fn miss(&self, text: &str, found: &[String]) {
-        let line = format!(
-            "{}\t{}\t{}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M"),
-            text.replace('\t', " "),
-            found.join(", ")
-        );
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M");
+        let line = format!("{at}\t{}\t{}", text.replace('\t', " "), found.join(", "));
         let _ = append_line(&self.dir.join("misses.log"), &line);
     }
     pub fn edited(&self, dictated: &str, sent: &str) {
-        let before: Vec<&str> = vocab::words(dictated);
         let after: std::collections::HashSet<String> = vocab::words(sent).iter().map(|w| w.to_lowercase()).collect();
-        let gone: Vec<&str> = before.into_iter().filter(|w| !after.contains(&w.to_lowercase())).collect();
-        if !gone.is_empty() && dictated.trim() != sent.trim() {
+        let gone = vocab::words(dictated).into_iter().any(|w| !after.contains(&w.to_lowercase()));
+        if gone && dictated.trim() != sent.trim() {
             let found = format!("edited: {} => {}", dictated.trim().replace('\t', " "), sent.trim().replace('\t', " "));
             self.miss(dictated, &[found]);
         }
@@ -458,11 +409,8 @@ impl Asr {
                     crate::util::trim_heap();
                 }
                 let auto = self.dir.join("words-auto.txt");
-                let age = std::fs::metadata(&auto)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .map_or(f64::MAX, |d| d.as_secs_f64() / 3600.0);
+                let hours = |t: std::time::SystemTime| t.elapsed().map_or(f64::MAX, |d| d.as_secs_f64() / 3600.0);
+                let age = std::fs::metadata(&auto).and_then(|m| m.modified()).map_or(f64::MAX, hours);
                 let hour: u32 = chrono::Local::now().format("%H").to_string().parse().unwrap_or(12);
                 if age > 30.0 || ((2..6).contains(&hour) && age > 20.0) {
                     let me = self.clone();
@@ -474,10 +422,7 @@ impl Asr {
         }
     }
     fn build_auto(&self) {
-        let dict = {
-            let g = self.dict.lock().unwrap();
-            g.as_ref().map(|(d, _)| d.clone())
-        };
+        let dict = self.dict.lock().unwrap().as_ref().map(|(d, _)| d.clone());
         let dict = dict.unwrap_or_else(|| Arc::new(Dict::load(&self.dir)));
         if !dict.ready() {
             return;
@@ -486,13 +431,11 @@ impl Asr {
         let (words, n) = vocab::build_auto(&dict, &home(), &self.cfg.roots);
         let p = self.dir.join("words-auto.txt");
         let part = p.with_extension("part");
-        let head = format!(
-            "# built by seimei from {n} messages and commands, {}. Don't edit: pin words in words.txt\n",
-            chrono::Local::now().format("%Y-%m-%d %H:%M")
-        );
-        if std::fs::write(&part, head + &words.iter().map(|w| format!("{w}\n")).collect::<String>()).is_ok() {
-            let _ = std::fs::rename(&part, &p);
-        }
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M");
+        let head =
+            format!("# built by seimei from {n} messages and commands, {at}. Don't edit: pin words in words.txt\n");
+        let body = head + &words.iter().map(|w| format!("{w}\n")).collect::<String>();
+        let _ = std::fs::write(&part, body).is_ok().then(|| std::fs::rename(&part, &p));
         eprintln!(
             "seimei: asr: auto list, {} words from {n} messages and commands in {:.1} s",
             words.len(),
@@ -500,24 +443,80 @@ impl Asr {
         );
     }
 }
+fn request_body(cfg: &Config, model: &str, audio: &str, words: Option<(&[String], &str)>, language: &str) -> Value {
+    let rule = bias_rule(model);
+    let mut body = json!({"model": model, "language": language, "input_audio": {"data": audio, "format": "wav"}});
+    if rule.json {
+        body["response_format"] = json!("json");
+    }
+    let mut provider = serde_json::Map::new();
+    if let Some((w, desc)) = words
+        && rule.kind != BiasKind::None
+    {
+        let cap: Vec<&str> = w.iter().map(String::as_str).take(rule.cap).collect();
+        match rule.kind {
+            BiasKind::Keyterms => body["keyterms"] = json!(cap),
+            BiasKind::AzurePhraseList => {
+                provider.insert("options".into(), json!({"azure": {"phraseList": {"phrases": cap}}}));
+            }
+            BiasKind::MistralContextBias => {
+                let bias = std::iter::once(desc).chain(cap).collect::<Vec<_>>().join(",");
+                let opts: serde_json::Map<String, Value> = ["mistral", "mistral/zdr", "mistral/us", "mistral/eu"]
+                    .iter()
+                    .map(|t| (t.to_string(), json!({"context_bias": bias})))
+                    .collect();
+                provider.insert("options".into(), Value::Object(opts));
+            }
+            BiasKind::None => {}
+        }
+    }
+    if cfg.zdr {
+        provider.insert("zdr".into(), json!(true));
+    }
+    if !provider.is_empty() {
+        body["provider"] = Value::Object(provider);
+    }
+    body
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn tmp(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("seimei-asr-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(p.join("asr")).unwrap();
+        p
+    }
     #[test]
-    fn list_ranks_sources_and_denies() {
-        let state = std::env::temp_dir().join(format!("seimei-asr-{}", std::process::id()));
-        let dir = state.join("asr");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut d = String::from("the\nshikigami\non\nholds\nask\nabout\n");
-        for i in 0..1100 {
-            d.push_str(&format!("filler{i}\n"));
+    fn config_parses() {
+        for (src, mode, vocab, url) in [
+            (
+                "mode = \"voice_note\"\nvocab_max = 5000\nurl = \"http://x/\"\ngoogle_key_file = \" \"\n",
+                "voice_note",
+                google::MAX_VOCAB,
+                "http://x",
+            ),
+            ("vocab_max = -5\n", "transcribe", 0, "https://openrouter.ai/api/v1"),
+        ] {
+            let tbl: toml::Table = src.parse().unwrap();
+            let c = Config::from_toml(Some(&toml::Value::Table(tbl)));
+            assert_eq!((c.mode.as_str(), c.vocab_max, c.url.as_str()), (mode, vocab, url));
+            assert!(c.google_key_file.is_none());
         }
-        std::fs::write(dir.join("en-20k.txt"), d.replace("shikigami\n", "")).unwrap();
-        std::fs::write(dir.join("words.txt"), "seimei\n# a comment\nMod+H\n").unwrap();
-        std::fs::write(dir.join("words-auto.txt"), "# header\nloom\nrebus\n").unwrap();
+    }
+    #[test]
+    fn vocab_and_list_rank() {
+        let d = tmp("list");
+        let mut en = String::from("the\non\nholds\nask\nabout\n");
+        for i in 0..1100 {
+            en.push_str(&format!("filler{i}\n"));
+        }
+        std::fs::write(d.join("asr/en-20k.txt"), en).unwrap();
+        std::fs::write(d.join("asr/words.txt"), "seimei\n# a comment\nMod+H\n").unwrap();
+        std::fs::write(d.join("asr/words-auto.txt"), "# header\nloom\nrebus\n").unwrap();
         let mut cfg = Config::from_toml(None);
         cfg.deny = vec!["acme*".into()];
-        let asr = Asr::new(cfg, &state);
+        let asr = Asr::new(cfg, &d);
         let ctx = Context {
             chat: vec!["ask acmecorp about kiro".into(), "the shikigami on rebus holds zqx2048".into()],
             agent: vec!["dev".into(), "seimei".into()],
@@ -533,98 +532,75 @@ mod tests {
         assert_eq!(list.iter().find(|(w, _)| w == "rebus").unwrap().1, "chat");
         assert_eq!(list.iter().find(|(w, _)| w == "loom").unwrap().1, "auto");
         assert!(!desc.contains(','));
-        let _ = std::fs::remove_dir_all(&state);
+        assert_eq!(vocab::words("use llama.cpp, Mod+H and zqx2048"), ["use", "llama.cpp", "Mod+H", "and", "zqx2048"]);
+        assert_eq!(vocab::words("snake_case x.y_z"), ["snake", "x.y"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
-    fn test_wav() -> Vec<u8> {
-        let samples = vec![400i16; 3200];
-        let data = (samples.len() * 2) as u32;
-        let mut w = Vec::with_capacity(44 + data as usize);
-        w.extend_from_slice(b"RIFF");
-        w.extend_from_slice(&(36 + data).to_le_bytes());
-        w.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-        w.extend_from_slice(&16_000u32.to_le_bytes());
-        w.extend_from_slice(&32_000u32.to_le_bytes());
-        w.extend_from_slice(b"\x02\0\x10\0data");
-        w.extend_from_slice(&data.to_le_bytes());
-        w.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
-        w
-    }
-    #[tokio::test]
-    async fn openrouter_model_biasing_rules() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let dir = std::env::temp_dir().join(format!("seimei-asr-or-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("asr")).unwrap();
-        let key_path = dir.join("or.key");
-        std::fs::write(&key_path, "sk-or-test\n").unwrap();
-        std::fs::write(dir.join("asr/words.txt"), "seimei\nshikigami\n").unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let seen2 = seen.clone();
-        tokio::spawn(async move {
-            for _ in 0..3 {
-                let Ok((mut s, _)) = listener.accept().await else { break };
-                let (mut buf, mut tmp, mut clen, mut head_end) = (Vec::new(), [0u8; 4096], None, None);
-                loop {
-                    let n = s.read(&mut tmp).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    if head_end.is_none()
-                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        head_end = Some(pos + 4);
-                        for line in String::from_utf8_lossy(&buf[..pos]).lines() {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.eq_ignore_ascii_case("content-length")
-                            {
-                                clen = v.trim().parse::<usize>().ok();
-                            }
-                        }
-                    }
-                    if let (Some(he), Some(cl)) = (head_end, clen)
-                        && buf.len() >= he + cl
-                    {
-                        seen2.lock().unwrap().push(serde_json::from_slice(&buf[he..he + cl]).unwrap_or_default());
-                        break;
-                    }
-                }
-                let reply = r#"{"text":"check seimei"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                    reply.len()
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
-            }
-        });
-        let wav = test_wav();
-        let ctx = Context { client: "test".into(), ..Default::default() };
-        for (model, expect_keyterms, expect_json_fmt) in [
-            ("google/gemini-3.5-transcribe", true, false),
-            ("microsoft/mai-transcribe-2.5", true, false),
-            ("google/chirp-3", false, true),
+    #[test]
+    fn bias_rules_build_bodies() {
+        let cfg = Config::from_toml(None);
+        let terms = vec!["seimei".to_string(), "niri".to_string()];
+        for (model, keyterms, azure, mistral, json_fmt) in [
+            ("google/gemini-3.5-transcribe", true, false, false, false),
+            ("microsoft/mai-transcribe-2.5", true, false, false, false),
+            ("microsoft/mai-transcribe-2", false, true, false, false),
+            ("mistralai/voxtral-mini-transcribe-3-0", false, false, true, false),
+            ("google/chirp-3", false, false, false, true),
         ] {
-            let mut cfg = Config::from_toml(None);
-            cfg.key_file = key_path.clone();
-            cfg.url = format!("http://127.0.0.1:{port}/api/v1");
-            cfg.model = model.into();
-            cfg.fallback = String::new();
-            let asr = Asr::new(cfg, &dir);
-            let res = asr.transcribe(&wav, &ctx).await.unwrap();
-            assert_eq!(res["text"], "check seimei");
-            let body = seen.lock().unwrap().last().unwrap().clone();
-            if expect_keyterms {
-                assert_eq!(body["keyterms"], json!(["seimei", "shikigami"]), "{model}: {body}");
-                assert!(body.get("provider").is_none(), "{model} should not set provider options: {body}");
-            } else {
-                assert!(body.get("keyterms").is_none() && body.get("provider").is_none(), "{model}: {body}");
-            }
-            if expect_json_fmt {
-                assert_eq!(body["response_format"], "json", "{model}: {body}");
+            let b = request_body(&cfg, model, "AAAA", Some((&terms, "about x")), "en");
+            assert_eq!(b.get("keyterms").is_some(), keyterms, "{model}: {b}");
+            assert_eq!(b["provider"]["options"]["azure"].is_object(), azure, "{model}: {b}");
+            assert_eq!(b["provider"]["options"]["mistral"].is_object(), mistral, "{model}: {b}");
+            assert_eq!(b["response_format"] == "json", json_fmt, "{model}: {b}");
+            if mistral {
+                assert_eq!(b["provider"]["options"]["mistral"]["context_bias"], "about x,seimei,niri");
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut z = cfg;
+        z.zdr = true;
+        assert_eq!(request_body(&z, "google/chirp-3", "AAAA", None, "en")["provider"]["zdr"], true);
+    }
+    #[test]
+    fn asr_fixes() {
+        let d = tmp("fix");
+        let mut w = String::from("bus\nme\nthe\non\nstill\nholds\ncheck\nbuild\nwhether\nis\nback\nand\nlow\nmany\n");
+        for i in 0..1100 {
+            w.push_str(&format!("filler{i}\n"));
+        }
+        std::fs::write(d.join("asr/en-20k.txt"), w).unwrap();
+        let dict = vocab::Dict::load(&d.join("asr"));
+        let terms = ["rebus", "shikigami", "zqx2048", "kiro", "xbuild", "seimei"].map(String::from).to_vec();
+        for (input, want) in [
+            (
+                "Check whether the shi ki ga me on Re bus still holds ZEQX2048.",
+                "Check whether the shikigami on rebus still holds zqx2048.",
+            ),
+            ("riBus is back", "rebus is back"),
+            ("etcetera, SWMO", "etcetera, SWMO"),
+            ("Kero and many", "Kiro and many"),
+            ("on Kero. Kero and the Kero", "on kiro. Kiro and the kiro"),
+            ("build the rebus", "build the rebus"),
+        ] {
+            assert_eq!(fix::fix(&dict, input, &terms, &[]).text, want, "{input}");
+        }
+        assert_eq!(
+            fix::fix(&dict, "Ask the shiki ga me to check", &terms, &["shiki".into()]).text,
+            "Ask the shikigami to check"
+        );
+        let mut with_shiki = terms.clone();
+        with_shiki.push("shiki".into());
+        assert_eq!(
+            fix::fix(&dict, "Ask the shiki ga me to check", &with_shiki, &[]).text,
+            "Ask the shikigami to check"
+        );
+        assert_eq!(fix::capital("kiro crashed again, so kiro", &terms), "Kiro crashed again, so kiro");
+        assert_eq!(fix::capital("the kiro", &terms), "the kiro");
+        let fixes = d.join("asr/fixes");
+        std::fs::write(&fixes, "# comment\nMod plus H -> Mod+H\nplus -> +\n").unwrap();
+        assert_eq!(
+            fix::apply_fixes("press mod plus h now, surplus", &fix::load_fixes(&fixes)),
+            "press Mod+H now, surplus"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

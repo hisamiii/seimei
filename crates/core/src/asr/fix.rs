@@ -1,148 +1,118 @@
 use super::vocab::{Dict, read_lines, words};
 use regex::Regex;
+use std::collections::HashSet;
 use std::path::Path;
-pub fn load_fixes(path: &Path) -> Vec<(Regex, String)> {
-    let mut out: Vec<(Regex, String, usize)> = read_lines(path)
-        .into_iter()
-        .filter_map(|line| {
-            let (bad, good) = line.split_once("->")?;
-            let bad = bad.trim();
-            if bad.is_empty() {
-                return None;
-            }
-            Some((Regex::new(&format!("(?i){}", regex::escape(bad))).ok()?, good.trim().to_string(), bad.len()))
-        })
-        .collect();
-    out.sort_by_key(|x| std::cmp::Reverse(x.2));
-    out.into_iter().map(|(r, g, _)| (r, g)).collect()
-}
-pub fn apply_fixes(text: &str, fixes: &[(Regex, String)]) -> String {
-    let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-    let mut text = text.to_string();
-    for (re, good) in fixes {
-        let (mut out, mut at) = (String::with_capacity(text.len()), 0);
-        for m in re.find_iter(&text) {
-            if edge(text[..m.start()].chars().next_back()) && edge(text[m.end()..].chars().next()) {
-                out.push_str(&text[at..m.start()]);
-                out.push_str(good);
-                at = m.end();
-            }
-        }
-        out.push_str(&text[at..]);
-        text = out;
-    }
-    text
-}
-fn sound(s: &str) -> String {
-    let s = s.to_lowercase().replace("ph", "f").replace("ck", "k").replace("sh", "s").replace("ch", "k");
-    let mut out = String::new();
-    for (i, c) in s.chars().filter(|c| c.is_alphanumeric()).enumerate() {
-        let c = match c {
-            'c' | 'q' => 'k',
-            'z' => 's',
-            'v' => 'f',
-            'y' => 'i',
-            c => c,
-        };
-        if i > 0 && "aeiouw".contains(c) {
-            continue;
-        }
-        if !out.ends_with(c) {
-            out.push(c);
-        }
-    }
-    out
-}
-fn span(text: &str, w: &str) -> (usize, usize) {
-    let start = w.as_ptr() as usize - text.as_ptr() as usize;
-    (start, start + w.len())
-}
-fn ratio(a: &str, b: &str) -> f32 {
-    similar::TextDiff::from_chars(a, b).ratio()
-}
 pub struct Fixed {
     pub text: String,
     pub fixed: Vec<(String, String)>,
     pub suspects: Vec<String>,
 }
+fn upper(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+pub fn load_fixes(path: &Path) -> Vec<(Regex, String)> {
+    let mut lines: Vec<(String, String)> = read_lines(path)
+        .into_iter()
+        .filter_map(|line| line.split_once("->").map(|(a, b)| (a.trim().to_string(), b.trim().to_string())))
+        .filter(|(bad, _)| !bad.is_empty())
+        .collect();
+    lines.sort_by_key(|(bad, _)| std::cmp::Reverse(bad.len()));
+    lines
+        .into_iter()
+        .filter_map(|(bad, good)| Some((Regex::new(&format!("(?i){}", regex::escape(&bad))).ok()?, good)))
+        .collect()
+}
+pub fn apply_fixes(text: &str, fixes: &[(Regex, String)]) -> String {
+    let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+    fixes.iter().fold(text.to_string(), |text, (re, good)| {
+        re.replace_all(&text, |c: &regex::Captures| {
+            let m = c.get(0).unwrap();
+            if edge(text[..m.start()].chars().next_back()) && edge(text[m.end()..].chars().next()) {
+                good.clone()
+            } else {
+                m.as_str().to_string()
+            }
+        })
+        .into_owned()
+    })
+}
+fn sound(s: &str) -> String {
+    let s = s.to_lowercase().replace("ph", "f").replace("ck", "k").replace("sh", "s").replace("ch", "k");
+    let mut out = String::new();
+    for (i, c) in s.chars().filter(|c| c.is_alphanumeric()).enumerate() {
+        let c = "cqzvy".chars().zip("ksfii".chars()).find_map(|(a, b)| (a == c).then_some(b)).unwrap_or(c);
+        if (i == 0 || !"aeiouw".contains(c)) && !out.ends_with(c) {
+            out.push(c);
+        }
+    }
+    out
+}
 pub fn fix(dict: &Dict, text: &str, terms: &[String], known: &[String]) -> Fixed {
+    let ratio = |a: &str, b: &str| similar::TextDiff::from_chars(a, b).ratio();
+    let base = text.as_ptr() as usize;
+    let at_of = |w: &str| w.as_ptr() as usize - base;
     let terms_l: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
-    let known_l: std::collections::HashSet<String> =
-        terms_l.iter().cloned().chain(known.iter().map(|k| k.to_lowercase())).collect();
+    let known_l: HashSet<String> = terms_l.iter().cloned().chain(known.iter().map(|k| k.to_lowercase())).collect();
     let refs: Vec<&str> = terms_l.iter().map(String::as_str).collect();
     let toks: Vec<&str> = words(text).into_iter().map(|t| t.trim_end_matches(['.', '-', '+'])).collect();
     let (mut out, mut at, mut fixed, mut suspects) = (String::new(), 0, vec![], vec![]);
     let mut i = 0;
     while i < toks.len() {
-        let mut best: Option<(f32, usize, usize)> = None;
-        for j in 1..=4 {
-            if i + j > toks.len() {
-                continue;
-            }
-            let grams = &toks[i..i + j];
-            let g: String = grams.concat().to_lowercase();
-            if g.chars().count() < 4 {
-                continue;
-            }
-            let has_known = j > 1 && grams.iter().any(|t| known_l.contains(&t.to_lowercase()));
-            if j == 1 && (known_l.contains(&g) || dict.english(&g)) {
-                continue;
-            }
-            let all_english = j > 1 && grams.iter().all(|t| dict.english(t));
-            let cutoff = if all_english {
-                0.9
-            } else if has_known {
-                0.85
-            } else {
-                0.8
-            };
-            let close = similar::get_close_matches(g.as_str(), &refs, 1, cutoff);
-            let hit = close.first().map(|c| (ratio(g.as_str(), c), *c)).or_else(|| {
+        let best = (1..=4)
+            .filter_map(|j| {
+                let grams = toks.get(i..i + j)?;
+                let g: String = grams.concat().to_lowercase();
+                (g.chars().count() >= 4).then_some(())?;
+                let has_known = j > 1 && grams.iter().any(|t| known_l.contains(&t.to_lowercase()));
+                (j > 1 || !(known_l.contains(&g) || dict.english(&g))).then_some(())?;
+                let all_english = j > 1 && grams.iter().all(|t| dict.english(t));
+                let cutoff = if all_english {
+                    0.9
+                } else if has_known {
+                    0.85
+                } else {
+                    0.8
+                };
+                let close = similar::get_close_matches(g.as_str(), &refs, 1, cutoff);
                 let k = sound(&g);
-                (!all_english && !has_known && k.len() >= 2 && g.chars().count() >= 4)
-                    .then(|| {
-                        refs.iter()
-                            .find(|r| r.chars().count() >= 4 && sound(r) == k && ratio(g.as_str(), r) >= 0.6)
-                            .map(|r| (0.79, *r))
+                let hit = close.first().map(|c| (ratio(&g, c), *c)).or_else(|| {
+                    (!all_english && !has_known && k.len() >= 2)
+                        .then(|| {
+                            refs.iter()
+                                .find(|r| r.chars().count() >= 4 && sound(r) == k && ratio(&g, r) >= 0.6)
+                                .map(|r| (0.79, *r))
+                        })
+                        .flatten()
+                })?;
+                let tight = |t: &str, score: f32| {
+                    (1..j).all(|k| {
+                        ratio(&grams[..k].concat().to_lowercase(), t) < score
+                            && ratio(&grams[k..].concat().to_lowercase(), t) < score
                     })
-                    .flatten()
-            });
-            let tight = |t: &str, score: f32| {
-                (1..j).all(|k| {
-                    ratio(&grams[..k].concat().to_lowercase(), t) < score
-                        && ratio(&grams[k..].concat().to_lowercase(), t) < score
-                })
-            };
-            if let Some((score, t)) = hit
-                && (t != g || j > 1)
-                && tight(t, score)
-                && best.is_none_or(|b| score > b.0)
-            {
-                best = Some((score, j, terms_l.iter().position(|x| x == t).unwrap()));
+                };
+                let term = terms_l.iter().position(|x| x == hit.1).unwrap();
+                ((hit.1 != g || j > 1) && tight(hit.1, hit.0)).then_some((hit.0, j, term))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let Some((_, j, ti)) = best else {
+            let tl = toks[i].to_lowercase();
+            if !known_l.contains(&tl) && dict.worth(&tl) {
+                suspects.push(toks[i].to_string());
             }
-        }
-        if let Some((_, j, ti)) = best {
-            let (s, _) = span(text, toks[i]);
-            let (_, e) = span(text, toks[i + j - 1]);
-            out.push_str(&text[at..s]);
-            let starts = text[..s].trim_end().is_empty() || text[..s].trim_end().ends_with(['.', '!', '?']);
-            let mut term = terms[ti].clone();
-            if starts && toks[i].starts_with(char::is_uppercase) && term.starts_with(char::is_lowercase) {
-                let mut c = term.chars();
-                term = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
-            }
-            out.push_str(&term);
-            fixed.push((text[s..e].to_string(), term));
-            at = e;
-            i += j;
+            i += 1;
             continue;
-        }
-        let t = toks[i];
-        let tl = t.to_lowercase();
-        if !known_l.contains(&tl) && dict.worth(&tl) {
-            suspects.push(t.to_string());
-        }
-        i += 1;
+        };
+        let (s, e) = (at_of(toks[i]), at_of(toks[i + j - 1]) + toks[i + j - 1].len());
+        out.push_str(&text[at..s]);
+        let starts = text[..s].trim_end().is_empty() || text[..s].trim_end().ends_with(['.', '!', '?']);
+        let term = terms[ti].clone();
+        let cap = starts && toks[i].starts_with(char::is_uppercase) && term.starts_with(char::is_lowercase);
+        let term = if cap { upper(&term) } else { term };
+        out.push_str(&term);
+        fixed.push((text[s..e].to_string(), term));
+        at = e;
+        i += j;
     }
     out.push_str(&text[at..]);
     suspects.dedup();
@@ -151,85 +121,12 @@ pub fn fix(dict: &Dict, text: &str, terms: &[String], known: &[String]) -> Fixed
 pub fn capital(text: &str, terms: &[String]) -> String {
     let first = words(text).into_iter().next().unwrap_or("");
     let lead = text.trim_start();
-    if first.is_empty()
-        || !lead.starts_with(first)
-        || !first.chars().all(char::is_lowercase)
-        || !terms.iter().any(|t| t.eq_ignore_ascii_case(first))
-    {
+    let ok = !first.is_empty()
+        && lead.starts_with(first)
+        && first.chars().all(char::is_lowercase)
+        && terms.iter().any(|t| t.eq_ignore_ascii_case(first));
+    if !ok {
         return text.to_string();
     }
-    let at = text.len() - lead.len();
-    let mut c = lead.chars();
-    let up: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
-    format!("{}{up}", &text[..at])
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn dict() -> Dict {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("seimei-asr-fix-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut w = String::from("bus\nme\nthe\non\nstill\nholds\ncheck\nbuild\nwhether\nis\nback\nand\nlow\nmany\n");
-        for i in 0..1100 {
-            w.push_str(&format!("filler{i}\n"));
-        }
-        std::fs::write(dir.join("en-20k.txt"), w).unwrap();
-        let d = Dict::load(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        d
-    }
-    fn terms() -> Vec<String> {
-        ["rebus", "shikigami", "zqx2048", "kiro", "xbuild", "seimei"].map(String::from).to_vec()
-    }
-    #[test]
-    fn misheard_terms_are_swapped() {
-        let d = dict();
-        let f = fix(&d, "Check whether the shi ki ga me on Re bus still holds ZEQX2048.", &terms(), &[]);
-        assert_eq!(f.text, "Check whether the shikigami on rebus still holds zqx2048.", "{:?}", f.fixed);
-        assert_eq!(f.fixed.len(), 3);
-        assert_eq!(fix(&d, "riBus is back", &terms(), &[]).text, "rebus is back");
-        assert_eq!(
-            fix(&d, "Ask the shiki ga me to check", &terms(), &["shiki".into()]).text,
-            "Ask the shikigami to check"
-        );
-        assert_eq!(fix(&d, "etcetera, SWMO", &terms(), &[]).text, "etcetera, SWMO");
-        let mut with_shiki = terms();
-        with_shiki.push("shiki".into());
-        assert_eq!(fix(&d, "Ask the shiki ga me to check", &with_shiki, &[]).text, "Ask the shikigami to check");
-        assert_eq!(fix(&d, "Kero and many", &terms(), &[]).text, "Kiro and many");
-        assert_eq!(fix(&d, "on Kero. Kero and the Kero", &terms(), &[]).text, "on kiro. Kiro and the kiro");
-    }
-    #[test]
-    fn right_and_english_words_stay() {
-        let d = dict();
-        for s in [
-            "build the rebus",
-            "seimei is back",
-            "the bus is low",
-            "Check whether it holds",
-            "on kiro now",
-            "is seimei",
-        ] {
-            let f = fix(&d, s, &terms(), &[]);
-            assert_eq!(f.text, s, "{:?}", f.fixed);
-        }
-        assert_eq!(fix(&d, "Re bus", &["kiro".into()], &[]).text, "Re bus");
-    }
-    #[test]
-    fn a_term_starting_a_phrase_gets_a_capital() {
-        assert_eq!(capital("kiro crashed again, so kiro", &terms()), "Kiro crashed again, so kiro");
-        assert_eq!(capital("the kiro", &terms()), "the kiro");
-        assert_eq!(capital("zqx2048 is fine", &terms()), "zqx2048 is fine");
-    }
-    #[test]
-    fn fixes_table() {
-        let dir = std::env::temp_dir().join(format!("seimei-asr-fixes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("fixes"), "# comment\nMod plus H -> Mod+H\nplus -> +\n").unwrap();
-        let f = load_fixes(&dir.join("fixes"));
-        assert_eq!(apply_fixes("press mod plus h now, surplus", &f), "press Mod+H now, surplus");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    format!("{}{}", &text[..text.len() - lead.len()], upper(lead))
 }

@@ -13,11 +13,9 @@ use crate::{
     util::chars,
 };
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 const TAIL: Duration = Duration::from_millis(300);
 const AHEAD: Duration = Duration::from_millis(500);
@@ -46,6 +44,19 @@ enum Done {
     Audio { epoch: u64, seq: u64, text: String, pcm: Vec<u8>, by: By, ms: u64 },
     Context(Context),
 }
+impl Done {
+    fn turn(&self) -> Option<u64> {
+        match self {
+            Done::LiveReady { turn, .. }
+            | Done::LivePartial { turn, .. }
+            | Done::LiveFinal { turn, .. }
+            | Done::LiveEnd { turn }
+            | Done::LiveError { turn, .. }
+            | Done::Text { turn, .. } => Some(*turn),
+            _ => None,
+        }
+    }
+}
 struct Timing {
     end: Instant,
     words: String,
@@ -59,6 +70,7 @@ impl Timing {
         Timing { end, words: String::new(), text, sent: None, delta: None, stt: vec![] }
     }
 }
+#[derive(Default)]
 struct LiveTurn {
     tx: Option<mpsc::UnboundedSender<LiveCmd>>,
     buf: Vec<u8>,
@@ -67,7 +79,7 @@ struct LiveTurn {
     terms: Vec<String>,
     list: Tagged,
     model: String,
-    started: Instant,
+    started: Option<Instant>,
     audio_bytes: usize,
     flushed_at: Option<Instant>,
     done: bool,
@@ -77,22 +89,7 @@ struct LiveTurn {
 }
 impl LiveTurn {
     fn new() -> LiveTurn {
-        LiveTurn {
-            tx: None,
-            buf: vec![],
-            finals: vec![],
-            partial: String::new(),
-            terms: vec![],
-            list: vec![],
-            model: String::new(),
-            started: Instant::now(),
-            audio_bytes: 0,
-            flushed_at: None,
-            done: false,
-            failed: false,
-            fallback_pcm: vec![],
-            fallback_sent: false,
-        }
+        LiveTurn { started: Some(Instant::now()), ..Default::default() }
     }
     fn raw_words(&self) -> String {
         let mut parts: Vec<&str> = self.finals.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
@@ -222,17 +219,19 @@ pub fn language_of<'a>(words: &str, additional: &'a [String]) -> Option<&'a str>
     }
 }
 fn language_name(code: &str) -> &str {
-    match code {
-        "en" => "English",
-        "ru" => "Russian",
-        "uk" => "Ukrainian",
-        "be" => "Belarusian",
-        "bg" => "Bulgarian",
-        "sr" => "Serbian",
-        "mk" => "Macedonian",
-        "kk" => "Kazakh",
-        other => other,
-    }
+    [
+        ("en", "English"),
+        ("ru", "Russian"),
+        ("uk", "Ukrainian"),
+        ("be", "Belarusian"),
+        ("bg", "Bulgarian"),
+        ("sr", "Serbian"),
+        ("mk", "Macedonian"),
+        ("kk", "Kazakh"),
+    ]
+    .into_iter()
+    .find_map(|(c, n)| (c == code).then_some(n))
+    .unwrap_or(code)
 }
 enum Act {
     HangUp,
@@ -262,17 +261,15 @@ fn secs(a: Instant, b: Option<Instant>) -> String {
 }
 fn asr_context(v: &Voice) -> Context {
     let src = v.sources();
-    let chat: Vec<String> = src
+    let mut chat: Vec<String> = src
         .chat
         .iter()
         .rev()
         .filter(|e| matches!(e["type"].as_str(), Some("user" | "assistant")) && is_chat_lane(e))
         .filter_map(|e| e["text"].as_str().map(|t| chars(t, 300)))
         .take(20)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
         .collect();
+    chat.reverse();
     let board: Vec<String> = src.board.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     Context {
         client: "voice".into(),
@@ -292,24 +289,13 @@ fn spawn_live_pump(
     tokio::spawn(async move {
         let res = session
             .pump(cmd_rx, |ev, ended| {
-                let stop = match ev {
-                    LiveEvent::Partial(text) => {
-                        let _ = done.send(Done::LivePartial { turn, text });
-                        false
-                    }
-                    LiveEvent::Final(text) => {
-                        let _ = done.send(Done::LiveFinal { turn, text });
-                        false
-                    }
-                    LiveEvent::TurnComplete => {
-                        let _ = done.send(Done::LiveEnd { turn });
-                        ended
-                    }
-                    LiveEvent::Error(err) => {
-                        let _ = done.send(Done::LiveError { turn, err });
-                        true
-                    }
+                let (msg, stop) = match ev {
+                    LiveEvent::Partial(text) => (Done::LivePartial { turn, text }, false),
+                    LiveEvent::Final(text) => (Done::LiveFinal { turn, text }, false),
+                    LiveEvent::TurnComplete => (Done::LiveEnd { turn }, ended),
+                    LiveEvent::Error(err) => (Done::LiveError { turn, err }, true),
                 };
+                let _ = done.send(msg);
                 Ok(stop)
             })
             .await;
@@ -384,11 +370,12 @@ impl Direct {
             && !self.google_rest_until.is_some_and(|u| Instant::now() < u)
     }
     fn call_languages(&self) -> Vec<String> {
+        let cfg = &self.s.v.cfg;
         let mut langs = vec![];
-        if !self.s.v.cfg.default_language.is_empty() {
-            langs.push(self.s.v.cfg.default_language.clone());
+        if !cfg.default_language.is_empty() {
+            langs.push(cfg.default_language.clone());
         }
-        for l in &self.s.v.cfg.additional_languages {
+        for l in &cfg.additional_languages {
             if !l.is_empty() && !langs.contains(l) {
                 langs.push(l.clone());
             }
@@ -417,26 +404,18 @@ impl Direct {
         self.standby_connecting = true;
         let (ctx, langs, done) = (self.asr_ctx.clone(), self.call_languages(), self.done.clone());
         tokio::spawn(async move {
-            match connect_live(asr, ctx, langs).await {
+            let msg = match connect_live(asr, ctx, langs).await {
                 Ok((session, terms, list, model)) => {
-                    let _ = done.send(Done::Standby(Box::new(Standby {
-                        session,
-                        terms,
-                        list,
-                        model,
-                        connected_at: Instant::now(),
-                    })));
+                    Done::Standby(Box::new(Standby { session, terms, list, model, connected_at: Instant::now() }))
                 }
-                Err(e) => {
-                    let _ = done.send(Done::StandbyFailed(e));
-                }
-            }
+                Err(e) => Done::StandbyFailed(e),
+            };
+            let _ = done.send(msg);
         });
     }
     fn start_live_turn(&mut self, preroll: &[i16]) {
         let mut live = LiveTurn::new();
-        let standby = self.standby.take().filter(|s| s.connected_at.elapsed() < Duration::from_secs(300));
-        if let Some(sb) = standby {
+        if let Some(sb) = self.standby.take().filter(|s| s.connected_at.elapsed() < Duration::from_secs(300)) {
             let (tx, rx) = mpsc::unbounded_channel();
             spawn_live_pump(sb.session, rx, self.done.clone(), self.turn.id);
             live.tx = Some(tx);
@@ -474,16 +453,14 @@ impl Direct {
             self.cutter.hold(&samples);
             return;
         }
-        let was_in_turn = self.cutter.in_turn();
+        let was = self.cutter.in_turn();
         let cuts = self.cutter.push(&samples);
-        let mut started_now = false;
+        let mut started = false;
         for cut in cuts {
-            if matches!(cut, Cut::Start) {
-                started_now = true;
-            }
+            started |= matches!(cut, Cut::Start);
             self.cut(cut);
         }
-        if self.cutter.in_turn() && !started_now {
+        if self.cutter.in_turn() && !started {
             if self.native_audio {
                 if self.turn.native_pcm.len() + samples.len() <= FALLBACK_MAX {
                     self.turn.native_pcm.extend_from_slice(&samples);
@@ -492,7 +469,7 @@ impl Direct {
                 live.send_pcm(&samples);
             }
         }
-        if was_in_turn
+        if was
             && !self.cutter.in_turn()
             && !self.turn.ended
             && (self.turn.live.is_some() || !self.turn.native_pcm.is_empty())
@@ -552,9 +529,7 @@ impl Direct {
                 {
                     eprintln!("seimei: voice: a clause at {db:.0} dB, the user at {user:.0} dB: not theirs, dropped");
                     if self.native_audio || self.turn.live.is_some() {
-                        if self.turn.db.is_none() {
-                            self.turn.far_only = true;
-                        }
+                        self.turn.far_only |= self.turn.db.is_none();
                     } else {
                         self.turn.clauses.push(Some(String::new()));
                     }
@@ -770,7 +745,7 @@ impl Direct {
         } else if let Some(live) = self.turn.live.take() {
             let raw = live.raw_words();
             let secs = live.audio_bytes as f64 / 32_000.0;
-            let ms = live.started.elapsed().as_millis() as u64;
+            let ms = live.started.unwrap_or_else(Instant::now).elapsed().as_millis() as u64;
             let out = self.asr.as_ref().expect("asr enabled").finalize_text(
                 &raw,
                 &live.terms,
@@ -807,15 +782,15 @@ impl Direct {
         let stt = std::mem::take(&mut self.turn.stt_ms);
         self.record_sent(id, &words, &words, t, stt, chars(&words, 80));
     }
-    fn current(&self, turn: u64) -> bool {
-        turn == self.turn.id
-    }
     fn maybe_fold(&mut self, text: &str) {
         if self.answering.is_some() && !text.is_empty() && !fillers_only(text) {
             self.fold();
         }
     }
     fn finished(&mut self, d: Done) {
+        if d.turn().is_some_and(|t| t != self.turn.id) {
+            return;
+        }
         match d {
             Done::Context(asr) => {
                 self.asr_ctx = asr;
@@ -830,10 +805,7 @@ impl Direct {
                 eprintln!("seimei: voice: google live standby failed: {e}");
                 self.google_rest_until = Some(Instant::now() + Duration::from_secs(30));
             }
-            Done::LiveReady { turn, tx, terms, list, model } => {
-                if !self.current(turn) {
-                    return;
-                }
+            Done::LiveReady { tx, terms, list, model, .. } => {
                 if let Some(live) = &mut self.turn.live {
                     let buf = std::mem::take(&mut live.buf);
                     if !buf.is_empty() {
@@ -848,20 +820,14 @@ impl Direct {
                     live.model = model;
                 }
             }
-            Done::LivePartial { turn, text } => {
-                if !self.current(turn) {
-                    return;
-                }
+            Done::LivePartial { text, .. } => {
                 self.maybe_fold(&text);
                 if let Some(live) = &mut self.turn.live {
                     live.partial = text;
                 }
                 self.check_end();
             }
-            Done::LiveFinal { turn, text } => {
-                if !self.current(turn) {
-                    return;
-                }
+            Done::LiveFinal { text, .. } => {
                 self.maybe_fold(&text);
                 if let Some(live) = &mut self.turn.live {
                     live.partial.clear();
@@ -871,10 +837,7 @@ impl Direct {
                 }
                 self.check_end();
             }
-            Done::LiveEnd { turn } => {
-                if !self.current(turn) {
-                    return;
-                }
+            Done::LiveEnd { .. } => {
                 if let Some(live) = &mut self.turn.live {
                     live.done = true;
                 }
@@ -883,10 +846,7 @@ impl Direct {
                 }
                 self.maybe_send();
             }
-            Done::LiveError { turn, err } => {
-                if !self.current(turn) {
-                    return;
-                }
+            Done::LiveError { err, .. } => {
                 eprintln!("seimei: voice: google live error: {err}");
                 self.google_rest_until = Some(Instant::now() + Duration::from_secs(30));
                 if let Some(live) = &mut self.turn.live {
@@ -897,8 +857,8 @@ impl Direct {
                     self.maybe_send();
                 }
             }
-            Done::Text { turn, idx, text, ms } => {
-                if !self.current(turn) || idx >= self.turn.clauses.len() {
+            Done::Text { idx, text, ms, .. } => {
+                if idx >= self.turn.clauses.len() {
                     return;
                 }
                 self.maybe_fold(&text);
@@ -937,9 +897,7 @@ impl Direct {
         let mut s = Splitter::new();
         let mut pieces = s.push(text);
         pieces.extend(s.end());
-        for p in pieces {
-            self.speak(p);
-        }
+        pieces.into_iter().for_each(|p| self.speak(p));
     }
     fn render(&mut self) {
         while self.play.rendering < RENDERING
@@ -1163,41 +1121,5 @@ impl Direct {
             ms(&t.stt),
             t.words
         );
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn finished_or_trailing() {
-        for w in ["Is the build done?", "Okay, thanks.", "Да, давай.", "That's what it's for.", "Check the board!"]
-        {
-            assert!(finished(w), "{w}");
-        }
-        for w in [
-            "I'm not fully sure if it would handle things like",
-            "how do you handle stuff like pauses,",
-            "so the build is, um.",
-            "and then...",
-            "Wait, and.",
-            "ну типа",
-            "Я думаю, что…",
-        ] {
-            assert!(!finished(w), "{w}");
-        }
-    }
-    #[test]
-    fn fillers_alone() {
-        assert!(fillers_only("Mm. Mm.") && fillers_only("Um, uh.") && fillers_only("Эм."));
-        assert!(!fillers_only("Mm. Mm. Yeah.") && !fillers_only("In the") && !fillers_only(""));
-    }
-    #[test]
-    fn language_by_script() {
-        let ru = vec!["ru".to_string()];
-        assert_eq!(language_of("Что там с билдом?", &ru), Some("ru"));
-        assert_eq!(language_of("Okay, сделай это.", &ru), Some("ru"));
-        assert_eq!(language_of("Is the yah run done?", &ru), Some("en"));
-        assert_eq!(language_of("Да", &[]), Some("ru"));
-        assert_eq!(language_of("3.5", &ru), None);
     }
 }

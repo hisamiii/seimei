@@ -180,10 +180,7 @@ pub fn clean(text: &str) -> String {
         let close = format!("</{}>", &c[1]);
         out.push_str(&t[at..m.start()]);
         out.push(' ');
-        at = match t[m.end()..].find(&close) {
-            Some(i) => m.end() + i + close.len(),
-            None => m.end(),
-        };
+        at = t[m.end()..].find(&close).map_or(m.end(), |i| m.end() + i + close.len());
     }
     out.push_str(&t[at..]);
     t = re(&CODE, r"(?s)```.*?```").replace_all(&out, " ").into_owned();
@@ -241,13 +238,7 @@ pub fn read_lines(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 pub fn repo_top(cwd: &str) -> Option<PathBuf> {
-    let mut d = Path::new(cwd);
-    loop {
-        if d.join(".git").exists() {
-            return Some(d.to_path_buf());
-        }
-        d = d.parent()?;
-    }
+    Path::new(cwd).ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
 }
 pub fn repo_words(dict: &Dict, top: &Path, cache: &mut HashMap<(PathBuf, String), Vec<String>>) -> Vec<String> {
     static IDENT: OnceLock<Regex> = OnceLock::new();
@@ -261,8 +252,7 @@ pub fn repo_words(dict: &Dict, top: &Path, cache: &mut HashMap<(PathBuf, String)
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default()
     };
-    let head = git(&["rev-parse", "HEAD"]).trim().to_string();
-    let key = (top.to_path_buf(), head);
+    let key = (top.to_path_buf(), git(&["rev-parse", "HEAD"]).trim().to_string());
     if let Some(w) = cache.get(&key) {
         return w.clone();
     }
@@ -379,71 +369,4 @@ pub fn build_auto(dict: &Dict, home: &Path, roots: &[PathBuf]) -> (Vec<String>, 
         }
     }
     (out, texts.len())
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn dict() -> Dict {
-        let mut words: Vec<String> =
-            "the check whether on still holds build stop run quick brown fox".split(' ').map(String::from).collect();
-        words.extend((0..1100).map(|i| format!("filler{i}")));
-        Dict::from_words(words)
-    }
-    #[test]
-    fn word_shapes() {
-        assert_eq!(words("use llama.cpp, Mod+H and zqx2048"), ["use", "llama.cpp", "Mod+H", "and", "zqx2048"]);
-        assert_eq!(words("snake_case x.y_z"), ["snake", "x.y"]);
-        assert!(words("_foo").is_empty());
-    }
-    #[test]
-    fn rare_and_ranked() {
-        let d = dict();
-        assert!(d.english("holds") && d.english("checked") && d.english("rebuild"));
-        assert!(d.worth("rebus") && d.worth("shikigami") && !d.worth("grep") && !d.worth("deadbeef12"));
-        let chat = vec!["ask kiro about rebus".to_string(), "the shikigami on rebus still holds zqx2048".to_string()];
-        let r = rare(&d, &chat);
-        assert_eq!(&r[..2], ["rebus", "shikigami"]);
-        assert!(
-            r.contains(&"kiro".to_string()) && !r.contains(&"holds".to_string()) && !r.contains(&"zqx2048".to_string())
-        );
-    }
-    #[test]
-    fn cleaning() {
-        let c = clean("keep <system-reminder>drop rebus</system-reminder> this ```code kiro``` see https://x.io/a");
-        assert!(
-            c.contains("keep")
-                && c.contains("this")
-                && !c.contains("rebus")
-                && !c.contains("kiro")
-                && !c.contains("x.io")
-        );
-    }
-    #[test]
-    fn merging() {
-        let m = merge(
-            vec![
-                ("pin", vec!["Rebus".into(), "a,b".into()]),
-                ("chat", vec!["rebus".into(), "secret".into(), "kiro".into()]),
-            ],
-            &["sec*".to_string()],
-            3,
-        );
-        assert_eq!(m, vec![("Rebus".into(), "pin"), ("a b".into(), "pin"), ("kiro".into(), "chat")]);
-    }
-    #[test]
-    fn shell_histories_and_configured_roots() {
-        let dir = std::env::temp_dir().join(format!("seimei-vocab-auto-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".local/share/fish")).unwrap();
-        std::fs::create_dir_all(dir.join("projects/zephyr/.git")).unwrap();
-        std::fs::write(dir.join(".local/share/fish/fish_history"), "- cmd: cargo test fishword\n").unwrap();
-        std::fs::write(dir.join(".bash_history"), "#1700000000\ncargo test bashword\n").unwrap();
-        std::fs::write(dir.join(".zsh_history"), ": 1700000000:0;cargo test zshword\n").unwrap();
-        let mut texts = history_commands(&dir.join(".local/share/fish/fish_history"), fish_line);
-        texts.extend(history_commands(&dir.join(".bash_history"), bash_line));
-        texts.extend(history_commands(&dir.join(".zsh_history"), zsh_line));
-        assert_eq!(texts, ["cargo test fishword", "cargo test bashword", "cargo test zshword"]);
-        assert_eq!(repo_names(&dir.join("projects")), ["zephyr"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

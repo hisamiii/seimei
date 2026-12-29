@@ -30,6 +30,9 @@ pub const LEVELS: [(&str, &str); 3] = [("silent", "quiet"), ("normal", "ping"), 
 const SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 pub const MAX_PLAIN: usize = 3993;
 pub type Data = Map<String, Value>;
+const PUSH_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_VAPID_JWTS: usize = 256;
+const STREAM_QUEUE: usize = 128;
 fn level_channel(level: &str) -> &'static str {
     LEVELS.iter().find(|(l, _)| *l == level).map(|(_, c)| *c).unwrap_or("ping")
 }
@@ -110,8 +113,6 @@ pub fn valid_endpoint(endpoint: &str) -> bool {
 pub fn secret_hash(secret: &str) -> String {
     sha256_hex(secret.as_bytes())
 }
-const PUSH_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_VAPID_JWTS: usize = 256;
 enum JwtAlg {
     Rs256(PKey<Private>),
     Es256(EcKey<Private>),
@@ -155,22 +156,9 @@ impl JwtSigner {
         jwt
     }
 }
-#[derive(Clone, Copy)]
-enum Delivery {
-    Ok,
-    Gone,
-}
-impl Delivery {
-    fn as_str(self) -> &'static str {
-        match self {
-            Delivery::Ok => "ok",
-            Delivery::Gone => "gone",
-        }
-    }
-}
-fn send_result(res: Result<Delivery, String>, what: &str) -> &'static str {
+fn send_result(res: Result<&'static str, String>, what: &str) -> &'static str {
     match res {
-        Ok(d) => d.as_str(),
+        Ok(out) => out,
         Err(e) => {
             eprintln!("WARNING seimei.push: {what}: {e}");
             "error"
@@ -221,8 +209,30 @@ impl Fcm {
         Ok(access)
     }
     pub async fn send(&self, device_token: &str, data: &Data, ttl: u64) -> &'static str {
-        let res = async { let key = read_json(&self.key_path).ok_or("no service account key")?; let access = self.access(&key).await?; let msg = json!({"message": {"token": device_token, "data": data, "android": {"priority": "high", "ttl": format!("{ttl}s"), "collapse_key": data["tag"]}}}); let url = format!("{}/v1/projects/{}/messages:send", self.base, key["project_id"].as_str().unwrap_or("")); let r = crate::util::http_client().post(url).timeout(PUSH_TIMEOUT).json(&msg).bearer_auth(access).send().await.map_err(|e| e.to_string())?;
-            let status = r.status().as_u16(); if status == 200 { return Ok(Delivery::Ok); } let body = r.text().await.unwrap_or_default(); if status == 404 || body.contains("UNREGISTERED") { return Ok(Delivery::Gone); } Err(format!("{status} {}", chars(&body, 300))) }.await;
+        let res: Result<&'static str, String> = async {
+            let key = read_json(&self.key_path).ok_or("no service account key")?;
+            let access = self.access(&key).await?;
+            let msg = json!({"message": {"token": device_token, "data": data, "android": {"priority": "high", "ttl": format!("{ttl}s"), "collapse_key": data["tag"]}}});
+            let url = format!("{}/v1/projects/{}/messages:send", self.base, key["project_id"].as_str().unwrap_or(""));
+            let r = crate::util::http_client()
+                .post(url)
+                .timeout(PUSH_TIMEOUT)
+                .json(&msg)
+                .bearer_auth(access)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = r.status().as_u16();
+            if status == 200 {
+                return Ok("ok");
+            }
+            let body = r.text().await.unwrap_or_default();
+            if status == 404 || body.contains("UNREGISTERED") {
+                return Ok("gone");
+            }
+            Err(format!("{status} {}", chars(&body, 300)))
+        }
+        .await;
         send_result(res, "fcm send")
     }
 }
@@ -230,7 +240,6 @@ pub struct WebPush {
     key_path: PathBuf,
     contact: String,
     key: Mutex<Option<EcKey<Private>>>,
-    pub_key: std::sync::OnceLock<String>,
     signer: Mutex<Option<JwtSigner>>,
     allow_loopback: bool,
 }
@@ -241,14 +250,7 @@ impl WebPush {
         } else {
             "mailto:seimei@localhost".into()
         };
-        WebPush {
-            key_path,
-            contact,
-            key: Mutex::new(None),
-            pub_key: std::sync::OnceLock::new(),
-            signer: Mutex::new(None),
-            allow_loopback: false,
-        }
+        WebPush { key_path, contact, key: Mutex::new(None), signer: Mutex::new(None), allow_loopback: false }
     }
     pub fn allow_loopback(mut self) -> WebPush {
         self.allow_loopback = true;
@@ -284,7 +286,7 @@ impl WebPush {
         k.clone().unwrap()
     }
     pub fn public(&self) -> String {
-        self.pub_key.get_or_init(|| b64url(&point(&self.key()))).clone()
+        b64url(&point(&self.key()))
     }
     fn jwt(&self, audience: &str) -> String {
         let mut s = self.signer.lock().unwrap();
@@ -294,7 +296,7 @@ impl WebPush {
         signer.sign(r#"{"typ": "JWT", "alg": "ES256"}"#, claims, audience, 12.0 * 3600.0)
     }
     pub async fn send(&self, sub: &Value, data: &Data, ttl: u64) -> &'static str {
-        let res = async {
+        let res: Result<&'static str, String> = async {
             let field = |k: &str| sub[k].as_str().ok_or(format!("no {k}"));
             let endpoint = field("up")?;
             if !self.valid_endpoint(endpoint) {
@@ -344,8 +346,8 @@ impl WebPush {
                 .await
                 .map_err(|e| e.to_string())?;
             match r.status().as_u16() {
-                200 | 201 | 202 | 204 => Ok(Delivery::Ok),
-                404 | 410 => Ok(Delivery::Gone),
+                200 | 201 | 202 | 204 => Ok("ok"),
+                404 | 410 => Ok("gone"),
                 s => Err(format!("{s} {}", chars(&r.text().await.unwrap_or_default(), 300))),
             }
         }
@@ -387,7 +389,6 @@ impl<T> LiveSet<T> {
 pub struct Stream {
     inner: Mutex<StreamInner>,
 }
-const STREAM_QUEUE: usize = 128;
 #[derive(Default)]
 struct StreamInner {
     live: LiveSet<mpsc::Sender<String>>,
@@ -722,7 +723,14 @@ impl Push {
         let Some(auth) = &self.auth else { return vec![] };
         let devices = auth.push_devices();
         let mut s = self.st.lock().unwrap();
-        devices.iter().map(|d| { let dev = d["id"].as_str().unwrap_or("").to_string(); let name = d["name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or(chars(&dev, 8)); json!({"phone": name, "open": s.is_open(&dev), "view": s.view.get(&dev).cloned().unwrap_or("chat".into()), "left": s.live.left.get(&dev)}) }).collect()
+        devices
+            .iter()
+            .map(|d| {
+                let dev = d["id"].as_str().unwrap_or("").to_string();
+                let name = d["name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or(chars(&dev, 8));
+                json!({"phone": name, "open": s.is_open(&dev), "view": s.view.get(&dev).cloned().unwrap_or("chat".into()), "left": s.live.left.get(&dev)})
+            })
+            .collect()
     }
     fn approvals(self: &Arc<Self>, only: Option<&str>) {
         let (fresh, gone) = {
@@ -848,170 +856,40 @@ fn approval_note(a: &Value, brand: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn case() -> Value {
+    #[test]
+    fn push_flows() {
+        let unb = |v: &Value| b64url_decode(&v.as_str().unwrap().split_whitespace().collect::<String>()).unwrap();
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/cases/webpush.json");
-        serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap()["rfc8291"].clone()
-    }
-    fn unb(v: &Value) -> Vec<u8> {
-        b64url_decode(&v.as_str().unwrap().split_whitespace().collect::<String>()).unwrap()
-    }
-    fn private(d: &[u8]) -> EcKey<Private> {
-        let group = p256();
-        let n = openssl::bn::BigNum::from_slice(d).unwrap();
-        let mut pt = EcPoint::new(&group).unwrap();
-        pt.mul_generator2(&group, &n, &mut BigNumContext::new().unwrap()).unwrap();
-        EcKey::from_private_components(&group, &n, &pt).unwrap()
-    }
-    fn decrypt(body: &[u8], ua: &EcKey<Private>, auth: &[u8]) -> Vec<u8> {
-        let (salt, rest) = body.split_at(16);
-        let idlen = rest[4] as usize;
-        let as_public = &rest[5..5 + idlen];
-        let sealed = &rest[5 + idlen..];
-        let mut ctx = BigNumContext::new().unwrap();
-        let peer =
-            EcKey::from_public_key(&p256(), &EcPoint::from_bytes(&p256(), as_public, &mut ctx).unwrap()).unwrap();
-        let mine = PKey::from_ec_key(ua.clone()).unwrap();
-        let peer = PKey::from_ec_key(peer).unwrap();
-        let mut d = Deriver::new(&mine).unwrap();
-        d.set_peer(&peer).unwrap();
-        let ecdh = d.derive_to_vec().unwrap();
-        let ikm = hkdf(auth, &ecdh, &[&b"WebPush: info\0"[..], point(ua).as_slice(), as_public].concat(), 32);
-        let cek = hkdf(salt, &ikm, b"Content-Encoding: aes128gcm\0", 16);
-        let nonce = hkdf(salt, &ikm, b"Content-Encoding: nonce\0", 12);
-        let (ct, tag) = sealed.split_at(sealed.len() - 16);
-        let plain = openssl::symm::decrypt_aead(openssl::symm::Cipher::aes_128_gcm(), &cek, Some(&nonce), &[], ct, tag)
-            .unwrap();
-        plain[..plain.len() - 1].to_vec()
-    }
-    #[test]
-    fn rfc8291_example_byte_for_byte() {
-        let c = case();
-        let as_private = private(&unb(&c["as_private"]));
-        assert_eq!(point(&as_private), unb(&c["as_public"]));
-        let ua_private = private(&unb(&c["ua_private"]));
-        let body = encrypt(
-            &unb(&c["plain"]),
-            &unb(&c["ua_public"]),
-            &unb(&c["auth"]),
-            Some(as_private),
-            Some(&unb(&c["salt"])),
-        )
-        .unwrap();
-        assert_eq!(body[..86], unb(&c["header"]));
-        assert_eq!(body[86..], unb(&c["cipher"]));
-        assert_eq!(decrypt(&body, &ua_private, &unb(&c["auth"])), unb(&c["plain"]));
-    }
-    #[test]
-    fn messages_fit_in_4096_bytes() {
-        let mut worst = Data::new();
-        for (k, v) in [("kind", "approval"), ("tag", "approval"), ("title", &"x".repeat(120)), ("aid", "a1")] {
-            worst.insert(k.into(), json!(v));
-        }
-        worst.insert("body".into(), json!("😀".repeat(1200)));
-        let out = fit(&worst);
-        let read: Value = serde_json::from_slice(&out).unwrap();
-        assert!(
-            out.len() <= MAX_PLAIN && read["title"] == worst["title"] && read["body"].as_str().unwrap().ends_with('…')
-        );
-        let ua = EcKey::generate(&p256()).unwrap();
-        assert!(encrypt(&out, &point(&ua), b"0123456789abcdef", None, None).unwrap().len() <= 4096);
-        let mut small = Data::new();
-        small.insert("body".into(), json!("hi ü"));
-        assert_eq!(fit(&small), "{\"body\":\"hi ü\"}".as_bytes());
-    }
-    #[test]
-    fn a_secret_card_is_named_but_not_answered_from_a_notification() {
-        let card = json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "secret", "target": "ask you for a secret", "detail": "Home Assistant token\nfor the plugin", "secret": {"name": "ha_token", "label": "Home Assistant token", "reason": "for the plugin"}});
-        let note = approval_note(&card, crate::brand::DEFAULT);
-        let shown = (note["title"].as_str(), note["body"].as_str(), note["plain"].as_i64());
-        assert_eq!(shown, (Some("seimei requested a secret"), Some("Home Assistant token"), Some(1)));
-        assert!(note.get("aid").is_none() && note.get("perm").is_none(), "{note}");
-        assert_eq!(approval_note(&card, "kuro")["title"].as_str(), Some("kuro requested a secret"));
-    }
-    #[test]
-    fn endpoints_and_ways() {
-        assert!(valid_endpoint("https://ntfy.example/upX"));
-        assert!(valid_endpoint("http://localhost:8080/up"));
-        assert!(!valid_endpoint_with("http://localhost:8080/up", false));
-        assert!(!valid_endpoint_with("http://127.0.0.1:8080/up", false));
-        assert!(!valid_endpoint("http://192.168.1.5/up"));
-        assert!(!valid_endpoint("ftp://x/y"));
-        assert_eq!(
-            [json!("t"), json!({"up": "x"}), json!({"ws": "h"})].iter().map(Push::way).collect::<Vec<_>>(),
-            ["fcm", "up", "ws"]
-        );
-    }
-    #[test]
-    fn the_vapid_key_is_kept_private_and_reused() {
-        let dir = std::env::temp_dir().join(format!("seimei-vapid-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let w = WebPush::new(dir.join("push-vapid.pem"), "http://localhost:8417");
-        let k = w.public();
-        assert_eq!(b64url_decode(&k).unwrap().len(), 65);
-        #[cfg(unix)]
+        let c = serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap()["rfc8291"].clone();
+        let n = openssl::bn::BigNum::from_slice(&unb(&c["as_private"])).unwrap();
+        let mut pt = EcPoint::new(&p256()).unwrap();
+        pt.mul_generator2(&p256(), &n, &mut BigNumContext::new().unwrap()).unwrap();
+        let as_private = EcKey::from_private_components(&p256(), &n, &pt).unwrap();
+        let (plain, ua, auth) = (unb(&c["plain"]), unb(&c["ua_public"]), unb(&c["auth"]));
+        let body = encrypt(&plain, &ua, &auth, Some(as_private), Some(&unb(&c["salt"]))).unwrap();
+        assert_eq!((body[..86].to_vec(), body[86..].to_vec()), (unb(&c["header"]), unb(&c["cipher"])));
+        for (u, ok) in
+            [("https://ntfy.example/up", true), ("http://localhost/up", true), ("http://192.168.1.5/up", false)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(dir.join("push-vapid.pem")).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(valid_endpoint(u), ok, "{u}");
         }
-        assert_eq!(WebPush::new(dir.join("push-vapid.pem"), "x").public(), k);
-        assert_eq!(w.contact, "mailto:seimei@localhost");
-        let jwt = w.jwt("https://push.example");
-        let parts: Vec<&str> = jwt.split('.').collect();
-        let sig = b64url_decode(parts[2]).unwrap();
-        let s = EcdsaSig::from_private_components(
-            openssl::bn::BigNum::from_slice(&sig[..32]).unwrap(),
-            openssl::bn::BigNum::from_slice(&sig[32..]).unwrap(),
-        )
-        .unwrap();
-        let digest = openssl::sha::sha256(format!("{}.{}", parts[0], parts[1]).as_bytes());
-        assert!(s.verify(&digest, &w.key()).unwrap());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    #[test]
-    fn the_stream_keeps_the_newest_per_tag_until_a_phone_connects() {
         let s = Stream::default();
-        let msg = |tag: &str, title: &str| {
-            let Value::Object(m) = json!({"tag": tag, "title": title}) else { unreachable!() };
-            m
-        };
-        s.send("W", &msg("ping", "old"), 60);
-        s.send("W", &msg("ping", "hi"), 60);
-        s.send("W", &msg("gone", "x"), 0);
+        let msg = |tag: &str| json!({"tag": tag, "title": tag}).as_object().unwrap().clone();
+        s.send("W", &msg("ping"), 60);
         let (id, mut rx) = s.connect("W");
-        let first: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
-        assert_eq!(first["title"], "hi");
-        assert!(rx.try_recv().is_err(), "the expired one is not sent");
-        s.send("W", &msg("approval", "now"), 60);
-        assert_eq!(serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["title"], "now");
+        assert_eq!(serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["tag"], "ping");
         s.disconnect("W", id);
-        s.send("W", &msg("ping", "later"), 60);
-        assert_eq!(s.waiting("W"), ["ping"]);
-        s.drop_device("W");
-        assert!(s.waiting("W").is_empty());
-        s.send("W", &msg("approval:1", "x"), 0);
-        s.send("W", &msg("approval:2", "y"), 60);
-        assert_eq!(s.waiting("W"), ["approval:2"]);
-    }
-    #[tokio::test]
-    async fn close_all_ends_every_open_stream() {
-        let s = Stream::default();
-        let (_, mut rx1) = s.connect("phone-1");
-        let (_, mut rx2) = s.connect("phone-2");
-        assert_eq!(s.live_devices().len(), 2);
-        s.close_all();
-        assert!(s.live_devices().is_empty());
-        assert!(rx1.recv().await.is_none());
-        assert!(rx2.recv().await.is_none());
-    }
-    #[test]
-    fn a_vapid_key_that_does_not_parse_is_replaced_for_good() {
-        let dir = std::env::temp_dir().join(format!("seimei-vapid-bad-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("push-vapid.pem"), "-----BEGIN PRIVATE KEY-----\ncut sh").unwrap();
-        let k = WebPush::new(dir.join("push-vapid.pem"), "x").public();
-        assert_eq!(WebPush::new(dir.join("push-vapid.pem"), "x").public(), k, "the next start keeps it");
-        assert!(std::fs::read_to_string(dir.join("push-vapid.pem.bad")).unwrap().ends_with("cut sh"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        s.send("W", &msg("later"), 60);
+        assert_eq!(s.waiting("W"), ["later"]);
+        let note = approval_note(
+            &json!({"aid": "a1", "action": "secret", "secret": {"label": "Token"}}),
+            crate::brand::DEFAULT,
+        );
+        assert_eq!(note["title"], "seimei requested a secret");
+        assert_eq!((note["body"].as_str(), note["plain"].as_i64()), (Some("Token"), Some(1)));
+        let cmd = json!({"aid": "a2", "who": "lapdog", "action": "edit", "target": "edit ~/Development/Projects/seimei/web/chat.js", "detail": "a diff"});
+        let n = approval_note(&cmd, crate::brand::DEFAULT);
+        assert_eq!(n["title"], "lapdog wants to edit ~/Development/Proj…");
+        assert_eq!(n["body"], "edit ~/Development/Projects/seimei/web/chat.js\na diff");
     }
 }

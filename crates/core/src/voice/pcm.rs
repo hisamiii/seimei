@@ -7,14 +7,13 @@ pub fn i16_to_pcm(samples: &[i16]) -> Vec<u8> {
 }
 pub fn wav(pcm: &[i16]) -> Vec<u8> {
     let data = (pcm.len() * 2) as u32;
-    let mut w = Vec::with_capacity(44 + data as usize);
-    w.extend_from_slice(b"RIFF");
-    w.extend_from_slice(&(36 + data).to_le_bytes());
-    w.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-    w.extend_from_slice(&RATE.to_le_bytes());
-    w.extend_from_slice(&(RATE * 2).to_le_bytes());
-    w.extend_from_slice(b"\x02\0\x10\0data");
-    w.extend_from_slice(&data.to_le_bytes());
+    let mut w = b"RIFF".to_vec();
+    w.extend((36 + data).to_le_bytes());
+    w.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    w.extend(RATE.to_le_bytes());
+    w.extend((RATE * 2).to_le_bytes());
+    w.extend(b"\x02\0\x10\0data");
+    w.extend(data.to_le_bytes());
     w.extend(i16_to_pcm(pcm));
     w
 }
@@ -30,24 +29,22 @@ pub fn parse_wav(wav: &[u8]) -> Result<WavPcm<'_>, String> {
     if wav.len() < 44 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
         return Err("invalid WAV header".into());
     }
-    let (mut pos, mut sample_rate, mut channels, mut bits) = (12usize, 16_000u32, 1u16, 16u16);
+    let (mut pos, mut rate, mut ch, mut bits) = (12usize, 16_000u32, 1u16, 16u16);
     while pos + 8 <= wav.len() {
         let id = &wav[pos..pos + 4];
-        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
+        let size = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let (start, end) = (pos + 8, (pos + 8).saturating_add(size).min(wav.len()));
         if id == b"fmt " && end >= start + 16 {
-            channels = u16::from_le_bytes([wav[start + 2], wav[start + 3]]);
-            sample_rate = u32::from_le_bytes([wav[start + 4], wav[start + 5], wav[start + 6], wav[start + 7]]);
-            bits = u16::from_le_bytes([wav[start + 14], wav[start + 15]]);
+            ch = u16::from_le_bytes(wav[start + 2..start + 4].try_into().unwrap());
+            rate = u32::from_le_bytes(wav[start + 4..start + 8].try_into().unwrap());
+            bits = u16::from_le_bytes(wav[start + 14..start + 16].try_into().unwrap());
         } else if id == b"data" {
-            if bits != 16
-                || channels == 0
-                || channels > MAX_WAV_CHANNELS
-                || !(MIN_WAV_RATE..=MAX_WAV_RATE).contains(&sample_rate)
-            {
-                return Err(format!("unsupported WAV format: {sample_rate} Hz, {channels} ch, {bits}-bit"));
+            let ok =
+                bits == 16 && (1..=MAX_WAV_CHANNELS).contains(&ch) && (MIN_WAV_RATE..=MAX_WAV_RATE).contains(&rate);
+            if !ok {
+                return Err(format!("unsupported WAV format: {rate} Hz, {ch} ch, {bits}-bit"));
             }
-            return Ok(WavPcm { sample_rate, channels, pcm: &wav[start..end] });
+            return Ok(WavPcm { sample_rate: rate, channels: ch, pcm: &wav[start..end] });
         }
         pos = start.saturating_add(size + (size & 1));
     }
