@@ -11,6 +11,7 @@ pub mod local;
 mod message;
 mod options;
 pub mod peer;
+pub mod plugin;
 mod proc;
 mod rpc;
 
