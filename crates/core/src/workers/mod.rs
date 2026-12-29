@@ -2,11 +2,13 @@
 //! Lock order: board -> sched_lock -> worktree_lock -> peer_lock -> pool/worker locks.
 
 pub mod claude; // lint: allow scoped-name
+mod cohort;
 mod thread;
 pub mod worktree;
 
 pub use crate::harness::acp::{Mode, acp_mode, shaped};
 pub use claude as harness; // lint: allow scoped-name
+pub use cohort::{ARRIVAL_COHORT, ARRIVAL_EACH, Cohort, normalize_arrival};
 pub use thread::{NewThread, Quote, THREAD_AUTO, THREAD_TOOLS, Thread, split_title, thread_name};
 pub use worktree::Worktree;
 
@@ -416,6 +418,11 @@ pub struct Summon {
     pub lock: Option<String>,
     pub after: Vec<String>,
     pub after_handoff: Option<bool>,
+    pub workspace_id: Option<String>,
+    pub cohort: Option<String>,
+    pub arrival: Option<String>,
+    pub cohort_timeout_secs: Option<f64>,
+    pub cohort_fail_fast: bool,
 }
 
 pub struct Parts {
@@ -540,6 +547,12 @@ pub struct Record {
     pub queued_worktree: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_base_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cohort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrival: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<Thread>,
     #[serde(flatten)]
@@ -705,7 +718,7 @@ impl Worker {
     }
 
     pub(super) fn set(&self, state: &str, f: impl FnOnce(&mut Record)) {
-        let (is_thread, auto_note) = self.edit(|r| {
+        let (is_thread, has_ws, auto_note) = self.edit(|r| {
             r.state = state.into();
             r.updated = now();
             if !ACTIVE.contains(&state) {
@@ -719,13 +732,16 @@ impl Worker {
             } else {
                 None
             };
-            (r.thread.is_some(), note)
+            (r.thread.is_some(), r.workspace_id.is_some(), note)
         });
         let pool = self.pool();
         if is_thread {
             pool.changed_threads();
         } else {
             pool.changed_workers();
+            if has_ws {
+                pool.changed_threads();
+            }
             pool.board.lock().unwrap().follow_with_note(&self.id, state, auto_note.as_deref());
         }
     }
@@ -1049,10 +1065,134 @@ impl Worker {
     }
 
     pub(crate) async fn call_async(self: &Arc<Self>, tool: &str, a: &Value) -> Value {
+        if self.is_thread() {
+            return self.call_workspace(tool, a).await;
+        }
         if tool == "message_peer" {
             return self.call_message_peer(a).await;
         }
         self.call(tool, a)
+    }
+
+    async fn call_workspace(self: &Arc<Self>, tool: &str, a: &Value) -> Value {
+        let pool = self.pool();
+        match tool {
+            "summon" => tools::call_summon_with(&pool, None, a, Some(&self.id)).await,
+            "workers" => {
+                let mut rows = vec![];
+                for cw in pool.workspace_workers(&self.id) {
+                    let r = cw.rec();
+                    let mut line = format!("{} ({}): {}", r.name, r.id, r.state);
+                    if let Some(c) = &r.cohort {
+                        line.push_str(&format!(", cohort {c}"));
+                    }
+                    if !r.summary.is_empty() {
+                        line.push_str(&format!(": {}", first_line(&r.summary, 160)));
+                    }
+                    rows.push(line);
+                }
+                if rows.is_empty() {
+                    tools::text("No child shikigami in this workspace yet.", false)
+                } else {
+                    tools::text(&rows.join("\n"), false)
+                }
+            }
+            "peek" => {
+                let key = as_text(&a["worker"]);
+                let Some(cw) = pool
+                    .workspace_workers(&self.id)
+                    .into_iter()
+                    .find(|w| w.id == key || w.name().eq_ignore_ascii_case(key.trim()))
+                else {
+                    return tools::text(&format!("No child shikigami named \"{key}\" in this workspace."), true);
+                };
+                if crate::util::flag(&a["flush"])
+                    && let Some(cid) = pool.cohort_holds_worker(&cw.id)
+                {
+                    pool.flush_cohort(&cid, "peek");
+                }
+                let r = cw.rec();
+                let head = format!("{} ({}) [{}]:", r.name, r.id, r.state);
+                let path = pool.state().join("workers").join(format!("{}.jsonl", r.id));
+                if crate::util::flag(&a["full"]) {
+                    let last = tools::peek_log_last_assistant(&path)
+                        .or_else(|| (!r.result.is_empty()).then(|| r.result.clone()));
+                    tools::text(&tools::whole(&head, last.as_deref(), &path.display().to_string()), false)
+                } else {
+                    let count = a["count"].as_u64().unwrap_or(30).clamp(1, 200) as usize;
+                    let lines = tools::peek_log_recent(&path, count);
+                    tools::text(&tools::capped(&head, &lines, &path.display().to_string()), false)
+                }
+            }
+            "message" => {
+                let key = as_text(&a["worker"]);
+                let body = as_text(&a["text"]);
+                if key.trim().is_empty() || body.trim().is_empty() {
+                    return tools::text("worker and text are required", true);
+                }
+                let Some(cw) = pool
+                    .workspace_workers(&self.id)
+                    .into_iter()
+                    .find(|w| w.id == key || w.name().eq_ignore_ascii_case(key.trim()))
+                else {
+                    return tools::text(&format!("No child shikigami named \"{key}\" in this workspace."), true);
+                };
+                match cw.send(&body, Some(&body), vec![]).await {
+                    Ok(()) => tools::text(&format!("Sent to {}.", cw.name()), false),
+                    Err(e) => tools::text(&e, true),
+                }
+            }
+            "stop" => {
+                if let Some(cid) = a["cohort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let Some(c) = pool.cohort(cid) else {
+                        return tools::text(&format!("No cohort named \"{cid}\"."), true);
+                    };
+                    if c.workspace_id.as_deref() != Some(self.id.as_str()) {
+                        return tools::text(&format!("Cohort \"{cid}\" does not belong to this workspace."), true);
+                    }
+                    for wid in &c.members {
+                        if let Some(cw) = pool.get(wid)
+                            && stoppable(&cw.state())
+                        {
+                            cw.stop().await;
+                        }
+                    }
+                    pool.flush_cohort(&c.id, "stop");
+                    return tools::text(&format!("Stopped cohort \"{}\".", c.id), false);
+                }
+                let key = as_text(&a["worker"]);
+                let Some(cw) = pool
+                    .workspace_workers(&self.id)
+                    .into_iter()
+                    .find(|w| w.id == key || w.name().eq_ignore_ascii_case(key.trim()))
+                else {
+                    return tools::text(&format!("No child shikigami named \"{key}\" in this workspace."), true);
+                };
+                cw.stop().await;
+                if let Some(cid) = pool.cohort_holds_worker(&cw.id) {
+                    pool.flush_cohort(&cid, "stop");
+                }
+                tools::text(&format!("Stopping {}.", cw.name()), false)
+            }
+            "archive" => {
+                let key = as_text(&a["worker"]);
+                let Some(cw) = pool
+                    .workspace_workers(&self.id)
+                    .into_iter()
+                    .find(|w| w.id == key || w.name().eq_ignore_ascii_case(key.trim()))
+                else {
+                    return tools::text(&format!("No child shikigami named \"{key}\" in this workspace."), true);
+                };
+                if !archive::ENDED.contains(&cw.state().as_str()) {
+                    return tools::text(&format!("{} has not ended ({}); stop it first.", cw.name(), cw.state()), true);
+                }
+                match pool.set_archived(&cw, true) {
+                    Ok(()) => tools::text(&format!("Archived {}.", cw.name()), false),
+                    Err(e) => tools::text(&e.to_string(), true),
+                }
+            }
+            _ => tools::text(&format!("Unknown workspace tool: {tool}"), true),
+        }
     }
 
     fn call(self: &Arc<Self>, tool: &str, a: &Value) -> Value {
@@ -1228,7 +1368,7 @@ impl RoleHooks for Side {
     fn check_acp(&self, tool: &str, input: &Value, own: &[String]) -> Mode {
         let (cwd, denied) = (PathBuf::from(self.w.with_rec(|r| r.cwd.clone())), self.pool.denied());
         if self.w.is_thread() {
-            acp::acp_thread_mode(tool, input, &cwd, &denied)
+            acp::acp_thread_mode(tool, input, &cwd, &denied, own)
         } else {
             acp::acp_worker_mode(&self.mode(), tool, input, &cwd, own, &denied)
         }
@@ -1312,7 +1452,11 @@ impl RoleHooks for Side {
     }
     fn on_mcp(&self, message: Value) -> BoxFuture<Option<Value>> {
         let w = self.w.clone();
-        let spec = tools::shikigami_spec(w.with_rec(|r| !r.can_message.is_empty()));
+        let spec = if w.is_thread() {
+            tools::workspace_spec(&self.pool)
+        } else {
+            tools::shikigami_spec(w.with_rec(|r| !r.can_message.is_empty()))
+        };
         Box::pin(async move {
             tools::serve(&spec, message, |name, args| async move { w.call_async(&name, &args).await }).await
         })
@@ -1480,8 +1624,8 @@ impl Session {
                 session: r.session_id.clone(),
                 fresh: !r.started,
                 account: r.account.clone(),
-                plugin_who: format!("shikigami {}", r.name),
-                worker_id: (!is_thread).then(|| self.w.id.clone()),
+                plugin_who: if is_thread { format!("workspace {}", r.name) } else { format!("shikigami {}", r.name) },
+                worker_id: Some(self.w.id.clone()),
                 granted_tools: (!is_thread).then(|| self.w.granted()),
                 handler,
             },
@@ -2192,6 +2336,7 @@ pub struct Pool {
     pub on_restart: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     workers: Mutex<Vec<Arc<Worker>>>,
     threads: Mutex<Vec<Arc<Worker>>>,
+    cohorts: Mutex<Vec<Cohort>>,
     archived_count: Mutex<usize>,
     archived_sessions: Mutex<HashMap<String, String>>,
     sched_lock: tokio::sync::Mutex<()>,
@@ -2277,6 +2422,7 @@ impl Pool {
                     arch_sess.insert(r.session_id.clone(), format!("shikigami {}", r.name));
                 }
             }
+            let cohorts = cohort::load_cohorts(&state.join("cohorts.json"));
             Pool {
                 me: me.clone(),
                 state: state.to_path_buf(),
@@ -2308,6 +2454,7 @@ impl Pool {
                 on_restart: OnceLock::new(),
                 workers: Mutex::new(ws),
                 threads: Mutex::new(ts),
+                cohorts: Mutex::new(cohorts),
                 archived_count: Mutex::new(arch.len()),
                 archived_sessions: Mutex::new(arch_sess),
                 sched_lock: tokio::sync::Mutex::new(()),
@@ -2324,7 +2471,7 @@ impl Pool {
         let _ = pool.plugins.own.set(Box::new(move |id, tool, args| {
             let (p, id, tool, args) = (p_own.clone(), id.to_string(), tool.to_string(), args.clone());
             Box::pin(async move {
-                Some(match p.upgrade().and_then(|pool| pool.get(&id)) {
+                Some(match p.upgrade().and_then(|pool| pool.get(&id).or_else(|| pool.thread(&id))) {
                     Some(w) => w.call_async(&tool, &args).await,
                     None => tools::text("unknown shikigami", true),
                 })
@@ -2332,8 +2479,11 @@ impl Pool {
         }));
         let p_spec = Arc::downgrade(&pool);
         let _ = pool.plugins.own_spec.set(Box::new(move |id| {
-            let has =
-                p_spec.upgrade().and_then(|p| p.get(id)).is_some_and(|w| w.with_rec(|r| !r.can_message.is_empty()));
+            let pool = p_spec.upgrade()?;
+            if pool.thread(id).is_some() {
+                return Some(tools::workspace_spec(&pool));
+            }
+            let has = pool.get(id).is_some_and(|w| w.with_rec(|r| !r.can_message.is_empty()));
             Some(tools::shikigami_spec(has))
         }));
         let p_share = Arc::downgrade(&pool);
@@ -2592,6 +2742,18 @@ impl Pool {
         if let Some(b) = &r.blocked_reason {
             v["blocked_reason"] = json!(b);
         }
+        if let Some(ws_id) = &r.workspace_id {
+            v["workspace_id"] = json!(ws_id);
+            if let Some(ws) = self.thread(ws_id) {
+                v["workspace_name"] = json!(ws.name());
+            }
+        }
+        if let Some(c) = &r.cohort {
+            v["cohort"] = json!(c);
+        }
+        if let Some(arr) = &r.arrival {
+            v["arrival"] = json!(arr);
+        }
         if let Some((tid, title)) = now_task {
             v["now"] = json!({"id": tid, "title": title});
         }
@@ -2832,6 +2994,7 @@ impl Pool {
         let mut prev_hidden: HashSet<String> = HashSet::new();
         loop {
             tokio::time::sleep(Duration::from_secs(300)).await;
+            self.sweep_cohort_timeouts();
             let mut hidden = HashSet::new();
             for w in self.all() {
                 let r = w.rec();
@@ -3078,9 +3241,22 @@ impl Pool {
         } else {
             None
         };
-        let _ = self
-            .events
-            .add(json!({"type": "worker", "event": event, "worker": r.id, "name": r.name, "text": chars(text, 4000)}));
+        let mut ev =
+            json!({"type": "worker", "event": event, "worker": r.id, "name": r.name, "text": chars(text, 4000)});
+        if let Some(c) = &r.cohort {
+            ev["cohort"] = json!(c);
+        }
+        if let Some(ws_id) = &r.workspace_id {
+            ev["workspace_id"] = json!(ws_id);
+            if let Some(ws) = self.thread(ws_id) {
+                ws.add(ev);
+                self.changed_threads();
+            }
+        } else {
+            let _ = self.events.add(ev);
+        }
+        let is_terminal = matches!(event, "done" | "failed" | "stopped" | "interrupted" | "blocked");
+        let cohort_held = is_terminal && self.cohort_holds_worker(&r.id).is_some();
         let bundled = matches!(event, "done" | "failed" | "stopped" | "interrupted")
             && self.watches.get().is_some_and(|ws| ws.bundles_worker(&r.id));
         let body = if let Some(rp) = &report_path {
@@ -3105,11 +3281,17 @@ impl Pool {
             "interrupted" => format!("shikigami {} ({}) was interrupted by a restart", r.name, r.id),
             other => format!("shikigami {} ({}) {other}: {}", r.name, r.id, body),
         };
-        if !bundled {
+        if cohort_held {
+            self.cohort_on_worker_event(&r.id, event, text);
+        } else if !bundled {
             let urgent = matches!(event, "done" | "failed" | "asking");
-            self.tell(&r.id, &line, urgent, Some(&format!("w:{}:{event}", r.id)));
+            if let Some(ws_id) = &r.workspace_id {
+                self.spawn_workspace_delivery(ws_id.clone(), line, urgent && !r.quiet);
+            } else {
+                self.tell(&r.id, &line, urgent, Some(&format!("w:{}:{event}", r.id)));
+            }
         }
-        if matches!(event, "done" | "failed" | "stopped" | "interrupted" | "blocked")
+        if is_terminal
             && let Some(me) = self.me.upgrade()
             && tokio::runtime::Handle::try_current().is_ok()
         {
@@ -3293,15 +3475,33 @@ impl Pool {
             r.lock_held = false;
             r.summary = format!("Blocked: {reason}");
         });
-        let _ = self
-            .events
-            .add(json!({"type": "worker", "event": "blocked", "worker": w.id, "name": w.name(), "text": reason}));
-        self.tell(
-            &w.id,
-            &format!("shikigami {} ({}) blocked: {reason}", w.name(), w.id),
-            true,
-            Some(&format!("w:{}:blocked", w.id)),
-        );
+        let r = w.rec();
+        let mut ev = json!({"type": "worker", "event": "blocked", "worker": w.id, "name": w.name(), "text": reason});
+        if let Some(c) = &r.cohort {
+            ev["cohort"] = json!(c);
+        }
+        if let Some(ws_id) = &r.workspace_id {
+            ev["workspace_id"] = json!(ws_id);
+            if let Some(ws) = self.thread(ws_id) {
+                ws.add(ev);
+                self.changed_threads();
+            }
+        } else {
+            let _ = self.events.add(ev);
+        }
+        if self.cohort_holds_worker(&w.id).is_some() {
+            self.cohort_on_worker_event(&w.id, "blocked", reason);
+        } else if let Some(ws_id) = &r.workspace_id {
+            let line = format!("shikigami {} ({}) blocked: {reason}", w.name(), w.id);
+            self.spawn_workspace_delivery(ws_id.clone(), line, !r.quiet);
+        } else {
+            self.tell(
+                &w.id,
+                &format!("shikigami {} ({}) blocked: {reason}", w.name(), w.id),
+                true,
+                Some(&format!("w:{}:blocked", w.id)),
+            );
+        }
     }
 
     async fn run_lock_check(&self, lname: &str, prev: &Record, next: &Record) -> Result<(), String> {
@@ -3434,13 +3634,25 @@ impl Pool {
                 rec.queued_worktree = None;
                 rec.queued_base_ref = None;
             });
-            let _ = self.events.add(json!({"type": "worker", "event": "summoned", "worker": r.id, "name": r.name, "cwd": w.with_rec(|x| x.cwd.clone()), "model": r.model}));
+            let mut ev = json!({"type": "worker", "event": "summoned", "worker": r.id, "name": r.name, "cwd": w.with_rec(|x| x.cwd.clone()), "model": r.model});
+            if let Some(c) = &r.cohort {
+                ev["cohort"] = json!(c);
+            }
+            if let Some(ws_id) = &r.workspace_id {
+                ev["workspace_id"] = json!(ws_id);
+                if let Some(ws) = self.thread(ws_id) {
+                    ws.add(ev);
+                    self.changed_threads();
+                }
+            } else {
+                let _ = self.events.add(ev);
+            }
             if let Err(e) = w.send(&launch, Some(&r.task), vec![]).await {
                 w.set("failed", |rec| {
                     rec.lock_held = false;
                     rec.summary = format!("Failed to start: {e}");
                 });
-                self.tell(&w.id, &format!("shikigami {} ({}) failed to start: {e}", r.name, r.id), true, None);
+                self.report(&w, "failed", &format!("Failed to start: {e}"));
                 self.propagate_blocked(vec![(w.id.clone(), "failed".into())]);
             }
         }
@@ -3450,12 +3662,86 @@ impl Pool {
         self.summon_inner(s, None, None).await
     }
 
+    pub async fn summon_batch(
+        &self,
+        items: Vec<Summon>,
+        cohort: Option<String>,
+        arrival: &str,
+        workspace_id: Option<String>,
+        timeout_secs: Option<f64>,
+        fail_fast: bool,
+    ) -> Result<(Option<String>, Vec<Arc<Worker>>), String> {
+        if items.is_empty() {
+            return Err("batch must contain at least one shikigami".into());
+        }
+        let resolved_ws = match workspace_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => Some(self.thread(k).ok_or_else(|| format!("no workspace named \"{k}\""))?.id.clone()),
+            None => None,
+        };
+        let cohort_id = match cohort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => Some(c.to_string()),
+            None if arrival == ARRIVAL_COHORT => Some(format!("cohort-{}", hex(&random_bytes(3)))),
+            None => None,
+        };
+        if let Some(cid) = &cohort_id {
+            self.cohort_begin_batch(cid.clone(), resolved_ws.clone(), arrival, timeout_secs, fail_fast);
+        }
+        let mut spawned = Vec::with_capacity(items.len());
+        let mut err = None;
+        for mut item in items {
+            if item.workspace_id.is_none() {
+                item.workspace_id = resolved_ws.clone();
+            }
+            if item.cohort.is_none() {
+                item.cohort = cohort_id.clone();
+            }
+            if item.arrival.is_none() && cohort_id.is_some() {
+                item.arrival = Some(arrival.into());
+            }
+            if item.cohort_timeout_secs.is_none() {
+                item.cohort_timeout_secs = timeout_secs;
+            }
+            item.cohort_fail_fast |= fail_fast;
+            match self.summon_inner(item, None, None).await {
+                Ok(w) => spawned.push(w),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(cid) = &cohort_id {
+            self.cohort_finish_batch(cid);
+        }
+        if let Some(e) = err {
+            if spawned.is_empty() {
+                return Err(e);
+            }
+            return Err(format!("batch stopped after spawning {} worker(s): {e}", spawned.len()));
+        }
+        Ok((cohort_id, spawned))
+    }
+
     async fn summon_inner(
         &self,
         mut s: Summon,
         existing_wt: Option<Worktree>,
         inherited: Option<InheritedComms>,
     ) -> Result<Arc<Worker>, String> {
+        let workspace_id = match s.workspace_id.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+            Some(k) => Some(self.thread(k).ok_or_else(|| format!("no workspace named \"{k}\""))?.id.clone()),
+            None => None,
+        };
+        let cohort_name = s.cohort.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(String::from);
+        if let Some(c) = &cohort_name
+            && (c.chars().count() > 64 || c.chars().any(char::is_control))
+        {
+            return Err("cohort must be 64 characters or fewer without control characters".into());
+        }
+        let arrival_mode = match s.arrival.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+            Some(a) => Some(normalize_arrival(Some(a), false)?.to_string()),
+            None => None,
+        };
         if let Some(m) = s.mode.as_deref().filter(|m| !m.is_empty())
             && !permissions::within(m, &self.mode)
         {
@@ -3624,6 +3910,9 @@ impl Pool {
             queued_task: should_queue.then(|| s.task.clone()),
             queued_worktree: queued_wt,
             queued_base_ref: queued_base,
+            workspace_id: workspace_id.clone(),
+            cohort: cohort_name.clone(),
+            arrival: arrival_mode.clone(),
             ..Record::default()
         };
         let log_path = self.state.join("workers").join(format!("{id}.jsonl"));
@@ -3631,6 +3920,10 @@ impl Pool {
         let w = Worker::new(rec, log, self.me.clone());
         self.workers.lock().unwrap().push(w.clone());
         self.link_peers(&w, &peer_ws);
+        if let Some(cid) = &cohort_name {
+            let eff_arr = arrival_mode.as_deref().unwrap_or(ARRIVAL_EACH);
+            self.cohort_add_member(cid, &id, workspace_id.clone(), eff_arr, s.cohort_timeout_secs, s.cohort_fail_fast);
+        }
         if !s.ephemeral {
             let board_res = if let Some(tid) = s.link.as_deref() {
                 self.board.lock().unwrap().give(&id, &name, tid).map(|_| ()).map_err(|e| e.to_string())
@@ -3662,12 +3955,35 @@ impl Pool {
         drop(_sched);
         if should_queue {
             self.changed_workers();
-            let _ = self.events.add(json!({"type": "worker", "event": "queued", "worker": id, "name": name, "cwd": cwd, "model": model, "lock": lock, "after": after_ids}));
+            let mut ev = json!({"type": "worker", "event": "queued", "worker": id, "name": name, "cwd": cwd, "model": model, "lock": lock, "after": after_ids});
+            if let Some(c) = &cohort_name {
+                ev["cohort"] = json!(c);
+            }
+            if let Some(ws_id) = &workspace_id {
+                ev["workspace_id"] = json!(ws_id);
+                if let Some(ws) = self.thread(ws_id) {
+                    ws.add(ev);
+                    self.changed_threads();
+                }
+            } else {
+                let _ = self.events.add(ev);
+            }
             return Ok(w);
         }
-        let _ = self.events.add(
-            json!({"type": "worker", "event": "summoned", "worker": id, "name": name, "cwd": cwd, "model": model}),
-        );
+        let mut ev =
+            json!({"type": "worker", "event": "summoned", "worker": id, "name": name, "cwd": cwd, "model": model});
+        if let Some(c) = &cohort_name {
+            ev["cohort"] = json!(c);
+        }
+        if let Some(ws_id) = &workspace_id {
+            ev["workspace_id"] = json!(ws_id);
+            if let Some(ws) = self.thread(ws_id) {
+                ws.add(ev);
+                self.changed_threads();
+            }
+        } else {
+            let _ = self.events.add(ev);
+        }
         if let Err(e) = w.send(&launch_prompt, Some(&s.task), vec![]).await {
             self.unlink_peers(&id, &peer_ws);
             w.set("failed", |r| {
@@ -3784,6 +4100,7 @@ impl Pool {
             timeout_mins: rec.timeout_mins,
             handoff_from: Some(prev.id.clone()),
             role: rec.role.clone(),
+            workspace_id: rec.workspace_id.clone(),
             ..Summon::default()
         };
         let fresh = self.summon_inner(s, active_wt.clone(), Some(inh)).await?;

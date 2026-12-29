@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -106,6 +108,7 @@ fn make_app(state: &Path, disp_toml: &str, agents: BTreeMap<String, Agent>) -> A
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatcher_cli_orchestration_threads_worktrees_and_secrets() {
+    let _env_guard = ENV_LOCK.lock().await;
     let base = std::env::temp_dir().join(format!("seimei-e2e-cli-{}", seimei_core::util::uuid4()));
     let (state, work, ccfg) = (base.join("state"), base.join("work"), base.join("claude-cfg"));
     for d in [&state, &work, &ccfg] {
@@ -356,4 +359,180 @@ async fn stdio_plugin_cli_and_uploads_smoke() {
     assert_eq!((st2, &dl[..]), (200, b"hello upload".as_slice()));
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspaces_scoping_batched_summon_and_cohort_arrival() {
+    let _env_guard = ENV_LOCK.lock().await;
+    let base = std::env::temp_dir().join(format!("seimei-e2e-ws-cohort-{}", seimei_core::util::uuid4()));
+    let (state, work, ccfg) = (base.join("state"), base.join("work"), base.join("claude-cfg"));
+    for d in [&state, &work, &ccfg] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let fake = root().join("tests/fakes/claude.py");
+    unsafe {
+        std::env::set_var("SEIMEI_CLAUDE", &fake);
+        std::env::set_var("SEIMEI_BATCH", "0.05");
+        std::env::set_var("CLAUDE_CONFIG_DIR", &ccfg);
+    }
+    let app = make_app(&state, "", BTreeMap::new());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let r = router(app.clone());
+    let srv = tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    let dt = tokio::spawn(app.dispatcher.clone().run());
+    assert!(until(20, || app.dispatcher.state()["connected"] == true).await);
+
+    // 1. Fork main chat into a workspace and verify snapshot + 0..N shikigami scoping.
+    let _ = turn(&app, "main chat context seed").await;
+    let (fork_out, err) = call_tool(&app, "threads", json!({"action": "fork", "title": "Research WS"})).await;
+    assert!(!err && fork_out.contains("Forked workspace \"Research WS\""), "{fork_out}");
+    let ws = app.pool.thread("Research WS").unwrap();
+    assert_eq!(app.pool.workspace_workers(&ws.id).len(), 0);
+
+    // Summon a batched cohort of 2 workers scoped to the workspace (arrival: cohort).
+    let main_before_ws = app.events.last_id();
+    let (ws_batch_out, err) = call_tool(
+        &app,
+        "summon",
+        json!({
+            "workspace": ws.id,
+            "cohort": "ws-alpha",
+            "wait_all": true,
+            "cwd": work,
+            "model": "sonnet",
+            "effort": "low",
+            "context": "256k",
+            "batch": [
+                {"name": "ws-a", "task": "!fast check alpha"},
+                {"name": "ws-b", "task": "!fast check beta"}
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        !err && ws_batch_out.contains("Summoned batch of 2 shikigami") && ws_batch_out.contains("ws-alpha"),
+        "{ws_batch_out}"
+    );
+    assert_eq!(app.pool.workspace_workers(&ws.id).len(), 2);
+    let row = app.pool.thread_row(&ws);
+    assert_eq!(row["worker_count"].as_u64(), Some(2));
+
+    // Wait for both workspace children to finish and cohort to settle into the workspace (NOT main chat).
+    assert!(
+        until(20, || {
+            ws.log
+                .after(0)
+                .iter()
+                .any(|e| e["type"] == "worker" && e["event"] == "cohort_settled" && e["cohort"] == "ws-alpha")
+        })
+        .await,
+        "ws log: {:?}",
+        ws.log.after(0)
+    );
+    let settled_ws =
+        ws.log.after(0).into_iter().find(|e| e["type"] == "worker" && e["event"] == "cohort_settled").unwrap();
+    assert_eq!(settled_ws["done"].as_u64(), Some(2));
+    assert_eq!(settled_ws["total"].as_u64(), Some(2));
+    // Main chat was not cluttered with workspace-scoped worker events.
+    assert!(
+        !after(&app, main_before_ws).iter().any(|e| e["type"] == "worker" && e["workspace_id"] == json!(ws.id)),
+        "workspace worker leaked into main chat: {:?}",
+        after(&app, main_before_ws)
+    );
+
+    // Archive workspace via `archive` MCP tool -> crisp 1-block archive summary lands in main chat.
+    let main_before_arch = app.events.last_id();
+    let (arch_out, err) = call_tool(&app, "archive", json!({"workspace": ws.id})).await;
+    assert!(!err && arch_out.contains("posted summary to main chat"), "{arch_out}");
+    assert!(
+        after(&app, main_before_arch).iter().any(|e| e["kind"] == "workspace_archive"
+            && e["workspace_id"] == json!(ws.id)
+            && e["text"].as_str().unwrap_or("").contains("ws-a")),
+        "missing archive summary in main chat: {:?}",
+        after(&app, main_before_arch)
+    );
+
+    // 2. Main-chat batched summon with mixed success/failure cohort coalescing.
+    let main_before_mix = app.events.last_id();
+    let (mix_out, err) = call_tool(
+        &app,
+        "summon",
+        json!({
+            "cohort": "mix-run",
+            "arrival": "cohort",
+            "cwd": work,
+            "model": "sonnet",
+            "effort": "low",
+            "context": "256k",
+            "batch": [
+                {"name": "mix-ok", "task": "!fast ok"},
+                {"name": "mix-bad", "task": "!error"}
+            ]
+        }),
+    )
+    .await;
+    assert!(!err && mix_out.contains("mix-ok") && mix_out.contains("mix-bad"), "{mix_out}");
+    assert!(
+        until(20, || {
+            after(&app, main_before_mix)
+                .iter()
+                .any(|e| e["type"] == "worker" && e["event"] == "cohort_settled" && e["cohort"] == "mix-run")
+        })
+        .await,
+        "main events: {:?}",
+        after(&app, main_before_mix)
+    );
+    let mix_ev = after(&app, main_before_mix)
+        .into_iter()
+        .find(|e| e["type"] == "worker" && e["event"] == "cohort_settled" && e["cohort"] == "mix-run")
+        .unwrap();
+    assert_eq!(
+        (mix_ev["done"].as_u64(), mix_ev["failed"].as_u64(), mix_ev["total"].as_u64()),
+        (Some(1), Some(1), Some(2))
+    );
+
+    // 3. Early flush on explicit peek(flush=true) while a sibling is still running.
+    let main_before_early = app.events.last_id();
+    let (early_out, err) = call_tool(
+        &app,
+        "summon",
+        json!({
+            "cohort": "early-flush",
+            "wait_all": true,
+            "cwd": work,
+            "model": "sonnet",
+            "effort": "low",
+            "context": "256k",
+            "batch": [
+                {"name": "ef-fast", "task": "!fast quick"},
+                {"name": "ef-slow", "task": "!slow hold"}
+            ]
+        }),
+    )
+    .await;
+    assert!(!err && early_out.contains("early-flush"), "{early_out}");
+    let ef_fast = app.pool.find("ef-fast").unwrap();
+    let ef_slow = app.pool.find("ef-slow").unwrap();
+    assert!(until(15, || ef_fast.state() == "done").await);
+    // Cohort is STILL held while ef-slow runs!
+    assert!(!app.pool.cohort("early-flush").unwrap().settled);
+    assert!(
+        !after(&app, main_before_early)
+            .iter()
+            .any(|e| e["type"] == "worker" && e["event"] == "cohort_settled" && e["cohort"] == "early-flush")
+    );
+    // Explicit peek with flush=true flushes early cleanly.
+    let (pk_out, err) = call_tool(&app, "peek", json!({"cohort": "early-flush", "flush": true})).await;
+    assert!(!err && pk_out.contains("flushed early: peek"), "{pk_out}");
+    assert!(app.pool.cohort("early-flush").unwrap().settled);
+    // Stop ef-slow cleanly.
+    let (_, _) = call_tool(&app, "stop", json!({"worker": ef_slow.id})).await;
+    let _ = addr;
+
+    app.dispatcher.close().await;
+    app.pool.close_all().await;
+    dt.abort();
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&base);
 }

@@ -985,9 +985,26 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
       val worker = r.str("worker")
       undo = { openWorker(worker) }
       snackAction = "Open"
-      snack = "Summoned ${r.str("name")}"
+      snack = "Spawned ${r.str("name")}"
     }
     return err
+  }
+
+  fun forkWorkspace(title: String = "") {
+    viewModelScope.launch {
+      val body = JSONObject().apply { if (title.isNotBlank()) put("title", title.trim()) }
+      val (r, err) = postResult("api/threads/fork", body)
+      if (err != null) {
+        snack = err
+        return@launch
+      }
+      val row = r?.optJSONObject("thread") ?: return@launch
+      val id = row.str("id")
+      if (id.isNotEmpty()) {
+        if (threads.none { it.str("id") == id }) threads = listOf(row) + threads
+        openThread(id)
+      }
+    }
   }
 
   fun panelAction(panelId: String, actionId: String, itemId: String = "") {
@@ -1187,7 +1204,9 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     viewModelScope.launch {
       val failed =
         try {
-          api.post(path, JSONObject().put("archived", on))
+          val payload = JSONObject().put("archived", on)
+          if (a.kind == "thread" && on) payload.put("summary", true)
+          api.post(path, payload)
           null
         } catch (e: HttpError) {
           bodyError(e) ?: "Couldn't ${if (on) "archive" else "unarchive"} ${a.name}"

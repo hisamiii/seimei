@@ -24,7 +24,8 @@ pub const COMMANDS: &[Spec] = &[
     Spec { name: "stop", args: "[worker]", summary: "Stop the active turn, or a named shikigami" },
     Spec { name: "model", args: "[name]", summary: "Show or switch the dispatcher model, effort, or mode" },
     Spec { name: "task", args: "<title>", summary: "Add an open task to the Tasks board" },
-    Spec { name: "thread", args: "<topic>", summary: "Start a read-only side thread" },
+    Spec { name: "fork", args: "[title]", summary: "Fork recent chat context into a new workspace" },
+    Spec { name: "thread", args: "<topic>", summary: "Start a new workspace" },
     Spec { name: "usage", args: "", summary: "Show today's usage, quota, and cache hit rate" },
     Spec { name: "workers", args: "", summary: "List active and recent shikigami" },
     Spec { name: "watches", args: "", summary: "List active watch rules" },
@@ -91,19 +92,40 @@ pub async fn run(app: &Arc<App>, name: &'static str, arg: &str) -> String {
                 Err(e) => format!("Could not add task: {e}"),
             },
         },
+        "fork" => {
+            let title = (!arg.trim().is_empty()).then_some(arg.trim());
+            match app.pool.fork_workspace(title, None, &app.events, None, false).await {
+                Ok(w) => {
+                    let n = w.with_rec(|r| r.thread.as_ref().and_then(|t| t.forked_count).unwrap_or(0));
+                    format!(
+                        "Forked workspace **{}** (`{}`) with {n} recent message(s).\nOpen in Workspaces or `#thread={}`.",
+                        w.name(),
+                        w.id,
+                        w.id
+                    )
+                }
+                Err(e) => format!("Could not fork workspace: {e}"),
+            }
+        }
         "thread" => match arg.trim() {
-            "" => "Usage: `/thread <topic>` - start a read-only side thread.".into(),
+            "" => "Usage: `/thread <topic>` - start a new workspace.".into(),
             t => {
-                let req =
-                    NewThread { text: t.into(), shown: Some(t.into()), files: vec![], quote: None, by_seimei: false };
+                let req = NewThread {
+                    text: t.into(),
+                    shown: Some(t.into()),
+                    files: vec![],
+                    quote: None,
+                    by_seimei: false,
+                    ..NewThread::default()
+                };
                 match app.pool.start_thread(req).await {
                     Ok(w) => format!(
-                        "Started side thread **{}** (`{}`)\nOpen in Side threads or `#thread={}`.",
+                        "Started workspace **{}** (`{}`)\nOpen in Workspaces or `#thread={}`.",
                         w.name(),
                         w.id,
                         w.id
                     ),
-                    Err(e) => format!("Could not start side thread: {e}"),
+                    Err(e) => format!("Could not start workspace: {e}"),
                 }
             }
         },

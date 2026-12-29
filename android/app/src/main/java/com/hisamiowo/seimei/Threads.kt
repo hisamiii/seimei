@@ -24,8 +24,8 @@ fun ThreadsTab(vm: Seimei) {
       Triple(list, list.filter { it.state == "work" }, list.filter { it.state != "work" })
     }
   if (open.isEmpty() && vm.threadsArchived == 0) {
-    EmptyState(Icons.thread, "No side threads yet", "Start one here or hold a message in chat.",
-      "New side thread" to { vm.openDraft() }
+    EmptyState(Icons.thread, "No workspaces yet", "Start one here, use /fork in chat, or hold a message.",
+      "Fork chat" to { vm.forkWorkspace() }
     )
     return
   }
@@ -34,6 +34,12 @@ fun ThreadsTab(vm: Seimei) {
   LazyColumn(Modifier.fillMaxSize(), state = list,
     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)
   ) {
+    item("ws-actions") {
+      Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilledTonalButton({ vm.openDraft() }, Modifier.heightIn(min = 44.dp)) { Text("New workspace") }
+        FilledTonalButton({ vm.forkWorkspace() }, Modifier.heightIn(min = 44.dp)) { Text("Fork chat") }
+      }
+    }
     for ((title, color, rows) in listOf(Triple("Working", 0, work), Triple("Idle", 1, idle))) {
       if (rows.isEmpty()) continue
       item("h-$title") { GroupTitle(title, if (color == 0) MAUVE else Palette.text3) }
@@ -50,7 +56,7 @@ fun ThreadsTab(vm: Seimei) {
     }
     if (vm.threadsArchived > 0)
       item("archived") {
-        ArchivedRow(vm.threadsArchived, "${vm.threadsArchived} thread${if (vm.threadsArchived == 1) "" else "s"}") {
+        ArchivedRow(vm.threadsArchived, "${vm.threadsArchived} workspace${if (vm.threadsArchived == 1) "" else "s"}") {
           vm.threadArchOpen = true
           vm.loadThreads()
         }
@@ -135,10 +141,17 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
     "agent" -> AgentSheet(vm, pg, back = { view = "details" }, done = close)
     else ->
       SheetScaffold(close, r.str("name")) {
-        Text("Side thread", fontSize = 13.sp, color = Palette.text3)
-        val tunableModel = r.str("shikigami").isEmpty() && vm.modelsFor(r, thread = true).isNotEmpty()
+        val forkedCount = r.optInt("forked_count")
+        val subText = if (forkedCount > 0) "Workspace (forked from $forkedCount messages)" else "Workspace"
+        Text(subText, fontSize = 13.sp, color = Palette.text3)
+        val tunableModel = vm.modelsFor(r, thread = true).isNotEmpty()
+        val children = remember(r) {
+          val arr = r.optJSONArray("workers")
+          List(arr?.length() ?: 0) { i -> arr!!.optJSONObject(i) }.filterNotNull()
+        }
         val facts = buildList {
           if (!tunableModel && r.str("model").isNotEmpty()) add("Model" to r.str("model"))
+          add("Agents" to if (children.isEmpty()) "Solo" else "${children.size} (${r.optInt("active_workers")} active)")
           r.context()?.let { add("Context" to "$it% used") }
           add("Started" to atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
         }
@@ -148,10 +161,25 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
             for ((k, v) in facts) add(GroupRow(k) { s -> Fact(k, v, shape = s) })
           }
         )
-        if (r.str("shikigami").isEmpty())
-          ActionButton(onClick = { view = "agent" }, icon = { Icon(Icons.agents, null, Modifier.size(18.dp)) },
-            label = "Make this an agent"
+        if (children.isNotEmpty()) {
+          Label("Child agents")
+          GroupedColumn(
+            children.map { cw ->
+              val cid = cw.str("id")
+              val st = listOf(cw.str("state"), cw.str("cohort").takeIf { it.isNotEmpty() }?.let { "cohort: $it" })
+                .filterNotNull().filter { it.isNotEmpty() }.joinToString(", ")
+              GroupRow("cw-$cid") { s ->
+                TuneFact(cw.str("name").ifEmpty { cid }, st, s) {
+                  close()
+                  vm.openWorker(cid)
+                }
+              }
+            }
           )
+        }
+        ActionButton(onClick = { view = "agent" }, icon = { Icon(Icons.agents, null, Modifier.size(18.dp)) },
+          label = "Spawn agent"
+        )
         val a = fromThread(r)
         ActionButton(
           onClick = {
@@ -222,7 +250,7 @@ private fun AgentSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit)
     if (models.isNotEmpty() && model !in models) model = models.first()
     if (efforts.isNotEmpty() && effort !in efforts) effort = efforts.first()
   }
-  SheetScaffold(back, "Make this an agent") {
+  SheetScaffold(back, "Spawn workspace agent") {
     FormField("Name", name, { name = it })
     FormField("Folder", cwd, { folder = it }, mono = true)
     if (harnessList.size > 1) {

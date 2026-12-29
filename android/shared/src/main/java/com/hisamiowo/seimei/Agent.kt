@@ -103,7 +103,12 @@ data class Agent(
   val sent: Int = 0,
   val peers: List<String> = emptyList(),
   val untitled: Boolean = false,
-  val card: String = ""
+  val card: String = "",
+  val cohort: String = "",
+  val workspaceId: String = "",
+  val workspaceName: String = "",
+  val workerCount: Int = 0,
+  val activeWorkers: Int = 0
 )
 
 private val RAW_SESSION_NAME = Regex("^(?:(vibe|dsh) [0-9a-f]{6,}|pid \\d+)$", RegexOption.IGNORE_CASE)
@@ -144,10 +149,14 @@ fun fromWorker(w: JSONObject): Agent {
     quiet = w.optBoolean("quiet"),
     find =
       listOf(w.str("name"), w.str("task"), w.str("summary"), w.str("lock"), w.str("blocked_reason"),
+        w.str("cohort"), w.str("workspace_name"),
         w.optJSONObject("now")?.let { "${it.str("id")} ${it.str("title")}" } ?: ""
       ),
     peers = JsonReader(w).strList("can_message"),
-    card = w.str("card")
+    card = w.str("card"),
+    cohort = w.str("cohort"),
+    workspaceId = w.str("workspace_id"),
+    workspaceName = w.str("workspace_name")
   )
 }
 
@@ -184,15 +193,20 @@ fun fromSession(s: JSONObject, seen: JSONObject): Agent {
 }
 
 fun fromThread(t: JSONObject): Agent {
-  val work = t.str("state") in setOf("running", "starting")
+  val activeWorkers = t.optInt("active_workers")
+  val workerCount = t.optInt("worker_count")
+  val work = t.str("state") in setOf("running", "starting") || activeWorkers > 0
   val line =
     when {
-      work -> t.optJSONObject("doing")?.let { workerLine(JSONObject().put("doing", it)) }?.ifEmpty { null } ?: "Working"
-      t.str("shikigami").isNotEmpty() -> "Became a shikigami"
-      else -> t.str("last")
+      work -> t.optJSONObject("doing")?.let { workerLine(JSONObject().put("doing", it)) }?.ifEmpty { null }
+        ?: if (activeWorkers > 0) "$activeWorkers/$workerCount active" else "Working"
+      t.str("last").isNotEmpty() -> t.str("last")
+      workerCount > 0 -> "$workerCount ${if (workerCount == 1) "agent" else "agents"}"
+      else -> ""
     }
   return Agent("thread", t.str("id"), t.str("name"), "", t.context(), if (work) "work" else "idle",
     t.optDouble("updated", 0.0), line, fresh = t.optInt("unread") > 0, archived = t.optBoolean("archived"),
-    find = listOf(t.str("name"), t.str("last"), t.str("quote")), icon = Icons.thread, sent = t.optInt("sent")
+    find = listOf(t.str("name"), t.str("last"), t.str("quote")), icon = Icons.thread, sent = t.optInt("sent"),
+    workerCount = workerCount, activeWorkers = activeWorkers
   )
 }

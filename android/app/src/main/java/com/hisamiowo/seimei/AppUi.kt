@@ -387,7 +387,7 @@ fun status(vm: Seimei): Status =
 val TABS = listOf("chat", "trajectory", "tasks", "search", "threads", "agents", "watches", "files", "usage", "settings")
 val TITLES =
   mapOf("chat" to "seimei", "trajectory" to "Trajectory", "tasks" to "Tasks", "search" to "Search",
-    "threads" to "Side threads", "agents" to "Agents", "watches" to "Watches", "files" to "Files", "usage" to "Usage",
+    "threads" to "Workspaces", "agents" to "Agents", "watches" to "Watches", "files" to "Files", "usage" to "Usage",
     "settings" to "Settings"
   )
 

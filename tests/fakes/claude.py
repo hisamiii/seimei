@@ -304,7 +304,7 @@ class Fake:
     async def play(self, text: str, images: int):
         if self.name.startswith("shikigami "):
             return await self.shikigami(text)
-        if self.name.startswith("side thread "):
+        if self.name.startswith(("side thread ", "workspace ")):
             return await self.thread(text)
         if log := os.environ.get("FAKE_CLAUDE_LOG"):
             with open(log, "a") as f:
@@ -459,7 +459,7 @@ async def thread(self: Fake, text: str):
     t = command(text)
     first = not getattr(self, "titled", False)
     self.titled = True
-    if text.startswith("[seimei] The user sends this thread"):
+    if text.startswith(("[seimei] The user sends this thread", "[seimei] The user sends this workspace")):
         said = "the thread in short: reuse the sheet."
     elif t == "slow":
         said = "Looking it up slowly. " * 20
@@ -476,7 +476,14 @@ async def thread(self: Fake, text: str):
 async def shikigami(self: Fake, text: str):
     """A shikigami's scripts: its last text is its report."""
     t = command(text)
-    if t == "perm":
+    if t == "error":
+        return self.result("boom_error", error="error_during_execution")
+    elif t == "fast":
+        said = f"(fake) fast: {text[:120]}"
+    elif t == "slow":
+        await asyncio.sleep(5)
+        said = f"(fake) slow: {text[:120]}"
+    elif t == "perm":
         # Asked together, the command last: its card is the one the shikigami's page says it waits on.
         plan, edit, cmd = await asyncio.gather(
             self.permission("ExitPlanMode", PLAN, []),

@@ -656,7 +656,7 @@ function renderSettings() {
 const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
 const PAGES = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
 const TITLES = {
-  search: 'Search', threads: 'Side threads', agents: 'Agents',
+  search: 'Search', threads: 'Workspaces', agents: 'Agents',
   watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings',
 };
 const onBadge = (n) => (n > 99 ? '99+' : String(n));
@@ -689,10 +689,12 @@ function renderDrawer() {
   setKids($('drawer-list'),
     tabItem(h('i.glyph', { 'aria-hidden': 'true' }), brand(), 'chat', { badge: S.unread }),
     tabItem(svg(ICON.search, 22), 'Search', 'search'),
-    h('hr'), head('Side threads', 'threads'),
-    ...S.threads.filter((t) => !t.archived).slice(0, 3).map((t) => item(svg(ICON.thread, 22), t.name || 'Thread', {
+    h('hr'), head('Workspaces', 'threads'),
+    ...S.threads.filter((t) => !t.archived).slice(0, 3).map((t) => item(svg(ICON.thread, 22), t.name || 'Workspace', {
       on: open?.kind === 'thread' && open.id === t.id,
-      badge: Number(t.unread || t.attn || 0), run: () => openThread(t.id),
+      badge: Number(t.unread || t.attn || 0),
+      trail: Number(t.worker_count || 0) > 0 && h('span.tag', String(t.worker_count)),
+      run: () => openThread(t.id),
     })),
     S.threadsArchived > 0 && item(svg(ICON.arch, 22), 'Archived', {
       cls: 'darch', run: () => (goTab('threads'), openThreadsArch()),

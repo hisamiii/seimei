@@ -217,7 +217,7 @@ async fn slash_commands_history_dedup_and_passthrough() {
     let (st, list) = fx.get_json("/api/commands", &[]).await;
     assert_eq!(st, 200);
     let names: Vec<&str> = list.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["compact", "stop", "model", "task", "thread", "usage", "workers", "watches", "help"]);
+    assert_eq!(names, ["compact", "stop", "model", "task", "fork", "thread", "usage", "workers", "watches", "help"]);
 
     let (_, h1) = fx.get_json("/api/history", &[]).await;
     assert!(h1.get("commands").is_some());
@@ -354,4 +354,104 @@ async fn threads_rename_and_metrics_endpoints() {
             .iter()
             .any(|t| t["id"] == json!(id) && t["name"] == json!("Renamed Side Thread"))
     );
+}
+
+#[tokio::test]
+async fn workspaces_fork_aliases_and_archive_summary() {
+    let fx = Fx::new("ws", false, None, Default::default()).await;
+
+    // Seed main chat with a short conversation to snapshot on /fork.
+    let _ = fx.app.events.add(json!({"type": "user", "text": "compare rust and zig build times", "lane": "c"}));
+    let _ = fx
+        .app
+        .events
+        .add(json!({"type": "assistant", "text": "Rust incremental builds are fast with sccache.", "lane": "c"}));
+
+    // /fork slash command creates a Workspace with snapshotted context.
+    let (st, _, res) = fx.post_json("/api/send", &[], json!({"text": "/fork build bench", "cid": "fk1"})).await;
+    assert_eq!((st, res["mode"].as_str(), res["command"].as_str()), (200, Some("command"), Some("fork")));
+    let reply = res["reply"]["text"].as_str().unwrap();
+    assert!(
+        reply.contains("Forked workspace") && reply.contains("build bench") && reply.contains("2 recent"),
+        "{reply}"
+    );
+
+    // POST /api/threads/fork and POST /api/workspaces/fork and fork:true on POST /api/threads all work.
+    let (st_f, _, f1) = fx.post_json("/api/threads/fork", &[], json!({"title": "API Fork"})).await;
+    assert_eq!(st_f, 200, "{f1}");
+    assert_eq!(f1["workspace"]["name"].as_str(), Some("API Fork"));
+    assert_eq!(f1["thread"]["id"], f1["workspace"]["id"]);
+    assert!(f1["forked_count"].as_u64().unwrap_or(0) >= 2);
+    let ws_id = f1["workspace"]["id"].as_str().unwrap().to_string();
+
+    let (st_f2, _, f2) = fx.post_json("/api/workspaces/fork", &[], json!({"title": "Alias Fork"})).await;
+    assert_eq!(st_f2, 200, "{f2}");
+    assert_eq!(f2["workspace"]["name"].as_str(), Some("Alias Fork"));
+
+    let (st_f3, _, f3) = fx.post_json("/api/threads", &[], json!({"fork": true, "title": "Flag Fork"})).await;
+    assert_eq!(st_f3, 200, "{f3}");
+    assert_eq!(f3["thread"]["name"].as_str(), Some("Flag Fork"));
+
+    // GET /api/workspaces and GET /api/workspaces/{id} mirror /api/threads*.
+    let (st_list, listed) = fx.get_json("/api/workspaces", &[]).await;
+    assert_eq!(st_list, 200);
+    assert!(listed["workspaces"].as_array().unwrap().iter().any(|w| w["id"] == json!(ws_id)));
+    assert_eq!(listed["workspaces"].as_array().unwrap().len(), listed["threads"].as_array().unwrap().len());
+
+    let (st_one, one) = fx.get_json(&format!("/api/workspaces/{ws_id}"), &[]).await;
+    assert_eq!(st_one, 200);
+    assert_eq!(one["workspace"]["id"], json!(ws_id));
+    assert_eq!(one["workspace"]["worker_count"].as_u64(), Some(0));
+
+    // Archiving an empty workspace does NOT spam main chat.
+    let before_empty = fx.app.events.last_id();
+    let (st_arch_empty, _, arch_empty) =
+        fx.post_json(&format!("/api/workspaces/{ws_id}/archive"), &[], json!({"archived": true})).await;
+    assert_eq!(st_arch_empty, 200, "{arch_empty}");
+    assert_eq!(arch_empty["archived"].as_bool(), Some(true));
+    assert!(arch_empty.get("archive_summary").is_none());
+    assert!(
+        !fx.app.events.after(before_empty).iter().any(|e| e["kind"] == "workspace_archive"),
+        "empty workspace archive should not post summary"
+    );
+
+    // Unarchive, add substantive assistant output, then archive -> posts crisp 1-block summary once.
+    let _ = fx.post_json(&format!("/api/workspaces/{ws_id}/archive"), &[], json!({"archived": false})).await;
+    let ws = fx.app.pool.thread(&ws_id).unwrap();
+    let _ = ws.log.add(json!({"type": "assistant", "text": "Benchmarked both: Rust incremental 1.4s vs Zig 0.9s."}));
+    let before_nonempty = fx.app.events.last_id();
+    let (st_arch, _, arch_res) =
+        fx.post_json(&format!("/api/threads/{ws_id}/archive"), &[], json!({"archived": true, "summary": true})).await;
+    assert_eq!(st_arch, 200, "{arch_res}");
+    let sum = arch_res["archive_summary"].as_str().unwrap_or("");
+    assert!(sum.contains("API Fork") && sum.contains("1.4s"), "{sum}");
+    let posted: Vec<_> = fx
+        .app
+        .events
+        .after(before_nonempty)
+        .into_iter()
+        .filter(|e| e["kind"] == "workspace_archive" && e["workspace_id"] == json!(ws_id))
+        .collect();
+    assert_eq!(posted.len(), 1);
+
+    // Re-archiving does not duplicate the summary.
+    let before_again = fx.app.events.last_id();
+    let _ = fx.post_json(&format!("/api/threads/{ws_id}/archive"), &[], json!({"archived": false})).await;
+    let (st_again, _, again_res) =
+        fx.post_json(&format!("/api/threads/{ws_id}/archive"), &[], json!({"archived": true})).await;
+    assert_eq!(st_again, 200);
+    assert!(again_res.get("archive_summary").is_none());
+    assert!(!fx.app.events.after(before_again).iter().any(|e| e["kind"] == "workspace_archive"));
+
+    // summary: false suppresses archive summary even when non-empty.
+    let ws2_id = f2["workspace"]["id"].as_str().unwrap().to_string();
+    let ws2 = fx.app.pool.thread(&ws2_id).unwrap();
+    let _ = ws2.log.add(json!({"type": "assistant", "text": "Quiet findings."}));
+    let before_quiet = fx.app.events.last_id();
+    let (st_q, _, q_res) = fx
+        .post_json(&format!("/api/workspaces/{ws2_id}/archive"), &[], json!({"archived": true, "summary": false}))
+        .await;
+    assert_eq!(st_q, 200);
+    assert!(q_res.get("archive_summary").is_none());
+    assert!(!fx.app.events.after(before_quiet).iter().any(|e| e["kind"] == "workspace_archive"));
 }

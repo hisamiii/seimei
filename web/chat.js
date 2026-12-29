@@ -684,11 +684,25 @@ function renderEvent(ev, { approvals, onReply, onQuoteClick, showTrajReply = fal
         btn('filled morph', 'Answer', () => openWorker(id, { focus: true }))));
     return card;
   }
+  if (t === 'worker' && ev.event === 'cohort_settled' && ev.text) {
+    return wcard('done', { ...ds, cohort: ev.cohort || '' },
+      h('span.badge', svg(ICON.bot, 20)),
+      h('b', `Cohort ${ev.cohort || ''}`),
+      `${ev.done || 0}/${ev.total || 0} done${ev.failed ? `, ${ev.failed} failed` : ''}`,
+      null, mdEl(ev.text));
+  }
   if (t === 'worker' && ev.event === 'done' && ev.text) {
     return wcard('done', { ...ds, worker: ev.worker || '', text: ev.text.slice(0, 160) },
       h('span.badge', svg(ICON.check, 20)),
       button('sl', { onClick: () => ev.worker && openWorker(ev.worker) }, h('b', ev.name || ev.worker)),
       'Finished', null, mdEl(ev.text));
+  }
+  if (t === 'system' && ev.kind === 'workspace_archive' && ev.text) {
+    return wcard('done', { ...ds, workspace: ev.workspace_id || '' },
+      h('span.badge', svg(ICON.thread, 20)),
+      button('sl', { onClick: () => ev.workspace_id && openThread(ev.workspace_id) },
+        h('b', ev.workspace_name || 'Workspace')),
+      'Archived', null, mdEl(ev.text));
   }
   const simple = {
     image: () => h('figure.col', { dataset: ds }, imgEl(ev.file, ev.caption || 'image'),
@@ -860,7 +874,8 @@ function appendEvent(ev, { prepend = false, save = true } = {}) {
   if (ev.type === 'assistant') clearStream();
   if (ev.type === 'user') rmPending(threadEl, ev.cid);
   const [isTraj, stick] = [ev.lane === 't', nearEnd()];
-  if (ACT_EVS.has(ev.type) || (ev.type === 'worker' && ev.event !== 'asking' && ev.event !== 'done')) {
+  if (ACT_EVS.has(ev.type) || (ev.type === 'worker' && ev.event !== 'asking' && ev.event !== 'done'
+    && ev.event !== 'cohort_settled')) {
     if (!prepend) {
       if (!isTraj) feedRun(C, 'chatRun', threadEl, true, ev);
       feedRun(C, 'trajRun', trajEl, false, ev);
@@ -908,7 +923,8 @@ bindLongPress(threadEl, (el) => {
   sheetMenu('Message', [
     { label: 'Reply', icon: ICON.reply, onClick: () => setReply({ id, text }) },
     ...(el.dataset.kind === 'assistant'
-      ? [{ label: 'Ask on the side', icon: ICON.thread, onClick: () => openDraftThread(id) }] : []),
+      ? [{ label: 'New workspace from message', icon: ICON.thread, onClick: () => openDraftThread(id) }] : []),
+    { label: 'Fork chat to workspace', icon: ICON.newthread, onClick: () => forkWorkspace() },
     {
       label: 'Copy', icon: ICON.copy,
       onClick: () => (navigator.clipboard?.writeText(el.querySelector('.md')?.innerText || text), snack('Copied')),
@@ -1138,6 +1154,9 @@ function norm(x, kind) {
     kind, id: isS ? x.pid : x.id, name: nameOf(x), project: x.project || '', state,
     since: isS ? (x.since || x.active || 0) : (x.updated || x.started || 0), line,
     bad: !isS && x.state === 'failed', end: isS ? '' : x.state, archived: !!x.archived, quiet: !isS && !!x.quiet,
+    cohort: !isS ? (x.cohort || '') : '',
+    workspaceId: !isS ? (x.workspace_id || '') : '',
+    workspaceName: !isS ? (x.workspace_name || '') : '',
   };
 }
 export function recentAgents(limit = 4) {
@@ -1173,7 +1192,7 @@ const mkArch = (stateKey, title, url, key, fields, rowFn, onExit) => createArchi
 });
 const archAgents = mkArch('arch', 'Archived agents', 'api/workers', 'workers',
   ['name', 'project', 'task', 'summary'], (w) => agentRow(norm(w, 'worker'), true), () => renderAgents());
-const archThreads = mkArch('tarchive', 'Archived threads', 'api/threads', 'threads',
+const archThreads = mkArch('tarchive', 'Archived workspaces', 'api/threads', 'threads',
   ['name', 'preview', 'last'], (t) => threadRow(t), () => renderThreads());
 export const openThreadsArch = () => (archThreads.open(), renderThreads());
 export const agentsPop = () => archAgents.pop() || archThreads.pop();
@@ -1183,7 +1202,8 @@ function agentRow(x, isArch = false) {
   const sub = x.project && x.project !== x.name
     ? [h('span.proj', x.project), x.line && ' - ', h('span.line', x.line || '')] : [h('span.line', x.line || '')];
   const row = button(`agent sl ${x.state}${x.bad ? ' bad' : ''}`, { onClick: open }, tile(x),
-    h('span.tx', h('span.top', h('b', x.name), x.quiet && h('span.tag', 'Quiet'),
+    h('span.tx', h('span.top', h('b', x.name), x.cohort && h('span.tag', `cohort: ${x.cohort}`),
+      x.workspaceName && h('span.tag', x.workspaceName), x.quiet && h('span.tag', 'Quiet'),
       h('time.rel', { dataset: { ts: x.since, fmt: x.state === 'done' ? 'when' : 'rel' } },
         x.state === 'done' ? when(x.since) : relTime(x.since))), h('span.sub', ...sub)));
   if (x.state === 'done' || x.state === 'idle') {
@@ -1234,14 +1254,32 @@ export function renderAgents() {
   setKids(agEl, ...(parts.length ? parts : [emptyCard(ICON.bot, 'No shikigami or sessions yet')]));
 }
 
+async function forkWorkspace(title = '') {
+  try {
+    const r = await post('api/threads/fork', title ? { title } : {});
+    if (r.thread?.id) {
+      if (!S.threads.some((t) => t.id === r.thread.id)) S.threads = [r.thread, ...S.threads];
+      renderThreads();
+      hooks.drawer();
+      openThread(r.thread.id);
+    }
+  } catch (e) { snack(e.message || 'Could not fork chat'); }
+}
+
 function threadRow(t) {
-  const [work, unread] = [ACT.has(t.state), Number(t.unread || t.attn || 0)];
+  const [work, unread, wc, aw] = [
+    ACT.has(t.state) || Number(t.active_workers || 0) > 0,
+    Number(t.unread || t.attn || 0),
+    Number(t.worker_count || 0),
+    Number(t.active_workers || 0),
+  ];
   const x = {
-    kind: 'thread', id: t.id, name: t.name || 'Side thread', state: work ? 'work' : 'idle',
+    kind: 'thread', id: t.id, name: t.name || 'Workspace', state: work ? 'work' : 'idle',
     since: t.updated || t.started || 0, line: t.last || t.preview || (work ? 'Working' : ''), icon: ICON.thread,
   };
+  const agentTag = wc > 0 ? (aw > 0 ? `${aw}/${wc} active` : `${wc} agent${wc === 1 ? '' : 's'}`) : '';
   return button(`agent sl ${x.state}`, { onClick: () => openThread(t.id) }, tile(x),
-    h('span.tx', h('span.top', h('b', x.name),
+    h('span.tx', h('span.top', h('b', x.name), agentTag && h('span.tag', agentTag),
       h('time.rel', { dataset: { ts: x.since, fmt: 'rel' } }, relTime(x.since)),
       unread > 0 && h('i.nbadge', unread > 99 ? '99+' : String(unread))), h('span.sub', h('span.line', x.line))));
 }
@@ -1249,11 +1287,16 @@ function threadRow(t) {
 export function renderThreads() {
   if (archThreads.isOpen()) return setKids(thrEl, archThreads.root);
   const live = S.threads.filter((t) => !t.archived);
-  const [work, idle] = [live.filter((t) => ACT.has(t.state)), live.filter((t) => !ACT.has(t.state))];
-  const parts = [];
+  const isWork = (t) => ACT.has(t.state) || Number(t.active_workers || 0) > 0;
+  const [work, idle] = [live.filter(isWork), live.filter((t) => !isWork(t))];
+  const parts = [h('div.row.wrap',
+    btn('tonal sm', 'New workspace', () => openDraftThread()),
+    btn('tonal sm', 'Fork chat', () => forkWorkspace()))];
   if (work.length) parts.push(h('h2.shd.tg.run', 'Working'), h('div.grp', ...work.map(threadRow)));
   if (idle.length) parts.push(h('h2.shd.tg', 'Idle'), h('div.grp', ...idle.map(threadRow)));
-  if (!live.length) parts.push(emptyCard(ICON.thread, 'No side threads', 'Explore a question without crowding chat.'));
+  if (!live.length) {
+    parts.push(emptyCard(ICON.thread, 'No workspaces', 'Fork chat or spawn child agents without crowding main chat.'));
+  }
   if (S.threadsArchived) parts.push(archRow(`${S.threadsArchived} archived`, openThreadsArch));
   setKids(thrEl, ...parts);
 }
@@ -1282,19 +1325,20 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
   const [approvals, url, isDraft, st] = [new Map(), BASE[kind] ? `${BASE[kind]}/${enc(id)}` : '',
     kind === 'draft', { meta: {}, lastEv: 0, run: null, next: 0 }];
   const [titleEl, subEl, actBtn] = [
-    h('h1.trunc', isDraft ? 'New side thread' : 'Loading...'), h('span.sub.trunc'),
+    h('h1.trunc', isDraft ? 'New workspace' : 'Loading...'), h('span.sub.trunc'),
     button('btn tonal sm sl', { hidden: true }),
   ];
   const infoBtn = ibtn('', ICON.info, 'Details', () => openInfoSheet(kind, id, st.meta, (u) => {
     Object.assign(st.meta, u);
     syncHead();
   }), { hidden: isDraft });
-  const [banner, tl, qWrap, attBar, fileIn] = [
-    h('div.sbanner.row.between', { hidden: true }), h('div.stl'), h('div', { hidden: true }),
+  const [banner, wsBar, tl, qWrap, attBar, fileIn] = [
+    h('div.sbanner.row.between', { hidden: true }), h('div.sbanner.row.wrap', { hidden: true }),
+    h('div.stl'), h('div', { hidden: true }),
     h('div.attachments', { hidden: true }), h('input', { type: 'file', multiple: true, hidden: true }),
   ];
   const inp = h('textarea', {
-    rows: 1, placeholder: isDraft ? 'Ask a side question...' : 'Send a message...', autocomplete: 'off',
+    rows: 1, placeholder: isDraft ? 'Start a workspace...' : 'Send a message...', autocomplete: 'off',
   });
   const sendB = button('fab sl', { type: 'submit', 'aria-label': 'Send', disabled: true }, svg(ICON.send, 20));
   const stopB = button('fab tonal sl morph', {
@@ -1305,7 +1349,7 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
       svg(ICON.attach, 20)), inp), fileIn, sendB, stopB));
 
   setKids(spage, h('header.sbar', ibtn('', ICON.back, 'Back', () => closeActiveSubpage()),
-    h('div.tx', titleEl, subEl), actBtn, infoBtn), banner, tl, h('div.bottom', qWrap, form));
+    h('div.tx', titleEl, subEl), actBtn, infoBtn), banner, wsBar, tl, h('div.bottom', qWrap, form));
   spage.hidden = false;
   if (!history.state?.spage) history.pushState({ spage: true }, '');
   if (!isDraft) {
@@ -1357,7 +1401,10 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
   function syncHead() {
     const m = st.meta;
     titleEl.textContent = nameOf(m);
+    const wc = Number(m.worker_count || (Array.isArray(m.workers) ? m.workers.length : 0));
     subEl.textContent = [stLbl(m.state || (m.busy ? 'running' : 'idle')), m.project,
+      kind === 'thread' && wc > 0 && `${wc} agent${wc === 1 ? '' : 's'}`,
+      m.cohort && `cohort: ${m.cohort}`,
       m.quiet && 'Quiet', relTime(m.active || m.updated || m.started)].filter(Boolean).join(', ');
     const pct = m.context || Math.round((m.ctx || 0) * 100);
     setKids(infoBtn, pct ? ring(pct, 24) : svg(ICON.info, 20));
@@ -1369,9 +1416,21 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
     if (act) Object.assign(actBtn, { textContent: act[0], onclick: act[1] });
     const ban = m.archived ? ['Archived', 'Unarchive', async () => (
       await post(`${url}/archive`, { archived: false }), (m.archived = false), syncHead()
-    )] : m.worker && kind === 'thread' ? ['Promoted to agent', 'Open', () => openWorker(m.worker)] : null;
+    )] : null;
     banner.hidden = !ban;
     if (ban) setKids(banner, h('span', ban[0]), btn('text sm', ban[1], ban[2]));
+    const kids = kind === 'thread' && Array.isArray(m.workers) ? m.workers : [];
+    wsBar.hidden = kids.length === 0;
+    if (kids.length > 0) {
+      setKids(wsBar,
+        ...kids.map((cw) => button('btn tonal sm sl', { onClick: () => openWorker(cw.id) },
+          svg(ICON.bot, 14), h('span', `${cw.name} (${stLbl(cw.state)})`),
+          cw.cohort && h('span.tag', cw.cohort))),
+        btn('text sm', '+ Spawn', () => openPromoteSheet(id, m, (t) => {
+          Object.assign(st.meta, t);
+          syncHead();
+        })));
+    }
     comp.sync();
   }
 
@@ -1432,14 +1491,19 @@ function openInfoSheet(kind, id, m, onUpdate) {
       h('div.mopt.row.between', h('span', 'Wakeups', h('small', 'Notify chat')),
         m3Switch(!m.quiet, (on) => tune({ quiet: !on }), 'Wakeups')),
     );
-  } else if (kind === 'thread' && !m.worker && hs?.models?.length) {
+  } else if (kind === 'thread' && hs?.models?.length) {
     ctrls.push(pick('Model', m.model || hs.default_model || 'default', hs.models, 'model'));
   }
 
   const pct = m.context || Math.round((m.ctx || 0) * 100);
+  const wsKids = kind === 'thread' && Array.isArray(m.workers) ? m.workers : [];
   const kvs = [
     ['Harness', isW && (m.harness || hs?.label)], ['Folder', m.cwd], ['Worktree', m.worktree],
+    ['Workspace', isW && (m.workspace_name || m.workspace_id)],
+    ['Cohort', isW && m.cohort],
     ['Project', isS && (m.project || 'General')], ['Model', isS && (m.model || 'Unknown')],
+    ['Forked', kind === 'thread' && m.forked_count && `${m.forked_count} recent messages`],
+    ['Agents', kind === 'thread' && (wsKids.length ? `${wsKids.length} (${m.active_workers || 0} active)` : 'Solo')],
     ['Context', pct && `${pct}%`], ['Started', m.started && fmtTime(m.started)],
     ['Channels', Array.isArray(m.channels) && m.channels.join(', ')],
     ['Peers', Array.isArray(m.peers) && m.peers.join(', ')],
@@ -1456,18 +1520,25 @@ function openInfoSheet(kind, id, m, onUpdate) {
   } else if (isS) {
     foot.push(btn('tonal', 'Take over', postSnack(`${url}/adopt`, 'Adoption requested', true)),
       btn('danger', 'Stop', stop));
-  } else if (!m.worker) {
-    foot.push(btn('filled morph', 'Make this a shikigami', () => openPromoteSheet(id, m)));
+  } else {
+    foot.push(btn('filled morph', 'Spawn agent', () => openPromoteSheet(id, m, onUpdate)));
   }
   if (!isS) {
-    foot.push(btn('text', m.archived ? 'Unarchive' : 'Archive', async () => (
-      await post(`${url}/archive`, { archived: !m.archived }), onUpdate({ archived: !m.archived }), closeSheet()
-    )));
+    foot.push(btn('text', m.archived ? 'Unarchive' : 'Archive', async () => {
+      const r = await post(`${url}/archive`, { archived: !m.archived, ...(kind === 'thread' && { summary: true }) });
+      onUpdate({ archived: !m.archived });
+      closeSheet();
+      if (r?.archive_summary) snack('Workspace archived (summary posted to chat)');
+    }));
   }
-  const sub = isS ? `PID ${id}` : isW ? stLbl(m.state) : '';
+  const sub = isS ? `PID ${id}` : isW ? stLbl(m.state) : 'Workspace';
+  const childGrp = wsKids.length > 0 ? h('div.grp',
+    ...wsKids.map((cw) => kvRow(cw.name, [stLbl(cw.state), cw.cohort && `cohort: ${cw.cohort}`].filter(Boolean).join(', '),
+      () => (closeSheet(), openWorker(cw.id))))) : null;
   setKids(sheet.body, h('div', h('h2.sheet-title', nameOf(m)), sub && h('p.sheet-sub', sub)),
     m.task && h('details.box', h('summary', 'Task prompt'), mdEl(m.task)),
     ctrls.length > 0 && h('div.grp', ...ctrls),
+    childGrp,
     kvs.length > 0 && h('div.grp', ...kvs.map(([k, v]) => kvRow(k, v))), mBox, shFoot(...foot));
   showSheet('info', { scroll: true });
   if (mBox) {
@@ -1498,7 +1569,7 @@ async function openSendSheet(id) {
   }
 }
 
-function openPromoteSheet(id, t) {
+function openPromoteSheet(id, t, onUpdate = null) {
   const hsList = harnessList();
   let [selH, selM, selE] = [S.harnesses?.default || hsList[0]?.id || 'claude', '', ''];
   const [nameIn, cwdIn, taskIn, mWrap, eWrap] = [
@@ -1519,22 +1590,23 @@ function openPromoteSheet(id, t) {
   };
   sync();
   const fld = (l, el, tag = 'label') => h(`${tag}.lab.col`, l, el);
-  setKids(sheet.body, h('h2.sheet-title', 'Make this a shikigami'),
+  setKids(sheet.body, h('h2.sheet-title', 'Spawn workspace agent'),
     fld('Name', nameIn), fld('Folder', cwdIn),
     hsList.length > 1 && fld('Harness', segmented({
       values: hsList.map((x) => x.id), value: selH, labelOf: (v) => harnessOf(v)?.label || v,
       onChange: (v) => ((selH = v), sync()),
     }), 'div'),
     fld('Model', mWrap, 'div'), fld('Effort', eWrap, 'div'), fld('Task', taskIn),
-    shFoot(btn('text', 'Cancel', () => closeSheet()), btn('filled morph', 'Start agent', async () => {
+    shFoot(btn('text', 'Cancel', () => closeSheet()), btn('filled morph', 'Spawn agent', async () => {
       try {
         const r = await post(`api/threads/${enc(id)}/shikigami`, {
           name: nameIn.value.trim(), cwd: cwdIn.value.trim(), harness: selH,
           model: selM, effort: selE, task: taskIn.value.trim(),
         });
+        if (r.thread && onUpdate) onUpdate(r.thread);
         closeSheet();
-        snack(`Started ${r.name || 'agent'}`, { action: 'Open', onAction: () => openWorker(r.worker) });
-      } catch (e) { snack(e.message || 'Could not start agent'); }
+        snack(`Spawned ${r.name || 'agent'}`, { action: 'Open', onAction: () => openWorker(r.worker) });
+      } catch (e) { snack(e.message || 'Could not spawn agent'); }
     })));
   showSheet('promote', { scroll: true });
 }

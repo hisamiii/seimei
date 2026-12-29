@@ -25,7 +25,9 @@ use crate::uploads::Uploads;
 use crate::usage::Usage;
 use crate::util::{as_text, chars, flag, now};
 use crate::watches::{self, Watches};
-use crate::workers::{EFFORTS, MODELS, NewThread, Pool, Quote, Summon, first_line, stoppable};
+use crate::workers::{
+    ARRIVAL_COHORT, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, first_line, normalize_arrival, stoppable,
+};
 
 pub(crate) const MAX_RUNNING: usize = 5;
 pub const PEEK_FULL_MAX: usize = 128 * 1024;
@@ -126,6 +128,361 @@ pub fn shikigami_spec(has_peers: bool) -> Value {
         arr.retain(|t| t["name"] != "message_peer");
     }
     s
+}
+
+pub fn workspace_spec(pool: &Pool) -> Value {
+    let groups = pool.plugins.names();
+    let agents = pool.agent_names();
+    let reg = pool.registry();
+    let mut agent_models = vec![];
+    for id in &agents {
+        if let Some(a) = pool.agent(id) {
+            for m in a.models {
+                if !agent_models.contains(&m) {
+                    agent_models.push(m);
+                }
+            }
+        }
+    }
+    let def_acp = pool.default_harness().and_then(|h| pool.agent(h));
+    let drop_ec = def_acp.as_ref().is_some_and(|a| !a.models.is_empty());
+    let is_agy = def_acp.as_ref().is_some_and(|a| crate::agy::is_binary(Path::new(&a.command)));
+    let summon = summon_spec_with(&groups, &agents, &agent_models, &reg.ids(), drop_ec, is_agy);
+    let wanted = ["workers", "peek", "message", "stop", "archive"];
+    let mut tools = vec![summon];
+    if let Some(arr) = SERVER["tools"].as_array() {
+        for t in arr {
+            if let Some(n) = t["name"].as_str()
+                && wanted.contains(&n)
+            {
+                tools.push(t.clone());
+            }
+        }
+    }
+    json!({
+        "initialize": SERVER["shikigami"]["initialize"].clone(),
+        "tools": tools,
+    })
+}
+
+fn str_list(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => vec![s.trim().into()],
+        Value::Array(a) => {
+            a.iter().filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)).collect()
+        }
+        _ => vec![],
+    }
+}
+
+fn merge_batch_item(top: &Value, item: &Value) -> Value {
+    let mut out = item.as_object().cloned().unwrap_or_default();
+    let Some(t) = top.as_object() else { return Value::Object(out) };
+    let inherit = [
+        "cwd",
+        "model",
+        "effort",
+        "context",
+        "subagent_model",
+        "project",
+        "mode",
+        "harness",
+        "account",
+        "quiet",
+        "ephemeral",
+        "timeout_mins",
+        "workspace",
+        "workspace_id",
+        "tools",
+    ];
+    for k in inherit {
+        let missing = out.get(k).is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()));
+        if missing && let Some(v) = t.get(k).filter(|v| !v.is_null()) {
+            out.insert(k.into(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn parse_summon_item(
+    pool: &Pool,
+    a: &Value,
+    forced_workspace: Option<&str>,
+    cohort_override: Option<String>,
+    arrival_override: Option<String>,
+    cohort_timeout_secs: Option<f64>,
+    cohort_fail_fast: bool,
+) -> Result<(Summon, usize), String> {
+    let harness = a["harness"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let eff_h = harness.as_deref().or_else(|| pool.default_harness());
+    let agent = eff_h.and_then(|h| pool.agent(h));
+    let prob = summon_problem_for(a, agent.as_ref().map(|a| a.models.as_slice()));
+    if !prob.is_empty() {
+        return Err(prob);
+    }
+    let timeout_mins = match a.get("timeout_mins").filter(|v| !v.is_null()) {
+        Some(v) => match v.as_u64().filter(|&n| n >= 1) {
+            Some(n) => Some(n as u32),
+            None => return Err("timeout_mins must be >= 1".into()),
+        },
+        None => None,
+    };
+    let max_peer_turns = match a.get("max_peer_turns").filter(|v| !v.is_null()) {
+        Some(v) => match v.as_u64().filter(|&n| (1..=20).contains(&n)) {
+            Some(n) => Some(n as u32),
+            None => return Err("max_peer_turns must be between 1 and 20".into()),
+        },
+        None => None,
+    };
+    let lock = a["lock"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let after = str_list(&a["after"]);
+    let task = as_text(&a["task"]);
+    let brief_len = task.chars().count();
+    let workspace_id = forced_workspace.map(String::from).or_else(|| {
+        a["workspace"]
+            .as_str()
+            .or_else(|| a["workspace_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    });
+    let cohort =
+        cohort_override.or_else(|| a["cohort"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+    let arrival = arrival_override.or_else(|| {
+        let wait_all = flag(&a["wait_all"]);
+        if a["arrival"].as_str().is_some_and(|s| !s.trim().is_empty()) || wait_all {
+            normalize_arrival(a["arrival"].as_str(), wait_all).ok().map(String::from)
+        } else {
+            None
+        }
+    });
+    if a["arrival"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        normalize_arrival(a["arrival"].as_str(), flag(&a["wait_all"]))?;
+    }
+    let req = Summon {
+        name: as_text(&a["name"]),
+        task,
+        cwd: as_text(&a["cwd"]),
+        model: as_text(&a["model"]),
+        effort: a["effort"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        context: as_text(&a["context"]),
+        subagents: as_text(&a["subagent_model"]),
+        tools: a["tools"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
+        harness,
+        account: a["account"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        project: a["project"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        link: a["task_id"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        mode: a["mode"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        worktree: a["worktree"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        base_ref: a["base_ref"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        quiet: flag(&a["quiet"]),
+        ephemeral: flag(&a["ephemeral"]),
+        timeout_mins,
+        handoff_from: a["handoff_from"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        role: a["role"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        can_message: str_list(&a["can_message"]),
+        max_peer_turns,
+        lock,
+        after,
+        after_handoff: a.get("after_handoff").and_then(Value::as_bool),
+        workspace_id,
+        cohort,
+        arrival,
+        cohort_timeout_secs,
+        cohort_fail_fast,
+    };
+    Ok((req, brief_len))
+}
+
+pub(crate) async fn call_summon_with(
+    pool: &Pool,
+    usage: Option<&Usage>,
+    a: &Value,
+    forced_workspace: Option<&str>,
+) -> Value {
+    let cohort_timeout_secs = match a.get("cohort_timeout_mins").filter(|v| !v.is_null()) {
+        Some(v) => match v.as_u64().filter(|&n| n >= 1) {
+            Some(n) => Some(n as f64 * 60.0),
+            None => return text("cohort_timeout_mins must be >= 1", true),
+        },
+        None => None,
+    };
+    let fail_fast = flag(&a["fail_fast"]);
+    let confirmed = flag(&a["confirmed"]);
+    if let Some(batch) = a.get("batch").and_then(Value::as_array) {
+        if batch.is_empty() {
+            return text("summon: batch must contain at least one shikigami.", true);
+        }
+        let arrival = match normalize_arrival(a["arrival"].as_str(), flag(&a["wait_all"])) {
+            Ok(x) => x,
+            Err(e) => return text(&format!("summon: {e}"), true),
+        };
+        let cohort_name = a["cohort"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let top_ws = forced_workspace.map(String::from).or_else(|| {
+            a["workspace"]
+                .as_str()
+                .or_else(|| a["workspace_id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+        let mut reqs = Vec::with_capacity(batch.len());
+        let mut active_adds = 0usize;
+        for (i, raw) in batch.iter().enumerate() {
+            let merged = merge_batch_item(a, raw);
+            let (req, _) =
+                match parse_summon_item(pool, &merged, forced_workspace, None, None, cohort_timeout_secs, fail_fast) {
+                    Ok(x) => x,
+                    Err(e) => return text(&format!("batch[{i}]: {e}"), true),
+                };
+            if !pool.will_queue(req.lock.as_deref(), &req.after) {
+                active_adds += 1;
+            }
+            reqs.push(req);
+        }
+        if active_adds > 0 && pool.running() + active_adds > MAX_RUNNING && !confirmed {
+            return text(
+                &format!(
+                    "Running {} + {active_adds} new shikigami exceeds limit {MAX_RUNNING}. Ask the user before passing confirmed=true.",
+                    pool.running()
+                ),
+                true,
+            );
+        }
+        let (cohort_id, workers) =
+            match pool.summon_batch(reqs, cohort_name, arrival, top_ws, cohort_timeout_secs, fail_fast).await {
+                Ok(x) => x,
+                Err(e) => return text(&e, true),
+            };
+        let mut lines = vec![];
+        let mut head = format!("Summoned batch of {} shikigami", workers.len());
+        if let Some(cid) = &cohort_id {
+            head.push_str(&format!(" (cohort: {cid}, arrival: {arrival})"));
+        }
+        head.push(':');
+        lines.push(head);
+        for w in &workers {
+            let r = w.rec();
+            let mut item = format!("- {} ({}) [{}] in {} on {}", r.name, r.id, r.state, r.cwd, r.model);
+            if let Some((tid, _)) = pool.current(&r.id) {
+                item.push_str(&format!(", board {tid}"));
+            }
+            if let Some(ws_id) = &r.workspace_id {
+                item.push_str(&format!(", workspace {ws_id}"));
+            }
+            lines.push(item);
+        }
+        return text(&lines.join("\n"), false);
+    }
+
+    let arrival = match normalize_arrival(a["arrival"].as_str(), flag(&a["wait_all"])) {
+        Ok(x) => x,
+        Err(e) => return text(&format!("summon: {e}"), true),
+    };
+    let explicit_arrival = a["arrival"].as_str().is_some_and(|s| !s.trim().is_empty()) || flag(&a["wait_all"]);
+    let cohort_override = match a["cohort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => Some(c.to_string()),
+        None if explicit_arrival && arrival == ARRIVAL_COHORT => {
+            Some(format!("cohort-{}", crate::util::hex(&crate::util::random_bytes(3))))
+        }
+        None => None,
+    };
+    let (req, brief_len) = match parse_summon_item(
+        pool,
+        a,
+        forced_workspace,
+        cohort_override,
+        explicit_arrival.then(|| arrival.to_string()),
+        cohort_timeout_secs,
+        fail_fast,
+    ) {
+        Ok(x) => x,
+        Err(e) => return text(&e, true),
+    };
+    if !pool.will_queue(req.lock.as_deref(), &req.after) && pool.running() >= MAX_RUNNING && !confirmed {
+        return text(
+            &format!(
+                "Already {} shikigami running (limit {MAX_RUNNING}). Ask the user before passing confirmed=true.",
+                pool.running()
+            ),
+            true,
+        );
+    }
+    let w = match pool.summon(req).await {
+        Ok(w) => w,
+        Err(e) => return text(&e, true),
+    };
+    let r = w.rec();
+    let verb = if r.state == "queued" { "Queued" } else { "Summoned" };
+    let eff = r.effort.as_deref().unwrap_or("default");
+    let cap = if r.context_cap.is_empty() { "default" } else { r.context_cap.as_str() };
+    let sub = if r.subagents.is_empty() { String::new() } else { format!(", subagents on {}", r.subagents) };
+    let mut out = format!(
+        "{verb} {} ({}) in {} on {}, effort {eff}, mode {}, context {cap}{sub}.",
+        r.name,
+        r.id,
+        r.cwd,
+        r.model,
+        r.mode.as_deref().unwrap_or(&pool.mode)
+    );
+    if let Some(ws_id) = &r.workspace_id {
+        out.push_str(&format!(" Workspace: {ws_id}."));
+    }
+    if let Some(c) = &r.cohort {
+        let arr = r.arrival.as_deref().unwrap_or("each");
+        out.push_str(&format!(" Cohort: {c} ({arr})."));
+    }
+    if let Some(l) = &r.lock {
+        out.push_str(&format!(" Lock: {l}."));
+    }
+    if !r.after.is_empty() {
+        out.push_str(&format!(" After: {}.", r.after.join(", ")));
+    }
+    if let Some(role) = &r.role {
+        out.push_str(&format!(" Role: {role}."));
+    }
+    if r.quiet {
+        out.push_str(" Quiet.");
+    }
+    if r.ephemeral {
+        out.push_str(" Ephemeral.");
+    }
+    if let Some(m) = r.timeout_mins {
+        out.push_str(&format!(" Timeout: {m}m."));
+    }
+    if !r.can_message.is_empty() {
+        out.push_str(&format!(" Peers: {}.", r.can_message.join(", ")));
+    }
+    if let Some(wt) = &r.worktree {
+        out.push_str(&format!(" in its own worktree on branch {} ({}).", wt.branch, wt.path));
+    }
+    if let Some((tid, title)) = pool.current(&r.id) {
+        out.push_str(&format!(" Board: {tid} ({title})."));
+    }
+    if brief_len > BRIEF_SOFT_MAX {
+        out.push_str(&format!("\nHeads up: brief is {brief_len} chars (over {BRIEF_SOFT_MAX}); keep briefs focused."));
+    }
+    let home_s = home().display().to_string();
+    if r.cwd != home_s {
+        let others: Vec<String> = pool
+            .writers(&r.cwd)
+            .into_iter()
+            .filter(|o| o.id != r.id)
+            .map(|o| format!("{} ({})", o.name(), o.id))
+            .collect();
+        if !others.is_empty() {
+            out.push_str(&format!("\nHeads up: other active shikigami in the same checkout: {}.", others.join(", ")));
+        }
+    }
+    if let Some(u) = usage
+        && let Some(q) = u.quota_heads_up(&pool.harness_key(r.harness.as_deref()), &r.model)
+    {
+        out.push_str(&format!("\n{q}"));
+    }
+    text(&out, false)
 }
 
 fn effort_guide(quick: Option<&str>) -> String {
@@ -752,140 +1109,7 @@ impl Tools {
     }
 
     async fn tool_summon(&self, a: &Value) -> Value {
-        let harness = a["harness"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
-        let eff_h = harness.as_deref().or_else(|| self.pool.default_harness());
-        let agent = eff_h.and_then(|h| self.pool.agent(h));
-        let prob = summon_problem_for(a, agent.as_ref().map(|a| a.models.as_slice()));
-        if !prob.is_empty() {
-            return text(&prob, true);
-        }
-        let lock = a["lock"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
-        let after = Self::str_list(&a["after"]);
-        let confirmed = flag(&a["confirmed"]);
-        if !self.pool.will_queue(lock.as_deref(), &after) && self.pool.running() >= MAX_RUNNING && !confirmed {
-            return text(
-                &format!(
-                    "Already {} shikigami running (limit {MAX_RUNNING}). Ask the user before passing confirmed=true.",
-                    self.pool.running()
-                ),
-                true,
-            );
-        }
-        let timeout_mins = match a.get("timeout_mins").filter(|v| !v.is_null()) {
-            Some(v) => match v.as_u64().filter(|&n| n >= 1) {
-                Some(n) => Some(n as u32),
-                None => return text("timeout_mins must be >= 1", true),
-            },
-            None => None,
-        };
-        let max_peer_turns = match a.get("max_peer_turns").filter(|v| !v.is_null()) {
-            Some(v) => match v.as_u64().filter(|&n| (1..=20).contains(&n)) {
-                Some(n) => Some(n as u32),
-                None => return text("max_peer_turns must be between 1 and 20", true),
-            },
-            None => None,
-        };
-        let task = as_text(&a["task"]);
-        let brief_len = task.chars().count();
-        let req = Summon {
-            name: as_text(&a["name"]),
-            task,
-            cwd: as_text(&a["cwd"]),
-            model: as_text(&a["model"]),
-            effort: a["effort"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            context: as_text(&a["context"]),
-            subagents: as_text(&a["subagent_model"]),
-            tools: a["tools"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default(),
-            harness,
-            account: a["account"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            project: a["project"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            link: a["task_id"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            mode: a["mode"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            worktree: a["worktree"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            base_ref: a["base_ref"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            quiet: flag(&a["quiet"]),
-            ephemeral: flag(&a["ephemeral"]),
-            timeout_mins,
-            handoff_from: a["handoff_from"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            role: a["role"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            can_message: Self::str_list(&a["can_message"]),
-            max_peer_turns,
-            lock,
-            after,
-            after_handoff: a.get("after_handoff").and_then(Value::as_bool),
-        };
-        let w = match self.pool.summon(req).await {
-            Ok(w) => w,
-            Err(e) => return text(&e, true),
-        };
-        let r = w.rec();
-        let verb = if r.state == "queued" { "Queued" } else { "Summoned" };
-        let eff = r.effort.as_deref().unwrap_or("default");
-        let cap = if r.context_cap.is_empty() { "default" } else { r.context_cap.as_str() };
-        let sub = if r.subagents.is_empty() { String::new() } else { format!(", subagents on {}", r.subagents) };
-        let mut out = format!(
-            "{verb} {} ({}) in {} on {}, effort {eff}, mode {}, context {cap}{sub}.",
-            r.name,
-            r.id,
-            r.cwd,
-            r.model,
-            r.mode.as_deref().unwrap_or(&self.pool.mode)
-        );
-        if let Some(l) = &r.lock {
-            out.push_str(&format!(" Lock: {l}."));
-        }
-        if !r.after.is_empty() {
-            out.push_str(&format!(" After: {}.", r.after.join(", ")));
-        }
-        if let Some(role) = &r.role {
-            out.push_str(&format!(" Role: {role}."));
-        }
-        if r.quiet {
-            out.push_str(" Quiet.");
-        }
-        if r.ephemeral {
-            out.push_str(" Ephemeral.");
-        }
-        if let Some(m) = r.timeout_mins {
-            out.push_str(&format!(" Timeout: {m}m."));
-        }
-        if !r.can_message.is_empty() {
-            out.push_str(&format!(" Peers: {}.", r.can_message.join(", ")));
-        }
-        if let Some(wt) = &r.worktree {
-            out.push_str(&format!(" in its own worktree on branch {} ({}).", wt.branch, wt.path));
-        }
-        if let Some((tid, title)) = self.pool.current(&r.id) {
-            out.push_str(&format!(" Board: {tid} ({title})."));
-        }
-        if brief_len > BRIEF_SOFT_MAX {
-            out.push_str(&format!(
-                "\nHeads up: brief is {brief_len} chars (over {BRIEF_SOFT_MAX}); keep briefs focused."
-            ));
-        }
-        let home_s = home().display().to_string();
-        if r.cwd != home_s {
-            let others: Vec<String> = self
-                .pool
-                .writers(&r.cwd)
-                .into_iter()
-                .filter(|o| o.id != r.id)
-                .map(|o| format!("{} ({})", o.name(), o.id))
-                .collect();
-            if !others.is_empty() {
-                out.push_str(&format!(
-                    "\nHeads up: other active shikigami in the same checkout: {}.",
-                    others.join(", ")
-                ));
-            }
-        }
-        if let Some(q) = self.usage.quota_heads_up(&self.pool.harness_key(r.harness.as_deref()), &r.model) {
-            out.push_str(&format!("\n{q}"));
-        }
-        text(&out, false)
+        call_summon_with(&self.pool, Some(&self.usage), a, None).await
     }
 
     fn tool_workers(&self, a: &Value) -> Value {
@@ -894,8 +1118,21 @@ impl Tools {
             let rows = self.pool.metrics(&self.cost, &self.worker_events, only);
             return text(&crate::metrics::text(&rows), false);
         }
+        let ws_filter = a["workspace"]
+            .as_str()
+            .or_else(|| a["workspace_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|k| self.pool.thread(k).map_or_else(|| k.to_string(), |t| t.id.clone()));
+        let cohort_filter = a["cohort"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let matches_filters = |r: &Value| {
+            let ws_ok = ws_filter.as_deref().is_none_or(|ws| r["workspace_id"].as_str() == Some(ws));
+            let c_ok = cohort_filter.is_none_or(|c| r["cohort"].as_str().is_some_and(|rc| rc.eq_ignore_ascii_case(c)));
+            ws_ok && c_ok
+        };
         if flag(&a["archived"]) {
-            let rows: Vec<Value> = self.pool.archived_list(50).iter().map(|r| self.pool.info(r)).collect();
+            let rows: Vec<Value> =
+                self.pool.archived_list(50).iter().map(|r| self.pool.info(r)).filter(matches_filters).collect();
             if rows.is_empty() {
                 return text("No archived shikigami.", false);
             }
@@ -905,7 +1142,7 @@ impl Tools {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|r| r["archived"] != true)
+            .filter(|r| r["archived"] != true && matches_filters(r))
             .cloned()
             .collect();
         if rows.is_empty() {
@@ -931,6 +1168,13 @@ impl Tools {
                 s.push_str(&format!(" (worktree on {br} of {repo})"));
             }
         }
+        if let Some(ws) = r["workspace_name"].as_str().or_else(|| r["workspace_id"].as_str()).filter(|x| !x.is_empty())
+        {
+            s.push_str(&format!(", workspace {ws}"));
+        }
+        if let Some(c) = r["cohort"].as_str().filter(|x| !x.is_empty()) {
+            s.push_str(&format!(", cohort {c}"));
+        }
         if let Some(l) = r["lock"].as_str().filter(|l| !l.is_empty()) {
             s.push_str(&format!(", lock {l}"));
         }
@@ -953,6 +1197,34 @@ impl Tools {
     }
 
     fn tool_peek(&self, a: &Value) -> Value {
+        let do_flush = flag(&a["flush"]);
+        if let Some(cid) = a["cohort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(c) = self.pool.cohort(cid) else {
+                return text(&format!("No cohort named \"{cid}\"."), true);
+            };
+            if do_flush
+                && !c.settled
+                && let Some(sum) = self.pool.flush_cohort(&c.id, "peek")
+            {
+                return text(&sum, false);
+            }
+            let mut lines = vec![format!(
+                "Cohort \"{}\" (arrival: {}, settled: {}, {} member(s)):",
+                c.id,
+                c.arrival,
+                c.settled,
+                c.members.len()
+            )];
+            for wid in &c.members {
+                if let Some(w) = self.pool.get(wid) {
+                    let r = w.rec();
+                    lines.push(format!("- {} ({}) [{}]: {}", r.name, r.id, r.state, first_line(&r.summary, 160)));
+                } else {
+                    lines.push(format!("- {wid} [missing]"));
+                }
+            }
+            return text(&lines.join("\n"), false);
+        }
         let key = as_text(&a["worker"]);
         let (full, count, offset, tail_chars) = (
             flag(&a["full"]),
@@ -961,6 +1233,9 @@ impl Tools {
             a["tail_chars"].as_u64().filter(|&n| n >= 1).map(|n| n as usize),
         );
         if let Some(w) = self.pool.find(&key) {
+            if do_flush && let Some(cid) = self.pool.cohort_holds_worker(&w.id) {
+                self.pool.flush_cohort(&cid, "peek");
+            }
             let r = w.rec();
             let path = self.pool.state().join("workers").join(format!("{}.jsonl", w.id));
             let head = format!("{} ({}) [{}] in {}", r.name, r.id, r.state, r.cwd);
@@ -1106,13 +1381,32 @@ impl Tools {
     }
 
     async fn tool_stop(&self, a: &Value) -> Value {
+        if let Some(cid) = a["cohort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(c) = self.pool.cohort(cid) else {
+                return text(&format!("No cohort named \"{cid}\"."), true);
+            };
+            let mut stopped = vec![];
+            for wid in &c.members {
+                if let Some(w) = self.pool.get(wid) {
+                    let st = w.state();
+                    if stoppable(&st) {
+                        w.stop().await;
+                        stopped.push(format!("{}: stopping", w.name()));
+                    } else {
+                        stopped.push(format!("{}: not running ({st})", w.name()));
+                    }
+                }
+            }
+            self.pool.flush_cohort(&c.id, "stop");
+            return text(&format!("Cohort \"{}\":\n{}", c.id, stopped.join("\n")), false);
+        }
         let keys = if let Some(s) = a["worker"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             vec![s.to_string()]
         } else {
             Self::str_list(&a["workers"])
         };
         if keys.is_empty() {
-            return text("worker or workers is required", true);
+            return text("worker, workers, or cohort is required", true);
         }
         if keys.len() == 1 && a["workers"].is_null() {
             let Some(w) = self.pool.find(&keys[0]) else {
@@ -1123,9 +1417,12 @@ impl Tools {
                 return text(&format!("{} is not running ({st}).", w.name()), false);
             }
             w.stop().await;
+            if let Some(cid) = self.pool.cohort_holds_worker(&w.id) {
+                self.pool.flush_cohort(&cid, "stop");
+            }
             return text(&format!("Stopping {}.", w.name()), false);
         }
-        let (mut out, mut seen) = (vec![], HashSet::new());
+        let (mut out, mut seen, mut cohorts_to_flush) = (vec![], HashSet::new(), HashSet::new());
         for k in keys {
             let Some(w) = self.pool.find(&k) else {
                 out.push(format!("{k}: no such shikigami"));
@@ -1137,17 +1434,56 @@ impl Tools {
             let st = w.state();
             if stoppable(&st) {
                 w.stop().await;
+                if let Some(cid) = self.pool.cohort_holds_worker(&w.id) {
+                    cohorts_to_flush.insert(cid);
+                }
                 out.push(format!("{}: stopping", w.name()));
             } else {
                 out.push(format!("{}: not running ({st})", w.name()));
             }
         }
+        for cid in cohorts_to_flush {
+            self.pool.flush_cohort(&cid, "stop");
+        }
         text(&out.join("\n"), false)
     }
 
     async fn tool_archive(&self, a: &Value) -> Value {
+        let ws_key = a["workspace"].as_str().or_else(|| a["thread"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(wk) = ws_key {
+            let Some(w) = self.pool.thread(wk) else {
+                return text(&format!("No workspace named \"{wk}\"."), true);
+            };
+            let post_summary = a.get("summary").and_then(Value::as_bool).unwrap_or(true);
+            let custom = a["summary_text"].as_str();
+            return match self.pool.archive_workspace(&w, true, post_summary, custom) {
+                Ok(Some(_)) => text(
+                    &format!("Archived workspace \"{}\" ({}) and posted summary to main chat.", w.name(), w.id),
+                    false,
+                ),
+                Ok(None) => text(&format!("Archived workspace \"{}\" ({}).", w.name(), w.id), false),
+                Err(e) => text(&e.to_string(), true),
+            };
+        }
         let key = as_text(&a["worker"]);
-        let Some(w) = self.pool.find(&key) else { return text(&format!("No shikigami named \"{key}\"."), true) };
+        if key.trim().is_empty() {
+            return text("worker or workspace is required", true);
+        }
+        let Some(w) = self.pool.find(&key) else {
+            if let Some(ws) = self.pool.thread(&key) {
+                let post_summary = a.get("summary").and_then(Value::as_bool).unwrap_or(true);
+                let custom = a["summary_text"].as_str();
+                return match self.pool.archive_workspace(&ws, true, post_summary, custom) {
+                    Ok(Some(_)) => text(
+                        &format!("Archived workspace \"{}\" ({}) and posted summary to main chat.", ws.name(), ws.id),
+                        false,
+                    ),
+                    Ok(None) => text(&format!("Archived workspace \"{}\" ({}).", ws.name(), ws.id), false),
+                    Err(e) => text(&e.to_string(), true),
+                };
+            }
+            return text(&format!("No shikigami or workspace named \"{key}\"."), true);
+        };
         let st = w.state();
         if !ENDED.contains(&st.as_str()) {
             return text(&format!("Not archived: {} has not ended ({st}); stop it first.", w.name()), true);
@@ -1586,7 +1922,10 @@ impl Tools {
                 let (mut live, mut arch) = (vec![], vec![]);
                 for w in self.pool.threads() {
                     let r = w.rec();
-                    let line = format!("{} \"{}\" [{}]: {}", r.id, r.name, r.state, first_line(&r.summary, 120));
+                    let nw = self.pool.workspace_workers(&r.id).len();
+                    let ws_tag = if nw > 0 { format!(", {nw} shikigami") } else { String::new() };
+                    let line =
+                        format!("{} \"{}\" [{}{ws_tag}]: {}", r.id, r.name, r.state, first_line(&r.summary, 120));
                     if self.pool.archive.thread(&r) {
                         arch.push(line);
                     } else {
@@ -1640,11 +1979,47 @@ impl Tools {
                 });
                 match self
                     .pool
-                    .start_thread(NewThread { text: body, shown: None, files: vec![], quote, by_seimei: true })
+                    .start_thread(NewThread {
+                        text: body,
+                        shown: None,
+                        files: vec![],
+                        quote,
+                        by_seimei: true,
+                        ..NewThread::default()
+                    })
                     .await
                 {
                     Ok(w) => text(&format!("Started the side thread \"{}\" ({}).", w.name(), w.id), false),
                     Err(e) => text(&e, true),
+                }
+            }
+            "fork" => {
+                let title = a["title"].as_str().or_else(|| a["name"].as_str());
+                let body = a["text"].as_str();
+                let limit = a["limit"].as_u64().map(|n| n as usize);
+                match self.pool.fork_workspace(title, body, &self.events, limit, true).await {
+                    Ok(w) => {
+                        let n = w.with_rec(|r| r.thread.as_ref().and_then(|t| t.forked_count).unwrap_or(0));
+                        text(
+                            &format!("Forked workspace \"{}\" ({}) with {n} recent message(s).", w.name(), w.id),
+                            false,
+                        )
+                    }
+                    Err(e) => text(&e, true),
+                }
+            }
+            "archive" => {
+                let k = as_text(&a["thread"]);
+                let Some(w) = self.pool.thread(&k) else { return text(&format!("No workspace \"{k}\"."), true) };
+                let post_summary = a.get("summary").and_then(Value::as_bool).unwrap_or(true);
+                let custom = a["summary_text"].as_str();
+                match self.pool.archive_workspace(&w, true, post_summary, custom) {
+                    Ok(Some(_)) => text(
+                        &format!("Archived workspace \"{}\" ({}) and posted summary to main chat.", w.name(), w.id),
+                        false,
+                    ),
+                    Ok(None) => text(&format!("Archived workspace \"{}\" ({}).", w.name(), w.id), false),
+                    Err(e) => text(&e.to_string(), true),
                 }
             }
             "offer" => {

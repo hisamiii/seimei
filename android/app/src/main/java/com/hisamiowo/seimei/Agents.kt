@@ -369,6 +369,26 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(16.
             },
           modifier = Modifier.weight(1f, fill = false)
         )
+        if (a.workerCount > 0)
+          Text(
+            if (a.activeWorkers > 0) "${a.activeWorkers}/${a.workerCount}" else "${a.workerCount}a",
+            Modifier.padding(start = 8.dp)
+              .clip(RoundedCornerShape(8.dp))
+              .background(Colors.secondaryContainer)
+              .padding(horizontal = 6.dp, vertical = 1.dp),
+            style = Type.labelSmall,
+            color = Colors.onSecondaryContainer
+          )
+        if (a.cohort.isNotEmpty())
+          Text(
+            "cohort: ${a.cohort}",
+            Modifier.padding(start = 8.dp)
+              .clip(RoundedCornerShape(8.dp))
+              .background(Colors.tertiaryContainer)
+              .padding(horizontal = 6.dp, vertical = 1.dp),
+            style = Type.labelSmall,
+            color = Colors.onTertiaryContainer
+          )
         if (a.sent > 0)
           Text(
             "Sent",
@@ -471,8 +491,7 @@ private fun sessionStoppable(pg: Page): Boolean =
     if (pg.row.has("stoppable")) pg.row.optBoolean("stoppable") else (pg.reach == null || pg.row.str("kind") == "dsh")
 
 fun blocked(pg: Page): String? {
-  if (pg.kind == "worker") return null
-  if (pg.kind == "thread") return if (pg.row.str("shikigami").isNotEmpty()) "Now an agent" else null
+  if (pg.kind == "worker" || pg.kind == "thread") return null
   val ask = pg.ask
   pg.reach?.let {
     if (pg.via !in setOf("seimei", "job") || ask != null) return if (ask != null) "Answer on the server" else it
@@ -555,8 +574,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
         },
         trailing = {
           if (
-            thread && !draft && pg.row.str("shikigami").isEmpty() &&
-              pg.items.any { it is Item.Msg && it.role == "assistant" }
+            thread && !draft && pg.items.any { it is Item.Msg && it.role == "assistant" }
           )
             HeaderButton("Share", "Send to ${vm.brand}") { sending = true }
           if (!thread && canHand)
@@ -569,15 +587,17 @@ fun AgentPage(vm: Seimei, pg: Page) {
           if (!draft) ContextRing(a.context) { pg.details = true }
         }
       ) {
-        Text(if (draft) "New side thread" else a.name, style = Type.titleLarge, maxLines = 1,
+        Text(if (draft) "New workspace" else a.name, style = Type.titleLarge, maxLines = 1,
           overflow = TextOverflow.Ellipsis
         )
         if (thread) {
+          val wc = pg.row.optInt("worker_count")
           val word =
             if (draft) "New"
             else if (a.state == "work") "Working"
-            else if (pg.row.str("shikigami").isNotEmpty()) "Agent" else "Idle"
-          Text(listOf(pg.row.str("model"), word).filter { it.isNotEmpty() }.joinToString(", "),
+            else "Idle"
+          val agentNote = if (wc > 0) "$wc ${if (wc == 1) "agent" else "agents"}" else ""
+          Text(listOf(pg.row.str("model"), word, agentNote).filter { it.isNotEmpty() }.joinToString(", "),
             Modifier.padding(top = 2.dp), style = Type.labelMedium, maxLines = 1,
             color = if (a.state == "work") Colors.primary else Palette.text3
           )
@@ -611,9 +631,30 @@ fun AgentPage(vm: Seimei, pg: Page) {
           )
         }
       }
-      if (thread && pg.row.str("shikigami").isNotEmpty())
-        AgentNotice(Icons.check, "Became an agent", "Open") { vm.openWorker(pg.row.str("shikigami")) }
-      else if (a.archived)
+      val wsKids = if (thread) {
+        val arr = pg.row.optJSONArray("workers")
+        List(arr?.length() ?: 0) { i -> arr!!.optJSONObject(i) }.filterNotNull()
+      } else emptyList()
+      if (wsKids.isNotEmpty()) {
+        Row(
+          Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          for (cw in wsKids) {
+            val cid = cw.str("id")
+            val lbl = buildString {
+              append(cw.str("name").ifEmpty { cid })
+              append(" (")
+              append(cw.str("state"))
+              append(")")
+              val coh = cw.str("cohort")
+              if (coh.isNotEmpty()) append(" · $coh")
+            }
+            AssistChip(onClick = { vm.openWorker(cid) }, label = { Text(lbl, style = Type.labelMedium) })
+          }
+        }
+      }
+      if (a.archived)
         AgentNotice(Icons.shelf,
           if (pg.kind != "session") "Archived. A message brings it back." else "Archived, still running", "Unarchive"
         ) { vm.setArchived(a, false) }
@@ -1109,6 +1150,8 @@ fun Details(vm: Seimei, pg: Page) {
           if (v.isNotEmpty()) add(Triple(k, v, mono))
         }
         fact("Harness", harnessDisplay)
+        fact("Workspace", r.str("workspace_name").ifEmpty { r.str("workspace_id") })
+        fact("Cohort", r.str("cohort"))
         if (!tunable || !hasModel) fact("Model", r.str("model"))
         if (!tunable && effortText.isNotEmpty()) fact("Effort", effortText)
         if (!tunable && pg.kind == "worker") fact("Wakeups", if (r.optBoolean("quiet")) "Muted" else "On")

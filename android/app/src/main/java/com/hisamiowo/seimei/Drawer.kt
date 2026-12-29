@@ -118,12 +118,14 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       }
       DrawerItem("Search", { Ico(Icons.search) }, selected = tab == "search") { pick { vm.show("search") } }
       Spacer(Modifier.height(8.dp))
-      DrawerHead("Side threads", tab == "threads") { pick { vm.show("threads") } }
+      DrawerHead("Workspaces", tab == "threads") { pick { vm.show("threads") } }
       for (t in vm.threads.take(RECENT_THREADS)) {
         val tid = t.str("id")
         val u = t.optInt("unread")
+        val wc = t.optInt("worker_count")
+        val trailText = if (u > 0) (if (u > 99) "99+" else "$u") else if (wc > 0) "${wc}a" else null
         DrawerItem(t.str("name"), { Ico(Icons.thread) }, selected = vm.page?.kind == "thread" && vm.page?.id == tid,
-          trail = if (u > 0) ({ DrawerBadge(if (u > 99) "99+" else "$u", bold = true) }) else null
+          trail = trailText?.let { { DrawerBadge(it, bold = u > 0) } }
         ) {
           pick { vm.openThread(tid) }
         }

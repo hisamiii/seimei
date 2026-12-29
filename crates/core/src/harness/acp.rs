@@ -167,8 +167,7 @@ impl Session {
         let is_dispatcher = matches!(spec.role, Role::Dispatcher { .. });
         let own_name = match spec.role {
             Role::Dispatcher { .. } => Some("seimei"),
-            Role::Worker => Some("shikigami"),
-            Role::Thread => None,
+            Role::Worker | Role::Thread => Some("shikigami"),
         };
         let (mut http, mut stdio) = (Map::new(), Map::new());
         if let Some(own) = own_name {
@@ -873,9 +872,11 @@ pub fn acp_worker_mode(mode: &str, tool: &str, input: &Value, cwd: &Path, own: &
     acp_mode(mode, tool, own)
 }
 
-pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String]) -> Mode {
-    if !THREAD_TOOLS.contains(&tool) {
-        Mode::Deny("side threads are read-only".into())
+pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String], own: &[String]) -> Mode {
+    if own.iter().any(|o| o == tool) {
+        Mode::Allow
+    } else if !THREAD_TOOLS.contains(&tool) {
+        Mode::Deny("workspaces are read-only directly; summon a shikigami for edits or commands".into())
     } else if path_denied(input, cwd, denied) {
         Mode::Deny("that path is denied".into())
     } else {

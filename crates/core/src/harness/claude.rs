@@ -265,13 +265,15 @@ fn options(spec: Spec) -> Options {
         ),
         Role::Thread => {
             opts.permission_mode = Some("dontAsk".into());
-            opts.allowed_tools = THREAD_TOOLS.map(String::from).to_vec();
+            opts.allowed_tools =
+                THREAD_TOOLS.into_iter().map(String::from).chain(std::iter::once("mcp__shikigami".into())).collect();
+            opts.sdk_mcp_servers = vec!["shikigami".into()];
             opts.system_prompt = SystemPrompt::Custom(spec.prompt);
             opts.skills = Some(vec![]);
             opts.hooks = harness::hooks(&["done", "style"]);
             opts.settings = Some(harness::settings(&spec.deny, None));
             opts.extra_args = vec![
-                ("name".into(), Some(format!("side thread {}", spec.label))),
+                ("name".into(), Some(format!("workspace {}", spec.label))),
                 ("tools".into(), Some(THREAD_TOOLS.join(","))),
                 ("strict-mcp-config".into(), None),
             ];

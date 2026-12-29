@@ -1,13 +1,16 @@
-//! Side threads: small read-only chats for tangents, kept out of the dispatcher's context.
+//! Workspaces (evolved side threads): focused sub-orchestrators with 0..N child shikigami.
 
 use super::*;
 
 pub const THREAD_TOOLS: [&str; 5] = ["WebSearch", "WebFetch", "Read", "Grep", "Glob"];
 pub const THREAD_AUTO: f64 = 24.0 * 3600.0;
 const TRANSCRIPT_MAX: usize = 20_000;
+const FORK_MAX_MSGS: usize = 12;
+const FORK_MAX_CHARS: usize = 6_000;
+const ARCHIVE_SUMMARY_MAX: usize = 900;
 const PROMPT: &str = include_str!("thread.txt");
-const SUMMARY: &str = "[seimei] The user sends this thread to seimei's main chat now. Write a short summary of the whole \
-                       thread for seimei: what was asked, what you found, and the answer, in a few sentences. Reply \
+const SUMMARY: &str = "[seimei] The user sends this workspace to seimei's main chat now. Write a short summary of the whole \
+                       workspace for seimei: what was asked, what you found, and the answer, in a few sentences. Reply \
                        with the summary only.";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -20,6 +23,16 @@ pub struct Thread {
     pub sent: u32,
     pub shikigami: Option<String>,
     pub seimei_asked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_context: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub fork_context_injected: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub archive_summary_sent: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -31,11 +44,15 @@ pub struct Quote {
 
 #[derive(Default)]
 pub struct NewThread {
+    pub name: Option<String>,
     pub text: String,
     pub shown: Option<String>,
     pub files: Vec<Value>,
     pub quote: Option<Quote>,
     pub by_seimei: bool,
+    pub fork_context: Option<String>,
+    pub forked_from: Option<i64>,
+    pub forked_count: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -57,6 +74,13 @@ struct ThreadRow<'a> {
     archived: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     context: Option<Value>,
+    workers: Vec<Value>,
+    worker_count: usize,
+    active_workers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forked_from: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forked_count: Option<usize>,
 }
 
 pub fn prompt(about: &str) -> String {
@@ -165,8 +189,29 @@ impl Pool {
         ts.iter().find(|w| w.id == key).or_else(|| ts.iter().find(|w| w.name().eq_ignore_ascii_case(key))).cloned()
     }
 
+    pub fn workspace_workers(&self, ws_id: &str) -> Vec<Arc<Worker>> {
+        let legacy =
+            self.thread(ws_id).and_then(|t| t.with_rec(|r| r.thread.as_ref().and_then(|x| x.shikigami.clone())));
+        self.workspace_workers_for(ws_id, legacy.as_deref())
+    }
+
+    fn workspace_workers_for(&self, ws_id: &str, legacy: Option<&str>) -> Vec<Arc<Worker>> {
+        let mut out: Vec<Arc<Worker>> = self
+            .newest_first()
+            .into_iter()
+            .filter(|w| {
+                w.with_rec(|r| {
+                    r.state != "released" && (r.workspace_id.as_deref() == Some(ws_id) || legacy == Some(r.id.as_str()))
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| b.with_rec(|r| r.updated).total_cmp(&a.with_rec(|r| r.updated)));
+        out
+    }
+
     pub fn thread_row(&self, w: &Worker) -> Value {
-        w.with_rec(|r| self.thread_row_with(w, r, self.archive.thread(r), None))
+        let r = w.rec();
+        self.thread_row_with(w, &r, self.archive.thread(&r), None)
     }
 
     fn thread_row_with(&self, w: &Worker, r: &Record, archived: bool, context: Option<Value>) -> Value {
@@ -179,6 +224,37 @@ impl Pool {
         };
         let harness =
             r.harness.as_deref().map(crate::harness::canonical_id).filter(|h| !h.is_empty()).unwrap_or(harness::KIND);
+        let children = self.workspace_workers_for(&r.id, t.and_then(|x| x.shikigami.as_deref()));
+        let active_workers = children
+            .iter()
+            .filter(|cw| {
+                let st = cw.state();
+                ACTIVE.contains(&st.as_str()) || matches!(st.as_str(), "starting" | "queued")
+            })
+            .count();
+        let workers: Vec<Value> = children
+            .iter()
+            .map(|cw| {
+                cw.with_rec(|cr| {
+                    let mut v = json!({
+                        "id": cr.id,
+                        "name": cr.name,
+                        "state": cr.state,
+                        "model": cr.model,
+                        "summary": first_line(&cr.summary, 160),
+                        "updated": cr.updated,
+                    });
+                    if let Some(c) = &cr.cohort {
+                        v["cohort"] = json!(c);
+                    }
+                    if let Some(q) = &cr.question {
+                        v["question"] = json!(q);
+                    }
+                    v
+                })
+            })
+            .collect();
+        let worker_count = workers.len();
         serde_json::to_value(ThreadRow {
             id: &r.id,
             name: &r.name,
@@ -196,6 +272,11 @@ impl Pool {
             quote: t.and_then(|t| t.quote.as_ref()),
             archived,
             context,
+            workers,
+            worker_count,
+            active_workers,
+            forked_from: t.and_then(|t| t.forked_from),
+            forked_count: t.and_then(|t| t.forked_count),
         })
         .unwrap()
     }
@@ -203,19 +284,99 @@ impl Pool {
     pub fn thread_listing(&self) -> Value {
         let (mut list, mut archived) = (vec![], 0);
         for w in self.threads() {
-            w.with_rec(|r| {
-                if self.archive.thread(r) {
-                    archived += 1;
-                } else {
-                    list.push(self.thread_row_with(&w, r, false, Some(brief_of(r).context)));
-                }
-            });
+            let r = w.rec();
+            if self.archive.thread(&r) {
+                archived += 1;
+            } else {
+                list.push(self.thread_row_with(&w, &r, false, Some(brief_of(&r).context)));
+            }
         }
         json!({"type": "threads", "list": list, "archived": archived})
     }
 
+    pub fn fork_context_snapshot(events: &EventLog, max_msgs: usize, max_chars: usize) -> (String, usize, Option<i64>) {
+        let recent = events.before(None, 200);
+        let mut items: Vec<(i64, String, String)> = vec![];
+        for ev in recent.into_iter().rev() {
+            if ev["lane"] == "t" {
+                continue;
+            }
+            let kind = ev["type"].as_str().unwrap_or("");
+            if !matches!(kind, "user" | "assistant") {
+                continue;
+            }
+            if ev.get("command").is_some() {
+                continue;
+            }
+            let txt = ev["text"].as_str().unwrap_or("").trim();
+            if txt.is_empty() || txt.starts_with("/fork") {
+                continue;
+            }
+            let id = ev["id"].as_i64().unwrap_or(0);
+            items.push((id, kind.to_string(), chars(txt, 1200)));
+            if items.len() >= max_msgs {
+                break;
+            }
+        }
+        items.reverse();
+        let last_id = items.last().map(|(id, _, _)| *id);
+        let mut lines = vec![];
+        let mut used = 0usize;
+        for (_, kind, txt) in items.iter().rev() {
+            let line = format!("[{kind}] {txt}");
+            let len = line.chars().count() + 1;
+            if used + len > max_chars && !lines.is_empty() {
+                break;
+            }
+            used += len;
+            lines.push(line);
+        }
+        lines.reverse();
+        let count = lines.len();
+        (lines.join("\n"), count, last_id)
+    }
+
+    pub async fn fork_workspace(
+        &self,
+        title: Option<&str>,
+        text: Option<&str>,
+        events: &EventLog,
+        limit: Option<usize>,
+        by_seimei: bool,
+    ) -> Result<Arc<Worker>, String> {
+        let max_msgs = limit.unwrap_or(FORK_MAX_MSGS).clamp(1, 50);
+        let (snap, count, last_id) = Self::fork_context_snapshot(events, max_msgs, FORK_MAX_CHARS);
+        let clean_title = title.map(str::trim).filter(|s| !s.is_empty()).map(|s| chars(s, 60));
+        let prompt = text.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+        let name = clean_title.clone().unwrap_or_else(|| {
+            if !prompt.is_empty() {
+                thread_name(prompt)
+            } else if !snap.is_empty() {
+                let first_user =
+                    snap.lines().rev().find_map(|l| l.strip_prefix("[user] ")).unwrap_or("forked workspace");
+                thread_name(first_user)
+            } else {
+                "forked workspace".into()
+            }
+        });
+        let fork_context = (!snap.is_empty()).then_some(snap);
+        self.start_thread(NewThread {
+            name: Some(name),
+            text: prompt.into(),
+            shown: (!prompt.is_empty()).then(|| prompt.into()),
+            files: vec![],
+            quote: None,
+            by_seimei,
+            fork_context,
+            forked_from: last_id,
+            forked_count: Some(count),
+        })
+        .await
+    }
+
     pub async fn start_thread(&self, t: NewThread) -> Result<Arc<Worker>, String> {
-        if t.text.trim().is_empty() {
+        let is_fork = t.forked_count.is_some() || t.fork_context.is_some();
+        if t.text.trim().is_empty() && !is_fork {
             return Err("a thread starts with a message".into());
         }
         let (at, harness, reg) = (now(), self.thread_harness().map(String::from), self.registry());
@@ -225,21 +386,35 @@ impl Pool {
                 .unwrap_or_else(|_| e.resolve_model(None).unwrap_or_else(|_| e.id.clone())),
             None => crate::plan::get().work.clone(),
         };
+        let explicit_name = t.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| chars(s, 60));
+        let named = explicit_name.is_some();
+        let name = explicit_name.unwrap_or_else(|| thread_name(t.shown.as_deref().unwrap_or(&t.text)));
+        let summary = if t.text.trim().is_empty() && is_fork {
+            let n = t.forked_count.unwrap_or(0);
+            if n > 0 { format!("Forked from main chat ({n} messages)") } else { "Forked from main chat".into() }
+        } else {
+            String::new()
+        };
         let rec = Record {
             id: hex(&random_bytes(4)),
-            name: thread_name(t.shown.as_deref().unwrap_or(&t.text)),
+            name,
             task: t.shown.clone().unwrap_or_else(|| t.text.clone()),
-            cwd: home().display().to_string(),
+            cwd: self.last_cwd(),
             model,
             subagents: crate::plan::get().quick.clone(),
             session_id: uuid4(),
-            state: "starting".into(),
+            state: if t.text.trim().is_empty() { "idle" } else { "starting" }.into(),
             created: at,
             updated: at,
+            summary,
             harness,
             thread: Some(Thread {
                 quote: t.quote.clone(),
                 by: if t.by_seimei { "seimei".into() } else { String::new() },
+                named,
+                forked_from: t.forked_from,
+                forked_count: t.forked_count,
+                fork_context: t.fork_context.clone(),
                 ..Thread::default()
             }),
             ..Record::default()
@@ -248,7 +423,27 @@ impl Pool {
             EventLog::open(&self.state.join("threads").join(format!("{}.jsonl", rec.id))).map_err(|e| e.to_string())?;
         let w = Worker::new(rec, log, self.me.clone());
         self.threads.lock().unwrap().push(w.clone());
+        if is_fork {
+            let n = t.forked_count.unwrap_or(0);
+            let mut ev = json!({
+                "type": "system",
+                "kind": "fork",
+                "text": if n > 0 {
+                    format!("Forked from main chat ({n} recent messages).")
+                } else {
+                    "Forked from main chat.".into()
+                },
+                "forked_count": n,
+            });
+            if let Some(fid) = t.forked_from {
+                ev["forked_from"] = json!(fid);
+            }
+            w.add(ev);
+        }
         self.changed_threads();
+        if t.text.trim().is_empty() {
+            return Ok(w);
+        }
         let (mut extra, shown, mut text) =
             (Map::new(), t.shown.clone().unwrap_or_else(|| t.text.clone()), t.text.clone());
         if let Some(q) = &t.quote {
@@ -273,21 +468,30 @@ impl Pool {
         by_seimei: bool,
         mut extra: Map<String, Value>,
     ) -> Result<(), String> {
-        if let Some(s) = w.with_rec(|r| r.thread.as_ref().ok_or("not a side thread").map(|t| t.shikigami.clone()))? {
-            return Err(format!(
-                "it became the shikigami {}: message that instead",
-                self.get(&s).map_or(s, |sw| sw.name())
-            ));
-        }
-        let text = if by_seimei {
+        let fork_ctx = w.with_rec(|r| {
+            let t = r.thread.as_ref().ok_or("not a workspace")?;
+            Ok::<_, String>((!t.fork_context_injected).then(|| t.fork_context.clone()).flatten())
+        })?;
+        let mut body = if by_seimei {
             extra.insert("from".into(), json!("seimei"));
             format!("[seimei] {text}")
         } else {
             text.into()
         };
-        let shown = shown.map(String::from).or_else(|| by_seimei.then(|| text["[seimei] ".len()..].into()));
-        w.edit(|r| r.thread.as_mut().expect("a thread").seimei_asked = by_seimei);
-        w.send_with(&text, shown.as_deref(), files, extra).await?;
+        let shown = shown.map(String::from).or_else(|| by_seimei.then(|| body["[seimei] ".len()..].into()));
+        if let Some(ctx) = &fork_ctx
+            && !ctx.is_empty()
+        {
+            body = format!("[Forked context from main chat]\n{ctx}\n\n{body}");
+        }
+        w.edit(|r| {
+            let t = r.thread.as_mut().expect("a thread");
+            t.seimei_asked = by_seimei;
+            if fork_ctx.is_some() {
+                t.fork_context_injected = true;
+            }
+        });
+        w.send_with(&body, shown.as_deref(), files, extra).await?;
         if !by_seimei {
             self.thread_seen(w, w.log.last_id());
         }
@@ -344,9 +548,106 @@ impl Pool {
     }
 
     pub fn set_thread_archived(&self, w: &Worker, on: bool) -> std::io::Result<()> {
-        self.archive.set(&format!("t:{}", w.id), on)?;
-        self.events.flash(self.thread_listing());
+        let _ = self.archive_workspace(w, on, false, None)?;
         Ok(())
+    }
+
+    pub fn build_archive_summary(&self, w: &Worker, custom: Option<&str>) -> Option<String> {
+        let r = w.rec();
+        let children = self.workspace_workers(&r.id);
+        let custom_clean = custom.map(str::trim).filter(|s| !s.is_empty());
+        let last_assistant = w
+            .log
+            .after(0)
+            .into_iter()
+            .rev()
+            .find(|e| e["type"] == "assistant" && !as_text(&e["text"]).trim().is_empty())
+            .map(|e| as_text(&e["text"]).trim().to_string());
+        if custom_clean.is_none() && last_assistant.is_none() && children.is_empty() {
+            return None;
+        }
+        let mut lines = vec![format!("Workspace \"{}\" ({}) archived.", r.name, r.id)];
+        if let Some(c) = custom_clean {
+            lines.push(chars(c, 500));
+        } else if let Some(ans) = last_assistant {
+            lines.push(chars(&ans, 400));
+        } else if !r.summary.trim().is_empty() {
+            lines.push(chars(r.summary.trim(), 300));
+        }
+        if !children.is_empty() {
+            lines.push(format!("Shikigami ({}):", children.len()));
+            for cw in children.iter().take(6) {
+                let cr = cw.rec();
+                let s = if !cr.summary.trim().is_empty() { first_line(&cr.summary, 120) } else { cr.state.clone() };
+                lines.push(format!("- {} [{}]: {s}", cr.name, cr.state));
+            }
+            if children.len() > 6 {
+                lines.push(format!("- (+{} more)", children.len() - 6));
+            }
+        }
+        Some(chars(&lines.join("\n"), ARCHIVE_SUMMARY_MAX))
+    }
+
+    pub fn archive_workspace(
+        &self,
+        w: &Worker,
+        on: bool,
+        post_summary: bool,
+        custom_summary: Option<&str>,
+    ) -> std::io::Result<Option<String>> {
+        self.archive.set(&format!("t:{}", w.id), on)?;
+        let mut posted = None;
+        if on && post_summary {
+            let already = w.with_rec(|r| r.thread.as_ref().is_some_and(|t| t.archive_summary_sent));
+            if !already && let Some(block) = self.build_archive_summary(w, custom_summary) {
+                w.edit(|r| {
+                    if let Some(t) = r.thread.as_mut() {
+                        t.archive_summary_sent = true;
+                    }
+                });
+                let _ = self.events.add(json!({
+                    "type": "system",
+                    "kind": "workspace_archive",
+                    "lane": "c",
+                    "workspace_id": w.id,
+                    "workspace_name": w.name(),
+                    "text": block,
+                }));
+                self.notify(&block, false, Some(&format!("ws_archive:{}", w.id)));
+                posted = Some(block);
+            }
+        }
+        self.changed_threads();
+        Ok(posted)
+    }
+
+    pub(super) fn spawn_workspace_delivery(&self, ws_id: String, summary: String, wake: bool) {
+        if !wake || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if let Some(me) = self.me.upgrade() {
+            tokio::spawn(async move {
+                me.deliver_to_workspace(&ws_id, &summary).await;
+            });
+        }
+    }
+
+    pub(super) async fn deliver_to_workspace(&self, ws_id: &str, summary: &str) {
+        let Some(ws) = self.thread(ws_id) else { return };
+        if self.archive.thread(&ws.rec()) {
+            return;
+        }
+        let mut extra = Map::new();
+        extra.insert("from".into(), json!("workspace"));
+        let prompt = format!("[workspace] {summary}");
+        if let Err(e) = ws.send_with(&prompt, Some(summary), vec![], extra).await {
+            ws.add(json!({
+                "type": "system",
+                "level": "warn",
+                "kind": "workspace_arrival",
+                "text": format!("{summary}\n(Could not wake workspace session: {e})"),
+            }));
+        }
     }
 
     pub fn last_cwd(&self) -> String {
@@ -358,56 +659,53 @@ impl Pool {
     }
 
     pub async fn thread_to_shikigami(&self, w: &Arc<Worker>, mut s: Summon) -> Result<Arc<Worker>, String> {
-        let (name, state, has_shiki) = w.with_rec(|r| {
-            Ok::<_, String>((
-                r.name.clone(),
-                r.state.clone(),
-                r.thread.as_ref().ok_or("not a side thread")?.shikigami.is_some(),
-            ))
-        })?;
-        if has_shiki {
-            return Err("it is a shikigami already".into());
-        }
-        if ACTIVE.contains(&state.as_str()) {
-            return Err("it is answering now".into());
-        }
+        let name = w.with_rec(|r| r.thread.as_ref().ok_or("not a workspace").map(|_| r.name.clone()))?;
         if s.task.trim().is_empty() {
             return Err("Task is required.".into());
         }
-        s.task = format!(
-            "{}\n\nThis task grew out of a side thread the user had with a read-only assistant, \"{name}\". The thread:\n\n{}",
-            s.task.trim(),
-            self.thread_transcript(w)
-        );
+        let transcript = self.thread_transcript(w);
+        if !transcript.trim().is_empty() {
+            s.task = format!(
+                "{}\n\nThis task was spawned from workspace \"{name}\" ({}). Workspace context:\n\n{transcript}",
+                s.task.trim(),
+                w.id
+            );
+        }
+        s.workspace_id = Some(w.id.clone());
         let sw = self.summon(s).await?;
-        w.edit(|r| r.thread.as_mut().expect("a thread").shikigami = Some(sw.id.clone()));
-        w.add(json!({"type": "system", "text": format!("Became the shikigami {}", sw.name()), "worker": sw.id}));
         self.changed_threads();
-        self.notify(
-            &format!("the user made side thread \"{name}\" ({}) the shikigami {} ({})", w.id, sw.name(), sw.id),
-            false,
-            None,
-        );
         Ok(sw)
     }
 
     pub fn thread_transcript(&self, w: &Worker) -> String {
-        let mut lines: Vec<String> = w
-            .with_rec(|r| {
-                r.thread
-                    .as_ref()
-                    .and_then(|t| t.quote.as_ref().map(|q| format!("[quoted from seimei's chat] {}", q.text)))
-            })
-            .into_iter()
-            .collect();
+        let mut lines: Vec<String> = w.with_rec(|r| {
+            let mut head = vec![];
+            if let Some(t) = r.thread.as_ref() {
+                if let Some(q) = &t.quote {
+                    head.push(format!("[quoted from seimei's chat] {}", q.text));
+                }
+                if let Some(fc) = &t.fork_context
+                    && !fc.is_empty()
+                {
+                    head.push(format!("[forked from main chat]\n{fc}"));
+                }
+            }
+            head
+        });
         for ev in w.log.after(0) {
             let text = ev["text"].as_str().unwrap_or("");
             match ev["type"].as_str() {
                 Some("user") => {
-                    lines.push(format!("[{}] {text}", if ev["from"] == "seimei" { "seimei" } else { "user" }))
+                    let who = ev["from"].as_str().unwrap_or("user");
+                    lines.push(format!("[{who}] {text}"));
                 }
-                Some("assistant") => lines.push(format!("[thread] {text}")),
+                Some("assistant") => lines.push(format!("[workspace] {text}")),
                 Some("tool") => lines.push(format!("[tool] {} {}", as_text(&ev["name"]), as_text(&ev["summary"]))),
+                Some("worker") => {
+                    let ev_kind = ev["event"].as_str().unwrap_or("update");
+                    let wn = ev["name"].as_str().or_else(|| ev["cohort"].as_str()).unwrap_or("worker");
+                    lines.push(format!("[worker {wn} {ev_kind}] {text}"));
+                }
                 _ => {}
             }
         }

@@ -127,9 +127,46 @@
      "after_handoff": {
       "type": "boolean",
       "description": "with after: whether to auto-attach upstream final summaries and edited file lists on launch (default true)"
+     },
+     "workspace": {
+      "type": "string",
+      "description": "optional workspace id or name; scopes summoned shikigami to that workspace so results arrive there instead of main chat"
+     },
+     "workspace_id": {
+      "type": "string",
+      "description": "alias for workspace"
+     },
+     "cohort": {
+      "type": "string",
+      "description": "optional cohort name grouping workers summoned together"
+     },
+     "wait_all": {
+      "type": "boolean",
+      "description": "shorthand for arrival='cohort': hold individual completions and deliver one coalesced arrival turn once all cohort members settle"
+     },
+     "arrival": {
+      "type": "string",
+      "enum": ["each", "cohort"],
+      "description": "completion delivery mode: 'each' (default) delivers individually, 'cohort' coalesces into one arrival turn once the cohort settles"
+     },
+     "cohort_timeout_mins": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "with cohort arrival: optional wall-clock timeout in minutes to flush the cohort early"
+     },
+     "fail_fast": {
+      "type": "boolean",
+      "description": "with cohort arrival: flush the cohort early if any member fails or is blocked"
+     },
+     "batch": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      },
+      "description": "summon 1..N shikigami in one call; each item accepts the same fields as single summon and inherits omitted top-level defaults (cwd, model, effort, context, harness, mode, workspace, quiet, ephemeral)"
      }
     },
-    "required": ["name", "task", "cwd", "model", "effort", "context"],
+    "required": [],
     "type": "object"
    },
    "name": "summon"
@@ -150,6 +187,14 @@
      "worker": {
       "type": "string",
       "description": "with metrics: one id or name"
+     },
+     "workspace": {
+      "type": "string",
+      "description": "optional workspace id or name to filter child shikigami"
+     },
+     "cohort": {
+      "type": "string",
+      "description": "optional cohort name to filter shikigami"
      }
     },
     "type": "object"
@@ -166,6 +211,15 @@
      "worker": {
       "type": "string",
       "description": "id or name"
+     },
+     "cohort": {
+      "type": "string",
+      "description": "optional cohort name to inspect all members (and optionally flush early)"
+     },
+     "flush": {
+      "type": "boolean",
+      "default": false,
+      "description": "when true and the worker or cohort is held in cohort arrival, flush the cohort early now"
      },
      "count": {
       "type": "integer",
@@ -187,7 +241,7 @@
       "description": "with full: return only the last N characters of the last message (capped at 131072)"
      }
     },
-    "required": ["worker"],
+    "required": [],
     "type": "object"
    },
    "name": "peek"
@@ -236,7 +290,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Stop one or more running shikigami (pass worker or workers). Their sessions are kept; a later message resumes them.",
+   "description": "Stop one or more running shikigami (pass worker, workers, or cohort). Stopping a cohort member flushes any held cohort arrival early. Their sessions are kept; a later message resumes them.",
    "inputSchema": {
     "properties": {
      "worker": {
@@ -249,6 +303,10 @@
        "type": "string"
       },
       "description": "ids or names of multiple shikigami to stop in one call"
+     },
+     "cohort": {
+      "type": "string",
+      "description": "stop all active shikigami in this cohort and flush cohort arrival early"
      }
     },
     "required": [],
@@ -260,12 +318,29 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Archive a shikigami that has ended (done, failed, stopped or interrupted), as the user's Archive action does: it leaves the list, and a later message still brings it back. remove_worktree: true also removes the folder of the worktree summon made for it; its branch and commits stay. A worktree with changes not committed is kept unless force: true.",
+   "description": "Archive an ended shikigami (pass worker) or a workspace (pass workspace or thread). Archiving a non-empty workspace optionally posts a crisp 1-block archive summary back to main chat (summary defaults to true). For shikigami, remove_worktree: true also removes its worktree folder while keeping its branch and commits.",
    "inputSchema": {
     "properties": {
      "worker": {
       "type": "string",
-      "description": "id or name"
+      "description": "shikigami id or name"
+     },
+     "workspace": {
+      "type": "string",
+      "description": "workspace id or name to archive"
+     },
+     "thread": {
+      "type": "string",
+      "description": "alias for workspace"
+     },
+     "summary": {
+      "type": "boolean",
+      "default": true,
+      "description": "when archiving a workspace: post a crisp 1-block archive summary back to main chat if non-empty"
+     },
+     "summary_text": {
+      "type": "string",
+      "description": "when archiving a workspace: optional custom 1-block summary text"
      },
      "remove_worktree": {
       "type": "boolean",
@@ -277,7 +352,7 @@
       "description": "with remove_worktree: drop its changes not committed too"
      }
     },
-    "required": ["worker"],
+    "required": [],
     "type": "object"
    },
    "name": "archive"
@@ -851,20 +926,39 @@
    "name": "secret"
   },
   {
-   "description": "Side threads: the user's small read-only chats for tangents (web search, web fetch and reading files; no commands, no edits), each with its own context, so tangents stay out of yours. The user starts them from your messages or the top bar, and sends you a summary when one matters: it arrives as their message, tagged with the thread. action: list | read | send | start | offer. list: open and archived threads, with unread answers and last activity. read: thread, its whole text. send: thread and text, shown there as from seimei; its answer comes back to you as a [seimei] line. start: text, its first message (from seimei), and an optional quote: 5-60 words copied exactly from a message in the chat, which the thread gets as context; its answer comes back to you. offer: an \"Ask on the side\" chip under one of your chat replies, which opens a thread on that reply when the user taps it; no quote: your reply of this turn, else the reply holding the quote. Offer one when a side question would take a few lookups the main chat does not need.",
+   "description": "Workspaces (side threads): focused sub-orchestrators with their own context and 0..N child shikigami, kept out of main chat. action: list | read | send | start | offer | fork | archive. list: open and archived workspaces with child counts. read: workspace transcript. send: message a workspace. start: open a new workspace with an initial message. fork: snapshot recent main-chat context into a fresh workspace. archive: archive a workspace and optionally post a crisp 1-block summary back to main chat. offer: attach a quick-open chip on a chat reply.",
    "inputSchema": {
     "properties": {
      "action": {
       "type": "string",
-      "enum": ["list", "read", "send", "start", "offer"]
+      "enum": ["list", "read", "send", "start", "offer", "fork", "archive"]
      },
      "thread": {
       "type": "string",
-      "description": "read, send: its id or name"
+      "description": "read, send, archive: workspace id or name"
+     },
+     "title": {
+      "type": "string",
+      "description": "fork: optional workspace title"
      },
      "text": {
       "type": "string",
-      "description": "send, start: the message"
+      "description": "send, start, fork: the message"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50,
+      "description": "fork: max recent main-chat messages to snapshot"
+     },
+     "summary": {
+      "type": "boolean",
+      "default": true,
+      "description": "archive: post a 1-block summary back to main chat if non-empty"
+     },
+     "summary_text": {
+      "type": "string",
+      "description": "archive: optional custom summary text"
      },
      "quote": {
       "type": "string",

@@ -1043,11 +1043,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/watches", get(|State(a): Shared| async move { ok(json!({"watches": a.watches.rows()})) }))
         .route("/api/watches/{id}/remove", post(|State(a): Shared, UrlPath(id): UrlPath<String>| async move { watch_remove(&a, &id) }))
         .route("/api/gallery", get(|State(a): Shared| async move { blocking_json(move || json!({"items": gallery_items(&a)})).await }))
-        .route("/api/threads", get(|State(a): Shared| async move {
-            ok(json!({"threads": a.pool.threads().iter().take(500).map(|w| a.pool.thread_row(w)).collect::<Vec<_>>(), "cwd": a.pool.last_cwd()}))
-        }).post(thread_start))
+        .route("/api/threads", get(threads_list).post(thread_start))
+        .route("/api/threads/fork", post(thread_fork))
         .route("/api/threads/{id}", get(thread_history))
         .route("/api/threads/{id}/{action}", post(thread_post))
+        .route("/api/workspaces", get(threads_list).post(thread_start))
+        .route("/api/workspaces/fork", post(thread_fork))
+        .route("/api/workspaces/{id}", get(thread_history))
+        .route("/api/workspaces/{id}/{action}", post(thread_post))
         .route("/api/sessions/{pid}", get(session_get))
         .route("/api/sessions/{pid}/{action}", post(session_post))
         .route("/api/asr", get(asr::status).post(asr::transcribe))
@@ -1865,6 +1868,9 @@ async fn worker_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
         }
         "stop" => {
             w.stop().await;
+            if let Some(cid) = app.pool.cohort_holds_worker(&w.id) {
+                app.pool.flush_cohort(&cid, "stop");
+            }
             ok_true()
         }
         "tune" => {
@@ -1912,7 +1918,25 @@ async fn worker_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
     }
 }
 
+async fn threads_list(State(a): Shared) -> Response {
+    let rows: Vec<Value> = a.pool.threads().iter().take(500).map(|w| a.pool.thread_row(w)).collect();
+    ok(json!({"threads": rows, "workspaces": rows, "cwd": a.pool.last_cwd()}))
+}
+
+async fn thread_fork(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
+    let title = b["title"].as_str().or_else(|| b["name"].as_str());
+    let text = b["text"].as_str();
+    let limit = b["limit"].as_u64().map(|n| n as usize);
+    let w = app.pool.fork_workspace(title, text, &app.events, limit, false).await.map_err(ApiError::conflict)?;
+    let row = app.pool.thread_row(&w);
+    let forked_count = w.with_rec(|r| r.thread.as_ref().and_then(|t| t.forked_count).unwrap_or(0));
+    Ok(ok(json!({"ok": true, "thread": row, "workspace": row, "forked_count": forked_count})))
+}
+
 async fn thread_start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
+    if flag(&b["fork"]) {
+        return thread_fork(State(app), JsonObj(b)).await;
+    }
     let (said_txt, shown, files) = said(&app, &b).await?;
     if said_txt.is_empty() {
         return Err(ApiError::bad("a thread starts with a message"));
@@ -1928,12 +1952,22 @@ async fn thread_start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
             Some(Quote { id, text: q })
         }
     };
+    let name = b["title"].as_str().or_else(|| b["name"].as_str()).map(String::from);
     let w = app
         .pool
-        .start_thread(NewThread { text: said_txt, shown: Some(shown), files, quote, by_seimei: false })
+        .start_thread(NewThread {
+            name,
+            text: said_txt,
+            shown: Some(shown),
+            files,
+            quote,
+            by_seimei: false,
+            ..NewThread::default()
+        })
         .await
         .map_err(ApiError::conflict)?;
-    Ok(ok(json!({"thread": app.pool.thread_row(&w)})))
+    let row = app.pool.thread_row(&w);
+    Ok(ok(json!({"thread": row, "workspace": row})))
 }
 
 async fn thread_history(
@@ -1950,7 +1984,9 @@ async fn thread_history(
         .flatten()
         .find(|r| r["id"] == json!(w.id))
         .map_or(Value::Null, |r| r["context"].clone());
-    Ok(ok(json!({"thread": row, "events": events.iter().map(|e| &**e).collect::<Vec<_>>(), "reset": reset})))
+    Ok(ok(
+        json!({"thread": row, "workspace": row, "events": events.iter().map(|e| &**e).collect::<Vec<_>>(), "reset": reset}),
+    ))
 }
 
 async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, String)>, bytes: Bytes) -> ApiResult {
@@ -1971,6 +2007,9 @@ async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
         }
         "stop" => {
             w.stop().await;
+            if let Some(cid) = app.pool.cohort_holds_worker(&w.id) {
+                app.pool.flush_cohort(&cid, "stop");
+            }
             ok_true()
         }
         "summary" => Ok(ok(json!({"text": app.pool.thread_summary(&w).await.map_err(ApiError::conflict)?}))),
@@ -2003,49 +2042,105 @@ async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
             Ok(ok(app.pool.thread_row(&w)))
         }
         "archive" => {
-            app.pool
-                .set_thread_archived(&w, flag(&body(&bytes)?["archived"]))
+            let b = body(&bytes)?;
+            let on = flag(&b["archived"]);
+            let post_summary = b.get("summary").and_then(Value::as_bool).unwrap_or(true);
+            let custom = b["summary_text"].as_str();
+            let posted = app
+                .pool
+                .archive_workspace(&w, on, post_summary, custom)
                 .map_err(|e| ApiError::internal(e.to_string()))?;
-            Ok(ok(json!({"archived": app.pool.archive.thread(&w.rec())})))
+            let mut out = json!({"archived": app.pool.archive.thread(&w.rec())});
+            if let Some(s) = posted {
+                out["archive_summary"] = json!(s);
+            }
+            Ok(ok(out))
         }
-        "shikigami" => {
+        "shikigami" | "summon" => {
             let (b, rec, contexts) = (body(&bytes)?, w.rec(), seimei_core::plan::get().contexts());
             let pick = |k: &str, from: &[&str], or: &str| {
                 let v = as_text(&b[k]);
                 if from.contains(&v.as_str()) { v } else { or.into() }
             };
-            let name = Some(as_text(&b["name"])).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| rec.name.clone());
-            let model = match rec
-                .harness
-                .clone()
-                .or_else(|| app.pool.default_harness().map(String::from))
-                .as_deref()
-                .and_then(|h| app.pool.agent(h))
-            {
-                Some(a) => {
-                    let v = as_text(&b["model"]);
-                    if a.models.iter().any(|m| m == &v) { v } else { String::new() }
+            let resolve_one = |item: &Value| -> Summon {
+                let name =
+                    Some(as_text(&item["name"])).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| rec.name.clone());
+                let harness = item["harness"]
+                    .as_str()
+                    .or_else(|| b["harness"].as_str())
+                    .map(String::from)
+                    .or_else(|| rec.harness.clone());
+                let model = match harness
+                    .clone()
+                    .or_else(|| app.pool.default_harness().map(String::from))
+                    .as_deref()
+                    .and_then(|h| app.pool.agent(h))
+                {
+                    Some(a) => {
+                        let v = as_text(&item["model"]);
+                        let v = if v.is_empty() { as_text(&b["model"]) } else { v };
+                        if a.models.iter().any(|m| m == &v) { v } else { String::new() }
+                    }
+                    None => {
+                        let v = as_text(&item["model"]);
+                        if MODELS.contains(&v.as_str()) { v } else { pick("model", &MODELS, &rec.model) }
+                    }
+                };
+                let eff = item["effort"]
+                    .as_str()
+                    .filter(|v| EFFORTS.contains(v))
+                    .map(String::from)
+                    .unwrap_or_else(|| pick("effort", &EFFORTS, "high"));
+                let cwd =
+                    item["cwd"].as_str().filter(|s| !s.trim().is_empty()).map(String::from).unwrap_or_else(|| {
+                        let top = as_text(&b["cwd"]);
+                        if top.trim().is_empty() { rec.cwd.clone() } else { top }
+                    });
+                Summon {
+                    name,
+                    task: as_text(&item["task"]),
+                    cwd,
+                    model,
+                    effort: Some(eff),
+                    context: if contexts.contains(&"256k") { "256k" } else { contexts[0] }.into(),
+                    harness,
+                    workspace_id: Some(w.id.clone()),
+                    cohort: item["cohort"].as_str().or_else(|| b["cohort"].as_str()).map(String::from),
+                    arrival: item["arrival"].as_str().or_else(|| b["arrival"].as_str()).map(String::from),
+                    quiet: flag(&item["quiet"]) || flag(&b["quiet"]),
+                    ephemeral: flag(&item["ephemeral"]) || flag(&b["ephemeral"]),
+                    ..Summon::default()
                 }
-                None => pick("model", &MODELS, &rec.model),
             };
-            let sw = app
-                .pool
-                .thread_to_shikigami(
-                    &w,
-                    Summon {
-                        name,
-                        task: as_text(&b["task"]),
-                        cwd: as_text(&b["cwd"]),
-                        model,
-                        effort: Some(pick("effort", &EFFORTS, "high")),
-                        context: if contexts.contains(&"256k") { "256k" } else { contexts[0] }.into(),
-                        harness: rec.harness,
-                        ..Summon::default()
-                    },
-                )
-                .await
-                .map_err(ApiError::conflict)?;
-            Ok(ok(json!({"worker": sw.id, "name": sw.name(), "thread": app.pool.thread_row(&w)})))
+            if let Some(arr) = b.get("batch").and_then(Value::as_array) {
+                let arrival = seimei_core::workers::normalize_arrival(b["arrival"].as_str(), flag(&b["wait_all"]))
+                    .map_err(ApiError::bad)?;
+                let items: Vec<Summon> = arr.iter().map(resolve_one).collect();
+                let (cid, ws) = app
+                    .pool
+                    .summon_batch(
+                        items,
+                        b["cohort"].as_str().map(String::from),
+                        arrival,
+                        Some(w.id.clone()),
+                        b["cohort_timeout_mins"].as_u64().map(|m| m as f64 * 60.0),
+                        flag(&b["fail_fast"]),
+                    )
+                    .await
+                    .map_err(ApiError::conflict)?;
+                let row = app.pool.thread_row(&w);
+                let workers: Vec<Value> =
+                    ws.iter().map(|sw| json!({"id": sw.id, "name": sw.name(), "state": sw.state()})).collect();
+                return Ok(ok(json!({"cohort": cid, "workers": workers, "thread": row, "workspace": row})));
+            }
+            let s = resolve_one(&b);
+            let sw = if act == "shikigami" {
+                app.pool.thread_to_shikigami(&w, s).await.map_err(ApiError::conflict)?
+            } else {
+                app.pool.summon(s).await.map_err(ApiError::conflict)?
+            };
+            let row = app.pool.thread_row(&w);
+            Ok(ok(json!({"worker": sw.id, "name": sw.name(), "thread": row, "workspace": row})))
         }
         _ => Err(ApiError::not_found()),
     }

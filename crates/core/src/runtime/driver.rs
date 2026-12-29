@@ -187,7 +187,14 @@ pub fn build_spec(pool: &Pool, inp: SpecInput) -> Result<Spec, String> {
         };
     let (plugins, wid) = (&pool.plugins, inp.worker_id.as_deref());
     let (mcp_servers, mcp_stdio_servers, mcp_config_file, own_server, own_stdio_server, allowed_tools) = if is_thread {
-        (Map::new(), Map::new(), None, Map::new(), Map::new(), vec![])
+        (
+            Map::new(),
+            Map::new(),
+            None,
+            plugins.own_server(&inp.plugin_who, wid),
+            plugins.own_stdio_server(&inp.plugin_who, wid),
+            vec![],
+        )
     } else {
         let g = inp.granted_tools.as_deref();
         (
