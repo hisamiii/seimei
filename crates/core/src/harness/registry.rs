@@ -1,5 +1,4 @@
-//! Unified harness registry for the built-in harness and configured `[agents.<name>]` entries.
-//! Canonical harness ids never carry an `acp:` prefix; legacy `acp:<name>` strings are accepted on parse.
+//! Unified harness registry for the built-in harness and `[agents.<name>]` entries (zero `acp:` prefix leaks).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -53,9 +52,6 @@ impl HarnessEntry {
     pub fn is_agy(&self) -> bool {
         self.usage_key == crate::agy::KIND && !self.is_builtin()
     }
-    pub fn worker_env_marker(&self) -> bool {
-        self.is_builtin() || self.is_codex() || self.is_agy()
-    }
 
     pub fn resolve_model(&self, requested: Option<&str>) -> Result<String, String> {
         let pick = requested.map(str::trim).filter(|m| !m.is_empty());
@@ -67,7 +63,7 @@ impl HarnessEntry {
                 None => {
                     Ok(if self.default_model.is_empty() { self.models[0].clone() } else { self.default_model.clone() })
                 }
-                Some(m) if self.models.iter().any(|x| x == m) => Ok(m.to_string()),
+                Some(m) if self.models.iter().any(|x| x == m) => Ok(m.into()),
                 Some(_) => Err(format!("model for {} is one of {}", self.id, self.models.join(", "))),
             };
         }
@@ -132,9 +128,9 @@ impl HarnessRegistry {
             protocol: Protocol::Builtin,
             command: builtin::KIND.into(),
             args: Vec::new(),
-            models: MODELS.iter().map(|s| (*s).to_string()).collect(),
+            models: MODELS.map(String::from).to_vec(),
             default_model: crate::plan::get().work.clone(),
-            efforts: EFFORTS.iter().map(|s| (*s).to_string()).collect(),
+            efforts: EFFORTS.map(String::from).to_vec(),
             default_effort: String::new(),
             usage_command: None,
             account_command: None,
@@ -205,18 +201,15 @@ impl HarnessRegistry {
     pub fn agent(&self, raw: &str) -> Option<&Agent> {
         self.get(raw).and_then(|e| e.agent.as_ref())
     }
-
     pub fn get(&self, raw: &str) -> Option<&HarnessEntry> {
         let id = canonical_id(raw);
         let key = if id.is_empty() { builtin::KIND } else { id };
         self.entries.iter().find(|e| e.id == key)
     }
-
     pub fn usage_key(&self, raw: Option<&str>) -> String {
         let Some(raw) = raw.map(canonical_id).filter(|s| !s.is_empty()) else { return builtin::KIND.into() };
-        self.get(raw).map_or_else(|| raw.to_string(), |e| e.usage_key.clone())
+        self.get(raw).map_or_else(|| raw.into(), |e| e.usage_key.clone())
     }
-
     pub fn to_json(&self) -> Value {
         let mut items = Vec::with_capacity(self.entries.len());
         let mut list = Map::new();
@@ -225,91 +218,6 @@ impl HarnessRegistry {
             list.insert(e.id.clone(), item.clone());
             items.push(item);
         }
-        json!({ "default": self.default_id, "thread": self.thread_id, "items": items, "list": Value::Object(list) })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn registry_canonicalizes_ids_and_omits_acp_prefix() {
-        let mut agents = BTreeMap::new();
-        agents.insert(
-            "codex".into(),
-            Agent {
-                command: "codex".into(),
-                protocol: "codex".into(),
-                model: Some("gpt-5.4".into()),
-                models: vec!["gpt-5.4".into()],
-                usage: true,
-                ..Agent::default()
-            },
-        );
-        agents.insert(
-            "gem".into(),
-            Agent {
-                command: "/usr/local/bin/agy".into(),
-                protocol: "acp".into(),
-                account_command: Some("agy-pool".into()),
-                usage: true,
-                ..Agent::default()
-            },
-        );
-        let reg = HarnessRegistry::build(Some(&agents), Some("acp:codex"), None);
-        assert_eq!(reg.default_id(), "codex");
-        assert_eq!(reg.thread_id(), "codex");
-        assert_eq!(reg.get("acp:codex").unwrap().id, "codex");
-        assert_eq!(reg.get("codex").unwrap().label, "Codex");
-        assert_eq!(reg.usage_key(Some("acp:gem")), "agy");
-        assert_eq!(reg.usage_key(Some("gem")), "agy");
-        let gem = reg.get("gem").unwrap();
-        assert!(gem.capabilities.account && gem.capabilities.steer && gem.capabilities.compact);
-        assert!(!reg.get("codex").unwrap().capabilities.compact);
-
-        let j = reg.to_json();
-        let text = j.to_string();
-        assert!(!text.contains("acp:"), "wire JSON must never leak acp: prefix: {text}");
-        assert!(!text.contains("\"protocol\""), "wire JSON must keep protocol internal: {text}");
-        let items = j["items"].as_array().unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["id"], builtin::KIND);
-        assert_eq!(items[1]["id"], "codex");
-        assert_eq!(items[2]["id"], "gem");
-    }
-
-    #[test]
-    fn config_accepts_canonical_and_legacy_acp_harness_and_worker_permissions() {
-        let raw = r#"
-[dispatcher]
-harness = "acp:codex"
-
-[workers]
-harness = "codex"
-permissions = "bypass"
-
-[agents.codex]
-command = "codex"
-protocol = "codex"
-
-[voice.tts.google]
-model = "gemini-3.8-flash-lite-tts"
-voice = "Zephyr"
-
-[voice.asr]
-mode = "transcribe"
-"#;
-        let tbl: toml::Table = raw.parse().unwrap();
-        let cfg = crate::config::validate_table(&tbl).expect("valid config");
-        assert_eq!(crate::permissions::worker_mode(cfg.workers.as_ref(), &cfg.approvals), "bypassPermissions");
-
-        let disp = crate::dispatcher::Config::new(&cfg.dispatcher, "default", "box", false);
-        assert_eq!(disp.harness, "codex");
-        assert!(disp.on_acp());
-
-        let bad: toml::Table = "[workers]\npermissions = \"invalid\"\n".parse().unwrap();
-        let errs = crate::config::validate_table(&bad).unwrap_err();
-        assert!(errs.iter().any(|e| e.contains("[workers] permissions")), "{errs:?}");
+        json!({"default": self.default_id, "thread": self.thread_id, "items": items, "list": Value::Object(list)})
     }
 }

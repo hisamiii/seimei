@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use crate::{ApiError, ApiResult, App, ok, ok_true, text, ws_origin_ok};
 
 pub const ASR_BODY: usize = 8 << 20;
-const CHAT: usize = 20;
 type Shared = State<Arc<App>>;
 
 fn base(p: &str) -> String {
@@ -32,7 +31,7 @@ fn texts(events: &[seimei_core::events::Event]) -> Vec<String> {
         .rev()
         .filter(|e| matches!(e["type"].as_str(), Some("user" | "assistant")) && e["lane"] != "t")
         .filter_map(|e| e["text"].as_str().map(String::from))
-        .take(CHAT)
+        .take(20)
         .collect();
     out.reverse();
     out
@@ -47,12 +46,11 @@ pub fn context(app: &App, hint: &Value, client: &str) -> Context {
             ctx.agent = vec![w.name(), base(&w.rec().cwd)];
         }
     } else if let Some(pid) = chat.strip_prefix("s:") {
-        if let Some(row) = pid.parse().ok().and_then(|p| app.watcher.row(p)) {
-            ctx.agent = vec![row["name"].as_str().unwrap_or("").into(), base(row["cwd"].as_str().unwrap_or(""))];
+        if let Some(r) = pid.parse().ok().and_then(|p| app.watcher.row(p)) {
+            ctx.agent = vec![r["name"].as_str().unwrap_or("").into(), base(r["cwd"].as_str().unwrap_or(""))];
         }
     } else {
-        ctx.chat = texts(&app.events.before(None, 200));
-        ctx.agent = vec!["seimei".into()];
+        (ctx.chat, ctx.agent) = (texts(&app.events.before(None, 200)), vec!["seimei".into()]);
     }
     ctx.agent.retain(|a| !a.is_empty());
     for w in app.pool.all() {
@@ -244,10 +242,6 @@ async fn local_context(State(app): Shared, req: Request) -> ApiResult {
     Ok(ok(out))
 }
 
-async fn local_transcribe(State(app): Shared, req: Request) -> ApiResult {
-    run(app, req, "dictate").await
-}
-
 async fn require_local_token(State(expected): State<Arc<String>>, req: Request, next: Next) -> Response {
     if Auth::bearer_str(req.headers()).is_some_and(|got| seimei_core::util::same(got.as_bytes(), expected.as_bytes())) {
         next.run(req).await
@@ -260,15 +254,15 @@ pub fn local_router(app: Arc<App>) -> Router {
     local_router_with_token(app, None)
 }
 pub(crate) fn local_router_with_token(app: Arc<App>, token: Option<String>) -> Router {
-    let router = Router::new()
-        .route("/asr", post(local_transcribe))
+    let r = Router::new()
+        .route("/asr", post(|State(app): Shared, req: Request| async move { run(app, req, "dictate").await }))
         .route("/edit", post(edited))
         .route("/context", post(local_context))
         .route("/status", get(status))
         .with_state(app);
     match token {
-        Some(tok) => router.layer(middleware::from_fn_with_state(Arc::new(tok), require_local_token)),
-        None => router,
+        Some(tok) => r.layer(middleware::from_fn_with_state(Arc::new(tok), require_local_token)),
+        None => r,
     }
 }
 
@@ -279,7 +273,7 @@ impl axum::serve::Listener for LocalIncoming {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             match self.0.accept().await {
-                Ok(tup) => return tup,
+                Ok(t) => return t,
                 Err(e) => {
                     eprintln!("seimei: asr: accept: {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -311,12 +305,12 @@ pub async fn serve_socket(app: Arc<App>, state: &Path) {
     #[cfg(unix)]
     let router = local_router(app);
     #[cfg(not(unix))]
-    let (_token_guard, router) = {
-        let (token, token_path) = (seimei_core::util::token_urlsafe(32), state.join("asr.token"));
-        if let Err(e) = seimei_core::util::write_file(&token_path, token.as_bytes()) {
-            return eprintln!("seimei: asr: {}: {e}", token_path.display());
+    let (_guard, router) = {
+        let (tok, tp) = (seimei_core::util::token_urlsafe(32), state.join("asr.token"));
+        if let Err(e) = seimei_core::util::write_file(&tp, tok.as_bytes()) {
+            return eprintln!("seimei: asr: {}: {e}", tp.display());
         }
-        (RemoveOnDrop(token_path), local_router_with_token(app, Some(token)))
+        (RemoveOnDrop(tp), local_router_with_token(app, Some(tok)))
     };
     if let Err(e) = axum::serve(LocalIncoming(l), router).await {
         eprintln!("seimei: asr: {}: {e}", path.display());

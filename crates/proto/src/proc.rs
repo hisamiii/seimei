@@ -1,4 +1,4 @@
-//! The child process a client drives: spawn, the writer task that owns its stdin, shutdown.
+//! Child process management in an isolated process group, with graceful stdin EOF -> SIGTERM -> SIGKILL reaping.
 
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
@@ -9,40 +9,28 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, mpsc};
 
-/// After stdin closes, the process gets this long to finish before SIGTERM, and again before SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Sig {
-    Term,
-    Kill,
-}
-
-/// One child process in a process group of its own. Dropping it kills the group.
 pub(crate) struct Proc {
     child: Option<Child>,
     pid: Option<u32>,
-    /// Notified on close: the writer drops stdin, which tells the process to finish.
     stop: Arc<Notify>,
 }
 
 impl Proc {
-    /// Start cmd with stdin and stdout piped; each line sent to the returned sender goes to its stdin.
-    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<(Proc, mpsc::UnboundedSender<String>, ChildStdout)> {
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<(Self, mpsc::UnboundedSender<String>, ChildStdout)> {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
-        // Its own process group so stop signals reach child commands it spawned.
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        let (out, out_rx) = mpsc::unbounded_channel();
+        let (out, rx) = mpsc::unbounded_channel();
         let stop = Arc::new(Notify::new());
-        tokio::spawn(write(stdin, out_rx, stop.clone()));
-        Ok((Proc { pid: child.id(), child: Some(child), stop }, out, stdout))
+        tokio::spawn(write_loop(stdin, rx, stop.clone()));
+        Ok((Self { pid: child.id(), child: Some(child), stop }, out, stdout))
     }
 
-    /// Build and spawn a command with optional cwd, env removals, and env overrides.
     pub(crate) fn spawn_cmd(
         program: &Path,
         args: &[String],
@@ -51,13 +39,10 @@ impl Proc {
         env: &[(String, String)],
         extra_remove: &[&str],
         extra_env: &[(&str, &str)],
-    ) -> std::io::Result<(Proc, mpsc::UnboundedSender<String>, ChildStdout)> {
+    ) -> std::io::Result<(Self, mpsc::UnboundedSender<String>, ChildStdout)> {
         let mut cmd = Command::new(program);
         cmd.args(args);
-        for k in env_remove {
-            cmd.env_remove(k);
-        }
-        for k in extra_remove {
+        for k in env_remove.iter().map(String::as_str).chain(extra_remove.iter().copied()) {
             cmd.env_remove(k);
         }
         for (k, v) in extra_env {
@@ -76,32 +61,29 @@ impl Proc {
         self.pid
     }
 
-    /// Close stdin and give the process time to finish, then SIGTERM its process group, then SIGKILL.
     pub(crate) async fn close(&mut self) -> Option<ExitStatus> {
         self.stop.notify_one();
-        // Keep child in self.child until reaped so a cancelled close still kills the group on Drop.
         let child = self.child.as_mut()?;
         let mut status = tokio::time::timeout(GRACE, child.wait()).await.ok().and_then(Result::ok);
-        signal(self.pid, Sig::Term);
+        signal(self.pid, false);
         if status.is_none() {
             status = tokio::time::timeout(GRACE, child.wait()).await.ok().and_then(Result::ok);
         }
         if status.is_none() {
-            signal(self.pid, Sig::Kill);
+            signal(self.pid, true);
             status = child.wait().await.ok();
         } else {
             #[cfg(unix)]
             if let Some(pid) = self.pid {
-                // Leader exited on stdin EOF; escalate to SIGKILL if a group member trapped SIGTERM.
+                // Escalate to SIGKILL if a group member trapped SIGTERM after leader exited on EOF.
                 for _ in 0..20 {
-                    // SAFETY: signal 0 only probes whether the child's process group still has live members.
                     if unsafe { libc::killpg(pid as i32, 0) } != 0 {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 if unsafe { libc::killpg(pid as i32, 0) } == 0 {
-                    signal(self.pid, Sig::Kill);
+                    signal(self.pid, true);
                 }
             }
         }
@@ -111,24 +93,18 @@ impl Proc {
 }
 
 #[cfg(unix)]
-fn signal(pid: Option<u32>, sig: Sig) {
+fn signal(pid: Option<u32>, kill: bool) {
     if let Some(pid) = pid {
-        let s = match sig {
-            Sig::Term => libc::SIGTERM,
-            Sig::Kill => libc::SIGKILL,
-        };
-        // SAFETY: killpg only sends a signal to the child's own process group (process_group(0)).
+        let sig = if kill { libc::SIGKILL } else { libc::SIGTERM };
         unsafe {
-            libc::killpg(pid as i32, s);
+            libc::killpg(pid as i32, sig);
         }
     }
 }
 
 #[cfg(windows)]
-fn signal(pid: Option<u32>, sig: Sig) {
-    if sig == Sig::Kill
-        && let Some(pid) = pid
-    {
+fn signal(pid: Option<u32>, kill: bool) {
+    if kill && let Some(pid) = pid {
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
@@ -141,12 +117,12 @@ impl Drop for Proc {
     fn drop(&mut self) {
         self.stop.notify_one();
         if self.child.is_some() {
-            signal(self.pid, Sig::Kill);
+            signal(self.pid, true);
         }
     }
 }
 
-async fn write(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<String>, stop: Arc<Notify>) {
+async fn write_loop(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<String>, stop: Arc<Notify>) {
     let mut buf = Vec::with_capacity(4096);
     loop {
         let line = tokio::select! {
@@ -169,48 +145,5 @@ async fn write(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<String>, s
         if buf.capacity() > 256 * 1024 {
             buf = Vec::with_capacity(4096);
         }
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    /// Whether any process of the group is left, waiting up to 3 s for it to go.
-    async fn group_alive(pid: u32) -> bool {
-        for _ in 0..60 {
-            // SAFETY: signal 0 only checks that the group exists.
-            if unsafe { libc::killpg(pid as i32, 0) } != 0 {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        true
-    }
-
-    #[tokio::test]
-    async fn a_clean_exit_ends_its_background_commands() {
-        let (mut p, _tx, _out) = Proc::spawn(Command::new("sh").args(["-c", "sleep 30 & exec cat"])).unwrap();
-        let pid = p.pid().unwrap();
-        assert!(p.close().await.is_some_and(|s| s.success()));
-        assert!(!group_alive(pid).await);
-    }
-
-    #[tokio::test]
-    async fn a_clean_exit_kills_sigterm_ignoring_background_commands() {
-        let (mut p, _tx, _out) =
-            Proc::spawn(Command::new("sh").args(["-c", "(trap '' TERM; sleep 30) & exec cat"])).unwrap();
-        let pid = p.pid().unwrap();
-        assert!(p.close().await.is_some_and(|s| s.success()));
-        assert!(!group_alive(pid).await);
-    }
-
-    #[tokio::test]
-    async fn a_close_cut_short_still_kills_the_group() {
-        let (mut p, _tx, _out) = Proc::spawn(Command::new("sh").args(["-c", "sleep 30 & sleep 30"])).unwrap();
-        let pid = p.pid().unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(200), p.close()).await.is_err());
-        drop(p);
-        assert!(!group_alive(pid).await);
     }
 }

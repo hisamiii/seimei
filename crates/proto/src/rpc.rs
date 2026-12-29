@@ -1,4 +1,4 @@
-//! Shared stdio JSON-line reader and JSON-RPC 2.0 request/inflight state for agent clients.
+//! Shared stdio JSON-line reader and JSON-RPC 2.0 request/inflight state.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -12,7 +12,7 @@ use tokio::process::ChildStdout;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
-use crate::acp::Error;
+use crate::Error;
 
 pub(crate) const MAX_LINE: usize = 16 << 20;
 
@@ -28,7 +28,6 @@ pub(crate) enum Frame<'a> {
     TooLong(usize),
 }
 
-/// One line into `buf`, without its size growing past `max`: a longer line is drained and reported.
 pub(crate) async fn read_line<R: AsyncRead + Unpin>(
     r: &mut BufReader<R>,
     buf: &mut Vec<u8>,
@@ -62,7 +61,6 @@ pub(crate) async fn read_line<R: AsyncRead + Unpin>(
     }
 }
 
-/// Read newline-delimited JSON objects from `stdout` until EOF, trimming idle buffer growth above 256 KiB.
 pub(crate) async fn read_json_lines(stdout: ChildStdout, max_line: usize, mut on_frame: impl FnMut(Frame<'_>)) {
     let mut r = BufReader::with_capacity(1 << 16, stdout);
     let mut buf = Vec::new();
@@ -93,7 +91,6 @@ pub(crate) enum Waiter {
     Prompt,
 }
 
-/// JSON-RPC 2.0 transport state shared between a single-process agent client and its reader task.
 pub(crate) struct Rpc {
     out: mpsc::UnboundedSender<String>,
     pub(crate) pending: Mutex<HashMap<u64, Waiter>>,
@@ -152,7 +149,6 @@ impl Rpc {
         }
     }
 
-    /// Spawn a task to answer an agent request; holds the lock across insert so cancellation never races.
     pub(crate) fn spawn_inflight<F>(self: &Arc<Self>, id: Value, cancel_result: Value, fut: F)
     where
         F: Future<Output = Value> + Send + 'static,
@@ -181,12 +177,6 @@ impl Rpc {
         for (_, (_, task, _)) in self.inflight.lock().unwrap().drain() {
             task.abort();
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn detached() -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
-        let (out, rx) = mpsc::unbounded_channel();
-        (Self::new(out), rx)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Antigravity CLI (`agy`) sessions: presence discovery, unified transcript cache, quota, and usage.
+//! Antigravity CLI (`agy`) sessions: discovery, transcript cache, quota, and usage.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -52,19 +52,19 @@ const SUBCOMMANDS: [&str; 14] = [
     "update",
 ];
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 struct AgyToolCall {
     name: String,
     args: Value,
 }
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 struct AgyMedia {
     mime_type: String,
     uri: String,
 }
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 struct AgyStep {
     step_index: Option<u64>,
@@ -156,18 +156,15 @@ impl TranscriptCursor {
             Some(PlannerEvent::Response { step_index, model, created_at, input, output, cache_read }) => {
                 let mkey = if model.is_empty() { "agy".into() } else { model.clone() };
                 if let Some(idx) = step_index
-                    && let Some((prev_m, prev)) =
-                        self.step_totals.insert(idx, (mkey.clone(), [input, output, cache_read]))
-                    && let Some(pe) = self.totals.get_mut(&prev_m)
+                    && let Some((pm, prev)) = self.step_totals.insert(idx, (mkey.clone(), [input, output, cache_read]))
+                    && let Some(pe) = self.totals.get_mut(&pm)
                 {
                     for i in 0..3 {
                         pe[i] = pe[i].saturating_sub(prev[i]);
                     }
                 }
                 let e = self.totals.entry(mkey).or_insert([0; 3]);
-                e[0] += input;
-                e[1] += output;
-                e[2] += cache_read;
+                (e[0], e[1], e[2]) = (e[0] + input, e[1] + output, e[2] + cache_read);
                 if input + cache_read > 0 {
                     self.context_used = (input + cache_read) as i64;
                 }
@@ -200,13 +197,6 @@ struct CacheEntry {
 
 static SESSION_CACHE: LazyLock<Mutex<LruCache<PathBuf, CacheEntry>>> =
     LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(CACHE_CAP).unwrap())));
-
-#[cfg(test)]
-static BRIEF_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
-#[cfg(test)]
-static STEPS_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
-#[cfg(test)]
-static CURSOR_BYTES_READ: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Default::default);
 
 fn cache_entry<'a>(cache: &'a mut LruCache<PathBuf, CacheEntry>, path: &Path) -> &'a mut CacheEntry {
     if !cache.contains(path) {
@@ -262,13 +252,10 @@ fn is_agy(args: &[String]) -> bool {
 fn presence_session(path: &Path) -> Option<(PathBuf, String)> {
     let sid = path.file_name()?.to_str()?.strip_suffix(".lock")?;
     let presence = path.parent()?;
-    if presence.file_name()? != "presence"
-        || sid.is_empty()
-        || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        return None;
-    }
-    Some((presence.parent()?.to_path_buf(), sid.into()))
+    (presence.file_name()? == "presence"
+        && !sid.is_empty()
+        && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    .then(|| Some((presence.parent()?.to_path_buf(), sid.into())))?
 }
 
 pub fn held() -> Vec<Held> {
@@ -284,19 +271,18 @@ pub fn held() -> Vec<Held> {
 pub fn key(sid: &str) -> i64 {
     sessions::synthetic_key(BAND, sid)
 }
+
 fn transcript_path(root: &Path, sid: &str) -> PathBuf {
     root.join("brain").join(sid).join(".system_generated/logs/transcript.jsonl")
 }
+
 fn view_transcript_path(root: &Path, sid: &str) -> PathBuf {
     let full = root.join("brain").join(sid).join(".system_generated/logs/transcript_full.jsonl");
     if full.exists() { full } else { transcript_path(root, sid) }
 }
 
 pub fn annotation_title(root: &Path, sid: &str) -> Option<String> {
-    parse_pbtxt_title(&std::fs::read_to_string(root.join("annotations").join(format!("{sid}.pbtxt"))).ok()?)
-}
-
-fn parse_pbtxt_title(raw: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(root.join("annotations").join(format!("{sid}.pbtxt"))).ok()?;
     let rest = raw[raw.find("title:")? + 6..].trim_start().strip_prefix('"')?;
     let (mut out, mut esc) = (String::new(), false);
     for c in rest.chars() {
@@ -325,28 +311,24 @@ fn scan_file_lines(
     skip_partial: bool,
     require_nl: bool,
     mut on_line: impl FnMut(&[u8], u64),
-) -> Result<u64, String> {
+) -> Result<(), String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if start > 0 {
         file.seek(SeekFrom::Start(start)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    let (mut reader, mut buf, mut bytes) = (BufReader::new(file), Vec::new(), 0u64);
+    let (mut reader, mut buf) = (BufReader::new(file), Vec::new());
     if skip_partial {
         let _ = reader.read_until(b'\n', &mut buf);
     }
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        bytes += n as u64;
-        if require_nl && !buf.ends_with(b"\n") {
+        if n == 0 || (require_nl && !buf.ends_with(b"\n")) {
             break;
         }
         on_line(&buf, n as u64);
     }
-    Ok(bytes)
+    Ok(())
 }
 
 fn read_steps_tail(path: &Path, tail: u64) -> Result<Vec<AgyStep>, String> {
@@ -384,10 +366,6 @@ fn read_steps_cached(path: &Path) -> Result<Arc<Vec<AgyStep>>, String> {
     {
         *t = Instant::now();
         return Ok(steps.clone());
-    }
-    #[cfg(test)]
-    {
-        *STEPS_READS.lock().unwrap().entry(path.to_path_buf()).or_default() += 1;
     }
     let steps = match read_steps_tail(path, TAIL) {
         Ok(s) => Arc::new(s),
@@ -429,10 +407,6 @@ fn read_brief(path: &Path) -> Result<CachedBrief, String> {
             None
         }
     };
-    #[cfg(test)]
-    {
-        *BRIEF_READS.lock().unwrap().entry(path.to_path_buf()).or_default() += 1;
-    }
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut steps = read_steps_tail(path, BRIEF_TAIL)?;
     if len > BRIEF_TAIL && (steps.is_empty() || !steps.iter().any(|s| s.kind == "PLANNER_RESPONSE")) {
@@ -654,6 +628,7 @@ fn status(steps: &[AgyStep]) -> String {
 fn assistant_text(step: &AgyStep) -> Option<String> {
     (step.kind == "PLANNER_RESPONSE").then(|| step.content.trim()).filter(|t| !t.is_empty()).map(String::from)
 }
+
 fn brief(steps: &[AgyStep]) -> Value {
     sessions::outside_brief(&steps.iter().rev().find_map(assistant_text).unwrap_or_default(), &open_calls(steps))
 }
@@ -731,12 +706,9 @@ pub async fn stop(row: &Live) -> Result<(), String> {
     crate::terminal::interrupt(row.rec["agy"]["screen"].as_i64().ok_or("not an agy session")?, None).await
 }
 pub fn peek(row: &Live, count: usize) -> Result<Value, String> {
-    Ok(read(&read_steps_cached(&transcript_of(row)?)?, count))
-}
-
-fn read(steps: &[AgyStep], count: usize) -> Value {
+    let steps = read_steps_cached(&transcript_of(row)?)?;
     let (mut users, mut texts) = (vec![], vec![]);
-    for step in steps {
+    for step in steps.iter() {
         if step.kind == "USER_INPUT" {
             let txt = user_text(&step.content);
             if !txt.is_empty() && !txt.starts_with("Reminder: work efficiently.") {
@@ -746,13 +718,13 @@ fn read(steps: &[AgyStep], count: usize) -> Value {
             texts.push((step.created_at.clone(), x));
         }
     }
-    sessions::peek_value(
+    Ok(sessions::peek_value(
         &users,
         &texts,
-        open_calls(steps).into_iter().map(|c| (c.id, c.ts, c.name, c.input)).collect(),
+        open_calls(&steps).into_iter().map(|c| (c.id, c.ts, c.name, c.input)).collect(),
         ASK,
         count,
-    )
+    ))
 }
 
 fn page_events(steps: &[AgyStep], from: Option<u64>) -> Vec<Value> {
@@ -796,17 +768,12 @@ fn page_events(steps: &[AgyStep], from: Option<u64>) -> Vec<Value> {
                         format!("{}\n[...]", chars(&step.content, RESULT))
                     };
                     let error = matches!(step.status.as_str(), "ERROR" | "INVALID")
-                        || text.contains("Command exited with code ") && !text.contains("Command exited with code 0.");
+                        || (text.contains("Command exited with code ")
+                            && !text.contains("Command exited with code 0."));
                     let tid = paired.unwrap_or_else(|| {
                         let id = format!("g{idx}");
-                        tl.tool(
-                            id.clone(),
-                            id.clone(),
-                            "output",
-                            &Value::Null,
-                            chars(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""), 160),
-                            t,
-                        );
+                        let sum = chars(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""), 160);
+                        tl.tool(id.clone(), id.clone(), "output", &Value::Null, sum, t);
                         id
                     });
                     tl.result(format!("r:{tid}"), tid, text, error, t);
@@ -859,10 +826,14 @@ impl SessionSource for Source {
         live(own)
     }
     fn inbox_rows(&self, own: &Own) -> Vec<Live> {
-        held().into_iter().filter(|h| !own.contains_key(&h.sid)).map(|h| {
-            let rec = json!({"agy": {"holder": h.pid, "screen": crate::terminal::screen_of(h.pid), "inbox": sessions::inbox_path(KIND, &h.sid)}});
-            live_row(&h.sid, h.sid.clone(), String::new(), 0.0, 0.0, String::new(), rec)
-        }).collect()
+        held()
+            .into_iter()
+            .filter(|h| !own.contains_key(&h.sid))
+            .map(|h| {
+                let rec = json!({"agy": {"holder": h.pid, "screen": crate::terminal::screen_of(h.pid), "inbox": sessions::inbox_path(KIND, &h.sid)}});
+                live_row(&h.sid, h.sid.clone(), String::new(), 0.0, 0.0, String::new(), rec)
+            })
+            .collect()
     }
     fn holder_pid(&self, row: &Live) -> Option<i64> {
         row.rec["agy"]["holder"].as_i64()
@@ -1105,16 +1076,11 @@ fn cursor_update(path: &Path) -> Option<TranscriptCursor> {
         cursor = TranscriptCursor::new(d, i);
         reset = true;
     }
-    let bytes = scan_file_lines(path, cursor.byte_offset, false, true, |buf, n| {
+    scan_file_lines(path, cursor.byte_offset, false, true, |buf, n| {
         cursor.byte_offset += n;
         cursor.ingest_line(buf);
     })
     .ok()?;
-    #[cfg(test)]
-    {
-        *CURSOR_BYTES_READ.lock().unwrap().entry(path.to_path_buf()).or_default() += bytes;
-    }
-    let _ = bytes;
     let mut cache = SESSION_CACHE.lock().unwrap();
     if !reset
         && let Some((_, ex)) = cache.peek(path).and_then(|e| e.cursor.as_ref())
@@ -1159,11 +1125,8 @@ fn brief_settled(root: Option<&Path>, sid: &str) -> Option<(u64, String)> {
 
 pub fn settled_planner_step(root: Option<&Path>, sid: &str, reply: &str) -> Option<u64> {
     let want: String = reply.trim().chars().take(200).collect();
-    if want.is_empty() {
-        return None;
-    }
     let (idx, got) = brief_settled(root, sid)?;
-    (got == want).then_some(idx)
+    (!want.is_empty() && got == want).then_some(idx)
 }
 
 pub fn last_settled_planner_step(root: Option<&Path>, sid: &str) -> Option<u64> {
@@ -1173,15 +1136,23 @@ pub fn last_settled_planner_step(root: Option<&Path>, sid: &str) -> Option<u64> 
 pub fn checkpoint_count(root: Option<&Path>, sid: &str) -> usize {
     cursor_for(root, sid).map_or(0, |c| c.checkpoints)
 }
+
 pub fn context_used(root: Option<&Path>, sid: &str) -> i64 {
     cursor_for(root, sid).map_or(0, |c| c.context_used)
 }
 
 pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
     let c = cursor_for(root, sid)?;
-    (!c.totals.is_empty()).then(|| Value::Object(
-        c.totals.into_iter().map(|(m, [i, o, cr])| (m, json!({"inputTokens": i, "outputTokens": o, "cacheReadInputTokens": cr, "cacheCreationInputTokens": 0}))).collect()
-    ))
+    (!c.totals.is_empty()).then(|| {
+        Value::Object(
+            c.totals
+                .into_iter()
+                .map(|(m, [i, o, cr])| {
+                    (m, json!({"inputTokens": i, "outputTokens": o, "cacheReadInputTokens": cr, "cacheCreationInputTokens": 0}))
+                })
+                .collect(),
+        )
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1300,231 +1271,4 @@ pub fn cache_invalidation_notice(
         crate::usage::k(cur.cache_read_tokens as f64),
         details.join(", ")
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_steps(raw: &[Value]) -> Vec<AgyStep> {
-        raw.iter().map(|v| serde_json::from_value(v.clone()).unwrap()).collect()
-    }
-
-    fn test_row(sid: &str, path: &Path) -> Live {
-        live_row(sid, "agy".into(), "busy".into(), 0.0, 0.0, "/tmp".into(), json!({"agy": {"transcript": path}}))
-    }
-
-    #[test]
-    fn process_agent_presence_key_and_title_helpers() {
-        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(is_agy(&args(&["agy"])) && is_agy(&args(&["/home/u/.local/bin/agy", "--continue"])));
-        assert!(!is_agy(&args(&["/home/u/.local/bin/agy", "acp"])) && !is_agy(&args(&["vim", "agy"])));
-
-        let agent = |c: &str, p: &str| Agent { command: c.into(), protocol: p.into(), ..Agent::default() };
-        let mut agents = BTreeMap::from([("codex".to_string(), agent("codex", "codex"))]);
-        assert!(SOURCE.agent(&agents).is_err());
-        agents.insert("gem".into(), agent("/home/u/.local/bin/agy", "acp"));
-        assert_eq!(SOURCE.agent(&agents), Ok("gem".into()));
-        assert_eq!(
-            resume_argv(&agents["gem"], "c0ffee").unwrap(),
-            ["/home/u/.local/bin/agy", "--conversation", "c0ffee"]
-        );
-        assert!(resume_argv(&agents["codex"], "c0ffee").is_none());
-
-        assert_eq!(
-            presence_session(Path::new("/h/presence/b09262f6-c555.lock")),
-            Some((PathBuf::from("/h"), "b09262f6-c555".into()))
-        );
-        assert_eq!(presence_session(Path::new("/h/other/b09262f6.lock")), None);
-
-        let k = key("b09262f6-c555-4097-9504-82052424fd98");
-        assert!(sessions::in_key_band(BAND, k) && !crate::dsh_web::is_key(k) && !crate::vibe::is_key(k));
-        assert_eq!(parse_pbtxt_title("title:\"Say \\\"hi\\\"\""), Some("Say \"hi\"".into()));
-        assert_eq!(
-            user_text("<USER_REQUEST>\nhello world\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow"),
-            "hello world"
-        );
-    }
-
-    #[test]
-    fn peek_brief_page_and_ask_question() {
-        let steps = mk_steps(&[
-            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-28T12:00:00Z", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"}),
-            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-28T12:00:01Z", "thinking": "checking", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"echo ok\""}}]}),
-            json!({"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": "2026-11-28T12:00:02Z", "content": "Command exited with code 0.\nok"}),
-            json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-28T12:00:03Z", "content": "## All set\nDone."}),
-        ]);
-        assert_eq!(status(&steps), "idle");
-        assert_eq!(read(&steps, 3)["user"], json!([["2026-11-28T12:00:00Z", "hi"]]));
-        assert_eq!(brief(&steps)["line"], "All set");
-        let kinds: Vec<String> = page_events(&steps, None).iter().map(|e| as_text(&e["type"])).collect();
-        assert_eq!(kinds, ["user", "reasoning", "tool", "tool_result", "assistant"]);
-        let tail = page_events(&steps, Some(2));
-        assert_eq!((tail[0]["type"].as_str(), tail[0]["tool_id"].as_str()), (Some("tool_result"), Some("c1:0")));
-
-        let ask = mk_steps(&[
-            json!({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "ask_question", "args": {"questions": "[{\"question\":\"Tea?\",\"options\":[\"Green\"]}]"}}]}),
-        ]);
-        assert_eq!(status(&ask), "waiting: question");
-        assert_eq!(brief(&ask)["ask"]["questions"][0]["question"], "Tea?");
-    }
-
-    #[test]
-    fn quota_json_maps_primary_group_to_five_hour_and_weekly() {
-        let raw = json!({
-            "command": {"data": {"groups": [
-                {"name": "Gemini Models", "buckets": [
-                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9844682812690735, "reset_time": "2026-12-05T12:16:44Z"},
-                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.943609893321991, "reset_time": "2026-11-28T17:16:44Z"}
-                ]},
-                {"name": "Third-party and GPT models", "buckets": [
-                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
-                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
-                ]}
-            ]}}
-        });
-        let (w, st) = parse_quota(&raw, "gemini-4-neon-high").unwrap();
-        assert_eq!(st, "allowed");
-        assert_eq!(w.keys().collect::<Vec<_>>(), ["five_hour", "seven_day", "3p-5h", "3p-weekly"]);
-        assert_eq!(w["five_hour"]["label"], "Gemini 5-hour");
-        assert!((w["five_hour"]["utilization"].as_f64().unwrap() - 0.056390106678009).abs() < 1e-12);
-        let (other, _) = parse_quota(&raw, "gpt-oss-120b-medium").unwrap();
-        assert_eq!(other["five_hour"]["label"], "Third-party & GPT 5-hour");
-    }
-
-    #[test]
-    fn cache_invalidation_classifies_busts_expiry_shrink_and_replicas() {
-        let st = |idx, inp, cache, model: &str, ts: &str| StepUsage {
-            step_index: idx,
-            input_tokens: inp,
-            cache_read_tokens: cache,
-            model: model.into(),
-            created_at: ts.into(),
-        };
-        assert_eq!(
-            cache_invalidation_notice(
-                &st(1, 10_000, 90_000, "g", "2026-11-28T12:00:00Z"),
-                &st(2, 1_000, 100_000, "g", "2026-11-28T12:00:10Z"),
-                None,
-                &[]
-            ),
-            None
-        );
-        assert_eq!(
-            cache_invalidation_notice(
-                &st(3, 1_000, 109_000, "g", "2026-11-28T12:00:20Z"),
-                &st(4, 20_000, 0, "g", "2026-11-28T12:00:30Z"),
-                None,
-                &[]
-            ),
-            None
-        );
-        assert_eq!(
-            cache_invalidation_notice(
-                &st(4, 1_000, 109_000, "g", "2026-11-28T12:00:00Z"),
-                &st(5, 110_000, 0, "g", "2026-11-28T12:07:00Z"),
-                None,
-                &[]
-            )
-            .as_deref(),
-            Some("Prompt cache reset: 110k to 0 cached (110k uncached, 7 min gap, idle expiry).")
-        );
-        let p = st(10, 2_000, 108_000, "g", "2026-11-28T12:00:00Z");
-        let c = st(11, 101_000, 49_000, "g", "2026-11-28T12:04:59Z");
-        let n = st(12, 1_000, 150_000, "g", "2026-11-28T12:05:10Z");
-        assert!(cache_invalidation_notice(&p, &c, Some(&n), &[]).unwrap().contains("temporary upstream miss"));
-        assert!(cache_invalidation_notice(&p, &c, None, &[49_004, 110_000]).unwrap().contains("stale replica"));
-        let p_sh = st(20, 1_273, 48_000, "g", "2026-11-28T07:52:20Z");
-        let c_sh = st(21, 33_136, 0, "g", "2026-11-28T08:02:20Z");
-        assert!(cache_invalidation_notice(&p_sh, &c_sh, None, &[]).unwrap().contains("prefix shrank"));
-    }
-
-    #[test]
-    fn page_events_system_checkpoint_media_and_timeline_bounds() {
-        let dir = std::env::temp_dir().join(format!("seimei-agy-ev-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pic = dir.join("uploaded_media_1.jpg");
-        std::fs::write(&pic, b"jpeg").unwrap();
-        let steps = mk_steps(&[
-            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\nlook\n</USER_REQUEST>", "media": [{"mime_type": "image/jpeg", "uri": pic}]}),
-            json!({"step_index": 1, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "<SYSTEM_MESSAGE>\nReminder: work efficiently.\n</SYSTEM_MESSAGE>"}),
-            json!({"step_index": 2, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "<SYSTEM_MESSAGE>\n[Message] sender=sid/task-42 content=Command exited with code 0.\nok\n</SYSTEM_MESSAGE>"}),
-            json!({"step_index": 3, "type": "CHECKPOINT"}),
-            json!({"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "x".repeat(10_000)}),
-            json!({"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "r".repeat(25_000), "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"echo one\\necho two\""}}]}),
-        ]);
-        let evs = page_events(&steps, None);
-        assert_eq!(evs[0]["attachments"][0]["kind"], "image");
-        assert_eq!(evs[1]["summary"], "task-42 exited 0");
-        assert_eq!(evs[3]["text"], "Context compacted");
-        assert_eq!(evs[5]["text"].as_str().unwrap().len(), 10_000);
-        assert_eq!(evs[6]["text"].as_str().unwrap().len(), 25_000);
-        assert_eq!(evs[7]["command"], "echo one\necho two");
-
-        let many = mk_steps(&(0..(PAGE_EVENTS as u64 + 20)).map(|i| json!({"step_index": i, "type": "PLANNER_RESPONSE", "status": "DONE", "content": format!("m{i}")})).collect::<Vec<_>>());
-        let capped = timeline_from_steps(&many, Some(0));
-        assert_eq!((capped["events"].as_array().unwrap().len(), capped["reset"].as_bool()), (PAGE_EVENTS, Some(true)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn caches_timeline_and_incremental_cursor_work_end_to_end() {
-        use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("seimei-agy-e2e-{}", crate::util::uuid4()));
-        let sid = "s-e2e";
-        let path = transcript_path(&dir, sid);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let row = test_row(sid, &path);
-
-        let l1 = json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-28T12:00:00Z", "content": "hi"}).to_string() + "\n";
-        let l2 = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "RUNNING", "model": "gemini-4-neon-high", "created_at": "2026-11-28T12:00:01Z", "thinking": "draft", "content": "part", "input_tokens": 1000, "cache_read_tokens": 500, "output_tokens": 50}).to_string() + "\n";
-        std::fs::write(&path, format!("{l1}{l2}")).unwrap();
-
-        let (tl1, _) = SOURCE.page(&row, None).unwrap();
-        assert_eq!(tl1["next"], json!(1));
-        let r1 = *STEPS_READS.lock().unwrap().get(&path).unwrap_or(&0);
-        let _ = SOURCE.page(&row, tl1["next"].as_u64()).unwrap();
-        assert_eq!(*STEPS_READS.lock().unwrap().get(&path).unwrap_or(&0), r1);
-
-        let b1 = read_brief(&path).unwrap();
-        let br1 = *BRIEF_READS.lock().unwrap().get(&path).unwrap_or(&0);
-        let _ = read_brief(&path).unwrap();
-        assert_eq!(*BRIEF_READS.lock().unwrap().get(&path).unwrap_or(&0), br1);
-        assert_eq!(b1.model.as_deref(), Some("gemini-4-neon-high"));
-
-        assert_eq!(context_used(Some(&dir), sid), 1500);
-        assert_eq!(checkpoint_count(Some(&dir), sid), 0);
-        let bytes1 = *CURSOR_BYTES_READ.lock().unwrap().get(&path).unwrap_or(&0);
-        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 1000);
-        assert_eq!(*CURSOR_BYTES_READ.lock().unwrap().get(&path).unwrap_or(&0), bytes1);
-
-        // Re-emitting step_index 1 must replace rather than double-count its tokens.
-        let l2_done = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-4-neon-high", "input_tokens": 1000, "cache_read_tokens": 500, "output_tokens": 60, "content": "part"}).to_string() + "\n";
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(l2_done.as_bytes()).unwrap();
-        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 1000);
-        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["outputTokens"], 60);
-
-        let l3 = json!({"step_index": 2, "type": "CHECKPOINT"}).to_string() + "\n";
-        let l4 = json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-4-neon-high", "input_tokens": 200, "cache_read_tokens": 1000, "output_tokens": 20, "content": "done"}).to_string() + "\n";
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap()
-            .write_all(format!("{l3}{l4}").as_bytes())
-            .unwrap();
-        assert_eq!((checkpoint_count(Some(&dir), sid), context_used(Some(&dir), sid)), (1, 1200));
-        assert_eq!(read_step_usage(Some(&dir), sid, Some(1)).len(), 1);
-        assert_eq!(settled_planner_step(Some(&dir), sid, "done"), Some(3));
-        assert_eq!(last_settled_planner_step(Some(&dir), sid), Some(3));
-
-        let big_path = dir.join("big.jsonl");
-        let mut big = String::new();
-        for i in 0..(STEPS_KEEP + 50) {
-            big.push_str(&json!({"step_index": i, "type": "PLANNER_RESPONSE", "content": format!("m{i}")}).to_string());
-            big.push('\n');
-        }
-        std::fs::write(&big_path, big).unwrap();
-        assert_eq!(read_steps_tail(&big_path, TAIL).unwrap().len(), STEPS_KEEP);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

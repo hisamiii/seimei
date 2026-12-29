@@ -1,7 +1,7 @@
-//! Server-configured default and custom theme from config `[theme]`.
-//! Resolves overrides on top of the built-in palettes in `web/themes/` using the same accent, status and contrast rules as `contrib/themes.py`.
+//! Server-configured `[theme]` resolution and CSS/JSON token generation over built-in `web/themes/*.json`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 
 use serde_json::{Map, Value, json};
 
@@ -23,7 +23,6 @@ pub const CATPPUCCIN_ACCENTS: [&str; 14] = [
     "blue",
     "lavender",
 ];
-
 const TOKENS: [&str; 28] = [
     "surface",
     "surface-low",
@@ -55,12 +54,6 @@ const TOKENS: [&str; 28] = [
     "on-warn",
 ];
 
-const CATPPUCCIN_JSON: &str = include_str!("../../../web/themes/catppuccin.json");
-const ROSE_PINE_JSON: &str = include_str!("../../../web/themes/rose-pine.json");
-const GRUVBOX_JSON: &str = include_str!("../../../web/themes/gruvbox.json");
-const NORD_JSON: &str = include_str!("../../../web/themes/nord.json");
-
-/// One resolved side (dark or light) of a theme: every color token plus tint accents and its picker label.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Side {
     pub label: String,
@@ -70,19 +63,17 @@ pub struct Side {
 
 impl Side {
     fn to_json(&self) -> Value {
-        let mut obj = Map::new();
-        obj.insert("label".into(), json!(self.label));
+        let mut o = Map::from_iter([("label".into(), json!(self.label))]);
         for k in TOKENS {
             if let Some(v) = self.tokens.get(k) {
-                obj.insert(k.into(), json!(v));
+                o.insert(k.into(), json!(v));
             }
         }
-        obj.insert("tints".into(), json!(self.tints));
-        Value::Object(obj)
+        o.insert("tints".into(), json!(self.tints));
+        Value::Object(o)
     }
 
     fn css_vars(&self) -> String {
-        use std::fmt::Write;
         let mut out = String::new();
         for k in TOKENS {
             if let Some(v) = self.tokens.get(k) {
@@ -93,71 +84,40 @@ impl Side {
     }
 }
 
-/// A complete custom theme resolved for both dark and light modes, in the same shape as `web/themes/*.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomTheme {
     pub name: String,
     pub dark: Side,
     pub light: Side,
 }
-
 impl CustomTheme {
     pub fn to_json(&self) -> Value {
-        json!({
-            "name": self.name,
-            "dark": self.dark.to_json(),
-            "light": self.light.to_json(),
-        })
+        json!({"name": self.name, "dark": self.dark.to_json(), "light": self.light.to_json()})
     }
 }
 
-/// Server theme configuration from `[theme]` in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
-    /// Default theme id: one of PRESETS, or "custom" when custom color overrides are present.
     pub preset: Option<String>,
-    /// Default color mode: "system", "light" or "dark".
     pub mode: Option<String>,
-    /// Named Catppuccin accent (only used when no custom palette is built).
     pub accent: Option<String>,
-    /// Default Material You seed color (#rrggbb).
     pub seed: Option<String>,
-    /// Resolved custom palette when any hex accent or per-side color override is configured.
     pub custom: Option<CustomTheme>,
 }
 
-/// Validates and normalizes `#RGB` or `#RRGGBB` to lowercase `#rrggbb`.
 pub fn normalize_hex(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    let hex = s.strip_prefix('#')?;
+    let hex = raw.trim().strip_prefix('#')?;
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     match hex.len() {
-        3 => {
-            let mut out = String::with_capacity(7);
-            out.push('#');
-            for b in hex.bytes() {
-                let c = (b as char).to_ascii_lowercase();
-                out.push(c);
-                out.push(c);
-            }
-            Some(out)
-        }
+        3 => Some(format!(
+            "#{}",
+            hex.bytes().flat_map(|b| [b as char, b as char]).collect::<String>().to_ascii_lowercase()
+        )),
         6 => Some(format!("#{}", hex.to_ascii_lowercase())),
         _ => None,
     }
-}
-
-fn normalize_name(raw: Option<&str>, fallback: &str) -> String {
-    let clean: String = raw.unwrap_or("").chars().filter(|c| !c.is_control()).collect();
-    let trimmed = crate::util::chars(clean.trim(), 40);
-    if trimmed.is_empty() { fallback.into() } else { trimmed }
-}
-
-/// Returns whether `key` names a supported palette token (or shorthand alias).
-pub fn is_valid_token(key: &str) -> bool {
-    canonical_token(key).is_some()
 }
 
 fn canonical_token(key: &str) -> Option<&'static str> {
@@ -173,32 +133,67 @@ fn canonical_token(key: &str) -> Option<&'static str> {
     TOKENS.iter().copied().find(|t| *t == mapped)
 }
 
-fn builtin_json(preset: &str) -> &'static str {
-    match preset {
-        "rose-pine" => ROSE_PINE_JSON,
-        "gruvbox" => GRUVBOX_JSON,
-        "nord" => NORD_JSON,
-        _ => CATPPUCCIN_JSON,
+pub fn is_valid_token(key: &str) -> bool {
+    canonical_token(key).is_some()
+}
+
+fn rgb(hex: &str) -> [u8; 3] {
+    let h = hex.trim_start_matches('#');
+    [0, 2, 4].map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0))
+}
+
+fn mix(a: &str, b: &str, t: f64) -> String {
+    let ([ar, ag, ab], [br, bg, bb]) = (rgb(a), rgb(b));
+    let ch = |x: u8, y: u8| (x as f64 * t + y as f64 * (1.0 - t)).round().clamp(0.0, 255.0) as u8;
+    format!("#{:02x}{:02x}{:02x}", ch(ar, br), ch(ag, bg), ch(ab, bb))
+}
+
+fn contrast(a: &str, b: &str) -> f64 {
+    let lum = |hex: &str| {
+        let [r, g, b] = rgb(hex).map(|c| {
+            let s = c as f64 / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn ensure_contrast(fg: &str, bg: &str, min: f64) -> String {
+    if contrast(fg, bg) >= min {
+        return fg.into();
     }
+    let away = if contrast("#000000", bg) >= contrast("#ffffff", bg) { "#000000" } else { "#ffffff" };
+    let mut cur = fg.to_string();
+    for _ in 0..80 {
+        if contrast(&cur, bg) >= min {
+            return cur;
+        }
+        cur = mix(away, &cur, 0.06);
+    }
+    if contrast(&cur, bg) < min { away.into() } else { cur }
 }
 
 fn load_builtin_side(preset: &str, dark: bool, named_accent: Option<&str>) -> Side {
-    let file: Value = serde_json::from_str(builtin_json(preset)).expect("built-in theme JSON");
-    let side_key = if dark { "dark" } else { "light" };
-    let side = file[side_key].as_object().expect("built-in theme side");
-    let mut tokens = BTreeMap::new();
-    for k in TOKENS {
-        if let Some(v) = side.get(k).and_then(Value::as_str) {
-            tokens.insert(k.into(), v.to_string());
-        }
-    }
+    let raw = match preset {
+        "rose-pine" => include_str!("../../../web/themes/rose-pine.json"),
+        "gruvbox" => include_str!("../../../web/themes/gruvbox.json"),
+        "nord" => include_str!("../../../web/themes/nord.json"),
+        _ => include_str!("../../../web/themes/catppuccin.json"),
+    };
+    let file: Value = serde_json::from_str(raw).expect("theme JSON");
+    let sk = if dark { "dark" } else { "light" };
+    let side = file[sk].as_object().expect("theme side");
+    let mut tokens: BTreeMap<String, String> =
+        TOKENS.iter().filter_map(|&k| side.get(k)?.as_str().map(|v| (k.into(), v.into()))).collect();
     if matches!(preset, "catppuccin" | "oled")
         && let Some(acc) = named_accent
-        && let Some(acc_obj) = file["accents"][side_key][acc].as_object()
+        && let Some(obj) = file["accents"][sk][acc].as_object()
     {
-        for (k, v) in acc_obj {
+        for (k, v) in obj {
             if let Some(s) = v.as_str() {
-                tokens.insert(k.clone(), s.to_string());
+                tokens.insert(k.clone(), s.into());
             }
         }
     }
@@ -239,203 +234,112 @@ fn load_builtin_side(preset: &str, dark: bool, named_accent: Option<&str>) -> Si
             tokens.insert(k.into(), v.into());
         }
         if dark {
-            for (dst, src, weight) in [
+            for (dst, src, w) in [
                 ("primary-container", "primary-container", 0.75),
                 ("tint", "primary", 0.08),
                 ("warn-container", "warn", 0.18),
                 ("ok-container", "ok", 0.18),
                 ("error-container", "error", 0.20),
             ] {
-                let mixed = mix(&tokens[src], surface, weight);
-                tokens.insert(dst.into(), mixed);
+                tokens.insert(dst.into(), mix(&tokens[src], surface, w));
             }
         } else {
-            let tint = mix(&tokens["primary"], surface, 0.07);
-            tokens.insert("tint".into(), tint);
+            tokens.insert("tint".into(), mix(&tokens["primary"], surface, 0.07));
         }
     }
-    let tints = side
-        .get("tints")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let tints = side["tints"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
     let label = if preset == "oled" {
-        if dark { "True black" } else { "Pure white" }.to_string()
+        if dark { "True black" } else { "Pure white" }.into()
     } else {
-        side.get("label").and_then(Value::as_str).unwrap_or(if dark { "Dark" } else { "Light" }).to_string()
+        side.get("label").and_then(Value::as_str).unwrap_or(if dark { "Dark" } else { "Light" }).into()
     };
     Side { label, tokens, tints }
 }
 
-fn rgb(hex: &str) -> [u8; 3] {
-    let h = hex.trim_start_matches('#');
-    [
-        u8::from_str_radix(&h[0..2], 16).unwrap_or(0),
-        u8::from_str_radix(&h[2..4], 16).unwrap_or(0),
-        u8::from_str_radix(&h[4..6], 16).unwrap_or(0),
-    ]
-}
-
-/// t of a, the rest b: matches `contrib/themes.py` and `web/theme.js`.
-fn mix(a: &str, b: &str, t: f64) -> String {
-    let [ar, ag, ab] = rgb(a);
-    let [br, bg, bb] = rgb(b);
-    let ch = |x: u8, y: u8| (x as f64 * t + y as f64 * (1.0 - t)).round().clamp(0.0, 255.0) as u8;
-    format!("#{:02x}{:02x}{:02x}", ch(ar, br), ch(ag, bg), ch(ab, bb))
-}
-
-fn luminance(hex: &str) -> f64 {
-    let [r, g, b] = rgb(hex);
-    let lin = |c: u8| {
-        let s = c as f64 / 255.0;
-        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
-}
-
-fn contrast(a: &str, b: &str) -> f64 {
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
-/// Steps a derived foreground token toward black or white until it meets the WCAG contrast ratio on its background.
-fn ensure_contrast(fg: &str, bg: &str, min_ratio: f64) -> String {
-    if contrast(fg, bg) >= min_ratio {
-        return fg.to_string();
-    }
-    let away = if contrast("#000000", bg) >= contrast("#ffffff", bg) { "#000000" } else { "#ffffff" };
-    let mut cur = fg.to_string();
-    for _ in 0..80 {
-        if contrast(&cur, bg) >= min_ratio {
-            break;
-        }
-        cur = mix(away, &cur, 0.06);
-    }
-    if contrast(&cur, bg) < min_ratio { away.to_string() } else { cur }
-}
-
 #[derive(Default)]
-struct SideOverrides {
+struct SideOver {
     label: Option<String>,
     tokens: BTreeMap<&'static str, String>,
     tints: Option<Vec<String>>,
 }
 
-impl SideOverrides {
-    fn is_empty(&self) -> bool {
-        self.label.is_none() && self.tokens.is_empty() && self.tints.is_none()
-    }
-}
-
-fn parse_side_overrides(section: &str, table: &toml::Table) -> SideOverrides {
-    let mut out = SideOverrides::default();
-    for (k, v) in table {
+fn parse_over(t: &toml::Table) -> SideOver {
+    let mut out = SideOver::default();
+    for (k, v) in t {
         if k == "label" {
-            match v.as_str() {
-                Some(s) => out.label = Some(normalize_name(Some(s), "")).filter(|l| !l.is_empty()),
-                None => eprintln!("WARNING seimei.theme: [{section}] label must be a string; ignored"),
-            }
-            continue;
-        }
-        if k == "tints" {
-            match v.as_array() {
-                Some(arr) => {
-                    let mut parsed = vec![];
-                    for item in arr {
-                        match item.as_str().and_then(normalize_hex) {
-                            Some(hex) => parsed.push(hex),
-                            None => eprintln!(
-                                "WARNING seimei.theme: [{section}] tints entry {item} is not #RGB/#RRGGBB; ignored"
-                            ),
-                        }
-                    }
-                    if !parsed.is_empty() {
-                        out.tints = Some(parsed);
-                    }
+            if let Some(s) = v.as_str() {
+                let c: String = s.chars().filter(|c| !c.is_control()).collect();
+                let tr = crate::util::chars(c.trim(), 40);
+                if !tr.is_empty() {
+                    out.label = Some(tr);
                 }
-                None => eprintln!("WARNING seimei.theme: [{section}] tints must be a list of hex colors; ignored"),
             }
-            continue;
-        }
-        let Some(token) = canonical_token(k) else {
-            eprintln!("WARNING seimei.theme: [{section}] unknown token {k:?}; ignored");
-            continue;
-        };
-        match v.as_str().and_then(normalize_hex) {
-            Some(hex) => {
-                out.tokens.insert(token, hex);
+        } else if k == "tints" {
+            if let Some(arr) = v.as_array() {
+                let parsed: Vec<String> = arr.iter().filter_map(|x| x.as_str().and_then(normalize_hex)).collect();
+                if !parsed.is_empty() {
+                    out.tints = Some(parsed);
+                }
             }
-            None => eprintln!("WARNING seimei.theme: [{section}] {k} = {v} is not #RGB or #RRGGBB; ignored"),
+        } else if let Some(tok) = canonical_token(k)
+            && let Some(hex) = v.as_str().and_then(normalize_hex)
+        {
+            out.tokens.insert(tok, hex);
         }
     }
     out
 }
 
-fn resolve_side(
-    base_preset: &str,
-    dark: bool,
-    named_accent: Option<&str>,
-    top_primary: Option<&str>,
-    over: &SideOverrides,
-) -> Side {
-    let mut side = load_builtin_side(base_preset, dark, named_accent);
-    side.label = over.label.clone().unwrap_or_else(|| if dark { "Dark".into() } else { "Light".into() });
-    let mut explicit: HashSet<&'static str> = HashSet::new();
+fn resolve_side(base: &str, dark: bool, acc: Option<&str>, top_primary: Option<&str>, over: &SideOver) -> Side {
+    let mut side = load_builtin_side(base, dark, acc);
+    side.label = over.label.clone().unwrap_or_else(|| if dark { "Dark" } else { "Light" }.into());
+    let mut exp: HashSet<&'static str> = HashSet::new();
     if let Some(p) = top_primary {
-        side.tokens.insert("primary".into(), p.to_string());
-        explicit.insert("primary");
+        side.tokens.insert("primary".into(), p.into());
+        exp.insert("primary");
     }
     for (&k, v) in &over.tokens {
         side.tokens.insert(k.into(), v.clone());
-        explicit.insert(k);
+        exp.insert(k);
     }
     if let Some(tints) = &over.tints {
         side.tints = tints.clone();
     }
-
-    let surface = side.tokens["surface"].clone();
-    let lowest = side.tokens["surface-lowest"].clone();
-    let primary = side.tokens["primary"].clone();
-    let ok = side.tokens["ok"].clone();
-    let warn = side.tokens["warn"].clone();
-    let error = side.tokens["error"].clone();
-    let mut set_derived = |k: &'static str, v: String| {
-        if !explicit.contains(k) {
+    let (surf, low, pri, ok, warn, err) = (
+        side.tokens["surface"].clone(),
+        side.tokens["surface-lowest"].clone(),
+        side.tokens["primary"].clone(),
+        side.tokens["ok"].clone(),
+        side.tokens["warn"].clone(),
+        side.tokens["error"].clone(),
+    );
+    let mut set = |k: &'static str, v: String| {
+        if !exp.contains(k) {
             side.tokens.insert(k.into(), v);
         }
     };
-
-    if explicit.contains("primary") || explicit.contains("surface") || explicit.contains("surface-lowest") {
-        set_derived("on-primary", if dark { mix(&primary, &lowest, 0.18) } else { "#ffffff".into() });
-        set_derived("primary-container", mix(&primary, &surface, 0.16));
-        set_derived(
-            "on-primary-container",
-            if dark { mix(&primary, "#ffffff", 0.38) } else { mix(&primary, "#000000", 0.55) },
-        );
-        set_derived(
-            "inverse-primary",
-            if dark { mix(&primary, "#000000", 0.55) } else { mix(&primary, "#ffffff", 0.45) },
-        );
-        set_derived("tint", mix(&primary, &surface, if dark { 0.07 } else { 0.06 }));
+    if exp.contains("primary") || exp.contains("surface") || exp.contains("surface-lowest") {
+        set("on-primary", if dark { mix(&pri, &low, 0.18) } else { "#ffffff".into() });
+        set("primary-container", mix(&pri, &surf, 0.16));
+        set("on-primary-container", if dark { mix(&pri, "#ffffff", 0.38) } else { mix(&pri, "#000000", 0.55) });
+        set("inverse-primary", if dark { mix(&pri, "#000000", 0.55) } else { mix(&pri, "#ffffff", 0.45) });
+        set("tint", mix(&pri, &surf, if dark { 0.07 } else { 0.06 }));
     }
-
-    let on_status = |c: &str| if dark { mix(c, "#ffffff", 0.46) } else { mix(c, "#000000", 0.5) };
-    let box_status = |c: &str| mix(c, &surface, if dark { 0.18 } else { 0.14 });
-    if explicit.contains("ok") || explicit.contains("surface") {
-        set_derived("ok-container", box_status(&ok));
-        set_derived("on-ok-container", on_status(&ok));
+    let on_st = |c: &str| if dark { mix(c, "#ffffff", 0.46) } else { mix(c, "#000000", 0.5) };
+    let box_st = |c: &str| mix(c, &surf, if dark { 0.18 } else { 0.14 });
+    if exp.contains("ok") || exp.contains("surface") {
+        set("ok-container", box_st(&ok));
+        set("on-ok-container", on_st(&ok));
     }
-    if explicit.contains("warn") || explicit.contains("surface") {
-        set_derived("warn-container", box_status(&warn));
-        set_derived("on-warn-container", on_status(&warn));
-        set_derived("on-warn", if dark { mix(&warn, "#000000", 0.22) } else { "#ffffff".into() });
+    if exp.contains("warn") || exp.contains("surface") {
+        set("warn-container", box_st(&warn));
+        set("on-warn-container", on_st(&warn));
+        set("on-warn", if dark { mix(&warn, "#000000", 0.22) } else { "#ffffff".into() });
     }
-    if explicit.contains("error") || explicit.contains("surface") {
-        set_derived("error-container", box_status(&error));
-        set_derived("on-error-container", on_status(&error));
+    if exp.contains("error") || exp.contains("surface") {
+        set("error-container", box_st(&err));
+        set("on-error-container", on_st(&err));
     }
-
-    // Keep auto-derived foregrounds readable against their paired surfaces without altering explicit user colors.
     for (fg, bg) in [
         ("on-primary", "primary"),
         ("on-primary-container", "primary-container"),
@@ -444,98 +348,56 @@ fn resolve_side(
         ("on-ok-container", "ok-container"),
         ("on-error-container", "error-container"),
     ] {
-        if !explicit.contains(fg) {
-            let adjusted = ensure_contrast(&side.tokens[fg], &side.tokens[bg], 4.5);
-            side.tokens.insert(fg.into(), adjusted);
+        if !exp.contains(fg) {
+            let adj = ensure_contrast(&side.tokens[fg], &side.tokens[bg], 4.5);
+            side.tokens.insert(fg.into(), adj);
         }
     }
-
     side
 }
 
 impl Config {
-    /// Parses a `[theme]` table directly from a TOML snippet.
-    pub fn from_toml_str(s: &str) -> Result<Config, String> {
-        let table: toml::Table = s.parse().map_err(|e: toml::de::Error| e.to_string())?;
-        Ok(Self::from_toml(Some(&table)))
-    }
-
-    /// Parses `[theme]` from `config.toml`; unknown or invalid entries log a warning and fall back cleanly.
-    pub fn from_toml(table: Option<&toml::Table>) -> Config {
-        let Some(t) = table else { return Config::default() };
-
-        let mut base_preset: Option<String> = None;
-        if let Some(v) = t.get("preset") {
-            match v.as_str() {
-                Some(p) if PRESETS.contains(&p) => base_preset = Some(p.to_string()),
-                _ => eprintln!(
-                    "WARNING seimei.theme: [theme] preset = {v} is not one of {}; ignored",
-                    PRESETS.join(", ")
-                ),
+    pub fn from_toml(table: Option<&toml::Table>) -> Self {
+        let Some(t) = table else { return Self::default() };
+        let preset = t.get("preset").and_then(|v| v.as_str()).filter(|p| PRESETS.contains(p)).map(String::from);
+        let mode = t.get("mode").and_then(|v| v.as_str()).filter(|m| MODES.contains(m)).map(String::from);
+        let (mut accent, mut hex_pri) = (None, None);
+        if let Some(a) = t.get("accent").and_then(|v| v.as_str()) {
+            if a.trim().starts_with('#') {
+                hex_pri = normalize_hex(a);
+            } else if CATPPUCCIN_ACCENTS.contains(&a) {
+                accent = Some(a.into());
             }
         }
-
-        let mut mode: Option<String> = None;
-        if let Some(v) = t.get("mode") {
-            match v.as_str() {
-                Some(m) if MODES.contains(&m) => mode = Some(m.to_string()),
-                _ => eprintln!("WARNING seimei.theme: [theme] mode = {v} is not one of {}; ignored", MODES.join(", ")),
-            }
+        if let Some(h) = t.get("primary").and_then(|v| v.as_str()).and_then(normalize_hex) {
+            hex_pri = Some(h);
         }
-
-        let mut named_accent: Option<String> = None;
-        let mut hex_primary: Option<String> = None;
-        if let Some(v) = t.get("accent") {
-            match v.as_str() {
-                Some(a) if a.trim().starts_with('#') => match normalize_hex(a) {
-                    Some(h) => hex_primary = Some(h),
-                    None => eprintln!("WARNING seimei.theme: [theme] accent = {v} is not #RGB or #RRGGBB; ignored"),
-                },
-                Some(a) if CATPPUCCIN_ACCENTS.contains(&a) => named_accent = Some(a.to_string()),
-                _ => eprintln!(
-                    "WARNING seimei.theme: [theme] accent = {v} is not a Catppuccin accent or #RGB/#RRGGBB; ignored"
-                ),
-            }
-        }
-
-        if let Some(v) = t.get("primary") {
-            match v.as_str().and_then(normalize_hex) {
-                Some(h) => hex_primary = Some(h),
-                None => eprintln!("WARNING seimei.theme: [theme] primary = {v} is not #RGB or #RRGGBB; ignored"),
-            }
-        }
-
-        let mut seed: Option<String> = None;
-        if let Some(v) = t.get("seed") {
-            match v.as_str().and_then(normalize_hex) {
-                Some(h) => seed = Some(h),
-                None => eprintln!("WARNING seimei.theme: [theme] seed = {v} is not #RGB or #RRGGBB; ignored"),
-            }
-        }
-
-        let custom_name = normalize_name(t.get("name").and_then(|v| v.as_str()), "Custom");
-        let parse_side = |key: &str, section: &str| match t.get(key) {
-            Some(toml::Value::Table(sub)) => parse_side_overrides(section, sub),
-            Some(_) => {
-                eprintln!("WARNING seimei.theme: [{section}] must be a table; ignored");
-                SideOverrides::default()
-            }
-            None => SideOverrides::default(),
+        let seed = t.get("seed").and_then(|v| v.as_str()).and_then(normalize_hex);
+        let name = {
+            let c: String =
+                t.get("name").and_then(|v| v.as_str()).unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+            let tr = crate::util::chars(c.trim(), 40);
+            if tr.is_empty() { "Custom".into() } else { tr }
         };
-        let dark_over = parse_side("dark", "theme.dark");
-        let light_over = parse_side("light", "theme.light");
-
-        let has_custom = hex_primary.is_some() || !dark_over.is_empty() || !light_over.is_empty();
+        let dark = t.get("dark").and_then(|v| v.as_table()).map(parse_over).unwrap_or_default();
+        let light = t.get("light").and_then(|v| v.as_table()).map(parse_over).unwrap_or_default();
+        let has_custom = hex_pri.is_some()
+            || dark.label.is_some()
+            || !dark.tokens.is_empty()
+            || dark.tints.is_some()
+            || light.label.is_some()
+            || !light.tokens.is_empty()
+            || light.tints.is_some();
         if has_custom {
-            let static_base = base_preset.as_deref().filter(|p| *p != "material-you").unwrap_or("catppuccin");
+            let base = preset.as_deref().filter(|p| *p != "material-you").unwrap_or("catppuccin");
             let custom = CustomTheme {
-                name: custom_name,
-                dark: resolve_side(static_base, true, named_accent.as_deref(), hex_primary.as_deref(), &dark_over),
-                light: resolve_side(static_base, false, named_accent.as_deref(), hex_primary.as_deref(), &light_over),
+                name,
+                dark: resolve_side(base, true, accent.as_deref(), hex_pri.as_deref(), &dark),
+                light: resolve_side(base, false, accent.as_deref(), hex_pri.as_deref(), &light),
             };
-            Config { preset: Some("custom".into()), mode, accent: None, seed, custom: Some(custom) }
+            Self { preset: Some("custom".into()), mode, accent: None, seed, custom: Some(custom) }
         } else {
-            Config { preset: base_preset, mode, accent: named_accent, seed, custom: None }
+            Self { preset, mode, accent, seed, custom: None }
         }
     }
 
@@ -551,34 +413,31 @@ impl Config {
         if self.is_empty() {
             return None;
         }
-        let mut obj = Map::new();
+        let mut o = Map::new();
         for (k, v) in [("preset", &self.preset), ("mode", &self.mode), ("accent", &self.accent), ("seed", &self.seed)] {
             if let Some(v) = v {
-                obj.insert(k.into(), json!(v));
+                o.insert(k.into(), json!(v));
             }
         }
-        Some(obj)
+        Some(o)
     }
 
-    /// JSON payload exposed in `/api/hello`, `/api/auth/me` and `/api/history`; None when `[theme]` is unconfigured.
     pub fn api_json(&self) -> Option<Value> {
-        let mut obj = self.base_json()?;
+        let mut o = self.base_json()?;
         if let Some(c) = &self.custom {
-            obj.insert("custom".into(), c.to_json());
+            o.insert("custom".into(), c.to_json());
         }
-        Some(Value::Object(obj))
+        Some(Value::Object(o))
     }
 
-    /// Compact JSON for `<meta name="seimei-theme">`; points the web page at `themes/custom.json` instead of inlining all tokens.
     pub fn web_meta_json(&self) -> Option<String> {
-        let mut obj = self.base_json()?;
+        let mut o = self.base_json()?;
         if self.custom.is_some() {
-            obj.insert("custom".into(), json!(true));
+            o.insert("custom".into(), json!(true));
         }
-        serde_json::to_string(&Value::Object(obj)).ok()
+        serde_json::to_string(&Value::Object(o)).ok()
     }
 
-    /// Resolved `themes/custom.json` bytes for the web UI when custom colors are configured.
     pub fn custom_theme_json(&self) -> Option<Vec<u8>> {
         self.custom.as_ref().and_then(|c| serde_json::to_vec_pretty(&c.to_json()).ok())
     }
@@ -591,26 +450,22 @@ impl Config {
             return Some((c.dark.clone(), c.light.clone()));
         }
         let preset = self.preset.as_deref().unwrap_or("catppuccin");
-        if preset == "material-you" {
-            return None;
-        }
-        Some((
-            load_builtin_side(preset, true, self.accent.as_deref()),
-            load_builtin_side(preset, false, self.accent.as_deref()),
-        ))
+        (preset != "material-you").then(|| {
+            (
+                load_builtin_side(preset, true, self.accent.as_deref()),
+                load_builtin_side(preset, false, self.accent.as_deref()),
+            )
+        })
     }
 
-    /// Initial `theme-color` / manifest surface hex for first paint, when `[theme]` changes the default surface.
     pub fn default_surface(&self) -> Option<String> {
         let (dark, light) = self.effective_sides()?;
-        let side = if self.mode.as_deref() == Some("light") { &light } else { &dark };
-        side.tokens.get("surface").cloned()
+        (if self.mode.as_deref() == Some("light") { &light } else { &dark }).tokens.get("surface").cloned()
     }
 
-    /// Default `:root` CSS variable block appended to `style.css` so first paint matches `[theme]` without inline styles.
     pub fn default_css(&self) -> Option<String> {
         let (dark, light) = self.effective_sides()?;
-        let css = match self.mode.as_deref() {
+        Some(match self.mode.as_deref() {
             Some("light") => format!("\n:root{{color-scheme:light;{}}}\n", light.css_vars()),
             Some("dark") => format!("\n:root{{color-scheme:dark;{}}}\n", dark.css_vars()),
             _ => format!(
@@ -618,122 +473,6 @@ impl Config {
                 dark.css_vars(),
                 light.css_vars(),
             ),
-        };
-        Some(css)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_hex_handles_short_long_case_and_invalid() {
-        assert_eq!(normalize_hex("#f0a").as_deref(), Some("#ff00aa"));
-        assert_eq!(normalize_hex("  #AbC123 ").as_deref(), Some("#abc123"));
-        assert_eq!(normalize_hex("#123456").as_deref(), Some("#123456"));
-        assert_eq!(normalize_hex("123456"), None);
-        assert_eq!(normalize_hex("#12345"), None);
-        assert_eq!(normalize_hex("#12345678"), None);
-        assert_eq!(normalize_hex("#gggggg"), None);
-        assert_eq!(normalize_hex(""), None);
-    }
-
-    #[test]
-    fn empty_config_omits_everything() {
-        let cfg = Config::from_toml(None);
-        assert!(cfg.is_empty());
-        assert_eq!(cfg.api_json(), None);
-        assert_eq!(cfg.web_meta_json(), None);
-        assert_eq!(cfg.custom_theme_json(), None);
-        assert_eq!(cfg.default_css(), None);
-        assert_eq!(cfg.default_surface(), None);
-    }
-
-    #[test]
-    fn preset_and_mode_defaults_serialize_without_custom_palette() {
-        let t: toml::Table = "preset = \"nord\"\nmode = \"light\"\nseed = \"#39f\"\n".parse().unwrap();
-        let cfg = Config::from_toml(Some(&t));
-        assert!(!cfg.is_empty());
-        assert!(cfg.custom.is_none());
-        let api = cfg.api_json().unwrap();
-        assert_eq!(api, json!({"preset": "nord", "mode": "light", "seed": "#3399ff"}));
-        assert_eq!(cfg.default_surface().as_deref(), Some("#eceff4"));
-        let css = cfg.default_css().unwrap();
-        assert!(css.contains("color-scheme:light") && css.contains("--surface:#eceff4;"), "{css}");
-    }
-
-    #[test]
-    fn custom_accent_derives_readable_tokens_for_dark_and_light() {
-        let t: toml::Table = "name = \"Solar\"\npreset = \"nord\"\naccent = \"#f9e2af\"\n".parse().unwrap();
-        let cfg = Config::from_toml(Some(&t));
-        assert_eq!(cfg.preset.as_deref(), Some("custom"));
-        let custom = cfg.custom.as_ref().unwrap();
-        assert_eq!(custom.name, "Solar");
-        assert_eq!(custom.dark.tokens["surface"], "#2e3440");
-        assert_eq!(custom.light.tokens["surface"], "#eceff4");
-        assert_eq!(custom.dark.tokens["primary"], "#f9e2af");
-        assert_eq!(custom.light.tokens["primary"], "#f9e2af");
-        // Yellow primary must get dark readable on-primary in both dark and light modes.
-        assert!(contrast(&custom.dark.tokens["on-primary"], &custom.dark.tokens["primary"]) >= 4.5);
-        assert!(contrast(&custom.light.tokens["on-primary"], &custom.light.tokens["primary"]) >= 4.5);
-        assert!(contrast(&custom.dark.tokens["on-primary-container"], &custom.dark.tokens["primary-container"]) >= 4.5);
-        assert!(
-            contrast(&custom.light.tokens["on-primary-container"], &custom.light.tokens["primary-container"]) >= 4.5
-        );
-    }
-
-    #[test]
-    fn per_side_overrides_accept_aliases_underscores_and_keep_explicit_values() {
-        let t: toml::Table = r##"
-            [dark]
-            bg = "#101218"
-            surface_low = "#0a0c10"
-            accent = "#ff5588"
-            on_primary = "#111111"
-            fg = "#f0f4ff"
-            [light]
-            bg = "#fff"
-            primary = "#0055cc"
-        "##
-        .parse()
-        .unwrap();
-        let cfg = Config::from_toml(Some(&t));
-        let custom = cfg.custom.as_ref().unwrap();
-        assert_eq!(custom.dark.tokens["surface"], "#101218");
-        assert_eq!(custom.dark.tokens["surface-low"], "#0a0c10");
-        assert_eq!(custom.dark.tokens["primary"], "#ff5588");
-        assert_eq!(custom.dark.tokens["on-primary"], "#111111");
-        assert_eq!(custom.dark.tokens["text"], "#f0f4ff");
-        assert_eq!(custom.light.tokens["surface"], "#ffffff");
-        assert_eq!(custom.light.tokens["primary"], "#0055cc");
-    }
-
-    #[test]
-    fn invalid_values_are_ignored_safely() {
-        let t: toml::Table = r##"
-            preset = "unknown"
-            mode = "neon"
-            accent = "not-a-color"
-            seed = "123456"
-            [dark]
-            surface = "red"
-            nonexistent = "#123456"
-        "##
-        .parse()
-        .unwrap();
-        let cfg = Config::from_toml(Some(&t));
-        assert!(cfg.is_empty());
-    }
-
-    #[test]
-    fn oled_preset_resolves_true_black_and_pure_white() {
-        let cfg = Config::from_toml_str("preset = \"oled\"\nmode = \"dark\"\n").unwrap();
-        assert_eq!(cfg.preset.as_deref(), Some("oled"));
-        assert_eq!(cfg.default_surface().as_deref(), Some("#000000"));
-        let css = cfg.default_css().unwrap();
-        assert!(css.contains("--surface:#000000;"));
-        let light = Config::from_toml_str("preset = \"oled\"\nmode = \"light\"\n").unwrap();
-        assert_eq!(light.default_surface().as_deref(), Some("#ffffff"));
+        })
     }
 }

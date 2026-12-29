@@ -1,4 +1,4 @@
-//! Watch rules the dispatcher registers: triggers, timers, detached commands, and panel projection.
+//! Watch rules: triggers, timers, detached commands, shikigami bundling, and panel projection.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,16 +48,10 @@ pub const TRIGGERS: [(&str, &str); 11] = [
     ),
 ];
 pub const WAKES: [&str; 5] = ["command_exits", "time", "after_reboot", "after_restart", "shikigami_all_done"];
-const RUN: &str = "sh -c \"$1\"; echo $? > \"$2\"";
-const KEEP_OUTPUT: f64 = 7.0 * 86400.0;
-const LATE: f64 = 120.0;
 pub const DEFAULT_HOURS: f64 = 24.0;
 pub const MAX_HOURS: f64 = 7.0 * 24.0;
-const TICK: Duration = Duration::from_secs(15);
-const BUNDLE_ONE_MAX: usize = 600;
-const BUNDLE_TOTAL_MAX: usize = 4000;
-const BUNDLE_GRACE: f64 = 30.0;
 pub const AFTER_RESTART_FILE: &str = "after_restart";
+const BUNDLE_GRACE: f64 = 30.0;
 
 pub type Line = Box<dyn Fn(&str) + Send + Sync>;
 pub type WorkerState = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -103,6 +97,51 @@ pub fn mins(s: f64) -> String {
     } else {
         format!("{} h {} min", s.div_euclid(3600), s.rem_euclid(3600) / 60)
     }
+}
+
+pub fn span_secs(text: &str) -> Option<f64> {
+    let (mut total, mut num, mut units) = (0.0, String::new(), 0);
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        if c.is_ascii_digit() || c == '.' {
+            num.push(c);
+            continue;
+        }
+        let unit = match c {
+            's' => 1.0,
+            'm' => 60.0,
+            'h' => 3600.0,
+            'd' => 86400.0,
+            'w' => 7.0 * 86400.0,
+            _ => return None,
+        };
+        total += num.parse::<f64>().ok()? * unit;
+        num.clear();
+        units += 1;
+    }
+    (units > 0 && num.is_empty() && total > 0.0).then_some(total)
+}
+
+pub fn when(text: &str, at: f64) -> Result<f64, String> {
+    use chrono::{Days, Local, NaiveDateTime, NaiveTime, TimeZone};
+    let t = text.trim();
+    if let Some(s) = span_secs(t.strip_prefix("in ").or_else(|| t.strip_prefix('+')).unwrap_or(t)) {
+        return Ok(at + s);
+    }
+    let local = |n: NaiveDateTime| Local.from_local_datetime(&n).earliest().map(|d| d.timestamp() as f64);
+    for f in ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(n) = NaiveDateTime::parse_from_str(t, f) {
+            return local(n).filter(|d| *d > at).ok_or_else(|| format!("{t} is not in the future"));
+        }
+    }
+    if let Ok(hm) = NaiveTime::parse_from_str(t, "%H:%M") {
+        let today = Local.timestamp_opt(at as i64, 0).single().ok_or("no local time now")?.date_naive();
+        let next = |d: chrono::NaiveDate| local(d.and_time(hm));
+        return next(today)
+            .filter(|d| *d > at)
+            .or_else(|| next(today.checked_add_days(Days::new(1))?))
+            .ok_or_else(|| format!("{t} does not exist in the local time zone"));
+    }
+    Err(format!("the time is HH:MM, YYYY-MM-DD HH:MM or a delay like 30m, 2h or 1d, not \"{t}\""))
 }
 
 #[derive(Default)]
@@ -256,68 +295,6 @@ impl Rule {
     }
 }
 
-pub fn span_secs(text: &str) -> Option<f64> {
-    let (mut total, mut num, mut units) = (0.0, String::new(), 0);
-    for c in text.chars().filter(|c| !c.is_whitespace()) {
-        if c.is_ascii_digit() || c == '.' {
-            num.push(c);
-            continue;
-        }
-        let unit = match c {
-            's' => 1.0,
-            'm' => 60.0,
-            'h' => 3600.0,
-            'd' => 86400.0,
-            'w' => 7.0 * 86400.0,
-            _ => return None,
-        };
-        total += num.parse::<f64>().ok()? * unit;
-        num.clear();
-        units += 1;
-    }
-    (units > 0 && num.is_empty() && total > 0.0).then_some(total)
-}
-
-pub fn when(text: &str, at: f64) -> Result<f64, String> {
-    use chrono::{Days, Local, NaiveDateTime, NaiveTime, TimeZone};
-    let t = text.trim();
-    if let Some(s) = span_secs(t.strip_prefix("in ").or_else(|| t.strip_prefix('+')).unwrap_or(t)) {
-        return Ok(at + s);
-    }
-    let local = |n: NaiveDateTime| Local.from_local_datetime(&n).earliest().map(|d| d.timestamp() as f64);
-    for f in ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
-        if let Ok(n) = NaiveDateTime::parse_from_str(t, f) {
-            return local(n).filter(|d| *d > at).ok_or_else(|| format!("{t} is not in the future"));
-        }
-    }
-    if let Ok(hm) = NaiveTime::parse_from_str(t, "%H:%M") {
-        let today = Local.timestamp_opt(at as i64, 0).single().ok_or("no local time now")?.date_naive();
-        let next = |d: chrono::NaiveDate| local(d.and_time(hm));
-        return next(today)
-            .filter(|d| *d > at)
-            .or_else(|| next(today.checked_add_days(Days::new(1))?))
-            .ok_or_else(|| format!("{t} does not exist in the local time zone"));
-    }
-    Err(format!("the time is HH:MM, YYYY-MM-DD HH:MM or a delay like 30m, 2h or 1d, not \"{t}\""))
-}
-
-fn tail(path: &Path) -> String {
-    let text = String::from_utf8_lossy(&crate::util::read_tail(path, 8000).unwrap_or_default()).into_owned();
-    let lines: Vec<&str> = text.trim_end().lines().collect();
-    let last = lines[lines.len().saturating_sub(20)..].join("\n");
-    last.chars().skip(last.chars().count().saturating_sub(2000)).collect()
-}
-
-struct Row {
-    id: String,
-    group: &'static str,
-    title: String,
-    sub: String,
-    at: Value,
-    every: Value,
-    running: bool,
-}
-
 pub struct Watches {
     path: PathBuf,
     push: Arc<Push>,
@@ -336,12 +313,12 @@ pub struct Watches {
 }
 
 impl Watches {
-    pub fn new(path: &Path, push: Arc<Push>, tell: Line) -> Watches {
+    pub fn new(path: &Path, push: Arc<Push>, tell: Line) -> Self {
         let rules = std::fs::File::open(path)
             .ok()
             .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
             .unwrap_or_default();
-        Watches {
+        Self {
             path: path.into(),
             push,
             tell,
@@ -359,12 +336,6 @@ impl Watches {
         }
     }
 
-    fn dir(&self) -> PathBuf {
-        self.path.with_file_name("watch")
-    }
-    fn snapshot(&self) -> Vec<Rule> {
-        self.rules.lock().unwrap().clone()
-    }
     pub fn rules(&self) -> Vec<Value> {
         self.rules.lock().unwrap().iter().map(Rule::to_value).collect()
     }
@@ -394,18 +365,17 @@ impl Watches {
     }
 
     fn take(&self, id: &str) -> bool {
-        self.mutate(|rules| {
-            let n = rules.len();
-            rules.retain(|r| r.id != id);
-            let rm = rules.len() < n;
-            (rm, rm)
+        self.mutate(|rs| {
+            let n = rs.len();
+            rs.retain(|r| r.id != id);
+            (rs.len() < n, rs.len() < n)
         })
     }
 
     fn drain_where(&self, pred: impl Fn(&Rule) -> bool) -> Vec<Rule> {
-        self.mutate(|rules| {
-            let (taken, kept): (Vec<_>, Vec<_>) = rules.drain(..).partition(&pred);
-            *rules = kept;
+        self.mutate(|rs| {
+            let (taken, kept): (Vec<_>, Vec<_>) = rs.drain(..).partition(&pred);
+            *rs = kept;
             (!taken.is_empty(), taken)
         })
     }
@@ -442,7 +412,7 @@ impl Watches {
             level: r.level,
             key: r.key,
             reply: r.reply,
-            repeat: if wakes { false } else { r.repeat },
+            repeat: !wakes && r.repeat,
             created: at,
             expires: Some(at + 3600.0 * hours.clamp(0.05, MAX_HOURS)),
             note: wakes.then(|| chars(&r.note, 2000)),
@@ -460,19 +430,17 @@ impl Watches {
                 rule.due = Some(when(target, at)?);
                 rule.expires = None;
                 if !r.every.trim().is_empty() {
-                    let every = span_secs(&r.every)
+                    let e = span_secs(&r.every)
                         .filter(|s| *s >= 60.0)
                         .ok_or_else(|| format!("every is a repeat of 1m or more, like 1d, not \"{}\"", r.every))?;
-                    rule.every = Some(every);
-                    rule.repeat = true;
+                    (rule.every, rule.repeat) = (Some(e), true);
                 }
             }
             "after_reboot" => {
                 if r.note.trim().is_empty() && r.session.is_null() {
                     return Err("after_reboot needs a note, or a session to resume".into());
                 }
-                rule.by = Some(r.by);
-                rule.session = Some(r.session);
+                (rule.by, rule.session) = (Some(r.by), Some(r.session));
             }
             "after_restart" => {
                 if r.note.trim().is_empty() && r.title.trim().is_empty() {
@@ -482,10 +450,7 @@ impl Watches {
             }
             "shikigami_all_done" => {
                 if r.shikigami.is_empty() {
-                    return Err(
-                        "shikigami_all_done waits on named shikigami: give their names or ids in target, comma-separated"
-                            .into(),
-                    );
+                    return Err("shikigami_all_done waits on named shikigami: give their names or ids in target, comma-separated".into());
                 }
                 if r.note.trim().is_empty() && r.title.trim().is_empty() {
                     return Err("shikigami_all_done needs a note for you, or a title to ping the user".into());
@@ -503,8 +468,8 @@ impl Watches {
             }
             _ => {}
         }
-        self.mutate(|rules| {
-            rules.push(rule.clone());
+        self.mutate(|rs| {
+            rs.push(rule.clone());
             (true, ())
         });
         if r.trigger == "shikigami_all_done"
@@ -532,34 +497,6 @@ impl Watches {
         recent.remove(worker_id).is_some()
     }
 
-    fn bundled_reports(&self, them: &[ShikigamiRef]) -> String {
-        let (mut lines, mut total) = (vec![], 0usize);
-        for w in them {
-            let raw = self
-                .worker_report
-                .get()
-                .and_then(|l| l(&w.id))
-                .or_else(|| w.summary.clone().filter(|s| !s.trim().is_empty()))
-                .unwrap_or_default();
-            let flat = raw.trim();
-            let line = if flat.is_empty() {
-                format!("- {} ({}): (no report)", w.name, w.state)
-            } else if flat.chars().count() > BUNDLE_ONE_MAX {
-                format!("- {} ({}): {}...", w.name, w.state, chars(flat, BUNDLE_ONE_MAX).trim_end())
-            } else {
-                format!("- {} ({}): {flat}", w.name, w.state)
-            };
-            let len = line.chars().count();
-            if !lines.is_empty() && total + len + 1 > BUNDLE_TOTAL_MAX {
-                lines.push(format!("... (+{} more; use peek for full reports)", them.len() - lines.len()));
-                break;
-            }
-            total += len + 1;
-            lines.push(line);
-        }
-        if lines.is_empty() { String::new() } else { format!("\nReports:\n{}", lines.join("\n")) }
-    }
-
     fn all_ended(&self, r: &Rule) -> bool {
         let them = r.shikigami.as_deref().unwrap_or(&[]);
         if !them.iter().all(|w| worker_done(&w.state)) {
@@ -569,17 +506,42 @@ impl Watches {
             let at = now();
             let mut recent = self.recently_bundled.lock().unwrap();
             recent.retain(|_, t| at - *t <= BUNDLE_GRACE);
-            for w in them {
-                if !w.id.is_empty() {
-                    recent.insert(w.id.clone(), at);
-                }
+            for w in them.iter().filter(|w| !w.id.is_empty()) {
+                recent.insert(w.id.clone(), at);
             }
         }
         if !self.take(&r.id) {
             return false;
         }
         let each: Vec<String> = them.iter().map(|w| format!("{} {}", w.name, w.state)).collect();
-        let more = if r.is_bundled() { self.bundled_reports(them) } else { String::new() };
+        let more = if !r.is_bundled() {
+            String::new()
+        } else {
+            let (mut lines, mut total) = (vec![], 0usize);
+            for w in them {
+                let raw = self
+                    .worker_report
+                    .get()
+                    .and_then(|l| l(&w.id))
+                    .or_else(|| w.summary.clone().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or_default();
+                let flat = raw.trim();
+                let line = if flat.is_empty() {
+                    format!("- {} ({}): (no report)", w.name, w.state)
+                } else if flat.chars().count() > 600 {
+                    format!("- {} ({}): {}...", w.name, w.state, chars(flat, 600).trim_end())
+                } else {
+                    format!("- {} ({}): {flat}", w.name, w.state)
+                };
+                if !lines.is_empty() && total + line.chars().count() + 1 > 4000 {
+                    lines.push(format!("... (+{} more; use peek for full reports)", them.len() - lines.len()));
+                    break;
+                }
+                total += line.chars().count() + 1;
+                lines.push(line);
+            }
+            if lines.is_empty() { String::new() } else { format!("\nReports:\n{}", lines.join("\n")) }
+        };
         self.woke(r, &format!("every shikigami you listed has ended: {}.", each.join(", ")), &more);
         true
     }
@@ -593,22 +555,19 @@ impl Watches {
                 let (bundled, mut moved) = (r.is_bundled(), false);
                 for w in r.shikigami.iter_mut().flatten() {
                     let row = list.iter().find(|x| x["id"].as_str() == Some(w.id.as_str()));
-                    let state = row
+                    if let Some(s) = row
                         .and_then(|x| x["state"].as_str())
                         .map(String::from)
-                        .or_else(|| self.worker_state.get().and_then(|l| l(&w.id)));
-                    if let Some(s) = state
+                        .or_else(|| self.worker_state.get().and_then(|l| l(&w.id)))
                         && w.state != s
                     {
-                        w.state = s;
-                        moved = true;
+                        (w.state, moved) = (s, true);
                     }
                     if bundled
                         && let Some(s) = row.and_then(|x| x["summary"].as_str()).filter(|s| !s.trim().is_empty())
                         && w.summary.as_deref() != Some(s)
                     {
-                        w.summary = Some(s.into());
-                        moved = true;
+                        (w.summary, moved) = (Some(s.into()), true);
                     }
                 }
                 dirty |= moved;
@@ -621,14 +580,13 @@ impl Watches {
     }
 
     fn start_cmd(&self, rule: &mut Rule, command: &str) -> Result<(), String> {
-        let dir = self.dir();
+        let dir = self.path.with_file_name("watch");
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             if e.metadata()
                 .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|d| d.as_secs_f64() > KEEP_OUTPUT)
+                .and_then(|m| m.modified().ok()?.elapsed().ok())
+                .is_some_and(|d| d.as_secs_f64() > 7.0 * 86400.0)
             {
                 let _ = std::fs::remove_file(e.path());
             }
@@ -642,7 +600,10 @@ impl Watches {
             .open(&out)
             .map_err(|e| format!("{}: {e}", out.display()))?;
         let mut argv = self.detach.get().cloned().unwrap_or_default();
-        argv.extend(["sh", "-c", RUN, "sh", command, &exit.display().to_string()].map(String::from));
+        argv.extend(
+            ["sh", "-c", "sh -c \"$1\"; echo $? > \"$2\"", "sh", command, &exit.display().to_string()]
+                .map(String::from),
+        );
         let mut c = std::process::Command::new(&argv[0]);
         c.args(&argv[1..])
             .current_dir(crate::paths::home())
@@ -667,19 +628,21 @@ impl Watches {
             let _ = child.wait();
             ended.notify_one();
         });
-        rule.pid = Some(pid);
-        rule.start = procfs::stat(pid.into()).map(|s| s.start.to_string());
-        rule.boot = Some(boot_id(Path::new(BOOT_ID)));
-        rule.out = Some(out.display().to_string());
-        rule.exit = Some(exit.display().to_string());
-        rule.started = Some(at);
+        (rule.pid, rule.start, rule.boot, rule.out, rule.exit, rule.started) = (
+            Some(pid),
+            procfs::stat(pid.into()).map(|s| s.start.to_string()),
+            Some(boot_id(Path::new(BOOT_ID))),
+            Some(out.display().to_string()),
+            Some(exit.display().to_string()),
+            Some(at),
+        );
         Ok(())
     }
 
-    fn send_ping(&self, r: &Rule, name: &str, detail: &str, default_level: Option<&str>) -> (String, usize) {
+    fn send_ping(&self, r: &Rule, name: &str, detail: &str, def_level: Option<&str>) -> (String, usize) {
         let fill = |x: &str| x.replace("{name}", name).replace("{detail}", detail);
         let (title, body) = (fill(&r.title), fill(&r.body));
-        let level = if r.level.is_empty() { default_level.unwrap_or("") } else { &r.level };
+        let level = if r.level.is_empty() { def_level.unwrap_or("") } else { &r.level };
         let key = r.key.as_str().filter(|k| !k.is_empty());
         (title.clone(), self.push.ping(&title, &body, level, key, r.reply))
     }
@@ -695,14 +658,15 @@ impl Watches {
         }
         text += more;
         match self.wake.get() {
-            Some(wake) => wake(&text),
+            Some(w) => w(&text),
             None => (self.tell)(&text),
         }
     }
 
     pub fn check_commands(&self) {
         let at = now();
-        for r in self.snapshot().into_iter().filter(|r| r.trigger == "command_exits") {
+        let snap = self.rules.lock().unwrap().clone();
+        for r in snap.into_iter().filter(|r| r.trigger == "command_exits") {
             let exit = PathBuf::from(r.exit.as_deref().unwrap_or(""));
             let code = std::fs::read_to_string(&exit).ok().and_then(|t| t.trim().parse::<i32>().ok());
             if (code.is_none() && r.is_running()) || !self.take(&r.id) {
@@ -720,7 +684,10 @@ impl Watches {
                     format!("`{cmd}` ended without an exit code after {took}: it was killed, or the machine restarted.")
                 }
             };
-            let last = tail(&out);
+            let raw = String::from_utf8_lossy(&crate::util::read_tail(&out, 8000).unwrap_or_default()).into_owned();
+            let ls: Vec<&str> = raw.trim_end().lines().collect();
+            let last: String = ls[ls.len().saturating_sub(20)..].join("\n");
+            let last: String = last.chars().skip(last.chars().count().saturating_sub(2000)).collect();
             let more = if last.is_empty() {
                 format!("\nIt wrote no output ({}).", out.display())
             } else {
@@ -731,26 +698,26 @@ impl Watches {
     }
 
     fn check_times(&self, at: f64) {
-        for r in self.snapshot().into_iter().filter(|r| r.trigger == "time" && r.due.is_some_and(|d| d <= at)) {
+        let snap = self.rules.lock().unwrap().clone();
+        for r in snap.into_iter().filter(|r| r.trigger == "time" && r.due.is_some_and(|d| d <= at)) {
             let (when_at, every) = (r.due.unwrap_or(at), r.every.filter(|e| *e > 0.0));
             match every {
                 Some(e) => {
                     let next = when_at + e * (((at - when_at) / e).floor() + 1.0);
-                    let updated = self.mutate(|rs| match rs.iter_mut().find(|x| x.id == r.id) {
+                    if !self.mutate(|rs| match rs.iter_mut().find(|x| x.id == r.id) {
                         Some(x) => {
                             x.due = Some(next);
                             (true, true)
                         }
                         None => (false, false),
-                    });
-                    if !updated {
+                    }) {
                         continue;
                     }
                 }
                 None if !self.take(&r.id) => continue,
                 None => {}
             }
-            let late = if at - when_at > LATE {
+            let late = if at - when_at > 120.0 {
                 format!(" (it was due {}, while seimei was not running)", local_time(when_at, "%a %H:%M"))
             } else {
                 String::new()
@@ -783,40 +750,43 @@ impl Watches {
         gone.is_some() && self.take(id)
     }
 
-    fn build_rows(&self) -> Vec<Row> {
+    fn build_rows(&self) -> Vec<(String, &'static str, String, String, Value, Value, bool)> {
         let line = |s: &str| crate::workers::first_line(s, 120);
         let brand = self.push.brand();
-        self.snapshot()
+        self.rules
+            .lock()
+            .unwrap()
+            .clone()
             .into_iter()
             .map(|r| {
                 let (note, title) = (line(r.note_str()), line(&r.title));
                 let by = r.by.as_deref().unwrap_or("");
                 let by = by.strip_prefix("shikigami ").unwrap_or(by);
                 let or = |a: &str, b: String| if a.is_empty() { b } else { a.into() };
-                let any = |what: &str| if r.target == "*" { format!("any {what}") } else { r.target.clone() };
+                let any = |w: &str| if r.target == "*" { format!("any {w}") } else { r.target.clone() };
                 let (group, head, sub, at) = match r.trigger.as_str() {
                     "time" => {
-                        let is_dur = r.target.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        let dur = r.target.chars().next().is_some_and(|c| c.is_ascii_digit())
                             && !r.target.contains(':')
                             && matches!(r.target.chars().last(), Some('s' | 'm' | 'h' | 'd'));
                         (
                             "time",
-                            or(&note, or(&title, format!("{} {}", if is_dur { "in" } else { "at" }, r.target))),
+                            or(&note, or(&title, format!("{} {}", if dur { "in" } else { "at" }, r.target))),
                             or(by, brand.into()),
                             json!(r.due),
                         )
                     }
                     "command_exits" => ("exits", line(&r.target), note, json!(r.started)),
                     "after_reboot" => {
-                        let fallback = r
+                        let fb = r
                             .session
                             .as_ref()
-                            .and_then(|s| s.as_object())
+                            .and_then(Value::as_object)
                             .map(|s| format!("resume {}", as_text(&s["name"])))
                             .unwrap_or_else(|| "After reboot".into());
                         (
                             "reboot",
-                            or(&note, fallback),
+                            or(&note, fb),
                             if by.is_empty() { brand.into() } else { format!("left by {by}") },
                             json!(r.created),
                         )
@@ -848,24 +818,14 @@ impl Watches {
                         ("ping", when, note, json!(r.expires))
                     }
                 };
-                Row {
-                    running: r.trigger == "command_exits" && r.is_running(),
-                    id: r.id,
-                    group,
-                    title: head,
-                    sub,
-                    at,
-                    every: json!(r.every),
-                }
+                let running = r.trigger == "command_exits" && r.is_running();
+                (r.id, group, head, sub, at, json!(r.every), running)
             })
             .collect()
     }
 
     pub fn rows(&self) -> Vec<Value> {
-        self.build_rows()
-            .into_iter()
-            .map(|r| json!({"id": r.id, "group": r.group, "title": r.title, "sub": r.sub, "at": r.at, "every": r.every, "running": r.running}))
-            .collect()
+        self.build_rows().into_iter().map(|(id, group, title, sub, at, every, running)| json!({"id": id, "group": group, "title": title, "sub": sub, "at": at, "every": every, "running": running})).collect()
     }
 
     pub fn panel(&self) -> Panel {
@@ -875,16 +835,16 @@ impl Watches {
             .filter_map(|(gid, gtitle)| {
                 let items: Vec<PanelItem> = rows
                     .iter()
-                    .filter(|r| r.group == gid)
-                    .map(|r| {
-                        let every = as_text(&r.every);
+                    .filter(|r| r.1 == gid)
+                    .map(|(id, _, title, sub, at, every, running)| {
+                        let ev = as_text(every);
                         PanelItem {
-                            id: r.id.clone(),
-                            title: r.title.clone(),
-                            subtitle: (!r.sub.is_empty()).then(|| r.sub.clone()),
-                            badge: (!every.is_empty()).then(|| format!("Every {every}")),
-                            active: Some(r.running),
-                            meta: Some(json!({"group": gid, "at": r.at, "every": r.every, "running": r.running})),
+                            id: id.clone(),
+                            title: title.clone(),
+                            subtitle: (!sub.is_empty()).then(|| sub.clone()),
+                            badge: (!ev.is_empty()).then(|| format!("Every {ev}")),
+                            active: Some(*running),
+                            meta: Some(json!({"group": gid, "at": at, "every": every, "running": running})),
                             actions: vec![PanelAction {
                                 id: "remove".into(),
                                 label: "Remove".into(),
@@ -952,8 +912,8 @@ impl Watches {
     }
 
     pub fn fire_rule(&self, rule: &Value, name: &str, detail: &str) {
-        let Some(id) = rule["id"].as_str() else { return };
-        if let Some(r) = self.rules.lock().unwrap().iter().find(|r| r.id == id).cloned() {
+        let found = rule["id"].as_str().and_then(|id| self.rules.lock().unwrap().iter().find(|r| r.id == id).cloned());
+        if let Some(r) = found {
             self.ping(&r.trigger.clone(), name, detail, vec![r]);
         }
     }
@@ -1068,20 +1028,12 @@ impl Watches {
     }
 
     pub async fn run(self: Arc<Self>, events: Arc<EventLog>) {
-        let (mut q, mut every) = (events.subscribe(), tokio::time::interval(TICK));
+        let (mut q, mut every) = (events.subscribe(), tokio::time::interval(Duration::from_secs(15)));
         loop {
             tokio::select! {
-                ev = q.recv() => match ev {
-                    Some(ev) => self.handle(&ev),
-                    None => q = events.subscribe(),
-                },
+                ev = q.recv() => match ev { Some(ev) => self.handle(&ev), None => q = events.subscribe() },
                 _ = self.ended.notified() => self.check_commands(),
-                _ = every.tick() => {
-                    self.tick();
-                    if let Some(p) = self.plugins.get() {
-                        p.watch(&self).await;
-                    }
-                }
+                _ = every.tick() => { self.tick(); if let Some(p) = self.plugins.get() { p.watch(&self).await; } }
             }
         }
     }

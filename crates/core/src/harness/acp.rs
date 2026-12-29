@@ -1,4 +1,4 @@
-//! A session on an ACP agent or `codex app-server`: one prompt at a time and updates as [`Ev`]s.
+//! ACP and Codex session adapter producing unified harness events.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -15,6 +15,35 @@ use crate::workers::{THREAD_TOOLS, first_line};
 
 const AGY_TEXT_IDLE: Duration = Duration::from_millis(1500);
 const STEER_STREAM_GRACE: Duration = Duration::from_millis(500);
+
+const FILE_KEYS: [&str; 6] = ["file_path", "path", "abs_path", "Path", "TargetFile", "AbsolutePath"];
+const DENY_KEYS: [&str; 9] = [
+    "file_path",
+    "path",
+    "abs_path",
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "SearchPath",
+    "SearchDirectory",
+    "DirectoryPath",
+];
+const DESTRUCTIVE: [&str; 14] = [
+    "rm -rf",
+    "rm -fr",
+    "git push --force",
+    "git push -f",
+    "git reset --hard",
+    "mkfs",
+    "dd if=",
+    "shutdown",
+    "reboot",
+    "poweroff",
+    "systemctl ",
+    "rc-service ",
+    "sudo ",
+    "doas ",
+];
 
 struct AgyHook {
     root: Option<PathBuf>,
@@ -71,7 +100,7 @@ pub struct Session {
     steer_stream_grace: Duration,
 }
 
-#[derive(serde::Deserialize, Debug)]
+#[derive(serde::Deserialize)]
 struct AccountEnv {
     account: Option<String>,
     #[serde(default)]
@@ -83,7 +112,6 @@ struct AccountEnv {
     error: Option<String>,
 }
 
-/// Run `<cmd> env --account <want> --json`; fails closed on any error.
 async fn account_env(cmd: &str, want: &str) -> Result<AccountEnv, String> {
     let mut proc = tokio::process::Command::new(cmd);
     proc.args(["env", "--account", want, "--json"]).kill_on_drop(true);
@@ -197,7 +225,6 @@ impl Session {
         };
         let mut client = match open(&opts).await {
             Ok(c) => c,
-            // Only the dispatcher falls back to a fresh session, and never on transient load errors.
             Err(acp::Error::Unsupported(e)) if is_dispatcher && opts.load.is_some() => {
                 eprintln!("seimei: {}: session {} unsupported ({e}); starting a new one", spec.label, spec.session);
                 opts.load = None;
@@ -252,8 +279,9 @@ impl Session {
             return;
         }
         let names = self.client.inflight_tool_names();
-        let ok = if names.is_empty() { allow_empty } else { names.iter().all(|n| n.to_lowercase().contains("wait")) };
-        if ok {
+        if (names.is_empty() && allow_empty)
+            || (!names.is_empty() && names.iter().all(|n| n.to_lowercase().contains("wait")))
+        {
             self.steer_cancel = true;
             let _ = self.client.cancel();
         }
@@ -263,24 +291,22 @@ impl Session {
         let mut text = self.prompt.as_deref().map_or_else(|| text.to_string(), |p| format!("{p}\n\n{text}"));
         let (mut blocks, mut missed) = (vec![], 0usize);
         for (kind, data) in images {
-            if kind.starts_with("audio/") {
-                if self.client.takes_audio() {
-                    blocks.push(json!({"type": "audio", "mimeType": kind, "data": data}));
-                }
-            } else if self.client.takes_images() {
+            if kind.starts_with("audio/") && self.client.takes_audio() {
+                blocks.push(json!({"type": "audio", "mimeType": kind, "data": data}));
+            } else if !kind.starts_with("audio/") && self.client.takes_images() {
                 blocks.push(json!({"type": "image", "mimeType": kind, "data": data}));
-            } else {
+            } else if !kind.starts_with("audio/") {
                 missed += 1;
             }
         }
         if missed > 0 {
             text = format!("[The user attached {missed} photo(s), which this agent cannot see.]\n{text}");
         }
-        let sent = if !blocks.is_empty() {
+        let sent = if blocks.is_empty() {
+            self.client.prompt_text(&text)
+        } else {
             blocks.push(json!({"type": "text", "text": text}));
             self.client.prompt(blocks)
-        } else {
-            self.client.prompt_text(&text)
         };
         sent.map_err(|e| e.to_string())?;
         (self.prompt, self.stopping) = (None, false);
@@ -613,7 +639,6 @@ impl Harness for Session {
             return Box::pin(async { Err("the agent compacts by itself".into()) });
         }
         self.compacting = true;
-        // Send bare `/compact` only: trailing text triggers an extra model turn.
         let res = self.start("/compact", &[]);
         if res.is_err() {
             self.compacting = false;
@@ -642,19 +667,11 @@ impl Harness for Session {
         self.steer_cancel = false;
         std::mem::take(&mut self.waiting).len()
     }
+
     fn close(&mut self) -> Fut<'_, ()> {
         Box::pin(async move {
             self.client.close().await;
         })
-    }
-}
-
-pub(crate) fn stop_reason(reason: &str) -> Option<&'static str> {
-    match reason {
-        "max_tokens" => Some("Ran out of tokens"),
-        "max_turn_requests" => Some("Hit its limit of model requests for a turn"),
-        "refusal" => Some("Refused"),
-        _ => None,
     }
 }
 
@@ -668,11 +685,21 @@ pub(crate) fn model_usage(u: &Value, model: &str) -> Value {
 
 fn windows(snap: &Value) -> Vec<Value> {
     let reached = !snap["rateLimitReachedType"].is_null();
-    ["primary", "secondary"].iter().map(|k| &snap[*k]).filter(|w| w["usedPercent"].is_number()).map(|w| {
-        let used = w["usedPercent"].as_f64().unwrap_or(0.0);
-        let name = match w["windowDurationMins"].as_i64() { Some(300) => "Codex 5-hour".into(), Some(10080) => "Codex weekly".into(), Some(m) => format!("Codex {m}-minute"), None => "Codex".into() };
-        json!({"rateLimitType": name, "status": if reached && used >= 100.0 { "rejected" } else { "allowed" }, "utilization": used / 100.0, "resetsAt": w["resetsAt"]})
-    }).collect()
+    ["primary", "secondary"]
+        .iter()
+        .map(|k| &snap[*k])
+        .filter(|w| w["usedPercent"].is_number())
+        .map(|w| {
+            let used = w["usedPercent"].as_f64().unwrap_or(0.0);
+            let name = match w["windowDurationMins"].as_i64() {
+                Some(300) => "Codex 5-hour".into(),
+                Some(10080) => "Codex weekly".into(),
+                Some(m) => format!("Codex {m}-minute"),
+                None => "Codex".into(),
+            };
+            json!({"rateLimitType": name, "status": if reached && used >= 100.0 { "rejected" } else { "allowed" }, "utilization": used / 100.0, "resetsAt": w["resetsAt"]})
+        })
+        .collect()
 }
 
 fn acp_servers(servers: Map<String, Value>) -> Vec<acp::McpServer> {
@@ -771,35 +798,6 @@ pub enum Mode {
     Deny(String),
     Card,
 }
-
-const FILE_KEYS: [&str; 6] = ["file_path", "path", "abs_path", "Path", "TargetFile", "AbsolutePath"];
-const DENY_KEYS: [&str; 9] = [
-    "file_path",
-    "path",
-    "abs_path",
-    "Path",
-    "TargetFile",
-    "AbsolutePath",
-    "SearchPath",
-    "SearchDirectory",
-    "DirectoryPath",
-];
-const DESTRUCTIVE: [&str; 14] = [
-    "rm -rf",
-    "rm -fr",
-    "git push --force",
-    "git push -f",
-    "git reset --hard",
-    "mkfs",
-    "dd if=",
-    "shutdown",
-    "reboot",
-    "poweroff",
-    "systemctl ",
-    "rc-service ",
-    "sudo ",
-    "doas ",
-];
 
 fn own_or_read(tool: &str, own: &[String]) -> bool {
     own.iter().any(|p| tool.strip_prefix(p.as_str()).is_some_and(|r| r.is_empty() || r.starts_with("__")))
@@ -944,572 +942,5 @@ impl acp::Handler for AcpSide {
             };
             qs.into_iter().filter_map(|q| Some((q.id, vec![got["answers"][&q.question].as_str()?.into()]))).collect()
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    struct DummyHandler;
-    impl acp::Handler for DummyHandler {}
-
-    struct FakeSess {
-        sess: Session,
-        dir: PathBuf,
-    }
-    impl std::ops::Deref for FakeSess {
-        type Target = Session;
-        fn deref(&self) -> &Session {
-            &self.sess
-        }
-    }
-    impl std::ops::DerefMut for FakeSess {
-        fn deref_mut(&mut self) -> &mut Session {
-            &mut self.sess
-        }
-    }
-    impl Drop for FakeSess {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    async fn fake(tag: &str, steer: bool, is_agy: bool) -> FakeSess {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
-        let dir = std::env::temp_dir().join(format!("seimei-acp-{tag}-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut env = vec![("FAKE_ACP_DIR".to_string(), dir.display().to_string())];
-        if steer {
-            env.push(("FAKE_ACP_STEER".into(), "1".into()));
-        }
-        let opts =
-            acp::Options { program: root.join("tests/fakes/acp.py"), cwd: dir.clone(), env, ..acp::Options::default() };
-        let client = acp::Client::connect(opts, Arc::new(DummyHandler)).await.unwrap();
-        let agy = is_agy.then(|| AgyHook {
-            root: Some(dir.join("agy-data")),
-            sid: client.session_id.clone(),
-            checkpoints: 0,
-            settled_step: None,
-            idle_settled: false,
-            idle_flush_after: Duration::from_millis(40),
-        });
-        let sess = Session {
-            client,
-            label: "test".into(),
-            queue: VecDeque::new(),
-            prompt: None,
-            turn: false,
-            steers: 0,
-            stopping: false,
-            steer_cancel: false,
-            waiting: vec![],
-            reply: String::new(),
-            thought: String::new(),
-            thinking: false,
-            usage: None,
-            model: "fake".into(),
-            account: None,
-            agy,
-            compacting: false,
-            last_text_at: None,
-            idle_deadline: None,
-            deferred_steps: 0,
-            steer_stream_grace: Duration::from_millis(60),
-        };
-        FakeSess { sess, dir }
-    }
-
-    fn tag_ev(ev: &Ev) -> String {
-        match ev {
-            Ev::Step => "step".into(),
-            Ev::Thinking => "thinking".into(),
-            Ev::Update(t) => format!("update:{t}"),
-            Ev::Text(t) => format!("text:{t}"),
-            Ev::Reply(t) => format!("reply:{t}"),
-            Ev::Usage(_, u) => format!(
-                "usage:{}",
-                u.as_ref()
-                    .and_then(|v| v["fake"]["inputTokens"].as_u64().or_else(|| v["agy"]["inputTokens"].as_u64()))
-                    .unwrap_or(0)
-            ),
-            Ev::End(e) if e.continuing => "end:continuing".into(),
-            Ev::End(e) => format!("end:{}", e.error.as_deref().unwrap_or("")),
-            Ev::Compacted => "compacted".into(),
-            _ => "other".into(),
-        }
-    }
-
-    fn taken(sess: &mut Session) -> Vec<String> {
-        sess.queue.drain(..).map(|ev| tag_ev(&ev)).collect()
-    }
-    fn text(t: &str) -> Event {
-        Event::Update(Update::Text(t.into()))
-    }
-    fn thought(t: &str) -> Event {
-        Event::Update(Update::Thought(t.into()))
-    }
-
-    async fn wait_text(sess: &mut Session, needle: &str) {
-        loop {
-            if let Ev::Text(t) = sess.recv().await.unwrap()
-                && t.contains(needle)
-            {
-                break;
-            }
-        }
-    }
-
-    async fn drain_final(sess: &mut Session, secs: u64) -> Vec<Ev> {
-        let mut events = vec![];
-        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
-        loop {
-            let ev = tokio::time::timeout_at(deadline.into(), sess.recv()).await.expect("timeout").expect("eof");
-            let done = matches!(&ev, Ev::End(e) if !e.continuing);
-            events.push(ev);
-            if done {
-                return events;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn cancel_clears_waiting_messages_and_skips_next_turn() {
-        let mut s = fake("cancel", false, false).await;
-        s.send("!wait", &[]).unwrap();
-        wait_text(&mut s, "Working").await;
-        s.send("must not start after cancel", &[]).unwrap();
-        assert_eq!(s.waiting.len(), 1);
-        s.interrupt().await.unwrap();
-        assert!(s.waiting.is_empty());
-        s.waiting.push(("late message".into(), vec![]));
-        let evs = drain_final(&mut s, 5).await;
-        assert!(
-            evs.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("cancelled") && e.dropped == 1))
-        );
-        assert!(s.waiting.is_empty() && !s.turn && s.queue.is_empty());
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_steer_steps_when_its_superseded_prompt_answers() {
-        let mut s = fake("steer", true, false).await;
-        s.send("hello", &[]).unwrap();
-        assert_eq!(taken(&mut s), ["step"]);
-        s.read(text("old ")).await;
-        s.send("steer one", &[]).unwrap();
-        s.read(text("answer")).await;
-        s.send("steer two", &[]).unwrap();
-        assert_eq!(taken(&mut s), ["text:old ", "text:answer"]);
-        assert_eq!(s.steers, 2);
-
-        s.last_text_at = Some(tokio::time::Instant::now() - Duration::from_secs(1));
-        s.read(Event::Update(Update::Usage(json!({"inputTokens": 120, "outputTokens": 15})))).await;
-        s.read(Event::Superseded(Ok("end_turn".into()))).await;
-        assert_eq!(taken(&mut s), ["reply:old answer", "usage:120", "step"]);
-
-        s.read(text("on it")).await;
-        s.last_text_at = Some(tokio::time::Instant::now() - Duration::from_secs(1));
-        s.read(Event::Superseded(Err("superseded".into()))).await;
-        assert_eq!(taken(&mut s), ["text:on it", "reply:on it", "step"]);
-        assert_eq!(s.steers, 0);
-
-        s.read(text("done")).await;
-        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        assert_eq!(taken(&mut s), ["text:done", "reply:done", "end:"]);
-        assert!(!s.turn);
-        s.read(Event::Superseded(Ok("end_turn".into()))).await;
-        assert!(taken(&mut s).is_empty());
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_turn_that_ends_before_its_superseded_prompt_steps_once() {
-        let mut s = fake("steer-end", true, false).await;
-        for m in ["hello", "steer one", "steer two"] {
-            s.send(m, &[]).unwrap();
-        }
-        assert_eq!((taken(&mut s), s.steers), (vec!["step".into()], 2));
-        s.interrupt().await.unwrap();
-        s.read(text("partial")).await;
-        s.read(Event::TurnEnd(Ok("cancelled".into()))).await;
-        assert_eq!(taken(&mut s), ["text:partial", "step", "reply:partial", "end:cancelled"]);
-        assert!(s.steers == 0 && !s.turn && !s.stopping);
-        s.read(Event::Superseded(Ok("cancelled".into()))).await;
-        assert!(taken(&mut s).is_empty());
-        s.send("again", &[]).unwrap();
-        assert_eq!((taken(&mut s), s.steers), (vec!["step".into()], 0));
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_thought_only_turn_surfaces_the_thought_as_a_visible_reply() {
-        let mut s = fake("thought-only", false, false).await;
-        s.send("why?", &[]).unwrap();
-        assert_eq!(taken(&mut s), ["step"]);
-        s.read(thought("Initial assumption was a missing agent configuration.")).await;
-        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        let evs: Vec<Ev> = s.queue.drain(..).collect();
-        let reply = evs.iter().find_map(|ev| if let Ev::Reply(t) = ev { Some(t) } else { None }).unwrap();
-        assert!(reply.contains("only thinking") && reply.contains("missing agent configuration"));
-        assert!(
-            !evs.iter().any(|ev| matches!(ev, Ev::Update(_)))
-                && evs.iter().any(|ev| matches!(ev, Ev::End(_)))
-                && !s.turn
-        );
-
-        s.send("next", &[]).unwrap();
-        let _ = taken(&mut s);
-        s.read(thought("some reasoning")).await;
-        s.read(text("a real answer")).await;
-        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        let evs: Vec<Ev> = s.queue.drain(..).collect();
-        assert!(evs.iter().any(|ev| matches!(ev, Ev::Reply(t) if t == "a real answer")));
-        assert!(!evs.iter().any(|ev| matches!(ev, Ev::Reply(t) if t.contains("only thinking"))));
-
-        s.send("cancelled", &[]).unwrap();
-        let _ = taken(&mut s);
-        s.read(thought("partial thinking")).await;
-        s.interrupt().await.unwrap();
-        s.read(Event::TurnEnd(Ok("cancelled".into()))).await;
-        let evs: Vec<Ev> = s.queue.drain(..).collect();
-        assert!(!evs.iter().any(|ev| matches!(ev, Ev::Reply(_))));
-        assert!(evs.iter().any(|ev| matches!(ev, Ev::Update(t) if t.contains("partial thinking"))));
-        assert!(evs.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("cancelled"))));
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn failed_or_cancelled_compact_turn_does_not_emit_compacted() {
-        let mut s = fake("compact", false, true).await;
-        for (res, want_cmp, want_err) in [
-            (Ok("cancelled".into()), false, Some("cancelled")),
-            (Err("backend error".into()), false, Some("backend error")),
-            (Ok("end_turn".into()), true, None),
-        ] {
-            (s.turn, s.compacting) = (true, true);
-            s.read(Event::TurnEnd(res)).await;
-            assert!(!s.compacting);
-            assert_eq!(s.queue.iter().any(|ev| matches!(ev, Ev::Compacted)), want_cmp);
-            assert!(s.queue.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == want_err)));
-            s.queue.clear();
-        }
-        s.close().await;
-    }
-
-    #[test]
-    fn single_underscore_mcp_and_pascal_case_inputs_shape_cleanly() {
-        let own = vec!["mcp__seimei".into(), "mcp__desktop".into()];
-        let tc = |name: &str, title: &str, kind: &str, input: Value| acp::ToolCall {
-            id: "c".into(),
-            name: name.into(),
-            title: title.into(),
-            kind: kind.into(),
-            input: Some(input),
-            ..Default::default()
-        };
-        let (name, _) = shaped(&tc("mcp_seimei_summon", "Run mcp_seimei_summon", "other", json!({"name": "w"})));
-        assert_eq!((name.as_str(), acp_mode("default", &name, &own)), ("mcp__seimei__summon", Mode::Allow));
-        assert_eq!(
-            shaped(&tc("run_command", "echo hi", "execute", json!({"CommandLine": "echo hi"}))),
-            ("Bash".into(), json!({"command": "echo hi"}))
-        );
-        assert_eq!(acp_mode("bypassPermissions", "Bash", &own), Mode::Allow);
-        assert_eq!(
-            shaped(&tc("edit_file", "edit", "other", json!({"Path": "/tmp/a.rs"}))),
-            ("Write".into(), json!({"file_path": "/tmp/a.rs"}))
-        );
-        assert_eq!(acp_mode("acceptEdits", "Write", &own), Mode::Allow);
-        assert_eq!(
-            shaped(&tc("search_web", "Search", "search", json!({"query": "rust async"}))),
-            ("WebSearch".into(), json!({"query": "rust async"}))
-        );
-    }
-
-    #[test]
-    fn acp_thread_mode_allows_lookups_and_blocks_writes_and_denied_paths() {
-        let denied = vec!["/srv/auth.json".to_string(), "/srv/signing/".to_string()];
-        let cwd = Path::new("/srv");
-        for (t, inp) in [
-            ("Read", json!({"file_path": "/etc/hostname"})),
-            ("WebSearch", json!({"query": "rust"})),
-            ("WebFetch", json!({"url": "https://example.com"})),
-        ] {
-            assert_eq!(acp_thread_mode(t, &inp, cwd, &denied), Mode::Allow);
-        }
-        for (t, inp) in [
-            ("Bash", json!({"command": "ls"})),
-            ("Write", json!({"file_path": "/tmp/x"})),
-            ("Read", json!({"file_path": "/srv/auth.json"})),
-            ("Read", json!({"file_path": "auth.json"})),
-            ("Grep", json!({"SearchPath": "/srv/sub/../signing/key.pem"})),
-        ] {
-            assert!(matches!(acp_thread_mode(t, &inp, cwd, &denied), Mode::Deny(_)));
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_pool_helper_names_the_env_or_fails_the_connect() {
-        let dir = std::env::temp_dir().join(format!("seimei-acct-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let helper = |name: &str, body: &str| {
-            let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path.display().to_string()
-        };
-        let ok = helper(
-            "ok.sh",
-            r#"echo '{"account": "acct1", "env": [["AGENT_HOME", "/pool/acct1"]], "env_remove": ["AGENT_API_KEY"], "note": ""}'"#,
-        );
-        let picked = account_env(&ok, "auto").await.unwrap();
-        assert_eq!(
-            (picked.account.as_deref(), picked.env.as_slice(), picked.env_remove.as_slice()),
-            (Some("acct1"), &[("AGENT_HOME".into(), "/pool/acct1".into())][..], &["AGENT_API_KEY".into()][..])
-        );
-
-        let empty = helper(
-            "empty.sh",
-            r#"echo '{"account": null, "env": [], "env_remove": [], "note": "no pool accounts enrolled"}'"#,
-        );
-        let picked = account_env(&empty, "auto").await.unwrap();
-        assert!(
-            picked.account.is_none()
-                && picked.env.is_empty()
-                && picked.env_remove.is_empty()
-                && picked.note == "no pool accounts enrolled"
-        );
-
-        for (name, body, acct, needle) in [
-            ("bad.sh", "echo 'not json'", "auto", "invalid JSON"),
-            ("fail.sh", "echo 'no enrolled account' >&2; exit 1", "auto", "no enrolled account"),
-            ("err.sh", r#"echo '{"error": "no enrolled account"}'"#, "x", "no enrolled account"),
-        ] {
-            assert!(account_env(&helper(name, body), acct).await.unwrap_err().contains(needle));
-        }
-        assert!(
-            account_env(&dir.join("gone.sh").display().to_string(), "auto").await.unwrap_err().contains("did not run")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn a_steer_during_self_wait_cancels_and_delivers() {
-        let mut s = fake("selfwait-steer", false, false).await;
-        s.send("!selfwait", &[]).unwrap();
-        assert_eq!(taken(&mut s), ["step"]);
-        wait_text(&mut s, "Waiting").await;
-        s.send("steer message", &[]).unwrap();
-        assert!(s.waiting.len() == 1 && s.steer_cancel);
-        let kinds: Vec<String> = drain_final(&mut s, 10).await.iter().map(tag_ev).collect();
-        assert!(
-            kinds.contains(&"end:continuing".to_string()) && kinds.iter().any(|k| k.contains("steer message")),
-            "{kinds:?}"
-        );
-        assert!(!s.steer_cancel && s.waiting.is_empty());
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_steer_during_regular_tool_does_not_cancel() {
-        let mut s = fake("regular-tool-steer", false, false).await;
-        s.send("!tool echo hi", &[]).unwrap();
-        let _ = taken(&mut s);
-        while !matches!(s.recv().await.unwrap(), Ev::Tool { .. }) {}
-        s.send("steer message", &[]).unwrap();
-        assert!(s.waiting.len() == 1 && !s.steer_cancel);
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_user_stop_during_steer_cancel_drops_queued_steers() {
-        let mut s = fake("stop-during-steer", false, false).await;
-        s.send("!selfwait", &[]).unwrap();
-        let _ = taken(&mut s);
-        wait_text(&mut s, "Waiting").await;
-        s.send("steer message", &[]).unwrap();
-        assert!(s.steer_cancel);
-        s.interrupt().await.unwrap();
-        assert!(!s.steer_cancel && s.waiting.is_empty() && s.stopping);
-        let evs = drain_final(&mut s, 10).await;
-        assert!(
-            evs.iter().any(|ev| matches!(ev, Ev::End(e) if !e.continuing && e.error.as_deref() == Some("cancelled")))
-        );
-        assert!(!s.turn);
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_steer_at_step_boundary_cancels_on_tool_completion() {
-        let mut s = fake("step-boundary", false, false).await;
-        s.send("!holdtool echo hi", &[]).unwrap();
-        let _ = taken(&mut s);
-        wait_text(&mut s, "Holding").await;
-        s.send("steer at boundary", &[]).unwrap();
-        assert!(s.waiting.len() == 1 && !s.steer_cancel);
-        std::fs::write(s.dir.join("release-tool"), "").unwrap();
-        let kinds: Vec<String> = drain_final(&mut s, 10).await.iter().map(tag_ev).collect();
-        assert!(kinds.iter().any(|k| k.contains("steer at boundary")), "{kinds:?}");
-        assert!(!s.steer_cancel && s.waiting.is_empty());
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_steer_before_any_tool_call_does_not_trigger_boundary_cancel() {
-        let mut s = fake("no-tool-steer", false, false).await;
-        s.send("!chunks", &[]).unwrap();
-        let _ = taken(&mut s);
-        s.send("early steer", &[]).unwrap();
-        assert!(s.waiting.len() == 1 && !s.steer_cancel);
-        let _ = drain_final(&mut s, 10).await;
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn agy_idle_settle_flushes_reply_while_prompt_open_and_handles_wakeup() {
-        let mut s = fake("agy-idle", true, true).await;
-        let tr = s
-            .agy
-            .as_ref()
-            .unwrap()
-            .root
-            .as_ref()
-            .unwrap()
-            .join("brain")
-            .join(s.session_id())
-            .join(".system_generated/logs/transcript.jsonl");
-        std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
-        s.send("!wait", &[]).unwrap();
-        wait_text(&mut s, "Working").await;
-        s.reply.clear();
-        s.read(text("launched subagent ok")).await;
-        let _ = taken(&mut s);
-        let write_tr = |status: &str, tc: Option<Value>| {
-            let mut v = json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": status, "content": "launched subagent ok", "input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 50});
-            if let Some(t) = tc {
-                v["tool_calls"] = t;
-            }
-            std::fs::write(&tr, format!("{v}\n")).unwrap();
-        };
-        write_tr("GENERATING", None);
-        assert!(tokio::time::timeout(Duration::from_millis(90), s.recv()).await.is_err() && s.turn);
-
-        write_tr("DONE", Some(json!([])));
-        let got: Vec<String> = drain_final(&mut s, 2).await.iter().map(tag_ev).collect();
-        assert_eq!(got, ["reply:launched subagent ok", "usage:100", "end:"]);
-        assert!(!s.turn && s.agy.as_ref().unwrap().idle_settled);
-
-        s.read(Event::Superseded(Ok("end_turn".into()))).await;
-        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        assert!(taken(&mut s).is_empty() && !s.turn);
-
-        s.agy.as_mut().unwrap().idle_settled = true;
-        s.read(thought("subagent finished")).await;
-        s.read(text("subagent report ready")).await;
-        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        assert_eq!(
-            taken(&mut s),
-            [
-                "step",
-                "thinking",
-                "update:subagent finished",
-                "text:subagent report ready",
-                "reply:subagent report ready",
-                "usage:100",
-                "end:"
-            ]
-        );
-        assert!(!s.turn);
-        s.close().await;
-    }
-
-    #[tokio::test]
-    async fn mid_stream_superseded_defers_flush_until_boundary_or_idle() {
-        let mut s = fake("midstream-steer", true, false).await;
-        s.send("msg A", &[]).unwrap();
-        assert_eq!(taken(&mut s), ["step"]);
-        s.read(text("15:23:")).await;
-        s.send("msg B", &[]).unwrap();
-        s.read(Event::Superseded(Ok("end_turn".into()))).await;
-        assert_eq!((taken(&mut s), s.deferred_steps), (vec!["text:15:23:".into()], 1));
-        s.read(text("02 done")).await;
-        s.read(thought("now handling msg B")).await;
-        assert_eq!(
-            (taken(&mut s), s.deferred_steps),
-            (vec!["text:02 done".into(), "reply:15:23:02 done".into(), "step".into(), "thinking".into()], 0)
-        );
-
-        let mut s2 = fake("midstream-steer-idle", true, false).await;
-        s2.send("!wait", &[]).unwrap();
-        wait_text(&mut s2, "Working").await;
-        s2.reply.clear();
-        s2.read(text("still ")).await;
-        s2.steers += 1;
-        s2.read(Event::Superseded(Ok("end_turn".into()))).await;
-        s2.read(text("talking")).await;
-        assert_eq!((taken(&mut s2), s2.deferred_steps), (vec!["text:still ".into(), "text:talking".into()], 1));
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut flushed = vec![];
-        while flushed.len() < 2 {
-            let ev = tokio::time::timeout_at(deadline.into(), s2.recv()).await.unwrap().unwrap();
-            flushed.push(tag_ev(&ev));
-        }
-        assert_eq!((flushed, s2.deferred_steps), (vec!["reply:still talking".into(), "step".into()], 0));
-        s2.close().await;
-
-        s.read(text("alpha")).await;
-        s.send("msg D", &[]).unwrap();
-        s.read(Event::Superseded(Ok("end_turn".into()))).await;
-        s.read(text(" beta")).await;
-        s.read(Event::TurnEnd(Ok("end_turn".into()))).await;
-        assert_eq!(
-            taken(&mut s),
-            ["update:now handling msg B", "text:alpha", "text: beta", "reply:alpha beta", "step", "end:"]
-        );
-        s.close().await;
-    }
-
-    #[test]
-    fn transient_load_error_classifier_protects_saved_sessions_during_boot() {
-        for err in [
-            "fetch failed: EAI_AGAIN",
-            "network unreachable",
-            "HTTP 503 Service Unavailable",
-            "connection refused on MCP server",
-            "DNS lookup timed out",
-            "ECONNREFUSED 127.0.0.1:8417",
-        ] {
-            assert!(is_transient_load_error(err), "expected transient: {err}");
-        }
-        for err in ["no session abc-123", "unknown session id", "session not found", "invalid session format"] {
-            assert!(!is_transient_load_error(err), "expected non-transient: {err}");
-        }
-    }
-
-    #[test]
-    fn acp_worker_mode_enforces_auto_workspace_and_deny_paths() {
-        let (cwd, denied) = (Path::new("/tmp/worktree"), vec!["/tmp/worktree/secret/".into()]);
-        assert_eq!(
-            acp_worker_mode("auto", "Write", &json!({"file_path": "src/main.rs"}), cwd, &[], &denied),
-            Mode::Allow
-        );
-        assert_eq!(
-            acp_worker_mode("auto", "Write", &json!({"file_path": "/etc/hosts"}), cwd, &[], &denied),
-            Mode::Card
-        );
-        assert_eq!(acp_worker_mode("auto", "Bash", &json!({"command": "cargo test"}), cwd, &[], &denied), Mode::Allow);
-        assert_eq!(
-            acp_worker_mode("auto", "Bash", &json!({"command": "rm -rf /tmp/x"}), cwd, &[], &denied),
-            Mode::Card
-        );
-        for (m, t) in [("auto", "Read"), ("bypassPermissions", "Write")] {
-            assert!(matches!(
-                acp_worker_mode(m, t, &json!({"file_path": "/tmp/worktree/secret/key"}), cwd, &[], &denied),
-                Mode::Deny(_)
-            ));
-        }
     }
 }

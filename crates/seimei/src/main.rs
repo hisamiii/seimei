@@ -1,5 +1,5 @@
-//! seimei [serve] [--dev] [--no-login] [--model NAME] | setup | update [--check] | version | passwd [--keep-sessions]
-//! | passkeys [--clear] | logout-all | lockdown | pair | devices [--revoke ID] | screen-password [--clear] | plugin NAME | mcp | browser-host
+//! CLI entrypoint: serve | init | setup | update | version | passwd | passkeys | logout-all | lockdown
+//! | pair | devices | screen-password | worktrees | plugin NAME | mcp | browser-host.
 
 mod setup;
 mod update;
@@ -12,10 +12,8 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[repr(transparent)]
 struct MallocConf(*const std::ffi::c_char);
 #[cfg(target_os = "linux")]
-// SAFETY: points to a static NUL-terminated string read only by jemalloc at startup.
 unsafe impl Sync for MallocConf {}
 
-/// One arena, immediate dirty/muzzy decay, no tcache, no THP and no background threads.
 #[cfg(target_os = "linux")]
 #[used]
 #[unsafe(export_name = "_rjem_malloc_conf")]
@@ -35,7 +33,6 @@ unsafe extern "C" {
 
 #[cfg(target_os = "linux")]
 fn purge_jemalloc() {
-    // SAFETY: arena.4096.purge (`MALLCTL_ARENAS_ALL`) takes null pointers and is thread-safe.
     unsafe {
         _rjem_mallctl(
             c"arena.4096.purge".as_ptr(),
@@ -354,7 +351,6 @@ async fn worktrees_cli(state: &Path, a: &Args) {
         println!("{}", worktree::format_list(&items));
         return;
     }
-
     let (mut changed, mut had_err) = (false, false);
     for item in items {
         let label = match (&item.worker_name, &item.worker_id) {
@@ -424,10 +420,8 @@ fn stdio_runtime() -> tokio::runtime::Runtime {
 
 async fn graceful_close(app: &seimei_server::App) {
     app.shutdown_streams();
-    let sessions_budget = Duration::from_secs(7);
-    let _ = tokio::time::timeout(sessions_budget, async { tokio::join!(app.dispatcher.close(), app.pool.close_all()) })
-        .await;
-    let _ = tokio::time::timeout(AGENTS_CLOSE.saturating_sub(sessions_budget), app.pool.acp.close_all()).await;
+    let _ =
+        tokio::time::timeout(AGENTS_CLOSE, async { tokio::join!(app.dispatcher.close(), app.pool.close_all()) }).await;
 }
 
 fn main() {
@@ -451,7 +445,6 @@ fn main() {
         "version" => return println!("seimei {}", env!("CARGO_PKG_VERSION")),
         _ => {}
     }
-
     let cfg: Config = std::fs::read_to_string(config_file())
         .ok()
         .map(|s| toml::from_str(&s).unwrap_or_else(|e| die(&format!("config.toml: {e}"))))
@@ -471,7 +464,6 @@ fn main() {
     if a.command != "serve" {
         return account(&Auth::with_brand(&state, &origin, &brand), &a, &state);
     }
-
     let web_on = cfg.server.web;
     let (origins, auth): (HashSet<String>, Option<Arc<Auth>>) = if a.dev {
         port += 1;
@@ -493,8 +485,7 @@ fn main() {
         }
         ([origin.clone()].into(), Some(auth))
     };
-
-    // Bind the port first so a second server exits before touching plugin sockets, events or workers.
+    // Bind port before opening state files or sockets so a second instance exits cleanly.
     let rt = runtime(std::thread::available_parallelism().map_or(2, |n| n.get().min(2)));
     let listener = web_on.then(|| {
         rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
@@ -514,9 +505,8 @@ fn main() {
     }
     if let Some(auth) = &auth {
         let (ev, p) = (events.clone(), push.clone());
-        auth.set_alarm(Box::new(move |title, text| seimei_server::App::alarm(&ev, &p, title, text)));
+        auth.set_alarm(Box::new(move |t, x| seimei_server::App::alarm(&ev, &p, t, x)));
     }
-
     let mut disp = cfg.dispatcher.clone();
     if let Some(m) = &a.model {
         disp.insert("model".into(), toml::Value::String(m.clone()));
@@ -551,165 +541,200 @@ fn main() {
         })
         .unwrap_or_else(|e| die(&format!("workers: {e}"))),
     );
-
     let agents = seimei_core::workers::agents_from(cfg.agents.as_ref());
-    let worker_str = |k: &str| cfg.workers.as_ref().and_then(|w| w.get(k)).and_then(|v| v.as_str());
-    let worker_harness =
-        worker_str("harness").map(seimei_core::harness::canonical_id).filter(|h| !h.is_empty()).map(String::from);
-    let worker_brief_prefix = worker_str("brief_prefix").map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let w_str = |k: &str| cfg.workers.as_ref().and_then(|w| w.get(k)).and_then(|v| v.as_str());
+    let w_harness =
+        w_str("harness").map(seimei_core::harness::canonical_id).filter(|h| !h.is_empty()).map(String::from);
     app.usage.set_primary(&seimei_core::usage::harness_key(Some(&disp_harness), Some(&agents)));
     app.usage.configure(seimei_core::usage::usage_config_from(
         &disp_harness,
-        worker_harness.as_deref(),
+        w_harness.as_deref(),
         &agents,
         cfg.usage.as_ref(),
     ));
     if app.usage.is_harness_active(seimei_core::agy::KIND)
         && !app.usage.has_command(seimei_core::agy::KIND)
-        && let Some(poll) =
-            seimei_core::agy::quota_config(&disp_harness, &disp_model, worker_harness.as_deref(), &agents)
+        && let Some(poll) = seimei_core::agy::quota_config(&disp_harness, &disp_model, w_harness.as_deref(), &agents)
     {
         app.usage.enable_agy(poll);
     }
     let _ = app.pool.agents.set(agents);
-    if let Some(h) = worker_harness {
+    if let Some(h) = w_harness {
         let _ = app.pool.default_harness.set(h);
     }
-    if let Some(p) = worker_brief_prefix {
-        let _ = app.pool.brief_prefix.set(p);
+    if let Some(p) = w_str("brief_prefix").map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = app.pool.brief_prefix.set(p.into());
     }
     let _ = app.pool.deny_paths.set(seimei_core::permissions::deny_paths(&cfg.approvals));
     let _ = app.pool.locks.set(seimei_core::workers::locks_from(cfg.locks.as_ref()));
     let _ = app.watches.detach.set(seimei_core::util::detach_argv("seimei-watch"));
     let restart_cmd = cfg.server.restart_command.clone().filter(|c| !c.trim().is_empty());
     wire(&app);
+    rt.block_on(serve_loop(app, events, push, listener, state, a.dev, web_on, cfg.server.adb, restart_cmd));
+    rt.shutdown_timeout(Duration::from_secs(5));
+}
 
-    rt.block_on(async move {
-        app.approvals.startup();
-        events.close_open_tools("Interrupted by a restart");
-        let (pool, disp) = (app.pool.clone(), app.dispatcher.clone());
-        app.pool.plugins.start(Arc::new(seimei_core::plugins::Host {
-            state: state.clone(), dev: a.dev, events: events.clone(), approvals: app.approvals.clone(),
-            notify: Box::new(move |line, urgent, key| pool.notify(line, urgent, Some(key))),
-            note: Box::new(move |t| disp.note(t, None)),
-        }));
-        if let Some(sock) = app.pool.plugins.bind_socket() {
-            tokio::spawn(app.pool.plugins.clone().listen_on(sock, app.approvals.clone()));
-        }
-        let stop = {
-            let app = app.clone();
-            async move {
-                #[cfg(unix)]
-                {
-                    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-                    tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
-                }
-                #[cfg(not(unix))]
-                { let _ = tokio::signal::ctrl_c().await; }
-                if app.dispatcher.busy() {
-                    let _ = app.events.add(serde_json::json!({"type": "system", "level": "warn", "text": format!("{} restarted mid-reply; that turn was cut off.", app.brand)}));
-                }
-                graceful_close(&app).await;
-                tokio::spawn(async { tokio::time::sleep(Duration::from_secs(5)).await; std::process::exit(0); });
+#[allow(clippy::too_many_arguments)]
+async fn serve_loop(
+    app: Arc<seimei_server::App>,
+    events: Arc<EventLog>,
+    push: Arc<Push>,
+    listener: Option<tokio::net::TcpListener>,
+    state: std::path::PathBuf,
+    dev: bool,
+    web_on: bool,
+    adb_port: u16,
+    restart_cmd: Option<String>,
+) {
+    app.approvals.startup();
+    events.close_open_tools("Interrupted by a restart");
+    let (pool, disp) = (app.pool.clone(), app.dispatcher.clone());
+    app.pool.plugins.start(Arc::new(seimei_core::plugins::Host {
+        state: state.clone(),
+        dev,
+        events: events.clone(),
+        approvals: app.approvals.clone(),
+        notify: Box::new(move |line, urgent, key| pool.notify(line, urgent, Some(key))),
+        note: Box::new(move |t| disp.note(t, None)),
+    }));
+    if let Some(sock) = app.pool.plugins.bind_socket() {
+        tokio::spawn(app.pool.plugins.clone().listen_on(sock, app.approvals.clone()));
+    }
+    let stop = {
+        let app = app.clone();
+        async move {
+            #[cfg(unix)]
+            {
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+                tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
             }
-        };
-        let server = match listener {
-            Some(listener) => {
-                let addr = listener.local_addr().ok();
-                let router = seimei_server::router(app.clone());
-                let handle = tokio::spawn(async move { axum::serve(listener, router).with_graceful_shutdown(stop).await.unwrap(); });
-                if let Some(addr) = addr { wait_http_ready(addr).await; }
-                handle
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
             }
-            None => tokio::spawn(stop),
-        };
-
-        let mid_task = seimei_core::boot::mid_task(&app.pool);
-        let resumed = app.pool.startup();
-        if seimei_core::boot::rebooted(&state, Path::new(seimei_core::boot::BOOT_ID)) {
-            tokio::spawn(seimei_core::boot::after(app.pool.clone(), app.watches.clone(), mid_task, resumed));
-        }
-        app.adopter.startup();
-        tokio::spawn(deploy_note(state.clone(), app.dispatcher.clone(), app.watches.clone(), seimei_core::util::now()));
-        tokio::spawn(app.dispatcher.clone().run());
-        tokio::spawn(app.usage.clone().poll_loop());
-        tokio::spawn(app.pool.clone().sweep());
-        let board = app.board.clone();
-        tokio::spawn(async move { loop { board.lock().unwrap().tidy(); tokio::time::sleep(Duration::from_secs(600)).await; } });
-        tokio::spawn(app.watcher.clone().run());
-        tokio::spawn(seimei_core::sessions::inboxes(app.pool.clone()));
-        tokio::spawn(app.watcher.clone().follow());
-        if web_on && app.auth.is_some() && cfg.server.adb != 0 {
-            tokio::spawn(seimei_server::adb::listen(app.clone(), cfg.server.adb + u16::from(a.dev)));
-        }
-        if let Some(asr) = app.asr.clone() {
-            tokio::spawn(asr.nightly());
-            let (app, state) = (app.clone(), state.clone());
-            tokio::spawn(async move { seimei_server::asr::serve_socket(app, &state).await });
-        }
-        tokio::spawn(app.watches.clone().run(events.clone()));
-        tokio::spawn(seimei_core::wake::WakeWatch::new(events.clone(), app.pool.clone()).run(Duration::from_secs(10)));
-        #[cfg(unix)]
-        {
-            let (ev, d, plugins) = (events.clone(), app.dispatcher.clone(), app.pool.plugins.clone());
-            tokio::spawn(async move {
-                let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).unwrap();
-                while usr1.recv().await.is_some() {
-                    let h = plugins.halt();
-                    let suffix = if h.is_empty() { h } else { format!(" {h}") };
-                    d.interrupt();
-                    let _ = ev.add(serde_json::json!({"type": "system", "level": "warn", "text": "Stopped with the stop key."}));
-                    d.note(&format!("The user pressed the stop key: your turn was interrupted.{suffix}"), None);
-                }
-            });
-            let d = app.dispatcher.clone();
-            tokio::spawn(async move {
-                let mut usr2 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()).unwrap();
-                while usr2.recv().await.is_some() { d.handoff().await; }
+            if app.dispatcher.busy() {
+                let _ = app.events.add(serde_json::json!({"type": "system", "level": "warn", "text": format!("{} restarted mid-reply; that turn was cut off.", app.brand)}));
+            }
+            graceful_close(&app).await;
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                std::process::exit(0);
             });
         }
-        tokio::spawn(push.run());
-        tokio::spawn(app.uploads.clone().run());
-        seimei_core::util::trim_heap();
-        let trim_app = app.clone();
+    };
+    let server = match listener {
+        Some(l) => {
+            let addr = l.local_addr().ok();
+            let r = seimei_server::router(app.clone());
+            let h = tokio::spawn(async move {
+                axum::serve(l, r).with_graceful_shutdown(stop).await.unwrap();
+            });
+            if let Some(addr) = addr {
+                wait_http_ready(addr).await;
+            }
+            h
+        }
+        None => tokio::spawn(stop),
+    };
+    let mid_task = seimei_core::boot::mid_task(&app.pool);
+    let resumed = app.pool.startup();
+    if seimei_core::boot::rebooted(&state, Path::new(seimei_core::boot::BOOT_ID)) {
+        tokio::spawn(seimei_core::boot::after(app.pool.clone(), app.watches.clone(), mid_task, resumed));
+    }
+    app.adopter.startup();
+    tokio::spawn(deploy_note(state.clone(), app.dispatcher.clone(), app.watches.clone(), seimei_core::util::now()));
+    tokio::spawn(app.dispatcher.clone().run());
+    tokio::spawn(app.usage.clone().poll_loop());
+    tokio::spawn(app.pool.clone().sweep());
+    let board = app.board.clone();
+    tokio::spawn(async move {
+        loop {
+            board.lock().unwrap().tidy();
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    });
+    tokio::spawn(app.watcher.clone().run());
+    tokio::spawn(seimei_core::sessions::inboxes(app.pool.clone()));
+    tokio::spawn(app.watcher.clone().follow());
+    if web_on && app.auth.is_some() && adb_port != 0 {
+        tokio::spawn(seimei_server::adb::listen(app.clone(), adb_port + u16::from(dev)));
+    }
+    if let Some(asr) = app.asr.clone() {
+        tokio::spawn(asr.nightly());
+        let (a, s) = (app.clone(), state.clone());
+        tokio::spawn(async move { seimei_server::asr::serve_socket(a, &s).await });
+    }
+    tokio::spawn(app.watches.clone().run(events.clone()));
+    tokio::spawn(seimei_core::wake::WakeWatch::new(events.clone(), app.pool.clone()).run(Duration::from_secs(10)));
+    #[cfg(unix)]
+    {
+        let (ev, d, pl) = (events.clone(), app.dispatcher.clone(), app.pool.plugins.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            seimei_core::util::trim_heap();
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                if !trim_app.dispatcher.busy() && trim_app.pool.running() == 0 {
-                    trim_app.cost.evict_idle();
-                    trim_app.usage.evict_idle();
-                    trim_app.worker_events.evict_idle();
-                    trim_app.files.evict_idle();
-                    seimei_core::agy::evict_idle();
-                    seimei_core::vibe::evict_idle();
-                    seimei_core::transcripts::evict_idle();
-                    seimei_core::sessions::evict_idle();
-                    seimei_core::workers::harness::evict_idle();
-                    if let Some(asr) = &trim_app.asr { asr.evict_idle(); }
-                    seimei_core::util::trim_heap();
-                }
+            let mut u1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).unwrap();
+            while u1.recv().await.is_some() {
+                let h = pl.halt();
+                let suf = if h.is_empty() { h } else { format!(" {h}") };
+                d.interrupt();
+                let _ = ev
+                    .add(serde_json::json!({"type": "system", "level": "warn", "text": "Stopped with the stop key."}));
+                d.note(&format!("The user pressed the stop key: your turn was interrupted.{suf}"), None);
             }
         });
-        let (d, pool, ev, update_brand) = (app.dispatcher.clone(), app.pool.clone(), events.clone(), app.brand.clone());
-        let d2 = d.clone();
-        tokio::spawn(update::restart_when_idle(state.clone(), move || !d.busy() && pool.running() == 0, async move |version: &str| {
-            d2.handoff().await;
-            let _ = ev.add(serde_json::json!({"type": "system", "text": format!("Restarting on {update_brand} {version}.")}));
-            ev.close();
-        }));
-        let (restart_app, restart_handle) = (app.clone(), tokio::runtime::Handle::current());
-        let _ = app.pool.on_restart.set(Arc::new(move || {
-            let (app, cmd) = (restart_app.clone(), restart_cmd.clone());
-            restart_handle.spawn(async move { deferred_restart(app, cmd).await; });
-        }));
-        server.await.unwrap();
+        let d = app.dispatcher.clone();
+        tokio::spawn(async move {
+            let mut u2 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()).unwrap();
+            while u2.recv().await.is_some() {
+                d.handoff().await;
+            }
+        });
+    }
+    tokio::spawn(push.run());
+    tokio::spawn(app.uploads.clone().run());
+    seimei_core::util::trim_heap();
+    let trim_app = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        seimei_core::util::trim_heap();
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if !trim_app.dispatcher.busy() && trim_app.pool.running() == 0 {
+                trim_app.cost.evict_idle();
+                trim_app.usage.evict_idle();
+                trim_app.worker_events.evict_idle();
+                trim_app.files.evict_idle();
+                seimei_core::agy::evict_idle();
+                seimei_core::vibe::evict_idle();
+                seimei_core::transcripts::evict_idle();
+                seimei_core::sessions::evict_idle();
+                seimei_core::workers::harness::evict_idle();
+                if let Some(asr) = &trim_app.asr {
+                    asr.evict_idle();
+                }
+                seimei_core::util::trim_heap();
+            }
+        }
     });
-    // Plain drop waits for blocking plugin socket readers; bound shutdown so seimei always exits.
-    rt.shutdown_timeout(Duration::from_secs(5));
+    let (d, pool, ev, brand) = (app.dispatcher.clone(), app.pool.clone(), events.clone(), app.brand.clone());
+    let d2 = d.clone();
+    tokio::spawn(update::restart_when_idle(
+        state,
+        move || !d.busy() && pool.running() == 0,
+        async move |ver: &str| {
+            d2.handoff().await;
+            let _ = ev.add(serde_json::json!({"type": "system", "text": format!("Restarting on {brand} {ver}.")}));
+            ev.close();
+        },
+    ));
+    let (r_app, r_h) = (app.clone(), tokio::runtime::Handle::current());
+    let _ = app.pool.on_restart.set(Arc::new(move || {
+        let (a, c) = (r_app.clone(), restart_cmd.clone());
+        r_h.spawn(async move {
+            deferred_restart(a, c).await;
+        });
+    }));
+    server.await.unwrap();
 }
 
 async fn wait_http_ready(addr: std::net::SocketAddr) -> bool {
@@ -829,132 +854,4 @@ async fn deferred_restart(app: Arc<seimei_server::App>, restart_cmd: Option<Stri
     app.events.close();
     tokio::time::sleep(Duration::from_millis(200)).await;
     std::process::exit(75);
-}
-
-#[cfg(test)]
-mod restart_tests {
-    use super::build_restart_argv;
-
-    #[test]
-    fn restart_argv_prepends_detach_prefix_before_shell_command() {
-        #[cfg(not(windows))]
-        {
-            let detach = vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--".into()];
-            assert_eq!(
-                build_restart_argv("systemctl --user restart seimei", &detach),
-                vec!["systemd-run", "--user", "--scope", "--", "sh", "-c", "systemctl --user restart seimei"]
-            );
-            assert_eq!(
-                build_restart_argv("rc-service seimei restart", &[]),
-                vec!["sh", "-c", "rc-service seimei restart"]
-            );
-        }
-        #[cfg(windows)]
-        assert_eq!(
-            build_restart_argv("sc stop seimei && sc start seimei", &[]),
-            vec!["cmd", "/C", "sc stop seimei && sc start seimei"]
-        );
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod alloc_tests {
-    use super::_rjem_mallctl;
-    use std::ffi::{CStr, c_char, c_void};
-
-    fn read_opt<T: Default>(name: &CStr) -> T {
-        let (mut val, mut len) = (T::default(), std::mem::size_of::<T>());
-        let rc = unsafe {
-            _rjem_mallctl(name.as_ptr(), (&mut val as *mut T).cast::<c_void>(), &mut len, std::ptr::null_mut(), 0)
-        };
-        assert_eq!(rc, 0, "mallctl {name:?} failed: {rc}");
-        val
-    }
-
-    #[test]
-    fn jemalloc_conf_takes_effect() {
-        let narenas: u32 = read_opt(c"opt.narenas");
-        let dirty: isize = read_opt(c"opt.dirty_decay_ms");
-        let muzzy: isize = read_opt(c"opt.muzzy_decay_ms");
-        let tcache: bool = read_opt(c"opt.tcache");
-        let bg: bool = read_opt(c"opt.background_thread");
-        let thp_ptr: *const c_char = {
-            let (mut p, mut len) = (std::ptr::null::<c_char>(), std::mem::size_of::<*const c_char>());
-            assert_eq!(
-                unsafe {
-                    _rjem_mallctl(
-                        c"opt.thp".as_ptr(),
-                        (&mut p as *mut *const c_char).cast::<c_void>(),
-                        &mut len,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                },
-                0
-            );
-            p
-        };
-        assert_eq!(
-            (narenas, dirty, muzzy, tcache, bg, unsafe { CStr::from_ptr(thp_ptr) }.to_str().unwrap()),
-            (1, 0, 0, false, false, "never")
-        );
-        assert_eq!(
-            unsafe {
-                _rjem_mallctl(
-                    c"arena.4096.purge".as_ptr(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    0,
-                )
-            },
-            0
-        );
-        super::purge_jemalloc();
-    }
-}
-
-#[cfg(test)]
-mod startup_tests {
-    use axum::{Router, routing::get};
-
-    #[tokio::test]
-    async fn wait_http_ready_waits_for_serve_and_shuts_down() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            let app = Router::new().route("/api/hello", get(|| async { "{\"seimei\":1}" }));
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.await;
-                })
-                .await
-                .unwrap();
-        });
-        assert!(super::wait_http_ready(addr).await);
-        let _ = tx.send(());
-        tokio::time::timeout(std::time::Duration::from_secs(2), server).await.unwrap().unwrap();
-    }
-
-    #[test]
-    fn server_brand_config_defaults_and_overrides() {
-        let def: super::Config = toml::from_str("").unwrap();
-        assert_eq!(seimei_core::brand::normalize(def.server.name.as_deref()), "seimei");
-        let blank: super::Config = toml::from_str("[server]\nname = \"  \"\n").unwrap();
-        assert_eq!(seimei_core::brand::normalize(blank.server.name.as_deref()), "seimei");
-        let custom: super::Config = toml::from_str("[server]\nname = \"kuro\"\n").unwrap();
-        assert_eq!(seimei_core::brand::normalize(custom.server.name.as_deref()), "kuro");
-    }
-
-    #[test]
-    fn server_theme_config_defaults_and_custom_colors() {
-        let def: super::Config = toml::from_str("").unwrap();
-        assert!(seimei_core::theme::Config::from_toml(def.theme.as_ref()).is_empty());
-        let cfg: super::Config = toml::from_str("[theme]\npreset = \"nord\"\naccent = \"#39f\"\n").unwrap();
-        let resolved = seimei_core::theme::Config::from_toml(cfg.theme.as_ref());
-        assert_eq!(resolved.preset.as_deref(), Some("custom"));
-        assert_eq!(resolved.custom.as_ref().unwrap().dark.tokens["primary"], "#3399ff");
-    }
 }

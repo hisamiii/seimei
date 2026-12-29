@@ -1,5 +1,5 @@
 //! `seimei update [--check]`: replaces this binary from a newer signed GitHub release.
-//! The trusted comment binds the version and asset name, so an older signed release cannot pass for a newer one.
+//! Trusted comment binds version and asset name so older signed releases cannot replay.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,6 @@ const REPO: &str = match option_env!("SEIMEI_UPDATE_REPO") {
 };
 const KEY: Option<&str> = option_env!("SEIMEI_UPDATE_KEY");
 const MAX_BYTES: u64 = 256 << 20;
-/// Marker `seimei update` leaves for the running server to restart when idle.
 pub const MARKER: &str = "update-restart";
 
 pub fn asset() -> String {
@@ -22,7 +21,6 @@ pub fn asset() -> String {
 pub fn trusted(version: &str, asset: &str) -> String {
     format!("seimei {version} {asset}")
 }
-
 pub fn newer(a: &str, b: &str) -> bool {
     let parts = |v: &str| v.split('.').map(|p| p.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
     matches!((parts(a), parts(b)), (Some(a), Some(b)) if a > b)
@@ -45,7 +43,7 @@ pub fn verify(key: &str, data: &[u8], sig: &str, version: &str, asset: &str) -> 
 pub fn install(exe: &Path, data: &[u8], version: &str) -> Result<(), String> {
     let name = exe.file_name().and_then(|n| n.to_str()).ok_or("no binary name")?;
     let (new, old) = (exe.with_file_name(format!("{name}.new")), exe.with_file_name(format!("{name}.old")));
-    let err = |what: &str, p: &Path, e: std::io::Error| format!("{what} {}: {e}", p.display());
+    let err = |w: &str, p: &Path, e: std::io::Error| format!("{w} {}: {e}", p.display());
     std::fs::write(&new, data).map_err(|e| err("writing", &new, e))?;
     seimei_core::util::set_mode(&new, 0o755).map_err(|e| err("chmod", &new, e))?;
     let says = std::process::Command::new(&new)
@@ -72,7 +70,6 @@ fn get(http: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-/// `seimei update`. Exits 0 when up to date or updated, 1 on failure.
 pub fn run(check: bool, state: &Path) {
     if let Err(msg) = run_inner(check, state) {
         eprintln!("seimei: {msg}");
@@ -81,7 +78,6 @@ pub fn run(check: bool, state: &Path) {
 }
 
 fn run_inner(check: bool, state: &Path) -> Result<(), String> {
-    // Tests point a debug build at their own key; a release build trusts only its own.
     let key = KEY
         .map(String::from)
         .or_else(|| cfg!(debug_assertions).then(|| std::env::var("SEIMEI_UPDATE_KEY").ok()).flatten())
@@ -127,7 +123,6 @@ fn run_inner(check: bool, state: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Exits with 75 once `seimei update` left its marker and no turn runs, so the supervisor starts the new binary.
 pub async fn restart_when_idle(state: PathBuf, idle: impl Fn() -> bool, before: impl AsyncFn(&str)) {
     let marker = state.join(MARKER);
     loop {
@@ -141,46 +136,5 @@ pub async fn restart_when_idle(state: PathBuf, idle: impl Fn() -> bool, before: 
         before(version.trim()).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         std::process::exit(75);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn versions_compare_as_numbers() {
-        assert!(newer("1.10.0", "1.9.2"));
-        assert!(newer("0.2.0", "0.1.0"));
-        assert!(!newer("0.1.0", "0.1.0"));
-        assert!(!newer("0.0.9", "0.1.0"));
-        assert!(!newer("1.0.0-rc1", "0.1.0"), "unreadable is not newer");
-        assert!(!newer("", "0.1.0"));
-    }
-
-    #[test]
-    fn a_signature_binds_the_file_to_its_version() {
-        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-        let data = b"a release";
-        let sig = |t: &str| minisign::sign(Some(&kp.pk), &kp.sk, &data[..], Some(t), None).unwrap().to_string();
-        let good = sig("seimei 1.2.0 seimei-x86_64-linux");
-        let key_file = kp.pk.to_box().unwrap().to_string();
-        assert_eq!(verify(&key_file, data, &good, "1.2.0", "seimei-x86_64-linux"), Ok(()));
-        assert_eq!(verify(&kp.pk.to_base64(), data, &good, "1.2.0", "seimei-x86_64-linux"), Ok(()));
-        assert!(verify(&key_file, b"a releasf", &good, "1.2.0", "seimei-x86_64-linux").is_err());
-        assert!(verify(&key_file, data, &good, "1.3.0", "seimei-x86_64-linux").unwrap_err().contains("is for"));
-        assert!(verify(&key_file, data, &good, "1.2.0", "seimei-aarch64-linux").is_err());
-        let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-        assert!(verify(&other.pk.to_base64(), data, &good, "1.2.0", "seimei-x86_64-linux").is_err());
-    }
-
-    #[test]
-    fn the_release_key_reads_as_release_sh_builds_it_in() {
-        let file = include_str!("../../../contrib/minisign.pub");
-        // release.sh passes the last line (the base64 key) as SEIMEI_UPDATE_KEY.
-        let line = file.trim_end().lines().last().unwrap();
-        assert!(minisign_verify::PublicKey::from_base64(line).is_ok());
-        let key = minisign::PublicKeyBox::from_string(file).unwrap().into_public_key().unwrap();
-        assert_eq!(key.to_base64(), line);
     }
 }

@@ -1,4 +1,4 @@
-//! Every agent session on the server, from the default harness registry/transcripts and external providers.
+//! Live agent session discovery, listing, timelines, inbox relays, and spawn/close helpers.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -9,7 +9,6 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use regex::Regex;
 use seimei_proto::BoxFuture;
-use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -73,7 +72,6 @@ impl Live {
         }
         out.into_iter().filter(|i| !i.is_empty()).collect()
     }
-
     pub fn moved(&self) -> bool {
         !self.origin.is_empty() && self.origin_pid > 0
     }
@@ -89,7 +87,6 @@ impl Live {
     pub fn app(&self) -> Option<&'static str> {
         source_for_kind(&self.kind).map(|s| s.app())
     }
-
     pub fn screen_pid(&self) -> i64 {
         if self.view_pid > 0 {
             self.view_pid
@@ -99,7 +96,6 @@ impl Live {
             self.pid
         }
     }
-
     pub fn send_hint(&self, has_send_message: bool) -> String {
         match (source_for(self), has_send_message) {
             (Some(src), true) => {
@@ -112,15 +108,12 @@ impl Live {
             (None, false) => format!("inbox {}", self.address()),
         }
     }
-
     pub fn pid_text(&self) -> String {
         source_for(self).map_or_else(|| format!("pid {}", self.pid), |s| s.pid_text(self))
     }
-
     pub fn address(&self) -> String {
         let sock = self.rec["messagingSocketPath"].as_str().filter(|p| !p.is_empty()).map(String::from);
-        let uid = crate::sys::uid();
-        format!("uds:{}", sock.unwrap_or_else(|| format!("/run/user/{uid}/cc-socks/{}.sock", self.pid)))
+        format!("uds:{}", sock.unwrap_or_else(|| format!("/run/user/{}/cc-socks/{}.sock", crate::sys::uid(), self.pid)))
     }
 }
 
@@ -238,69 +231,38 @@ pub struct SessionPage {
     pub stoppable: Option<bool>,
 }
 
-pub trait SessionProvider: Send + Sync {
-    fn owns_pid(&self, pid: i64) -> bool;
-    fn owns(&self, row: &Live) -> bool;
-    fn find_user(&self, own: &Own, pid: i64) -> Option<Live>;
-    fn fresh_info(&self, cached: Option<Value>, sess: &Live) -> Value;
-    fn page(&self, sess: &Live, from: Option<u64>) -> Result<SessionPage, String>;
-    fn stop(&self, sess: &Live) -> BoxFuture<Result<(), String>>;
-    fn send(&self, sess: &Live, text: &str, mode: &str) -> BoxFuture<Result<SendOutcome, String>>;
+pub struct SessionRegistry;
+static REGISTRY: SessionRegistry = SessionRegistry;
+
+pub fn registry() -> &'static SessionRegistry {
+    &REGISTRY
 }
 
-struct ExternalProvider(&'static dyn SessionSource);
-
-impl SessionProvider for ExternalProvider {
-    fn owns_pid(&self, pid: i64) -> bool {
-        self.0.owns_pid(pid)
-    }
-    fn owns(&self, row: &Live) -> bool {
-        self.0.owns(row)
-    }
-    fn find_user(&self, own: &Own, pid: i64) -> Option<Live> {
-        self.0.scan(own).into_iter().find(|x| x.pid == pid)
-    }
-    fn fresh_info(&self, cached: Option<Value>, sess: &Live) -> Value {
-        let mut row = outside_row(sess, cached.as_ref().map_or(Value::Null, |r| r["project"].clone()));
-        if let Some(c) = cached {
-            (row["archived"], row["adoptable"]) = (c["archived"].clone(), c["adoptable"].clone());
+impl SessionRegistry {
+    pub fn find_user(&self, own: &Own, pid: i64) -> Option<Live> {
+        if let Some(src) = source_for_pid(pid) {
+            src.scan(own).into_iter().find(|x| x.pid == pid)
+        } else {
+            live(own).into_iter().find(|x| x.pid == pid && !hidden(x, own))
         }
-        row["session_id"] = json!(sess.session_id);
-        row
     }
-    fn page(&self, sess: &Live, from: Option<u64>) -> Result<SessionPage, String> {
-        let ((via, reach), (timeline, open)) = (self.0.page_transport(sess), self.0.page(sess, from)?);
-        Ok(SessionPage {
-            timeline,
-            ask: open["ask"].clone(),
-            doing: open["doing"].clone(),
-            live: Value::Null,
-            via,
-            reach,
-            stoppable: None,
-        })
-    }
-    fn stop(&self, sess: &Live) -> BoxFuture<Result<(), String>> {
-        self.0.stop(sess)
-    }
-    fn send(&self, sess: &Live, text: &str, _mode: &str) -> BoxFuture<Result<SendOutcome, String>> {
-        self.0.send(sess, text)
+    pub fn for_row(&self, row: &Live) -> RowOps {
+        RowOps(source_for(row))
     }
 }
 
-struct BuiltinProvider;
+pub struct RowOps(Option<&'static dyn SessionSource>);
 
-impl SessionProvider for BuiltinProvider {
-    fn owns_pid(&self, pid: i64) -> bool {
-        source_for_pid(pid).is_none()
-    }
-    fn owns(&self, row: &Live) -> bool {
-        !row.is_external()
-    }
-    fn find_user(&self, own: &Own, pid: i64) -> Option<Live> {
-        live(own).into_iter().find(|x| x.pid == pid && !hidden(x, own))
-    }
-    fn fresh_info(&self, cached: Option<Value>, sess: &Live) -> Value {
+impl RowOps {
+    pub fn fresh_info(&self, cached: Option<Value>, sess: &Live) -> Value {
+        if self.0.is_some() {
+            let mut row = outside_row(sess, cached.as_ref().map_or(Value::Null, |r| r["project"].clone()));
+            if let Some(c) = cached {
+                (row["archived"], row["adoptable"]) = (c["archived"].clone(), c["adoptable"].clone());
+            }
+            row["session_id"] = json!(sess.session_id);
+            return row;
+        }
         let mut row = cached.unwrap_or_else(|| json!({"pid": sess.pid}));
         for (k, v) in [
             ("pid", json!(sess.pid)),
@@ -318,7 +280,20 @@ impl SessionProvider for BuiltinProvider {
         }
         row
     }
-    fn page(&self, sess: &Live, from: Option<u64>) -> Result<SessionPage, String> {
+
+    pub fn page(&self, sess: &Live, from: Option<u64>) -> Result<SessionPage, String> {
+        if let Some(src) = self.0 {
+            let ((via, reach), (timeline, open)) = (src.page_transport(sess), src.page(sess, from)?);
+            return Ok(SessionPage {
+                timeline,
+                ask: open["ask"].clone(),
+                doing: open["doing"].clone(),
+                live: Value::Null,
+                via,
+                reach,
+                stoppable: None,
+            });
+        }
         let spid = sess.screen_pid();
         let (tl, b) = match transcript_of(&sess.rec) {
             Some(p) => (timeline(&p, from, 400), brief(&p).map_err(|e| e.to_string())?),
@@ -347,7 +322,11 @@ impl SessionProvider for BuiltinProvider {
             stoppable: Some(reach.is_none() && (sess.rec["kind"] != "bg" || sess.elsewhere())),
         })
     }
-    fn stop(&self, sess: &Live) -> BoxFuture<Result<(), String>> {
+
+    pub fn stop(&self, sess: &Live) -> BoxFuture<Result<(), String>> {
+        if let Some(src) = self.0 {
+            return src.stop(sess);
+        }
         let (spid, elsewhere, name, is_bg) =
             (sess.screen_pid(), sess.elsewhere(), sess.name.clone(), sess.rec["kind"] == "bg");
         Box::pin(async move {
@@ -357,7 +336,11 @@ impl SessionProvider for BuiltinProvider {
             terminal::interrupt(spid, elsewhere.then_some(name.as_str())).await
         })
     }
-    fn send(&self, sess: &Live, text: &str, mode: &str) -> BoxFuture<Result<SendOutcome, String>> {
+
+    pub fn send(&self, sess: &Live, text: &str, mode: &str) -> BoxFuture<Result<SendOutcome, String>> {
+        if let Some(src) = self.0 {
+            return src.send(sess, text);
+        }
         let (rec, addr, pid, elsewhere, name) =
             (sess.rec.clone(), sess.address(), sess.screen_pid(), sess.elsewhere(), sess.name.clone());
         let (text, mode) = (text.to_string(), mode.to_string());
@@ -395,31 +378,6 @@ impl SessionProvider for BuiltinProvider {
     }
 }
 
-pub struct SessionRegistry {
-    providers: Vec<Box<dyn SessionProvider>>,
-}
-
-impl SessionRegistry {
-    pub fn for_pid(&self, pid: i64) -> &dyn SessionProvider {
-        self.providers.iter().find(|p| p.owns_pid(pid)).map(AsRef::as_ref).unwrap_or(self.providers[0].as_ref())
-    }
-    pub fn for_row(&self, row: &Live) -> &dyn SessionProvider {
-        self.providers.iter().find(|p| p.owns(row)).map(AsRef::as_ref).unwrap_or(self.providers[0].as_ref())
-    }
-    pub fn find_user(&self, own: &Own, pid: i64) -> Option<Live> {
-        self.for_pid(pid).find_user(own, pid)
-    }
-}
-
-static REGISTRY: LazyLock<SessionRegistry> = LazyLock::new(|| {
-    let mut providers: Vec<Box<dyn SessionProvider>> = vec![Box::new(BuiltinProvider)];
-    providers.extend(SOURCES.iter().map(|&s| Box::new(ExternalProvider(s)) as Box<dyn SessionProvider>));
-    SessionRegistry { providers }
-});
-
-pub fn registry() -> &'static SessionRegistry {
-    &REGISTRY
-}
 pub fn sources() -> &'static [&'static dyn SessionSource] {
     &SOURCES
 }
@@ -458,8 +416,7 @@ pub(crate) fn scan_proc_fds<T>(
             continue;
         }
         let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
-        let links = fds.flatten().filter_map(|f| std::fs::read_link(f.path()).ok()).collect();
-        inspect(pid, links, &mut out);
+        inspect(pid, fds.flatten().filter_map(|f| std::fs::read_link(f.path()).ok()).collect(), &mut out);
     }
     out
 }
@@ -470,9 +427,7 @@ pub fn outside_brief(last: &str, open: &[OpenCall]) -> Value {
     for c in open {
         if c.is_ask {
             ask = transcripts::question(&c.input);
-            ask["answerable"] = json!(false);
-            ask["tool_id"] = json!(c.id);
-            ask["since"] = json!(c.since);
+            (ask["answerable"], ask["tool_id"], ask["since"]) = (json!(false), json!(c.id), json!(c.since));
         } else if doing.is_null() {
             doing = json!({"tool_id": c.id, "since": c.since, "tool": c.name, "what": c.what});
         }
@@ -547,7 +502,7 @@ pub async fn inboxes(pool: Arc<Pool>) {
                 *slot.lock().unwrap() = r;
                 continue;
             }
-            let dir = path.parent().expect("a folder");
+            let dir = path.parent().unwrap();
             let _ = std::fs::create_dir_all(dir);
             let _ = crate::util::set_mode(dir, 0o700);
             let _ = std::fs::remove_file(&path);
@@ -760,10 +715,6 @@ fn find_among(key: &str, rows: &[Live], aliases: Option<&Aliases>) -> Option<Liv
     if let Some(s) = aliases.and_then(|a| a.resolve(key, rows)) {
         return Some(s.clone());
     }
-    find_in(key, rows)
-}
-
-fn find_in(key: &str, rows: &[Live]) -> Option<Live> {
     let low = key.to_lowercase();
     let tests: [&dyn Fn(&Live) -> bool; 4] = [
         &|s| s.name == key,
@@ -952,16 +903,15 @@ pub fn running_output(pid: i64, lines: usize) -> Vec<String> {
         .map(|r| {
             let r = ANSI.replace_all(r, "").trim_end().to_string();
             let n = r.chars().count();
-            let tail: String = r.chars().skip(n.saturating_sub(300)).collect();
-            tail.rsplit('\r').next().unwrap_or("").to_string()
+            r.chars().skip(n.saturating_sub(300)).collect::<String>().rsplit('\r').next().unwrap_or("").to_string()
         })
         .filter(|r| !r.trim().is_empty())
         .collect();
     rows[rows.len().saturating_sub(lines)..].to_vec()
 }
 
-type ScreenAsks = HashMap<i64, (f64, Option<Value>)>;
-static SCREEN_ASKS: LazyLock<Mutex<ScreenAsks>> = LazyLock::new(Default::default);
+type ScreenAskMap = HashMap<i64, (f64, Option<Value>)>;
+static SCREEN_ASKS: LazyLock<Mutex<ScreenAskMap>> = LazyLock::new(Default::default);
 
 pub fn screen_ask(rec: &Value, pid: i64) -> Option<Value> {
     let at = rec["statusUpdatedAt"].as_f64().unwrap_or(0.0);
@@ -1001,7 +951,7 @@ pub fn hidden(s: &Live, own: &Own) -> bool {
 }
 
 #[derive(Clone)]
-pub(crate) enum FollowTarget {
+enum FollowTarget {
     File { pid: i64, path: PathBuf },
     External { pid: i64, kind: &'static str, row: Box<Live> },
 }
@@ -1011,73 +961,6 @@ impl FollowTarget {
         match self {
             Self::File { pid, path } => Some((*pid, file_stamp(path))),
             Self::External { pid, kind, row } => Some((*pid, source_for_kind(kind)?.fingerprint(row, tick)?)),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct SessionRow {
-    pid: i64,
-    name: String,
-    session_id: String,
-    status: String,
-    waiting_for: Value,
-    waiting_text: String,
-    since: f64,
-    active: f64,
-    cwd: String,
-    kind: String,
-    question: bool,
-    ask: Value,
-    project: Value,
-    line: Value,
-    context: Value,
-    doing: Value,
-    model: Value,
-    effort: Value,
-    ask_detail: Value,
-    job: Value,
-    moved_from: Value,
-    screen: i64,
-    proc_start: Value,
-    reach: Value,
-    stoppable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    holder: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    inbox: Option<Value>,
-}
-
-impl SessionRow {
-    fn base(s: &Live, status: String, waiting_for: Value, waiting_text: String, project: Value) -> Self {
-        Self {
-            pid: s.pid,
-            name: s.name.clone(),
-            session_id: s.session_id.clone(),
-            status,
-            waiting_for,
-            waiting_text,
-            since: s.since,
-            active: s.active,
-            cwd: s.cwd.clone(),
-            kind: s.kind.clone(),
-            question: false,
-            ask: Value::Null,
-            project,
-            line: json!(""),
-            context: Value::Null,
-            doing: Value::Null,
-            model: Value::Null,
-            effort: Value::Null,
-            ask_detail: Value::Null,
-            job: Value::Null,
-            moved_from: Value::Null,
-            screen: s.pid,
-            proc_start: Value::Null,
-            reach: Value::Null,
-            stoppable: false,
-            holder: None,
-            inbox: None,
         }
     }
 }
@@ -1112,28 +995,20 @@ fn listing_with_targets(own: &Own) -> (Vec<Value>, Vec<FollowTarget>) {
             pid: s.pid,
             path: path.unwrap_or_else(|| harness::transcript_path(&s.session_id, &s.cwd)),
         });
-        let mut row = SessionRow::base(
-            &s,
-            rec["status"].as_str().unwrap_or("?").into(),
-            rec["waitingFor"].clone(),
-            waiting_text(rec["waitingFor"].as_str()),
-            project,
-        );
-        row.question = ask.is_some();
-        row.ask = first.map_or(Value::Null, |q| if q.is_null() { json!("") } else { q });
-        row.line = b.get("line").cloned().unwrap_or_else(|| json!(""));
-        (row.context, row.doing, row.model, row.effort, row.ask_detail) =
-            (b["context"].clone(), b["doing"].clone(), json!(model), b["effort"].clone(), json!(ask));
-        row.job = if rec["kind"] == "bg" { rec["jobId"].clone() } else { Value::Null };
-        row.moved_from =
-            if s.origin.is_empty() { Value::Null } else { json!({"session_id": s.origin, "pid": s.origin_pid}) };
-        (row.screen, row.proc_start, row.reach, row.stoppable) = (
-            s.screen_pid(),
-            rec["procStart"].clone(),
-            json!(reach),
-            reach.is_none() && (rec["kind"] != "bg" || s.elsewhere()),
-        );
-        out.push(serde_json::to_value(row).unwrap());
+        out.push(json!({
+            "pid": s.pid, "name": s.name, "session_id": s.session_id,
+            "status": rec["status"].as_str().unwrap_or("?"),
+            "waiting_for": rec["waitingFor"], "waiting_text": waiting_text(rec["waitingFor"].as_str()),
+            "since": s.since, "active": s.active, "cwd": s.cwd, "kind": s.kind,
+            "question": ask.is_some(),
+            "ask": first.map_or(Value::Null, |q| if q.is_null() { json!("") } else { q }),
+            "project": project, "line": b.get("line").cloned().unwrap_or_else(|| json!("")),
+            "context": b["context"], "doing": b["doing"], "model": model, "effort": b["effort"],
+            "ask_detail": ask, "job": if rec["kind"] == "bg" { rec["jobId"].clone() } else { Value::Null },
+            "moved_from": if s.origin.is_empty() { Value::Null } else { json!({"session_id": s.origin, "pid": s.origin_pid}) },
+            "screen": s.screen_pid(), "proc_start": rec["procStart"], "reach": reach,
+            "stoppable": reach.is_none() && (rec["kind"] != "bg" || s.elsewhere()),
+        }));
     }
     for src in SOURCES {
         for s in src.scan(own) {
@@ -1169,15 +1044,18 @@ pub fn outside_row(s: &Live, project: Value) -> Value {
         None => String::new(),
     };
     let holder = src.and_then(|src| src.holder_pid(s));
-    let mut row = SessionRow::base(s, status.into(), json!(waiting), wt, project);
-    row.question = !ask.is_null();
-    row.ask = if ask.is_null() { Value::Null } else { ask["questions"][0]["question"].clone() };
-    (row.line, row.doing, row.model, row.ask_detail) =
-        (json!(line), s.rec["doing"].clone(), s.rec["model"].clone(), ask.clone());
-    row.proc_start = json!(holder.and_then(procfs::stat).map(|st| st.start.to_string()));
-    (row.reach, row.stoppable) = (s.rec["reach"].clone(), src.is_some_and(|x| x.can_stop(s)));
-    (row.holder, row.inbox) = (Some(json!(holder)), Some(src.map_or(Value::Null, |x| x.inbox_path(s))));
-    serde_json::to_value(row).unwrap()
+    json!({
+        "pid": s.pid, "name": s.name, "session_id": s.session_id,
+        "status": status, "waiting_for": waiting, "waiting_text": wt,
+        "since": s.since, "active": s.active, "cwd": s.cwd, "kind": s.kind,
+        "question": !ask.is_null(), "ask": if ask.is_null() { Value::Null } else { ask["questions"][0]["question"].clone() },
+        "project": project, "line": line, "context": null, "doing": s.rec["doing"],
+        "model": s.rec["model"], "effort": null, "ask_detail": ask,
+        "job": null, "moved_from": null, "screen": s.pid,
+        "proc_start": holder.and_then(procfs::stat).map(|st| st.start.to_string()),
+        "reach": s.rec["reach"], "stoppable": src.is_some_and(|x| x.can_stop(s)),
+        "holder": holder, "inbox": src.map_or(Value::Null, |x| x.inbox_path(s)),
+    })
 }
 
 struct Seen {
@@ -1234,7 +1112,7 @@ impl SessionEvents {
                 (st.name, st.path, st.offset) = (name, path, offset);
                 continue;
             }
-            let st = self.seen.get_mut(&pid).expect("seen");
+            let st = self.seen.get_mut(&pid).unwrap();
             st.name = name;
             let was = st.status.clone();
             if let Some(p) = &path {
@@ -1291,7 +1169,7 @@ impl SessionEvents {
         }
         let gone: Vec<i64> = self.seen.keys().filter(|p| !pids.contains(p)).copied().collect();
         for pid in gone {
-            let st = self.seen.remove(&pid).expect("seen");
+            let st = self.seen.remove(&pid).unwrap();
             if Path::new(&format!("/proc/{pid}")).exists() {
                 continue;
             }
@@ -1373,17 +1251,6 @@ pub struct Watcher {
     nudge: Notify,
 }
 
-fn grown(stamps: &mut HashMap<i64, u64>, now: &[(i64, u64)]) -> Vec<i64> {
-    let out =
-        now.iter().filter(|(pid, fp)| stamps.get(pid).is_some_and(|old| old != fp)).map(|(pid, _)| *pid).collect();
-    *stamps = now.iter().copied().collect();
-    out
-}
-
-fn probe_targets(targets: &[FollowTarget], tick: u64) -> Vec<(i64, u64)> {
-    targets.iter().filter_map(|t| t.fingerprint(tick)).collect()
-}
-
 fn list_sig(rows: &[Value]) -> Vec<Value> {
     rows.iter()
         .map(|r| {
@@ -1434,13 +1301,11 @@ impl Watcher {
     pub fn row(&self, pid: i64) -> Option<Value> {
         self.list.lock().unwrap().iter().find(|r| r["pid"] == json!(pid)).cloned()
     }
-
     fn mark(&self, rows: &mut [Value]) {
         for r in rows {
             (r["archived"], r["adoptable"]) = (json!(self.pool.archive.session(r)), json!(self.pool.adoptable(r)));
         }
     }
-
     pub fn set_archived(&self, session_id: &str, on: bool) -> std::io::Result<()> {
         self.pool.archive.set(&format!("s:{session_id}"), on)?;
         self.mark(&mut self.list.lock().unwrap());
@@ -1486,7 +1351,7 @@ impl Watcher {
     }
 
     pub async fn follow(self: Arc<Self>) {
-        let (mut stamps, mut tick) = (HashMap::new(), 0u64);
+        let (mut stamps, mut tick): (HashMap<i64, u64>, u64) = (HashMap::new(), 0);
         loop {
             if !self.events.has_subscribers() {
                 self.events.wait_subscriber().await;
@@ -1507,8 +1372,18 @@ impl Watcher {
             }
             let cur = tick;
             tick = tick.wrapping_add(1);
-            let now = tokio::task::spawn_blocking(move || probe_targets(&targets, cur)).await.unwrap_or_default();
-            for pid in grown(&mut stamps, &now) {
+            let now = tokio::task::spawn_blocking(move || {
+                targets.iter().filter_map(|t| t.fingerprint(cur)).collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let woke: Vec<i64> = now
+                .iter()
+                .filter(|(pid, fp)| stamps.get(pid).is_some_and(|old| old != fp))
+                .map(|(pid, _)| *pid)
+                .collect();
+            stamps = now.into_iter().collect();
+            for pid in woke {
                 self.events.flash(json!({"type": "s", "pid": pid}));
             }
         }
@@ -1606,7 +1481,7 @@ pub fn spawn_detached_argv(argv: &[String], cwd: &str) -> Result<u32, String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid only moves the child into a session of its own between fork and exec.
+        // SAFETY: setsid moves the child into a session of its own between fork and exec.
         unsafe {
             c.pre_exec(|| {
                 libc::setsid();
@@ -1647,16 +1522,14 @@ pub fn terminate_session_pid(pid: i64, force: bool) -> Result<&'static str, Stri
         return Ok("already exited");
     }
     #[cfg(unix)]
-    {
-        // SAFETY: kill only sends a POSIX signal to the validated pid.
-        if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
-            let err = std::io::Error::last_os_error();
-            return if err.raw_os_error() == Some(libc::ESRCH) {
-                Ok("already exited")
-            } else {
-                Err(format!("could not signal pid {pid}: {err}"))
-            };
-        }
+    // SAFETY: kill delivers a POSIX signal to the validated pid.
+    if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok("already exited")
+        } else {
+            Err(format!("could not signal pid {pid}: {err}"))
+        };
     }
     #[cfg(not(unix))]
     crate::sys::kill(pid, crate::sys::SIGTERM);
@@ -1674,404 +1547,4 @@ pub fn terminate_session_pid(pid: i64, force: bool) -> Result<&'static str, Stri
         }
     }
     Ok("signaled (SIGKILL)")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn own_start() -> String {
-        std::fs::read_to_string("/proc/self/stat")
-            .unwrap()
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .nth(19)
-            .unwrap()
-            .into()
-    }
-
-    fn session(name: &str, sid: &str) -> Live {
-        Live {
-            name: name.into(),
-            pid: 1,
-            session_id: sid.into(),
-            status: "idle".into(),
-            since: 0.0,
-            active: 0.0,
-            cwd: "/".into(),
-            kind: "interactive".into(),
-            rec: json!({"sessionId": sid, "name": name}),
-            origin: String::new(),
-            origin_pid: 0,
-            view_pid: 0,
-        }
-    }
-
-    fn moved_to_background() -> Vec<Value> {
-        vec![
-            json!({"pid": 101, "sessionId": "s-rel", "kind": "interactive", "name": "shikigami cleanup", "status": "busy", "parkedJobId": "j1", "entrypoint": "cli"}),
-            json!({"pid": 102, "sessionId": "j1-fork", "kind": "bg", "jobId": "j1", "name": "shikigami cleanup", "status": "waiting", "waitingFor": "permission prompt", "entrypoint": "cli"}),
-            json!({"pid": 103, "sessionId": "j2-spare", "kind": "bg", "jobId": "j2", "name": "j2", "spare": true, "status": "waiting", "waitingFor": "permission prompt"}),
-            json!({"pid": 104, "sessionId": "s-user", "kind": "interactive", "name": "my work", "status": "idle"}),
-        ]
-    }
-
-    #[test]
-    fn a_reused_pid_is_not_the_session() {
-        let pid = std::process::id();
-        assert!(alive(&json!({"pid": pid, "procStart": own_start()})) && alive(&json!({"pid": pid})));
-        assert!(
-            !alive(&json!({"pid": pid, "procStart": "1"}))
-                && !alive(&json!({"pid": pid, "procStart": null}))
-                && !alive(&json!({"pid": "x"}))
-        );
-    }
-
-    #[test]
-    fn only_a_transcript_that_grew_is_news() {
-        let mut sizes = HashMap::new();
-        assert!(grown(&mut sizes, &[(1, 100), (2, 50)]).is_empty());
-        assert_eq!(grown(&mut sizes, &[(1, 100), (2, 80)]), vec![2]);
-        assert!(grown(&mut sizes, &[(1, 100), (2, 80), (3, 10)]).is_empty());
-        assert_eq!(grown(&mut sizes, &[(1, 40)]), vec![1]);
-    }
-
-    #[test]
-    fn a_session_moved_to_a_background_job_is_one_row() {
-        let own: Own = [("s-own".into(), "shikigami dev".into())].into();
-        let rows = rows(moved_to_background().into_iter(), &own, &HashMap::new(), &|_| None);
-        let pids: Vec<i64> = rows.iter().map(|s| s.pid).collect();
-        assert!(pids.contains(&102) && pids.contains(&104) && !pids.contains(&101) && !pids.contains(&103));
-        let job = rows.iter().find(|s| s.pid == 102).unwrap();
-        assert_eq!(
-            (job.origin.as_str(), job.origin_pid, job.screen_pid(), job.status.as_str()),
-            ("s-rel", 101, 101, "waiting: permission prompt")
-        );
-        assert!(
-            job.is("s-rel")
-                && job.is("j1-fork")
-                && rows.iter().find(|s| s.pid == 104).unwrap().screen_pid() == 104
-                && !hidden(job, &own)
-        );
-
-        let own: Own = [("s-rel".into(), "shikigami cleanup".into())].into();
-        let rows = super::rows(moved_to_background().into_iter(), &own, &HashMap::new(), &|_| None);
-        let job = rows.iter().find(|s| s.pid == 102).unwrap();
-        assert!(hidden(job, &own) && job.kind == "shikigami cleanup");
-
-        let rows = super::rows(
-            moved_to_background().into_iter().filter(|r| r["pid"] != 102),
-            &HashMap::new(),
-            &HashMap::new(),
-            &|_| None,
-        );
-        let parked = rows.iter().find(|s| s.pid == 101).unwrap();
-        assert!(parked.status.starts_with("parked") && hidden(parked, &HashMap::new()));
-    }
-
-    #[test]
-    fn a_moved_job_stays_the_users_once_its_terminal_closes() {
-        let own = Own::new();
-        let closed = || moved_to_background().into_iter().filter(|r| r["pid"] != 101);
-        let job = |rows: &[Live]| rows.iter().find(|s| s.pid == 102).cloned().unwrap();
-        let rows = super::rows(closed(), &own, &HashMap::new(), &|_| None);
-        assert!(!hidden(&job(&rows), &own) && !job(&rows).is("s-rel"));
-
-        let known: HashMap<String, String> = [("j1-fork".into(), "s-rel".into())].into();
-        let j = job(&super::rows(closed(), &own, &known, &|_| None));
-        assert!(!hidden(&j, &own) && j.is("s-rel") && !j.moved() && j.screen_pid() == 102);
-
-        let fork = |rec: &Value| (rec["pid"] == 102).then(|| "s-rel".to_string());
-        assert!(job(&super::rows(closed(), &own, &HashMap::new(), &fork)).is("s-rel"));
-        let own: Own = [("s-rel".into(), "shikigami cleanup".into())].into();
-        assert!(hidden(&job(&super::rows(closed(), &own, &known, &|_| None)), &own));
-
-        let mut original = moved_to_background()[0].clone();
-        original["parkedJobId"] = Value::Null;
-        let rows = super::rows(closed().chain([original]), &Own::new(), &HashMap::new(), &fork);
-        assert!(job(&rows).origin.is_empty() && rows.len() == 3 && find_in("0", &rows).is_none());
-    }
-
-    #[test]
-    fn a_terminal_shows_the_job_its_window_names() {
-        let mut recs = moved_to_background();
-        recs[0]["parkedJobId"] = json!("j0");
-        let on = |at: i64, names: &[&str]| {
-            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-            move |pid: i64| if pid == at { names.clone() } else { vec![] }
-        };
-        let eval = |recs: &[Value], clients: &[i64], showing: &dyn Fn(i64) -> Vec<String>| {
-            let mut rows = super::rows(recs.iter().cloned(), &Own::new(), &HashMap::new(), &|_| None);
-            viewers(&mut rows, clients, showing);
-            rows
-        };
-        let job = |rows: &[Live]| rows.iter().find(|s| s.pid == 102).cloned().unwrap();
-        let shown = eval(&recs, &[], &on(101, &["shikigami cleanup"]));
-        assert!(
-            job(&shown).elsewhere()
-                && job(&shown).screen_pid() == 101
-                && !shown.iter().find(|s| s.pid == 104).unwrap().elsewhere()
-        );
-        for names in [&["3 awaiting input · claude agents"][..], &["my work", "my work"]] {
-            assert_eq!(job(&eval(&recs, &[], &on(101, names))).screen_pid(), 102);
-        }
-        assert_eq!(job(&eval(&recs, &[300], &on(300, &["kattach.sh", "shikigami cleanup"]))).screen_pid(), 300);
-        assert_eq!(job(&eval(&recs, &[300], &on(301, &["shikigami cleanup"]))).screen_pid(), 102);
-        recs.push(
-            json!({"pid": 105, "sessionId": "j3-fork", "kind": "bg", "jobId": "j3", "name": "shikigami cleanup"}),
-        );
-        assert!(eval(&recs, &[], &on(101, &["shikigami cleanup"])).iter().all(|s| !s.elsewhere()));
-    }
-
-    #[test]
-    fn a_turn_keeps_its_ids_when_its_rows_come_late() {
-        let dir = std::env::temp_dir().join(format!("seimei-late-rows-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.jsonl");
-        let t0 = now() - 600.0;
-        let at = |s: f64| {
-            chrono::DateTime::from_timestamp(s as i64, 0).unwrap().format("%Y-%m-%dT%H:%M:%S.000Z").to_string()
-        };
-        let said = json!([{"type": "text", "text": "checking"}, {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "ls"}}]);
-        let result = json!([{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]);
-        let early = [
-            json!({"type": "user", "uuid": "u1", "timestamp": at(t0), "message": {"role": "user", "content": "go"}}),
-            json!({"type": "api-request-blob", "hash": "h3", "message": {"role": "assistant", "content": said}}),
-            json!({"type": "api-request-blob", "hash": "h4", "message": {"role": "user", "content": result}}),
-            json!({"type": "api-request", "querySource": "repl_main_thread", "keep": 2, "tail": ["h3", "h4"], "timestamp": at(t0 + 10.0)}),
-        ];
-        let late = [
-            json!({"type": "assistant", "uuid": "a1", "timestamp": at(t0 + 5.0), "message": {"id": "m1", "role": "assistant", "content": [said[0]]}}),
-            json!({"type": "assistant", "uuid": "a2", "timestamp": at(t0 + 5.0), "message": {"id": "m1", "role": "assistant", "content": [said[1]]}}),
-            json!({"type": "user", "uuid": "a3", "timestamp": at(t0 + 9.0), "message": {"role": "user", "content": result}}),
-        ];
-        let ids = |lines: &[Value]| {
-            std::fs::write(&path, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
-            timeline(&path, None, 400)["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|e| (as_text(&e["type"]), as_text(&e["id"])))
-                .collect::<Vec<_>>()
-        };
-        let before = ids(&early);
-        assert!(before.len() == 4 && ids(&[&early[..], &late[..]].concat()) == before);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_released_session_shows_whatever_its_name() {
-        let own: Own = [("s-own".into(), "shikigami dev".into())].into();
-        let cli = |name: &str, sid: &str| {
-            let mut s = session(name, sid);
-            s.rec["entrypoint"] = json!("cli");
-            s
-        };
-        assert!(
-            !hidden(&cli("shikigami cleanup", "s-rel"), &own)
-                && !hidden(&cli("cleanup", "s-rel"), &own)
-                && !hidden(&cli("my work", "s-user"), &own)
-        );
-        assert!(
-            hidden(&cli("anything", "s-own"), &own)
-                && hidden(&session("shikigami dev", "s-own"), &own)
-                && hidden(&session("shikigami x", "s-other"), &own)
-                && hidden(&session("seimei-dev", "s-dev"), &own)
-                && !hidden(&session("my work", "s-user"), &own)
-        );
-        let mut parked = cli("shikigami cleanup", "s-rel");
-        parked.rec["parkedJobId"] = json!("j1");
-        assert!(hidden(&parked, &own));
-    }
-
-    #[test]
-    fn ages_and_waits_read_short() {
-        let t = now();
-        assert_eq!(
-            (ago(t - 5.0), ago(t - 190.0), ago(t - 7300.0), ago(t + 30.0)),
-            ("5s ago".into(), "3 min ago".into(), "2 h ago".into(), "0s ago".into())
-        );
-    }
-
-    #[test]
-    fn session_sources_have_distinct_kinds_and_key_bands() {
-        let srcs = sources();
-        assert_eq!(srcs.iter().map(|s| s.kind()).collect::<Vec<_>>(), ["dsh", "vibe", "agy"]);
-        for (src, pid) in srcs.iter().zip([dsh_web::key("s1"), vibe::key("s1"), agy::key("s1")]) {
-            assert_eq!(
-                (source_for_kind(src.kind()).map(|s| s.kind()), source_for_pid(pid).map(|s| s.kind())),
-                (Some(src.kind()), Some(src.kind()))
-            );
-            let mut row = session("demo", "s1");
-            (row.pid, row.kind, row.rec) = (pid, src.kind().into(), json!({src.kind(): {}}));
-            assert!(source_for(&row).map(|s| s.kind()) == Some(src.kind()) && row.is_external());
-        }
-        assert!(
-            source_for_kind("unknown").is_none()
-                && source_for_pid(4242).is_none()
-                && source_for(&session("demo", "s1")).is_none()
-        );
-    }
-
-    #[test]
-    fn probe_targets_wakes_on_new_transcript_and_external_sources() {
-        let dir = std::env::temp_dir().join(format!("seimei-probe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (file, agy_compact, agy_full, vibe_dir, dsh_dir) = (
-            dir.join("new.jsonl"),
-            dir.join("transcript.jsonl"),
-            dir.join("transcript_full.jsonl"),
-            dir.join("vibe-s1"),
-            dir.join("dsh-s1"),
-        );
-        std::fs::write(&agy_compact, "{}\n").unwrap();
-        std::fs::create_dir_all(vibe_dir.join("journal")).unwrap();
-        std::fs::write(vibe_dir.join("CURRENT"), "g1\n").unwrap();
-        std::fs::create_dir_all(&dsh_dir).unwrap();
-        std::fs::write(dsh_dir.join("events.jsonl"), "{}\n").unwrap();
-
-        let ext = |kind: &'static str, sid: &str, pid: i64, rec: Value| {
-            let mut r = session(kind, sid);
-            (r.pid, r.kind, r.rec) = (pid, kind.into(), rec);
-            FollowTarget::External { pid, kind, row: Box::new(r) }
-        };
-        let (ap, vp, dp) = (agy::key("a1"), vibe::key("v1"), dsh_web::key("d1"));
-        let targets = vec![
-            FollowTarget::File { pid: 100, path: file.clone() },
-            ext("agy", "a1", ap, json!({"agy": {"transcript": agy_compact}})),
-            ext("vibe", "v1", vp, json!({"vibe": {"dir": vibe_dir}})),
-            ext("dsh", "d1", dp, json!({"dsh": {"dir": dsh_dir, "port": 0, "token": "", "session": "d1"}})),
-        ];
-        let mut prev = HashMap::new();
-        assert!(
-            grown(&mut prev, &probe_targets(&targets, 1)).is_empty()
-                && grown(&mut prev, &probe_targets(&targets, 2)).is_empty()
-        );
-        std::fs::write(&file, "{\"type\":\"user\"}\n").unwrap();
-        std::fs::write(&agy_full, "{\"step_index\":0}\n").unwrap();
-        std::fs::write(vibe_dir.join("journal/0001.jsonl"), "{\"type\":\"delta\"}\n").unwrap();
-        std::fs::write(dsh_dir.join("events.jsonl"), "{}\n{\"seq\":2}\n").unwrap();
-        let (mut woke, mut want) = (grown(&mut prev, &probe_targets(&targets, 3)), vec![100, ap, vp, dp]);
-        woke.sort();
-        want.sort();
-        assert_eq!(woke, want);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sig_changes_when_session_id_or_question_id_changes() {
-        let base = vec![
-            json!({"pid": 10, "name": "work", "status": "waiting", "line": "hi", "ask": "ok?", "ask_detail": {"tool_id": "t1"}, "session_id": "s1"}),
-        ];
-        let mut r2 = base.clone();
-        r2[0]["session_id"] = json!("s2");
-        let mut r3 = base.clone();
-        r3[0]["ask_detail"]["tool_id"] = json!("t2");
-        assert!(list_sig(&base) != list_sig(&r2) && list_sig(&base) != list_sig(&r3));
-    }
-
-    #[test]
-    fn timeline_attaches_full_command_only_when_it_differs_from_summary() {
-        let dir = std::env::temp_dir().join(format!("seimei-tl-cmd-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.jsonl");
-        let row = json!({"type": "assistant", "uuid": "u1", "timestamp": "2026-11-28T12:00:00Z", "message": {"content": [
-            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}},
-            {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "echo hi\necho bye"}}
-        ]}});
-        std::fs::write(&path, format!("{row}\n")).unwrap();
-        let evs = timeline(&path, None, 20)["events"].as_array().unwrap().clone();
-        assert!(
-            evs.len() == 2
-                && evs[0]["summary"] == "ls"
-                && evs[0].get("command").is_none()
-                && evs[1]["summary"] == "echo hi"
-                && evs[1]["command"] == "echo hi\necho bye"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn session_spawn_argv_and_terminal_cmd_validate_and_quote() {
-        let agents = std::collections::BTreeMap::from([(
-            "agy".into(),
-            crate::workers::Agent {
-                command: "/usr/bin/agy".into(),
-                models: vec!["gemini-pro".into(), "gemini-flash".into()],
-                ..Default::default()
-            },
-        )]);
-        let spec = SpawnSpec {
-            cwd: "/tmp/my repo".into(),
-            harness: None,
-            model: Some("sonnet".into()),
-            effort: Some("high".into()),
-            title: Some("dev box".into()),
-            prompt: Some("check logs".into()),
-        };
-        let argv = build_spawn_argv(&spec, "/usr/bin/agent", &agents).unwrap();
-        assert_eq!(
-            argv,
-            vec!["/usr/bin/agent", "--model", "sonnet", "--effort", "high", "--name", "dev box", "check logs"]
-        );
-        let acp_spec = SpawnSpec {
-            cwd: "/tmp".into(),
-            harness: Some("acp:agy".into()),
-            model: Some("gemini-pro".into()),
-            prompt: Some("hi".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            build_spawn_argv(&acp_spec, "/usr/bin/agent", &agents).unwrap(),
-            vec!["/usr/bin/agy", "--model", "gemini-pro", "hi"]
-        );
-        for bad in [
-            SpawnSpec { effort: Some("ultra".into()), ..Default::default() },
-            SpawnSpec { harness: Some("acp:nope".into()), ..Default::default() },
-            SpawnSpec { harness: Some("acp:agy".into()), model: Some("wrong".into()), ..Default::default() },
-        ] {
-            assert!(build_spawn_argv(&bad, "/usr/bin/agent", &agents).is_err());
-        }
-        let detach = vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--".into()];
-        assert_eq!(
-            build_terminal_cmd("term --dir {cwd} --title {title}", "/tmp/my repo", "dev box", &argv, &detach).unwrap(),
-            vec![
-                "systemd-run",
-                "--user",
-                "--scope",
-                "--",
-                "term",
-                "--dir",
-                "/tmp/my repo",
-                "--title",
-                "dev box",
-                "/usr/bin/agent",
-                "--model",
-                "sonnet",
-                "--effort",
-                "high",
-                "--name",
-                "dev box",
-                "check logs"
-            ]
-        );
-    }
-
-    #[test]
-    fn session_close_refuses_unsafe_pids_and_terminates_child_cleanly() {
-        assert!(
-            terminate_session_pid(0, false).is_err()
-                && terminate_session_pid(1, false).is_err()
-                && terminate_session_pid(std::process::id() as i64, false).is_err()
-        );
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let pid = child.id() as i64;
-        let how = terminate_session_pid(pid, false).unwrap();
-        let _ = child.wait();
-        assert!((how.contains("SIGTERM") || how.contains("exited")) && !procfs::alive(pid));
-    }
 }

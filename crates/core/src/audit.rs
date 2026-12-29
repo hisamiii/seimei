@@ -1,50 +1,42 @@
-//! The audit log of every tool call of the dispatcher and the shikigami, written from the tool-call events seimei receives, and the runs of failures that reach the dispatcher.
+//! Audit log of every tool call and peer message, with 64 MiB rotation and repeated-failure alerts.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
-use crate::util::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
-/// The audit log is rotated by renaming past this size, never trimmed.
+use crate::util::{OpenOptionsExt, as_text, chars, now};
+
 const AUDIT_ROTATE: u64 = 64 << 20;
-/// A shikigami tool failing this many times in a row is worth the dispatcher's attention.
 const REPEATS: u32 = 3;
 
-/// What a shikigami's calls ran into, for the dispatcher: (worker id, line, urgent, key).
 pub type Tell = Box<dyn Fn(&str, &str, bool, Option<&str>) + Send + Sync>;
 
-/// Writer that stops accepting JSON bytes once it has collected enough UTF-8 chars for `brief`.
-struct CapWriter {
-    buf: Vec<u8>,
-    max_bytes: usize,
-    truncated: bool,
-}
-
-impl Write for CapWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let room = self.max_bytes.saturating_sub(self.buf.len());
-        if data.len() <= room {
-            self.buf.extend_from_slice(data);
-            Ok(data.len())
-        } else {
-            self.buf.extend_from_slice(&data[..room]);
-            self.truncated = true;
-            Err(std::io::Error::other("cap"))
+fn brief(inp: &Value) -> String {
+    struct Cap {
+        buf: Vec<u8>,
+        hit: bool,
+    }
+    impl Write for Cap {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let room = (1501usize * 4).saturating_sub(self.buf.len());
+            if data.len() <= room {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            } else {
+                self.buf.extend_from_slice(&data[..room]);
+                self.hit = true;
+                Err(std::io::Error::other("cap"))
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn brief(inp: &Value) -> String {
-    // At most 4 UTF-8 bytes per char plus one extra char to detect overflow past 1500 chars.
-    let mut w = CapWriter { buf: Vec::with_capacity(256), max_bytes: 1501 * 4, truncated: false };
+    let mut w = Cap { buf: Vec::with_capacity(256), hit: false };
     let _ = serde_json::to_writer(&mut w, inp);
     let mut end = w.buf.len();
     while end > 0 && std::str::from_utf8(&w.buf[..end]).is_err() {
@@ -52,20 +44,9 @@ fn brief(inp: &Value) -> String {
     }
     w.buf.truncate(end);
     let text = String::from_utf8(w.buf).unwrap_or_default();
-    if !w.truncated && text.chars().count() <= 1500 {
-        text
-    } else {
-        format!("{}…", crate::util::chars(&text, 1500))
-    }
+    if !w.hit && text.chars().count() <= 1500 { text } else { format!("{}…", chars(&text, 1500)) }
 }
 
-struct LogFile {
-    file: Option<File>,
-    len: u64,
-    buf: Vec<u8>,
-}
-
-/// One tool call as the log keeps it. who: "seimei" or the shikigami's name; agent: the subagent that made it.
 pub struct Call<'a> {
     pub who: &'a str,
     pub worker: Option<&'a str>,
@@ -80,41 +61,39 @@ pub struct Audit {
     path: PathBuf,
     pub tell: OnceLock<Tell>,
     fails: Mutex<HashMap<(String, String), u32>>,
-    writer: Mutex<LogFile>,
+    writer: Mutex<(Option<File>, u64, Vec<u8>)>,
 }
 
 impl Audit {
-    pub fn new(state: &Path) -> Audit {
-        Audit {
+    pub fn new(state: &Path) -> Self {
+        Self {
             path: state.join("audit.jsonl"),
             tell: OnceLock::new(),
             fails: Mutex::default(),
-            writer: Mutex::new(LogFile { file: None, len: 0, buf: Vec::with_capacity(512) }),
+            writer: Mutex::new((None, 0, Vec::with_capacity(512))),
         }
     }
 
-    /// Append one line (created 600).
     fn write(&self, mut rec: Value) {
-        rec["t"] = json!((crate::util::now() * 1000.0).round() / 1000.0);
+        rec["t"] = json!((now() * 1000.0).round() / 1000.0);
         let mut g = self.writer.lock().unwrap();
-        let over = if g.file.is_some() {
-            g.len > AUDIT_ROTATE
+        let over = if g.0.is_some() {
+            g.1 > AUDIT_ROTATE
         } else {
             std::fs::metadata(&self.path).is_ok_and(|m| m.len() > AUDIT_ROTATE)
         };
         if over {
-            g.file = None;
-            g.len = 0;
+            (g.0, g.1) = (None, 0);
             let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let _ = std::fs::rename(&self.path, self.path.with_file_name(format!("audit-{stamp}.jsonl")));
         }
-        if g.file.is_none()
+        if g.0.is_none()
             && let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.path)
         {
-            g.len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            g.file = Some(f);
+            g.1 = f.metadata().map(|m| m.len()).unwrap_or(0);
+            g.0 = Some(f);
         }
-        let LogFile { file, len, buf } = &mut *g;
+        let (file, len, buf) = &mut *g;
         if let Some(f) = file.as_mut() {
             buf.clear();
             let _ = serde_json::to_writer(&mut *buf, &rec);
@@ -130,20 +109,17 @@ impl Audit {
         }
     }
 
-    /// A message one agent sent another past the dispatcher.
     pub fn message(&self, from: &str, to: &str, text: &str) {
-        self.write(json!({"event": "message", "who": from, "session": to, "text": crate::util::chars(text, 2000)}));
+        self.write(json!({"event": "message", "who": from, "session": to, "text": chars(text, 2000)}));
     }
 
-    /// A tool call the agent made.
     pub fn call(&self, c: Call) {
-        self.write(json!({"event": "call", "who": c.who, "worker": c.worker, "session": c.session, "agent": c.agent,
-            "id": c.id, "tool": c.tool, "input": brief(c.input)}));
+        self.write(json!({"event": "call", "who": c.who, "worker": c.worker, "session": c.session,
+            "agent": c.agent, "id": c.id, "tool": c.tool, "input": brief(c.input)}));
     }
 
-    /// PostToolUseFailure: the outcome goes into the audit log; repeated failures reach the dispatcher.
     pub fn failed(&self, worker: Option<&str>, inp: &Value, tool_use_id: Option<&str>) -> Value {
-        let error = crate::util::chars(&crate::util::as_text(&inp["error"]), 300);
+        let error = chars(&as_text(&inp["error"]), 300);
         self.write(json!({"event": "failed", "id": tool_use_id, "error": error}));
         if let (Some(w), Some(tell)) = (worker, self.tell.get()) {
             let tool = inp["tool_name"].as_str().unwrap_or("?").to_string();
@@ -152,28 +128,27 @@ impl Audit {
                 if fails.len() >= 256 {
                     fails.clear();
                 }
-                let n = fails.entry((w.to_string(), tool.clone())).or_default();
+                let n = fails.entry((w.into(), tool.clone())).or_default();
                 *n += 1;
                 *n
             };
             if n == REPEATS {
-                let last = crate::util::chars(&error.split_whitespace().collect::<Vec<_>>().join(" "), 200);
+                let last = chars(&error.split_whitespace().collect::<Vec<_>>().join(" "), 200);
                 tell(w, &format!("{tool} failed {n} times in a row, last: {last}"), false, None);
             }
         }
         json!({})
     }
 
-    /// PostToolUse (shikigami only): a success ends a run of failures.
     pub fn done(&self, worker: Option<&str>, inp: &Value) -> Value {
-        let tool = inp["tool_name"].as_str().unwrap_or("?").to_string();
-        self.fails.lock().unwrap().remove(&(worker.unwrap_or("").to_string(), tool));
+        self.fails
+            .lock()
+            .unwrap()
+            .remove(&(worker.unwrap_or("").into(), inp["tool_name"].as_str().unwrap_or("?").into()));
         json!({})
     }
 }
 
-/// Recent tool calls from the audit log, newest first, each marked when it failed.
-/// Streams backwards in chunks from EOF within a 2 MiB window and stops as soon as `limit` calls are collected.
 pub fn tail(path: &Path, limit: usize) -> Vec<Value> {
     if limit == 0 {
         return vec![];
@@ -183,17 +158,12 @@ pub fn tail(path: &Path, limit: usize) -> Vec<Value> {
     if len == 0 {
         return vec![];
     }
-    const WINDOW: u64 = 2 << 20;
-    let floor = len.saturating_sub(WINDOW);
-    let mut out: Vec<Value> = Vec::with_capacity(limit.min(512));
-    let mut failed: HashSet<String> = HashSet::new();
-    let _ = crate::events::visit_lines_rev(&mut file, floor, len, |trimmed| {
-        if memchr::memmem::find(trimmed, b"\"failed\"").is_none()
-            && memchr::memmem::find(trimmed, b"\"call\"").is_none()
-        {
+    let (mut out, mut failed) = (Vec::with_capacity(limit.min(512)), HashSet::new());
+    let _ = crate::events::visit_lines_rev(&mut file, len.saturating_sub(2 << 20), len, |tr| {
+        if !crate::util::has_bytes(tr, b"\"failed\"") && !crate::util::has_bytes(tr, b"\"call\"") {
             return true;
         }
-        let Ok(mut r) = serde_json::from_slice::<Value>(trimmed) else { return true };
+        let Ok(mut r) = serde_json::from_slice::<Value>(tr) else { return true };
         match r["event"].as_str() {
             Some("failed") => {
                 failed.insert(r["id"].to_string());

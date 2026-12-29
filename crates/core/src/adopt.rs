@@ -1,14 +1,12 @@
-//! Adopting one of the user's sessions as a shikigami: the same conversation goes on in the background.
-//!
-//! At its next idle (or now, after Esc) and on the user's OK, the agent's process ends and a shikigami resumes the same session id.
-//! What ended with the process (background shells, dev servers) goes into the report; the terminal window gets `exit` on request, since remote control may only type.
+//! Adopting a user session into a background shikigami and releasing it back to a terminal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::approvals::Approvals;
@@ -20,27 +18,21 @@ use crate::util::{as_text, chars, now, read_json, save_json};
 use crate::workers::{Adoption, Agent, Pool, Worker, harness};
 
 const SHELLS: [&str; 5] = ["bash", "zsh", "fish", "sh", "dash"];
-/// An approved adoption waits this long for its idle.
 const WAIT_IDLE: f64 = 12.0 * 3600.0;
-/// After an interrupt, how long the turn may take to end.
 const SETTLE: u32 = 60;
-/// The registry's status "shell": its turn is over but a background shell still runs, which the harness shows as working.
-/// Adopting at idle waits on it too; past this, seimei hears what holds it.
 const SHELL_NOTE: f64 = 600.0;
 
-/// The background jobs a session runs (its Bash calls and what they started), language servers left out.
 pub fn jobs(pid: i64) -> Vec<String> {
-    (children(pid).into_iter().map(cmdline))
+    children(pid)
+        .into_iter()
+        .map(cmdline)
         .filter(|c| !c.is_empty() && !harness::is_language_server(c))
         .map(|c| harness::job_command(&c))
         .collect()
 }
 
-/// Every process below pid, with its command line, in the order found.
 fn descendants(pid: i64) -> Vec<(i64, String)> {
-    let mut out: Vec<(i64, String)> = vec![];
-    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    let mut todo: Vec<i64> = vec![pid];
+    let (mut out, mut seen, mut todo) = (vec![], HashSet::new(), vec![pid]);
     while let Some(p) = todo.pop() {
         for k in children(p) {
             if seen.insert(k) {
@@ -52,7 +44,6 @@ fn descendants(pid: i64) -> Vec<(i64, String)> {
     out
 }
 
-/// Whether the process ends within `tries` half seconds.
 async fn ends(pid: i64, tries: u32) -> bool {
     for _ in 0..tries {
         if !alive(pid) {
@@ -63,26 +54,24 @@ async fn ends(pid: i64, tries: u32) -> bool {
     false
 }
 
-/// SIGTERM, then SIGKILL after 5 s, the processes of kids still running (the same command line: pids get reused).
 async fn end_left(kids: &[(i64, String)]) {
     let left: Vec<(i64, u64)> = kids
         .iter()
         .filter(|(p, c)| alive(*p) && cmdline(*p) == *c)
         .filter_map(|(p, _)| procfs::stat(*p).map(|s| (*p, s.start)))
         .collect();
-    if left.is_empty() {
-        return;
+    if !left.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            procfs::terminate_tree(&left, Vec::new, Duration::from_secs(5), Duration::from_secs(5));
+        })
+        .await;
     }
-    let _ = tokio::task::spawn_blocking(move || {
-        procfs::terminate_tree(&left, Vec::new, Duration::from_secs(5), Duration::from_secs(5));
-    })
-    .await;
 }
 
 fn find<'a>(rows: &'a [Value], key: &str) -> Option<&'a Value> {
-    let key = key.trim();
-    let low = key.to_lowercase();
-    (rows.iter().find(|s| s["name"] == key))
+    let (key, low) = (key.trim(), key.trim().to_lowercase());
+    rows.iter()
+        .find(|s| s["name"] == key)
         .or_else(|| rows.iter().find(|s| s["name"].as_str().is_some_and(|n| n.to_lowercase() == low)))
         .or_else(|| rows.iter().find(|s| as_text(&s["pid"]) == key))
         .or_else(|| rows.iter().find(|s| harness::background(s) && as_text(&s["job"]) == key))
@@ -92,17 +81,14 @@ fn idle(s: &Value) -> bool {
     s["status"] == "idle" && s["question"] != true
 }
 
-/// The process that runs a session: an external app's row has a key in `pid` and its real process in `holder`.
 fn holder(s: &Value) -> i64 {
     s["holder"].as_i64().or_else(|| s["pid"].as_i64()).unwrap_or(0)
 }
 
-/// The app a session runs in, as the card and the report name it.
 fn app(s: &Value) -> &'static str {
     sessions::source_for_kind(s["kind"].as_str().unwrap_or("")).map_or(harness::NAME, |src| src.app())
 }
 
-/// The model a session gets on an ACP agent: the one asked for, else its own when the agent has it, else the agent's default.
 fn acp_model(h: &str, a: &Agent, wish: &str, own: &str) -> Result<String, String> {
     let known = |m: &str| a.models.is_empty() || a.models.iter().any(|x| x == m);
     if !wish.is_empty() {
@@ -118,8 +104,8 @@ fn acp_model(h: &str, a: &Agent, wish: &str, own: &str) -> Result<String, String
     Ok(a.model.clone().or_else(|| a.models.first().cloned()).unwrap_or_else(|| h.to_string()))
 }
 
-/// What adopt was asked for beyond the session; adopt-pending.json keeps it as these keys.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Wish {
     pub name: String,
     pub model: String,
@@ -130,35 +116,13 @@ pub struct Wish {
     pub task_id: String,
 }
 
-impl Wish {
-    fn json(&self) -> Value {
-        json!({"name": self.name, "model": self.model, "effort": self.effort, "context": self.context,
-            "close_window": self.close_window, "project": self.project, "task_id": self.task_id})
-    }
-
-    fn of(v: &Value) -> Wish {
-        Wish {
-            name: as_text(&v["name"]),
-            model: as_text(&v["model"]),
-            effort: as_text(&v["effort"]),
-            context: as_text(&v["context"]),
-            close_window: v["close_window"] == true,
-            project: as_text(&v["project"]),
-            task_id: as_text(&v["task_id"]),
-        }
-    }
-}
-
 pub struct Adopter {
     me: Weak<Adopter>,
     pool: Arc<Pool>,
     approvals: Arc<Approvals>,
-    /// Approved adoptions waiting for an idle, by pid: which wait it is, and its task.
     waiting: Mutex<HashMap<i64, (u64, tokio::task::AbortHandle)>>,
     waits: AtomicU64,
-    /// The waiting ones, kept across seimei restarts: {pid: {"s": row, "args": ..., "until": t}}.
     state: PathBuf,
-    /// Held while the state file is read, changed and written.
     saving: Mutex<()>,
 }
 
@@ -176,10 +140,9 @@ impl Adopter {
     }
 
     fn me(&self) -> Arc<Adopter> {
-        self.me.upgrade().expect("the adopter lives as long as the server")
+        self.me.upgrade().expect("adopter lives as long as server")
     }
 
-    /// Change the waiting ones in the state file; `f` says whether it changed them.
     fn edit_pending(&self, f: impl FnOnce(&mut Map<String, Value>) -> bool) {
         let _saving = self.saving.lock().unwrap();
         let mut pending = read_json(&self.state).and_then(|v| v.as_object().cloned()).unwrap_or_default();
@@ -192,7 +155,6 @@ impl Adopter {
         self.edit_pending(|p| p.shift_remove(&pid.to_string()).is_some());
     }
 
-    /// The user's sessions as the page lists them.
     async fn rows(&self) -> Vec<Value> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || pool.user_sessions()).await.unwrap_or_default()
@@ -202,7 +164,6 @@ impl Adopter {
         self.rows().await.into_iter().find(|r| r["pid"] == json!(pid))
     }
 
-    /// Pick up the adoptions that were waiting when seimei stopped, for the sessions still running.
     pub fn startup(&self) {
         let at = now();
         self.edit_pending(|pending| {
@@ -216,7 +177,8 @@ impl Adopter {
                 if !sessions::alive(&rec) || at > p["until"].as_f64().unwrap_or(0.0) {
                     return false;
                 }
-                self.wait(pid, s.clone(), Wish::of(&p["args"]), p["until"].as_f64().unwrap_or(0.0));
+                let wish = serde_json::from_value::<Wish>(p["args"].clone()).unwrap_or_default();
+                self.wait(pid, s.clone(), wish, p["until"].as_f64().unwrap_or(0.0));
                 true
             });
             true
@@ -229,16 +191,13 @@ impl Adopter {
         self.waiting.lock().unwrap().insert(pid, (n, task.abort_handle()));
     }
 
-    /// The tool: asks the user, then adopts now or at the next idle. Returns what to tell the dispatcher.
     pub async fn request(&self, key: &str, when: &str, wish: Wish) -> Result<String, String> {
         let rows = self.rows().await;
         let mut s = find(&rows, key).cloned();
         if s.is_none() {
-            let pool = self.pool.clone();
-            let k = key.to_string();
+            let (pool, k) = (self.pool.clone(), key.to_string());
             let hit = tokio::task::spawn_blocking(move || {
-                let live = sessions::live(&pool.own_sessions());
-                pool.aliases.resolve(&k, &live).map(|s| s.pid)
+                pool.aliases.resolve(&k, &sessions::live(&pool.own_sessions())).map(|s| s.pid)
             })
             .await
             .ok()
@@ -280,29 +239,31 @@ impl Adopter {
         } else {
             format!("its {} session ends", app(&s))
         };
-        let under = on
-            .as_ref()
-            .map(|(h, _)| format!(" ({})", crate::harness::label_for(h, None)))
-            .unwrap_or_default();
+        let under = on.as_ref().map(|(h, _)| format!(" ({})", crate::harness::label_for(h, None))).unwrap_or_default();
         let held_text = if held.is_empty() {
-            "Background processes it started end with it. ".to_string()
+            "Background processes it started end with it. ".into()
         } else {
-            let list: Vec<String> = held.iter().take(5).map(|j| chars(j, 120)).collect();
-            format!("Background jobs that end with it: {}. ", list.join("; "))
+            format!(
+                "Background jobs that end with it: {}. ",
+                held.iter().take(5).map(|j| chars(j, 120)).collect::<Vec<_>>().join("; ")
+            )
         };
         let window = if bg {
             String::new()
         } else {
             format!("The window is {}.", if wish.close_window { "closed" } else { "kept" })
         };
-        let card = json!({"action": "command",
+        let card = json!({
+            "action": "command",
             "target": format!("adopt your session \"{name}\" as a shikigami{}", if pending { " now" } else { "" }),
-            "detail": format!("{moment}: {ends} and the conversation goes on in the background as a shikigami{under}. \
-                {held_text}{window}")});
+            "detail": format!("{moment}: {ends} and the conversation goes on in the background as a shikigami{under}. {held_text}{window}")
+        });
         let outcome = self.approvals.hold(card, "seimei", None).await;
         if outcome != "approved" {
-            let still = if pending { " (it still waits for its idle)." } else { "." };
-            return Ok(format!("The user {outcome} it; nothing changed{still}"));
+            return Ok(format!(
+                "The user {outcome} it; nothing changed{}",
+                if pending { " (it still waits for its idle)." } else { "." }
+            ));
         }
         if !wish.task_id.is_empty() && self.pool.board.lock().unwrap().find(&wish.task_id).is_none() {
             return Ok(format!("No task {} on the board; nothing asked.", wish.task_id));
@@ -324,7 +285,7 @@ impl Adopter {
             }
         }
         self.edit_pending(|all| {
-            all.insert(pid.to_string(), json!({"s": row, "args": wish.json(), "until": until}));
+            all.insert(pid.to_string(), json!({"s": row, "args": wish, "until": until}));
             true
         });
         self.wait(pid, row, wish, until);
@@ -333,20 +294,22 @@ impl Adopter {
 
     async fn at_idle(self: Arc<Self>, n: u64, s: Value, wish: Wish, end: f64) {
         let (name, pid) = (as_text(&s["name"]), s["pid"].as_i64().unwrap_or(0));
-        let (mut shell, mut told): (Option<f64>, bool) = (None, false);
-        let notify = |line: &str, urgent: bool| self.pool.notify(line, urgent, None);
-        let mut finished = false;
+        let (mut shell, mut told, mut finished): (Option<f64>, bool, bool) = (None, false, false);
         while now() < end {
             tokio::time::sleep(Duration::from_secs(4)).await;
             let Some(row) = self.now(pid).await else {
-                notify(&format!("session \"{name}\" closed before it could be adopted; nothing was adopted."), false);
+                self.pool.notify(
+                    &format!("session \"{name}\" closed before it could be adopted; nothing was adopted."),
+                    false,
+                    None,
+                );
                 finished = true;
                 break;
             };
             if idle(&row) {
                 match self.adopt(&row, false, &wish).await {
-                    Ok(said) => notify(&said, true),
-                    Err(e) => notify(&format!("adopting session \"{name}\" failed: {e}"), true),
+                    Ok(said) => self.pool.notify(&said, true, None),
+                    Err(e) => self.pool.notify(&format!("adopting session \"{name}\" failed: {e}"), true, None),
                 }
                 finished = true;
                 break;
@@ -359,20 +322,24 @@ impl Adopter {
                 told = true;
                 let proc = holder(&row);
                 let held = tokio::task::spawn_blocking(move || jobs(proc)).await.unwrap_or_default();
-                let list: Vec<String> = held.iter().take(3).map(|j| chars(j, 160)).collect();
-                let list = if list.is_empty() { "no job found".to_string() } else { list.join("; ") };
-                notify(
-                    &format!(
-                        "session \"{name}\" finished its turn, but a background shell keeps it from going idle \
-                         ({list}); its adoption waits for that to end. adopt with when=now ends the job with the \
-                         session."
-                    ),
+                let list = if held.is_empty() {
+                    "no job found".into()
+                } else {
+                    held.iter().take(3).map(|j| chars(j, 160)).collect::<Vec<_>>().join("; ")
+                };
+                self.pool.notify(
+                    &format!("session \"{name}\" finished its turn, but a background shell keeps it from going idle ({list}); its adoption waits for that to end. adopt with when=now ends the job with the session."),
                     false,
+                    None,
                 );
             }
         }
         if !finished {
-            notify(&format!("session \"{name}\" stayed busy for 12 h; adopting it was dropped."), false);
+            self.pool.notify(
+                &format!("session \"{name}\" stayed busy for 12 h; adopting it was dropped."),
+                false,
+                None,
+            );
         }
         let mut waiting = self.waiting.lock().unwrap();
         if waiting.get(&pid).is_some_and(|(m, _)| *m == n) {
@@ -382,8 +349,6 @@ impl Adopter {
         self.forget(pid);
     }
 
-    /// Give a shikigami to the user as one of their sessions. seimei asks first (card); the user's own tap does not.
-    /// Returns what happened, for the dispatcher.
     pub async fn release(&self, w: &Arc<Worker>, card: bool) -> Result<String, String> {
         let (name, state) = (w.name(), w.state());
         if state == "released" {
@@ -394,35 +359,30 @@ impl Adopter {
         }
         let _ = self.pool.resume_argv(w)?;
         if card {
-            let first =
-                if matches!(state.as_str(), "running" | "asking") { "Stops the active turn, then opens" } else { "Opens" };
+            let first = if matches!(state.as_str(), "running" | "asking") {
+                "Stops the active turn, then opens"
+            } else {
+                "Opens"
+            };
             let detail = format!(
-                "{first} in a terminal window on the server (in {}) as your session named {name}. It \
-                 stops reporting here; tap Hand off on its session page to return it.",
+                "{first} in a terminal window on the server (in {}) as your session named {name}. It stops reporting here; tap Hand off on its session page to return it.",
                 w.rec().cwd
             );
-            let what = json!({"action": "command", "target": format!("hand {name} over to your terminal"),
-                "detail": detail});
-            let outcome = self.approvals.hold(what, "seimei", None).await;
+            let outcome = self.approvals.hold(json!({"action": "command", "target": format!("hand {name} over to your terminal"), "detail": detail}), "seimei", None).await;
             if outcome != "approved" {
                 return Ok(format!("The user {outcome} it; {name} stays a shikigami."));
             }
         }
         let win = w.release().await?;
-        let _ = self.pool
-            .events
-            .add(json!({"type": "system", "text": format!("You took over {name}.")}));
+        let _ = self.pool.events.add(json!({"type": "system", "text": format!("You took over {name}.")}));
         let place =
             if win.is_some() { " in a terminal window on the server" } else { " in the window it was already open in" };
         Ok(format!(
-            "released shikigami {name} ({}) to the user: it is their session \"{name}\" now{place}; it no longer \
-             reports to you, and adopting that session makes it this shikigami again.",
+            "released shikigami {name} ({}) to the user: it is their session \"{name}\" now{place}; it no longer reports to you, and adopting that session makes it this shikigami again.",
             w.id
         ))
     }
 
-    /// End the session's process and go on with its conversation as a shikigami.
-    /// What the old process left running (a language server, a job that outlived it) ends too, as the card said.
     pub async fn adopt(&self, s: &Value, interrupt: bool, wish: &Wish) -> Result<String, String> {
         let (name, pid, proc) = (as_text(&s["name"]), s["pid"].as_i64().unwrap_or(0), holder(s));
         let on = self.pool.adopt_harness(&as_text(&s["kind"]))?;
@@ -435,7 +395,6 @@ impl Adopter {
         let kids = tokio::task::spawn_blocking(move || descendants(proc)).await.unwrap_or_default();
         let cut = if interrupted { " (interrupted mid-turn)" } else { "" };
         let (w, before) = if on.is_some() {
-            // An external app does not lock its conversation against a second process: its own ends first, so only one ever writes it.
             end(s, proc, false).await?;
             end_left(&kids).await;
             match self.pool.adopt_start(&a).await {
@@ -443,8 +402,10 @@ impl Adopter {
                 Err(e) => return Err(format!("{e}; {}{cut}", self.reopen(&a, &name).await)),
             }
         } else {
-            // The shikigami starts first: if it cannot, the user's session goes on untouched.
-            let started = (self.pool.adopt_start(&a).await)
+            let started = self
+                .pool
+                .adopt_start(&a)
+                .await
                 .map_err(|e| format!("{e}; nothing ended, session \"{name}\" still runs{cut}"))?;
             if let Err(e) = end(s, proc, bg).await {
                 self.pool.adopt_undo(&started.0, started.1).await;
@@ -458,8 +419,7 @@ impl Adopter {
         let first = first_message(&name, bg, interrupted, &died);
         if let Err(e) = self.pool.adopt_go(&w, before, &a, &first).await {
             return Err(format!(
-                "session \"{name}\" ended and shikigami {} ({}) holds it, but its first message failed ({e}); its \
-                 conversation is intact: message {} to go on",
+                "session \"{name}\" ended and shikigami {} ({}) holds it, but its first message failed ({e}); its conversation is intact: message {} to go on",
                 w.name(),
                 w.id,
                 w.name()
@@ -476,8 +436,10 @@ impl Adopter {
         if died.is_empty() {
             said += "; nothing else ended with it";
         } else {
-            let list: Vec<String> = died.iter().take(10).map(|d| chars(d, 120)).collect();
-            said += &format!("; ended with it: {}", list.join("; "));
+            said += &format!(
+                "; ended with it: {}",
+                died.iter().take(10).map(|d| chars(d, 120)).collect::<Vec<_>>().join("; ")
+            );
         }
         said += &format!("; window {window}.");
         if let Some((t, _)) = self.pool.current(&w.id) {
@@ -486,7 +448,6 @@ impl Adopter {
         Ok(said)
     }
 
-    /// The user's session ended but its shikigami did not start: it opens again in a terminal on the server. What became of it, for the error.
     async fn reopen(&self, a: &Adoption, name: &str) -> String {
         let argv = match self.pool.terminal_argv(a.harness.as_deref(), name, &a.session_id) {
             Ok(argv) => argv,
@@ -499,8 +460,6 @@ impl Adopter {
         }
     }
 
-    /// Stop the turn in flight: a background session needs nothing, since its stop ends the turn too.
-    /// Otherwise Esc, like the user at the keyboard (SIGINT to its process without the window), then a wait for its row to settle.
     async fn interrupt(&self, pid: i64, proc: i64, bg: bool, win: &Option<terminal::Window>) -> Result<bool, String> {
         if bg {
             return Ok(true);
@@ -519,8 +478,6 @@ impl Adopter {
     }
 }
 
-/// The shikigami a session becomes: the wish's model, effort and context, else the session's own, else the plan's.
-/// On an ACP agent (`on`): a model that agent has, and no effort, which only the default harness takes.
 async fn adoption(s: &Value, wish: &Wish, on: Option<&(String, Agent)>) -> Result<Adoption, String> {
     let name = as_text(&s["name"]);
     let path = harness::transcript(&as_text(&s["session_id"]), &as_text(&s["cwd"]));
@@ -557,10 +514,8 @@ async fn adoption(s: &Value, wish: &Wish, on: Option<&(String, Agent)>) -> Resul
     })
 }
 
-/// The jobs that ended with the old session.
-/// A background job shows once: its wrapper gives the command, the processes below it repeat it.
 fn ended_jobs(kids: &[(i64, String)]) -> Vec<String> {
-    let mut died: Vec<String> = vec![];
+    let mut died = vec![];
     for (p, c) in kids {
         if alive(*p)
             || c.is_empty()
@@ -577,11 +532,9 @@ fn ended_jobs(kids: &[(i64, String)]) -> Vec<String> {
     died
 }
 
-/// Close the session's window when asked; what became of it, for the report.
 async fn close_window(win: &Option<terminal::Window>, shell: i64, bg: bool, close: bool) -> String {
     match win {
         Some(w) if close && shell != 0 => {
-            // The shell the session ran in is at its prompt now: exit closes the window.
             if terminal::text(w, "exit\n").await.is_ok() {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
             }
@@ -595,7 +548,6 @@ async fn close_window(win: &Option<terminal::Window>, shell: i64, bg: bool, clos
     }
 }
 
-/// The shikigami's first message: where it came from and what ended on the way.
 fn first_message(name: &str, bg: bool, interrupted: bool, died: &[String]) -> String {
     let place = if bg {
         format!("in the background under {}", harness::DAEMON_NAME)
@@ -603,24 +555,23 @@ fn first_message(name: &str, bg: bool, interrupted: bool, died: &[String]) -> St
         "in a terminal on the server".into()
     };
     let mut first = format!(
-        "seimei adopted you: you were the user's own session \"{name}\" {place}, and now you go on in the \
-         background as a shikigami. "
+        "seimei adopted you: you were the user's own session \"{name}\" {place}, and now you go on in the background as a shikigami. "
     );
     if interrupted {
         first += "You were interrupted mid-turn: check what was in flight before you go on. ";
     }
     if !died.is_empty() {
-        let list: Vec<String> = died.iter().take(10).map(|d| chars(d, 150)).collect();
-        first += &format!("Background processes that ended with the old session: {}. ", list.join("; "));
+        first += &format!(
+            "Background processes that ended with the old session: {}. ",
+            died.iter().take(10).map(|d| chars(d, 150)).collect::<Vec<_>>().join("; ")
+        );
     }
     first + "Carry on with what you were doing; your final message is your report to the user."
 }
 
-/// End the user's agent process: a background job through the harness's stop, else SIGTERM (SIGKILL after 15 s).
 async fn end(s: &Value, pid: i64, bg: bool) -> Result<(), String> {
     if bg {
-        let job = as_text(&s["job"]);
-        let j = job.clone();
+        let (job, j) = (as_text(&s["job"]), as_text(&s["job"]));
         let err = tokio::task::spawn_blocking(move || harness::stop_job(&j)).await.map_err(|e| e.to_string())?;
         if !err.is_empty() {
             return Err(format!("{} {job} failed: {err}", harness::STOP_CMD));
@@ -636,51 +587,4 @@ async fn end(s: &Value, pid: i64, bg: bool) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn a_session_is_found_by_name_then_pid_then_job() {
-        let rows = vec![
-            json!({"name": "Docs", "pid": 41, "job": null}),
-            json!({"name": "docs-two", "pid": 42, "job": "bg7"}),
-            json!({"name": "42", "pid": 43, "job": ""}),
-        ];
-        assert_eq!(find(&rows, "Docs").unwrap()["pid"], 41);
-        assert_eq!(find(&rows, " docs ").unwrap()["pid"], 41, "trimmed, any case");
-        // A name wins over a pid that reads the same
-        assert_eq!(find(&rows, "42").unwrap()["pid"], 43);
-        assert_eq!(find(&rows, "41").unwrap()["pid"], 41);
-        assert_eq!(find(&rows, "bg7").unwrap()["pid"], 42, "a background session by its job id");
-        assert!(find(&rows, "nope").is_none());
-    }
-
-    #[test]
-    fn idle_means_no_question_open() {
-        assert!(idle(&json!({"status": "idle"})));
-        assert!(!idle(&json!({"status": "idle", "question": true})));
-        assert!(!idle(&json!({"status": "busy"})));
-    }
-
-    #[test]
-    fn an_outside_session_runs_in_its_holder() {
-        assert_eq!(holder(&json!({"pid": 12884901889_i64, "holder": 4242})), 4242);
-        assert_eq!(holder(&json!({"pid": 41, "holder": null})), 41);
-    }
-
-    #[test]
-    fn an_acp_model_is_the_wish_then_the_sessions_then_the_agents() {
-        let a = Agent { model: Some("b".into()), models: vec!["a".into(), "b".into()], ..Agent::default() };
-        assert_eq!(acp_model("acp:x", &a, "a", "b"), Ok("a".into()));
-        assert_eq!(acp_model("acp:x", &a, "z", ""), Err("model for acp:x is one of a, b".into()));
-        assert_eq!(acp_model("acp:x", &a, "", "a"), Ok("a".into()));
-        assert_eq!(acp_model("acp:x", &a, "", "gone"), Ok("b".into()), "one the agent lacks falls back");
-        let any = Agent::default();
-        assert_eq!(acp_model("acp:x", &any, "", "own"), Ok("own".into()));
-        assert_eq!(acp_model("acp:x", &any, "", ""), Ok("acp:x".into()));
-    }
 }

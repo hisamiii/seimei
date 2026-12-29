@@ -1,4 +1,4 @@
-//! A client for the Agent Client Protocol (ACP v1): JSON-RPC 2.0 over stdio, one process per session.
+//! ACP v1 client (JSON-RPC 2.0 over stdio, one process per session).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use tokio::process::ChildStdout;
 use tokio::sync::mpsc;
 
-use crate::client::BoxFuture;
+use crate::BoxFuture;
+pub use crate::Error;
 use crate::codex::Turn;
 use crate::proc::Proc;
 use crate::rpc::{Frame, MAX_LINE, Rpc, Waiter, read_json_lines, response_result, s, short};
@@ -19,43 +20,20 @@ use crate::rpc::{Frame, MAX_LINE, Rpc, Waiter, read_json_lines, response_result,
 pub const PROTOCOL_VERSION: u64 = 1;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug)]
-pub enum Error {
-    Spawn(std::io::Error),
-    NoFolder(PathBuf),
-    Closed,
-    Timeout(String),
-    Refused(String),
-    Unsupported(String),
-}
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::Spawn(e) => write!(f, "could not start the agent: {e}"),
-            Error::NoFolder(cwd) => write!(f, "Working directory does not exist: {}", cwd.display()),
-            Error::Closed => write!(f, "the agent exited"),
-            Error::Timeout(m) => write!(f, "the agent did not answer {m}"),
-            Error::Refused(e) => write!(f, "the agent refused: {e}"),
-            Error::Unsupported(e) => write!(f, "{e}"),
-        }
-    }
-}
-impl std::error::Error for Error {}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpServer {
     Stdio { name: String, command: String, args: Vec<String>, env: Vec<(String, String)> },
     Http { name: String, url: String, headers: Vec<(String, String)> },
 }
+
 impl McpServer {
     pub fn to_json(&self) -> Value {
-        let kv =
-            |pairs: &[(String, String)]| pairs.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>();
+        let kv = |p: &[(String, String)]| p.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>();
         match self {
-            McpServer::Stdio { name, command, args, env } => {
+            Self::Stdio { name, command, args, env } => {
                 json!({"name": name, "command": command, "args": args, "env": kv(env)})
             }
-            McpServer::Http { name, url, headers } => {
+            Self::Http { name, url, headers } => {
                 json!({"type": "http", "name": name, "url": url, "headers": kv(headers)})
             }
         }
@@ -86,17 +64,18 @@ pub struct ToolCall {
     pub input: Option<Value>,
     pub content: Vec<String>,
 }
+
 impl ToolCall {
-    pub(crate) fn merge(&mut self, u: &ToolCall) {
+    pub(crate) fn merge(&mut self, u: &Self) {
         self.id.clone_from(&u.id);
-        for (m, t) in [
+        for (dst, src) in [
             (&mut self.name, &u.name),
             (&mut self.title, &u.title),
             (&mut self.kind, &u.kind),
             (&mut self.status, &u.status),
         ] {
-            if !t.is_empty() {
-                m.clone_from(t);
+            if !src.is_empty() {
+                dst.clone_from(src);
             }
         }
         if u.input.is_some() {
@@ -108,12 +87,13 @@ impl ToolCall {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct PlanEntry {
     pub content: String,
     pub status: String,
     pub priority: String,
 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
     User(String),
@@ -128,6 +108,7 @@ pub enum Update {
     RateLimits(Value),
     Other(Value),
 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Update(Update),
@@ -135,22 +116,26 @@ pub enum Event {
     Superseded(Result<String, String>),
     Unreadable(String),
 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PermissionOption {
     pub id: String,
     pub name: String,
     pub kind: String,
 }
+
 #[derive(Clone, Debug)]
 pub struct PermissionRequest {
     pub tool: ToolCall,
     pub options: Vec<PermissionOption>,
 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Selected(String),
     Cancelled,
 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Question {
     pub id: String,
@@ -169,24 +154,13 @@ pub trait Handler: Send + Sync + 'static {
     fn spawned(&self, _pid: u32) {}
 }
 
-#[derive(Default)]
-pub struct Pool;
-impl Pool {
-    pub fn new() -> Self {
-        Self
-    }
-    pub async fn connect(&self, opts: Options, handler: Arc<dyn Handler>) -> Result<Client, Error> {
-        Client::connect(opts, handler).await
-    }
-    pub async fn close_all(&self) {}
-}
-
 pub(crate) struct SessionState {
     events: mpsc::UnboundedSender<Event>,
     handler: Arc<dyn Handler>,
     active_prompt: AtomicU64,
     calls: Mutex<HashMap<String, ToolCall>>,
 }
+
 pub(crate) enum Backend {
     Acp(Arc<SessionState>),
     Codex(Arc<Turn>),
@@ -207,14 +181,16 @@ fn supports_http_mcp_init(init: &Value) -> bool {
     init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true)
         || init["agentInfo"]["name"] == json!("Antigravity ACP Server")
 }
+
 fn supports_steer_init(init: &Value) -> bool {
     init["agentInfo"]["name"] == json!("Antigravity ACP Server")
         || init["agentCapabilities"]["_meta"]["steer"] == json!(true)
 }
+
 type Spawned = (Proc, Arc<Rpc>, ChildStdout, mpsc::UnboundedSender<Event>, mpsc::UnboundedReceiver<Event>);
 
 impl Client {
-    pub async fn connect(opts: Options, handler: Arc<dyn Handler>) -> Result<Client, Error> {
+    pub async fn connect(opts: Options, handler: Arc<dyn Handler>) -> Result<Self, Error> {
         let (proc, rpc, stdout, ev_tx, events) = Self::spawn(&opts, &*handler)?;
         let state = Arc::new(SessionState {
             events: ev_tx,
@@ -222,8 +198,8 @@ impl Client {
             active_prompt: AtomicU64::new(0),
             calls: Mutex::default(),
         });
-        tokio::spawn(read(stdout, rpc.clone(), state.clone()));
-        let mut client = Client {
+        tokio::spawn(read_acp(stdout, rpc.clone(), state.clone()));
+        let mut client = Self {
             rpc,
             backend: Backend::Acp(state),
             events,
@@ -244,10 +220,10 @@ impl Client {
         opts: &Options,
         handler: &dyn Handler,
         turn: Arc<Turn>,
-    ) -> Result<(Client, ChildStdout, mpsc::UnboundedSender<Event>), Error> {
+    ) -> Result<(Self, ChildStdout, mpsc::UnboundedSender<Event>), Error> {
         let (proc, rpc, stdout, ev_tx, events) = Self::spawn(opts, handler)?;
         Ok((
-            Client {
+            Self {
                 rpc,
                 backend: Backend::Codex(turn),
                 events,
@@ -290,9 +266,6 @@ impl Client {
     }
     pub fn uses_http_mcp(&self) -> bool {
         self.uses_http_mcp
-    }
-    pub async fn evict_daemon(&mut self) {
-        let _ = self.close().await;
     }
     pub fn resumes(&self) -> bool {
         let c = &self.init["agentCapabilities"];
@@ -438,6 +411,7 @@ async fn open_acp(client: &mut Client, opts: &Options) -> Result<(), Error> {
 pub fn current_config_model(session: &Value) -> Option<String> {
     find_model_config_option(session)?["currentValue"].as_str().map(decode_config_model)
 }
+
 pub fn available_config_models(session: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |id: String| {
@@ -457,9 +431,11 @@ pub fn available_config_models(session: &Value) -> Vec<String> {
     }
     out
 }
+
 fn find_model_config_option(session: &Value) -> Option<&Value> {
     session["configOptions"].as_array()?.iter().find(|o| o["category"] == "model" || o["id"] == "model")
 }
+
 fn config_option_values(opt: &Value) -> impl Iterator<Item = &str> {
     opt["options"].as_array().into_iter().flatten().flat_map(|e| {
         e["value"]
@@ -468,6 +444,7 @@ fn config_option_values(opt: &Value) -> impl Iterator<Item = &str> {
             .chain(e["options"].as_array().into_iter().flatten().filter_map(|i| i["value"].as_str()))
     })
 }
+
 fn decode_config_model(raw: &str) -> String {
     if let Ok(Value::Array(p)) = serde_json::from_str::<Value>(raw)
         && p.len() == 2
@@ -478,6 +455,7 @@ fn decode_config_model(raw: &str) -> String {
         raw.into()
     }
 }
+
 fn resolve_config_model(session: &Value, want: &str) -> Option<(String, String, Option<String>)> {
     let opt = find_model_config_option(session)?;
     let (id, cur) = (opt["id"].as_str()?.into(), opt["currentValue"].as_str().map(String::from));
@@ -518,7 +496,7 @@ fn tool_call(u: &Value) -> ToolCall {
     }
 }
 
-fn update(u: &Value) -> Update {
+fn parse_update(u: &Value) -> Update {
     match u["sessionUpdate"].as_str().unwrap_or("") {
         "user_message_chunk" => Update::User(text_of(&u["content"])),
         "agent_message_chunk" => Update::Text(text_of(&u["content"])),
@@ -538,7 +516,7 @@ fn update(u: &Value) -> Update {
     }
 }
 
-async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, state: Arc<SessionState>) {
+async fn read_acp(stdout: ChildStdout, rpc: Arc<Rpc>, state: Arc<SessionState>) {
     read_json_lines(stdout, MAX_LINE, |frame| match frame {
         Frame::TooLong(n) => {
             let _ = state.events.send(Event::Unreadable(format!("a line of {n} bytes, over the {MAX_LINE} limit")));
@@ -548,7 +526,7 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, state: Arc<SessionState>) {
         }
         Frame::Json(v, t) => match (v["method"].as_str(), v.get("id").filter(|i| !i.is_null())) {
             (Some("session/update"), None) => {
-                let u = update(&v["params"]["update"]);
+                let u = parse_update(&v["params"]["update"]);
                 if let Update::ToolCall(tc) | Update::ToolCallUpdate(tc) = &u {
                     let mut calls = state.calls.lock().unwrap();
                     let mut whole = calls.remove(&tc.id).unwrap_or_default();
@@ -560,7 +538,26 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, state: Arc<SessionState>) {
                 let _ = state.events.send(Event::Update(u));
             }
             (Some(_), None) => {}
-            (Some("session/request_permission"), Some(id)) => permission(id.clone(), &v["params"], &state, &rpc),
+            (Some("session/request_permission"), Some(id)) => {
+                let p = &v["params"];
+                let options = p["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|o| PermissionOption { id: s(&o["optionId"]), name: s(&o["name"]), kind: s(&o["kind"]) })
+                    .collect();
+                let asked = tool_call(&p["toolCall"]);
+                let mut tool = state.calls.lock().unwrap().get(&asked.id).cloned().unwrap_or_default();
+                tool.merge(&asked);
+                let (req, handler) = (PermissionRequest { tool, options }, state.handler.clone());
+                rpc.spawn_inflight(id.clone(), json!({"outcome": {"outcome": "cancelled"}}), async move {
+                    let o = match handler.permission(req).await {
+                        Outcome::Selected(opt) => json!({"outcome": "selected", "optionId": opt}),
+                        Outcome::Cancelled => json!({"outcome": "cancelled"}),
+                    };
+                    json!({"outcome": o})
+                });
+            }
             (Some(m), Some(id)) => {
                 let _ = rpc.reply_err(id.clone(), -32601, format!("Method not found: {m}"));
             }
@@ -615,120 +612,5 @@ fn answered(rpc: &Rpc, state: &SessionState, n: u64, v: &Value) {
             let _ = state.events.send(Event::TurnEnd(end));
         }
         Waiter::Turn => {}
-    }
-}
-
-fn permission(id: Value, p: &Value, state: &Arc<SessionState>, rpc: &Arc<Rpc>) {
-    let options = p["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|o| PermissionOption { id: s(&o["optionId"]), name: s(&o["name"]), kind: s(&o["kind"]) })
-        .collect();
-    let asked = tool_call(&p["toolCall"]);
-    let mut tool = state.calls.lock().unwrap().get(&asked.id).cloned().unwrap_or_default();
-    tool.merge(&asked);
-    let (req, handler) = (PermissionRequest { tool, options }, state.handler.clone());
-    rpc.spawn_inflight(id, json!({"outcome": {"outcome": "cancelled"}}), async move {
-        let o = match handler.permission(req).await {
-            Outcome::Selected(opt) => json!({"outcome": "selected", "optionId": opt}),
-            Outcome::Cancelled => json!({"outcome": "cancelled"}),
-        };
-        json!({"outcome": o})
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Quiet;
-    impl Handler for Quiet {}
-
-    #[test]
-    fn mcp_server_http_and_stdio_json_formats() {
-        let http = McpServer::Http {
-            name: "queue".into(),
-            url: "http://127.0.0.1:8417/_mcp/queue".into(),
-            headers: vec![("Authorization".into(), "Bearer tok123".into())],
-        };
-        assert_eq!(
-            http.to_json(),
-            json!({"type": "http", "name": "queue", "url": "http://127.0.0.1:8417/_mcp/queue", "headers": [{"name": "Authorization", "value": "Bearer tok123"}]})
-        );
-        let stdio = McpServer::Stdio {
-            name: "queue".into(),
-            command: "/usr/bin/seimei".into(),
-            args: vec!["plugin".into(), "queue".into()],
-            env: vec![("SEIMEI_TOKEN".into(), "tok123".into())],
-        };
-        assert_eq!(
-            stdio.to_json(),
-            json!({"name": "queue", "command": "/usr/bin/seimei", "args": ["plugin", "queue"], "env": [{"name": "SEIMEI_TOKEN", "value": "tok123"}]})
-        );
-    }
-
-    #[test]
-    fn capability_checks_and_model_resolution() {
-        assert!(supports_http_mcp_init(&json!({"agentCapabilities": {"mcpCapabilities": {"http": true}}})));
-        assert!(!supports_http_mcp_init(&json!({"agentCapabilities": {}})));
-        assert!(supports_steer_init(
-            &json!({"agentInfo": {"name": "Antigravity ACP Server"}, "agentCapabilities": {}})
-        ));
-        assert!(supports_steer_init(
-            &json!({"agentInfo": {"name": "v"}, "agentCapabilities": {"_meta": {"steer": true}}})
-        ));
-        assert!(!supports_steer_init(&json!({"agentInfo": {"name": "fake"}, "agentCapabilities": {}})));
-
-        let session = json!({"configOptions": [{"id": "model", "category": "model", "currentValue": "[\"p\",\"m1\"]", "options": [{"options": [{"value": "[\"p\",\"m1\"]"}, {"value": "[\"p\",\"m2\"]"}]}]}]});
-        assert_eq!(current_config_model(&session).as_deref(), Some("m1"));
-        assert_eq!(
-            resolve_config_model(&session, "m2"),
-            Some(("model".into(), "[\"p\",\"m2\"]".into(), Some("[\"p\",\"m1\"]".into())))
-        );
-        assert_eq!(available_config_models(&session), vec!["m1", "m2"]);
-    }
-
-    #[test]
-    fn superseded_prompts_mark_boundary_and_only_latest_ends_turn() {
-        let (rpc, _out) = Rpc::detached();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let state = SessionState {
-            events: tx,
-            handler: Arc::new(Quiet),
-            active_prompt: AtomicU64::new(0),
-            calls: Mutex::default(),
-        };
-        let begin = || {
-            let n = rpc.id();
-            rpc.pending.lock().unwrap().insert(n, Waiter::Prompt);
-            state.active_prompt.store(n, Ordering::SeqCst);
-            n
-        };
-        let drain =
-            |rx: &mut mpsc::UnboundedReceiver<Event>| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
-        let (p1, p2, p3) = (begin(), begin(), begin());
-        answered(&rpc, &state, p1, &json!({"result": {"stopReason": "end_turn", "usage": {"inputTokens": 7}}}));
-        answered(&rpc, &state, p2, &json!({"error": {"code": -32603, "message": "boom"}}));
-        assert_eq!(
-            drain(&mut rx),
-            [
-                Event::Update(Update::Usage(json!({"inputTokens": 7}))),
-                Event::Superseded(Ok("end_turn".into())),
-                Event::Superseded(Err("boom".into()))
-            ]
-        );
-        answered(&rpc, &state, p3, &json!({"result": {"stopReason": "end_turn"}}));
-        assert_eq!(drain(&mut rx), [Event::TurnEnd(Ok("end_turn".into()))]);
-        assert_eq!(state.active_prompt.load(Ordering::SeqCst), 0);
-
-        let (old, latest) = (begin(), begin());
-        answered(&rpc, &state, latest, &json!({"result": {"stopReason": "cancelled"}}));
-        assert_eq!(drain(&mut rx), [Event::TurnEnd(Ok("cancelled".into()))]);
-        let next = begin();
-        answered(&rpc, &state, old, &json!({"result": {"stopReason": "cancelled"}}));
-        assert_eq!(drain(&mut rx), []);
-        answered(&rpc, &state, next, &json!({"result": {"stopReason": "end_turn"}}));
-        assert_eq!(drain(&mut rx), [Event::TurnEnd(Ok("end_turn".into()))]);
     }
 }

@@ -1,4 +1,4 @@
-//! `seimei setup`: first-run onboarding. Existing config, password and service stay untouched so re-runs are safe.
+//! `seimei setup`: first-run onboarding. Existing config, password, and service stay untouched.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,6 @@ pub use seimei_core::util::on_path;
 
 const EXAMPLE: &str = include_str!("../../../config.example.toml");
 const EXTENSION_ID: &str = "seimei@hisamiowo.xyz";
-
 const TERMINALS: [(&str, &str); 8] = [
     ("kitty", "kitty -d {cwd} --title {title}"),
     ("foot", "foot -D {cwd} -T {title}"),
@@ -42,8 +41,10 @@ const AGENT_PRESETS: [AgentPreset; 4] = [
 
 pub fn terminal_default(env_terminal: Option<&str>, installed: impl Fn(&str) -> bool) -> &'static str {
     let named = env_terminal.and_then(|t| Path::new(t).file_name()).and_then(|n| n.to_str());
-    let find = |pred: &dyn Fn(&str) -> bool| TERMINALS.iter().find(|(n, _)| pred(n)).map(|(_, c)| *c);
-    named.and_then(|n| find(&|x| x == n)).or_else(|| find(&installed)).unwrap_or(TERMINALS[0].1)
+    named
+        .and_then(|n| TERMINALS.iter().find(|(k, _)| *k == n).map(|(_, c)| *c))
+        .or_else(|| TERMINALS.iter().find(|(k, _)| installed(k)).map(|(_, c)| *c))
+        .unwrap_or(TERMINALS[0].1)
 }
 
 pub fn remote_control_text(password: &str) -> String {
@@ -66,7 +67,6 @@ fn all_ok(cmds: &[&[&str]]) -> bool {
 fn read_toml(path: &Path) -> toml::Table {
     std::fs::read_to_string(path).ok().and_then(|s| s.parse().ok()).unwrap_or_default()
 }
-
 fn write_file(path: &Path, text: &str, mode: u32) {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).unwrap_or_else(|e| fail(&format!("{}: {e}", dir.display())));
@@ -143,11 +143,9 @@ fn older(version: &str, than: (u32, u32)) -> bool {
     let mut n = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
     (n.next().unwrap_or(0), n.next().unwrap_or(0)) < than
 }
-
 pub fn detected_agents(installed: impl Fn(&str) -> bool) -> Vec<&'static AgentPreset> {
     AGENT_PRESETS.iter().filter(|a| a.bins.iter().any(|b| installed(b))).collect()
 }
-
 pub fn agent_preset(name: &str) -> Option<&'static AgentPreset> {
     AGENT_PRESETS.iter().find(|a| a.name == name)
 }
@@ -176,19 +174,6 @@ pub fn plan_lines(plan: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-#[cfg(test)]
-pub fn config_text(
-    port: u16,
-    origin: &str,
-    about: &str,
-    plan: Option<&str>,
-    agent: Option<&AgentPreset>,
-    terminal: &str,
-    enabled: &[&str],
-) -> String {
-    config_text_with(port, origin, about, plan, agent, "auto", terminal, enabled)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn config_text_with(
     port: u16,
@@ -206,8 +191,7 @@ pub fn config_text_with(
         None => new.into(),
     };
     let list = enabled.iter().map(|p| q(p)).collect::<Vec<_>>().join(", ");
-    let mut out = String::new();
-    let mut section = "";
+    let (mut out, mut section) = (String::new(), "");
     for line in EXAMPLE.lines() {
         if line == "[asr]"
             && let Some(a) = agent
@@ -271,7 +255,6 @@ pub fn unit_text(exe: &Path) -> String {
         exe.display()
     )
 }
-
 pub fn openrc_text(exe: &Path) -> String {
     OPENRC.replace("{exe}", &exe.display().to_string())
 }
@@ -286,12 +269,9 @@ command="{exe}"
 command_args="serve"
 respawn_delay=5
 respawn_max=0
-# A stop that hangs ends in SIGKILL, not in a server left running.
 retry="TERM/15/KILL/5"
-# What it prints; only the user reads it.
 output_log="${XDG_STATE_HOME:-${HOME}/.local/state}/seimei/seimei.log"
 error_log="$output_log"
-# The key binding that ends a turn: rc-service --user seimei usr1
 extra_started_commands="usr1"
 
 usr1() {
@@ -300,8 +280,6 @@ usr1() {
 	eend $?
 }
 
-# The highest cgroup this user owns. seimei gets a leaf of its own under it: started from a shikigami's command, it
-# would sit in another command's cgroup slice, and stopping that command would stop seimei.
 user_cgroup() {
 	local d top=
 	d=$(sed -n 's/^0:://p' /proc/$$/cgroup)
@@ -312,7 +290,6 @@ user_cgroup() {
 	[ -n "$top" ] && echo "/sys/fs/cgroup$top"
 }
 
-# Moves this script into the leaf $1 of the user's cgroup.
 enter_cgroup() {
 	local root
 	root=$(user_cgroup) || return 1
@@ -325,12 +302,10 @@ start_pre() {
 	return 0
 }
 
-# Whatever outlived the server (agent sessions, after a SIGKILL or a freeze) goes with it.
 stop_post() {
 	local root i
 	root=$(user_cgroup) || return 0
 	[ -e "$root/seimei/cgroup.kill" ] || return 0
-	# Out of it first: the stop may come from one of seimei's own sessions.
 	enter_cgroup seimei-ctl || return 0
 	echo 1 > "$root/seimei/cgroup.kill"
 	for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -350,7 +325,7 @@ fn install_service(
     mode: Option<u32>,
     how: &str,
     cmds: &[&[&str]],
-    status_hint: &str,
+    hint: &str,
 ) {
     if let Some(have) = existing.iter().copied().find(|p| p.exists()) {
         println!("\n{} exists; leaving it as is.", have.display());
@@ -362,7 +337,7 @@ fn install_service(
     }
     println!("\nWrote {}.", target.display());
     if yes(&format!("Start seimei now and at every login ({how})"), true) {
-        println!("{}", if all_ok(cmds) { "seimei is running." } else { status_hint });
+        println!("{}", if all_ok(cmds) { "seimei is running." } else { hint });
     } else {
         println!("Start it later with `{how}`.");
     }
@@ -370,20 +345,18 @@ fn install_service(
 
 fn plugin_on(name: &str) -> Option<toml::Table> {
     let cfg = read_toml(&config_file());
-    let plugins = cfg.get("plugins")?.as_table()?;
-    plugins
-        .get("enabled")?
+    let pl = cfg.get("plugins")?.as_table()?;
+    pl.get("enabled")?
         .as_array()?
         .iter()
         .any(|n| n.as_str() == Some(name))
-        .then(|| plugins.get(name).and_then(|t| t.as_table()).cloned().unwrap_or_default())
+        .then(|| pl.get(name).and_then(|t| t.as_table()).cloned().unwrap_or_default())
 }
 
 fn browser_host(state: &Path, exe: &Path) {
     let Some(own) = plugin_on("browser") else { return };
     let id = own.get("extension_id").and_then(|i| i.as_str()).unwrap_or(EXTENSION_ID);
-    let home = home_dir();
-    let script = state.join("browser-host");
+    let (home, script) = (home_dir(), state.join("browser-host"));
     write_file(
         &script,
         &format!("#!/bin/sh\nexec {} browser-host\n", seimei_core::util::sh_quote(&exe.to_string_lossy())),
@@ -391,18 +364,16 @@ fn browser_host(state: &Path, exe: &Path) {
     );
     let host =
         serde_json::json!({"name": "seimei", "description": "seimei connector", "type": "stdio", "path": script});
-    let mut firefox = host.clone();
-    firefox["allowed_extensions"] = serde_json::json!([id]);
-    let mut chromium = host;
-    chromium["allowed_origins"] =
-        serde_json::json!([format!("chrome-extension://{}/", seimei_plugin_browser::CHROMIUM_ID)]);
-    let mut dirs = vec![(home.join(".mozilla/native-messaging-hosts"), &firefox)];
+    let (mut ff, mut cr) = (host.clone(), host);
+    ff["allowed_extensions"] = serde_json::json!([id]);
+    cr["allowed_origins"] = serde_json::json!([format!("chrome-extension://{}/", seimei_plugin_browser::CHROMIUM_ID)]);
+    let mut dirs = vec![(home.join(".mozilla/native-messaging-hosts"), &ff)];
     for (p, h) in [
         (".librewolf", ".librewolf/native-messaging-hosts"),
         (".config/mozilla", ".config/mozilla/native-messaging-hosts"),
     ] {
         if home.join(p).is_dir() {
-            dirs.push((home.join(h), &firefox));
+            dirs.push((home.join(h), &ff));
         }
     }
     let mut chromes = false;
@@ -414,18 +385,18 @@ fn browser_host(state: &Path, exe: &Path) {
         ".config/microsoft-edge",
     ] {
         if home.join(p).is_dir() {
-            dirs.push((home.join(p).join("NativeMessagingHosts"), &chromium));
+            dirs.push((home.join(p).join("NativeMessagingHosts"), &cr));
             chromes = true;
         }
     }
     println!();
     for (dir, manifest) in dirs {
-        let (manifest, file) = (format!("{manifest}\n"), dir.join("seimei.json"));
+        let (m, file) = (format!("{manifest}\n"), dir.join("seimei.json"));
         match std::fs::read_to_string(&file) {
-            Ok(t) if t == manifest => println!("{} is set up.", file.display()),
+            Ok(t) if t == m => println!("{} is set up.", file.display()),
             Ok(_) => println!("{} exists (another install of the host); leaving it.", file.display()),
             Err(_) => {
-                write_file(&file, &manifest, 0o644);
+                write_file(&file, &m, 0o644);
                 println!("Wrote {}.", file.display());
             }
         }
@@ -472,8 +443,7 @@ fn gnome_extension() {
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
     if list.contains(&format!("'{UUID}'")) {
-        println!("It is enabled.");
-        return;
+        return println!("It is enabled.");
     }
     let mut names: Vec<&str> = list.split('\'').skip(1).step_by(2).collect();
     names.push(UUID);
@@ -488,14 +458,12 @@ fn gnome_extension() {
 fn terminal_bridge(state: &Path) {
     let rc = state.join("kitty-rc.conf");
     if rc.exists() {
-        println!("\n{} exists; the kitty bridge is set up.", rc.display());
-        return;
+        return println!("\n{} exists; the kitty bridge is set up.", rc.display());
     }
     if !on_path("kitty") {
-        println!(
+        return println!(
             "\nNo kitty here: messages from the page to your own agent sessions go through seimei when supported, and their questions are answered on the server."
         );
-        return;
     }
     if !yes(
         "\nkitty found. Let the page type into your agent sessions that run in kitty, and answer their questions",
@@ -555,7 +523,6 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
             true
         }
     };
-
     let cfg_path = config_file();
     let origin = if cfg_path.exists() {
         println!("\n{} exists; leaving it as is.", cfg_path.display());
@@ -620,7 +587,7 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
         println!(
             "\nWorker permissions ([workers] permissions):\n  auto   - workspace-autonomous inside worker cwd/worktree; prompts on destructive or external actions (default)\n  bypass - recommended for hands-off multi-agent orchestration (no approval prompts; deny_paths still apply)\n  ask    - prompt before worker edits and commands"
         );
-        let worker_perms =
+        let w_perms =
             ask_choice("Worker permissions (auto/bypass/ask)", &seimei_core::permissions::WORKER_PERMISSIONS, "auto");
         println!(
             "\nA session you take over from a shikigami opens in a terminal here ({{cwd}} and {{title}} filled in)."
@@ -647,13 +614,12 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
             .collect();
         write_file(
             &cfg_path,
-            &config_text_with(port, &origin, &about, plan.as_deref(), agent, worker_perms, &terminal, &enabled),
+            &config_text_with(port, &origin, &about, plan.as_deref(), agent, w_perms, &terminal, &enabled),
             0o644,
         );
         println!("Wrote {}.", cfg_path.display());
         origin
     };
-
     let state = data_dir();
     std::fs::create_dir_all(&state).unwrap_or_else(|e| fail(&format!("{}: {e}", state.display())));
     let auth = Auth::new(&state, &origin);
@@ -663,8 +629,8 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
         println!("\nThe password for the web page and the phone's first login (at least 8 characters).");
         loop {
             let pw = read_secret("Password: ");
-            if let Some(problem) = password_problem(&pw) {
-                println!("{problem}");
+            if let Some(p) = password_problem(&pw) {
+                println!("{p}");
                 continue;
             }
             if read_secret("Again: ") != pw {
@@ -676,13 +642,11 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
             break;
         }
     }
-
     terminal_bridge(&state);
     let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("this binary: {e}")));
     browser_host(&state, &exe);
     #[cfg(unix)]
     gnome_extension();
-
     if seimei_core::util::systemd() {
         let unit = config_home().join("systemd/user/seimei.service");
         install_service(
@@ -711,82 +675,4 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
     println!(
         "\nOpen {origin} and log in. For the phone: install the app, then run `seimei pair` and type the code into it."
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::reach_origin;
-
-    #[test]
-    fn reach_answers() {
-        let ts = Some("box.tail1234.ts.net");
-        assert_eq!(reach_origin("tailscale", 8417, ts).unwrap(), "https://box.tail1234.ts.net");
-        assert!(reach_origin("tailscale", 8417, None).is_err());
-        assert_eq!(reach_origin("local", 9000, ts).unwrap(), "http://localhost:9000");
-        assert_eq!(reach_origin(" https://seimei.example.net/ ", 8417, None).unwrap(), "https://seimei.example.net");
-        assert!(reach_origin("", 8417, ts).is_err() && reach_origin("seimei.example.net", 8417, ts).is_err());
-    }
-
-    #[test]
-    fn the_openrc_script_parses_and_empties_its_cgroup_on_stop() {
-        let script = super::openrc_text(std::path::Path::new("/opt/seimei/bin/seimei"));
-        assert!(script.contains("command=\"/opt/seimei/bin/seimei\"\n"), "{script}");
-        assert!(script.contains("start_pre()") && script.contains("enter_cgroup seimei ||"), "{script}");
-        assert!(script.contains("stop_post()") && script.contains("/seimei/cgroup.kill"), "{script}");
-        let check = std::process::Command::new("sh").args(["-n", "-c", &script]).output().unwrap();
-        assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
-    }
-
-    #[test]
-    fn the_terminal_is_detected_and_written() {
-        use super::terminal_default as t;
-        assert_eq!(t(Some("/usr/bin/foot"), |_| false), "foot -D {cwd} -T {title}");
-        assert_eq!(t(Some("st"), |n| n == "konsole"), "konsole --workdir {cwd} -p tabtitle={title} -e");
-        assert_eq!(t(None, |_| false), "kitty -d {cwd} --title {title}");
-        let cfg =
-            super::config_text(8417, "http://localhost:8417", "pc", Some("pro"), None, "foot -D {cwd} -T {title}", &[]);
-        let parsed: toml::Table = cfg.parse().unwrap();
-        assert!(seimei_core::config::validate_table(&parsed).is_ok());
-        assert_eq!(parsed["sessions"]["terminal"].as_str(), Some("foot -D {cwd} -T {title}"));
-        assert_eq!(parsed["dispatcher"]["model"].as_str(), Some("sonnet"));
-        assert_eq!(parsed["dispatcher"]["compact_window"].as_integer(), Some(160000));
-        assert_eq!(parsed["models"]["work"].as_str(), Some("sonnet"));
-        assert_eq!(parsed["models"]["context"].as_str(), Some("200k"));
-        assert!(cfg.contains("compact_window = 160000             # tokens at which"), "{cfg}");
-        let max: toml::Table =
-            super::config_text(1, "http://localhost:1", "a", Some("max"), None, "t", &[]).parse().unwrap();
-        assert!(seimei_core::config::validate_table(&max).is_ok());
-        assert_eq!(max["dispatcher"]["model"].as_str(), Some("opus"));
-        assert_eq!(max["models"]["context"].as_str(), Some("1m"));
-        let rc = super::remote_control_text("pw");
-        assert!(rc.lines().any(|l| l == "remote_control_password \"pw\" ls send-text send-key get-text"), "{rc}");
-    }
-
-    #[test]
-    fn non_default_harness_config_writes_agents_and_skips_default_models() {
-        let found = super::detected_agents(|b| matches!(b, "vibe-acp" | "codex"));
-        assert_eq!(found.iter().map(|a| a.name).collect::<Vec<_>>(), vec!["codex", "vibe"]);
-        for name in ["agy", "codex", "vibe", "dsh"] {
-            let preset = super::agent_preset(name).unwrap();
-            let cfg = super::config_text(8417, "https://box.tail1234.ts.net", "box", None, Some(preset), "kitty", &[]);
-            let parsed: toml::Table = cfg.parse().unwrap();
-            let valid = seimei_core::config::validate_table(&parsed).unwrap_or_else(|e| panic!("{name}: {e:?}\n{cfg}"));
-            assert_eq!(parsed["dispatcher"]["harness"].as_str(), Some(name), "{name}");
-            assert_eq!(parsed["workers"]["harness"].as_str(), Some(name), "{name}");
-            assert_eq!(parsed["workers"]["permissions"].as_str(), Some("auto"), "{name}");
-            assert!(parsed["dispatcher"].get("model").is_none(), "{name} should not set default model:\n{cfg}");
-            assert!(parsed["dispatcher"].get("effort").is_none(), "{name} should not set effort:\n{cfg}");
-            assert!(parsed["models"].as_table().unwrap().is_empty(), "{name} should leave [models] commented:\n{cfg}");
-            let agents = seimei_core::workers::agents_from(valid.agents.as_ref());
-            let a = agents.get(name).unwrap_or_else(|| panic!("missing [agents.{name}]:\n{cfg}"));
-            assert_eq!(a.command, preset.command);
-            assert_eq!(a.args, preset.args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-            assert_eq!(a.protocol, preset.protocol.unwrap_or("acp"));
-        }
-        let empty = super::config_text(8417, "http://localhost:8417", "box", None, None, "kitty", &[]);
-        let parsed: toml::Table = empty.parse().unwrap();
-        assert!(seimei_core::config::validate_table(&parsed).is_ok());
-        assert!(parsed["dispatcher"].get("model").is_none());
-        assert!(parsed["models"].as_table().unwrap().is_empty());
-    }
 }

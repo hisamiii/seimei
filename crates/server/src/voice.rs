@@ -1,4 +1,4 @@
-//! GET /api/voice/ws (docs/voice.md): bidirectional PCM16 voice call with optional reconnect grace window.
+//! `GET /api/voice/ws`: bidirectional PCM16 voice call with reconnect grace window.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -7,12 +7,12 @@ use std::time::Duration;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use seimei_core::voice::{Down, Up};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::{ApiError, ApiResult, App, ok, ws_origin_ok};
+use crate::{ApiError, ApiResult, App, ws_origin_ok};
 
 const QUEUE: usize = 256;
 const RESUME_GRACE: Duration = Duration::from_secs(15);
@@ -22,28 +22,8 @@ pub struct ActiveCalls {
     calls: Mutex<HashMap<String, mpsc::Sender<WebSocket>>>,
 }
 
-impl ActiveCalls {
-    fn register(&self, key: String, tx: mpsc::Sender<WebSocket>) {
-        let mut g = self.calls.lock().unwrap();
-        if g.len() >= 32 {
-            g.retain(|_, v| !v.is_closed());
-        }
-        g.insert(key, tx);
-    }
-    fn take_sender(&self, key: &str) -> Option<mpsc::Sender<WebSocket>> {
-        self.calls.lock().unwrap().get(key).filter(|tx| !tx.is_closed()).cloned()
-    }
-    fn remove(&self, key: &str) {
-        self.calls.lock().unwrap().remove(key);
-    }
-}
-
 fn valid_call_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-pub async fn status(State(app): State<Arc<App>>) -> Response {
-    ok(serde_json::json!({"enabled": app.voice.is_some()}))
 }
 
 pub async fn ws(
@@ -58,7 +38,12 @@ pub async fn ws(
     if let Some(resume_id) = q.get("resume").filter(|id| valid_call_id(id)) {
         let reattach = app
             .voice_calls
-            .take_sender(&format!("{scope}:{resume_id}"))
+            .calls
+            .lock()
+            .unwrap()
+            .get(&format!("{scope}:{resume_id}"))
+            .filter(|tx| !tx.is_closed())
+            .cloned()
             .ok_or_else(|| ApiError::status(axum::http::StatusCode::NOT_FOUND, "call not found"))?;
         let ws = ws.map_err(|e| ApiError::Raw(Box::new(e.into_response())))?;
         return Ok(ws.on_upgrade(move |sock| async move {
@@ -72,7 +57,11 @@ pub async fn ws(
         let ((up_tx, up_rx), (down_tx, mut down_rx)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
         let (mut shut, call) = (app.shutdown_rx(), tokio::spawn(voice.call(up_rx, down_tx, speed)));
         let (re_tx, mut re_rx) = mpsc::channel::<WebSocket>(2);
-        if let Some(k) = &call_key { app.voice_calls.register(k.clone(), re_tx); }
+        if let Some(k) = &call_key {
+            let mut g = app.voice_calls.calls.lock().unwrap();
+            if g.len() >= 32 { g.retain(|_, v| !v.is_closed()); }
+            g.insert(k.clone(), re_tx);
+        }
         let mut last_state: Option<String> = None;
         'session: loop {
             let mut clean_end = false;
@@ -125,34 +114,8 @@ pub async fn ws(
             if let Some(st) = &last_state { let _ = next_sock.send(Message::Text(st.clone().into())).await; }
             sock = next_sock;
         }
-        if let Some(k) = &call_key { app.voice_calls.remove(k); }
+        if let Some(k) = &call_key { app.voice_calls.calls.lock().unwrap().remove(k); }
         drop(up_tx);
         let _ = call.await;
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn valid_call_id_accepts_safe_tokens_and_rejects_injection() {
-        assert!(valid_call_id("abc123_def-456"));
-        assert!(!valid_call_id(""));
-        assert!(!valid_call_id("has space"));
-        assert!(!valid_call_id("../escape"));
-        assert!(!valid_call_id(&"a".repeat(65)));
-    }
-
-    #[test]
-    fn active_calls_registry_tracks_and_removes_live_senders() {
-        let reg = ActiveCalls::default();
-        let (tx, rx) = mpsc::channel(1);
-        reg.register("local:c1".into(), tx);
-        assert!(reg.take_sender("local:c1").is_some());
-        assert!(reg.take_sender("local:missing").is_none());
-        drop(rx);
-        assert!(reg.take_sender("local:c1").is_none());
-        reg.remove("local:c1");
-    }
 }

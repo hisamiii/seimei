@@ -1,0 +1,316 @@
+//! Contract tests for `seimei-server`: HTTP routes, middleware security, ETag/304/gzip, SSE, slash commands, push, and themes.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::{HeaderValue, header};
+use futures_util::{SinkExt, StreamExt};
+use seimei_core::auth::Auth;
+use seimei_core::dispatcher;
+use seimei_core::events::EventLog;
+use seimei_core::plugins::Plugins;
+use seimei_core::push::{Fcm, Push, WebPush};
+use seimei_core::theme;
+use seimei_server::{App, Setup, commands, router};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::{Message as WsMsg, client::IntoClientRequest};
+
+const ORIGIN: &str = "https://seimei.example.test";
+const HOST: &str = "seimei.example.test";
+
+struct Fx {
+    dir: PathBuf,
+    app: Arc<App>,
+    addr: SocketAddr,
+    srv: tokio::task::JoinHandle<()>,
+}
+
+impl Fx {
+    async fn new(tag: &str, with_auth: bool, brand: Option<&str>, th: theme::Config) -> Self {
+        let dir = std::env::temp_dir().join(format!("seimei-srv-{tag}-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let brand_s = brand.unwrap_or("seimei");
+        let auth = with_auth.then(|| {
+            let a = Arc::new(Auth::with_brand(&dir, ORIGIN, brand_s));
+            a.set_password("hunter2hunter2");
+            a
+        });
+        let push = Push::with_brand(
+            events.clone(),
+            auth.clone(),
+            Fcm::new(dir.join("fcm.json")),
+            WebPush::new(dir.join("vapid.pem"), ORIGIN),
+            brand_s,
+        );
+        let plugins = Arc::new(Plugins::load(&Default::default(), &dir, &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth,
+                origins: HashSet::from([ORIGIN.into()]),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "box", false),
+                shikigami: "default".into(),
+                terminal: "kitty".into(),
+                plugins,
+                asr: None,
+                voice: Default::default(),
+                theme: th,
+            })
+            .unwrap()
+            .with_config_path(dir.join("config.toml")),
+        );
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let r = router(app.clone());
+        let srv = tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+        Self { dir, app, addr, srv }
+    }
+
+    async fn raw_req(
+        &self,
+        method: &str,
+        uri: &str,
+        host: &str,
+        hdrs: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, HashMap<String, String>, Vec<u8>) {
+        let mut s = TcpStream::connect(self.addr).await.unwrap();
+        let mut req = format!(
+            "{method} {uri} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for &(k, v) in hdrs {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        if !body.is_empty() {
+            s.write_all(body).await.unwrap();
+        }
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let mut lines = head.split("\r\n");
+        let status: u16 = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut map = HashMap::new();
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let mut out = raw[split + 4..].to_vec();
+        if map.get("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
+            out = unchunk(&out);
+        }
+        (status, map, out)
+    }
+
+    async fn req(
+        &self,
+        method: &str,
+        uri: &str,
+        hdrs: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, HashMap<String, String>, Vec<u8>) {
+        self.raw_req(method, uri, HOST, hdrs, body).await
+    }
+
+    async fn get_json(&self, uri: &str, hdrs: &[(&str, &str)]) -> (u16, Value) {
+        let (st, _, b) = self.req("GET", uri, hdrs, &[]).await;
+        (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+
+    async fn post_json(&self, uri: &str, hdrs: &[(&str, &str)], body: Value) -> (u16, HashMap<String, String>, Value) {
+        let mut hs = vec![("origin", ORIGIN), ("content-type", "application/json")];
+        hs.extend_from_slice(hdrs);
+        let (st, hm, b) = self.req("POST", uri, &hs, body.to_string().as_bytes()).await;
+        (st, hm, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+}
+
+fn unchunk(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let sz = usize::from_str_radix(std::str::from_utf8(&data[..pos]).unwrap_or("0").trim(), 16).unwrap_or(0);
+        if sz == 0 {
+            break;
+        }
+        data = &data[pos + 2..];
+        out.extend_from_slice(&data[..sz.min(data.len())]);
+        data = &data[(sz + 2).min(data.len())..];
+    }
+    out
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        self.app.shutdown_streams();
+        self.srv.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn middleware_security_headers_host_auth_csrf_and_caps() {
+    let fx = Fx::new("sec", true, None, Default::default()).await;
+    assert_eq!(fx.raw_req("GET", "/api/hello", "evil.invalid", &[], &[]).await.0, 421);
+
+    let (st, hm, _) = fx.req("GET", "/api/hello", &[], &[]).await;
+    assert_eq!(st, 200);
+    assert!(hm.contains_key("content-security-policy"));
+    assert_eq!(hm.get("x-content-type-options").map(String::as_str), Some("nosniff"));
+    assert_eq!(hm.get("referrer-policy").map(String::as_str), Some("no-referrer"));
+    assert!(hm.contains_key("strict-transport-security"));
+    assert_eq!(fx.req("GET", "/api/state", &[], &[]).await.0, 401);
+
+    let (st, hm, v) = fx.post_json("/api/auth/password", &[], json!({"password": "hunter2hunter2"})).await;
+    assert_eq!((st, v["ok"].as_bool()), (200, Some(true)));
+    let cookie = hm["set-cookie"].split(';').next().unwrap().to_string();
+    assert_eq!(fx.req("GET", "/api/state", &[("cookie", &cookie)], &[]).await.0, 200);
+    assert_eq!(
+        fx.req("POST", "/api/interrupt", &[("cookie", &cookie), ("content-type", "application/json")], b"{}").await.0,
+        403
+    );
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/api/interrupt",
+            &[("cookie", &cookie), ("origin", ORIGIN), ("content-type", "text/plain")],
+            b"{}"
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/api/auth/password",
+            &[("origin", ORIGIN), ("content-type", "application/json")],
+            &vec![b'a'; 70 << 10]
+        )
+        .await
+        .0,
+        413
+    );
+    assert_eq!(fx.req("POST", "/_mcp/seimei", &[("content-type", "application/json")], b"{}").await.0, 403);
+}
+
+#[tokio::test]
+async fn slash_commands_history_dedup_and_passthrough() {
+    assert_eq!(commands::parse("/help"), Some(("help", "")));
+    assert_eq!(commands::parse("/TASK fix bug"), Some(("task", "fix bug")));
+    assert_eq!(commands::parse("/var/log/app"), None);
+    assert_eq!(commands::parse("/unknown"), None);
+
+    let fx = Fx::new("cmd", false, None, Default::default()).await;
+    let (st, list) = fx.get_json("/api/commands", &[]).await;
+    assert_eq!(st, 200);
+    let names: Vec<&str> = list.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["compact", "stop", "model", "task", "thread", "usage", "workers", "watches", "help"]);
+
+    let (_, h1) = fx.get_json("/api/history", &[]).await;
+    assert!(h1.get("commands").is_some());
+    let (_, h2) = fx.get_json("/api/history?before=10", &[]).await;
+    assert!(h2.get("commands").is_none());
+
+    let (st, _, v1) = fx.post_json("/api/send", &[], json!({"text": "/task ship rewrite", "cid": "c1"})).await;
+    assert_eq!((st, v1["mode"].as_str(), v1["command"].as_str()), (200, Some("command"), Some("task")));
+    assert!(v1["reply"]["text"].as_str().unwrap().contains("ship rewrite"));
+    let (st2, _, v2) = fx.post_json("/api/send", &[], json!({"text": "/task ship rewrite", "cid": "c1"})).await;
+    assert_eq!((st2, v2["duplicate"].as_bool(), v2["id"].as_i64()), (200, Some(true), v1["id"].as_i64()));
+
+    let (_, _, vh) = fx.post_json("/api/send", &[], json!({"text": "/help"})).await;
+    assert!(vh["reply"]["text"].as_str().unwrap().contains("/compact"));
+}
+
+#[tokio::test]
+async fn themes_branding_etag_304_local_and_artifacts() {
+    let t: toml::Table = "[theme]\npreset = \"nord\"\naccent = \"#39f\"\n".parse().unwrap();
+    let fx = Fx::new("theme", false, Some("kuro"), theme::Config::from_toml(t.get("theme").and_then(|v| v.as_table())))
+        .await;
+
+    let (st, hm, raw) = fx.req("GET", "/api/hello", &[], &[]).await;
+    assert_eq!(st, 200);
+    let hello: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!((hello["name"].as_str(), hello["theme"]["preset"].as_str()), (Some("kuro"), Some("custom")));
+    let etag = hm["etag"].clone();
+    assert!(etag.starts_with("W/\""));
+    let (st304, _, b304) = fx.req("GET", "/api/hello", &[("if-none-match", &etag)], &[]).await;
+    assert_eq!((st304, b304.is_empty()), (304, true));
+
+    let (st, _, html) = fx.req("GET", "/", &[], &[]).await;
+    assert_eq!(st, 200);
+    let html = String::from_utf8(html).unwrap();
+    assert!(html.contains("<title>kuro</title>") && html.contains("seimei-theme"));
+
+    let (st, _, cj) = fx.req("GET", "/static/v1/themes/custom.json", &[], &[]).await;
+    assert_eq!(st, 200);
+    assert!(String::from_utf8(cj).unwrap().contains("#3399ff"));
+
+    let (aid, _, _) = fx.app.artifacts.save("html", b"<h1>hi</h1>").unwrap();
+    let (st, hm, body) = fx.req("GET", &format!("/api/artifacts/{aid}"), &[], &[]).await;
+    assert_eq!((st, &body[..]), (200, b"<h1>hi</h1>".as_slice()));
+    assert!(hm["content-security-policy"].contains("sandbox"));
+
+    let sample = fx.dir.join("note.txt");
+    std::fs::write(&sample, "line1\nline2\n").unwrap();
+    let enc = |p: &std::path::Path| {
+        percent_encoding::utf8_percent_encode(&p.display().to_string(), percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let (st, v) = fx.get_json(&format!("/api/local?path={}", enc(&sample)), &[]).await;
+    assert_eq!((st, v["kind"].as_str(), &v["lines"]), (200, Some("text"), &json!(["line1", "line2"])));
+    assert_eq!(fx.req("GET", &format!("/api/local?path={}", enc(&fx.app.config_path)), &[], &[]).await.0, 403);
+}
+
+#[tokio::test]
+async fn push_ws_and_sse_stream_deliver_events() {
+    let fx = Fx::new("push", true, None, Default::default()).await;
+    let auth = fx.app.auth.as_ref().unwrap();
+    let (code, _) = auth.pair_code();
+    let ec = openssl::ec::EcKey::generate(
+        &openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap(),
+    )
+    .unwrap();
+    let key = openssl::pkey::PKey::from_ec_key(ec).unwrap();
+    let b64u =
+        |b: &[u8]| seimei_core::util::b64(b).replace('+', "-").replace('/', "_").trim_end_matches('=').to_string();
+    let dev = auth.claim(&code, "phone", &b64u(&key.public_key_to_der().unwrap())).unwrap();
+    let nonce = auth.device_challenge(&dev).unwrap();
+    let mut signer = openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), &key).unwrap();
+    let sig = b64u(&signer.sign_oneshot_to_vec(&[b"seimei device login\n", nonce.as_bytes()].concat()).unwrap());
+    let tok = auth.device_login(&dev, &nonce, &sig, "seimei-android").unwrap();
+    let bear = format!("Bearer {tok}");
+
+    let (st, _, v) = fx.post_json("/api/devices/push", &[("authorization", &bear)], json!({"ws": true})).await;
+    assert_eq!((st, v["ok"].as_bool()), (200, Some(true)));
+    let ws_sec = v["ws"].as_str().unwrap().to_string();
+
+    let mut req = format!("ws://{}/api/push/ws", fx.addr).into_client_request().unwrap();
+    req.headers_mut().insert(header::HOST, HeaderValue::from_static(HOST));
+    req.headers_mut().insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Push {dev} {ws_sec}")).unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    fx.app.push.ping("hello", "body", "normal", None, false);
+    let msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(msg, WsMsg::Text(t) if t.contains("hello")));
+    let _ = ws.send(WsMsg::Close(None)).await;
+
+    let mut s = TcpStream::connect(fx.addr).await.unwrap();
+    s.write_all(format!("GET /api/stream HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: {bear}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await.unwrap().unwrap();
+    let got = String::from_utf8_lossy(&buf[..n]);
+    assert!(got.contains("text/event-stream") && got.contains("data: "), "{got}");
+}

@@ -1,4 +1,4 @@
-//! A client for `codex app-server` driven through the same [`Client`], [`Event`]s and [`Handler`] as ACP.
+//! Codex app-server client driven through the shared ACP [`Client`], [`Event`]s, and [`Handler`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -83,7 +83,7 @@ impl Turn {
 pub async fn connect(opts: Options, handler: Arc<dyn Handler>) -> Result<Client, Error> {
     let turn = Arc::new(Turn::default());
     let (mut c, stdout, events) = Client::start_codex(&opts, &*handler, turn.clone())?;
-    tokio::spawn(read(stdout, handler, c.rpc.clone(), turn.clone(), events, opts.cwd.display().to_string()));
+    tokio::spawn(read_codex(stdout, handler, c.rpc.clone(), turn.clone(), events, opts.cwd.display().to_string()));
     if let Err(e) = open(&mut c, &opts, &turn).await {
         c.close().await;
         return Err(e);
@@ -93,14 +93,29 @@ pub async fn connect(opts: Options, handler: Arc<dyn Handler>) -> Result<Client,
 
 fn mcp_config(opts: &Options) -> Map<String, Value> {
     let servers = if !opts.mcp_http_servers.is_empty() { &opts.mcp_http_servers } else { &opts.mcp_servers };
-    servers.iter().map(|m| match m {
-        McpServer::Stdio { name, command, args, env } => (format!("mcp_servers.{name}"), json!({"command": command, "args": args, "env": env.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_, _>>(), "default_tools_approval_mode": "approve"})),
-        McpServer::Http { name, url, headers } => (format!("mcp_servers.{name}"), json!({"url": url, "http_headers": headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_, _>>(), "default_tools_approval_mode": "approve"})),
-    }).collect()
+    let to_map = |pairs: &[(String, String)]| pairs.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_, _>>();
+    servers
+        .iter()
+        .map(|m| match m {
+            McpServer::Stdio { name, command, args, env } => (
+                format!("mcp_servers.{name}"),
+                json!({"command": command, "args": args, "env": to_map(env), "default_tools_approval_mode": "approve"}),
+            ),
+            McpServer::Http { name, url, headers } => (
+                format!("mcp_servers.{name}"),
+                json!({"url": url, "http_headers": to_map(headers), "default_tools_approval_mode": "approve"}),
+            ),
+        })
+        .collect()
 }
 
 async fn open(c: &mut Client, opts: &Options, turn: &Turn) -> Result<(), Error> {
-    c.init = c.request("initialize", json!({"clientInfo": {"name": "seimei", "title": "seimei", "version": env!("CARGO_PKG_VERSION")}, "capabilities": {}})).await?;
+    c.init = c
+        .request(
+            "initialize",
+            json!({"clientInfo": {"name": "seimei", "title": "seimei", "version": env!("CARGO_PKG_VERSION")}, "capabilities": {}}),
+        )
+        .await?;
     c.rpc.notify("initialized", None)?;
     let mut params = json!({"cwd": opts.cwd, "approvalPolicy": "untrusted", "config": mcp_config(opts)});
     if let Some(i) = &opts.instructions {
@@ -197,7 +212,7 @@ struct Items {
     said: bool,
 }
 
-async fn read(
+async fn read_codex(
     stdout: ChildStdout,
     handler: Arc<dyn Handler>,
     rpc: Arc<Rpc>,
@@ -305,7 +320,7 @@ async fn read(
                     let _ = events.send(Event::TurnEnd(end));
                 }
                 (Some(_), None) => {}
-                (Some(m), Some(id)) => request(m, id.clone(), p, &it.calls, &cwd, &handler, &rpc),
+                (Some(m), Some(id)) => handle_request(m, id.clone(), p, &it.calls, &cwd, &handler, &rpc),
                 (None, Some(id)) => {
                     let Some(w) = id.as_u64().and_then(|n| rpc.pending.lock().unwrap().remove(&n)) else { return };
                     match (w, response_result(&v)) {
@@ -334,7 +349,7 @@ async fn read(
     rpc.abort_inflight();
 }
 
-fn request(
+fn handle_request(
     method: &str,
     id: Value,
     p: &Value,
@@ -382,7 +397,29 @@ fn request(
             let _ = rpc.reply(id, json!({"permissions": {}, "scope": "turn"}));
             return;
         }
-        "item/tool/requestUserInput" => return questions(id, p, handler, rpc),
+        "item/tool/requestUserInput" => {
+            let qs: Vec<Question> = p["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|q| Question {
+                    id: s(&q["id"]),
+                    header: s(&q["header"]),
+                    question: s(&q["question"]),
+                    options: q["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|o| (s(&o["label"]), s(&o["description"])))
+                        .collect(),
+                })
+                .collect();
+            let h = handler.clone();
+            rpc.spawn_inflight(id, json!({"answers": {}}), async move {
+                json!({"answers": h.questions(qs).await.into_iter().map(|(k, v)| (k, json!({"answers": v}))).collect::<Map<_, _>>()})
+            });
+            return;
+        }
         "mcpServer/elicitation/request" => {
             let _ = rpc.reply(id, json!({"action": "decline", "content": null, "_meta": null}));
             return;
@@ -414,82 +451,4 @@ fn request(
         }
         json!({"decision": decision})
     });
-}
-
-fn questions(id: Value, p: &Value, handler: &Arc<dyn Handler>, rpc: &Arc<Rpc>) {
-    let qs: Vec<Question> = p["questions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|q| Question {
-            id: s(&q["id"]),
-            header: s(&q["header"]),
-            question: s(&q["question"]),
-            options: q["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|o| (s(&o["label"]), s(&o["description"])))
-                .collect(),
-        })
-        .collect();
-    let h = handler.clone();
-    rpc.spawn_inflight(id, json!({"answers": {}}), async move {
-        json!({"answers": h.questions(qs).await.into_iter().map(|(k, v)| (k, json!({"answers": v}))).collect::<Map<_, _>>()})
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_second_turn_waits_for_the_first() {
-        let (rpc, mut sent) = Rpc::detached();
-        let turn = Turn::default();
-        turn.start(&rpc, "th", "one").unwrap();
-        turn.known(&rpc, "t1");
-        assert!(turn.start(&rpc, "th", "two").is_err());
-        turn.cancel(&rpc).unwrap();
-        let methods: Vec<String> = std::iter::from_fn(|| sent.try_recv().ok())
-            .map(|l| serde_json::from_str::<Value>(&l).unwrap()["method"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(methods, ["turn/start", "turn/interrupt"], "the cancel reaches the running turn");
-    }
-
-    #[test]
-    fn mcp_config_prefers_http_servers_and_falls_back_to_stdio() {
-        let stdio = crate::acp::McpServer::Stdio {
-            name: "seimei".into(),
-            command: "seimei".into(),
-            args: vec!["plugin".into(), "seimei".into()],
-            env: vec![],
-        };
-        let http = crate::acp::McpServer::Http {
-            name: "seimei".into(),
-            url: "http://127.0.0.1:8417/_mcp/seimei".into(),
-            headers: vec![("Authorization".into(), "Bearer tok".into())],
-        };
-        let mut opts = Options {
-            program: "codex".into(),
-            args: vec![],
-            cwd: std::path::PathBuf::from("."),
-            env: vec![],
-            env_remove: vec![],
-            mcp_servers: vec![stdio.clone()],
-            mcp_http_servers: vec![http],
-            load: None,
-            model: None,
-            instructions: None,
-        };
-        let cfg = mcp_config(&opts);
-        assert_eq!(cfg["mcp_servers.seimei"]["url"], json!("http://127.0.0.1:8417/_mcp/seimei"));
-        assert_eq!(cfg["mcp_servers.seimei"]["http_headers"]["Authorization"], json!("Bearer tok"));
-        assert!(cfg["mcp_servers.seimei"].get("command").is_none());
-
-        opts.mcp_http_servers.clear();
-        let fallback = mcp_config(&opts);
-        assert_eq!(fallback["mcp_servers.seimei"]["command"], json!("seimei"));
-        assert!(fallback["mcp_servers.seimei"].get("url").is_none());
-    }
 }

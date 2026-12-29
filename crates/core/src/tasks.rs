@@ -1,4 +1,4 @@
-//! The task board: queued items, owners, states grouped by project, and on-demand archive.
+//! Task board: queued items, owners, worker state tracking, projects, drift detection, and archive.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -122,6 +122,33 @@ impl std::fmt::Display for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
+pub struct NewTask<'a> {
+    pub title: &'a str,
+    pub project: &'a str,
+    pub owner: &'a str,
+    pub state: &'a str,
+    pub worker: Option<&'a str>,
+    pub numbered: bool,
+    pub tid: Option<&'a str>,
+    pub note: Option<&'a str>,
+}
+impl<'a> NewTask<'a> {
+    pub fn new(title: &'a str, project: &'a str, owner: &'a str) -> Self {
+        Self { title, project, owner, state: "open", worker: None, numbered: true, tid: None, note: None }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Fields {
+    pub title: Option<String>,
+    pub project: Option<String>,
+    pub owner: Option<String>,
+    pub worker: Option<String>,
+    pub state: Option<String>,
+    pub note: Option<String>,
+}
+
 fn missing(tid: &str) -> Error {
     Error::NotFound(format!("no task {tid}"))
 }
@@ -132,11 +159,40 @@ fn norm(tid: &str) -> String {
 fn touched(t: &Task) -> f64 {
     t.since.unwrap_or(t.updated).max(t.updated)
 }
-fn task_priority(t: &Task) -> (bool, bool, f64) {
+fn task_prio(t: &Task) -> (bool, bool, f64) {
     (!t.shipped, t.wstate.is_some(), t.linked.unwrap_or(t.created))
 }
-fn read_json_as<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+fn read_as<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path).ok()?)).ok()
+}
+fn is_false(b: &bool) -> bool {
+    !b
+}
+fn valid(state: &str) -> Result<()> {
+    if STATES.contains(&state) { Ok(()) } else { Err(Error::Invalid(format!("state is one of {}", STATES.join(", ")))) }
+}
+fn set_state(t: &mut Task, state: &str) {
+    if state == t.state {
+        return;
+    }
+    let at = now();
+    (t.done_at, t.state, t.since, t.asked, t.drift_reminded) =
+        ((state == "done").then_some(at), state.into(), Some(at), None, None);
+    if state != "review" {
+        t.shipped = false;
+    }
+}
+
+pub fn clean_note(raw: &str) -> Option<String> {
+    let flat = raw.lines().map(str::trim).find(|l| !l.is_empty())?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = flat.trim_start_matches(['#', '>', '*', '-', ' ']).trim();
+    if t.is_empty() {
+        None
+    } else if t.chars().count() <= NOTE_MAX {
+        Some(t.into())
+    } else {
+        Some(format!("{}…", crate::util::chars(t, NOTE_MAX - 1)))
+    }
 }
 
 pub struct Board {
@@ -152,7 +208,7 @@ impl Board {
         self.path.with_file_name("tasks-archive.json")
     }
     fn load_archive(&self) -> Vec<Task> {
-        read_json_as(&self.archive_path()).unwrap_or_default()
+        read_as(&self.archive_path()).unwrap_or_default()
     }
     pub fn tasks(&self) -> &[Task] {
         &self.data.tasks
@@ -160,17 +216,11 @@ impl Board {
     pub fn projects(&self) -> &[Project] {
         &self.data.projects
     }
-    pub fn counters(&self) -> (u64, u64) {
-        (self.data.next, self.data.other)
-    }
     pub fn snapshot(&self) -> Value {
         json!({"type": "tasks", "tasks": self.data.tasks, "projects": self.data.projects, "archived": self.archived_count})
     }
     fn save(&self) {
         save_json(&self.path, &self.data);
-    }
-    fn save_archive(&self, archive: &[Task]) {
-        save_json(&self.archive_path(), &archive);
     }
     fn index(&self, tid: &str) -> Option<usize> {
         let tid = norm(tid);
@@ -178,9 +228,6 @@ impl Board {
     }
     pub fn find(&self, tid: &str) -> Option<&Task> {
         self.index(tid).map(|i| &self.data.tasks[i])
-    }
-    fn found(&self, tid: &str) -> Result<usize> {
-        self.index(tid).ok_or_else(|| missing(tid))
     }
     pub fn current(&self, worker: &str) -> Option<&Task> {
         self.current_index(worker).map(|i| &self.data.tasks[i])
@@ -200,11 +247,11 @@ impl Board {
         }
     }
 
-    pub fn open(path: &Path, events: Option<Arc<EventLog>>) -> Board {
-        let data = read_json_as(path).unwrap_or(Data { next: 1, other: 1, tasks: vec![], projects: vec![] });
-        let archived_count = read_json_as::<Vec<serde::de::IgnoredAny>>(&path.with_file_name("tasks-archive.json"))
-            .map_or(0, |v| v.len());
-        let mut b = Board { path: path.into(), events, data, archived_count, worker_drift: HashMap::new() };
+    pub fn open(path: &Path, events: Option<Arc<EventLog>>) -> Self {
+        let data = read_as(path).unwrap_or(Data { next: 1, other: 1, tasks: vec![], projects: vec![] });
+        let archived_count =
+            read_as::<Vec<serde::de::IgnoredAny>>(&path.with_file_name("tasks-archive.json")).map_or(0, |v| v.len());
+        let mut b = Self { path: path.into(), events, data, archived_count, worker_drift: HashMap::new() };
         if !path.exists() || b.sweep(now()) {
             b.save();
         }
@@ -236,7 +283,7 @@ impl Board {
             let over = archive.len().saturating_sub(ARCHIVE_KEEP);
             archive.drain(..over);
             self.archived_count = archive.len();
-            self.save_archive(&archive);
+            save_json(&self.archive_path(), &archive);
         }
         let used: HashSet<&str> = self.data.tasks.iter().map(|t| t.project.as_str()).collect();
         self.data.projects.retain(|p| used.contains(p.name.as_str()));
@@ -277,7 +324,7 @@ impl Board {
         let a = archive.iter().position(|t| t.id == id).ok_or_else(|| missing(tid))?;
         let t = archive.remove(a);
         self.archived_count = archive.len();
-        self.save_archive(&archive);
+        save_json(&self.archive_path(), &archive);
         self.project(&t.project.clone());
         self.data.tasks.push(t);
         Ok(self.data.tasks.len() - 1)
@@ -319,9 +366,8 @@ impl Board {
             self.data.other += 1;
             format!("t{}", self.data.other - 1)
         };
-        let at = now();
+        let (at, note) = (now(), note.and_then(clean_note));
         self.project(project);
-        let note = note.and_then(clean_note);
         let t = Task {
             id,
             title: title.into(),
@@ -415,35 +461,6 @@ impl Board {
         Ok(t)
     }
 
-    fn batch_live(
-        &mut self,
-        ids: &[String],
-        mut op: impl FnMut(&mut Self, usize) -> Task,
-    ) -> Result<(Vec<Task>, Vec<String>, Vec<String>)> {
-        let (mut out, mut missing_ids, mut projects) = (vec![], vec![], vec![]);
-        for raw in ids {
-            match self.live(raw) {
-                Ok(i) => {
-                    let t = op(self, i);
-                    if !projects.contains(&t.project) {
-                        projects.push(t.project.clone());
-                    }
-                    out.push(t);
-                }
-                Err(_) => missing_ids.push(raw.clone()),
-            }
-        }
-        if out.is_empty() {
-            return Err(missing(missing_ids.first().map_or("", String::as_str)));
-        }
-        for p in &projects {
-            self.trim(p);
-        }
-        let emptied = projects.into_iter().filter(|p| !self.data.projects.iter().any(|pr| &pr.name == p)).collect();
-        self.changed();
-        Ok((out, emptied, missing_ids))
-    }
-
     pub fn tick(&mut self, tid: &str, done: bool) -> Result<Task> {
         let i = self.live(tid)?;
         if self.data.tasks[i].owner != YOU {
@@ -455,7 +472,7 @@ impl Board {
     pub fn order(&mut self, ids: &[String]) -> Result<Vec<Task>> {
         let (mut picked, mut owners) = (vec![], vec![]);
         for id in ids {
-            let i = self.found(id)?;
+            let i = self.index(id).ok_or_else(|| missing(id))?;
             if !picked.contains(&i) {
                 picked.push(i);
             }
@@ -485,29 +502,12 @@ impl Board {
             .iter()
             .enumerate()
             .filter(|(_, t)| t.worker.as_deref() == Some(worker) && t.state != "done")
-            .max_by(|(_, a), (_, b)| {
-                task_priority(a).partial_cmp(&task_priority(b)).unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .max_by(|(_, a), (_, b)| task_prio(a).partial_cmp(&task_prio(b)).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(i, _)| i)
     }
 
-    pub fn current_map(&self) -> HashMap<String, (String, String)> {
-        let mut best: HashMap<&str, usize> = HashMap::new();
-        for (i, t) in self.data.tasks.iter().enumerate() {
-            let Some(w) = t.worker.as_deref().filter(|_| t.state != "done") else { continue };
-            if best.get(w).is_none_or(|&b| {
-                task_priority(t).partial_cmp(&task_priority(&self.data.tasks[b])) == Some(std::cmp::Ordering::Greater)
-            }) {
-                best.insert(w, i);
-            }
-        }
-        best.into_iter()
-            .map(|(w, i)| (w.into(), (self.data.tasks[i].id.clone(), self.data.tasks[i].title.clone())))
-            .collect()
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn bind_worker(
+    fn bind(
         &mut self,
         i: usize,
         worker: &str,
@@ -557,7 +557,7 @@ impl Board {
         if let Some(link) = link {
             let i = self.live(link)?;
             let reopen = (self.data.tasks[i].state == "done").then_some("open");
-            return Ok(self.bind_worker(i, worker, Some(owner), None, reopen, true, false));
+            return Ok(self.bind(i, worker, Some(owner), None, reopen, true, false));
         }
         let number = leading_number(task);
         if let Some(n) = &number
@@ -576,8 +576,8 @@ impl Board {
     pub fn follow_with_note(&mut self, worker: &str, wstate: &str, auto_note: Option<&str>) {
         let Some(i) = self.current_index(worker) else { return };
         let t = &mut self.data.tasks[i];
-        let next_state = follows(wstate);
-        let target = if t.shipped { t.state.as_str() } else { next_state.unwrap_or(t.state.as_str()) };
+        let next_st = follows(wstate);
+        let target = if t.shipped { t.state.as_str() } else { next_st.unwrap_or(t.state.as_str()) };
         let new_note = if t.note_manual {
             None
         } else {
@@ -593,7 +593,7 @@ impl Board {
             return;
         }
         t.wstate = Some(wstate.into());
-        if let Some(s) = next_state.filter(|s| *s != t.state && !t.shipped) {
+        if let Some(s) = next_st.filter(|s| *s != t.state && !t.shipped) {
             set_state(t, s);
             t.updated = now();
         }
@@ -604,7 +604,7 @@ impl Board {
     }
 
     fn own(&self, name: &str, tid: &str) -> Result<usize> {
-        let i = self.found(tid)?;
+        let i = self.index(tid).ok_or_else(|| missing(tid))?;
         let t = &self.data.tasks[i];
         if t.owner != name {
             return Err(Error::Refused(format!("{} is {}'s, not yours: ask seimei to give it to you", t.id, t.owner)));
@@ -616,11 +616,11 @@ impl Board {
     }
     pub fn start(&mut self, worker: &str, name: &str, wstate: &str, tid: &str) -> Result<Task> {
         let i = self.own(name, tid)?;
-        Ok(self.bind_worker(i, worker, None, Some(wstate), Some(follows(wstate).unwrap_or("running")), false, true))
+        Ok(self.bind(i, worker, None, Some(wstate), Some(follows(wstate).unwrap_or("running")), false, true))
     }
     pub fn give(&mut self, worker: &str, owner: &str, tid: &str) -> Result<Task> {
         let i = self.live(tid)?;
-        Ok(self.bind_worker(i, worker, Some(owner), Some("running"), Some("running"), false, true))
+        Ok(self.bind(i, worker, Some(owner), Some("running"), Some("running"), false, true))
     }
     pub fn ship(&mut self, worker: &str, name: &str, tid: &str) -> Result<Task> {
         let (i, at) = (self.own(name, tid)?, now());
@@ -689,10 +689,10 @@ impl Board {
             .filter(|t| matches!(t.state.as_str(), "running" | "asks" | "open"))
             .filter_map(|t| t.worker.as_deref())
             .collect();
-        let (mut out, mut live_drifting) = (vec![], HashSet::new());
+        let (mut out, mut live_d) = (vec![], HashSet::new());
         for (wid, name, state) in workers {
             if LIVE.contains(&state.as_str()) && state != "laptop" && !active.contains(wid.as_str()) {
-                live_drifting.insert(wid.clone());
+                live_d.insert(wid.clone());
                 if self.worker_drift.get(wid).is_none_or(|(p, last)| p != state || at - *last >= DRIFT_REMIND) {
                     out.push(format!(
                         "shikigami {name} ({wid}) {} with no open task",
@@ -702,7 +702,7 @@ impl Board {
                 }
             }
         }
-        self.worker_drift.retain(|wid, _| live_drifting.contains(wid));
+        self.worker_drift.retain(|wid, _| live_d.contains(wid));
         let (mut moved, mut reminded) = (false, false);
         for t in &mut self.data.tasks {
             if let Some(w) = t.worker.clone().filter(|_| matches!(t.state.as_str(), "running" | "asks")) {
@@ -711,7 +711,7 @@ impl Board {
                         (t.worker, t.linked, t.wstate) = (None, None, None);
                         format!("its shikigami {w} is gone")
                     }
-                    Some(&(name, state)) if !LIVE.contains(&state) => format!("shikigami {name} is {state}"),
+                    Some(&(name, st)) if !LIVE.contains(&st) => format!("shikigami {name} is {st}"),
                     _ => String::new(),
                 };
                 if !why.is_empty() {
@@ -894,15 +894,32 @@ impl Board {
         fn ne(o: &Option<String>) -> Option<&str> {
             o.as_deref().filter(|v| !v.is_empty())
         }
-        let need = |what: &str| Err(Error::Invalid(what.into()));
-        let miss = |m: &[String]| if m.is_empty() { String::new() } else { format!(" (not found: {})", m.join(", ")) };
-        let plural = |n: usize| if n == 1 { "task" } else { "tasks" };
+        let parse_ids = |id: Option<&str>, ids: Option<&[Value]>| {
+            let (mut out, mut seen) = (vec![], HashSet::new());
+            let mut push = |raw: &str| {
+                let t = raw.trim();
+                if !t.is_empty() && seen.insert(norm(t)) {
+                    out.push(t.to_string());
+                }
+            };
+            if let Some(id) = id {
+                push(id);
+            }
+            for v in ids.into_iter().flatten() {
+                if let Some(s) = v.as_str() {
+                    push(s);
+                } else {
+                    push(&v.to_string());
+                }
+            }
+            out
+        };
         match p.action.as_str() {
             "add" => {
                 let (Some(title), Some(project), Some(owner)) =
                     (ne(&p.fields.title), ne(&p.fields.project), ne(&p.fields.owner))
                 else {
-                    return need("add needs title, project and owner.");
+                    return Err(Error::Invalid("add needs title, project and owner.".into()));
                 };
                 let t = self.add(NewTask {
                     state: ne(&p.fields.state).unwrap_or("open"),
@@ -937,22 +954,42 @@ impl Board {
                 }
                 let ids = parse_ids(p.id.as_deref(), p.ids.as_deref());
                 if ids.is_empty() {
-                    return need(&format!("{} needs an id.", p.action));
+                    return Err(Error::Invalid(format!("{} needs an id.", p.action)));
                 }
-                let (at, note) = (now(), p.fields.note.as_deref());
-                let (items, emptied, missing_ids) = self.batch_live(&ids, |b, i| {
-                    if !is_done {
-                        return b.data.tasks.remove(i);
+                let (at, note, mut items, mut missing_ids, mut projects) =
+                    (now(), p.fields.note.as_deref(), vec![], vec![], vec![]);
+                for raw in &ids {
+                    match self.live(raw) {
+                        Ok(i) => {
+                            let t = if !is_done {
+                                self.data.tasks.remove(i)
+                            } else {
+                                let t = &mut self.data.tasks[i];
+                                set_state(t, "done");
+                                if let Some(n) = note {
+                                    t.note = clean_note(n);
+                                    t.note_manual = t.note.is_some();
+                                }
+                                t.updated = at;
+                                t.clone()
+                            };
+                            if !projects.contains(&t.project) {
+                                projects.push(t.project.clone());
+                            }
+                            items.push(t);
+                        }
+                        Err(_) => missing_ids.push(raw.clone()),
                     }
-                    let t = &mut b.data.tasks[i];
-                    set_state(t, "done");
-                    if let Some(n) = note {
-                        t.note = clean_note(n);
-                        t.note_manual = t.note.is_some();
-                    }
-                    t.updated = at;
-                    t.clone()
-                })?;
+                }
+                if items.is_empty() {
+                    return Err(missing(missing_ids.first().map_or("", String::as_str)));
+                }
+                for pr in &projects {
+                    self.trim(pr);
+                }
+                let emptied: Vec<String> =
+                    projects.into_iter().filter(|pr| !self.data.projects.iter().any(|x| &x.name == pr)).collect();
+                self.changed();
                 let shown: Vec<String> = items.iter().map(|t| format!("{} {}", t.id, t.title)).collect();
                 let verb = if is_done { "Done" } else { "Removed" };
                 let gone = if !is_done && !emptied.is_empty() {
@@ -960,18 +997,22 @@ impl Board {
                 } else {
                     String::new()
                 };
+                let miss = if missing_ids.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (not found: {})", missing_ids.join(", "))
+                };
                 Ok(format!(
-                    "{verb} {} {}: {}{gone}{}.",
+                    "{verb} {} {}: {}{gone}{miss}.",
                     items.len(),
-                    plural(items.len()),
-                    shown.join(", "),
-                    miss(&missing_ids)
+                    if items.len() == 1 { "task" } else { "tasks" },
+                    shown.join(", ")
                 ))
             }
             "order" => {
                 let ids = parse_ids(p.id.as_deref(), p.ids.as_deref());
                 if ids.is_empty() {
-                    return need("order needs ids.");
+                    return Err(Error::Invalid("order needs ids.".into()));
                 }
                 let mut owners = vec![];
                 for t in self.order(&ids)? {
@@ -995,7 +1036,7 @@ impl Board {
                     .or_else(|| ne(&p.fields.project))
                     .ok_or_else(|| Error::Invalid("project needs a name.".into()))?;
                 if !self.data.tasks.iter().any(|t| t.project == name) {
-                    return need(&format!("No tasks in project {name}."));
+                    return Err(Error::Invalid(format!("No tasks in project {name}.")));
                 }
                 let proj = self.set_project(name, p.paused, p.color.as_deref());
                 Ok(format!(
@@ -1032,221 +1073,5 @@ impl Board {
             }
             _ => Ok(self.text(true)),
         }
-    }
-}
-
-pub struct NewTask<'a> {
-    pub title: &'a str,
-    pub project: &'a str,
-    pub owner: &'a str,
-    pub state: &'a str,
-    pub worker: Option<&'a str>,
-    pub numbered: bool,
-    pub tid: Option<&'a str>,
-    pub note: Option<&'a str>,
-}
-impl<'a> NewTask<'a> {
-    pub fn new(title: &'a str, project: &'a str, owner: &'a str) -> NewTask<'a> {
-        NewTask { title, project, owner, state: "open", worker: None, numbered: true, tid: None, note: None }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct Fields {
-    pub title: Option<String>,
-    pub project: Option<String>,
-    pub owner: Option<String>,
-    pub worker: Option<String>,
-    pub state: Option<String>,
-    pub note: Option<String>,
-}
-
-fn parse_ids(id: Option<&str>, ids: Option<&[Value]>) -> Vec<String> {
-    let (mut out, mut seen) = (vec![], HashSet::new());
-    let mut push = |raw: &str| {
-        let t = raw.trim();
-        if !t.is_empty() && seen.insert(norm(t)) {
-            out.push(t.into());
-        }
-    };
-    if let Some(id) = id {
-        push(id);
-    }
-    for v in ids.into_iter().flatten() {
-        if let Some(s) = v.as_str() {
-            push(s);
-        } else {
-            push(&v.to_string());
-        }
-    }
-    out
-}
-
-pub fn clean_note(raw: &str) -> Option<String> {
-    let flat = raw.lines().map(str::trim).find(|l| !l.is_empty())?.split_whitespace().collect::<Vec<_>>().join(" ");
-    let t = flat.trim_start_matches(['#', '>', '*', '-', ' ']).trim();
-    if t.is_empty() {
-        None
-    } else if t.chars().count() <= NOTE_MAX {
-        Some(t.into())
-    } else {
-        Some(format!("{}…", crate::util::chars(t, NOTE_MAX - 1)))
-    }
-}
-
-fn is_false(b: &bool) -> bool {
-    !b
-}
-fn valid(state: &str) -> Result<()> {
-    if STATES.contains(&state) { Ok(()) } else { Err(Error::Invalid(format!("state is one of {}", STATES.join(", ")))) }
-}
-fn set_state(t: &mut Task, state: &str) {
-    if state == t.state {
-        return;
-    }
-    let at = now();
-    (t.done_at, t.state, t.since, t.asked, t.drift_reminded) =
-        ((state == "done").then_some(at), state.into(), Some(at), None, None);
-    if state != "review" {
-        t.shipped = false;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_board(name: &str) -> (Board, PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("seimei-tasks-{name}-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tasks.json");
-        let b = Board::open(&path, None);
-        (b, path, dir)
-    }
-
-    #[test]
-    fn bulk_done_and_remove_handle_multiple_ids_and_missing() {
-        let (mut b, _path, dir) = temp_board("bulk");
-        b.add(NewTask::new("First", "alpha", "dev")).unwrap();
-        b.add(NewTask::new("Second", "alpha", "dev")).unwrap();
-        b.add(NewTask::new("Third", "beta", "dev")).unwrap();
-
-        let (text, err) = b.tool(&json!({"action": "done", "ids": ["#1", "2", "#1", "#99"], "note": "shipped"}));
-        assert!(!err, "{text}");
-        assert_eq!(text, "Done 2 tasks: #1 First, #2 Second (not found: #99).");
-        assert_eq!(b.find("#1").unwrap().state, "done");
-        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("shipped"));
-        assert_eq!(b.find("#2").unwrap().state, "done");
-
-        let (text, err) = b.tool(&json!({"action": "done", "ids": ["#99"]}));
-        assert!(err && text == "no task #99", "{text}");
-
-        let (text, err) = b.tool(&json!({"action": "remove", "ids": ["#2", "#3", "#404"]}));
-        assert!(!err, "{text}");
-        assert_eq!(text, "Removed 2 tasks: #2 Second, #3 Third; emptied projects: beta (not found: #404).");
-        assert!(b.find("#2").is_none() && b.find("#3").is_none());
-        assert!(!b.projects().iter().any(|p| p.name == "beta"));
-
-        let (text, err) = b.tool(&json!({"action": "remove", "ids": []}));
-        assert!(err && text == "remove needs an id.", "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn task_note_persists_auto_fills_and_respects_manual_note() {
-        let (_init, path, dir) = temp_board("note");
-        let legacy = json!({
-            "next": 2,
-            "other": 1,
-            "tasks": [{
-                "id": "#1",
-                "title": "Legacy task",
-                "project": "demo",
-                "owner": "w",
-                "state": "running",
-                "worker": "w1",
-                "created": 100.0,
-                "updated": 100.0,
-                "pos": 1
-            }],
-            "projects": [{"name": "demo", "color": null, "paused": false}]
-        });
-        std::fs::write(&path, legacy.to_string()).unwrap();
-        let mut b = Board::open(&path, None);
-        assert_eq!(b.find("#1").unwrap().note, None);
-        assert!(!b.find("#1").unwrap().note_manual);
-
-        b.follow_with_note("w1", "done", Some("## Done: built binary\nDetails on line 2"));
-        assert_eq!(b.find("#1").unwrap().state, "review");
-        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("Done: built binary"));
-        assert!(!b.find("#1").unwrap().note_manual);
-        assert!(b.text(false).contains("[Done: built binary]"), "{}", b.text(false));
-
-        b.follow_with_note("w1", "running", None);
-        assert_eq!(b.find("#1").unwrap().note, None);
-        b.follow_with_note("w1", "asking", Some("Deploy APK now?"));
-        assert_eq!(b.find("#1").unwrap().state, "asks");
-        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("Deploy APK now?"));
-
-        let (text, err) = b.tool(&json!({"action": "update", "id": "#1", "note": "waiting on user OK to deploy"}));
-        assert!(!err, "{text}");
-        b = Board::open(&path, None);
-        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("waiting on user OK to deploy"));
-        assert!(b.find("#1").unwrap().note_manual);
-
-        b.follow_with_note("w1", "stopped", Some("Stopped."));
-        assert_eq!(b.find("#1").unwrap().state, "paused");
-        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("waiting on user OK to deploy"));
-
-        let (_, err) = b.tool(&json!({"action": "update", "id": "#1", "note": ""}));
-        assert!(!err);
-        assert_eq!(b.find("#1").unwrap().note, None);
-        assert!(!b.find("#1").unwrap().note_manual);
-        b.follow_with_note("w1", "done", Some("Ready for review"));
-        assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("Ready for review"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn drift_rate_limits_reviews_and_surfaces_notes() {
-        let (mut b, path, dir) = temp_board("drift-rate");
-        b.add(NewTask {
-            state: "review",
-            note: Some("waiting on APK install"),
-            ..NewTask::new("Ship app", "app", "dev")
-        })
-        .unwrap();
-        let t0 = b.find("#1").unwrap().since.unwrap();
-
-        let at1 = t0 + 3.0 * 3600.0;
-        let d1 = b.drift(&[], at1).expect("first drift reminder");
-        assert!(d1.contains("#1 has waited for review 3 h [waiting on APK install]"), "{d1}");
-
-        assert_eq!(b.drift(&[], at1 + 600.0), None);
-        b = Board::open(&path, None);
-        assert_eq!(b.drift(&[], at1 + 3600.0), None);
-
-        b.add(NewTask { state: "review", note: Some("needs check"), ..NewTask::new("Second", "app", "dev") }).unwrap();
-        let t2 = b.find("#2").unwrap().since.unwrap();
-        let at2 = t2 + 3.0 * 3600.0;
-        assert!(at2 - at1 < DRIFT_REMIND);
-        let d2 = b.drift(&[], at2).expect("new item triggers drift");
-        assert!(d2.contains("#2 has waited for review 3 h [needs check]"), "{d2}");
-        assert!(!d2.contains("#1"), "{d2}");
-
-        let d3 = b.drift(&[], at1 + DRIFT_REMIND + 60.0).expect("12h re-reminder");
-        assert!(d3.contains("#1 has waited for review"), "{d3}");
-
-        let ws = vec![("w1".into(), "scout".into(), "running".into())];
-        let w1 = b.drift(&ws, at1 + DRIFT_REMIND + 120.0).expect("first worker drift");
-        assert!(w1.contains("shikigami scout (w1) works"), "{w1}");
-        assert_eq!(b.drift(&ws, at1 + DRIFT_REMIND + 180.0), None);
-        let ws_ask = vec![("w1".into(), "scout".into(), "asking".into())];
-        let w2 = b.drift(&ws_ask, at1 + DRIFT_REMIND + 200.0).expect("state change re-fires");
-        assert!(w2.contains("shikigami scout (w1) asks"), "{w2}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

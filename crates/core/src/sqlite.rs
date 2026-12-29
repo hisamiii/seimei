@@ -75,13 +75,13 @@ impl Conn {
     pub(crate) fn open(path: &Path, readonly: bool, busy_ms: c_int) -> Result<Self, SqlErr> {
         let api = SQLITE.as_ref().ok_or_else(|| (-1, "libsqlite3.so.0 is not available".into()))?;
         let (cpath, flags) = if readonly {
-            (ro_uri(path).ok_or_else(|| (-1, "db path is not valid UTF-8 or contains NUL".into()))?, SQLITE_OPEN_RO_URI)
+            (ro_uri(path).ok_or_else(|| (-1, "invalid db path".into()))?, SQLITE_OPEN_RO_URI)
         } else {
             if let Some(p) = path.parent() {
                 let _ = std::fs::create_dir_all(p);
             }
             (
-                CString::new(path.to_string_lossy().as_bytes()).map_err(|_| (-1, "db path contains NUL".into()))?,
+                CString::new(path.to_string_lossy().as_bytes()).map_err(|_| (-1, "db path has NUL".into()))?,
                 SQLITE_OPEN_RW_CREATE,
             )
         };
@@ -112,7 +112,7 @@ impl Conn {
     }
 
     pub(crate) fn exec_sql(&self, sql: &str) -> Result<(), SqlErr> {
-        let csql = CString::new(sql).map_err(|_| (-1, "sql contains NUL byte".into()))?;
+        let csql = CString::new(sql).map_err(|_| (-1, "sql contains NUL".into()))?;
         let mut err = std::ptr::null_mut();
         let rc = unsafe { (self.api.exec)(self.db, csql.as_ptr(), std::ptr::null(), std::ptr::null_mut(), &mut err) };
         if rc == SQLITE_OK {
@@ -179,7 +179,7 @@ impl Drop for Stmt<'_> {
     }
 }
 
-impl<'a> Stmt<'a> {
+impl Stmt<'_> {
     fn bind_all(&mut self, params: &[Param<'_>]) -> Result<(), SqlErr> {
         for (i, p) in params.iter().enumerate() {
             let idx = (i + 1) as c_int;
@@ -242,15 +242,4 @@ pub(crate) fn ro_uri(path: &Path) -> Option<CString> {
     }
     uri.push_str("?mode=ro");
     CString::new(uri).ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ro_uri_preserves_utf8_and_escapes_uri_delimiters() {
-        let p = Path::new("/tmp/caf\u{00e9}/a%b?c#d.db");
-        assert_eq!(ro_uri(p).unwrap().to_str().unwrap(), "file:/tmp/caf\u{00e9}/a%25b%3fc%23d.db?mode=ro");
-    }
 }

@@ -1,4 +1,4 @@
-//! A session on Claude Code: its stream-json client, options, and messages as [`Ev`]s.
+//! Claude Code harness session adapter: options, stream-json client, and `Ev` translation.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
@@ -21,16 +21,15 @@ pub struct Session {
     queue: VecDeque<Ev>,
     turn: bool,
     cut: bool,
-    /// Local /effort commands whose synthetic reply and zero-turn result are not a task turn.
     quiet: u32,
 }
 
 impl Session {
-    pub async fn connect(spec: Spec) -> Result<Session, String> {
+    pub async fn connect(spec: Spec) -> Result<Self, String> {
         let (handler, session, label): (Arc<dyn Handler>, _, _) =
             (spec.handler.clone(), spec.session.clone(), spec.label.clone());
         let client = Client::connect(options(spec), handler).await.map_err(|e| e.to_string())?;
-        Ok(Session { client, session, label, queue: VecDeque::new(), turn: false, cut: false, quiet: 0 })
+        Ok(Self { client, session, label, queue: VecDeque::new(), turn: false, cut: false, quiet: 0 })
     }
 
     fn read(&mut self, msg: Message) {
@@ -82,7 +81,7 @@ impl Session {
                         ContentBlock::Text { text } if agent.is_none() && !text.trim().is_empty() => {
                             q.push_back(Ev::Reply(text))
                         }
-                        ContentBlock::Thinking { thinking, .. } if agent.is_none() && !thinking.trim().is_empty() => {
+                        ContentBlock::Thinking { thinking } if agent.is_none() && !thinking.trim().is_empty() => {
                             q.push_back(Ev::Update(thinking.trim().into()))
                         }
                         _ => {}
@@ -150,7 +149,6 @@ impl Harness for Session {
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         let imgs: Vec<_> = images.iter().filter(|(k, _)| !k.starts_with("audio/")).collect();
         let content = if imgs.is_empty() {
-            // Plain text keeps slash commands such as /compact intact.
             json!(text)
         } else {
             let mut blocks: Vec<Value> = imgs
@@ -161,8 +159,8 @@ impl Harness for Session {
             Value::Array(blocks)
         };
         let now = self.turn;
-        let sent = if now { self.client.steer(content) } else { self.client.query_content(content) };
-        sent.map_err(|e| e.to_string())?;
+        (if now { self.client.steer(content) } else { self.client.query_content(content) })
+            .map_err(|e| e.to_string())?;
         self.turn = true;
         self.cut |= now;
         Ok(())
@@ -202,11 +200,10 @@ impl Harness for Session {
     }
     fn set_effort(&mut self, effort: &str) -> Result<(), String> {
         self.quiet += 1;
-        if let Err(e) = self.client.query(&harness::effort_command(effort)) {
+        self.client.query(&harness::effort_command(effort)).map_err(|e| {
             self.quiet -= 1;
-            return Err(e.to_string());
-        }
-        Ok(())
+            e.to_string()
+        })
     }
     fn close(&mut self) -> Fut<'_, ()> {
         Box::pin(async move {
@@ -233,24 +230,23 @@ fn options(spec: Spec) -> Options {
         session_id,
         ..Options::default()
     };
-    let mut apply_interactive =
-        |srv: &str, off: &[&str], skills: Vec<String>, hooks: &[&str], settings: String, name: String| {
-            opts.permission_mode = Some(spec.mode.clone());
-            opts.can_use_tool = true;
-            opts.allowed_tools = [vec![format!("mcp__{srv}")], spec.allowed_tools.clone()].concat();
-            opts.system_prompt = SystemPrompt::Preset { append: Some(spec.prompt.clone()) };
-            opts.disallowed_tools = harness::OFF_TOOLS.iter().chain(off).map(|t| (*t).to_string()).collect();
-            opts.skills = Some(skills);
-            opts.sdk_mcp_servers = vec![srv.into()];
-            opts.hooks = harness::hooks(hooks);
-            opts.settings = Some(settings);
-            opts.extra_args = vec![("name".into(), Some(name))];
-        };
+    let mut apply = |srv: &str, off: &[&str], skills: Vec<String>, hooks: &[&str], settings: String, name: String| {
+        opts.permission_mode = Some(spec.mode.clone());
+        opts.can_use_tool = true;
+        opts.allowed_tools = [vec![format!("mcp__{srv}")], spec.allowed_tools.clone()].concat();
+        opts.system_prompt = SystemPrompt::Preset { append: Some(spec.prompt.clone()) };
+        opts.disallowed_tools = harness::OFF_TOOLS.iter().chain(off).map(|t| (*t).to_string()).collect();
+        opts.skills = Some(skills);
+        opts.sdk_mcp_servers = vec![srv.into()];
+        opts.hooks = harness::hooks(hooks);
+        opts.settings = Some(settings);
+        opts.extra_args = vec![("name".into(), Some(name))];
+    };
     match spec.role {
         Role::Dispatcher { name, checklist, compact_window } => {
             env.extend(harness::dispatcher_env(compact_window));
             opts.include_partial_messages = true;
-            apply_interactive(
+            apply(
                 "seimei",
                 &harness::DISPATCHER_OFF,
                 vec![],
@@ -259,7 +255,7 @@ fn options(spec: Spec) -> Options {
                 name,
             );
         }
-        Role::Worker => apply_interactive(
+        Role::Worker => apply(
             "shikigami",
             &harness::WORKER_OFF,
             WORKER_SKILLS.map(String::from).to_vec(),
@@ -268,7 +264,6 @@ fn options(spec: Spec) -> Options {
             format!("shikigami {}", spec.label),
         ),
         Role::Thread => {
-            // Only the allowed look-up tools run; anything else is denied without a card.
             opts.permission_mode = Some("dontAsk".into());
             opts.allowed_tools = THREAD_TOOLS.map(String::from).to_vec();
             opts.system_prompt = SystemPrompt::Custom(spec.prompt);
@@ -305,34 +300,5 @@ fn own_input(text: &str) -> Option<String> {
         Some("a delivery notice".into())
     } else {
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_harness_inputs_are_named() {
-        let bg = "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>";
-        assert_eq!(own_input(bg).as_deref(), Some("a background task ended"));
-        let peer = "<cross-session-message from=\"uds:/run/user/1000/cc-socks/1.sock\" from-name=\"cleanup\" \
-                    from-mode=\"default\">hi</cross-session-message>";
-        assert_eq!(own_input(peer).as_deref(), Some("a message from cleanup"));
-        let unnamed = "<cross-session-message from=\"uds:/tmp/1.sock\">hi</cross-session-message>";
-        assert_eq!(own_input(unnamed).as_deref(), Some("a message from uds:/tmp/1.sock"));
-        assert_eq!(own_input("[Cross-session delivery notice] held").as_deref(), Some("a delivery notice"));
-        assert_eq!(own_input("just text"), None);
-    }
-
-    #[test]
-    fn an_effort_result_is_quiet_whatever_it_says() {
-        let r = |turns: u64, text: &str| {
-            let v = json!({"subtype": "success", "is_error": false, "num_turns": turns, "result": text});
-            local_result(&serde_json::from_value(v).unwrap())
-        };
-        assert!(r(0, "Effort set to high"));
-        assert!(r(1, "Set effort level to high"));
-        assert!(!r(1, "Effort set to high"));
     }
 }

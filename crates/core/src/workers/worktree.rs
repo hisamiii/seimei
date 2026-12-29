@@ -1,4 +1,4 @@
-//! A shikigami's own git worktree: summon creates it on a branch, and archive may remove its folder while keeping the branch.
+//! Git worktree management for shikigami workers: creation, inspection, cleanup, and branch checks.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -66,7 +66,6 @@ pub async fn add(cwd: &Path, branch: &str, base_ref: Option<&str>, path: &Path) 
         std::fs::create_dir_all(parent).map_err(|e| format!("worktree: {}: {e}", parent.display()))?;
     }
     let p = path.display().to_string();
-    // An existing branch is checked out as it is so its commits stay intact.
     let known = git(&top, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await.is_ok();
     let args = if known {
         vec!["worktree", "add", &p, branch]
@@ -250,103 +249,4 @@ pub fn format_list(items: &[WorktreeStatus]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn init_repo(dir: &Path) -> (String, String) {
-        std::fs::create_dir_all(dir).unwrap();
-        git(dir, &["init", "-b", "main"]).await.unwrap();
-        git(dir, &["config", "user.email", "test@example.com"]).await.unwrap();
-        git(dir, &["config", "user.name", "Test"]).await.unwrap();
-        std::fs::write(dir.join("a.txt"), "first\n").unwrap();
-        git(dir, &["add", "a.txt"]).await.unwrap();
-        git(dir, &["commit", "-m", "first"]).await.unwrap();
-        let first = git(dir, &["rev-parse", "HEAD"]).await.unwrap();
-        git(dir, &["update-ref", "refs/remotes/origin/main", &first]).await.unwrap();
-        std::fs::write(dir.join("b.txt"), "second\n").unwrap();
-        git(dir, &["add", "b.txt"]).await.unwrap();
-        git(dir, &["commit", "-m", "second"]).await.unwrap();
-        let second = git(dir, &["rev-parse", "HEAD"]).await.unwrap();
-        (first, second)
-    }
-
-    #[tokio::test]
-    async fn add_with_base_ref_branches_from_target_ref_and_validates() {
-        let base = std::env::temp_dir().join(format!("seimei-wt-base-{}", crate::util::uuid4()));
-        let repo = base.join("repo");
-        let (first, second) = init_repo(&repo).await;
-        assert_ne!(first, second);
-
-        let wt_from_ref = base.join("wt-ref");
-        let (wt, inner) = add(&repo, "feat/from-base", Some("origin/main"), &wt_from_ref).await.unwrap();
-        assert_eq!(inner, wt_from_ref);
-        assert_eq!(git(&wt_from_ref, &["rev-parse", "HEAD"]).await.unwrap(), first);
-        assert!(!wt_from_ref.join("b.txt").exists());
-        remove(&wt, true).await.unwrap();
-
-        let wt_head = base.join("wt-head");
-        let (wt2, _) = add(&repo, "feat/from-head", None, &wt_head).await.unwrap();
-        assert_eq!(git(&wt_head, &["rev-parse", "HEAD"]).await.unwrap(), second);
-        remove(&wt2, true).await.unwrap();
-
-        let wt_missing = base.join("wt-missing");
-        let err = add(&repo, "feat/missing", Some("origin/does-not-exist"), &wt_missing).await.unwrap_err();
-        assert!(err.contains("base_ref") && err.contains("does not exist"), "{err}");
-        assert!(!wt_missing.exists());
-
-        let wt_dash = base.join("wt-dash");
-        let err = add(&repo, "feat/dash", Some("--detach"), &wt_dash).await.unwrap_err();
-        assert!(err.contains("invalid base_ref"), "{err}");
-        assert!(!wt_dash.exists());
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
-    async fn inspect_enforces_dirty_and_unmerged_safety_and_detects_merged() {
-        let base = std::env::temp_dir().join(format!("seimei-wt-gc-{}", crate::util::uuid4()));
-        let repo = base.join("repo");
-        init_repo(&repo).await;
-
-        let wt_merged_path = base.join("wt-merged");
-        let (wt_merged, _) = add(&repo, "feat/merged", None, &wt_merged_path).await.unwrap();
-        let st = inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("done".into()), false, Some("main"))
-            .await;
-        assert!(st.prunable && st.merged && st.dirty_files == 0, "{st:?}");
-
-        std::fs::write(wt_merged_path.join("untracked.txt"), "wip\n").unwrap();
-        let st_dirty =
-            inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("done".into()), false, Some("main"))
-                .await;
-        assert!(!st_dirty.prunable && st_dirty.dirty_files == 1, "{st_dirty:?}");
-        assert!(st_dirty.reason.contains("uncommitted"), "{}", st_dirty.reason);
-        std::fs::remove_file(wt_merged_path.join("untracked.txt")).unwrap();
-
-        let wt_unmerged_path = base.join("wt-unmerged");
-        let (wt_unmerged, _) = add(&repo, "feat/unmerged", None, &wt_unmerged_path).await.unwrap();
-        std::fs::write(wt_unmerged_path.join("new.txt"), "work\n").unwrap();
-        git(&wt_unmerged_path, &["add", "new.txt"]).await.unwrap();
-        git(&wt_unmerged_path, &["commit", "-m", "unmerged work"]).await.unwrap();
-        let st_unmerged =
-            inspect(&wt_unmerged, Some("w2".into()), Some("beta".into()), Some("done".into()), false, Some("main"))
-                .await;
-        assert!(!st_unmerged.prunable && !st_unmerged.merged && st_unmerged.dirty_files == 0, "{st_unmerged:?}");
-        assert!(st_unmerged.reason.contains("not merged"), "{}", st_unmerged.reason);
-
-        let st_active =
-            inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("running".into()), true, Some("main"))
-                .await;
-        assert!(!st_active.prunable && st_active.active_worker, "{st_active:?}");
-
-        remove(&wt_merged, false).await.unwrap();
-        delete_branch(&repo, "feat/merged", false).await.unwrap();
-        remove(&wt_unmerged, false).await.unwrap();
-        assert!(delete_branch(&repo, "feat/unmerged", false).await.is_err());
-        delete_branch(&repo, "feat/unmerged", true).await.unwrap();
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }

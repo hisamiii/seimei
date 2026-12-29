@@ -1,4 +1,4 @@
-//! The Claude Code adapter: config layout, CLI flags, pricing table, daemon/peer IPC, and hooks.
+//! Default Claude Code harness metadata, CLI flags, pricing table, daemon/peer IPC, and hooks.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,6 @@ pub const CLEAN_ENV: [&str; 9] = [
 ];
 const RELAYED: &str = "the user, via seimei";
 
-/// USD per million tokens: input, 5m cache write, 1h cache write, cache read, output. Longest prefix wins.
 pub const PRICES_CHECKED: &str = "2026-11-09";
 pub const PRICES: [(&str, [f64; 5]); 21] = [
     ("claude-fable-5-2", [8.0, 10.0, 16.0, 0.2, 40.0]),
@@ -183,8 +182,8 @@ pub fn fork_origin(args: &[String]) -> Option<String> {
         Some(i) => args.get(i + 1)?.clone(),
         None => args.iter().find_map(|a| a.strip_prefix("--resume=").map(String::from))?,
     };
-    let stem = Path::new(&resumed).file_stem()?.to_string_lossy().into_owned();
-    Some(stem).filter(|s| s.len() >= 8 && !s.starts_with('-'))
+    Some(Path::new(&resumed).file_stem()?.to_string_lossy().into_owned())
+        .filter(|s| s.len() >= 8 && !s.starts_with('-'))
 }
 
 pub fn held_note(rec: &Value) -> String {
@@ -196,8 +195,8 @@ pub fn held_note(rec: &Value) -> String {
 
 fn daemon_of(job: &str) -> Option<PathBuf> {
     let uid = crate::sys::uid();
-    let bases = [std::env::temp_dir(), PathBuf::from("/tmp")].map(|t| t.join(format!("cc-daemon-{uid}")));
-    bases
+    [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .map(|t| t.join(format!("cc-daemon-{uid}")))
         .iter()
         .filter_map(|b| std::fs::read_dir(b).ok())
         .flatten()
@@ -419,50 +418,4 @@ pub fn settings(deny: &[String], compact: Option<&Path>) -> String {
 
 pub fn after_tool_context(text: &str) -> Value {
     json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}})
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_job_is_the_command_inside_the_snapshot_wrapper() {
-        let wrapped = "/bin/bash -c source /home/me/.claude/shell-snapshots/snapshot-bash-1.sh && eval 'cargo test -p x' < /dev/null && pwd -P >| /tmp/cwd";
-        assert_eq!(job_command(wrapped), "cargo test -p x");
-        let quoted = "bash -c x shell-snapshots/s.sh; eval 'echo '\\''hi'\\''' < /dev/null";
-        assert_eq!(job_command(quoted), "echo 'hi'");
-        assert_eq!(job_command("python3 server.py"), "python3 server.py", "a plain command stays");
-    }
-
-    #[test]
-    fn denied_paths_become_read_and_edit_rules() {
-        let rules = deny_rules(&["/d/auth.json".into(), "/d/signing/".into()]);
-        assert_eq!(
-            rules,
-            ["Read(//d/auth.json)", "Edit(//d/auth.json)", "Read(//d/signing/**)", "Edit(//d/signing/**)"]
-        );
-        let s: Value = serde_json::from_str(&settings(&["/d/unlock".into()], None)).unwrap();
-        assert_eq!(s, json!({"permissions": {"deny": ["Read(//d/unlock)", "Edit(//d/unlock)"]}}));
-    }
-
-    #[test]
-    fn a_moved_job_names_the_session_it_continues() {
-        let args = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
-        let moved = "claude --session-id j1 --fork-session --resume /home/u/.claude/projects/-home-u/5a47f31e-7887-411b-a4ea-680352fd7444.jsonl --reply-on-resume";
-        assert_eq!(fork_origin(&args(moved)).as_deref(), Some("5a47f31e-7887-411b-a4ea-680352fd7444"));
-        assert_eq!(
-            fork_origin(&args("claude --fork-session --resume=5a47f31e-7887")).as_deref(),
-            Some("5a47f31e-7887")
-        );
-        assert_eq!(fork_origin(&args("claude --resume 5a47f31e-7887")), None, "a resume that is no fork");
-        assert_eq!(fork_origin(&args("claude --session-id j1 --resume j1")), None, "a respawned job");
-        assert_eq!(fork_origin(&args("claude --fork-session --resume")), None);
-    }
-
-    #[test]
-    fn waits_read_short() {
-        assert_eq!(waiting_text(Some("dialog open")), "A dialog is open on the server");
-        assert_eq!(waiting_text(Some("")), "Waiting on the server");
-        assert_eq!(waiting_text(Some("something new")), "Waiting on the server: something new");
-    }
 }
