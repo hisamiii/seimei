@@ -533,7 +533,7 @@ async function tick(t, undo = true) {
   // Shown at once; the board that comes back over the stream confirms it
   t.state = done ? 'done' : 'open';
   t.done_at = done ? Date.now() / 1000 : null;
-  syncNeedsBadge();
+  syncTaskCounts();
   renderTasks();
   try {
     await post(`api/tasks/${encodeURIComponent(t.id.replace(/^#/, ''))}/tick`, { done });

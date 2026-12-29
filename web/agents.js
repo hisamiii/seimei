@@ -1437,9 +1437,9 @@ function details() {
       if (m?.metrics && P?.id === id && infoList.isConnected) for (const [k, v] of workerMetrics(m.metrics)) fact(k, v);
     });
   }
-  if (infoList.childElementCount) body.push(infoList);
+  if (infoList.childElementCount) body.push(el('p', 'lab', 'Details'), infoList);
 
-  const actions = el('div', 'dactions');
+  const actions = el('div', 'dactions sheet-foot');
   if (P.kind === 'worker' && !['laptop', 'released'].includes(r.state) && r.started !== false) actions.append(laptopButton(r));
   if (P.kind === 'worker' && ACTIVE.has(r.state)) actions.append(stopButton(r, 'worker', P.id));
   if (P.kind === 'session' && sessionStoppable(r)) actions.append(stopButton(r, 'session', P.id));
