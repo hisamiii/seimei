@@ -1,16 +1,15 @@
 import { api, login, supported } from './passkey.js';
 import { init as initTheme } from './theme.js';
+import { $, svg, ICON } from './dom.js';
 
 initTheme(false);
-
-const $ = (id) => document.getElementById(id);
-
-// Logged out: no conversations stay in this browser (util.js keeps them while logged in).
 try {
   for (const k of Object.keys(localStorage)) if (k.startsWith('seimei.keep.')) localStorage.removeItem(k);
 } catch {}
+
 const err = $('err');
 const say = (text) => { err.textContent = text; };
+$('passkey').prepend(svg(ICON.passkey, 20));
 
 if (!supported()) {
   $('passkey').hidden = true;

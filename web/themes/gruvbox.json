@@ -75,6 +75,8 @@
   "error-container": "#eecfac",
   "on-error-container": "#4e0003",
   "on-warn": "#ffffff",
+  "on-error": "#ffffff",
+  "on-ok": "#ffffff",
   "tints": [
    "#076678",
    "#79740e",

@@ -1,21 +1,12 @@
 /* Lightweight M3E loading indicator: pure CSS rotating cookie-9 shape, zero canvas work, 0fps when idle/blurred. */
 .loader {
-  flex: none;
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
+  flex: none; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
   background: var(--primary-container);
 }
 .loader.bare { background: none; }
 .loader > i {
-  display: block;
-  width: 28px;
-  height: 28px;
-  background: var(--loader-bg, var(--primary));
-  clip-path: var(--shape-cookie9);
-  animation: loader-turn 3.6s linear infinite;
+  display: block; width: 28px; height: 28px; background: var(--loader-bg, var(--primary));
+  clip-path: var(--shape-cookie9); animation: loader-turn 3.6s linear infinite;
 }
 .loader.small { width: 28px; height: 28px; }
 .loader.small > i { width: 18px; height: 18px; }
@@ -25,6 +16,4 @@
   50% { transform: rotate(180deg) scale(.9); }
   100% { transform: rotate(360deg) scale(1); }
 }
-@media (prefers-reduced-motion: reduce) {
-  .loader > i { animation: none; }
-}
+@media (prefers-reduced-motion: reduce) { .loader > i { animation: none; } }

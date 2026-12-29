@@ -1,7 +1,6 @@
 // WebAuthn glue: the server sends options as JSON with base64url fields, the browser wants ArrayBuffers.
-
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+export const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 
 export const supported = () => !!window.PublicKeyCredential;
 
@@ -30,7 +29,6 @@ function toJSON(c) {
   return out;
 }
 
-// Returns { ok } or { ok: false, status, cancelled }.
 export async function login() {
   const o = await api('api/auth/passkey/options');
   if (!o.ok) return { ok: false, status: o.status };
@@ -38,11 +36,8 @@ export async function login() {
   opts.challenge = unb64(opts.challenge);
   opts.allowCredentials = (opts.allowCredentials || []).map((c) => ({ ...c, id: unb64(c.id) }));
   let cred;
-  try {
-    cred = await navigator.credentials.get({ publicKey: opts });
-  } catch {
-    return { ok: false, cancelled: true };
-  }
+  try { cred = await navigator.credentials.get({ publicKey: opts }); }
+  catch { return { ok: false, cancelled: true }; }
   const r = await api('api/auth/passkey/login', toJSON(cred));
   return { ok: r.ok, status: r.status };
 }
@@ -55,11 +50,8 @@ export async function register(name) {
   opts.user.id = unb64(opts.user.id);
   opts.excludeCredentials = (opts.excludeCredentials || []).map((c) => ({ ...c, id: unb64(c.id) }));
   let cred;
-  try {
-    cred = await navigator.credentials.create({ publicKey: opts });
-  } catch (e) {
-    return { ok: false, cancelled: e.name === 'NotAllowedError', exists: e.name === 'InvalidStateError' };
-  }
+  try { cred = await navigator.credentials.create({ publicKey: opts }); }
+  catch (e) { return { ok: false, cancelled: e.name === 'NotAllowedError', exists: e.name === 'InvalidStateError' }; }
   const r = await api('api/auth/passkey/register', { credential: toJSON(cred), name });
   return { ok: r.ok, status: r.status };
 }

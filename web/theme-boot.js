@@ -1,5 +1,4 @@
 // Puts the last theme's tokens back before the first paint (theme.js saves them), so a light theme never flashes dark.
-// Skips cached vars when no local override is saved and the server's [theme] signature changed, letting fresh CSS vars paint.
 try {
   const t = JSON.parse(localStorage.getItem('seimei.themeVars') || 'null');
   const saved = localStorage.getItem('seimei.theme');
