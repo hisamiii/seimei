@@ -16,7 +16,7 @@ class CallService : BaseCallService() {
         fun start(ctx: Context, api: Api, speed: Double?): Boolean =
             startWith(ctx, api, speed, Prefs(ctx).voiceEcho)
 
-        override fun saveEcho(ctx: Context, echo: Float) {
+        override fun saveEcho(ctx: Context, echo: Double) {
             Prefs(ctx).voiceEcho = echo
         }
     }
@@ -35,8 +35,8 @@ class CallService : BaseCallService() {
         return Notification.Builder(this, "call").setSmallIcon(R.drawable.ic_notify).setColor(Push.accent(this))
             .setContentTitle("Voice call").setContentText(c?.label ?: "").setContentIntent(open).setOngoing(true)
             .setCategory(Notification.CATEGORY_CALL).setWhen(since).setShowWhen(true).setUsesChronometer(true)
-            .addAction(action(if (c?.muted == true) "Unmute" else "Mute", MUTE, 1))
-            .addAction(action("Hang up", HANG_UP, 2))
+            .addAction(action(if (c?.muted == true) "Unmute" else "Mute", CallServiceHost.MUTE, 1))
+            .addAction(action("Hang up", CallServiceHost.HANG_UP, 2))
             .build()
     }
 }

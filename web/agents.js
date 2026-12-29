@@ -317,11 +317,27 @@ export function row(x, q = '') {
   return b;
 }
 
-export function group(title, cls, items, q) {
+const rowCache = new Map();
+
+function rowSig(x, q) {
+  return `${x.kind}|${x.id}|${x.state}|${x.name}|${x.line}|${x.project}|${x.unread || 0}|${x.fresh ? 1 : 0}|${x.quiet ? 1 : 0}|${x.archived ? 1 : 0}|${x.sent ? 1 : 0}|${Math.floor(x.since || 0)}|${q || ''}`;
+}
+
+function cachedRow(x, q) {
+  const key = `${x.kind}:${x.id}`;
+  const sig = rowSig(x, q);
+  const hit = rowCache.get(key);
+  if (hit && hit.sig === sig) return hit.node;
+  const node = row(x, q);
+  rowCache.set(key, { sig, node });
+  return node;
+}
+
+export function group(title, cls, items, q, useCache = false) {
   const sec = el('section', `agroup ${cls}`);
   const h = el('h2', null, title);
   h.hidden = !title;
-  sec.append(h, ...items.map((x) => row(x, q)));
+  sec.append(h, ...items.map((x) => (useCache ? cachedRow(x, q) : row(x, q))));
   return sec;
 }
 
@@ -402,14 +418,16 @@ function renderAgents() {
   const by = (st) => items.filter((x) => x.state === st).sort((a, b) => b.since - a.since);
   const ask = by('ask'), work = by('work'), idle = by('idle');
   const parts = [];
-  if (ask.length) parts.push(group('Needs you', 'ask', ask));
-  if (work.length) parts.push(group('Working', 'work', work));
-  if (idle.length) parts.push(group('Idle', 'idle', idle));
+  const used = new Set();
+  const track = (list) => { for (const x of list) used.add(`${x.kind}:${x.id}`); return list; };
+  if (ask.length) parts.push(group('Needs you', 'ask', track(ask), '', true));
+  if (work.length) parts.push(group('Working', 'work', track(work), '', true));
+  if (idle.length) parts.push(group('Idle', 'idle', track(idle), '', true));
   // One given to the user (released) is with their sessions now.
   const done = (all || S.workers).filter((w) => !ACTIVE.has(w.state) && !w.archived && w.state !== 'released').sort((a, b) => b.updated - a.updated);
   if (done.length) {
     const shown = showAll ? done : done.slice(0, 15);
-    parts.push(group('Finished', 'done', shown.map(fromWorker)));
+    parts.push(group('Finished', 'done', track(shown.map(fromWorker)), '', true));
     if (done.length > shown.length) {
       const more = el('button', 'older sl', `Show all ${done.length}`);
       more.type = 'button';
@@ -417,6 +435,7 @@ function renderAgents() {
       parts.push(more);
     }
   }
+  for (const k of rowCache.keys()) if (!used.has(k)) rowCache.delete(k);
   const archCount = archived().length;
   if (archCount) parts.push(arch.row(`${archCount} archived agent${archCount === 1 ? '' : 's'}`));
   if (!parts.length) {
@@ -1014,16 +1033,12 @@ function add(events, reset = false) {
         const keepIds = new Set(P.raw.filter((e) => e.id != null).map((e) => String(e.id)));
         for (const k of P.byId.keys()) if (!keepIds.has(k)) P.byId.delete(k);
       }
-      if (P.pinned && P.thread.childElementCount > KEEP_PAGE + 60) {
-        const keep = P.raw;
-        resetTimeline();
-        for (const ev of keep) {
-          if (ev.id != null) P.byId.set(String(ev.id), ev);
-          if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
-          P.renderer.add(ev);
+      const domCap = P.pinned ? KEEP_PAGE + 60 : KEEP_PAGE * 3;
+      const trimTo = P.pinned ? KEEP_PAGE : KEEP_PAGE * 2;
+      if (P.thread.childElementCount > domCap) {
+        while (P.thread.childElementCount > trimTo && P.thread.firstElementChild) {
+          P.thread.firstElementChild.remove();
         }
-        if (keep.length) P.empty?.remove();
-        P.raw = keep;
       }
     }
   }

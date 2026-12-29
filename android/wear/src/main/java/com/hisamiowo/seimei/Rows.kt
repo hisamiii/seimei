@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -274,7 +275,10 @@ fun Pill(
 
 // ---------- pictures ----------
 
-private val pictures = LruCache<String, ImageBitmap>(24)
+private val pictures = object : LruCache<String, ImageBitmap>(4_096) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int =
+        maxOf(1, value.asAndroidBitmap().allocationByteCount / 1024)
+}
 
 /** A picture seimei or an agent showed, as the server's thumbnail. */
 @Composable

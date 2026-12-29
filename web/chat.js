@@ -1560,12 +1560,15 @@ export function onDelta(text, lane, re = null) {
 
 const MAX_DOM = 600;
 const TRIM_TO = 450;
+// Hard ceiling even when scrolled up so long unpinned sessions never grow DOM unbounded.
+const HARD_MAX_DOM = 1600;
+const HARD_TRIM_TO = 1200;
 
-function trimLane(box) {
-  if (box.childElementCount <= MAX_DOM) return false;
+function trimLane(box, maxDom = MAX_DOM, trimTo = TRIM_TO) {
+  if (box.childElementCount <= maxDom) return false;
   const kids = box.children;
   let cutId = 0;
-  for (let i = Math.max(0, kids.length - TRIM_TO); i < kids.length; i++) {
+  for (let i = Math.max(0, kids.length - trimTo); i < kids.length; i++) {
     const id = Number(kids[i].dataset.id);
     if (id > 0) { cutId = id; break; }
   }
@@ -1590,8 +1593,10 @@ function trimLane(box) {
   return removed;
 }
 
-function trimLiveDom() {
-  const trimmed = trimLane(thread) | trimLane(traj);
+function trimLiveDom(hard = false) {
+  const maxDom = hard ? HARD_MAX_DOM : MAX_DOM;
+  const trimTo = hard ? HARD_TRIM_TO : TRIM_TO;
+  const trimmed = trimLane(thread, maxDom, trimTo) | trimLane(traj, maxDom, trimTo);
   if (!trimmed) return;
   // Clamp firstId to the oldest kept DOM element across both lanes so loadOlder never duplicates kept cards or messages.
   let minId = Infinity;
@@ -1616,7 +1621,7 @@ export function finishReplay() {
 // A logged event: draw it, keep the streaming reply last, and follow the bottom.
 export function addEvent(ev, replaying = false) {
   // The user's own message always comes into view, even sent while scrolled up.
-  const stick = nearBottom() || ev.type === 'user';
+  const stick = pinned || nearBottom() || ev.type === 'user';
   if (ev.id && firstId === null) {
     firstId = ev.id;
     older.hidden = olderT.hidden = firstId <= 1;
@@ -1640,12 +1645,16 @@ export function addEvent(ev, replaying = false) {
   if (live && !liveHoisted) live.parentNode.append(live);
   hello();
   if (stick) {
-    if (!replaying) trimLiveDom();
+    if (!replaying) trimLiveDom(false);
     toBottom();
-  }
-  else if (!replaying && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
-    missed++;
-    jumpState();
+  } else {
+    if (!replaying && (thread.childElementCount > HARD_MAX_DOM || traj.childElementCount > HARD_MAX_DOM)) {
+      trimLiveDom(true);
+    }
+    if (!replaying && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
+      missed++;
+      jumpState();
+    }
   }
   if (!replaying) say(spoken(ev));
 }
@@ -1962,6 +1971,7 @@ $('composer').addEventListener('submit', async (e) => {
   input.value = '';
   autosize();
   renderAttachments();
+  for (const a of sending) if (a.kind === 'file' && a.url) URL.revokeObjectURL(a.url);
   saveDraft(true);
   const reply = replyTo;
   quoteOff();

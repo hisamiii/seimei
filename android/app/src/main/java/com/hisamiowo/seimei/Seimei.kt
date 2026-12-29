@@ -20,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.FileProvider
 import androidx.lifecycle.viewModelScope
@@ -187,11 +188,16 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     private var firstId = 0L
     private var backgroundSince = 0L
-    private val images = LruCache<String, ImageBitmap>(48)
+    private val imageCacheKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceIn(16_384, 49_152)
+    private val images = object : LruCache<String, ImageBitmap>(imageCacheKb) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            maxOf(1, value.asAndroidBitmap().allocationByteCount / 1024)
+    }
     private var allFetched = 0L
     private var tasksStale = true
     private var lastSavedBoard: String? = null
 
+    override val policy = StreamPolicy(maxChatEvents = 800)
     override val isReady get() = phase == Phase.Ready
     override val clientName = "phone"
     override fun currentView() = when {
@@ -220,6 +226,12 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     override fun onChatReset() {
         firstId = 0
         hasOlder = false
+    }
+    override fun onChatTrimmed(firstKeptId: Long) {
+        if (firstKeptId > 0L) {
+            firstId = firstKeptId
+            hasOlder = firstId > 1L
+        }
     }
     override fun onExtraStreamEvent(type: String, ev: JSONObject) { if (type == "tasks") takeBoard(ev) }
     override fun onWorkersTaken() { if (tab == "agents") refreshAll() }
@@ -1477,6 +1489,12 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     /** The model reads static images up to 1568 px on the long side; animated GIFs bypass this and stay untouched. */
     private fun prepare(raw: ByteArray, mime: String): Attachment {
+        val gif = isGifBytes(raw)
+        if (gif && isAnimatedGif(raw) && raw.size <= MAX_MODEL_BYTES) {
+            val preview = decodePreview(raw, 256)
+                ?: ImageDecoder.decodeBitmap(ImageDecoder.createSource(raw)).asImageBitmap()
+            return Attachment.Photo(Base64.getEncoder().encodeToString(raw), preview, gif = true)
+        }
         var scaled = false
         val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(raw)) { dec, info, _ ->
             val side = maxOf(info.size.width, info.size.height)
@@ -1487,17 +1505,24 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             }
             dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         }
-        val gif = isGifBytes(raw)
-        if (gif && isAnimatedGif(raw) && raw.size <= MAX_MODEL_BYTES) {
-            return Attachment.Photo(Base64.getEncoder().encodeToString(raw), bmp.asImageBitmap(), gif = true)
-        }
         val lossless = mime in setOf("image/png", "image/gif", "image/webp")
         val bytes = if (!scaled && lossless && raw.size <= 3_500_000) raw else ByteArrayOutputStream().also {
             val flat = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
-            android.graphics.Canvas(flat).apply { drawColor(android.graphics.Color.WHITE); drawBitmap(bmp, 0f, 0f, null) }
-            flat.compress(Bitmap.CompressFormat.JPEG, 85, it)
+            try {
+                android.graphics.Canvas(flat).apply { drawColor(android.graphics.Color.WHITE); drawBitmap(bmp, 0f, 0f, null) }
+                flat.compress(Bitmap.CompressFormat.JPEG, 85, it)
+            } finally {
+                flat.recycle()
+            }
         }.toByteArray()
-        return Attachment.Photo(Base64.getEncoder().encodeToString(bytes), bmp.asImageBitmap(), gif = gif)
+        val small = decodePreview(raw, 256)
+        val preview = if (small != null) {
+            bmp.recycle()
+            small
+        } else {
+            bmp.asImageBitmap()
+        }
+        return Attachment.Photo(Base64.getEncoder().encodeToString(bytes), preview, gif = gif)
     }
 
     private suspend fun loadImage(key: String, apiPath: String, full: Boolean, cap: Int): ImageBitmap? {

@@ -35,7 +35,7 @@ open class CallServiceHost(
     private var app: Context? = null
 
     /** Starts a call: the microphone first, then the foreground service. */
-    protected fun startWith(ctx: Context, api: Api, speed: Double?, echo: Float): Boolean {
+    protected fun startWith(ctx: Context, api: Api, speed: Double?, echo: Double?): Boolean {
         if (call != null) return true
         val c = VoiceCall(ctx.applicationContext, api, speed, Barge.learned(echo), this, soft = soft)
         c.trackLevels = trackLevels
@@ -61,7 +61,7 @@ open class CallServiceHost(
         app?.let { saveEcho(it, call.echo) }
     }
 
-    protected open fun saveEcho(ctx: Context, echo: Float) {}
+    protected open fun saveEcho(ctx: Context, echo: Double) {}
 }
 
 /** Shared foreground service lifecycle for active voice calls. */

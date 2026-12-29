@@ -87,7 +87,8 @@ open class BasePrefs(ctx: Context, private val defaultServer: String) {
         set(v) = put("seen", v)
 }
 
-fun JSONObject.merged(o: JSONObject): JSONObject = JSONObject(toString()).apply {
+fun JSONObject.merged(o: JSONObject): JSONObject = JSONObject().apply {
+    this@merged.keys().forEach { put(it, this@merged.get(it)) }
     o.keys().forEach { put(it, o.get(it)) }
 }
 
@@ -135,6 +136,7 @@ data class StreamPolicy(
 )
 
 private const val PAGE_DRAWN_MAX = Store.PAGE_KEEP * 3 / 2
+private const val SEEN_CAP = 200
 
 /**
  * The page of one agent: a shikigami ("worker", by id), one of the user's sessions ("session", by pid), or a side thread ("thread", by id).
@@ -182,9 +184,17 @@ class Page(val kind: String, id: String) {
     internal val poke = Channel<Unit>(Channel.CONFLATED)
     // Events drawn into chat since it was last drawn anew from raw.
     private var drawn = 0
+    // Incremental index of raw event ids -> index in raw so per-tick updates do not rescan all 400 events.
+    private val byId = HashMap<String, Int>()
+
+    private fun reindex(list: List<JSONObject>) {
+        byId.clear()
+        list.forEachIndexed { i, e -> e.opt("id")?.toString()?.let { byId[it] = i } }
+    }
 
     private fun redraw(list: List<JSONObject>) {
         raw = list.takeLast(Store.PAGE_KEEP)
+        reindex(raw)
         chat = Chat()
         raw.forEach(chat::add)
         drawn = raw.size
@@ -218,15 +228,14 @@ class Page(val kind: String, id: String) {
             return finish(evs, reset = true)
         }
         if (evs.isEmpty()) return false
-        val byId = HashMap<String, Int>(raw.size)
-        raw.forEachIndexed { i, e -> e.opt("id")?.toString()?.let { byId[it] = i } }
+        if (byId.isEmpty() && raw.isNotEmpty()) reindex(raw)
         val merged = raw.toMutableList()
         val fresh = ArrayList<JSONObject>()
         var replaced = false
         for (e in evs) {
             val id = e.opt("id")?.toString()
             val pos = id?.let(byId::get)
-            if (pos != null) {
+            if (pos != null && pos < merged.size) {
                 val prev = merged[pos]
                 if (e.str("text") != prev.str("text") || e.str("summary") != prev.str("summary") || e.str("command") != prev.str("command")) {
                     merged[pos] = e
@@ -246,7 +255,9 @@ class Page(val kind: String, id: String) {
             // Rows stay bounded on a long session: past the cap they are drawn anew from the events raw keeps.
             redraw(merged)
         } else {
-            raw = merged.takeLast(Store.PAGE_KEEP)
+            val trimmed = merged.size > Store.PAGE_KEEP
+            raw = if (trimmed) merged.takeLast(Store.PAGE_KEEP) else merged
+            if (trimmed) reindex(raw)
             fresh.forEach(chat::add)
             drawn += fresh.size
         }
@@ -384,6 +395,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected open fun onHistoryMeta(r: JSONObject) {}
     protected open fun onHistoryLoaded() = rebuild()
     protected open fun onChatReset() {}
+    protected open fun onChatTrimmed(firstKeptId: Long) {}
     protected open fun onChatEvent(ev: JSONObject) {}
     protected open fun onExtraStreamEvent(type: String, ev: JSONObject) {}
     protected open fun onWorkersTaken() {}
@@ -737,6 +749,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             val trimmed = events.size > policy.maxChatEvents
             if (trimmed) {
                 events = ArrayList(events.takeLast(Store.CHAT_KEEP))
+                onChatTrimmed(events.firstOrNull()?.optLong("id", 0L) ?: 0L)
                 rebuild()
             } else {
                 route(ev)
@@ -791,17 +804,25 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     }
 
     private fun takeSessions(list: List<JSONObject>) {
-        // A session seen for the first time starts read; only turns that end after that get marked.
-        var fresh = false
-        val s = JSONObject(seen.toString())
-        for (x in list) {
-            val id = x.str("session_id")
-            if (id.isNotEmpty() && !s.has(id)) {
-                s.put(id, if (x.str("status") == "busy") 0.0 else x.optDouble("active", 0.0))
-                fresh = true
+        // A session seen for the first time starts read; only copy/persist seen when an unseen session arrives.
+        if (list.any { val id = it.str("session_id"); id.isNotEmpty() && !seen.has(id) }) {
+            val s = JSONObject().apply { seen.keys().forEach { put(it, seen.get(it)) } }
+            for (x in list) {
+                val id = x.str("session_id")
+                if (id.isNotEmpty() && !s.has(id)) {
+                    s.put(id, if (x.str("status") == "busy") 0.0 else x.optDouble("active", 0.0))
+                }
+            }
+            if (s.length() > SEEN_CAP) {
+                val keep = s.keys().asSequence().map { it to s.optDouble(it, 0.0) }
+                    .sortedByDescending { it.second }.take(SEEN_CAP)
+                val capped = JSONObject()
+                for ((k, v) in keep) capped.put(k, v)
+                saveSeen(capped)
+            } else {
+                saveSeen(s)
             }
         }
-        if (fresh) saveSeen(s)
         sessions = list
         page?.takeIf { it.kind == "session" }?.let { pg ->
             list.firstOrNull { it.optLong("pid").toString() == pg.id }?.let { pg.row = pg.row.merged(it) }

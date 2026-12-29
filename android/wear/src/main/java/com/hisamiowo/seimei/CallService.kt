@@ -20,7 +20,7 @@ class CallService : BaseCallService() {
         fun start(ctx: Context, api: Api, speed: Double?): Boolean =
             startWith(ctx, api, speed, Prefs(ctx).voiceEcho)
 
-        override fun saveEcho(ctx: Context, echo: Float) {
+        override fun saveEcho(ctx: Context, echo: Double) {
             Prefs(ctx).voiceEcho = echo
         }
     }
@@ -44,9 +44,9 @@ class CallService : BaseCallService() {
         val b = NotificationCompat.Builder(this, "call").setSmallIcon(R.drawable.ic_notify)
             .setContentTitle("Voice call").setContentText(c?.label ?: "").setContentIntent(open).setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_CALL).setWhen(since).setShowWhen(true).setUsesChronometer(true)
-            .addAction(action(if (c?.muted == true) "Unmute" else "Mute", MUTE, 1))
-            .addAction(action("Hang up", HANG_UP, 2))
-        OngoingActivity.Builder(this, ID, b).setStaticIcon(R.drawable.ic_notify).setTouchIntent(open).setCategory(NotificationCompat.CATEGORY_CALL)
+            .addAction(action(if (c?.muted == true) "Unmute" else "Mute", CallServiceHost.MUTE, 1))
+            .addAction(action("Hang up", CallServiceHost.HANG_UP, 2))
+        OngoingActivity.Builder(this, CallServiceHost.ID, b).setStaticIcon(R.drawable.ic_notify).setTouchIntent(open).setCategory(NotificationCompat.CATEGORY_CALL)
             .setStatus(Status.Builder().addTemplate("#time#").addPart("time", Status.StopwatchPart(since)).build())
             .build().apply(this)
         return b.build()
