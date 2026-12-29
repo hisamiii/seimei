@@ -297,6 +297,13 @@ pub fn save_json(path: &Path, data: &impl Serialize) {
     }
 }
 
+/// Compact atomic JSON write for large state files whose save may fail without stopping anything.
+pub fn save_json_compact(path: &Path, data: &impl Serialize) {
+    if let Err(e) = write_json_compact(path, data) {
+        eprintln!("seimei: saving {}: {e}", path.display());
+    }
+}
+
 /// When a file last changed, as a unix time; 0 when it cannot be read.
 pub fn mtime(path: &Path) -> f64 {
     let t = std::fs::metadata(path).and_then(|m| m.modified()).ok();

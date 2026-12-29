@@ -2038,10 +2038,15 @@ impl Tools {
         }
         let archived = a["archived"] == true;
         let rows: Vec<Value> = if archived {
-            let mut old: Vec<_> =
-                self.pool.all().iter().map(|w| w.rec()).filter(|r| self.pool.archive.worker(r)).collect();
-            old.sort_by(|x, y| y.updated.total_cmp(&x.updated));
-            old.iter().take(50).map(|r| self.pool.info(r)).collect()
+            let board_now = self.pool.board.lock().unwrap().current_map();
+            self.pool
+                .archived_list(50)
+                .into_iter()
+                .map(|r| {
+                    let now_t = board_now.get(&r.id).cloned();
+                    self.pool.info_with_now(&r, now_t)
+                })
+                .collect()
         } else {
             let listing = self.pool.listing();
             (listing["list"].as_array().into_iter().flatten()).filter(|w| w["archived"] != true).cloned().collect()

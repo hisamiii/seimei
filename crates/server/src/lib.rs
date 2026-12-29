@@ -2092,24 +2092,28 @@ async fn usage_view(State(app): Shared, Query(q): Query<HashMap<String, String>>
 async fn usage_today(State(app): Shared) -> Response {
     blocking_json(move || {
         let own = app.pool.own_sessions();
-        let mut meta = app.pool.session_meta(&app.worker_events);
-        if let Some(sid) = app.dispatcher.session_id() {
-            let ds = app.dispatcher.state();
-            let busy = ds["busy"] == true;
-            meta.entry(sid).or_insert_with(|| seimei_core::usage::SessionMeta {
-                state: if busy { "working".into() } else { "idle".into() },
-                model: ds["model"].as_str().unwrap_or("").to_string(),
-                effort: ds["effort"].as_str().unwrap_or("").to_string(),
-                cwd: ds["cwd"].as_str().unwrap_or("").to_string(),
-                ..seimei_core::usage::SessionMeta::default()
-            });
-        }
-        app.usage.today_enriched(
+        app.usage.today_enriched_with(
             &app.cost,
             &seimei_core::agy::default_root(),
             &seimei_core::usage_cache::default_codex_root(),
             &own,
-            &meta,
+            |wanted| {
+                let mut meta = app.pool.session_meta_for(&app.worker_events, Some(wanted));
+                if let Some(sid) = app.dispatcher.session_id()
+                    && wanted.contains(&sid)
+                {
+                    let ds = app.dispatcher.state();
+                    let busy = ds["busy"] == true;
+                    meta.entry(sid).or_insert_with(|| seimei_core::usage::SessionMeta {
+                        state: if busy { "working".into() } else { "idle".into() },
+                        model: ds["model"].as_str().unwrap_or("").to_string(),
+                        effort: ds["effort"].as_str().unwrap_or("").to_string(),
+                        cwd: ds["cwd"].as_str().unwrap_or("").to_string(),
+                        ..seimei_core::usage::SessionMeta::default()
+                    });
+                }
+                meta
+            },
         )
     })
     .await
@@ -2141,20 +2145,7 @@ async fn audit(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> 
 }
 
 async fn workers_all(State(app): Shared) -> Response {
-    let rows: Vec<Value> = app
-        .pool
-        .newest_first()
-        .into_iter()
-        .take(200)
-        .map(|w| {
-            let rec = w.rec();
-            let mut row = app.pool.info(&rec);
-            // The task too, trimmed: the Archived list searches it.
-            row["task"] = json!(seimei_core::util::chars(&rec.task, 400));
-            row
-        })
-        .collect();
-    ok(json!({"workers": rows}))
+    blocking_json(move || json!({"workers": app.pool.all_rows(200)})).await
 }
 
 /// Events a worker's page loads at most at once.

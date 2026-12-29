@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -37,7 +37,18 @@ use crate::tasks::{Board, Fields};
 use crate::transcripts::{brief, project_of};
 use crate::uploads::Uploads;
 use crate::usage::Usage;
-use crate::util::{as_text, chars, far, hex, now, random_bytes, read_state, save_json, sh_quote, uuid4};
+use crate::util::{
+    append_line, as_text, chars, far, file_sig, hex, now, random_bytes, read_state, save_json_compact, sh_quote, uuid4,
+};
+
+/// Ended workers older than this move out of hot `workers.json` into append-only `workers-archive.jsonl`.
+pub const HOT_ARCHIVE_AGE: f64 = 14.0 * 24.0 * 3600.0;
+/// Maximum finished workers kept in hot `workers.json` before older ones roll to `workers-archive.jsonl`.
+pub const HOT_FINISHED_CAP: usize = 200;
+/// Coalescing window for debounced `workers.json` / `threads.json` background saves.
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Maximum cached per-worker `scan_user_events` entries held in memory.
+const USER_EV_CACHE_CAP: usize = 512;
 
 pub mod claude; // lint: allow scoped-name
 mod thread;
@@ -721,6 +732,11 @@ impl Worker {
     /// Its record as it is now.
     pub fn rec(&self) -> Record {
         self.rec.lock().unwrap().clone()
+    }
+
+    /// Reads fields from the worker's record under its lock without cloning `Record`.
+    pub fn with_rec<R>(&self, f: impl FnOnce(&Record) -> R) -> R {
+        f(&self.rec.lock().unwrap())
     }
 
     pub fn name(&self) -> String {
@@ -3390,16 +3406,43 @@ pub struct Pool {
     peer_lock: Mutex<PeerState>,
     /// Held from the snapshot to the rename: a slower save of an older list must not land last.
     saving: Mutex<()>,
+    /// Dirty flags and coalescing flag for debounced `spawn_blocking` saves of workers.json / threads.json.
+    save_workers_dirty: AtomicBool,
+    save_threads_dirty: AtomicBool,
+    save_pending: AtomicBool,
+    /// Path to append-only historical worker archive (`workers-archive.jsonl`).
+    archive_path: PathBuf,
+    /// Number of distinct workers stored only in `workers-archive.jsonl`.
+    archived_count: AtomicUsize,
+    /// Lightweight `(session_id -> "shikigami <name>")` index for archived workers so `own_sessions()` stays O(1) without holding full `Record`s.
+    archived_sessions: Mutex<HashMap<String, String>>,
+    /// Cached `scan_user_events` per worker keyed by `(len, mtime_sec, mtime_nsec)` to avoid rescanning cold `.jsonl` logs.
+    user_ev_cache: Mutex<HashMap<String, ((u64, i64, i64), Vec<Value>)>>,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.flush_saves_sync();
+    }
 }
 
 impl Pool {
     pub fn new(state: &Path, mode: &str, about: &str, parts: Parts) -> std::io::Result<Arc<Pool>> {
         let dir = state.join("workers");
         let path = state.join("workers.json");
+        let archive_path = state.join("workers-archive.jsonl");
         let archive = Archive::new(&state.join("archive.json"));
         let logs = load_records(state, "workers", |r| crate::archive::ENDED.contains(&r.state.as_str()))?;
         let threads =
             load_records(state, "threads", |r| crate::archive::ENDED.contains(&r.state.as_str()) || archive.thread(r))?;
+        let hot_ids: HashSet<String> = logs.iter().map(|(r, _)| r.id.clone()).collect();
+        let archived_recs = load_archive_records(&archive_path, &hot_ids);
+        let archived_count = archived_recs.len();
+        let archived_sessions: HashMap<String, String> = archived_recs
+            .into_iter()
+            .filter(|r| r.state != "released" && !r.session_id.is_empty())
+            .map(|r| (r.session_id, format!("shikigami {}", r.name)))
+            .collect();
         let pool = Arc::new_cyclic(|me: &Weak<Pool>| {
             let workers = logs.into_iter().map(|(rec, log)| Worker::new(rec, log, me.clone())).collect();
             let threads = threads.into_iter().map(|(rec, log)| Worker::new(rec, log, me.clone())).collect();
@@ -3444,8 +3487,17 @@ impl Pool {
                 warm_idle: Mutex::new(WarmPool::default()),
                 peer_lock: Mutex::new(PeerState::default()),
                 saving: Mutex::new(()),
+                save_workers_dirty: AtomicBool::new(false),
+                save_threads_dirty: AtomicBool::new(false),
+                save_pending: AtomicBool::new(false),
+                archive_path,
+                archived_count: AtomicUsize::new(archived_count),
+                archived_sessions: Mutex::new(archived_sessions),
+                user_ev_cache: Mutex::new(HashMap::new()),
             }
         });
+        // Roll historical ended workers out of hot workers.json on startup.
+        pool.archive_old_workers(HOT_ARCHIVE_AGE, HOT_FINISHED_CAP);
         // An ACP agent reaches its own tools through the plugin socket or HTTP MCP.
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.own.set(Box::new(move |id, tool, args| {
@@ -3561,7 +3613,10 @@ impl Pool {
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Worker>> {
-        self.workers.lock().unwrap().iter().find(|w| w.id == id).cloned()
+        if let Some(w) = self.workers.lock().unwrap().iter().find(|w| w.id == id).cloned() {
+            return Some(w);
+        }
+        self.load_archived_worker(|r| r.id == id)
     }
 
     /// By id, or the newest by that name.
@@ -3571,15 +3626,153 @@ impl Pool {
         if let Some(w) = ws.iter().find(|w| w.id == key) {
             return Some(w.clone());
         }
-        let created = |w: &Arc<Worker>| w.rec().created;
-        ws.into_iter().filter(|w| w.name() == key).max_by(|a, b| created(a).total_cmp(&created(b)))
+        let hot = ws
+            .into_iter()
+            .filter(|w| w.with_rec(|r| r.name == key))
+            .max_by(|a, b| a.with_rec(|r| r.created).total_cmp(&b.with_rec(|r| r.created)));
+        if hot.is_some() {
+            return hot;
+        }
+        self.load_archived_worker(|r| r.id == key || r.name == key)
     }
 
-    /// Every worker, newest first.
+    /// Every hot worker, newest first.
     pub fn newest_first(&self) -> Vec<Arc<Worker>> {
-        let mut ws: Vec<(f64, Arc<Worker>)> = self.all().into_iter().map(|w| (w.rec().created, w)).collect();
+        let mut ws: Vec<(f64, Arc<Worker>)> =
+            self.all().into_iter().map(|w| (w.with_rec(|r| r.created), w)).collect();
         ws.sort_by(|a, b| b.0.total_cmp(&a.0));
         ws.into_iter().map(|(_, w)| w).collect()
+    }
+
+    /// Loads one worker from `workers-archive.jsonl` (picking the newest matching record) with a cold log handle.
+    fn load_archived_worker(&self, pred: impl Fn(&Record) -> bool) -> Option<Arc<Worker>> {
+        if self.archived_count.load(Ordering::Relaxed) == 0 && !self.archive_path.exists() {
+            return None;
+        }
+        let hot_ids: HashSet<String> = self.workers.lock().unwrap().iter().map(|w| w.id.clone()).collect();
+        let rec = load_archive_records(&self.archive_path, &hot_ids)
+            .into_iter()
+            .filter(pred)
+            .max_by(|a, b| a.created.total_cmp(&b.created))?;
+        let log_path = self.dir.join(format!("{}.jsonl", rec.id));
+        let log = EventLog::open_cold(&log_path).ok()?;
+        Some(Worker::new(rec, log, self.me.clone()))
+    }
+
+    /// Moves ended workers older than `max_age_secs` (or beyond the newest `hot_finished_cap` ended workers) from hot `workers.json` into `workers-archive.jsonl`.
+    pub fn archive_old_workers(&self, max_age_secs: f64, hot_finished_cap: usize) -> usize {
+        // Respect lock order: board before pool/records.
+        let board_now = self.board.lock().unwrap().current_map();
+        let at = now();
+        let mut ended: Vec<(f64, String)> = Vec::new();
+        {
+            let ws = self.workers.lock().unwrap();
+            for w in ws.iter() {
+                let candidate = w.with_rec(|r| {
+                    crate::archive::ENDED.contains(&r.state.as_str())
+                        && !board_now.contains_key(&r.id)
+                        && r.updated
+                        > 0.0
+                        && r.state != "queued"
+                });
+                if candidate {
+                    ended.push((w.with_rec(|r| r.updated), w.id.clone()));
+                }
+            }
+        }
+        if ended.is_empty() {
+            return 0;
+        }
+        ended.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut to_archive: HashSet<String> = HashSet::new();
+        for (rank, (updated, id)) in ended.into_iter().enumerate() {
+            if rank >= hot_finished_cap || at - updated >= max_age_secs {
+                to_archive.insert(id);
+            }
+        }
+        if to_archive.is_empty() {
+            return 0;
+        }
+        let _saving = self.saving.lock().unwrap();
+        let mut removed = Vec::new();
+        {
+            let mut ws = self.workers.lock().unwrap();
+            let mut i = 0;
+            while i < ws.len() {
+                if to_archive.contains(&ws[i].id) {
+                    let w = ws.remove(i);
+                    removed.push(w.rec());
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if removed.is_empty() {
+            return 0;
+        }
+        let mut appended = 0usize;
+        let mut archived_sess = self.archived_sessions.lock().unwrap();
+        for rec in &removed {
+            if let Ok(line) = serde_json::to_string(rec)
+                && append_line(&self.archive_path, &line).is_ok()
+            {
+                appended += 1;
+                if rec.state != "released" && !rec.session_id.is_empty() {
+                    archived_sess.insert(rec.session_id.clone(), format!("shikigami {}", rec.name));
+                }
+            }
+        }
+        drop(archived_sess);
+        self.archived_count.fetch_add(appended, Ordering::Relaxed);
+        let hot_recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();
+        save_json_compact(&self.path, &hot_recs);
+        self.save_workers_dirty.store(false, Ordering::Release);
+        appended
+    }
+
+    /// Up to `limit` archived workers (both hot archived and historical `workers-archive.jsonl`), newest updated first.
+    pub fn archived_list(&self, limit: usize) -> Vec<Record> {
+        let mut hot_ids = HashSet::new();
+        let mut out: Vec<Record> = Vec::new();
+        for w in self.all() {
+            hot_ids.insert(w.id.clone());
+            w.with_rec(|r| {
+                if self.archive.worker(r) {
+                    out.push(r.clone());
+                }
+            });
+        }
+        if self.archived_count.load(Ordering::Relaxed) > 0 || self.archive_path.exists() {
+            out.extend(load_archive_records(&self.archive_path, &hot_ids));
+        }
+        out.sort_by(|x, y| y.updated.total_cmp(&x.updated));
+        out.truncate(limit);
+        out
+    }
+
+    /// Up to `limit` worker rows (hot + archived), newest created first, for `GET /api/workers`.
+    pub fn all_rows(&self, limit: usize) -> Vec<Value> {
+        let board_now = self.board.lock().unwrap().current_map();
+        let mut hot_ids = HashSet::new();
+        let mut recs: Vec<Record> = Vec::new();
+        for w in self.all() {
+            hot_ids.insert(w.id.clone());
+            recs.push(w.rec());
+        }
+        if self.archived_count.load(Ordering::Relaxed) > 0 || self.archive_path.exists() {
+            recs.extend(load_archive_records(&self.archive_path, &hot_ids));
+        }
+        recs.sort_by(|a, b| b.created.total_cmp(&a.created));
+        recs.into_iter()
+            .take(limit)
+            .map(|rec| {
+                let now_t = board_now.get(&rec.id).cloned();
+                let mut row = self.info_with_now(&rec, now_t);
+                // The task too, trimmed: the Archived list searches it.
+                row["task"] = json!(chars(&rec.task, 400));
+                row
+            })
+            .collect()
     }
 
     /// User-facing brand name from the server's push config.
@@ -3604,14 +3797,20 @@ impl Pool {
         for c in closing {
             let _ = c.await;
         }
+        self.flush_saves();
     }
 
     pub fn running(&self) -> usize {
-        self.all().iter().filter(|w| ACTIVE.contains(&w.state().as_str())).count()
+        self.all().iter().filter(|w| w.with_rec(|r| ACTIVE.contains(&r.state.as_str()))).count()
     }
 
     /// A worker's row for the lists.
     pub fn info(&self, r: &Record) -> Value {
+        self.info_with_now(r, self.current(&r.id))
+    }
+
+    /// A worker's row using a pre-snapshotted board current task to avoid per-row board locking.
+    pub fn info_with_now(&self, r: &Record, now_task: Option<(String, String)>) -> Value {
         let mode = r.mode.as_deref().filter(|m| !m.is_empty()).unwrap_or(&self.mode);
         let mut out = json!({"id": r.id, "name": r.name, "state": r.state, "cwd": r.cwd, "model": r.model,
             "harness": r.harness.as_deref().unwrap_or(harness::KIND), "effort": r.effort,
@@ -3644,7 +3843,7 @@ impl Pool {
             out["blocked_reason"] = json!(reason);
         }
         // What it works on now, from the board: the summon text is only its first task.
-        if let Some((id, title)) = self.current(&r.id) {
+        if let Some((id, title)) = now_task {
             out["now"] = json!({"id": id, "title": title});
         }
         out
@@ -3659,60 +3858,104 @@ impl Pool {
     pub fn drift_workers(&self, board: &Board) -> Vec<(String, String, String)> {
         self.all()
             .iter()
-            .map(|w| (w.id.clone(), w.rec()))
-            .filter(|(id, rec)| (!self.archive.worker(rec) && !rec.ephemeral) || board.current(id).is_some())
-            .map(|(id, rec)| (id, rec.name, rec.state))
+            .filter_map(|w| {
+                w.with_rec(|rec| {
+                    ((!self.archive.worker(rec) && !rec.ephemeral) || board.current(&w.id).is_some())
+                        .then(|| (w.id.clone(), rec.name.clone(), rec.state.clone()))
+                })
+            })
             .collect()
     }
 
     /// The Agents page's live list: active ones and those that ended in the last day, released ones aside.
     pub fn listing(&self) -> Value {
+        let board_now = self.board.lock().unwrap().current_map();
         let at = now();
-        let list: Vec<Value> = (self.all().iter())
-            .map(|w| w.rec())
-            .filter(|r| {
+        let ws = self.all();
+        let total = ws.len() + self.archived_count.load(Ordering::Relaxed);
+        let mut list = Vec::new();
+        for w in &ws {
+            let show = w.with_rec(|r| {
                 r.state != "released"
                     && (ACTIVE.contains(&r.state.as_str())
                         || matches!(r.state.as_str(), "queued" | "blocked")
                         || at - r.updated < RECENT)
-            })
-            .map(|r| {
-                let mut row = self.info(&r);
-                for (k, v) in brief_of(&r).as_object().into_iter().flatten() {
+            });
+            if !show {
+                continue;
+            }
+            let now_t = board_now.get(&w.id).cloned();
+            let row = w.with_rec(|r| {
+                let mut row = self.info_with_now(r, now_t);
+                for (k, v) in brief_of(r).as_object().into_iter().flatten() {
                     row[k] = v.clone();
                 }
                 row
-            })
-            .collect();
-        json!({"type": "workers", "list": list, "total": self.workers.lock().unwrap().len()})
+            });
+            list.push(row);
+        }
+        json!({"type": "workers", "list": list, "total": total})
     }
 
-    /// Saves workers.json and flashes the workers list.
+    /// Flushes any pending dirty saves synchronously (compact JSON).
+    pub fn flush_saves(&self) {
+        self.flush_saves_sync();
+    }
+
+    fn flush_saves_sync(&self) {
+        let w = self.save_workers_dirty.swap(false, Ordering::AcqRel);
+        let t = self.save_threads_dirty.swap(false, Ordering::AcqRel);
+        if !w && !t {
+            return;
+        }
+        let _saving = self.saving.lock().unwrap();
+        if w {
+            let recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();
+            save_json_compact(&self.path, &recs);
+        }
+        if t {
+            let recs: Vec<Record> = self.threads.lock().unwrap().iter().map(|w| w.rec()).collect();
+            save_json_compact(&self.state.join("threads.json"), &recs);
+        }
+    }
+
+    fn schedule_save(&self, workers: bool, threads: bool) {
+        if workers {
+            self.save_workers_dirty.store(true, Ordering::Release);
+        }
+        if threads {
+            self.save_threads_dirty.store(true, Ordering::Release);
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if !self.save_pending.swap(true, Ordering::AcqRel) {
+                let me = self.me.clone();
+                handle.spawn(async move {
+                    tokio::time::sleep(SAVE_DEBOUNCE).await;
+                    let Some(pool) = me.upgrade() else { return };
+                    pool.save_pending.store(false, Ordering::Release);
+                    let _ = tokio::task::spawn_blocking(move || pool.flush_saves_sync()).await;
+                });
+            }
+        } else {
+            self.flush_saves_sync();
+        }
+    }
+
+    /// Saves workers.json (coalesced compact write) and flashes the workers list.
     pub fn changed_workers(&self) {
-        let saving = self.saving.lock().unwrap();
-        let recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();
-        save_json(&self.path, &recs);
-        drop(saving);
+        self.schedule_save(true, false);
         self.events.flash(self.listing());
     }
 
-    /// Saves threads.json and flashes the threads list.
+    /// Saves threads.json (coalesced compact write) and flashes the threads list.
     pub fn changed_threads(&self) {
-        let saving = self.saving.lock().unwrap();
-        let recs: Vec<Record> = self.threads.lock().unwrap().iter().map(|w| w.rec()).collect();
-        save_json(&self.state.join("threads.json"), &recs);
-        drop(saving);
+        self.schedule_save(false, true);
         self.events.flash(self.thread_listing());
     }
 
-    /// Saves workers.json and threads.json and sends the pages the new lists; call it after any change affecting both.
+    /// Saves workers.json and threads.json (coalesced compact write) and sends the pages the new lists.
     pub fn changed(&self) {
-        let saving = self.saving.lock().unwrap();
-        let recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();
-        save_json(&self.path, &recs);
-        let recs: Vec<Record> = self.threads.lock().unwrap().iter().map(|w| w.rec()).collect();
-        save_json(&self.state.join("threads.json"), &recs);
-        drop(saving);
+        self.schedule_save(true, true);
         self.events.flash(self.listing());
         self.events.flash(self.thread_listing());
     }
@@ -3725,6 +3968,15 @@ impl Pool {
             self.warm_remove(&w.id);
             if let Some(tx) = w.tx.lock().unwrap().as_ref() {
                 let _ = tx.send(Cmd::EvictIdle);
+            }
+        } else if !self.workers.lock().unwrap().iter().any(|x| x.id == w.id) {
+            // Re-promote a historical worker from workers-archive.jsonl back into the hot pool when unarchived.
+            let log_path = self.dir.join(format!("{}.jsonl", w.id));
+            if let Ok(log) = EventLog::open(&log_path) {
+                let promoted = Worker::new(w.rec(), log, self.me.clone());
+                self.workers.lock().unwrap().push(promoted);
+                self.archived_count.fetch_sub(1.min(self.archived_count.load(Ordering::Relaxed)), Ordering::Relaxed);
+                self.schedule_save(true, false);
             }
         }
         self.events.flash(self.listing());
@@ -3916,37 +4168,41 @@ impl Pool {
     }
 
     /// Auto-archiving needs no event: tell the pages when a shikigami's 12 hours or a thread's 24 run out.
-    /// Also drops in-memory log caches on ended or auto-archived workers and threads so long uptimes stay lean.
+    /// Also drops in-memory log caches on ended or auto-archived workers and rolls old finished workers to workers-archive.jsonl.
     pub async fn sweep(self: Arc<Self>) {
         loop {
             let mut hidden: HashSet<String> = HashSet::new();
             for w in self.all() {
-                let rec = w.rec();
-                let archived = self.archive.worker(&rec);
+                let (archived, ended) =
+                    w.with_rec(|rec| (self.archive.worker(rec), crate::archive::ENDED.contains(&rec.state.as_str())));
                 if archived {
                     hidden.insert(w.id.clone());
                 }
-                if archived || crate::archive::ENDED.contains(&rec.state.as_str()) {
+                if archived || ended {
                     w.log.set_cache(0);
                 }
             }
             for w in self.threads() {
-                let rec = w.rec();
-                let archived = self.archive.thread(&rec);
+                let (archived, ended) =
+                    w.with_rec(|rec| (self.archive.thread(rec), crate::archive::ENDED.contains(&rec.state.as_str())));
                 if archived {
                     hidden.insert(w.id.clone());
                 }
-                if archived || crate::archive::ENDED.contains(&rec.state.as_str()) {
+                if archived || ended {
                     w.log.set_cache(0);
                 }
             }
+            let me = self.clone();
+            let archived_now = tokio::task::spawn_blocking(move || me.archive_old_workers(HOT_ARCHIVE_AGE, HOT_FINISHED_CAP))
+                .await
+                .unwrap_or(0);
             let changed = {
                 let mut h = self.hidden.lock().unwrap();
                 let changed = *h != hidden;
                 *h = hidden;
                 changed
             };
-            if changed {
+            if changed || archived_now > 0 {
                 self.events.flash(self.listing());
                 self.events.flash(self.thread_listing());
             }
@@ -3954,7 +4210,32 @@ impl Pool {
         }
     }
 
-    /// Metrics for every shikigami (or one), newest first. Blocking: it prices transcripts across all harnesses.
+    /// Cached `scan_user_events` for a worker log keyed by `(len, mtime_secs, mtime_nsec)`.
+    fn cached_user_events(&self, w: &Worker) -> Vec<Value> {
+        let sig = std::fs::metadata(w.log.path()).ok().map(|m| {
+            let (_, len, mt, nsec) = file_sig(&m);
+            (len, mt, nsec)
+        });
+        if let Some(sig) = sig {
+            let cache = self.user_ev_cache.lock().unwrap();
+            if let Some((prev, evs)) = cache.get(&w.id)
+                && *prev == sig
+            {
+                return evs.clone();
+            }
+        }
+        let evs = w.log.scan_user_events();
+        if let Some(sig) = sig {
+            let mut cache = self.user_ev_cache.lock().unwrap();
+            if cache.len() >= USER_EV_CACHE_CAP && !cache.contains_key(&w.id) {
+                cache.clear();
+            }
+            cache.insert(w.id.clone(), (sig, evs.clone()));
+        }
+        evs
+    }
+
+    /// Metrics for every hot shikigami (or one, including archived), newest first. Blocking: it prices transcripts across all harnesses.
     pub fn metrics(&self, cost: &Cost, events: &WorkerEvents, only: Option<&str>) -> Vec<Value> {
         cost.refresh();
         let mut spend = cost.sessions(0.0, f64::INFINITY);
@@ -3964,10 +4245,14 @@ impl Pool {
         }
         let by_worker = events.get();
         let at = now();
-        let mut out = vec![];
-        for w in self.newest_first().into_iter().filter(|w| only.is_none_or(|id| w.id == id)) {
+        let targets: Vec<Arc<Worker>> = match only {
+            Some(id) => self.get(id).into_iter().collect(),
+            None => self.newest_first(),
+        };
+        let mut out = Vec::with_capacity(targets.len());
+        for w in targets {
             let rec = w.rec();
-            let log = w.log.scan_user_events();
+            let log = self.cached_user_events(&w);
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
             let s = spend.get(&rec.session_id);
             let mut m = metrics::worker_evs(&rec, &log, evs, s, at);
@@ -3977,17 +4262,30 @@ impl Pool {
         out
     }
 
-    /// Per-session metadata for all shikigami and side threads, keyed by session id, for Usage enrichment.
+    /// Per-session metadata for shikigami and side threads, keyed by session id, for Usage enrichment.
     pub fn session_meta(&self, events: &WorkerEvents) -> HashMap<String, crate::usage::SessionMeta> {
+        self.session_meta_for(events, None)
+    }
+
+    /// Like `session_meta`, scanning logs only for workers whose `session_id` is in `wanted` (when provided).
+    pub fn session_meta_for(
+        &self,
+        events: &WorkerEvents,
+        wanted: Option<&HashSet<String>>,
+    ) -> HashMap<String, crate::usage::SessionMeta> {
         let by_worker = events.get();
         let at = now();
         let mut out = HashMap::new();
         let mut add = |w: Arc<Worker>, is_thread: bool| {
-            let rec = w.rec();
-            if (!is_thread && rec.state == "released") || rec.session_id.is_empty() {
+            let wanted_match = w.with_rec(|r| {
+                !((!is_thread && r.state == "released") || r.session_id.is_empty())
+                    && wanted.is_none_or(|set| set.contains(&r.session_id))
+            });
+            if !wanted_match {
                 return;
             }
-            let log = w.log.scan_user_events();
+            let rec = w.rec();
+            let log = self.cached_user_events(&w);
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
             let m = metrics::worker_evs(&rec, &log, evs, None, at);
             out.insert(
@@ -4030,14 +4328,20 @@ impl Pool {
     /// seimei's own sessions by session id, so listings can tell them from the user's.
     /// A released one is the user's: it shows with their sessions.
     pub fn own_sessions(&self) -> Own {
-        let mut labels: Own = (self.all().iter())
-            .map(|w| w.rec())
-            .filter(|r| r.state != "released")
-            .map(|r| (r.session_id, format!("shikigami {}", r.name)))
-            .collect();
+        let mut labels: Own = self.archived_sessions.lock().unwrap().clone();
+        for w in self.all() {
+            w.with_rec(|r| {
+                if r.state != "released" && !r.session_id.is_empty() {
+                    labels.insert(r.session_id.clone(), format!("shikigami {}", r.name));
+                }
+            });
+        }
         for w in self.threads() {
-            let r = w.rec();
-            labels.insert(r.session_id, format!("side thread {}", r.name));
+            w.with_rec(|r| {
+                if !r.session_id.is_empty() {
+                    labels.insert(r.session_id.clone(), format!("side thread {}", r.name));
+                }
+            });
         }
         if let Some(sid) = self.dispatcher.get().and_then(|d| d.session_id()) {
             labels.insert(sid, "seimei (you)".into());
@@ -4095,7 +4399,7 @@ impl Pool {
     /// A quiet shikigami's events still become notes, never urgent wakeups.
     pub fn tell(&self, worker: &str, line: &str, urgent: bool, key: Option<&str>) {
         let (line, quiet) = match self.get(worker) {
-            Some(w) => (format!("shikigami {} ({}) {line}", w.name(), w.id), w.rec().quiet),
+            Some(w) => w.with_rec(|r| (format!("shikigami {} ({}) {line}", r.name, w.id), r.quiet)),
             None => (line.into(), false),
         };
         self.notify(&line, urgent && !quiet, key);
@@ -5495,6 +5799,27 @@ impl Pool {
     }
 }
 
+/// Loads distinct historical records from append-only `workers-archive.jsonl`, skipping any id still in `hot_ids`.
+fn load_archive_records(path: &Path, hot_ids: &HashSet<String>) -> Vec<Record> {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+    let mut by_id: HashMap<String, Record> = HashMap::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            && let Ok(rec) = Record::parse(v)
+            && !rec.id.is_empty()
+            && !hot_ids.contains(&rec.id)
+        {
+            by_id.insert(rec.id.clone(), rec);
+        }
+    }
+    by_id.into_values().collect()
+}
+
 /// The records in <kind>.json with their logs in <kind>/; a record that does not parse is left out, its file kept as <kind>.json.bad.
 fn load_records(state: &Path, kind: &str, cold: impl Fn(&Record) -> bool) -> std::io::Result<Vec<(Record, EventLog)>> {
     let dir = state.join(kind);
@@ -5834,6 +6159,7 @@ mod tests {
         let changed = w.tune(None, None, Some(true), None, None, "the user").await.unwrap();
         assert_eq!(changed, vec!["wakeups muted".to_string()]);
         assert!(w.rec().quiet);
+        pool.flush_saves();
         let (reloaded, _) = make_pool();
         assert!(reloaded.get("w1").unwrap().rec().quiet);
         let _ = std::fs::remove_dir_all(&dir);

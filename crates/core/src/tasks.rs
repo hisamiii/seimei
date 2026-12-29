@@ -605,6 +605,30 @@ impl Board {
         self.current_index(worker).map(|i| &self.data.tasks[i])
     }
 
+    /// Snapshot of every worker's current open task `(id, title)` in a single pass.
+    pub fn current_map(&self) -> std::collections::HashMap<String, (String, String)> {
+        let key = |t: &Task| (!t.shipped, t.wstate.is_some(), t.linked.unwrap_or(t.created));
+        let mut best: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (i, t) in self.data.tasks.iter().enumerate() {
+            let Some(w) = t.worker.as_deref() else { continue };
+            if t.state == "done" {
+                continue;
+            }
+            match best.get(w) {
+                Some(&b) if key(t).partial_cmp(&key(&self.data.tasks[b])) != Some(std::cmp::Ordering::Greater) => {}
+                _ => {
+                    best.insert(w, i);
+                }
+            }
+        }
+        best.into_iter()
+            .map(|(w, i)| {
+                let t = &self.data.tasks[i];
+                (w.to_string(), (t.id.clone(), t.title.clone()))
+            })
+            .collect()
+    }
+
     /// A new shikigami's task: the one `link` names, or one of its own.
     /// A `task` that starts with seimei's #NN takes that item, wherever it is: live, done (it opens again) or archived (it comes back).
     pub fn attach(

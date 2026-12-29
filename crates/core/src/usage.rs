@@ -1339,9 +1339,28 @@ impl Usage {
         own: &Own,
         meta: &HashMap<String, SessionMeta>,
     ) -> Value {
+        self.today_enriched_with(cost, agy_root, codex_root, own, |_| meta.clone())
+    }
+
+    /// Like `today_enriched`, computing `SessionMeta` only for session IDs present in the day/week rollups.
+    pub fn today_enriched_with(
+        &self,
+        cost: &Cost,
+        agy_root: &Path,
+        codex_root: &Path,
+        own: &Own,
+        meta_for: impl FnOnce(&std::collections::HashSet<String>) -> HashMap<String, SessionMeta>,
+    ) -> Value {
         let at = now();
         let day = crate::cost::day_start(at);
         let rollups = self.harness_rollups(cost, agy_root, codex_root, at, day);
+        let mut wanted = std::collections::HashSet::new();
+        for h in &rollups {
+            for s in h.rollup.sessions_day.iter().chain(h.rollup.sessions_week.iter()) {
+                wanted.insert(s.sid.clone());
+            }
+        }
+        let meta = &meta_for(&wanted);
 
         // Top-level rows for backward compatibility with older clients.
         let mut rows = vec![];
