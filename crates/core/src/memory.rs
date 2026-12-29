@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::sqlite::{Conn, Param, SQLITE, SQLITE_CORRUPT, SQLITE_NOTADB, SqlErr, Stmt};
+use crate::sqlite::{Conn, Param, SQLITE_CORRUPT, SQLITE_NOTADB, SqlErr, Stmt};
 use crate::util::local_time;
 
 pub const SCOPES: [&str; 8] = ["rules", "state", "assets", "archive", "research", "memory", "tasks", "events"];
@@ -406,9 +406,6 @@ fn with_recovery<T>(
     mut op: impl FnMut(&Path) -> Result<T, SqlErr>,
     on_rebuild: impl FnOnce(&mut T),
 ) -> Result<T, String> {
-    if SQLITE.is_none() {
-        return Err("libsqlite3.so.0 is not available".into());
-    }
     let path = db_path(state_dir);
     let _g = lock.then(|| SYNC_LOCK.lock().unwrap());
     match op(&path) {

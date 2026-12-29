@@ -173,9 +173,17 @@ async fn approvals_memory_config_and_worktree_contracts() {
     let ans = ask.await.unwrap();
     assert_eq!((ans.outcome, ans.option.as_deref(), ans.note.as_deref()), ("approved", Some("once"), Some("go")));
 
-    // Memory FTS5 indexing & recall.
+    // Memory FTS5 indexing, recall, and corrupt-db recovery.
     std::fs::write(base.join("notes.md"), "# Notes\n## Architecture\nThe kernel runs on Rust 2024.\n").unwrap();
     memory::sync(&base).unwrap();
+    let hits = memory::search(&base, "kernel Rust", Some("state"), 10).unwrap();
+    assert!(
+        !hits.is_empty() && hits[0].excerpt.contains("Rust 2024") && hits[0].line == 2 && hits[0].score < 0.0,
+        "{hits:?}"
+    );
+    std::fs::write(memory::db_path(&base), b"not a sqlite database").unwrap();
+    let stats = memory::sync(&base).unwrap();
+    assert!(stats.rebuilt, "{stats:?}");
     let hits = memory::search(&base, "kernel Rust", Some("state"), 10).unwrap();
     assert!(!hits.is_empty() && hits[0].excerpt.contains("Rust 2024"), "{hits:?}");
 
