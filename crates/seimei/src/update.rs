@@ -1,7 +1,5 @@
-//! `seimei update [--check]`: a newer GitHub release replaces this binary when its minisign signature checks out against the built-in key.
-//! The trusted comment names the version and the file, so an older signed release cannot pass for a newer one.
-//! The old binary stays as `seimei.old`; the server restarts on the new one once no turn runs ([`restart_when_idle`]).
-//! The key comes from SEIMEI_UPDATE_KEY at build time (contrib/release.sh); a build without one came from source.
+//! `seimei update [--check]`: replaces this binary from a newer signed GitHub release.
+//! The trusted comment binds the version and asset name, so an older signed release cannot pass for a newer one.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,31 +12,22 @@ const REPO: &str = match option_env!("SEIMEI_UPDATE_REPO") {
     None => "hisamiii/seimei",
 };
 const KEY: Option<&str> = option_env!("SEIMEI_UPDATE_KEY");
-/// A release binary is some tens of MB; past this a download is not one.
 const MAX_BYTES: u64 = 256 << 20;
-/// The marker `seimei update` leaves for the server: restart on the new binary when idle.
+/// Marker `seimei update` leaves for the running server to restart when idle.
 pub const MARKER: &str = "update-restart";
 
-/// The release file for this machine.
 pub fn asset() -> String {
     format!("seimei-{}-linux", std::env::consts::ARCH)
 }
-
-/// The trusted comment a release's signature carries (`minisign -t`).
 pub fn trusted(version: &str, asset: &str) -> String {
     format!("seimei {version} {asset}")
 }
 
-/// Whether version a is past b ("1.10.0" > "1.9.2"); anything unreadable is not.
 pub fn newer(a: &str, b: &str) -> bool {
-    let parts = |v: &str| -> Option<Vec<u64>> { v.split('.').map(|p| p.parse().ok()).collect() };
-    match (parts(a), parts(b)) {
-        (Some(a), Some(b)) => a > b,
-        _ => false,
-    }
+    let parts = |v: &str| v.split('.').map(|p| p.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
+    matches!((parts(a), parts(b)), (Some(a), Some(b)) if a > b)
 }
 
-/// The file is the release `version` of `asset`, signed with `key` (a minisign public key, its file or its base64 line).
 pub fn verify(key: &str, data: &[u8], sig: &str, version: &str, asset: &str) -> Result<(), String> {
     use minisign_verify::{PublicKey, Signature};
     let pk = PublicKey::decode(key)
@@ -53,16 +42,17 @@ pub fn verify(key: &str, data: &[u8], sig: &str, version: &str, asset: &str) -> 
     Ok(())
 }
 
-/// Puts the new binary in place of `exe`, once it runs and says it is `version`; the old one stays as `<exe>.old`.
 pub fn install(exe: &Path, data: &[u8], version: &str) -> Result<(), String> {
     let name = exe.file_name().and_then(|n| n.to_str()).ok_or("no binary name")?;
-    let with = |ext: &str| exe.with_file_name(format!("{name}.{ext}"));
-    let (new, old) = (with("new"), with("old"));
+    let (new, old) = (exe.with_file_name(format!("{name}.new")), exe.with_file_name(format!("{name}.old")));
     let err = |what: &str, p: &Path, e: std::io::Error| format!("{what} {}: {e}", p.display());
     std::fs::write(&new, data).map_err(|e| err("writing", &new, e))?;
     seimei_core::util::set_mode(&new, 0o755).map_err(|e| err("chmod", &new, e))?;
-    let out = std::process::Command::new(&new).arg("version").output().map_err(|e| err("running", &new, e));
-    let says = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let says = std::process::Command::new(&new)
+        .arg("version")
+        .output()
+        .map_err(|e| err("running", &new, e))
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     if says.as_deref() != Ok(&format!("seimei {version}")) {
         let _ = std::fs::remove_file(&new);
         return Err(format!("the new binary does not run as seimei {version}: {}", says.unwrap_or_else(|e| e)));
@@ -74,7 +64,7 @@ pub fn install(exe: &Path, data: &[u8], version: &str) -> Result<(), String> {
 
 fn get(http: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
     let r = http.get(url).send().and_then(|r| r.error_for_status()).map_err(|e| format!("{url}: {e}"))?;
-    let mut body = vec![];
+    let mut body = Vec::new();
     r.take(MAX_BYTES + 1).read_to_end(&mut body).map_err(|e| format!("{url}: {e}"))?;
     if body.len() as u64 > MAX_BYTES {
         return Err(format!("{url}: larger than {} MB", MAX_BYTES >> 20));
@@ -82,59 +72,62 @@ fn get(http: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-/// `seimei update`. Exits 0 when up to date or updated, 1 when it could not update.
+/// `seimei update`. Exits 0 when up to date or updated, 1 on failure.
 pub fn run(check: bool, state: &Path) {
-    let fail = |msg: String| -> ! {
+    if let Err(msg) = run_inner(check, state) {
         eprintln!("seimei: {msg}");
-        std::process::exit(1)
-    };
+        std::process::exit(1);
+    }
+}
+
+fn run_inner(check: bool, state: &Path) -> Result<(), String> {
     // Tests point a debug build at their own key; a release build trusts only its own.
     let key = KEY
         .map(String::from)
-        .or_else(|| cfg!(debug_assertions).then(|| std::env::var("SEIMEI_UPDATE_KEY").ok()).flatten());
-    let Some(key) = key else {
-        fail("this build has no update key: it was built from source, so update it the way it was built".into())
-    };
+        .or_else(|| cfg!(debug_assertions).then(|| std::env::var("SEIMEI_UPDATE_KEY").ok()).flatten())
+        .ok_or("this build has no update key: it was built from source, so update it the way it was built")?;
     let api = std::env::var("SEIMEI_UPDATE_URL").unwrap_or_else(|_| "https://api.github.com".into());
     let http = reqwest::blocking::Client::builder()
         .user_agent(concat!("seimei/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(300))
         .build()
-        .unwrap_or_else(|e| fail(format!("http: {e}")));
-    let latest = get(&http, &format!("{api}/repos/{REPO}/releases/latest")).unwrap_or_else(|e| fail(e));
-    let latest: Value = serde_json::from_slice(&latest).unwrap_or_else(|e| fail(format!("the release list: {e}")));
+        .map_err(|e| format!("http: {e}"))?;
+    let latest: Value = serde_json::from_slice(&get(&http, &format!("{api}/repos/{REPO}/releases/latest"))?)
+        .map_err(|e| format!("the release list: {e}"))?;
     let tag = latest["tag_name"].as_str().unwrap_or("");
-    let version = tag.strip_prefix('v').unwrap_or(tag);
-    let mine = env!("CARGO_PKG_VERSION");
+    let (version, mine) = (tag.strip_prefix('v').unwrap_or(tag), env!("CARGO_PKG_VERSION"));
     if !newer(version, mine) {
         println!("seimei {mine} is up to date (latest release: {})", if tag.is_empty() { "none" } else { tag });
-        return;
+        return Ok(());
     }
     let file = asset();
-    let url = |name: &str| {
-        (latest["assets"].as_array().into_iter().flatten())
+    let find_url = |name: &str| {
+        latest["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .find(|a| a["name"] == name)
             .and_then(|a| a["browser_download_url"].as_str())
             .map(String::from)
-            .unwrap_or_else(|| fail(format!("release {tag} has no {name}")))
+            .ok_or_else(|| format!("release {tag} has no {name}"))
     };
-    let (bin_url, sig_url) = (url(&file), url(&format!("{file}.minisig")));
+    let (bin_url, sig_url) = (find_url(&file)?, find_url(&format!("{file}.minisig"))?);
     if check {
         println!("seimei {version} is out (this is {mine}): `seimei update` installs it");
-        return;
+        return Ok(());
     }
-    let sig = get(&http, &sig_url).unwrap_or_else(|e| fail(e));
-    let data = get(&http, &bin_url).unwrap_or_else(|e| fail(e));
+    let (sig, data) = (get(&http, &sig_url)?, get(&http, &bin_url)?);
     verify(&key, &data, &String::from_utf8_lossy(&sig), version, &file)
-        .unwrap_or_else(|e| fail(format!("not installing {file} {version}: {e}")));
-    let exe: PathBuf = std::env::current_exe().unwrap_or_else(|e| fail(format!("this binary: {e}")));
-    install(&exe, &data, version).unwrap_or_else(|e| fail(e));
+        .map_err(|e| format!("not installing {file} {version}: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("this binary: {e}"))?;
+    install(&exe, &data, version)?;
     let _ = std::fs::write(state.join(MARKER), version);
     println!("seimei {version} is in place of {mine} (the old one is {}.old).", exe.display());
     println!("A running server restarts on it once no turn runs.");
+    Ok(())
 }
 
-/// The server's side: once `seimei update` left its marker and no turn runs (seimei's or a shikigami's), it exits with 75 so the service supervisor (systemd or OpenRC) starts the new binary.
+/// Exits with 75 once `seimei update` left its marker and no turn runs, so the supervisor starts the new binary.
 pub async fn restart_when_idle(state: PathBuf, idle: impl Fn() -> bool, before: impl AsyncFn(&str)) {
     let marker = state.join(MARKER);
     loop {

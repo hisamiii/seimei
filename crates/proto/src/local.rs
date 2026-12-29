@@ -1,6 +1,14 @@
 //! Local (same-machine) sockets.
 //! Unix uses Unix domain sockets; Windows binds a loopback TCP port and writes the port number to the socket path so callers use the same path-based API.
 
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::io::{AsyncWriteExt, BufReader};
+
+use crate::rpc::{Line, read_line};
+
 #[cfg(unix)]
 pub use tokio::net::{UnixListener as LocalListener, UnixStream as LocalStream};
 /// The write half a local stream splits into; the reader half stays generic over `AsyncRead`.
@@ -14,6 +22,22 @@ pub type LocalAddr = tokio::net::unix::SocketAddr;
 #[cfg(windows)]
 pub type LocalAddr = std::net::SocketAddr;
 
+/// Write one newline-delimited request and read one bounded reply line within `timeout`.
+pub(crate) async fn exchange_line(path: &Path, line: &str, timeout: Duration, max: usize) -> io::Result<String> {
+    let talk = async {
+        let mut s = LocalStream::connect(path).await?;
+        s.write_all(format!("{line}\n").as_bytes()).await?;
+        let mut r = BufReader::new(s);
+        let mut buf = Vec::new();
+        match read_line(&mut r, &mut buf, max).await? {
+            Line::Data => Ok(String::from_utf8_lossy(&buf).into_owned()),
+            Line::Eof => Ok(String::new()),
+            Line::TooLong(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "reply line too long")),
+        }
+    };
+    tokio::time::timeout(timeout, talk).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
 #[cfg(windows)]
 mod windows {
     use std::io;
@@ -24,7 +48,6 @@ mod windows {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::net::{TcpListener, TcpStream};
 
-    /// A byte stream to a local socket; see the module comment.
     pub struct LocalStream(TcpStream);
 
     impl LocalStream {
@@ -58,7 +81,6 @@ mod windows {
         }
     }
 
-    /// A listener named by a path; see the module comment.
     pub struct LocalListener {
         listener: TcpListener,
         path: PathBuf,
@@ -96,12 +118,11 @@ mod windows {
         }
     }
 
-    /// The port a listener wrote to its path.
     fn read_endpoint(path: &Path) -> io::Result<u16> {
         let text = std::fs::read_to_string(path)?;
-        text.trim()
-            .parse::<u16>()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a live local socket", path.display())))
+        text.trim().parse::<u16>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a live local socket", path.display()))
+        })
     }
 }
 

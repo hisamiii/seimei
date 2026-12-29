@@ -1,18 +1,16 @@
-//! What a session is started with, and the Claude Code CLI flags it maps to.
+//! What a Claude Code session is started with, and the CLI flags it maps to.
 
 use std::path::PathBuf;
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-/// The system prompt: Claude Code's own (optionally with text appended), or one of the caller's.
+pub const DEFAULT_MAX_LINE: usize = 64 << 20;
+
 #[derive(Clone, Debug)]
 pub enum SystemPrompt {
-    Preset {
-        append: Option<String>,
-    },
+    Preset { append: Option<String> },
     Custom(String),
-    /// No system prompt at all (passes `--system-prompt ''`).
-    Empty,
 }
 
 impl Default for SystemPrompt {
@@ -21,17 +19,18 @@ impl Default for SystemPrompt {
     }
 }
 
-/// Hooks of one event (PreToolUse, PostToolUse, ...) whose tool matches: Claude Code calls back with each id.
-#[derive(Clone, Debug, Default)]
+/// Hooks of one event (PreToolUse, PostToolUse, ...) whose tool matches.
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct HookMatcher {
     pub matcher: Option<String>,
+    #[serde(rename = "hookCallbackIds")]
     pub callbacks: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<f64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// The executable; default: $SEIMEI_CLAUDE, else `claude` on PATH.
     pub cli: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub model: Option<String>,
@@ -40,69 +39,30 @@ pub struct Options {
     pub disallowed_tools: Vec<String>,
     pub system_prompt: SystemPrompt,
     pub setting_sources: Option<Vec<String>>,
-    /// Continue this session (its transcript exists).
     pub resume: Option<String>,
-    /// Start a new session under this id.
     pub session_id: Option<String>,
-    /// In-process MCP servers: their JSON-RPC comes to the handler as `mcp_message` requests.
     pub sdk_mcp_servers: Vec<String>,
-    /// Other MCP servers, passed as they are (command/args/env or url).
     pub mcp_servers: Map<String, Value>,
-    /// Hand the MCP config over in this file (written 0600 at connect) instead of on the command line, where every local user can read the plugin tokens in it.
+    /// Hand the MCP config over in this file (mode 0600) instead of on the command line.
     pub mcp_config_file: Option<PathBuf>,
-    /// stream_event messages with the text as it is written.
     pub include_partial_messages: bool,
-    /// Permission prompts go to the handler (`can_use_tool`) instead of being denied.
     pub can_use_tool: bool,
-    /// A --settings layer (a JSON string or a file).
     pub settings: Option<String>,
     pub effort: Option<String>,
-    /// More flags: ("name", Some("seimei")) is `--name seimei`; ("flag", None) is `--flag`.
     pub extra_args: Vec<(String, Option<String>)>,
     pub env: Vec<(String, String)>,
-    /// Variables of this process the session must not inherit (a parent session's job variables, LD_PRELOAD).
     pub env_remove: Vec<String>,
-    /// Event name to its matchers, sent with `initialize`.
     pub hooks: Vec<(String, Vec<HookMatcher>)>,
-    /// The skills the session sees; None: all of them.
     pub skills: Option<Vec<String>>,
-    /// A stdout line longer than this is dropped (and reported) instead of read.
-    /// Defaults to 64 MiB so large base64 images are not truncated.
+    /// 0 uses DEFAULT_MAX_LINE (64 MiB).
     pub max_line: usize,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            cli: None,
-            cwd: None,
-            model: None,
-            permission_mode: None,
-            allowed_tools: vec![],
-            disallowed_tools: vec![],
-            system_prompt: SystemPrompt::default(),
-            setting_sources: None,
-            resume: None,
-            session_id: None,
-            sdk_mcp_servers: vec![],
-            mcp_servers: Map::new(),
-            mcp_config_file: None,
-            include_partial_messages: false,
-            can_use_tool: false,
-            settings: None,
-            effort: None,
-            extra_args: vec![],
-            env: vec![],
-            env_remove: vec![],
-            hooks: vec![],
-            skills: None,
-            max_line: 64 << 20,
-        }
-    }
+pub fn default_cli() -> PathBuf {
+    std::env::var_os("SEIMEI_CLAUDE").filter(|p| !p.is_empty()).map_or_else(|| PathBuf::from("claude"), PathBuf::from)
 }
 
 impl Options {
-    /// The --mcp-config JSON; None without MCP servers.
     pub fn mcp_config(&self) -> Option<String> {
         let mut servers = self.mcp_servers.clone();
         for n in &self.sdk_mcp_servers {
@@ -112,29 +72,24 @@ impl Options {
     }
 
     pub fn cli_path(&self) -> PathBuf {
-        if let Some(p) = &self.cli {
-            return p.clone();
-        }
-        if let Some(p) = std::env::var_os("SEIMEI_CLAUDE").filter(|p| !p.is_empty()) {
-            return PathBuf::from(p);
-        }
-        PathBuf::from("claude")
+        self.cli.clone().unwrap_or_else(default_cli)
     }
 
-    /// The arguments after the executable.
+    pub(crate) fn line_limit(&self) -> usize {
+        if self.max_line == 0 { DEFAULT_MAX_LINE } else { self.max_line }
+    }
+
     pub fn argv(&self) -> Vec<String> {
         let mut a: Vec<String> = vec!["--output-format".into(), "stream-json".into(), "--verbose".into()];
-        let mut push = |k: &str, v: String| {
+        let push = |a: &mut Vec<String>, k: &str, v: String| {
             a.push(k.into());
             a.push(v);
         };
         match &self.system_prompt {
-            SystemPrompt::Empty => push("--system-prompt", String::new()),
-            SystemPrompt::Custom(p) => push("--system-prompt", p.clone()),
-            SystemPrompt::Preset { append: Some(t) } => push("--append-system-prompt", t.clone()),
+            SystemPrompt::Custom(p) => push(&mut a, "--system-prompt", p.clone()),
+            SystemPrompt::Preset { append: Some(t) } => push(&mut a, "--append-system-prompt", t.clone()),
             SystemPrompt::Preset { append: None } => {}
         }
-        // The skills a session sees are also allowed without a prompt.
         let mut allowed = self.allowed_tools.clone();
         for name in self.skills.iter().flatten() {
             let rule = format!("Skill({name})");
@@ -143,19 +98,19 @@ impl Options {
             }
         }
         if !allowed.is_empty() {
-            push("--allowedTools", allowed.join(","));
+            push(&mut a, "--allowedTools", allowed.join(","));
         }
         if !self.disallowed_tools.is_empty() {
-            push("--disallowedTools", self.disallowed_tools.join(","));
+            push(&mut a, "--disallowedTools", self.disallowed_tools.join(","));
         }
         if let Some(m) = &self.model {
-            push("--model", m.clone());
+            push(&mut a, "--model", m.clone());
         }
         if self.can_use_tool {
-            push("--permission-prompt-tool", "stdio".into());
+            push(&mut a, "--permission-prompt-tool", "stdio".into());
         }
         if let Some(m) = &self.permission_mode {
-            push("--permission-mode", m.clone());
+            push(&mut a, "--permission-mode", m.clone());
         }
         if let Some(s) = &self.resume {
             a.push(format!("--resume={s}"));
@@ -163,22 +118,19 @@ impl Options {
             a.push(format!("--session-id={s}"));
         }
         if let Some(s) = &self.settings {
-            a.push("--settings".into());
-            a.push(s.clone());
+            push(&mut a, "--settings", s.clone());
         }
         if let Some(config) = self.mcp_config() {
-            a.push("--mcp-config".into());
-            a.push(self.mcp_config_file.as_ref().map(|f| f.display().to_string()).unwrap_or(config));
+            push(&mut a, "--mcp-config", self.mcp_config_file.as_ref().map_or(config, |f| f.display().to_string()));
         }
         if self.include_partial_messages {
             a.push("--include-partial-messages".into());
         }
-        // Listed skills are found in the user's and the project's settings unless the sources are given.
-        let sources = match (&self.setting_sources, &self.skills) {
-            (Some(s), _) => Some(s.join(",")),
-            (None, Some(_)) => Some("user,project".into()),
-            (None, None) => None,
-        };
+        let sources = self
+            .setting_sources
+            .as_ref()
+            .map(|s| s.join(","))
+            .or_else(|| self.skills.as_ref().map(|_| "user,project".into()));
         if let Some(s) = sources {
             a.push(format!("--setting-sources={s}"));
         }
@@ -189,34 +141,17 @@ impl Options {
             }
         }
         if let Some(e) = &self.effort {
-            a.push("--effort".into());
-            a.push(e.clone());
+            push(&mut a, "--effort", e.clone());
         }
-        a.push("--input-format".into());
-        a.push("stream-json".into());
+        push(&mut a, "--input-format", "stream-json".into());
         a
     }
 
-    /// The `hooks` field of the initialize request.
     pub(crate) fn hooks_config(&self) -> Value {
         if self.hooks.iter().all(|(_, m)| m.is_empty()) {
             return Value::Null;
         }
-        let mut out = Map::new();
-        for (event, matchers) in &self.hooks {
-            let list: Vec<Value> = matchers
-                .iter()
-                .map(|m| {
-                    let mut o = json!({"matcher": m.matcher, "hookCallbackIds": m.callbacks});
-                    if let Some(t) = m.timeout {
-                        o["timeout"] = json!(t);
-                    }
-                    o
-                })
-                .collect();
-            out.insert(event.clone(), Value::Array(list));
-        }
-        Value::Object(out)
+        Value::Object(self.hooks.iter().map(|(ev, m)| (ev.clone(), json!(m))).collect())
     }
 }
 
