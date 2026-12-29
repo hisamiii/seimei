@@ -21,22 +21,49 @@ class CallService : BaseCallService() {
         }
     }
 
-    override val host: CallServiceHost get() = Companion
-    override val foregroundTypes: Int get() = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+    override val host: CallServiceHost
+        get() = Companion
+
+    override val foregroundTypes: Int
+        get() = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
 
     override fun notice(): Notification {
         val c = call
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        fun action(label: String, what: String, code: Int) = Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_notify),
-            label,
-            PendingIntent.getService(this, code, Intent(this, CallService::class.java).setAction(what), PendingIntent.FLAG_IMMUTABLE),
-        ).build()
-        return Notification.Builder(this, "call").setSmallIcon(R.drawable.ic_notify).setColor(Push.accent(this))
-            .setContentTitle("Voice call").setContentText(c?.label ?: "").setContentIntent(open).setOngoing(true)
-            .setCategory(Notification.CATEGORY_CALL).setWhen(since).setShowWhen(true).setUsesChronometer(true)
-            .addAction(action(if (c?.muted == true) "Unmute" else "Mute", CallServiceHost.MUTE, 1))
-            .addAction(action("Hang up", CallServiceHost.HANG_UP, 2))
+        val open =
+            PendingIntent.getActivity(
+                this,
+                0,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE,
+            )
+        fun action(label: String, what: String, code: Int) =
+            Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_notify),
+                    label,
+                    PendingIntent.getService(
+                        this,
+                        code,
+                        Intent(this, CallService::class.java).setAction(what),
+                        PendingIntent.FLAG_IMMUTABLE,
+                    ),
+                )
+                .build()
+        return Notification.Builder(this, "call")
+            .setSmallIcon(R.drawable.ic_notify)
+            .setColor(Push.accent(this))
+            .setContentTitle(CallNotice.TITLE)
+            .setContentText(c?.label ?: "")
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setWhen(since)
+            .setShowWhen(true)
+            .setUsesChronometer(true)
+            .apply {
+                for ((label, what) in CallNotice.actions(c?.muted == true)) addAction(
+                    action(label, what, if (what == CallServiceHost.MUTE) 1 else 2)
+                )
+            }
             .build()
     }
 }
