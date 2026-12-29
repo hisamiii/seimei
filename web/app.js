@@ -201,10 +201,11 @@ document.addEventListener('keydown', (e) => {
 // News for the user in seimei's chat while it is out of view: the drawer's seimei count, and the badge on a thread page's back button.
 const chatInView = () => S.tab === 'chat' && !pageOpen() && !document.hidden;
 hooks.seimeiNewsCount = () => (chatInView() ? 0 : (S.unread || 0) + waitingApprovals().length);
+hooks.seimeiAttnCount = () => (chatInView() ? 0 : waitingApprovals().length);
 hooks.seimeiNews = () => hooks.seimeiNewsCount() > 0;
 
 function chrome() {
-  const { asks } = agentCounts();
+  const { asks, failed } = agentCounts();
   let s = 'idle', text = '';
   if (S.tab === 'chat') ({ s, text } = S.status);
   // Away: the other pages show the last known state, and say so.
@@ -223,15 +224,14 @@ function chrome() {
   // Idle and working go without saying in the chat (its working line shows a turn); only problems and asks show.
   $('status').hidden = !text || (S.tab === 'chat' && (s === 'idle' || s === 'working'));
 
-  // The menu icon's count badge: unread threads, agents asking, or chat news while out of view.
-  const threadUnread = S.threads.reduce((a, t) => a + (t.unread || 0), 0);
-  const chatNews = S.tab !== 'chat' ? hooks.seimeiNewsCount() : 0;
-  const newsCount = asks + threadUnread + chatNews;
+  // The menu icon's attention badge: only genuine asks, failures, or waiting approvals.
+  const chatAttn = S.tab !== 'chat' ? hooks.seimeiAttnCount() : 0;
+  const attnCount = asks + failed + chatAttn;
   const badge = $('drawer-badge');
-  badge.hidden = !newsCount;
-  badge.textContent = newsCount > 99 ? '99+' : String(newsCount);
-  badge.classList.toggle('attn', asks > 0);
-  $('drawer-btn').setAttribute('aria-label', newsCount ? `Open menu, ${newsCount} new` : 'Open menu');
+  badge.hidden = !attnCount;
+  badge.textContent = attnCount > 99 ? '99+' : String(attnCount);
+  badge.classList.toggle('attn', attnCount > 0);
+  $('drawer-btn').setAttribute('aria-label', attnCount ? `Open menu, ${attnCount} needing attention` : 'Open menu');
   renderDrawer();
 }
 hooks.chrome = chrome;

@@ -33,11 +33,13 @@ let lastBoardKey = '';
 let swiping = false;
 let deferredRender = false;
 
-function syncNeedsBadge() {
+function syncTaskCounts() {
   const live = active();
-  const n = live.filter((t) => t.state === 'asks' || t.state === 'review' || mine(t)).length;
-  if (S.tasksNeeds !== n) {
-    S.tasksNeeds = n;
+  const count = live.length;
+  const needs = live.filter((t) => t.state === 'asks' || t.state === 'review' || mine(t)).length;
+  if (S.tasksCount !== count || S.tasksNeeds !== needs) {
+    S.tasksCount = count;
+    S.tasksNeeds = needs;
     hooks.drawer?.();
   }
 }
@@ -48,7 +50,7 @@ export function setTasks(b) {
   const key = JSON.stringify(next);
   if (key === lastBoardKey && root().childElementCount > 0) return;
   board = next;
-  syncNeedsBadge();
+  syncTaskCounts();
   keep.later('tasks', () => board);
   if (arch.isOpen() && moved) loadArch();
   lastBoardKey = key;

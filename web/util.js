@@ -73,6 +73,7 @@ export const S = {
   harnessList: [],
   defaultHarness: '',
   threadHarness: '',
+  tasksCount: 0,
   tasksNeeds: 0,
   filesCount: 0,
 };

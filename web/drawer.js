@@ -54,7 +54,24 @@ function setOn(b, on) {
   else b.removeAttribute('aria-current');
 }
 
-function setBadge(b, n, attn = false) {
+// Plain muted trailing count (matches Usage percentage) for passive sidebar numbers.
+function setCount(b, n) {
+  let c = b.querySelector(':scope > .dcount');
+  if (!n) {
+    c?.remove();
+    return;
+  }
+  const text = n > 99 ? '99+' : String(n);
+  if (!c) {
+    c = el('span', 'dcount', text);
+    b.append(c);
+  } else if (c.textContent !== text) {
+    c.textContent = text;
+  }
+}
+
+// Attention badge reserved strictly for items genuinely needing the user (asks or failures).
+function setAttn(b, n) {
   let badge = b.querySelector(':scope > .nbadge');
   if (!n) {
     badge?.remove();
@@ -62,11 +79,10 @@ function setBadge(b, n, attn = false) {
   }
   const text = n > 99 ? '99+' : String(n);
   if (!badge) {
-    badge = el('i', `nbadge${attn ? ' attn' : ''}`, text);
+    badge = el('i', 'nbadge attn', text);
     b.append(badge);
-  } else {
-    if (badge.textContent !== text) badge.textContent = text;
-    badge.classList.toggle('attn', attn);
+  } else if (badge.textContent !== text) {
+    badge.textContent = text;
   }
 }
 
@@ -159,10 +175,12 @@ export function renderDrawer() {
   const b = brand();
   if (d.seimeiLbl && d.seimeiLbl.textContent !== b) d.seimeiLbl.textContent = b;
   setOn(d.seimei, tab === 'chat' && !open);
-  setBadge(d.seimei, S.unread || 0);
+  const chatAttn = hooks.seimeiAttnCount?.() || 0;
+  setAttn(d.seimei, chatAttn);
+  setCount(d.seimei, chatAttn ? 0 : (S.unread || 0));
   setOn(d.trajectory, tab === 'trajectory' && !open);
   setOn(d.tasks, tab === 'tasks' && !open);
-  setBadge(d.tasks, S.tasksNeeds || 0, (S.tasksNeeds || 0) > 0);
+  setCount(d.tasks, S.tasksCount || 0);
   setOn(d.search, tab === 'search' && !open);
   setOn(d.hdThreads, tab === 'threads' && !open);
   parts.push(d.seimei, d.trajectory, d.tasks, d.search, d.hrs[0], d.hdThreads);
@@ -178,7 +196,7 @@ export function renderDrawer() {
     }
     if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
     setOn(rec.el, open?.kind === 'thread' && open.id === t.id);
-    setBadge(rec.el, t.unread || 0);
+    setCount(rec.el, t.unread || 0);
     parts.push(rec.el);
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
@@ -222,13 +240,13 @@ export function renderDrawer() {
   }
   for (const k of [...agentNodes.keys()]) if (!liveAgents.has(k)) agentNodes.delete(k);
 
-  // Compact 1-row sidebar items: Watches (via /api/panels) and Files with badge counts only.
+  // Compact 1-row sidebar items: Watches (via /api/panels) and Files with quiet muted counts.
   const watchPanel = (S.panels || []).find((p) => p && p.id === 'watches');
   const watchCount = watchPanel?.badge ? Number(watchPanel.badge) || S.watches.length : S.watches.length;
   setOn(d.watches, tab === 'watches' && !open);
-  setBadge(d.watches, watchCount);
+  setCount(d.watches, watchCount);
   setOn(d.files, tab === 'files' && !open);
-  setBadge(d.files, S.filesCount || 0);
+  setCount(d.files, S.filesCount || 0);
   parts.push(d.hrs[2], d.watches, d.files);
   syncChildren(list, parts);
   syncDrawerFade();

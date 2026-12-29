@@ -179,7 +179,11 @@ export function agentCounts() {
   countWorkers = S.workers;
   countSessions = S.sessions;
   const items = [...S.workers.map(fromWorker), ...S.sessions.map(fromSession)].filter((x) => !x.archived);
-  countCache = { working: items.filter((x) => x.state === 'work').length, asks: items.filter((x) => x.state === 'ask').length };
+  countCache = {
+    working: items.filter((x) => x.state === 'work').length,
+    asks: items.filter((x) => x.state === 'ask').length,
+    failed: items.filter((x) => x.bad).length,
+  };
   return countCache;
 }
 
@@ -553,13 +557,11 @@ function renderAgents() {
     const hd = el('button', 'pgrp-hd sl');
     hd.type = 'button';
     hd.setAttribute('aria-expanded', String(isOpen));
-    const dot = el('span', 'pgrp-dot');
-    dot.style.background = tint(proj.name === 'General' ? '' : proj.name);
     const title = el('span', 'pgrp-title');
     title.append(el('b', null, proj.name), projectSummary(proj.list));
     const chev = svg(ICON.down, 18);
     chev.classList.add('chev');
-    hd.append(dot, title, el('span', 'pgrp-cnt', String(proj.list.length)), chev);
+    hd.append(title, el('span', 'pgrp-cnt', String(proj.list.length)), chev);
     hd.addEventListener('click', () => {
       projOpen[proj.name] = !isOpen;
       try { localStorage.setItem(PROJ_OPEN_KEY, JSON.stringify(projOpen)); } catch {}
