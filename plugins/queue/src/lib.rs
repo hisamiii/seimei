@@ -1,7 +1,5 @@
 #![cfg(unix)]
 //! The queue plugin: GPU and NPU turns for every session.
-//! seimei serve runs the gate (gate.rs) on claude-queue's socket; claude-queue's shim and command prefix put each queued command under it.
-//! The tools show and stop the holder, [seimei] lines tell about long waits, and watch rules can ping when the queue frees or a wait drags on.
 pub mod gate;
 use gate::{Gate, runtime_dir};
 use seimei_core::plugins::args::{mcp_result, run_blocking};
@@ -13,14 +11,15 @@ use seimei_core::watches::{Watches, mins};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-seimei_core::builtin_factory! {
+#[rustfmt::skip] seimei_core::builtin_factory!{
     name: "queue", what: "GPU turns: every session's GPU and NPU commands take turns",
     needs: "claude-queue (its shim and command prefix)", found: || util::on_path("claude-queue"), hosted: false,
     make: |cfg, _| Ok(Arc::new(Queue::new(cfg))),
 }
-seimei_core::plugin! {
+#[rustfmt::skip] seimei_core::plugin!{
     Queue, call: |_this, tool, _args, session| { call(tool, session).await },
     worker_note: |_this, note| { note.replace("{launch}", launch()) },
     env: |this, session| { Queue::env(this, session) },
@@ -37,244 +36,31 @@ seimei_core::plugin! {
         });
     },
 }
-const WAIT_NEWS: f64 = 600.0;
-pub const DEFAULT_LIB: &str = "~/.local/lib/claude-queue";
-pub const TRIGGERS: [(&str, &str); 2] = [
-    ("queue_free", "nothing holds or waits for the GPU/NPU turn (target unused)"),
-    ("queue_wait", "a GPU/NPU wait passes N minutes (target: N, default 10)"),
-];
-pub fn queue_name(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+#[rustfmt::skip] const WAIT_NEWS:f64=600.0;
+#[rustfmt::skip] pub const DEFAULT_LIB:&str="~/.local/lib/claude-queue";
+#[rustfmt::skip] pub const TRIGGERS:[(&str,&str);2]=[("queue_free","nothing holds or waits for the GPU/NPU turn (target unused)"),("queue_wait","a GPU/NPU wait passes N minutes (target: N, default 10)")];
+#[rustfmt::skip] pub fn queue_name(name:&str)->String{name.chars().map(|c|if c.is_ascii_alphanumeric()||c=='_'{c}else{'_'}).collect()}
+#[rustfmt::skip] fn ask(req:&Value)->Option<Value>{ipc::request_blocking(&gate::sock(),req,Duration::from_secs(3)).ok()}
+#[rustfmt::skip] pub fn names(state:&Path)->HashMap<String,String>{let mut out=HashMap::new();for w in read_json(&state.join("workers.json")).and_then(|v|v.as_array().cloned()).unwrap_or_default(){if w["state"]!="released"{let name=w["name"].as_str().unwrap_or("");out.insert(queue_name(name),format!("shikigami {name}"));}} out.insert("seimei".into(),"seimei (you)".into());for s in sessions::live(&Own::new()){if let Some(q)=seimei_core::procfs::env_var(s.pid,"CLAUDE_QUEUE"){out.entry(q).or_insert(format!("session \"{}\"",s.name));}} out}
+#[rustfmt::skip] fn job_line(j:&Value,at:f64,names:&HashMap<String,String>)->String{let agent=as_text(&j["agent"]);let who=names.get(&agent).cloned().unwrap_or(agent);let since=at-j["since"].as_f64().unwrap_or(at);format!("pid {} ({who}) {}, {} for {}",j["pid"],chars(&as_text(&j["cmd"]),80),as_text(&j["device"]),mins(since))}
+#[rustfmt::skip] pub fn describe(snap:&Value,names:&HashMap<String,String>)->String{let at=snap["t"].as_f64().unwrap_or_else(now);let mut lines=vec![];match snap.get("holder"){Some(Value::Null)=>lines.push("Nobody holds the GPU/NPU turn.".to_string()),Some(h)=>{lines.push(format!("{} holds the turn: {}",as_text(&h["id"]),job_line(h,at,names)));if h["ended"]==true{lines.push("Its processes are gone; the turn passes on in a few seconds.".into());}},None=>return "Another daemon (claude-queue's cqd) holds the queue socket; seimei's queue starts once it stops.".into()} let waiters=snap["waiters"].as_array().cloned().unwrap_or_default();if waiters.is_empty(){lines.push("Nothing waits.".into());}else{lines.push("Waiting, in order:".into());lines.extend(waiters.iter().map(|w|format!("- {}",job_line(w,at,names))));} lines.join("\n")}
+#[rustfmt::skip] pub fn launch()->&'static str{let set=|v:&str|std::env::var_os(v).is_some_and(|v|!v.is_empty());if util::systemd(){"env -u LD_PRELOAD systemd-run --user --collect <app>"}else if set("NIRI_SOCKET"){"env -u LD_PRELOAD niri msg action spawn -- <app>"}else if set("HYPRLAND_INSTANCE_SIGNATURE"){"env -u LD_PRELOAD hyprctl dispatch exec <app>"}else if set("SWAYSOCK"){"env -u LD_PRELOAD swaymsg exec <app>"}else{"env -u LD_PRELOAD setsid -f <app>"}}
+#[rustfmt::skip] pub async fn call(tool:&str,session:&dyn Session)->Value{mcp_result(call_inner(tool,session).await)}
+#[rustfmt::skip] async fn call_inner(tool:&str,session:&dyn Session)->Result<String,String>{let snap=run_blocking(||ask(&json!({"op":"status"}))).await.ok_or("The queue is not running (seimei serve is down, or the queue plugin is off).")?;match tool{"queue"=>Ok(describe(&snap,&names(session.state()))),"queue_stop"=>{let h=&snap["holder"];if h.is_null(){return Err("Nobody holds the turn.".into());} let req=json!({"op":"stop","id":h["id"]});match run_blocking(move||ask(&req)).await{Some(r) if r["ok"]==true=>Ok(format!("Sent SIGTERM to {} processes of {}.",r["stopped"],as_text(&h["id"]))),Some(r)=>Err(format!("Could not stop it: {}",as_text(&r["error"]))),None=>Err("The queue stopped answering.".into())}},_=>Err(format!("no such tool: {tool}"))}}
+#[rustfmt::skip] pub struct Queue{lib:PathBuf,gate:Arc<Gate>,told:Mutex<HashSet<String>>}
+#[rustfmt::skip] impl Queue{
+pub fn new(cfg:&toml::Table)->Queue{let lib=cfg.get("lib").and_then(|l|l.as_str()).filter(|l|!l.is_empty()).unwrap_or(DEFAULT_LIB);Queue{lib:PathBuf::from(seimei_core::paths::expand(lib)),gate:Arc::default(),told:Mutex::default()}}
+pub fn env(&self,name:&str)->Vec<(String,String)>{if !self.lib.join("queue-prefix").exists(){return vec![]} let qdir=runtime_dir();let _=std::fs::create_dir_all(&qdir);let path=|p:&str|self.lib.join(p).display().to_string();vec![("CLAUDE_QUEUE".into(),queue_name(name)),("CLAUDE_QUEUE_DIR".into(),qdir.display().to_string()),("CLAUDE_QUEUE_LIB".into(),path("devgate.so")),("CLAUDE_CODE_SHELL_PREFIX".into(),path("queue-prefix"))]}
+pub fn wrap(&self,name:&str,argv:Vec<String>)->Vec<String>{if argv.first().is_some_and(|a|a=="claude"){[vec!["claude-queue".into(),name.into()],argv[1..].to_vec()].concat()}else{argv}}
+pub fn check_trigger(&self,trigger:&str,target:&str)->Result<(),String>{if trigger=="queue_wait" && wait_minutes(target).is_none(){return Err(format!("queue_wait's target is minutes, not \"{target}\""))} Ok(())}
+pub async fn watch(&self,watches:&Watches,state:&Path){if !self.gate.serving.load(Ordering::Relaxed){return} let snap=self.gate.state.lock().unwrap().status(now());self.forget_gone(&snap);let at=now();let waiters=snap["waiters"].as_array().cloned().unwrap_or_default();if snap["holder"].is_null() && waiters.is_empty(){watches.fire("queue_free","the queue","nothing holds or waits for the GPU/NPU turn");} let names=names(state);for r in watches.rules().iter().filter(|r|r["trigger"]=="queue_wait"){let limit=wait_minutes(r["target"].as_str().unwrap_or("")).unwrap_or(10.0)*60.0;for w in waiters.iter().filter(|w|at-w["since"].as_f64().unwrap_or(at)>=limit){let tag=format!("{}:{}:{}",as_text(&r["id"]),w["pid"],w["since"]);if self.told.lock().unwrap().insert(tag){watches.fire_rule(r,&as_text(&w["agent"]),&format!("waits: {}",job_line(w,at,&names)));}}}}
+pub fn news(&self,snap:&Value,names:impl FnOnce()->HashMap<String,String>)->Vec<(String,String)>{self.forget_gone(snap);let at=snap["t"].as_f64().unwrap_or_else(now);let new:Vec<(&Value,String)>=(snap["waiters"].as_array().into_iter().flatten()).map(|w|(w,format!("queue:{}:{}",w["pid"],w["since"]))).filter(|(w,key)|at-w["since"].as_f64().unwrap_or(at)>=WAIT_NEWS && self.told.lock().unwrap().insert(key.clone())).collect();if new.is_empty(){return vec![]} let names=names();let holder=if snap["holder"].is_null(){"nobody".into()}else{job_line(&snap["holder"],at,&names)};new.into_iter().map(|(w,key)|(format!("GPU queue: {} waits, behind {holder}",job_line(w,at,&names)),key)).collect()}
+fn forget_gone(&self,snap:&Value){let live:Vec<String>=(snap["waiters"].as_array().into_iter().flatten()).map(|w|format!(":{}:{}",w["pid"],w["since"])).collect();self.told.lock().unwrap().retain(|k|live.iter().any(|l|k.ends_with(l.as_str())));}
 }
-fn ask(req: &Value) -> Option<Value> {
-    ipc::request_blocking(&gate::sock(), req, Duration::from_secs(3)).ok()
-}
-pub fn names(state: &Path) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for w in read_json(&state.join("workers.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
-        if w["state"] != "released" {
-            let name = w["name"].as_str().unwrap_or("");
-            out.insert(queue_name(name), format!("shikigami {name}"));
-        }
-    }
-    out.insert("seimei".into(), "seimei (you)".into());
-    for s in sessions::live(&Own::new()) {
-        if let Some(q) = seimei_core::procfs::env_var(s.pid, "CLAUDE_QUEUE") {
-            out.entry(q).or_insert(format!("session \"{}\"", s.name));
-        }
-    }
-    out
-}
-fn job_line(j: &Value, at: f64, names: &HashMap<String, String>) -> String {
-    let agent = as_text(&j["agent"]);
-    let who = names.get(&agent).cloned().unwrap_or(agent);
-    let since = at - j["since"].as_f64().unwrap_or(at);
-    format!(
-        "pid {} ({who}) {}, {} for {}",
-        j["pid"],
-        chars(&as_text(&j["cmd"]), 80),
-        as_text(&j["device"]),
-        mins(since)
-    )
-}
-pub fn describe(snap: &Value, names: &HashMap<String, String>) -> String {
-    let at = snap["t"].as_f64().unwrap_or_else(now);
-    let mut lines = vec![];
-    match snap.get("holder") {
-        Some(Value::Null) => lines.push("Nobody holds the GPU/NPU turn.".to_string()),
-        Some(h) => {
-            lines.push(format!("{} holds the turn: {}", as_text(&h["id"]), job_line(h, at, names)));
-            if h["ended"] == true {
-                lines.push("Its processes are gone; the turn passes on in a few seconds.".into());
-            }
-        }
-        None => {
-            return "Another daemon (claude-queue's cqd) holds the queue socket; seimei's queue starts once it stops."
-                .into();
-        }
-    }
-    let waiters = snap["waiters"].as_array().cloned().unwrap_or_default();
-    if waiters.is_empty() {
-        lines.push("Nothing waits.".into());
-    } else {
-        lines.push("Waiting, in order:".into());
-        lines.extend(waiters.iter().map(|w| format!("- {}", job_line(w, at, names))));
-    }
-    lines.join("\n")
-}
-pub fn launch() -> &'static str {
-    let set = |v: &str| std::env::var_os(v).is_some_and(|v| !v.is_empty());
-    if util::systemd() {
-        "env -u LD_PRELOAD systemd-run --user --collect <app>"
-    } else if set("NIRI_SOCKET") {
-        "env -u LD_PRELOAD niri msg action spawn -- <app>"
-    } else if set("HYPRLAND_INSTANCE_SIGNATURE") {
-        "env -u LD_PRELOAD hyprctl dispatch exec <app>"
-    } else if set("SWAYSOCK") {
-        "env -u LD_PRELOAD swaymsg exec <app>"
-    } else {
-        "env -u LD_PRELOAD setsid -f <app>"
-    }
-}
-pub async fn call(tool: &str, session: &dyn Session) -> Value {
-    mcp_result(call_inner(tool, session).await)
-}
-async fn call_inner(tool: &str, session: &dyn Session) -> Result<String, String> {
-    let snap = run_blocking(|| ask(&json!({"op": "status"})))
-        .await
-        .ok_or("The queue is not running (seimei serve is down, or the queue plugin is off).")?;
-    match tool {
-        "queue" => Ok(describe(&snap, &names(session.state()))),
-        "queue_stop" => {
-            let h = &snap["holder"];
-            if h.is_null() {
-                return Err("Nobody holds the turn.".into());
-            }
-            let req = json!({"op": "stop", "id": h["id"]});
-            match run_blocking(move || ask(&req)).await {
-                Some(r) if r["ok"] == true => {
-                    Ok(format!("Sent SIGTERM to {} processes of {}.", r["stopped"], as_text(&h["id"])))
-                }
-                Some(r) => Err(format!("Could not stop it: {}", as_text(&r["error"]))),
-                None => Err("The queue stopped answering.".into()),
-            }
-        }
-        _ => Err(format!("no such tool: {tool}")),
-    }
-}
-pub struct Queue {
-    lib: PathBuf,
-    gate: Arc<Gate>,
-    told: Mutex<HashSet<String>>,
-}
-impl Queue {
-    pub fn new(cfg: &toml::Table) -> Queue {
-        let lib = cfg.get("lib").and_then(|l| l.as_str()).filter(|l| !l.is_empty()).unwrap_or(DEFAULT_LIB);
-        Queue { lib: PathBuf::from(seimei_core::paths::expand(lib)), gate: Arc::default(), told: Mutex::default() }
-    }
-    pub fn env(&self, name: &str) -> Vec<(String, String)> {
-        if !self.lib.join("queue-prefix").exists() {
-            return vec![];
-        }
-        let qdir = runtime_dir();
-        let _ = std::fs::create_dir_all(&qdir);
-        let path = |p: &str| self.lib.join(p).display().to_string();
-        vec![
-            ("CLAUDE_QUEUE".into(), queue_name(name)),
-            ("CLAUDE_QUEUE_DIR".into(), qdir.display().to_string()),
-            ("CLAUDE_QUEUE_LIB".into(), path("devgate.so")),
-            ("CLAUDE_CODE_SHELL_PREFIX".into(), path("queue-prefix")),
-        ]
-    }
-    pub fn wrap(&self, name: &str, argv: Vec<String>) -> Vec<String> {
-        if argv.first().is_some_and(|a| a == "claude") {
-            return [vec!["claude-queue".into(), name.into()], argv[1..].to_vec()].concat();
-        }
-        argv
-    }
-    pub fn check_trigger(&self, trigger: &str, target: &str) -> Result<(), String> {
-        if trigger == "queue_wait" && wait_minutes(target).is_none() {
-            return Err(format!("queue_wait's target is minutes, not \"{target}\""));
-        }
-        Ok(())
-    }
-    pub async fn watch(&self, watches: &Watches, state: &Path) {
-        if !self.gate.serving.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let snap = self.gate.state.lock().unwrap().status(now());
-        self.forget_gone(&snap);
-        let at = now();
-        let waiters = snap["waiters"].as_array().cloned().unwrap_or_default();
-        if snap["holder"].is_null() && waiters.is_empty() {
-            watches.fire("queue_free", "the queue", "nothing holds or waits for the GPU/NPU turn");
-        }
-        let names = names(state);
-        for r in watches.rules().iter().filter(|r| r["trigger"] == "queue_wait") {
-            let limit = wait_minutes(r["target"].as_str().unwrap_or("")).unwrap_or(10.0) * 60.0;
-            for w in waiters.iter().filter(|w| at - w["since"].as_f64().unwrap_or(at) >= limit) {
-                let tag = format!("{}:{}:{}", as_text(&r["id"]), w["pid"], w["since"]);
-                if self.told.lock().unwrap().insert(tag) {
-                    watches.fire_rule(r, &as_text(&w["agent"]), &format!("waits: {}", job_line(w, at, &names)));
-                }
-            }
-        }
-    }
-    pub fn news(&self, snap: &Value, names: impl FnOnce() -> HashMap<String, String>) -> Vec<(String, String)> {
-        self.forget_gone(snap);
-        let at = snap["t"].as_f64().unwrap_or_else(now);
-        let new: Vec<(&Value, String)> = (snap["waiters"].as_array().into_iter().flatten())
-            .map(|w| (w, format!("queue:{}:{}", w["pid"], w["since"])))
-            .filter(|(w, key)| {
-                at - w["since"].as_f64().unwrap_or(at) >= WAIT_NEWS && self.told.lock().unwrap().insert(key.clone())
-            })
-            .collect();
-        if new.is_empty() {
-            return vec![];
-        }
-        let names = names();
-        let holder = if snap["holder"].is_null() { "nobody".into() } else { job_line(&snap["holder"], at, &names) };
-        new.into_iter()
-            .map(|(w, key)| (format!("GPU queue: {} waits, behind {holder}", job_line(w, at, &names)), key))
-            .collect()
-    }
-    fn forget_gone(&self, snap: &Value) {
-        let live: Vec<String> = (snap["waiters"].as_array().into_iter().flatten())
-            .map(|w| format!(":{}:{}", w["pid"], w["since"]))
-            .collect();
-        self.told.lock().unwrap().retain(|k| live.iter().any(|l| k.ends_with(l.as_str())));
-    }
-}
-fn wait_minutes(target: &str) -> Option<f64> {
-    match strip(target) {
-        "" | "*" => Some(10.0),
-        t => t.parse().ok().filter(|m: &f64| m.is_finite()),
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::Ordering;
-    fn snap(t: f64, waiters: Value) -> Value {
-        json!({"t": t, "holder": null, "waiters": waiters})
-    }
-    #[test]
-    fn names_are_read_only_for_news_and_told_waits_are_forgotten_once_gone() {
-        let q = Queue::new(&toml::Table::new());
-        let w = json!([{"agent": "a", "pid": 5, "cmd": "x", "device": "/dev/kfd", "since": 0.0}]);
-        let asked = std::cell::Cell::new(0);
-        let names = || {
-            asked.set(asked.get() + 1);
-            HashMap::new()
-        };
-        assert!(q.news(&snap(10.0, w.clone()), names).is_empty());
-        assert_eq!(asked.get(), 0, "no news, no names");
-        assert_eq!(q.news(&snap(700.0, w.clone()), names).len(), 1);
-        assert!(q.news(&snap(710.0, w.clone()), names).is_empty(), "told once");
-        assert_eq!(asked.get(), 1);
-        assert!(q.news(&snap(720.0, json!([])), names).is_empty());
-        assert!(q.told.lock().unwrap().is_empty(), "the waiter left");
-    }
-    #[tokio::test]
-    async fn queue_free_needs_the_gate_on_the_socket() {
-        use seimei_core::events::EventLog;
-        use seimei_core::push::{Fcm, Push, WebPush};
-        let dir = std::env::temp_dir().join(format!("seimei-queue-free-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let rule = json!([{"id": "w1", "trigger": "queue_free", "target": "", "title": "t", "body": "", "level": "normal",
-            "key": null, "reply": false, "repeat": true, "created": 1, "expires": 9e12}]);
-        std::fs::write(dir.join("watches.json"), rule.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
-        let told = Arc::new(Mutex::new(0));
-        let t = told.clone();
-        let watches = Watches::new(&dir.join("watches.json"), push, Box::new(move |_| *t.lock().unwrap() += 1));
-        let q = Queue::new(&toml::Table::new());
-        q.watch(&watches, &dir).await;
-        assert_eq!(*told.lock().unwrap(), 0, "another daemon may hold the queue");
-        q.gate.serving.store(true, Ordering::Relaxed);
-        q.watch(&watches, &dir).await;
-        assert_eq!(*told.lock().unwrap(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+#[rustfmt::skip] fn wait_minutes(target:&str)->Option<f64>{match strip(target){""|"*"=>Some(10.0),t=>t.parse().ok().filter(|m:&f64|m.is_finite())}}
+#[rustfmt::skip] #[cfg(test)] mod tests{
+use super::*;
+fn snap(t:f64,waiters:Value)->Value{json!({"t":t,"holder":null,"waiters":waiters})}
+#[test] fn names_are_read_only_for_news_and_told_waits_are_forgotten_once_gone(){let q=Queue::new(&toml::Table::new());let w=json!([{"agent":"a","pid":5,"cmd":"x","device":"/dev/kfd","since":0.0}]);let asked=std::cell::Cell::new(0);let names=||{asked.set(asked.get()+1);HashMap::new()};assert!(q.news(&snap(10.0,w.clone()),names).is_empty());assert_eq!(asked.get(),0,"no news, no names");assert_eq!(q.news(&snap(700.0,w.clone()),names).len(),1);assert!(q.news(&snap(710.0,w.clone()),names).is_empty(),"told once");assert_eq!(asked.get(),1);assert!(q.news(&snap(720.0,json!([])),names).is_empty());assert!(q.told.lock().unwrap().is_empty(),"the waiter left");}
+#[tokio::test] async fn queue_free_needs_the_gate_on_the_socket(){use seimei_core::events::EventLog;use seimei_core::push::{Fcm,Push,WebPush};let dir=std::env::temp_dir().join(format!("seimei-queue-free-{}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();let rule=json!([{"id":"w1","trigger":"queue_free","target":"","title":"t","body":"","level":"normal","key":null,"reply":false,"repeat":true,"created":1,"expires":9e12}]);std::fs::write(dir.join("watches.json"),rule.to_string()).unwrap();let events=Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());let push=Push::new(events,None,Fcm::new(dir.join("fcm.json")),WebPush::new(dir.join("vapid.pem"),"x"));let told=Arc::new(Mutex::new(0));let t=told.clone();let watches=Watches::new(&dir.join("watches.json"),push,Box::new(move|_|*t.lock().unwrap()+=1));let q=Queue::new(&toml::Table::new());q.watch(&watches,&dir).await;assert_eq!(*told.lock().unwrap(),0,"another daemon may hold the queue");q.gate.serving.store(true,Ordering::Relaxed);q.watch(&watches,&dir).await;assert_eq!(*told.lock().unwrap(),1);let _=std::fs::remove_dir_all(&dir);}
 }

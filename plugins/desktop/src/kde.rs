@@ -1,10 +1,8 @@
-//! KDE Plasma on Wayland: KWin's window list, focus and virtual desktops through the Plasma window management and virtual desktop protocols (wire.rs), screenshots through KWin's ScreenShot2 D-Bus interface (dbus.rs).
-//! KWin refuses these only to sandboxed clients, so nothing needs installing.
-//! Input on the user's display is uinput, as on the other compositors.
-//!
-//! KWin names windows by uuid; seimei gives each uuid a small number while it runs.
-use super::backend::{Backend, Ctx, Emit, Meta, Reach, Shot, Wayland, Window, emit_diff, geometry, output, running};
-use super::dbus;
+//! KDE Plasma on Wayland through KWin's Plasma protocols (wire.rs) and ScreenShot2 over D-Bus.
+use super::backend::{
+    Backend, Ctx, Emit, Meta, Reach, Wayland, dbus_session, dict_to_json, emit_diff, encode, geometry, output, running,
+    window,
+};
 use super::wire::{Args, Conn, string, words};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -21,468 +19,137 @@ const KEEP_ABOVE: u32 = 0x10;
 const ON_ALL_DESKTOPS: u32 = 0x40;
 const DEMANDS_ATTENTION: u32 = 0x80;
 const SKIP_TASKBAR: u32 = 0x1000;
-#[derive(Default, Clone)]
-struct Win {
-    uuid: String,
-    title: String,
-    app_id: String,
-    state: u32,
-    pid: u32,
-    desktops: Vec<String>,
-    rect: (i32, i32, u32, u32),
-}
-#[derive(Default, Clone)]
-struct Desk {
-    id: String,
-    name: String,
-    position: u32,
-    active: bool,
-}
-pub struct Kde {
-    ctx: Ctx,
-    reach: Reach,
-    uuids: Mutex<Vec<String>>,
-}
+#[rustfmt::skip] #[derive(Default, Clone)] struct Win { uuid: String, title: String, app_id: String, state: u32, pid: u32, desktops: Vec<String>, rect: (i32, i32, u32, u32) }
+#[rustfmt::skip] #[derive(Default, Clone)] struct Desk { id: String, name: String, position: u32, active: bool }
+#[rustfmt::skip] pub struct Kde { ctx: Ctx, reach: Reach, uuids: Mutex<Vec<String>> }
+#[rustfmt::skip]
 impl Kde {
-    pub fn new(ctx: Ctx) -> Kde {
-        let reach = Wayland::new(&ctx).reach("KDE", META.label, None);
-        Kde { ctx, reach, uuids: Mutex::default() }
-    }
-    fn conn(&self) -> Result<Conn, String> {
-        Conn::open(&self.reach.socket(&self.ctx)?, "KWin")
-    }
-    fn id_of(&self, uuid: &str) -> i64 {
-        let mut u = self.uuids.lock().unwrap();
-        match u.iter().position(|x| x == uuid) {
-            Some(i) => i as i64 + 1,
-            None => {
-                u.push(uuid.to_string());
-                u.len() as i64
-            }
-        }
-    }
-    fn uuid_of(&self, wid: i64) -> Result<String, String> {
-        let u = self.uuids.lock().unwrap();
-        u.get((wid - 1).max(0) as usize).filter(|_| wid > 0).cloned().ok_or_else(|| format!("no window {wid}"))
-    }
+    pub fn new(ctx: Ctx) -> Kde { let reach = Wayland::new(&ctx).reach("KDE", META.label, None); Kde { ctx, reach, uuids: Mutex::default() } }
+    fn conn(&self) -> Result<Conn, String> { Conn::open(&self.reach.socket(&self.ctx)?, "KWin") }
+    fn id_of(&self, uuid: &str) -> i64 { let mut u = self.uuids.lock().unwrap(); match u.iter().position(|x| x == uuid) { Some(i) => i as i64 + 1, None => { u.push(uuid.to_string()); u.len() as i64 } } }
+    fn uuid_of(&self, wid: i64) -> Result<String, String> { let u = self.uuids.lock().unwrap(); u.get((wid - 1).max(0) as usize).filter(|_| wid > 0).cloned().ok_or_else(|| format!("no window {wid}")) }
     fn snapshot(&self) -> Result<(Vec<Win>, Vec<Desk>), String> {
-        let mut c = self.conn()?;
-        let (wm, _) = c.bind("org_kde_plasma_window_management", 16)?;
-        let (vdm, _) = c.bind("org_kde_plasma_virtual_desktop_management", 2)?;
-        let (mut uuids, mut order, mut desk_ids): (Vec<String>, Vec<String>, Vec<(String, u32)>) =
-            (vec![], vec![], vec![]);
-        c.sync(|obj, op, body| {
-            let mut a = Args::new(body);
-            if obj == wm && op == 4 {
-                let (_, uuid) = (a.uint(), a.string());
-                uuids.push(uuid);
-            } else if obj == wm && op == 3 {
-                order = a.string().split(';').filter(|s| !s.is_empty()).map(String::from).collect();
-            } else if obj == vdm && op == 0 {
-                let (id, pos) = (a.string(), a.uint());
-                desk_ids.push((id, pos));
-            }
+        let mut c = self.conn()?; let (wm, _) = c.bind("org_kde_plasma_window_management", 16)?; let (vdm, _) = c.bind("org_kde_plasma_virtual_desktop_management", 2)?;
+        let (mut uuids, mut order, mut desk_ids): (Vec<String>, Vec<String>, Vec<(String, u32)>) = (vec![], vec![], vec![]);
+        c.sync(|obj, op, body| { let mut a = Args::new(body); if obj == wm && op == 4 { let (_, uuid) = (a.uint(), a.string()); uuids.push(uuid); } else if obj == wm && op == 3 { order = a.string().split(';').filter(|s| !s.is_empty()).map(String::from).collect(); } else if obj == vdm && op == 0 { let (id, pos) = (a.string(), a.uint()); desk_ids.push((id, pos)); } })?;
+        let mut wins: HashMap<u32, Win> = HashMap::new(); for uuid in uuids { wins.insert(c.create(wm, 2, &uuid)?, Win { uuid, ..Win::default() }); }
+        let mut desks: HashMap<u32, Desk> = HashMap::new(); for (did, pos) in desk_ids { desks.insert(c.create(vdm, 0, &did)?, Desk { id: did, position: pos, ..Desk::default() }); }
+        c.sync(|obj, op, body| { let mut a = Args::new(body);
+            if let Some(w) = wins.get_mut(&obj) { match op { 0 => w.title = a.string(), 1 => w.app_id = a.string(), 2 => w.state = a.uint(), 8 => w.rect = (a.int(), a.int(), a.uint(), a.uint()), 10 => w.pid = a.uint(), 11 => w.desktops.push(a.string()), 12 => { let gone = a.string(); w.desktops.retain(|d| *d != gone); } _ => {} } }
+            else if let Some(d) = desks.get_mut(&obj) { match op { 1 => d.name = a.string(), 2 => d.active = true, 3 => d.active = false, 6 => d.position = a.uint(), _ => {} } }
         })?;
-        let mut wins: HashMap<u32, Win> = HashMap::new();
-        for uuid in uuids {
-            wins.insert(c.create(wm, 2, &uuid)?, Win { uuid, ..Win::default() });
-        }
-        let mut desks: HashMap<u32, Desk> = HashMap::new();
-        for (did, pos) in desk_ids {
-            desks.insert(c.create(vdm, 0, &did)?, Desk { id: did, position: pos, ..Desk::default() });
-        }
-        c.sync(|obj, op, body| {
-            let mut a = Args::new(body);
-            if let Some(w) = wins.get_mut(&obj) {
-                match op {
-                    0 => w.title = a.string(),
-                    1 => w.app_id = a.string(),
-                    2 => w.state = a.uint(),
-                    8 => w.rect = (a.int(), a.int(), a.uint(), a.uint()),
-                    10 => w.pid = a.uint(),
-                    11 => w.desktops.push(a.string()),
-                    12 => {
-                        let gone = a.string();
-                        w.desktops.retain(|d| *d != gone);
-                    }
-                    _ => {}
-                }
-            } else if let Some(d) = desks.get_mut(&obj) {
-                match op {
-                    1 => d.name = a.string(),
-                    2 => d.active = true,
-                    3 => d.active = false,
-                    6 => d.position = a.uint(),
-                    _ => {}
-                }
-            }
-        })?;
-        let mut wins: Vec<Win> = wins.into_values().collect();
-        wins.sort_by_key(|w| order.iter().position(|u| *u == w.uuid).unwrap_or(usize::MAX));
-        let mut desks: Vec<Desk> = desks.into_values().collect();
-        desks.sort_by_key(|d| d.position);
-        Ok((wins, desks))
+        let mut wins: Vec<Win> = wins.into_values().collect(); wins.sort_by_key(|w| order.iter().position(|u| *u == w.uuid).unwrap_or(usize::MAX));
+        let mut desks: Vec<Desk> = desks.into_values().collect(); desks.sort_by_key(|d| d.position); Ok((wins, desks))
     }
     fn window_value(&self, w: &Win, order: usize, desks: &[Desk]) -> Value {
-        let active = desks.iter().find(|d| d.active);
-        let on = if w.state & ON_ALL_DESKTOPS != 0 || w.desktops.is_empty() {
-            active
-        } else {
-            desks.iter().find(|d| w.desktops.contains(&d.id))
-        };
-        let (x, y, width, height) = w.rect;
-        Window::new(
-            self.id_of(&w.uuid),
-            w.app_id.clone(),
-            w.title.clone(),
-            w.pid,
-            on.map_or(Value::Null, |d| json!(d.position + 1)),
-        )
-        .set("is_focused", w.state & ACTIVE != 0)
-        .set("is_urgent", w.state & DEMANDS_ATTENTION != 0)
-        .set("is_floating", true)
-        .set("is_minimized", w.state & MINIMIZED != 0)
-        .set("pos", json!([order]))
-        .set("rect", json!({"x": x, "y": y, "width": width, "height": height}))
-        .build()
+        let active = desks.iter().find(|d| d.active); let on = if w.state & ON_ALL_DESKTOPS != 0 || w.desktops.is_empty() { active } else { desks.iter().find(|d| w.desktops.contains(&d.id)) };
+        let (x, y, width, height) = w.rect; let mut v = window(json!(self.id_of(&w.uuid)), w.app_id.clone(), w.title.clone(), json!(w.pid), on.map_or(Value::Null, |d| json!(d.position + 1)));
+        v["is_focused"] = json!(w.state & ACTIVE != 0); v["is_urgent"] = json!(w.state & DEMANDS_ATTENTION != 0); v["is_floating"] = json!(true); v["is_minimized"] = json!(w.state & MINIMIZED != 0);
+        v["pos"] = json!([order]); v["rect"] = json!({"x": x, "y": y, "width": width, "height": height}); v
     }
-    fn with_window(&self, wid: i64, send: impl FnOnce(&mut Conn, u32) -> Result<(), String>) -> Result<(), String> {
-        let uuid = self.uuid_of(wid)?;
-        let mut c = self.conn()?;
-        let (wm, _) = c.bind("org_kde_plasma_window_management", 16)?;
-        let w = c.create(wm, 2, &uuid)?;
-        send(&mut c, w)?;
-        c.sync(|_, _, _| {})
-    }
-    fn set_state(&self, wid: i64, flags: u32, on: bool) -> Result<(), String> {
-        self.with_window(wid, |c, w| c.send(w, 0, &words(&[flags, if on { flags } else { 0 }])))
-    }
-    fn desk(&self, which: &str) -> Result<Desk, String> {
-        let (_, desks) = self.snapshot()?;
-        desks
-            .iter()
-            .find(|d| d.name == which || (d.position + 1).to_string() == which)
-            .cloned()
-            .ok_or_else(|| format!("no desktop {which}"))
-    }
-    fn activate_desk(&self, d: &Desk) -> Result<(), String> {
-        let mut c = self.conn()?;
-        let (vdm, _) = c.bind("org_kde_plasma_virtual_desktop_management", 2)?;
-        let id = c.create(vdm, 0, &d.id)?;
-        c.send(id, 0, &[])?;
-        c.sync(|_, _, _| {})
-    }
+    fn with_window(&self, wid: i64, send: impl FnOnce(&mut Conn, u32) -> Result<(), String>) -> Result<(), String> { let uuid = self.uuid_of(wid)?; let mut c = self.conn()?; let (wm, _) = c.bind("org_kde_plasma_window_management", 16)?; let w = c.create(wm, 2, &uuid)?; send(&mut c, w)?; c.sync(|_, _, _| {}) }
+    fn set_state(&self, wid: i64, flags: u32, on: bool) -> Result<(), String> { self.with_window(wid, |c, w| c.send(w, 0, &words(&[flags, if on { flags } else { 0 }]))) }
+    fn desk(&self, which: &str) -> Result<Desk, String> { let (_, desks) = self.snapshot()?; desks.iter().find(|d| d.name == which || (d.position + 1).to_string() == which).cloned().ok_or_else(|| format!("no desktop {which}")) }
+    fn activate_desk(&self, d: &Desk) -> Result<(), String> { let mut c = self.conn()?; let (vdm, _) = c.bind("org_kde_plasma_virtual_desktop_management", 2)?; let id = c.create(vdm, 0, &d.id)?; c.send(id, 0, &[])?; c.sync(|_, _, _| {}) }
     fn create_desk(&self, name: &str) -> Result<(), String> {
-        let (_, desks) = self.snapshot()?;
-        let mut c = self.conn()?;
-        let (vdm, _) = c.bind("org_kde_plasma_virtual_desktop_management", 2)?;
-        let mut args = string(name);
-        args.extend(words(&[desks.len() as u32]));
-        c.send(vdm, 1, &args)?;
-        c.sync(|_, _, _| {})?;
-        for _ in 0..20 {
-            if self.snapshot()?.1.iter().any(|d| d.name == name) {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Err(format!("KWin did not add a desktop {name}"))
+        let (_, desks) = self.snapshot()?; let mut c = self.conn()?; let (vdm, _) = c.bind("org_kde_plasma_virtual_desktop_management", 2)?;
+        let mut args = string(name); args.extend(words(&[desks.len() as u32])); c.send(vdm, 1, &args)?; c.sync(|_, _, _| {})?;
+        for _ in 0..20 { if self.snapshot()?.1.iter().any(|d| d.name == name) { return Ok(()); } std::thread::sleep(Duration::from_millis(50)); } Err(format!("KWin did not add a desktop {name}"))
     }
-    fn capture<B: serde::Serialize + zbus::zvariant::DynamicType>(
-        &self,
-        method: &str,
-        make_body: impl FnOnce(ZFd) -> B,
-    ) -> Result<image::DynamicImage, String> {
-        let mut fds = [0i32; 2];
-        // SAFETY: pipe2 fills two fds or fails.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(format!("pipe: {}", std::io::Error::last_os_error()));
-        }
-        // SAFETY: both fds are new and owned here from now on.
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let conn = dbus::session(&self.env()?, &self.ctx.run)?;
-        let body = make_body(ZFd::from(write));
-        let reply = conn
-            .call_method(
-                Some("org.kde.KWin"),
-                "/org/kde/KWin/ScreenShot2",
-                Some("org.kde.KWin.ScreenShot2"),
-                method,
-                &body,
-            )
-            .map_err(|e| e.to_string());
-        drop(body);
-        let dict: HashMap<String, OwnedValue> = reply?.body().deserialize().map_err(|e| e.to_string())?;
-        let mut data = vec![];
-        std::io::Read::read_to_end(&mut std::fs::File::from(read), &mut data).map_err(|e| e.to_string())?;
-        raw_image(&dbus::dict_to_json(dict), data)
+    fn capture<B: serde::Serialize + zbus::zvariant::DynamicType>(&self, method: &str, make_body: impl FnOnce(ZFd) -> B) -> Result<image::DynamicImage, String> {
+        let mut fds = [0i32; 2]; /* SAFETY: pipe2 fills two fds or fails. */
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 { return Err(format!("pipe: {}", std::io::Error::last_os_error())); }
+        /* SAFETY: both fds are new and owned here from now on. */ let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let conn = dbus_session(&self.env()?, &self.ctx.run)?; let body = make_body(ZFd::from(write));
+        let reply = conn.call_method(Some("org.kde.KWin"), "/org/kde/KWin/ScreenShot2", Some("org.kde.KWin.ScreenShot2"), method, &body).map_err(|e| e.to_string()); drop(body);
+        let dict: HashMap<String, OwnedValue> = reply?.body().deserialize().map_err(|e| e.to_string())?; let mut data = vec![];
+        std::io::Read::read_to_end(&mut std::fs::File::from(read), &mut data).map_err(|e| e.to_string())?; raw_image(&dict_to_json(dict), data)
     }
     fn layout_box(&self) -> Result<(f64, f64, f64, f64), String> {
-        let outs = self.outputs()?;
-        let n = |o: &Value, k: &str| o[k].as_f64().unwrap_or(0.0);
-        let x0 = outs.iter().map(|(_, o)| n(o, "x")).fold(f64::MAX, f64::min);
-        let y0 = outs.iter().map(|(_, o)| n(o, "y")).fold(f64::MAX, f64::min);
-        let x1 = outs.iter().map(|(_, o)| n(o, "x") + n(o, "width")).fold(f64::MIN, f64::max);
-        let y1 = outs.iter().map(|(_, o)| n(o, "y") + n(o, "height")).fold(f64::MIN, f64::max);
-        if outs.is_empty() {
-            return Err("KWin reports no outputs".into());
-        }
+        let outs = self.outputs()?; if outs.is_empty() { return Err("KWin reports no outputs".into()); } let n = |o: &Value, k: &str| o[k].as_f64().unwrap_or(0.0);
+        let (x0, y0) = (outs.iter().map(|(_, o)| n(o, "x")).fold(f64::MAX, f64::min), outs.iter().map(|(_, o)| n(o, "y")).fold(f64::MAX, f64::min));
+        let (x1, y1) = (outs.iter().map(|(_, o)| n(o, "x") + n(o, "width")).fold(f64::MIN, f64::max), outs.iter().map(|(_, o)| n(o, "y") + n(o, "height")).fold(f64::MIN, f64::max));
         Ok((x0, y0, x1 - x0, y1 - y0))
     }
-    fn area(&self, x: f64, y: f64, w: f64, h: f64) -> Result<image::DynamicImage, String> {
-        let opts = HashMap::from([("include-cursor", ZVal::Bool(false))]);
-        self.capture("CaptureArea", |fd| (x as i32, y as i32, w as u32, h as u32, opts, fd))
-    }
+    fn area(&self, x: f64, y: f64, w: f64, h: f64) -> Result<image::DynamicImage, String> { let opts = HashMap::from([("include-cursor", ZVal::Bool(false))]); self.capture("CaptureArea", |fd| (x as i32, y as i32, w as u32, h as u32, opts, fd)) }
 }
-fn raw_image(meta: &Value, mut data: Vec<u8>) -> Result<image::DynamicImage, String> {
-    let u = |k: &str| meta[k].as_u64().unwrap_or(0) as usize;
-    let (w, h, stride, format) = (u("width"), u("height"), u("stride"), u("format"));
-    if w == 0 || h == 0 || data.len() < stride * h || stride < w * 4 {
-        return Err(format!("KWin sent {} bytes for a {w}x{h} image", data.len()));
-    }
-    let bgra = match format {
-        4..=6 => true,
-        16..=18 => false,
-        f => return Err(format!("KWin sent pixels in QImage format {f}, which seimei does not read")),
-    };
-    let px = if stride == w * 4 {
-        data.truncate(w * h * 4);
-        for p in data.chunks_exact_mut(4) {
-            if bgra {
-                p.swap(0, 2);
-            }
-            p[3] = 255;
-        }
-        data
-    } else {
-        let mut px = Vec::with_capacity(w * h * 4);
-        for row in data.chunks(stride).take(h) {
-            for p in row[..w * 4].chunks_exact(4) {
-                let (r, g, b) = if bgra { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
-                px.extend([r, g, b, 255]);
-            }
-        }
-        px
-    };
-    let img = image::RgbaImage::from_raw(w as u32, h as u32, px).ok_or("a broken image")?;
-    Ok(image::DynamicImage::ImageRgba8(img))
+#[rustfmt::skip]
+    fn raw_image(meta: &Value, mut data: Vec<u8>) -> Result<image::DynamicImage, String> {
+    let u = |k: &str| meta[k].as_u64().unwrap_or(0) as usize; let (w, h, stride, format) = (u("width"), u("height"), u("stride"), u("format"));
+    if w == 0 || h == 0 || data.len() < stride * h || stride < w * 4 { return Err(format!("KWin sent {} bytes for a {w}x{h} image", data.len())); }
+    let bgra = match format { 4..=6 => true, 16..=18 => false, f => return Err(format!("KWin sent pixels in QImage format {f}, which seimei does not read")) };
+    let px = if stride == w * 4 { data.truncate(w * h * 4); for p in data.chunks_exact_mut(4) { if bgra { p.swap(0, 2); } p[3] = 255; } data }
+    else { let mut px = Vec::with_capacity(w * h * 4); for row in data.chunks(stride).take(h) { for p in row[..w * 4].chunks_exact(4) { let (r, g, b) = if bgra { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) }; px.extend([r, g, b, 255]); } } px };
+    let img = image::RgbaImage::from_raw(w as u32, h as u32, px).ok_or("a broken image")?; Ok(image::DynamicImage::ImageRgba8(img))
 }
-const META: Meta = Meta {
-    name: "kde",
-    label: "KDE Plasma",
-    cli: "`qdbus`, `kdotool` or `spectacle`",
-    restarts: "KWin",
-    ends: "logout",
-    action_cmd: "kde",
-};
+#[rustfmt::skip] const META: Meta = Meta { name: "kde", label: "KDE Plasma", cli: "`qdbus`, `kdotool` or `spectacle`", restarts: "KWin", ends: "logout", action_cmd: "kde" };
+#[rustfmt::skip]
 impl Backend for Kde {
-    crate::impl_backend! {
-        this, meta: META, ctx: &this.ctx, env: this.reach.env(&this.ctx), session: this.reach.session(&this.ctx, "kde"),
-        query: |what| this.query_model(what, "desktops", &QUERIES),
-    }
-    fn locked(&self) -> bool {
-        running(&self.ctx, |comm| comm.starts_with("kscreenlocker_g"))
-    }
-    fn windows(&self) -> Result<Vec<Value>, String> {
-        let (wins, desks) = self.snapshot()?;
-        Ok(wins
-            .iter()
-            .filter(|w| w.state & SKIP_TASKBAR == 0)
-            .enumerate()
-            .map(|(i, w)| self.window_value(w, i, &desks))
-            .collect())
-    }
+    crate::impl_backend! { this, meta: META, ctx: &this.ctx, env: this.reach.env(&this.ctx), session: this.reach.session(&this.ctx, "kde"), query: |what| this.query_model(what, "desktops", &QUERIES) }
+    fn locked(&self) -> bool { running(&self.ctx, |comm| comm.starts_with("kscreenlocker_g")) }
+    fn windows(&self) -> Result<Vec<Value>, String> { let (wins, desks) = self.snapshot()?; Ok(wins.iter().filter(|w| w.state & SKIP_TASKBAR == 0).enumerate().map(|(i, w)| self.window_value(w, i, &desks)).collect()) }
     fn workspaces(&self) -> Result<Vec<Value>, String> {
-        let (wins, desks) = self.snapshot()?;
-        let focused = wins.iter().find(|w| w.state & ACTIVE != 0);
-        Ok(desks
-            .iter()
-            .map(|d| {
-                let here = focused.filter(|w| w.desktops.contains(&d.id) || w.state & ON_ALL_DESKTOPS != 0);
-                json!({"id": d.position + 1, "idx": d.position + 1, "name": d.name, "output": Value::Null, "is_active": d.active,
-                       "active_window_id": here.filter(|_| d.active).map_or(Value::Null, |w| json!(self.id_of(&w.uuid)))})
-            })
-            .collect())
+        let (wins, desks) = self.snapshot()?; let focused = wins.iter().find(|w| w.state & ACTIVE != 0);
+        Ok(desks.iter().map(|d| { let here = focused.filter(|w| w.desktops.contains(&d.id) || w.state & ON_ALL_DESKTOPS != 0); json!({"id": d.position + 1, "idx": d.position + 1, "name": d.name, "output": Value::Null, "is_active": d.active, "active_window_id": here.filter(|_| d.active).map_or(Value::Null, |w| json!(self.id_of(&w.uuid)))}) }).collect())
     }
     fn outputs(&self) -> Result<Vec<(String, Value)>, String> {
-        let mut c = self.conn()?;
-        let outs: Vec<(u32, u32)> =
-            c.globals.iter().filter(|g| g.iface == "wl_output").map(|g| (g.name, g.version.min(4))).collect();
-        let xdg = c.has("zxdg_output_manager_v1").then(|| c.bind("zxdg_output_manager_v1", 3)).transpose()?;
-        let mut found: Vec<(u32, u32, String, Value)> = vec![];
-        for (name, v) in outs {
-            let o = c.bind_name(name, "wl_output", v)?;
-            let x = match xdg {
-                Some((m, _)) => {
-                    let x = c.id();
-                    c.send(m, 1, &words(&[x, o]))?;
-                    x
-                }
-                None => 0,
-            };
-            found.push((o, x, String::new(), output(0, 0, 0, 0, 1)));
-        }
-        c.sync(|obj, op, body| {
-            let mut a = Args::new(body);
+        let mut c = self.conn()?; let outs: Vec<(u32, u32)> = c.globals.iter().filter(|g| g.iface == "wl_output").map(|g| (g.name, g.version.min(4))).collect();
+        let xdg = c.has("zxdg_output_manager_v1").then(|| c.bind("zxdg_output_manager_v1", 3)).transpose()?; let mut found: Vec<(u32, u32, String, Value)> = vec![];
+        for (name, v) in outs { let o = c.bind_name(name, "wl_output", v)?; let x = match xdg { Some((m, _)) => { let x = c.id(); c.send(m, 1, &words(&[x, o]))?; x } None => 0 }; found.push((o, x, String::new(), output(0, 0, 0, 0, 1))); }
+        c.sync(|obj, op, body| { let mut a = Args::new(body);
             for (o, x, name, v) in found.iter_mut() {
-                if obj == *o {
-                    match op {
-                        1 if xdg.is_none() => {
-                            let (_, w, h) = (a.uint(), a.int(), a.int());
-                            v["width"] = json!(w);
-                            v["height"] = json!(h);
-                        }
-                        3 => v["scale"] = json!(a.int()),
-                        4 => *name = a.string(),
-                        _ => {}
-                    }
-                } else if obj == *x {
-                    match op {
-                        0 => {
-                            let (px, py) = (a.int(), a.int());
-                            v["x"] = json!(px);
-                            v["y"] = json!(py);
-                        }
-                        1 => {
-                            let (w, h) = (a.int(), a.int());
-                            v["width"] = json!(w);
-                            v["height"] = json!(h);
-                        }
-                        3 => *name = a.string(),
-                        _ => {}
-                    }
-                }
+                if obj == *o { match op { 1 if xdg.is_none() => { let (_, w, h) = (a.uint(), a.int(), a.int()); v["width"] = json!(w); v["height"] = json!(h); } 3 => v["scale"] = json!(a.int()), 4 => *name = a.string(), _ => {} } }
+                else if obj == *x { match op { 0 => { let (px, py) = (a.int(), a.int()); v["x"] = json!(px); v["y"] = json!(py); } 1 => { let (w, h) = (a.int(), a.int()); v["width"] = json!(w); v["height"] = json!(h); } 3 => *name = a.string(), _ => {} } }
             }
         })?;
-        Ok(found
-            .into_iter()
-            .enumerate()
-            .map(|(i, (_, _, mut name, mut v))| {
-                if name.is_empty() {
-                    name = format!("output-{i}");
-                }
-                if xdg.is_none() {
-                    let s = v["scale"].as_f64().unwrap_or(1.0).max(1.0);
-                    v["width"] = json!((v["width"].as_f64().unwrap_or(0.0) / s).round());
-                    v["height"] = json!((v["height"].as_f64().unwrap_or(0.0) / s).round());
-                }
-                (name, v)
-            })
-            .collect())
+        Ok(found.into_iter().enumerate().map(|(i, (_, _, mut name, mut v))| {
+            if name.is_empty() { name = format!("output-{i}"); }
+            if xdg.is_none() { let s = v["scale"].as_f64().unwrap_or(1.0).max(1.0); v["width"] = json!((v["width"].as_f64().unwrap_or(0.0) / s).round()); v["height"] = json!((v["height"].as_f64().unwrap_or(0.0) / s).round()); }
+            (name, v)
+        }).collect())
     }
     fn action(&self, args: &[String]) -> Result<String, String> {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        let wid = |i: usize| -> Result<i64, String> {
-            a.get(i).and_then(|n| n.parse().ok()).ok_or_else(|| format!("{} takes a window id", a[0]))
-        };
-        let toggle = |flag: u32| -> Result<(), String> {
-            let w = wid(1)?;
-            let on = match a.get(2) {
-                Some(&"on") => true,
-                Some(&"off") => false,
-                _ => {
-                    let (wins, _) = self.snapshot()?;
-                    let uuid = self.uuid_of(w)?;
-                    wins.iter().find(|x| x.uuid == uuid).is_none_or(|x| x.state & flag == 0)
-                }
-            };
-            self.set_state(w, flag, on)
-        };
+        let wid = |i: usize| -> Result<i64, String> { a.get(i).and_then(|n| n.parse().ok()).ok_or_else(|| format!("{} takes a window id", a[0])) };
+        let toggle = |flag: u32| -> Result<(), String> { let w = wid(1)?; let on = match a.get(2) { Some(&"on") => true, Some(&"off") => false, _ => { let (wins, _) = self.snapshot()?; let uuid = self.uuid_of(w)?; wins.iter().find(|x| x.uuid == uuid).is_none_or(|x| x.state & flag == 0) } }; self.set_state(w, flag, on) };
         match a.first().copied().unwrap_or("") {
             "activate" => self.focus(wid(1)?), "close" => self.with_window(wid(1)?, |c, w| c.send(w, 4, &[])),
-            "minimize" => toggle(MINIMIZED), "maximize" => toggle(MAXIMIZED), "fullscreen" => toggle(FULLSCREEN),
-            "keep-above" => toggle(KEEP_ABOVE),
+            "minimize" => toggle(MINIMIZED), "maximize" => toggle(MAXIMIZED), "fullscreen" => toggle(FULLSCREEN), "keep-above" => toggle(KEEP_ABOVE),
             "to-desktop" => self.move_to_workspace(wid(1)?, a.get(2).ok_or("to-desktop takes a window and a desktop")?),
-            "desktop" => self.activate_desk(&self.desk(a.get(1).ok_or("desktop takes a number or name")?)?),
-            "new-desktop" => self.create_desk(a.get(1).ok_or("new-desktop takes a name")?),
+            "desktop" => self.activate_desk(&self.desk(a.get(1).ok_or("desktop takes a number or name")?)?), "new-desktop" => self.create_desk(a.get(1).ok_or("new-desktop takes a name")?),
             other => Err(format!("unknown action {other}; one of activate, close, minimize, maximize, fullscreen, keep-above (window [on|off]), to-desktop (window, desktop), desktop, new-desktop")),
-        }
-        .map(|_| String::new())
+        }.map(|_| String::new())
     }
     fn focus(&self, wid: i64) -> Result<(), String> {
-        let (wins, desks) = self.snapshot()?;
-        let uuid = self.uuid_of(wid)?;
-        let w = wins.iter().find(|w| w.uuid == uuid).ok_or_else(|| format!("no window {wid}"))?;
-        if w.state & ON_ALL_DESKTOPS == 0
-            && let Some(d) = desks.iter().find(|d| w.desktops.contains(&d.id) && !d.active)
-        {
-            self.activate_desk(d)?;
-        }
-        self.set_state(wid, ACTIVE | MINIMIZED, false)?;
-        self.set_state(wid, ACTIVE, true)
+        let (wins, desks) = self.snapshot()?; let uuid = self.uuid_of(wid)?; let w = wins.iter().find(|w| w.uuid == uuid).ok_or_else(|| format!("no window {wid}"))?;
+        if w.state & ON_ALL_DESKTOPS == 0 && let Some(d) = desks.iter().find(|d| w.desktops.contains(&d.id) && !d.active) { self.activate_desk(d)?; }
+        self.set_state(wid, ACTIVE | MINIMIZED, false)?; self.set_state(wid, ACTIVE, true)
     }
     fn move_to_workspace(&self, wid: i64, workspace: &str) -> Result<(), String> {
-        let target = self.desk(workspace)?;
-        let (wins, _) = self.snapshot()?;
-        let uuid = self.uuid_of(wid)?;
-        let on: Vec<String> = wins.iter().find(|w| w.uuid == uuid).map(|w| w.desktops.clone()).unwrap_or_default();
-        self.with_window(wid, |c, w| {
-            c.send(w, 9, &string(&target.id))?;
-            for d in on.iter().filter(|d| **d != target.id) {
-                c.send(w, 11, &string(d))?;
-            }
-            Ok(())
-        })
+        let target = self.desk(workspace)?; let (wins, _) = self.snapshot()?; let uuid = self.uuid_of(wid)?; let on: Vec<String> = wins.iter().find(|w| w.uuid == uuid).map(|w| w.desktops.clone()).unwrap_or_default();
+        self.with_window(wid, |c, w| { c.send(w, 9, &string(&target.id))?; for d in on.iter().filter(|d| **d != target.id) { c.send(w, 11, &string(d))?; } Ok(()) })
     }
-    fn to_named_workspace(&self, wid: i64, name: &str) -> Result<(), String> {
-        if self.desk(name).is_err() {
-            self.create_desk(name)?;
-        }
-        self.move_to_workspace(wid, name)
-    }
-    fn screen(&self, scale: f64, quality: i64) -> Result<Vec<u8>, String> {
-        let (x, y, w, h) = self.layout_box()?;
-        Shot::encode(self.area(x, y, w, h)?, scale, "jpeg", quality)
-    }
-    fn region(&self, geo: &str, scale: f64, kind: &str, quality: i64) -> Result<Vec<u8>, String> {
-        let (x, y, w, h) = geometry(geo)?;
-        Shot::encode(self.area(x, y, w, h)?, scale, kind, quality)
-    }
-    fn window_shot(&self, wid: i64) -> Result<Vec<u8>, String> {
-        let uuid = self.uuid_of(wid)?;
-        let opts = HashMap::from([("include-decoration", ZVal::Bool(true)), ("include-cursor", ZVal::Bool(false))]);
-        Shot::encode(self.capture("CaptureWindow", |fd| (uuid.as_str(), opts, fd))?, 1.0, "png", 0)
-    }
+    fn to_named_workspace(&self, wid: i64, name: &str) -> Result<(), String> { if self.desk(name).is_err() { self.create_desk(name)?; } self.move_to_workspace(wid, name) }
+    fn screen(&self, scale: f64, quality: i64) -> Result<Vec<u8>, String> { let (x, y, w, h) = self.layout_box()?; encode(self.area(x, y, w, h)?, scale, "jpeg", quality) }
+    fn region(&self, geo: &str, scale: f64, kind: &str, quality: i64) -> Result<Vec<u8>, String> { let (x, y, w, h) = geometry(geo)?; encode(self.area(x, y, w, h)?, scale, kind, quality) }
+    fn window_shot(&self, wid: i64) -> Result<Vec<u8>, String> { let uuid = self.uuid_of(wid)?; let opts = HashMap::from([("include-decoration", ZVal::Bool(true)), ("include-cursor", ZVal::Bool(false))]); encode(self.capture("CaptureWindow", |fd| (uuid.as_str(), opts, fd))?, 1.0, "png", 0) }
     fn events(&self, emit: Emit) -> Result<(), String> {
-        let mut c = self.conn()?;
-        let (wm, _) = c.bind("org_kde_plasma_window_management", 16)?;
-        let (vdm, _) = c.bind("org_kde_plasma_virtual_desktop_management", 2)?;
-        c.sync(|_, _, _| {})?;
-        emit("up", Value::Null);
-        let mut wins = self.windows()?;
-        emit("windows", Value::Array(wins.clone()));
-        c.wait_forever();
-        let (now, desks) = self.snapshot()?;
-        for w in now {
-            c.create(wm, 2, &w.uuid)?;
-        }
-        for d in desks {
-            c.create(vdm, 0, &d.id)?;
-        }
+        let mut c = self.conn()?; let (wm, _) = c.bind("org_kde_plasma_window_management", 16)?; let (vdm, _) = c.bind("org_kde_plasma_virtual_desktop_management", 2)?; c.sync(|_, _, _| {})?;
+        emit("up", Value::Null); let mut wins = self.windows()?; emit("windows", Value::Array(wins.clone())); c.wait_forever();
+        let (now, desks) = self.snapshot()?; for w in now { c.create(wm, 2, &w.uuid)?; } for d in desks { c.create(vdm, 0, &d.id)?; }
         loop {
             let mut next = Some(c.event()?);
-            while let Some((obj, op, body)) = next {
-                if obj == wm && op == 4 {
-                    let mut a = Args::new(&body);
-                    let (_, uuid) = (a.uint(), a.string());
-                    c.create(wm, 2, &uuid)?;
-                }
-                next = c.event_within(Duration::from_millis(50))?;
-            }
+            while let Some((obj, op, body)) = next { if obj == wm && op == 4 { let mut a = Args::new(&body); let (_, uuid) = (a.uint(), a.string()); c.create(wm, 2, &uuid)?; } next = c.event_within(Duration::from_millis(50))?; }
             emit_diff(emit, &mut wins, self.windows()?);
-        }
-    }
+        } }
 }
-#[cfg(test)]
+#[rustfmt::skip] #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn raw_pixels_and_geometry() {
-        let meta = json!({"width": 2, "height": 1, "stride": 8, "format": 16});
-        let img = raw_image(&meta, vec![1, 2, 3, 0, 4, 5, 6, 0]).unwrap().to_rgba8();
+    #[test] fn raw_pixels_and_geometry() {
+        let img = raw_image(&json!({"width": 2, "height": 1, "stride": 8, "format": 16}), vec![1, 2, 3, 0, 4, 5, 6, 0]).unwrap().to_rgba8();
         assert_eq!(img.get_pixel(1, 0).0, [4, 5, 6, 255]);
-        let meta = json!({"width": 1, "height": 1, "stride": 4, "format": 5});
-        assert_eq!(raw_image(&meta, vec![1, 2, 3, 9]).unwrap().to_rgba8().get_pixel(0, 0).0, [3, 2, 1, 255]);
+        assert_eq!(raw_image(&json!({"width": 1, "height": 1, "stride": 4, "format": 5}), vec![1, 2, 3, 9]).unwrap().to_rgba8().get_pixel(0, 0).0, [3, 2, 1, 255]);
         assert!(raw_image(&json!({"width": 1, "height": 1, "stride": 4, "format": 13}), vec![0; 4]).is_err());
         assert_eq!(geometry("10,20 300x40"), Ok((10.0, 20.0, 300.0, 40.0)));
     }

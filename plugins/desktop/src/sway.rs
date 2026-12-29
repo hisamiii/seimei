@@ -1,11 +1,10 @@
-//! sway, through its i3-compatible IPC socket ($SWAYSOCK, or the newest sway-ipc.*.sock that is not nested).
+//! sway through its i3-compatible IPC socket.
 use super::backend::{
-    Backend, Ctx, Emit, Meta, Ours, Wayland, Window, digits, hit_exec, hit_exit, listening, nested, output, rect_shot,
-    script_file, session_socket,
+    Backend, Ctx, Emit, Meta, Ours, Wayland, digits, hit_exec, hit_exit, listening, nested, output, rect_shot,
+    script_file, session_socket, window,
 };
 use regex::Regex;
-use seimei_core::util::as_text;
-use seimei_core::util::{token_urlsafe, truthy};
+use seimei_core::util::{as_text, token_urlsafe, truthy};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -23,253 +22,88 @@ const GET_VERSION: u32 = 7;
 const GET_INPUTS: u32 = 100;
 const EVENT_WINDOW: u32 = 0x80000003;
 const QUERIES: [&str; 6] = ["windows", "workspaces", "outputs", "inputs", "tree", "version"];
-static CON_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\[\s*con_id\s*=\s*"?(\d+)"?\s*\]"#).unwrap());
-pub struct Sway {
-    ctx: Ctx,
-    displays: Mutex<HashMap<PathBuf, String>>,
-}
-fn send(s: &mut UnixStream, kind: u32, payload: &[u8]) -> Result<(), String> {
-    let mut msg = MAGIC.to_vec();
-    msg.extend((payload.len() as u32).to_le_bytes());
-    msg.extend(kind.to_le_bytes());
-    msg.extend(payload);
-    s.write_all(&msg).map_err(|e| e.to_string())
-}
+#[rustfmt::skip] static CON_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\[\s*con_id\s*=\s*"?(\d+)"?\s*\]"#).unwrap());
+#[rustfmt::skip] pub struct Sway { ctx: Ctx, displays: Mutex<HashMap<PathBuf, String>> }
+#[rustfmt::skip] fn send(s: &mut UnixStream, kind: u32, payload: &[u8]) -> Result<(), String> { let mut msg = MAGIC.to_vec(); msg.extend((payload.len() as u32).to_le_bytes()); msg.extend(kind.to_le_bytes()); msg.extend(payload); s.write_all(&msg).map_err(|e| e.to_string()) }
+#[rustfmt::skip]
 fn recv(s: &mut UnixStream) -> Result<(u32, Value), String> {
-    let mut head = [0u8; 14];
-    s.read_exact(&mut head).map_err(|_| "sway closed the socket".to_string())?;
-    let size = u32::from_le_bytes(head[6..10].try_into().unwrap()) as usize;
-    let kind = u32::from_le_bytes(head[10..14].try_into().unwrap());
-    let mut body = vec![0; size];
-    s.read_exact(&mut body).map_err(|_| "sway closed the socket".to_string())?;
-    Ok((kind, serde_json::from_slice(&body).map_err(|e| e.to_string())?))
+    let mut head = [0u8; 14]; s.read_exact(&mut head).map_err(|_| "sway closed the socket".to_string())?; let (size, kind) = (u32::from_le_bytes(head[6..10].try_into().unwrap()) as usize, u32::from_le_bytes(head[10..14].try_into().unwrap()));
+    let mut body = vec![0; size]; s.read_exact(&mut body).map_err(|_| "sway closed the socket".to_string())?; Ok((kind, serde_json::from_slice(&body).map_err(|e| e.to_string())?))
 }
+#[rustfmt::skip]
 fn leaves<'a>(node: &'a Value, ws: Option<&'a Value>, out: &mut Vec<(&'a Value, Option<&'a Value>)>) {
-    let ws = if node["type"] == "workspace" { Some(node) } else { ws };
-    let kids: Vec<&Value> = node["nodes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(node["floating_nodes"].as_array().into_iter().flatten())
-        .collect();
-    let leaf = node["type"] == "con" || node["type"] == "floating_con";
-    if kids.is_empty() && leaf && (truthy(&node["pid"]) || truthy(&node["window"])) {
-        out.push((node, ws));
-    }
-    for k in kids {
-        leaves(k, ws, out);
-    }
+    let ws = if node["type"] == "workspace" { Some(node) } else { ws }; let kids: Vec<&Value> = node["nodes"].as_array().into_iter().flatten().chain(node["floating_nodes"].as_array().into_iter().flatten()).collect();
+    if kids.is_empty() && (node["type"] == "con" || node["type"] == "floating_con") && (truthy(&node["pid"]) || truthy(&node["window"])) { out.push((node, ws)); }
+    for k in kids { leaves(k, ws, out); }
 }
-fn window(n: &Value, ws: Option<&Value>, order: usize) -> Value {
-    let props = &n["window_properties"];
-    let or = |a: &Value, b: &Value| if truthy(a) { a.clone() } else { b.clone() };
-    let app = or(&n["app_id"], &or(&props["class"], &json!("")));
-    let ws_id = ws.filter(|w| w["name"] != "__i3_scratch").map_or(Value::Null, |w| w["id"].clone());
-    Window::new(n["id"].clone(), app, or(&n["name"], &json!("")), n["pid"].clone(), ws_id)
-        .set("is_focused", truthy(&n["focused"]))
-        .set("is_urgent", truthy(&n["urgent"]))
-        .set("is_floating", n["type"] == "floating_con")
-        .set("pos", json!([order]))
-        .set("rect", n["rect"].clone())
-        .build()
+#[rustfmt::skip]
+fn win(n: &Value, ws: Option<&Value>, order: usize) -> Value {
+    let props = &n["window_properties"]; let or = |a: &Value, b: &Value| if truthy(a) { a.clone() } else { b.clone() };
+    let app = or(&n["app_id"], &or(&props["class"], &json!(""))); let ws_id = ws.filter(|w| w["name"] != "__i3_scratch").map_or(Value::Null, |w| w["id"].clone()); let mut w = window(n["id"].clone(), app, or(&n["name"], &json!("")), n["pid"].clone(), ws_id);
+    w["is_focused"] = json!(truthy(&n["focused"])); w["is_urgent"] = json!(truthy(&n["urgent"])); w["is_floating"] = json!(n["type"] == "floating_con");
+    w["pos"] = json!([order]); w["rect"] = n["rect"].clone(); w
 }
+#[rustfmt::skip]
 impl Sway {
-    pub fn new(ctx: Ctx) -> Sway {
-        Sway { ctx, displays: Mutex::default() }
-    }
-    fn socket(&self) -> Option<PathBuf> {
-        let env = std::env::var("SWAYSOCK").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
-        env.into_iter()
-            .find(|p| listening(p) && !nested(&self.ctx, p))
-            .or_else(|| session_socket(&self.ctx, "sway-ipc.", ".sock"))
-    }
-    fn sock(&self) -> Result<PathBuf, String> {
-        self.socket().ok_or_else(|| "no desktop session (sway is not running)".to_string())
-    }
-    fn ipc(&self, kind: u32, payload: &str) -> Result<Value, String> {
-        let mut s = UnixStream::connect(self.sock()?).map_err(|e| e.to_string())?;
-        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        send(&mut s, kind, payload.as_bytes())?;
-        Ok(recv(&mut s)?.1)
-    }
+    pub fn new(ctx: Ctx) -> Sway { Sway { ctx, displays: Mutex::default() } }
+    fn socket(&self) -> Option<PathBuf> { let env = std::env::var("SWAYSOCK").ok().filter(|s| !s.is_empty()).map(PathBuf::from); env.into_iter().find(|p| listening(p) && !nested(&self.ctx, p)).or_else(|| session_socket(&self.ctx, "sway-ipc.", ".sock")) }
+    fn sock(&self) -> Result<PathBuf, String> { self.socket().ok_or_else(|| "no desktop session (sway is not running)".to_string()) }
+    fn ipc(&self, kind: u32, payload: &str) -> Result<Value, String> { let mut s = UnixStream::connect(self.sock()?).map_err(|e| e.to_string())?; s.set_read_timeout(Some(Duration::from_secs(5))).ok(); send(&mut s, kind, payload.as_bytes())?; Ok(recv(&mut s)?.1) }
     fn command(&self, cmd: &str) -> Result<String, String> {
-        let replies = self.ipc(RUN_COMMAND, cmd)?;
-        let bad: Vec<String> = replies
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|r| !truthy(&r["success"]))
-            .map(|r| if truthy(&r["error"]) { as_text(&r["error"]) } else { "failed".into() })
-            .collect();
-        if !bad.is_empty() {
-            return Err(bad.join("; "));
-        }
-        Ok(String::new())
+        let replies = self.ipc(RUN_COMMAND, cmd)?; let bad: Vec<String> = replies.as_array().into_iter().flatten().filter(|r| !truthy(&r["success"])).map(|r| if truthy(&r["error"]) { as_text(&r["error"]) } else { "failed".into() }).collect();
+        if !bad.is_empty() { return Err(bad.join("; ")); } Ok(String::new())
     }
     fn display(&self, sock: &Path) -> Result<String, String> {
-        if let Some(d) = self.displays.lock().unwrap().get(sock) {
-            return Ok(d.clone());
-        }
-        let dir = sock.parent().unwrap_or(Path::new("/"));
-        let mut d = Wayland::display_in(dir).unwrap_or_default();
+        if let Some(d) = self.displays.lock().unwrap().get(sock) { return Ok(d.clone()); }
+        let dir = sock.parent().unwrap_or(Path::new("/")); let mut d = Wayland::display_in(dir).unwrap_or_default();
         if d.is_empty() {
-            let out = std::env::temp_dir().join(format!("seimei-wl-{}", token_urlsafe(6)));
-            std::fs::write(&out, "").map_err(|e| e.to_string())?;
+            let out = std::env::temp_dir().join(format!("seimei-wl-{}", token_urlsafe(6))); std::fs::write(&out, "").map_err(|e| e.to_string())?;
             self.spawn_sh(&format!("echo \"$WAYLAND_DISPLAY\" > {}", out.display()))?;
-            for _ in 0..40 {
-                d = std::fs::read_to_string(&out).unwrap_or_default().trim().to_string();
-                if !d.is_empty() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            for _ in 0..40 { d = std::fs::read_to_string(&out).unwrap_or_default().trim().to_string(); if !d.is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
             let _ = std::fs::remove_file(&out);
-        }
-        if d.is_empty() {
-            return Err("sway is running, but its Wayland display was not found".into());
-        }
-        self.displays.lock().unwrap().insert(sock.to_path_buf(), d.clone());
-        Ok(d)
+        } if d.is_empty() { return Err("sway is running, but its Wayland display was not found".into()); } self.displays.lock().unwrap().insert(sock.to_path_buf(), d.clone()); Ok(d)
     }
 }
-const META: Meta = Meta {
-    name: "sway",
-    label: "sway",
-    cli: "`swaymsg`, grim or ydotool",
-    restarts: "sway",
-    ends: "exiting sway",
-    action_cmd: "swaymsg",
-};
+#[rustfmt::skip] const META: Meta = Meta { name: "sway", label: "sway", cli: "`swaymsg`, grim or ydotool", restarts: "sway", ends: "exiting sway", action_cmd: "swaymsg" };
+#[rustfmt::skip]
 impl Backend for Sway {
-    crate::impl_backend! {
-        this, meta: META, ctx: &this.ctx, env: {
-            let sock = this.sock()?; let dir = sock.parent().unwrap_or(Path::new("/"));
-            let mut e = vec![("SWAYSOCK".into(), sock.display().to_string())];
-            e.extend(Wayland { run: dir.to_path_buf() }.env(&this.display(&sock)?)); Ok(e)
-        }, session: Some(this.socket()?.file_name()?.to_str()?.to_string()),
-    }
-    fn windows(&self) -> Result<Vec<Value>, String> {
-        let tree = self.ipc(GET_TREE, "")?;
-        let mut found = vec![];
-        leaves(&tree, None, &mut found);
-        Ok(found.into_iter().enumerate().map(|(i, (n, ws))| window(n, ws, i)).collect())
-    }
+    crate::impl_backend! { this, meta: META, ctx: &this.ctx, env: {
+        let sock = this.sock()?; let dir = sock.parent().unwrap_or(Path::new("/")); let mut e = vec![("SWAYSOCK".into(), sock.display().to_string())];
+        e.extend(Wayland { run: dir.to_path_buf() }.env(&this.display(&sock)?)); Ok(e)
+    }, session: Some(this.socket()?.file_name()?.to_str()?.to_string()) }
+    fn windows(&self) -> Result<Vec<Value>, String> { let tree = self.ipc(GET_TREE, "")?; let mut found = vec![]; leaves(&tree, None, &mut found); Ok(found.into_iter().enumerate().map(|(i, (n, ws))| win(n, ws, i)).collect()) }
     fn workspaces(&self) -> Result<Vec<Value>, String> {
-        let tree = self.ipc(GET_TREE, "")?;
-        let mut found = vec![];
-        leaves(&tree, None, &mut found);
-        let mut focus: HashMap<String, Value> = HashMap::new();
-        for (n, ws) in found {
-            if let Some(ws) = ws {
-                let key = ws["id"].to_string();
-                if truthy(&n["focused"]) || !focus.contains_key(&key) {
-                    focus.insert(key, n["id"].clone());
-                }
-            }
-        }
-        let all = self.ipc(GET_WORKSPACES, "")?;
-        Ok(all
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|w| {
-                let num = w["num"].as_i64().unwrap_or(-1);
-                let name = if w["name"].as_str() == Some(&num.to_string()) { Value::Null } else { w["name"].clone() };
-                json!({"id": w["id"], "idx": if num >= 0 { json!(num) } else { Value::Null }, "name": name,
-                       "output": w["output"], "is_active": truthy(&w["visible"]),
-                       "active_window_id": focus.get(&w["id"].to_string()).cloned().unwrap_or(Value::Null)})
-            })
-            .collect())
+        let tree = self.ipc(GET_TREE, "")?; let mut found = vec![]; leaves(&tree, None, &mut found); let mut focus: HashMap<String, Value> = HashMap::new();
+        for (n, ws) in found { if let Some(ws) = ws { let key = ws["id"].to_string(); if truthy(&n["focused"]) || !focus.contains_key(&key) { focus.insert(key, n["id"].clone()); } } }
+        let all = self.ipc(GET_WORKSPACES, "")?; Ok(all.as_array().into_iter().flatten().map(|w| {
+            let num = w["num"].as_i64().unwrap_or(-1); let name = if w["name"].as_str() == Some(&num.to_string()) { Value::Null } else { w["name"].clone() };
+            json!({"id": w["id"], "idx": if num >= 0 { json!(num) } else { Value::Null }, "name": name, "output": w["output"], "is_active": truthy(&w["visible"]), "active_window_id": focus.get(&w["id"].to_string()).cloned().unwrap_or(Value::Null)})
+        }).collect())
     }
     fn outputs(&self) -> Result<Vec<(String, Value)>, String> {
-        let all = self.ipc(GET_OUTPUTS, "")?;
-        Ok(all
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|o| truthy(&o["active"]))
-            .map(|o| {
-                let r = &o["rect"];
-                let scale = if truthy(&o["scale"]) { o["scale"].clone() } else { json!(1) };
-                (
-                    as_text(&o["name"]),
-                    output(r["x"].clone(), r["y"].clone(), r["width"].clone(), r["height"].clone(), scale),
-                )
-            })
-            .collect())
+        let all = self.ipc(GET_OUTPUTS, "")?; Ok(all.as_array().into_iter().flatten().filter(|o| truthy(&o["active"])).map(|o| { let r = &o["rect"]; let scale = if truthy(&o["scale"]) { o["scale"].clone() } else { json!(1) }; (as_text(&o["name"]), output(r["x"].clone(), r["y"].clone(), r["width"].clone(), r["height"].clone(), scale)) }).collect())
     }
     fn layouts(&self) -> Result<Option<Value>, String> {
-        let inputs = self.ipc(GET_INPUTS, "")?;
-        let kb =
-            inputs.as_array().into_iter().flatten().find(|i| i["type"] == "keyboard" && truthy(&i["xkb_layout_names"]));
-        Ok(kb.map(|k| {
-            let idx =
-                if truthy(&k["xkb_active_layout_index"]) { k["xkb_active_layout_index"].clone() } else { json!(0) };
-            json!({"names": k["xkb_layout_names"], "current_idx": idx})
-        }))
+        let inputs = self.ipc(GET_INPUTS, "")?; let kb = inputs.as_array().into_iter().flatten().find(|i| i["type"] == "keyboard" && truthy(&i["xkb_layout_names"])); Ok(kb.map(|k| { let idx = if truthy(&k["xkb_active_layout_index"]) { k["xkb_active_layout_index"].clone() } else { json!(0) }; json!({"names": k["xkb_layout_names"], "current_idx": idx}) }))
     }
-    fn query(&self, what: &str) -> Result<String, String> {
-        let kind = match what {
-            "outputs" => GET_OUTPUTS,
-            "inputs" => GET_INPUTS,
-            "tree" => GET_TREE,
-            "version" => GET_VERSION,
-            _ => return self.query_model(what, "workspaces", &QUERIES),
-        };
-        Ok(self.ipc(kind, "")?.to_string())
-    }
-    fn action(&self, args: &[String]) -> Result<String, String> {
-        self.command(&args.join(" "))
-    }
+    fn query(&self, what: &str) -> Result<String, String> { let kind = match what { "outputs" => GET_OUTPUTS, "inputs" => GET_INPUTS, "tree" => GET_TREE, "version" => GET_VERSION, _ => return self.query_model(what, "workspaces", &QUERIES) }; Ok(self.ipc(kind, "")?.to_string()) }
+    fn action(&self, args: &[String]) -> Result<String, String> { self.command(&args.join(" ")) }
     fn action_hit(&self, args: &[String], ours: &Ours) -> Option<String> {
-        let line = args.join(" ");
-        for part in line.split([';', ',']) {
+        for part in args.join(" ").split([';', ',']) {
             let words: Vec<&str> = part.split_whitespace().collect();
-            if words.iter().any(|w| ["exec", "exec_always"].contains(w)) {
-                return hit_exec(&[part.trim().to_string()]);
-            }
-            if words.contains(&"exit") {
-                return hit_exit("exit sway");
-            }
-            if words.contains(&"kill") {
-                if let Some(m) = CON_ID.captures(part) {
-                    return self.close_hit(m[1].parse().ok(), ours);
-                }
-                if let (Some(a), Some(b)) = (part.find('['), part.find(']')) {
-                    let end = (b + 1).max(a);
-                    return Some(format!("close the windows matching {}", &part[a..end]));
-                }
-                return self.close_hit(None, ours);
-            }
-        }
-        None
+            if words.iter().any(|w| ["exec", "exec_always"].contains(w)) { return hit_exec(&[part.trim().to_string()]); }
+            if words.contains(&"exit") { return hit_exit("exit sway"); }
+            if words.contains(&"kill") { if let Some(m) = CON_ID.captures(part) { return self.close_hit(m[1].parse().ok(), ours); } if let (Some(a), Some(b)) = (part.find('['), part.find(']')) { return Some(format!("close the windows matching {}", &part[a..(b + 1).max(a)])); } return self.close_hit(None, ours); }
+        } None
     }
-    fn focus(&self, wid: i64) -> Result<(), String> {
-        self.command(&format!("[con_id={wid}] focus")).map(drop)
-    }
-    fn move_to_workspace(&self, wid: i64, workspace: &str) -> Result<(), String> {
-        let ws = if digits(workspace) { format!("number {workspace}") } else { json!(workspace).to_string() };
-        self.command(&format!("[con_id={wid}] move container to workspace {ws}")).map(drop)
-    }
-    fn switch_layout(&self, idx: i64) -> Result<(), String> {
-        self.command(&format!("input type:keyboard xkb_switch_layout {idx}")).map(drop)
-    }
-    fn spawn_sh(&self, script: &str) -> Result<(), String> {
-        self.command(&format!("exec sh {}", script_file(script)?.display())).map(drop)
-    }
-    fn window_shot(&self, wid: i64) -> Result<Vec<u8>, String> {
-        rect_shot(self, wid)
-    }
+    fn focus(&self, wid: i64) -> Result<(), String> { self.command(&format!("[con_id={wid}] focus")).map(drop) }
+    fn move_to_workspace(&self, wid: i64, workspace: &str) -> Result<(), String> { let ws = if digits(workspace) { format!("number {workspace}") } else { json!(workspace).to_string() }; self.command(&format!("[con_id={wid}] move container to workspace {ws}")).map(drop) }
+    fn switch_layout(&self, idx: i64) -> Result<(), String> { self.command(&format!("input type:keyboard xkb_switch_layout {idx}")).map(drop) }
+    fn spawn_sh(&self, script: &str) -> Result<(), String> { self.command(&format!("exec sh {}", script_file(script)?.display())).map(drop) }
+    fn window_shot(&self, wid: i64) -> Result<Vec<u8>, String> { rect_shot(self, wid) }
     fn events(&self, emit: Emit) -> Result<(), String> {
-        let mut s = UnixStream::connect(self.sock()?).map_err(|e| e.to_string())?;
-        send(&mut s, SUBSCRIBE, br#"["window"]"#)?;
-        recv(&mut s)?;
-        emit("up", Value::Null);
-        emit("windows", Value::Array(self.windows()?));
-        loop {
-            if recv(&mut s)?.0 == EVENT_WINDOW {
-                emit("windows", Value::Array(self.windows()?));
-            }
-        }
+        let mut s = UnixStream::connect(self.sock()?).map_err(|e| e.to_string())?; send(&mut s, SUBSCRIBE, br#"["window"]"#)?; recv(&mut s)?;
+        emit("up", Value::Null); emit("windows", Value::Array(self.windows()?));
+        loop { if recv(&mut s)?.0 == EVENT_WINDOW { emit("windows", Value::Array(self.windows()?)); } }
     }
 }
