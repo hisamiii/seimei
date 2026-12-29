@@ -7,6 +7,7 @@ pub mod acp;
 mod client;
 pub mod codex;
 pub mod daemon;
+pub mod local;
 mod message;
 mod options;
 pub mod peer;

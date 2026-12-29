@@ -2,7 +2,6 @@
 //! Matched cues are appended to the incoming user message with per-compaction-epoch cooldown so prefix caches stay intact.
 
 use std::collections::HashSet;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -30,7 +29,7 @@ pub struct Trigger {
 #[derive(Default)]
 pub struct TriggerCache {
     path: Option<PathBuf>,
-    stamp: Option<(u64, i64, i64, u64)>,
+    stamp: Option<(u64, u64, i64, i64)>,
     triggers: Vec<Trigger>,
 }
 
@@ -53,7 +52,7 @@ impl TriggerCache {
                 return &self.triggers;
             }
         };
-        let stamp = (meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len());
+        let stamp = crate::util::file_sig(&meta);
         if self.path.as_deref() == Some(path) && self.stamp == Some(stamp) {
             return &self.triggers;
         }

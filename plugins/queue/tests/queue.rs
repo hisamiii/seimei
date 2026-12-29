@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! tests/cases.json: the queue tool's text, wrap, env and the queue_wait target check.
 
 #[path = "../../../crates/core/tests/it/env.rs"]

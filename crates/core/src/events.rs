@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use crate::util::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1237,6 +1237,7 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_write_appends_nothing_and_keeps_the_cache_and_id() {
         let (l, p) = log("write-fail");

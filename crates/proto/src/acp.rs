@@ -730,6 +730,7 @@ impl Rpc {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // Proc's Child is a little bigger on Windows
 enum Owner {
     /// Standalone process owned exclusively by this Client.
     Solo(Proc),

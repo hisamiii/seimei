@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_int;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -16,7 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
 use crate::sqlite::{SQLITE, SQLITE_OK, SQLITE_OPEN_READONLY, SQLITE_OPEN_URI, SQLITE_ROW, SqliteApi, SqliteGuard, ro_uri};
 use crate::transcripts::summary;
-use crate::util::{as_text, chars, mtime, now, parse_rfc3339};
+use crate::util::{as_text, chars, dev_ino, mtime, now, parse_rfc3339};
 use crate::workers::Agent;
 
 /// The kind its rows carry in the session list.
@@ -1781,7 +1780,7 @@ impl TranscriptCursor {
 /// Advance the cached incremental cursor for `path`, seeking past already-parsed bytes.
 fn cursor_update(path: &Path) -> Option<TranscriptCursor> {
     let meta = std::fs::metadata(path).ok()?;
-    let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+    let ((dev, ino), len) = (dev_ino(&meta), meta.len());
     let (mut cursor, mut reset) = {
         let mut cache = SESSION_CACHE.lock().unwrap();
         if let Some(hit) = cache.get_mut(path).and_then(|e| e.cursor.as_mut())
@@ -1803,9 +1802,10 @@ fn cursor_update(path: &Path) -> Option<TranscriptCursor> {
 
     let mut file = std::fs::File::open(path).ok()?;
     if let Ok(fmeta) = file.metadata()
-        && (fmeta.dev(), fmeta.ino()) != (cursor.dev, cursor.ino)
+        && dev_ino(&fmeta) != (cursor.dev, cursor.ino)
     {
-        cursor = TranscriptCursor::new(fmeta.dev(), fmeta.ino());
+        let (d, i) = dev_ino(&fmeta);
+        cursor = TranscriptCursor::new(d, i);
         reset = true;
     }
     if cursor.byte_offset > 0 && file.seek(SeekFrom::Start(cursor.byte_offset)).is_err() {
@@ -2075,6 +2075,7 @@ pub fn cache_invalidation_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::ffi::{CStr, CString, c_char, c_void};
 
     #[test]
@@ -2838,6 +2839,7 @@ mod tests {
         assert_eq!(trunc["status"], "GENERATING");
     }
 
+    #[cfg(unix)]
     struct TestDb {
         handle: *mut c_void,
         db: *mut c_void,
@@ -2850,6 +2852,7 @@ mod tests {
         close: unsafe extern "C" fn(*mut c_void) -> c_int,
     }
 
+    #[cfg(unix)]
     impl TestDb {
         fn open(path: &Path) -> Option<TestDb> {
             unsafe fn sym<T: Copy>(h: *mut c_void, name: &CStr) -> Option<T> {
@@ -2905,6 +2908,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TestDb {
         fn drop(&mut self) {
             unsafe {
@@ -2915,6 +2919,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_sqlite_wal_overlays_streaming_steps_with_zero_idle_queries() {
         let dir = std::env::temp_dir().join(format!("seimei-agy-db-{}", std::process::id()));
@@ -3044,6 +3049,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn sqlite_only_session_and_missing_db_fallback_both_work() {
         let dir = std::env::temp_dir().join(format!("seimei-agy-dbonly-{}", std::process::id()));
@@ -3150,6 +3156,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_sqlite_prompt_keeps_media_paths_without_bytes() {
         let dir = std::env::temp_dir().join(format!("seimei-agy-dbmedia-{}", std::process::id()));
@@ -3369,15 +3376,18 @@ mod tests {
         assert_eq!(context_used(Some(&dir), sid), 1000);
 
         // Atomic replacement via rename (new inode, longer file): cursor resets to 0 and rescans cleanly.
-        let tmp = path.with_extension("tmp");
-        let replaced = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
-            "input_tokens": 9000, "cache_read_tokens": 1000, "output_tokens": 500, "content": "padding to exceed prior len"})
-            .to_string()
-            + "\n";
-        std::fs::write(&tmp, &replaced).unwrap();
-        std::fs::rename(&tmp, &path).unwrap();
-        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 9000);
-        assert_eq!(context_used(Some(&dir), sid), 10_000);
+        #[cfg(unix)]
+        {
+            let tmp = path.with_extension("tmp");
+            let replaced = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                "input_tokens": 9000, "cache_read_tokens": 1000, "output_tokens": 500, "content": "padding to exceed prior len"})
+                .to_string()
+                + "\n";
+            std::fs::write(&tmp, &replaced).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+            assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 9000);
+            assert_eq!(context_used(Some(&dir), sid), 10_000);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

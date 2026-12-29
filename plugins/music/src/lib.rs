@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The music plugin: Quod Libet's library and player through its seimei bridge plugin (seimei_bridge.py here), and any MPRIS player through playerctl.
 
 use std::path::PathBuf;

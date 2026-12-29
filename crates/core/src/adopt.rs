@@ -510,7 +510,7 @@ impl Adopter {
         }
         match win {
             Some(w) if terminal::reachable(proc).is_none() => terminal::key(w, "escape").await?,
-            _ => kill(proc, libc::SIGINT),
+            _ => kill(proc, crate::sys::SIGINT),
         }
         for _ in 0..SETTLE * 2 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -589,7 +589,7 @@ async fn close_window(win: &Option<terminal::Window>, shell: i64, bg: bool, clos
                 tokio::time::sleep(Duration::from_millis(1500)).await;
             }
             if alive(shell) {
-                kill(shell, libc::SIGHUP);
+                kill(shell, crate::sys::SIGHUP);
             }
             "closed".into()
         }
@@ -632,9 +632,9 @@ async fn end(s: &Value, pid: i64, bg: bool) -> Result<(), String> {
             return Err(format!("{} {job} returned but pid {pid} still runs; nothing adopted", harness::STOP_CMD));
         }
     } else {
-        kill(pid, libc::SIGTERM);
+        kill(pid, crate::sys::SIGTERM);
         if !ends(pid, 30).await {
-            kill(pid, libc::SIGKILL);
+            kill(pid, crate::sys::SIGKILL);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }

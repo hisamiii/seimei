@@ -15,5 +15,6 @@ Start with [install.md](install.md), then [reach.md](reach.md) to bring seimei t
 - [dispatcher-harness.md](dispatcher-harness.md): architecture and capability matrix for running the dispatcher on Claude Code, ACP or Codex.
 - [multi-project.md](multi-project.md): conventions, 3-tier memory templates, and `triggers.toml` cues for juggling multiple projects in one stream.
 - [troubleshooting.md](troubleshooting.md): logs, a page that does not load, logins, failed turns, notifications, a leak.
+- [windows.md](windows.md): building and running seimei on Windows, what works and what stays Unix-only.
 
 To contribute, read [CONTRIBUTING.md](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md). Report security problems as [SECURITY.md](../SECURITY.md) says.

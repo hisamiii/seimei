@@ -522,6 +522,7 @@ mod tests {
         assert_eq!(deny_paths(&"deny_paths = \"/etc/key\"".parse().unwrap()), defaults, "not a list");
     }
 
+    #[cfg(unix)]
     #[test]
     fn path_denied_handles_symlinked_rules_dir_without_slash_and_new_children() {
         let dir = std::env::temp_dir().join(format!("seimei-perm-deny-{}", crate::util::uuid4()));

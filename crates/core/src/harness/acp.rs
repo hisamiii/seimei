@@ -1405,6 +1405,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_pool_helper_names_the_env_or_fails_the_connect() {
         let dir = std::env::temp_dir().join(format!("seimei-acct-{}", std::process::id()));

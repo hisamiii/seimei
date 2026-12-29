@@ -215,7 +215,7 @@ pub fn held_note(rec: &Value) -> String {
 
 /// The control socket of the daemon that runs background job `job`: the folder under `/tmp/cc-daemon-<uid>/` that holds the job's pty.
 fn daemon_of(job: &str) -> Option<PathBuf> {
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::sys::uid();
     let bases = [std::env::temp_dir(), PathBuf::from("/tmp")].map(|t| t.join(format!("cc-daemon-{uid}")));
     let dirs = bases.iter().filter_map(|b| std::fs::read_dir(b).ok()).flatten().flatten().map(|e| e.path());
     dirs.filter(|d| ["pty", "rv"].iter().any(|k| d.join(k).join(format!("{job}.sock")).exists()))

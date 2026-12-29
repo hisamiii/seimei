@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use crate::local::{LocalListener, LocalStream};
 
 /// The `peerProtocol` in the session registry this format was captured from; a session with another one is not written to.
 pub const PROTOCOL: i64 = 1;
@@ -41,7 +41,7 @@ pub async fn send(to: &Path, name: &str, mode: &str, msg_id: &str, text: &str) -
     let reply = Reply::bind(dir.join(format!("{}-{hex}.sock", std::process::id())))?;
     let frame = frame(name, mode, msg_id, text, &format!("uds:{}", reply.path.display()));
     let write = async {
-        let mut s = UnixStream::connect(to).await?;
+        let mut s = LocalStream::connect(to).await?;
         s.write_all(format!("{frame}\n").as_bytes()).await?;
         s.shutdown().await
     };
@@ -71,13 +71,13 @@ pub fn received(line: &str) -> Option<(String, String)> {
 /// The sender's own socket for the inbox's answer, removed when dropped.
 struct Reply {
     path: PathBuf,
-    listener: UnixListener,
+    listener: LocalListener,
 }
 
 impl Reply {
     fn bind(path: PathBuf) -> io::Result<Reply> {
         let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path)?;
+        let listener = LocalListener::bind(&path)?;
         Ok(Reply { path, listener })
     }
 

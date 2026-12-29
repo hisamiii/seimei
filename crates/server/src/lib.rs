@@ -2980,6 +2980,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn local_asr_router_enforces_optional_bearer_token() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (app, dir) = test_app("asr-tok", None, Default::default(), |_, _, _| {});
+        let secret = "test-local-asr-secret".to_string();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, asr::local_router_with_token(app, Some(secret))).await;
+        });
+
+        let get_status = |auth: Option<&'static str>| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let h = auth.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+            let req = format!("GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{h}Connection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = String::new();
+            s.read_to_string(&mut raw).await.unwrap();
+            raw.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("0").parse::<u16>().unwrap_or(0)
+        };
+
+        assert_eq!(get_status(None).await, 401);
+        assert_eq!(get_status(Some("wrong-secret")).await, 401);
+        assert_eq!(get_status(Some("test-local-asr-secret")).await, 200);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn fresh_session_info_merges_live_status_over_stale_watcher_row() {
         let cached = Some(json!({

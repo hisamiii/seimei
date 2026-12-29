@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -412,7 +411,7 @@ impl TranscriptCache {
             .into_iter()
             .filter_map(|(path, sid)| {
                 let m = std::fs::metadata(&path).ok()?;
-                Some((path, sid, (m.ino(), m.len(), m.mtime(), m.mtime_nsec())))
+                Some((path, sid, crate::util::file_sig(&m)))
             })
             .collect();
         if dedupe {
@@ -1098,6 +1097,7 @@ async fn run_usage_command(argv: &[String], timeout: Duration) -> Result<Command
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -1131,6 +1131,7 @@ mod tests {
         assert_eq!((r.sessions_day[0].spend.calls, r.sessions_day[0].spend.output, r.sessions_day[0].spend.cache_read), (1, 50, 500));
         assert!(r.sessions_day[0].spend.usd > 0.0);
         assert_eq!(c.inner.scans, 1);
+        #[cfg(unix)]
         assert_eq!(std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777, 0o600);
 
         // Second call hits in-memory cache without re-scanning.

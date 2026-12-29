@@ -2,16 +2,37 @@
 //! The value goes from the client to a file under the state folder in its own POST, never through the chat, the event log or the model; the agent gets only the file's path.
 
 use std::collections::HashMap;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
+/// Whether a folder's mode is exactly 700 (Unix); Windows has no mode bits.
+#[cfg(unix)]
+fn private_mode(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    m.mode() & 0o777 == 0o700
+}
+#[cfg(not(unix))]
+fn private_mode(_m: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Hard-link count; Windows files may carry several links and the check is Unix-only.
+#[cfg(unix)]
+fn link_count(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.nlink()
+}
+#[cfg(not(unix))]
+fn link_count(_m: &std::fs::Metadata) -> u64 {
+    1
+}
+
 use crate::approvals::{Approvals, new_id};
 use crate::events::EventLog;
 use crate::tools::text;
-use crate::util::{as_text, chars, flag, local_time, now, read_state, sh_quote, write_file, write_json};
+use crate::util::{DirBuilderExt, as_text, chars, flag, local_time, now, read_state, set_mode, sh_quote, write_file, write_json};
 
 /// A value's size cap, in bytes.
 pub const MAX_BYTES: usize = 16 << 10;
@@ -116,8 +137,8 @@ impl Secrets {
         if m.file_type().is_symlink() || !m.is_dir() {
             return Err(format!("{} is not a plain folder", self.dir.display()));
         }
-        if m.mode() & 0o777 != 0o700 {
-            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        if !private_mode(&m) {
+            set_mode(&self.dir, 0o700).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -127,7 +148,7 @@ impl Secrets {
         check_name(name)?;
         let path = self.dir.join(name);
         match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_file() || m.nlink() != 1 => {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() || link_count(&m) != 1 => {
                 Err(format!("{} is a link or not a plain file, so seimei leaves it alone", path.display()))
             }
             _ => Ok(path),
@@ -345,6 +366,7 @@ mod tests {
         assert!(clean(&"x".repeat(MAX_BYTES + 1), false).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn delete_refuses_symlinked_dir_and_skips_missing_dir() {
         let base = std::env::temp_dir().join(format!("seimei-secrets-del-{}", crate::util::uuid4()));

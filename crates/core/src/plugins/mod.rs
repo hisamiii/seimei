@@ -837,18 +837,25 @@ impl Plugins {
     }
 
     /// Binds the plugin Unix socket before spawning the accept loop, so sessions started next can connect immediately.
-    pub fn bind_socket(&self) -> Option<tokio::net::UnixListener> {
+    /// Windows has no Unix peer credentials or `/proc` process trees for socket grants; built-in MCP runs over localhost `/_mcp/` instead.
+    #[cfg(unix)]
+    pub fn bind_socket(&self) -> Option<seimei_proto::local::LocalListener> {
         let _ = std::fs::remove_file(&self.socket);
-        let listener = match tokio::net::UnixListener::bind(&self.socket) {
+        let listener = match seimei_proto::local::LocalListener::bind(&self.socket) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("seimei: plugin socket {}: {e}", self.socket.display());
                 return None;
             }
         };
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600));
+        let _ = crate::util::set_mode(&self.socket, 0o600);
         Some(listener)
+    }
+
+    #[cfg(not(unix))]
+    pub fn bind_socket(&self) -> Option<seimei_proto::local::LocalListener> {
+        let _ = std::fs::remove_file(&self.socket);
+        None
     }
 
     /// The socket plugins raise cards through and forward calls to: one JSON line in, one out. {token, op: "card", card} gets {outcome}; {token, op: "call", plugin, tool, args} runs a hosted plugin's tool and gets its result.
@@ -861,10 +868,13 @@ impl Plugins {
     }
 
     /// Serves plugin requests on an already-bound Unix socket.
-    pub async fn listen_on(self: Arc<Self>, listener: tokio::net::UnixListener, approvals: Arc<Approvals>) {
+    pub async fn listen_on(self: Arc<Self>, listener: seimei_proto::local::LocalListener, approvals: Arc<Approvals>) {
         while let Ok((sock, _)) = listener.accept().await {
             let (me, approvals) = (self.clone(), approvals.clone());
+            #[cfg(unix)]
             let pid = sock.peer_cred().ok().and_then(|c| c.pid()).map(|p| p as u32);
+            #[cfg(not(unix))]
+            let pid: Option<u32> = None;
             tokio::spawn(async move {
                 let (rd, mut wr) = sock.into_split();
                 let mut rd = tokio::io::BufReader::new(rd);
@@ -1104,7 +1114,7 @@ const SHOTS_KEPT: usize = 30;
 
 /// Save a screenshot for a later Read; only the newest SHOTS_KEPT stay.
 pub fn shot_file(folder: &Path, data: &[u8], mime: &str) -> Result<PathBuf, String> {
-    use std::os::unix::fs::DirBuilderExt;
+    use crate::util::DirBuilderExt;
     let _ = std::fs::DirBuilder::new().mode(0o700).create(folder);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
@@ -1155,7 +1165,7 @@ const LOST: &str = "seimei restarted, ask again";
 impl Remote {
     /// One request on seimei's socket and its reply; None when seimei is not there to answer.
     async fn request(&self, req: Value) -> Option<Value> {
-        let (rd, mut wr) = tokio::net::UnixStream::connect(&self.socket).await.ok()?.into_split();
+        let (rd, mut wr) = seimei_proto::local::LocalStream::connect(std::path::Path::new(&self.socket)).await.ok()?.into_split();
         wr.write_all(format!("{req}\n").as_bytes()).await.ok()?;
         let mut line = String::new();
         tokio::io::BufReader::new(rd).read_line(&mut line).await.ok()?;
@@ -1338,6 +1348,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_root_is_its_process_not_its_pid() {
         let me = std::process::id();
