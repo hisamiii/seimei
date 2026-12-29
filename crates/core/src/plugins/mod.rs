@@ -691,7 +691,7 @@ impl Plugins {
             .own_spec
             .get()
             .and_then(|f| f(worker))
-            .unwrap_or_else(|| crate::tools::shikigami_spec(false, false));
+            .unwrap_or_else(|| crate::tools::shikigami_spec(false));
         let worker = worker.to_string();
         crate::tools::serve(&spec, msg, move |tool, args| async move {
             let fut = self.own.get().map(|f| f(&worker, &tool, &args));
@@ -1261,130 +1261,87 @@ impl Remote {
     }
 }
 
-/// `seimei plugin <name>`: a built-in plugin as an MCP server on stdin and stdout, one JSON-RPC message per line.
-/// A hosted one forwards each call to seimei; the others run their tools in this process.
+/// `seimei plugin <name>`: a built-in plugin or session server on stdin and stdout, one JSON-RPC message per line.
 pub async fn serve_stdio(name: &str, builtins: &[Factory]) -> Result<(), String> {
     let var = |k: &str| std::env::var(k).unwrap_or_default();
-    if matches!(name, "seimei" | "shikigami") {
-        return forward_stdio(Remote {
-            plugin: name.into(),
-            socket: var("SEIMEI_SOCKET"),
-            token: var("SEIMEI_TOKEN"),
-            state: var("SEIMEI_STATE").into(),
-        })
-        .await;
-    }
-    let factory = builtins.iter().find(|f| f.name == name);
-    let mut spec = match (name, factory) {
-        // seimei's own sessions have these tools already: there it lists none.
-        ("session", _) if !var("SEIMEI_SESSION").is_empty() => {
-            json!({"initialize": crate::tools::SERVER["session"]["initialize"], "tools": []})
+    let forward_raw = matches!(name, "seimei" | "shikigami");
+    let (spec, local) = if forward_raw {
+        (None, None)
+    } else {
+        let factory = builtins.iter().find(|f| f.name == name);
+        let mut spec = match (name, factory) {
+            ("session", _) if !var("SEIMEI_SESSION").is_empty() => {
+                json!({"initialize": crate::tools::SERVER["session"]["initialize"], "tools": []})
+            }
+            ("session", _) => crate::tools::SERVER["session"].clone(),
+            (_, Some(f)) => serde_json::from_str(f.spec).map_err(|e| format!("{name}'s tools: {e}"))?,
+            _ => return Err(format!("no built-in plugin {name}")),
+        };
+        let local = match factory.filter(|f| !f.hosted) {
+            Some(f) => {
+                let cfg: toml::Table = std::fs::read_to_string(config_file()).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
+                let own = cfg.get("plugins").and_then(|p| p.get(name)).and_then(|t| t.as_table()).cloned().unwrap_or_default();
+                Some((f.make)(&own, Path::new(&var("SEIMEI_STATE")))?)
+            }
+            None => None,
+        };
+        let variant = var("SEIMEI_VARIANT");
+        if !variant.is_empty() {
+            spec = spec.get(&variant).cloned().ok_or(format!("{name} has no variant {variant:?}"))?;
         }
-        ("session", _) => crate::tools::SERVER["session"].clone(),
-        (_, Some(f)) => serde_json::from_str(f.spec).map_err(|e| format!("{name}'s tools: {e}"))?,
-        _ => return Err(format!("no built-in plugin {name}")),
+        (Some(Arc::new(spec)), local)
     };
-    // Its own instance, from the same [plugins.<name>] table seimei read.
-    let local = match factory.filter(|f| !f.hosted) {
-        Some(f) => {
-            let cfg: toml::Table =
-                std::fs::read_to_string(config_file()).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
-            let own = cfg.get("plugins").and_then(|p| p.get(name)).and_then(|t| t.as_table()).cloned();
-            Some((f.make)(&own.unwrap_or_default(), Path::new(&var("SEIMEI_STATE")))?)
-        }
-        None => None,
-    };
-    let variant = var("SEIMEI_VARIANT");
-    if !variant.is_empty() {
-        // One spec per variant (the desktop's window managers); seimei says which.
-        spec = spec.get(&variant).cloned().ok_or(format!("{name} has no variant {variant:?}"))?;
-    }
-    // The user's own sessions start `seimei mcp` without seimei's env: the socket is in the default state folder.
     let socket = Some(var("SEIMEI_SOCKET"))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| crate::util::data_dir().join("plugins.sock").display().to_string());
-    let remote =
-        Arc::new(Remote { plugin: name.into(), socket, token: var("SEIMEI_TOKEN"), state: var("SEIMEI_STATE").into() });
-    let spec = Arc::new(spec);
+    let remote = Arc::new(Remote { plugin: name.into(), socket, token: var("SEIMEI_TOKEN"), state: var("SEIMEI_STATE").into() });
     let out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    // The calls running, by request id, so the harness can cancel one.
     let running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         if msg["method"] == "notifications/cancelled" {
-            // Dropping the call drops its card request, and seimei ends the card as cancelled.
             if let Some(h) = running.lock().unwrap().remove(&msg["params"]["requestId"].to_string()) {
                 h.abort();
             }
             continue;
         }
-        let key = msg.get("id").map(|i| i.to_string());
-        let (spec, remote, out, done, id) = (spec.clone(), remote.clone(), out.clone(), running.clone(), key.clone());
-        let local = local.clone();
+        let id = msg.get("id").cloned();
+        if forward_raw && id.is_none() {
+            continue;
+        }
+        let key = id.as_ref().map(|i| i.to_string());
+        let (spec, remote, out, done, k2, local) = (spec.clone(), remote.clone(), out.clone(), running.clone(), key.clone(), local.clone());
         let mut calls = running.lock().unwrap();
-        // Each call on its own: a card that waits for the user does not hold up the other tools.
         let task = tokio::spawn(async move {
-            let reply = crate::tools::serve(&spec, msg, |tool, args| async move {
-                match &local {
-                    Some(b) => b.call(&tool, &args, remote.as_ref()).await,
-                    None => remote.forward(&tool, &args).await,
-                }
-            })
-            .await;
+            let reply = if let Some(spec) = spec {
+                crate::tools::serve(&spec, msg, |tool, args| async move {
+                    match &local {
+                        Some(b) => b.call(&tool, &args, remote.as_ref()).await,
+                        None => remote.forward(&tool, &args).await,
+                    }
+                })
+                .await
+            } else {
+                let req = json!({"token": remote.token, "op": "mcp", "plugin": remote.plugin, "message": msg});
+                let got = remote.request(req).await.unwrap_or_default();
+                Some(match got.get("result") {
+                    Some(r) if !r.is_null() => r.clone(),
+                    _ => json!({"jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "error": {"code": -32603, "message": got["error"].as_str().unwrap_or(LOST)}}),
+                })
+            };
             if let Some(r) = reply {
                 let mut out = out.lock().await;
                 let _ = out.write_all(format!("{r}\n").as_bytes()).await;
                 let _ = out.flush().await;
             }
-            if let Some(id) = id {
-                done.lock().unwrap().remove(&id);
+            if let Some(k) = k2 {
+                done.lock().unwrap().remove(&k);
             }
         });
-        if let Some(key) = key {
-            calls.insert(key, task.abort_handle());
+        if let Some(k) = key {
+            calls.insert(k, task.abort_handle());
         }
-    }
-    Ok(())
-}
-
-/// `seimei plugin seimei`: the dispatcher's own tools, each JSON-RPC message answered by seimei through its socket.
-/// Its tool list changes with config (agents, plugins), so seimei answers initialize and tools/list too.
-async fn forward_stdio(remote: Remote) -> Result<(), String> {
-    let remote = Arc::new(remote);
-    let out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    let running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-        if msg["method"] == "notifications/cancelled" {
-            // Dropping the call closes its connection, and seimei drops the call, cards and all.
-            if let Some(h) = running.lock().unwrap().remove(&msg["params"]["requestId"].to_string()) {
-                h.abort();
-            }
-            continue;
-        }
-        // Other notifications need no answer.
-        let Some(id) = msg.get("id").cloned() else { continue };
-        let (remote, out, done, key) = (remote.clone(), out.clone(), running.clone(), id.to_string());
-        let mut calls = running.lock().unwrap();
-        let task = tokio::spawn(async move {
-            let req = json!({"token": remote.token, "op": "mcp", "plugin": remote.plugin, "message": msg});
-            let reply = remote.request(req).await.unwrap_or_default();
-            let r = match reply.get("result") {
-                Some(Value::Null) | None => {
-                    let why = reply["error"].as_str().unwrap_or(LOST);
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": why}})
-                }
-                Some(r) => r.clone(),
-            };
-            let mut out = out.lock().await;
-            let _ = out.write_all(format!("{r}\n").as_bytes()).await;
-            let _ = out.flush().await;
-            drop(out);
-            done.lock().unwrap().remove(&id.to_string());
-        });
-        calls.insert(key, task.abort_handle());
     }
     Ok(())
 }

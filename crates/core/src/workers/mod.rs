@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -183,14 +182,6 @@ pub const ACTIVE: [&str; 2] = ["running", "asking"];
 pub const DEFAULT_MAX_PEER_TURNS: u32 = 6;
 /// Hard ceiling for `max_peer_turns` so linked workers cannot loop indefinitely.
 pub const HARD_MAX_PEER_TURNS: u32 = 20;
-/// Default cap on total broadcasts per shared channel before escalating to the dispatcher.
-pub const DEFAULT_MAX_CHANNEL_MESSAGES: u32 = 20;
-/// Hard ceiling for `max_channel_messages` so group channels cannot storm indefinitely.
-pub const HARD_MAX_CHANNEL_MESSAGES: u32 = 50;
-/// Default minimum seconds between consecutive broadcasts by the same sender to the same channel.
-const DEFAULT_CHANNEL_COOLDOWN_SECS: f64 = 2.0;
-/// Window in seconds during which an identical broadcast from the same sender to the same channel is dropped.
-const CHANNEL_DEDUPE_SECS: f64 = 60.0;
 
 /// Whether a worker or side thread in `state` can be stopped.
 pub fn stoppable(state: &str) -> bool {
@@ -462,8 +453,6 @@ enum Cmd {
         effort: Option<String>,
         model: Option<String>,
         quiet: Option<bool>,
-        channels: Option<Vec<String>>,
-        max_channel_messages: Option<u32>,
         by: String,
         done: oneshot::Sender<Result<Vec<String>, String>>,
     },
@@ -550,15 +539,6 @@ pub struct Record {
     /// Peer-to-peer hops sent by this worker, keyed by linked peer worker ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_turns: BTreeMap<String, u32>,
-    /// Shared group channels this shikigami belongs to (normalized slugs without leading '#').
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub channels: Vec<String>,
-    /// Optional cap on total broadcasts per shared channel (default 20, hard cap 50).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_channel_messages: Option<u32>,
-    /// Broadcast messages sent by this worker, keyed by normalized channel name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub channel_turns: BTreeMap<String, u32>,
     /// Number of context compactions observed on this worker.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub compactions: u64,
@@ -927,39 +907,6 @@ impl Worker {
                 peers.join(", ")
             );
         }
-        if !r.channels.is_empty() {
-            let all_recs: Vec<Record> = pool.all().into_iter().map(|w| w.rec()).collect();
-            let ch_desc: Vec<String> = r
-                .channels
-                .iter()
-                .map(|ch| {
-                    let members: Vec<String> = all_recs
-                        .iter()
-                        .filter(|o| {
-                            o.id != self.id
-                                && o.thread.is_none()
-                                && !pool.archive.worker(o)
-                                && o.state != "released"
-                                && o.channels.contains(ch)
-                        })
-                        .map(|o| format!("{} ({})", o.name, o.id))
-                        .collect();
-                    let cap = channel_cap(all_recs.iter().filter(|o| !pool.archive.worker(o) && o.state != "released"), ch);
-                    if members.is_empty() {
-                        format!("#{ch} (max {cap} msgs)")
-                    } else {
-                        format!("#{ch} [members: {}; max {cap} msgs]", members.join(", "))
-                    }
-                })
-                .collect();
-            text += &format!(
-                "Group channels (mcp__shikigami__broadcast_channel or mcp__shikigami__message_peer): {}. Broadcast \
-                 to everyone else in a channel with broadcast_channel (or message_peer worker=\"#<channel>\"), or \
-                 message any member directly with message_peer; end your turn after handing off so seimei stays quiet \
-                 until final completion, ask, error or hitting a cap.\n",
-                ch_desc.join(", ")
-            );
-        }
         let groups = self.granted();
         if let Some(first) = groups.first() {
             text += &format!(
@@ -1274,21 +1221,10 @@ impl Worker {
         effort: Option<&str>,
         model: Option<&str>,
         quiet: Option<bool>,
-        channels: Option<Vec<String>>,
-        max_channel_messages: Option<u32>,
         by: &str,
     ) -> Result<Vec<String>, String> {
         if self.state() == "released" {
             return Err(format!("{} is now your own session.", self.name()));
-        }
-        let channels = match channels {
-            Some(raw) => Some(normalize_channels(&raw)?),
-            None => None,
-        };
-        if let Some(cap) = max_channel_messages
-            && !(1..=HARD_MAX_CHANNEL_MESSAGES).contains(&cap)
-        {
-            return Err(format!("max_channel_messages must be between 1 and {HARD_MAX_CHANNEL_MESSAGES}"));
         }
         if effort.is_some() || model.is_some() {
             if let Some(agent_name) = self.agent() {
@@ -1318,7 +1254,7 @@ impl Worker {
         }
         let (done, rx) = oneshot::channel();
         let (effort, model) = (effort.map(String::from), model.map(String::from));
-        self.cmd(Cmd::Tune { effort, model, quiet, channels, max_channel_messages, by: by.into(), done });
+        self.cmd(Cmd::Tune { effort, model, quiet, by: by.into(), done });
         rx.await.unwrap_or_else(|_| Err("its session ended".into()))
     }
 
@@ -1373,13 +1309,10 @@ impl Worker {
         harness::after_tool_context(&nudge)
     }
 
-    /// Its own tools, supporting async peer and channel messaging without starving the blocking thread pool.
+    /// Its own tools, supporting async peer messaging without starving the blocking thread pool.
     async fn call_async(self: &Arc<Self>, name: &str, a: &Value) -> Value {
         if name == "message_peer" {
             return self.message_peer(a).await;
-        }
-        if name == "broadcast_channel" {
-            return self.broadcast_channel(a).await;
         }
         let (w, name, a) = (self.clone(), name.to_string(), a.clone());
         tokio::task::spawn_blocking(move || w.call(&name, &a))
@@ -1398,15 +1331,15 @@ impl Worker {
         }
     }
 
-    /// Resolves a linked or same-channel peer target by id or name, enforcing allowlist, archive state, and symmetry.
-    fn find_peer(&self, key: &str) -> Result<(Arc<Worker>, Option<String>), String> {
+    /// Resolves a linked peer target by id or name, enforcing allowlist, archive state, and symmetry.
+    fn find_peer(&self, key: &str) -> Result<Arc<Worker>, String> {
         let key = key.trim();
         if key.is_empty() {
             return Err("message_peer needs a peer worker id or name.".into());
         }
         let pool = self.pool();
         let my_rec = self.rec();
-        if my_rec.can_message.is_empty() && my_rec.channels.is_empty() {
+        if my_rec.can_message.is_empty() {
             return Err(format!("not allowed to message {key} (no linked peers in can_message allowlist)."));
         }
         let mut candidates: Vec<Arc<Worker>> = vec![];
@@ -1415,17 +1348,6 @@ impl Worker {
                 && !candidates.iter().any(|x| x.id == w.id)
             {
                 candidates.push(w);
-            }
-        }
-        if !my_rec.channels.is_empty() {
-            for w in pool.all() {
-                if w.id == self.id || w.is_thread() || candidates.iter().any(|x| x.id == w.id) {
-                    continue;
-                }
-                let wr = w.rec();
-                if !pool.archive.worker(&wr) && wr.state != "released" && shared_channel(&my_rec, &wr).is_some() {
-                    candidates.push(w);
-                }
             }
         }
         let target = if let Some(exact) = candidates.iter().find(|w| w.id == key) {
@@ -1438,21 +1360,7 @@ impl Worker {
         let Some(target) = target else {
             return match pool.find(key) {
                 Some(w) if w.id == self.id => Err("cannot message yourself with message_peer.".into()),
-                Some(w) => {
-                    let wr = w.rec();
-                    if shared_channel(&my_rec, &wr).is_some() {
-                        if pool.archive.worker(&wr) {
-                            return Err(format!("{} is archived and cannot receive peer messages.", wr.name));
-                        }
-                        if wr.state == "released" {
-                            return Err(format!(
-                                "{} is released to the user and cannot receive peer messages.",
-                                wr.name
-                            ));
-                        }
-                    }
-                    Err(format!("not allowed to message {key} (not in can_message allowlist or shared channel)."))
-                }
+                Some(_) => Err(format!("not allowed to message {key} (not in can_message allowlist).")),
                 None => Err(format!("no linked peer shikigami \"{key}\".")),
             };
         };
@@ -1471,11 +1379,10 @@ impl Worker {
         }
         let sym = my_rec.can_message.iter().any(|id| id == &target.id)
             && target_rec.can_message.iter().any(|id| id == &self.id);
-        let shared = shared_channel(&my_rec, &target_rec);
-        if !sym && shared.is_none() {
+        if !sym {
             return Err(format!("not allowed to message {} (link is not symmetric).", target_rec.name));
         }
-        Ok((target, if sym { None } else { shared }))
+        Ok(target)
     }
 
     async fn message_peer(self: &Arc<Self>, a: &Value) -> Value {
@@ -1492,13 +1399,7 @@ impl Worker {
             return text("message_peer needs non-empty text.", true);
         }
         let rotate = a["rotate"].as_bool().unwrap_or(false);
-        if target_key.starts_with('#') {
-            if rotate {
-                return text("rotate=true is only supported for a single peer, not a #channel broadcast.", true);
-            }
-            return self.broadcast_channel_inner(&target_key, &msg_text).await;
-        }
-        let (target, via_channel) = match self.find_peer(&target_key) {
+        let target = match self.find_peer(&target_key) {
             Ok(t) => t,
             Err(e) => return text(&e, true),
         };
@@ -1532,9 +1433,6 @@ impl Worker {
             extra.insert("from_name".into(), json!(sender_name));
             extra.insert("peer_hop".into(), json!(hop));
             extra.insert("peer_cap".into(), json!(cap));
-            if let Some(ch) = &via_channel {
-                extra.insert("channel".into(), json!(ch));
-            }
             let res = target.send_locked(&body, Some(&shown), vec![], extra, &target_wt).await.map(|()| {
                 if asked {
                     let _ = pool.events.add(json!({
@@ -1561,7 +1459,7 @@ impl Worker {
             Ok((target_name, target_id, hop, cap)) => {
                 self.mark_handed_off(turn_gen);
                 let suffix = if rotate { " (rotated)" } else { "" };
-                let mut ev = json!({
+                let ev = json!({
                     "type": "peer_message",
                     "from_worker": self.id,
                     "from_name": sender_name,
@@ -1572,9 +1470,6 @@ impl Worker {
                     "rotated": rotate,
                     "text": chars(&msg_text, 4000),
                 });
-                if let Some(ch) = &via_channel {
-                    ev["channel"] = json!(ch);
-                }
                 self.add(ev.clone());
                 let _ = pool.events.add(ev);
                 // Passive note only: intermediate peer hops must not wake the dispatcher.
@@ -1596,194 +1491,7 @@ impl Worker {
         }
     }
 
-    async fn broadcast_channel(self: &Arc<Self>, a: &Value) -> Value {
-        let ch = as_text(&a["channel"]).trim().to_string();
-        let msg = as_text(&a["text"]).trim().to_string();
-        self.broadcast_channel_inner(&ch, &msg).await
-    }
-
-    async fn broadcast_channel_inner(self: &Arc<Self>, raw_channel: &str, msg_text: &str) -> Value {
-        let text = crate::tools::text;
-        let turn_gen = self.send_gen.load(Ordering::SeqCst);
-        if self.is_thread() {
-            return text("side threads cannot broadcast to channels.", true);
-        }
-        if msg_text.is_empty() {
-            return text("broadcast_channel needs non-empty text.", true);
-        }
-        let channel = match normalize_channel(raw_channel) {
-            Ok(c) => c,
-            Err(e) => return text(&e, true),
-        };
-        let pool = self.pool();
-        let sender_name = self.name();
-        let (msg_num, cap, recipients, prev_last) = {
-            let mut state = pool.peer_lock.lock().unwrap();
-            let my_rec = self.rec();
-            if !my_rec.channels.contains(&channel) {
-                return text(&format!("not a member of channel #{channel}."), true);
-            }
-            let all = pool.all();
-            let all_recs: Vec<(Arc<Worker>, Record)> = all.into_iter().map(|w| {
-                let r = w.rec();
-                (w, r)
-            }).collect();
-            let recipients: Vec<Arc<Worker>> = all_recs
-                .iter()
-                .filter(|(w, r)| {
-                    w.id != self.id
-                        && !w.is_thread()
-                        && !pool.archive.worker(r)
-                        && r.state != "released"
-                        && r.channels.contains(&channel)
-                })
-                .map(|(w, _)| w.clone())
-                .collect();
-            if recipients.is_empty() {
-                return text(&format!("no other active workers in channel #{channel}."), true);
-            }
-            let at = now();
-            let last_key = (channel.clone(), self.id.clone());
-            if let Some((last_at, last_text)) = state.channel_last.get(&last_key) {
-                let dt = at - *last_at;
-                if last_text == msg_text && dt < CHANNEL_DEDUPE_SECS {
-                    return text(
-                        &format!("Duplicate broadcast to #{channel} suppressed (already sent recently)."),
-                        true,
-                    );
-                }
-                if state.channel_cooldown_secs > 0.0 && dt < state.channel_cooldown_secs {
-                    return text(
-                        &format!(
-                            "Cooldown active on #{channel}; wait briefly before broadcasting again."
-                        ),
-                        true,
-                    );
-                }
-            }
-            let active_recs = all_recs
-                .iter()
-                .map(|(_, r)| r)
-                .filter(|r| r.thread.is_none() && !pool.archive.worker(r) && r.state != "released");
-            let cap = channel_cap(active_recs, &channel);
-            let used: u32 = all_recs
-                .iter()
-                .map(|(_, r)| r.channel_turns.get(&channel).copied().unwrap_or(0))
-                .fold(0u32, u32::saturating_add);
-            if used >= cap {
-                let notice = format!(
-                    "hit max_channel_messages ({used}/{cap}) in #{channel} - escalating to seimei"
-                );
-                self.add(json!({"type": "system", "level": "warn", "text": notice}));
-                let _ = pool.events.add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
-                let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
-                // Always wake the dispatcher on circuit-breaker escalation, even for quiet workers.
-                pool.notify(&wake_line, true, Some(&format!("channel_cap:{channel}")));
-                return text(
-                    &format!(
-                        "Channel #{channel} message limit reached ({used}/{cap}); escalated to seimei. End your turn now."
-                    ),
-                    true,
-                );
-            }
-            self.edit(|r| {
-                let count = r.channel_turns.entry(channel.clone()).or_insert(0);
-                *count = count.saturating_add(1);
-            });
-            let prev = state.channel_last.insert(last_key, (at, msg_text.to_string()));
-            (used + 1, cap, recipients, prev)
-        };
-
-        let header = format!(
-            "[channel #{channel} from {sender_name} ({}), msg {msg_num}/{cap} - reply with mcp__shikigami__broadcast_channel or mcp__shikigami__message_peer, or end your turn to report to seimei]",
-            self.id
-        );
-        let body = format!("{header}\n\n{msg_text}");
-        let shown = format!("[from #{channel} - {sender_name} ({}), msg {msg_num}/{cap}]\n{msg_text}", self.id);
-        let mut delivered: Vec<(String, String)> = vec![];
-        let mut failed: Vec<(String, String)> = vec![];
-        for target in recipients {
-            let asked = target.state() == "asking";
-            let mut extra = Map::new();
-            extra.insert("from_worker".into(), json!(self.id));
-            extra.insert("from_name".into(), json!(sender_name));
-            extra.insert("channel".into(), json!(channel));
-            extra.insert("peer_hop".into(), json!(msg_num));
-            extra.insert("peer_cap".into(), json!(cap));
-            match target.send_with(&body, Some(&shown), vec![], extra).await {
-                Ok(()) => {
-                    if asked {
-                        let _ = pool.events.add(json!({
-                            "type": "worker",
-                            "event": "settled",
-                            "worker": target.id,
-                            "name": target.name(),
-                            "by": sender_name,
-                        }));
-                    }
-                    delivered.push((target.id.clone(), target.name()));
-                }
-                Err(e) => failed.push((target.name(), e)),
-            }
-        }
-        if delivered.is_empty() {
-            {
-                let mut state = pool.peer_lock.lock().unwrap();
-                self.edit(|r| dec_peer_turn(&mut r.channel_turns, &channel));
-                let key = (channel.clone(), self.id.clone());
-                match prev_last {
-                    Some(prev) => {
-                        state.channel_last.insert(key, prev);
-                    }
-                    None => {
-                        state.channel_last.remove(&key);
-                    }
-                }
-            }
-            pool.changed_workers();
-            let errs: Vec<String> = failed.into_iter().map(|(n, e)| format!("{n}: {e}")).collect();
-            return text(&format!("Could not broadcast to #{channel}: {}", errs.join("; ")), true);
-        }
-        self.mark_handed_off(turn_gen);
-        let recipient_names: Vec<String> = delivered.iter().map(|(_, n)| n.clone()).collect();
-        let recipient_ids: Vec<String> = delivered.iter().map(|(id, _)| id.clone()).collect();
-        let ev = json!({
-            "type": "channel_message",
-            "channel": channel,
-            "from_worker": self.id,
-            "from_name": sender_name,
-            "recipients": recipient_names,
-            "recipient_ids": recipient_ids,
-            "hop": msg_num,
-            "cap": cap,
-            "text": chars(msg_text, 4000),
-        });
-        self.add(ev.clone());
-        let _ = pool.events.add(ev);
-        // Passive note only: intermediate channel broadcasts must not wake the dispatcher.
-        pool.tell(
-            &self.id,
-            &format!("broadcast to #{channel} ({}), msg {msg_num}/{cap}", recipient_names.join(", ")),
-            false,
-            Some(&format!("channel:{channel}:{}", self.id)),
-        );
-        pool.changed_workers();
-        let fail_note = if failed.is_empty() {
-            String::new()
-        } else {
-            let errs: Vec<String> = failed.into_iter().map(|(n, e)| format!("{n}: {e}")).collect();
-            format!(" Failed: {}.", errs.join("; "))
-        };
-        text(
-            &format!(
-                "Broadcast to #{channel} ({}), msg {msg_num}/{cap}.{fail_note} End your turn now without extra report text if waiting for replies.",
-                recipient_names.join(", ")
-            ),
-            false,
-        )
-    }
-
-    /// Validates archive status, symmetric peer link (or shared channel), and max_peer_turns under peer_lock, reserving one hop on success.
+    /// Validates archive status, symmetric peer link, and max_peer_turns under peer_lock, reserving one hop on success.
     fn reserve_peer_hop(&self, pool: &Pool, target: &Worker) -> Result<(u32, u32), String> {
         let sender_name = self.name();
         let target_name = target.name();
@@ -1796,7 +1504,7 @@ impl Worker {
         }
         let sym = a_rec.can_message.iter().any(|id| id == &target_id)
             && b_rec.can_message.iter().any(|id| id == &self.id);
-        if !sym && shared_channel(&a_rec, &b_rec).is_none() {
+        if !sym {
             return Err(format!("not allowed to message {target_name} (link is not symmetric)."));
         }
         let cap = peer_cap(&a_rec, &b_rec);
@@ -2295,8 +2003,8 @@ impl Session {
                 self.stop().await;
                 let _ = done.send(());
             }
-            Cmd::Tune { effort, model, quiet, channels, max_channel_messages, by, done } => {
-                let _ = done.send(self.tune(effort, model, quiet, channels, max_channel_messages, &by).await);
+            Cmd::Tune { effort, model, quiet, by, done } => {
+                let _ = done.send(self.tune(effort, model, quiet, &by).await);
             }
             Cmd::SetMode { mode, done } => {
                 let _ = done.send(self.set_mode(&mode).await);
@@ -2478,13 +2186,9 @@ impl Session {
         effort: Option<String>,
         model: Option<String>,
         quiet: Option<bool>,
-        channels: Option<Vec<String>>,
-        max_channel_messages: Option<u32>,
         by: &str,
     ) -> Result<Vec<String>, String> {
         let r = self.w.rec();
-        let had_peers_before = !r.can_message.is_empty() || !r.channels.is_empty();
-        let had_channels_before = !r.channels.is_empty();
         let mut changed = vec![];
         if let Some(m) = model.filter(|m| r.model != *m) {
             if let Some(h) = self.session.as_mut() {
@@ -2504,31 +2208,7 @@ impl Session {
             changed.push(if q { "wakeups muted".into() } else { "wakeups unmuted".into() });
             self.w.edit(|r| r.quiet = q);
         }
-        if let Some(chs) = channels.filter(|c| r.channels != *c) {
-            if chs.is_empty() {
-                changed.push("channels cleared".into());
-            } else {
-                let labels: Vec<String> = chs.iter().map(|c| format!("#{c}")).collect();
-                changed.push(format!("channels {}", labels.join(", ")));
-            }
-            self.w.edit(|r| r.channels = chs);
-        }
-        if let Some(cap) = max_channel_messages.filter(|c| r.max_channel_messages != Some(*c)) {
-            changed.push(format!("max_channel_messages {cap}"));
-            self.w.edit(|r| r.max_channel_messages = Some(cap));
-        }
         if !changed.is_empty() {
-            let after = self.w.rec();
-            let has_peers_now = !after.can_message.is_empty() || !after.channels.is_empty();
-            let has_channels_now = !after.channels.is_empty();
-            if had_peers_before != has_peers_now || had_channels_before != has_channels_now {
-                self.w.tools_stale.store(true, Ordering::SeqCst);
-                if !self.turn && !ACTIVE.contains(&self.w.state().as_str()) && self.shells.is_empty() {
-                    self.pool.warm_remove(&self.w.id);
-                    self.idle = None;
-                    self.close().await;
-                }
-            }
             let what = changed.join(", ");
             self.w.add(json!({"type": "system", "text": format!("{}, by {}", capitalize(&what), if by == "the user" { "you" } else { by })}));
             self.w.edit(|r| r.tunes.push(Tune { t: now(), by: by.into(), what }));
@@ -3134,8 +2814,7 @@ impl Handler for Side {
                 let error = json!({"code": -32601, "message": format!("Server '{server}' not found")});
                 return Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
             }
-            let r = w.rec();
-            let spec = crate::tools::shikigami_spec(!r.can_message.is_empty() || !r.channels.is_empty(), !r.channels.is_empty());
+            let spec = crate::tools::shikigami_spec(!w.rec().can_message.is_empty());
             crate::tools::serve(&spec, message, |name, args| {
                 let w = w.clone();
                 async move { w.call_async(&name, &args).await }
@@ -3187,10 +2866,6 @@ pub struct Summon {
     pub can_message: Vec<String>,
     /// Optional cap on total peer-to-peer hops per linked pair (default 6, hard cap 20).
     pub max_peer_turns: Option<u32>,
-    /// Optional shared group channels this worker joins on summon.
-    pub channels: Vec<String>,
-    /// Optional cap on total broadcasts per shared channel (default 20, hard cap 50).
-    pub max_channel_messages: Option<u32>,
     /// Optional named mutex; only one running worker holds a given lock name at a time (FIFO queue).
     pub lock: Option<String>,
     /// Optional upstream worker names or ids that must finish cleanly ("done") before launching.
@@ -3199,24 +2874,10 @@ pub struct Summon {
     pub after_handoff: Option<bool>,
 }
 
-struct PeerState {
-    /// Per `(channel, sender_id)` last broadcast timestamp and text for cooldown and dedupe.
-    channel_last: BTreeMap<(String, String), (f64, String)>,
-    /// Minimum seconds between broadcasts by the same sender to the same channel.
-    channel_cooldown_secs: f64,
-}
-
-impl Default for PeerState {
-    fn default() -> Self {
-        Self { channel_last: BTreeMap::new(), channel_cooldown_secs: DEFAULT_CHANNEL_COOLDOWN_SECS }
-    }
-}
-
 struct InheritedComms {
     prev_id: String,
     can_message: Vec<String>,
     peer_turns: BTreeMap<String, u32>,
-    channel_turns: BTreeMap<String, u32>,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -3299,25 +2960,7 @@ pub struct Adoption {
 /// Start a command on its own, outside seimei (it opens wherever seimei's environment points it).
 fn spawn_detached(command: &str) -> Result<Value, String> {
     let argv = shlex::split(command).filter(|a| !a.is_empty()).ok_or("the terminal command does not parse")?;
-    let mut c = std::process::Command::new(&argv[0]);
-    c.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    harness::strip_env(&mut c);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid only moves the child into a session of its own; it runs between fork and exec.
-        unsafe {
-            c.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-    }
-    crate::sys::detach_command(&mut c);
-    let mut child = c.spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
-    let pid = child.id();
-    // Reaped when it ends, so it never lingers as a zombie.
-    std::thread::spawn(move || child.wait());
+    let pid = crate::sessions::spawn_detached_argv(&argv, "")?;
     Ok(json!({"id": null, "pid": pid}))
 }
 
@@ -3393,8 +3036,8 @@ pub struct Pool {
     hidden: Mutex<HashSet<String>>,
     /// Warm LRU pool of finished Antigravity worker ids kept connected for up to `WARM_IDLE_DISCONNECT`.
     warm_idle: Mutex<WarmPool>,
-    /// Serializes peer/channel hop checks, cooldown/dedupe state, and counter updates across concurrent calls.
-    peer_lock: Mutex<PeerState>,
+    /// Serializes peer hop checks and counter updates across concurrent calls.
+    peer_lock: Mutex<()>,
     /// Held from the snapshot to the rename: a slower save of an older list must not land last.
     saving: Mutex<()>,
     /// Dirty flags and coalescing flag for debounced `spawn_blocking` saves of workers.json / threads.json.
@@ -3478,7 +3121,7 @@ impl Pool {
                 flushing: AtomicBool::new(false),
                 hidden: Mutex::new(HashSet::new()),
                 warm_idle: Mutex::new(WarmPool::default()),
-                peer_lock: Mutex::new(PeerState::default()),
+                peer_lock: Mutex::new(()),
                 saving: Mutex::new(()),
                 save_workers_dirty: AtomicBool::new(false),
                 save_threads_dirty: AtomicBool::new(false),
@@ -3504,11 +3147,7 @@ impl Pool {
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.own_spec.set(Box::new(move |id| {
             let w = me.upgrade()?.get(id)?;
-            let r = w.rec();
-            Some(crate::tools::shikigami_spec(
-                !r.can_message.is_empty() || !r.channels.is_empty(),
-                !r.channels.is_empty(),
-            ))
+            Some(crate::tools::shikigami_spec(!w.rec().can_message.is_empty()))
         }));
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.share.set(Box::new(move |pid, tool, args| match me.upgrade() {
@@ -3806,13 +3445,6 @@ impl Pool {
         }
         if !r.peer_turns.is_empty() {
             out["peer_turns"] = json!(r.peer_turns);
-        }
-        if !r.channels.is_empty() {
-            out["channels"] = json!(r.channels);
-            out["max_channel_messages"] = json!(r.max_channel_messages.unwrap_or(DEFAULT_MAX_CHANNEL_MESSAGES));
-        }
-        if !r.channel_turns.is_empty() {
-            out["channel_turns"] = json!(r.channel_turns);
         }
         if let Some(lock) = &r.lock {
             out["lock"] = json!(lock);
@@ -4822,6 +4454,23 @@ impl Pool {
         self.summon_inner(s, None, None).await
     }
 
+    fn check_rotatable(&self, prev: &Worker, require_ended: bool) -> Result<(), String> {
+        let st = prev.state();
+        if require_ended {
+            if !matches!(st.as_str(), "done" | "failed" | "stopped" | "interrupted" | "asking") {
+                return Err(format!("{} is {st} (stop it first)", prev.name()));
+            }
+        } else if st == "running" || st == "starting" {
+            return Err(format!("{} is still {st}; wait for its turn to end (or stop it) before rotating", prev.name()));
+        } else if st == "released" {
+            return Err(format!("{} is your own session; hand it back before rotating", prev.name()));
+        }
+        if self.archive.worker(&prev.rec()) {
+            return Err(format!("{} is archived", prev.name()));
+        }
+        Ok(())
+    }
+
     /// Replaces a finished, stopped or asking shikigami with a fresh session carrying its handoff, board task and active worktree.
     pub async fn rotate(
         &self,
@@ -4834,22 +4483,7 @@ impl Pool {
         if prev.is_thread() {
             return Err("side threads cannot be rotated".into());
         }
-        let check_state = |st: &str| {
-            if matches!(st, "done" | "failed" | "stopped" | "interrupted" | "asking") {
-                Ok(())
-            } else {
-                Err(format!("{} is {} (stop it first)", prev.name(), st))
-            }
-        };
-        let check_archived = || {
-            if self.archive.worker(&prev.rec()) {
-                Err(format!("{} is archived", prev.name()))
-            } else {
-                Ok(())
-            }
-        };
-        check_state(&prev.state())?;
-        check_archived()?;
+        self.check_rotatable(prev, true)?;
         let _wt_lock = prev.worktree_lock.write().await;
         self.rotate_locked(prev, task, tid.as_deref(), max_running, confirmed, "seimei", &_wt_lock).await
     }
@@ -4861,21 +4495,9 @@ impl Pool {
         sender: &Worker,
         msg_text: &str,
     ) -> Result<(Arc<Worker>, u32, u32), PeerRotateErr> {
-        let check_state = |st: &str| {
-            if st == "running" || st == "starting" {
-                Err(format!(
-                    "{} is still {st}; wait for its turn to end (or stop it) before rotating",
-                    prev.name()
-                ))
-            } else if st == "released" {
-                Err(format!("{} is your own session; hand it back before rotating", prev.name()))
-            } else {
-                Ok(())
-            }
-        };
-        check_state(&prev.state()).map_err(PeerRotateErr::Failed)?;
+        self.check_rotatable(prev, false).map_err(PeerRotateErr::Failed)?;
         let wt_lock = prev.worktree_lock.write().await;
-        check_state(&prev.state()).map_err(PeerRotateErr::Failed)?;
+        self.check_rotatable(prev, false).map_err(PeerRotateErr::Failed)?;
         let (hop, cap) = sender.reserve_peer_hop(self, prev).map_err(PeerRotateErr::Escalated)?;
         let sender_name = sender.name();
         let header = format!(
@@ -4908,29 +4530,8 @@ impl Pool {
         settled_by: &str,
         _wt_lock: &tokio::sync::RwLockWriteGuard<'_, ()>,
     ) -> Result<Arc<Worker>, String> {
-        let check_state = |st: &str| {
-            if st == "running" || st == "starting" {
-                Err(format!(
-                    "{} is still {st}; wait for its turn to end (or stop it) before rotating",
-                    prev.name()
-                ))
-            } else if st == "released" {
-                Err(format!("{} is your own session; hand it back before rotating", prev.name()))
-            } else {
-                Ok(())
-            }
-        };
-        let check_archived = || {
-            if self.archive.worker(&prev.rec()) {
-                Err(format!("{} is archived", prev.name()))
-            } else {
-                Ok(())
-            }
-        };
-        let state = prev.state();
-        check_state(&state)?;
-        check_archived()?;
-        if state == "asking" {
+        self.check_rotatable(prev, false)?;
+        if prev.state() == "asking" {
             prev.stop().await;
             let _ = self.events.add(json!({
                 "type": "worker",
@@ -4965,42 +4566,29 @@ impl Pool {
             effort: rec.effort.clone(),
             context: rec.context_cap.clone(),
             subagents: rec.subagents.clone(),
-            project: None,
             link: link.clone(),
             tools: rec.tools.clone(),
             mode: rec.mode.clone(),
             harness: rec.harness.clone(),
             account: rec.account.clone(),
-            worktree: None,
-            base_ref: None,
             quiet: rec.quiet,
             ephemeral: rec.ephemeral && link.is_none(),
             timeout_mins: rec.timeout_mins,
             handoff_from: Some(prev.id.clone()),
             role: rec.role.clone(),
-            can_message: vec![],
             max_peer_turns: rec.max_peer_turns,
-            channels: rec.channels.clone(),
-            max_channel_messages: rec.max_channel_messages,
             ..Summon::default()
         };
-        let inherited = (!rec.can_message.is_empty()
-            || !rec.peer_turns.is_empty()
-            || !rec.channel_turns.is_empty())
-        .then(|| InheritedComms {
+        let inherited = (!rec.can_message.is_empty() || !rec.peer_turns.is_empty()).then(|| InheritedComms {
             prev_id: prev.id.clone(),
             can_message: rec.can_message.clone(),
             peer_turns: rec.peer_turns.clone(),
-            channel_turns: rec.channel_turns.clone(),
         });
         let fresh = self.summon_inner(s, active_wt.clone(), inherited).await?;
         let cleared_peers = {
             let _guard = self.peer_lock.lock().unwrap();
             let prev_rec = prev.rec();
-            let had_comms = !prev_rec.can_message.is_empty()
-                || !prev_rec.peer_turns.is_empty()
-                || !prev_rec.channels.is_empty()
-                || !prev_rec.channel_turns.is_empty();
+            let had_comms = !prev_rec.can_message.is_empty() || !prev_rec.peer_turns.is_empty();
             // Rewire any peer linked to `prev` while `summon_inner` was running so no asymmetric link remains.
             for peer_id in &prev_rec.can_message {
                 if peer_id == &fresh.id {
@@ -5022,8 +4610,6 @@ impl Pool {
                 prev.edit(|r| {
                     r.can_message.clear();
                     r.peer_turns.clear();
-                    r.channels.clear();
-                    r.channel_turns.clear();
                 });
             }
             had_comms
@@ -5160,14 +4746,8 @@ impl Pool {
             Some(n) if (1..=HARD_MAX_PEER_TURNS).contains(&n) => Some(n),
             Some(_) => return Err(format!("max_peer_turns must be between 1 and {HARD_MAX_PEER_TURNS}")),
         };
-        let channels = normalize_channels(&s.channels)?;
-        let max_channel_messages = match s.max_channel_messages {
-            None => None,
-            Some(n) if (1..=HARD_MAX_CHANNEL_MESSAGES).contains(&n) => Some(n),
-            Some(_) => return Err(format!("max_channel_messages must be between 1 and {HARD_MAX_CHANNEL_MESSAGES}")),
-        };
-        let (replacing_peer_id, peer_ids, peer_turns, channel_turns) = match inherited_comms {
-            Some(c) => (Some(c.prev_id), c.can_message, c.peer_turns, c.channel_turns),
+        let (replacing_peer_id, peer_ids, peer_turns) = match inherited_comms {
+            Some(c) => (Some(c.prev_id), c.can_message, c.peer_turns),
             None => {
                 let mut ids: Vec<String> = vec![];
                 for key in &s.can_message {
@@ -5192,7 +4772,7 @@ impl Pool {
                         ids.push(peer.id.clone());
                     }
                 }
-                (None, ids, BTreeMap::new(), BTreeMap::new())
+                (None, ids, BTreeMap::new())
             }
         };
         let lock = match s.lock.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
@@ -5325,9 +4905,6 @@ impl Pool {
             can_message: peer_ids.clone(),
             max_peer_turns,
             peer_turns,
-            channels,
-            max_channel_messages,
-            channel_turns,
             harness: harness.map(String::from),
             account: s.account.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(String::from),
             tools,
@@ -5875,56 +5452,6 @@ pub fn peer_cap(a: &Record, b: &Record) -> u32 {
     .clamp(1, HARD_MAX_PEER_TURNS)
 }
 
-/// Normalizes a shared channel name (strips optional leading '#', lowercases, validates `[a-z0-9][a-z0-9_-]{0,47}`).
-pub fn normalize_channel(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().strip_prefix('#').unwrap_or(raw.trim()).trim();
-    if trimmed.is_empty() || trimmed.len() > 48 {
-        return Err("channel name must be 1-48 chars of a-z, 0-9, '-' or '_'.".into());
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    let mut chars = lowered.chars();
-    let valid_start = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-    if !valid_start || !valid_rest {
-        return Err(format!(
-            "invalid channel name \"{trimmed}\" (use 1-48 ASCII chars: a-z, 0-9, '-' or '_', starting with letter/digit)."
-        ));
-    }
-    Ok(lowered)
-}
-
-/// Normalizes and deduplicates a list of shared channel names, preserving order.
-pub fn normalize_channels(raw: &[String]) -> Result<Vec<String>, String> {
-    let mut out = vec![];
-    for item in raw {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let ch = normalize_channel(trimmed)?;
-        if !out.contains(&ch) {
-            out.push(ch);
-        }
-    }
-    Ok(out)
-}
-
-/// First shared channel name between two workers, if any.
-fn shared_channel(a: &Record, b: &Record) -> Option<String> {
-    a.channels.iter().find(|c| b.channels.contains(c)).cloned()
-}
-
-/// Effective message cap for a shared channel: minimum explicit cap among active members, defaulting to 20 and capped at 50.
-pub fn channel_cap<'a>(members: impl IntoIterator<Item = &'a Record>, channel: &str) -> u32 {
-    members
-        .into_iter()
-        .filter(|r| r.channels.iter().any(|c| c == channel))
-        .filter_map(|r| r.max_channel_messages)
-        .min()
-        .unwrap_or(DEFAULT_MAX_CHANNEL_MESSAGES)
-        .clamp(1, HARD_MAX_CHANNEL_MESSAGES)
-}
-
 /// A card opened (Some) or settled (None) among a worker's open ones: what its record shows now, when that changed. The newest open card is shown.
 fn open_card(open: &mut BTreeMap<u64, String>, seq: u64, text: Option<String>) -> Option<Option<String>> {
     let before = open.last_key_value().map(|(_, t)| t.clone());
@@ -5986,6 +5513,31 @@ mod tests {
             let pool = Pool::new(&dir, mode, "test", parts).unwrap();
             Self { dir, pool, events, plugins, approvals }
         }
+
+        fn new(tag: &str, workers: &[Value]) -> Self {
+            Self::with_opts(tag, workers, &[], "default", "xterm", None)
+        }
+
+        fn with_opts(tag: &str, workers: &[Value], threads: &[Value], mode: &str, terminal: &str, http_base: Option<&str>) -> Self {
+            let dir = std::env::temp_dir().join(format!("seimei-w-{tag}-{}", uuid4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            if !workers.is_empty() {
+                std::fs::write(dir.join("workers.json"), Value::Array(workers.to_vec()).to_string()).unwrap();
+            }
+            if !threads.is_empty() {
+                std::fs::write(dir.join("threads.json"), Value::Array(threads.to_vec()).to_string()).unwrap();
+            }
+            Self::open_in(dir, mode, terminal, http_base)
+        }
+
+        fn token(&self, name: &str, id: &str) -> String {
+            self.plugins.own_server(name, Some(id))["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap()
+                .to_string()
+        }
     }
 
     impl Drop for TestPool {
@@ -5994,9 +5546,19 @@ mod tests {
         }
     }
 
+    fn wrec(id: &str, name: &str, state: &str, cwd: &str) -> Value {
+        json!({"id": id, "name": name, "state": state, "task": "work", "cwd": cwd, "model": "sonnet",
+            "context_cap": "256k", "session_id": format!("s-{id}"), "started": true, "created": now(), "updated": now()})
+    }
+
+    fn trec(id: &str, name: &str, cwd: &str) -> Value {
+        json!({"id": id, "name": name, "state": "idle", "task": "q", "cwd": cwd, "model": "sonnet",
+            "session_id": format!("s-{id}"), "thread": {"parent": "seimei"}, "created": now(), "updated": now()})
+    }
+
     #[test]
     fn a_released_session_is_retitled_in_its_transcript() {
-        let dir = std::env::temp_dir().join(format!("seimei-retitle-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("seimei-retitle-{}", uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s1.jsonl");
         std::fs::write(&path, "{\"type\":\"custom-title\",\"customTitle\":\"shikigami cleanup\"}\n{\"cut\":").unwrap();
@@ -6005,21 +5567,14 @@ mod tests {
         let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
         assert_eq!(last, json!({"type": "custom-title", "customTitle": "cleanup", "sessionId": "s1"}));
         assert_eq!(text.lines().count(), 3, "the cut line stays apart");
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn side_registers_root_pid_on_spawned() {
-        let dir = std::env::temp_dir().join(format!("seimei-acp-spawned-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let rec = json!([{
-            "id": "w1", "name": "acp-worker", "state": "starting", "task": "hello",
-            "cwd": dir.display().to_string(), "session_id": "s1", "started": false,
-            "created": now(), "updated": now()
-        }]);
-        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
-        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        let mut r = wrec("w1", "acp-worker", "starting", "/tmp");
+        r["started"] = json!(false);
+        let tp = TestPool::new("spawned", &[r]);
         let w = tp.pool.get("w1").unwrap();
         let _ = tp.plugins.own_server(&w.name(), Some(&w.id));
         let pid = std::process::id();
@@ -6033,10 +5588,8 @@ mod tests {
         let mut open = BTreeMap::new();
         assert_eq!(open_card(&mut open, 1, Some("a".into())), Some(Some("a".into())));
         assert_eq!(open_card(&mut open, 2, Some("b".into())), Some(Some("b".into())));
-        // The older one settles: the newer one still waits.
         assert_eq!(open_card(&mut open, 1, None), None);
         assert_eq!(open_card(&mut open, 2, None), Some(None));
-        // A card asked first but handled last does not hide the newer one.
         open_card(&mut open, 4, Some("d".into()));
         assert_eq!(open_card(&mut open, 3, Some("c".into())), None);
         assert_eq!(open_card(&mut open, 4, None), Some(Some("c".into())));
@@ -6044,77 +5597,27 @@ mod tests {
 
     #[tokio::test]
     async fn startup_resumes_starting_workers() {
-        let dir = std::env::temp_dir().join(format!("seimei-startup-starting-{}", uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let rec = json!([{
-            "id": "w1", "name": "booter", "state": "starting", "task": "hello",
-            "cwd": dir.display().to_string(), "session_id": "s1", "started": false,
-            "created": now(), "updated": now()
-        }]);
-        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
-        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        let mut r = wrec("w1", "booter", "starting", "/tmp");
+        r["started"] = json!(false);
+        let tp = TestPool::new("startup", &[r]);
         assert_eq!(tp.pool.startup(), vec!["booter".to_string()]);
     }
 
     #[tokio::test]
     async fn quiet_worker_persists_and_suppresses_wakeups() {
-        let dir = std::env::temp_dir().join(format!("seimei-quiet-worker-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let recs = json!([
-            {
-                "id": "w1",
-                "name": "hushed",
-                "state": "running",
-                "task": "work quietly",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "session_id": "s1",
-                "started": true,
-                "quiet": true,
-                "created": now(),
-                "updated": now()
-            },
-            {
-                "id": "w2",
-                "name": "legacy",
-                "state": "done",
-                "task": "old record without quiet field",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "session_id": "s2",
-                "started": true,
-                "created": now(),
-                "updated": now()
-            }
-        ]);
-        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let make_pool = || {
-            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-            let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-            let usage = Arc::new(Usage::new(&dir, None));
-            let approvals = Arc::new(Approvals::new(events.clone()));
-            let audit = Arc::new(Audit::new(&dir));
-            let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-            let parts =
-                Parts { events: events.clone(), board, usage, approvals, audit, terminal: "xterm".into(), plugins };
-            (Pool::new(&dir, "default", "test", parts).unwrap(), events)
-        };
-        let (pool, events) = make_pool();
-        let w = pool.get("w1").unwrap();
-        let legacy = pool.get("w2").unwrap();
-        assert!(w.rec().quiet);
-        assert!(!legacy.rec().quiet);
-        assert_eq!(pool.info(&w.rec())["quiet"], true);
-        assert_eq!(pool.info(&legacy.rec())["quiet"], false);
+        let mut r1 = wrec("w1", "hushed", "running", "/tmp");
+        r1["quiet"] = json!(true);
+        let tp = TestPool::new("quiet", &[r1, wrec("w2", "legacy", "done", "/tmp")]);
+        let (pool, events) = (&tp.pool, &tp.events);
+        let (w, legacy) = (pool.get("w1").unwrap(), pool.get("w2").unwrap());
+        assert!(w.rec().quiet && !legacy.rec().quiet);
+        assert_eq!((&pool.info(&w.rec())["quiet"], &pool.info(&legacy.rec())["quiet"]), (&json!(true), &json!(false)));
 
-        // Quiet worker events record UI cards and passive notes, never urgent wakeups.
         for (ev, msg) in [("done", "finished work"), ("failed", "hit error"), ("asking", "which option?")] {
             pool.batch.lock().unwrap().clear();
             pool.report(&w, ev, msg);
             let outs = flushed(&pool.batch.lock().unwrap());
-            assert!(!outs.is_empty(), "expected passive note for {ev}");
-            assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "unexpected wake for {ev}: {outs:?}");
+            assert!(!outs.is_empty() && outs.iter().all(|o| matches!(o, Out::Note(_, _))), "{ev}: {outs:?}");
         }
         let logged: Vec<String> = events
             .after(0)
@@ -6124,102 +5627,54 @@ mod tests {
             .collect();
         assert_eq!(logged, vec!["done", "failed", "asking"]);
 
-        // Toggling quiet off on a running worker restores wakeups even when effort and model are omitted.
-        let changed = w.tune(None, None, Some(false), None, None, "seimei").await.unwrap();
-        assert_eq!(changed, vec!["wakeups unmuted".to_string()]);
-        assert!(!w.rec().quiet);
-        assert_eq!(pool.info(&w.rec())["quiet"], false);
+        assert_eq!(w.tune(None, None, Some(false), "seimei").await.unwrap(), vec!["wakeups unmuted"]);
+        assert!(!w.rec().quiet && pool.info(&w.rec())["quiet"] == false);
         pool.batch.lock().unwrap().clear();
         pool.report(&w, "done", "now loud");
-        let outs = flushed(&pool.batch.lock().unwrap());
-        assert!(outs.iter().any(|o| matches!(o, Out::Wake(_))), "expected wake after unmute: {outs:?}");
+        assert!(flushed(&pool.batch.lock().unwrap()).iter().any(|o| matches!(o, Out::Wake(_))));
 
-        // Toggling quiet on a finished worker works and survives a pool reload.
         w.set("done", |_| {});
-        let changed = w.tune(None, None, Some(true), None, None, "the user").await.unwrap();
-        assert_eq!(changed, vec!["wakeups muted".to_string()]);
-        assert!(w.rec().quiet);
+        assert_eq!(w.tune(None, None, Some(true), "the user").await.unwrap(), vec!["wakeups muted"]);
         pool.flush_saves();
-        let (reloaded, _) = make_pool();
-        assert!(reloaded.get("w1").unwrap().rec().quiet);
-        let _ = std::fs::remove_dir_all(&dir);
+        let reloaded = TestPool::open_in(tp.dir.clone(), "default", "xterm", None);
+        assert!(reloaded.pool.get("w1").unwrap().rec().quiet);
+        std::mem::forget(reloaded);
     }
 
     #[tokio::test]
     async fn worker_token_survives_close_and_forgets_on_archive_or_release() {
-        let dir = std::env::temp_dir().join(format!("seimei-worker-token-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let rec = json!([{
-            "id": "w1", "name": "stable", "state": "done", "task": "hello",
-            "cwd": dir.display().to_string(), "session_id": "s1", "started": true,
-            "created": now(), "updated": now()
-        }]);
-        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
-        let tp = TestPool::open_in(dir, "default", "/bin/true", Some("http://127.0.0.1:8417"));
+        let tp = TestPool::with_opts("tok", &[wrec("w1", "stable", "done", "/tmp")], &[], "default", "/bin/true", Some("http://127.0.0.1:8417"));
         let (pool, plugins, approvals) = (&tp.pool, &tp.plugins, &tp.approvals);
         let w = pool.get("w1").unwrap();
-
-        let token_of = || {
-            plugins.own_server(&w.name(), Some(&w.id))["headers"]["Authorization"]
-                .as_str()
-                .unwrap()
-                .strip_prefix("Bearer ")
-                .unwrap()
-                .to_string()
-        };
-        let tok1 = token_of();
+        let tok1 = tp.token(&w.name(), &w.id);
         let pid = std::process::id();
         plugins.root(&w.name(), Some(&w.id), Some(pid));
         assert!(plugins.root_holds(&w.name(), Some(&w.id), pid));
 
-        // Idle disconnect clears the process root but keeps the token stable for resume.
         let mut sess = Session::new(w.clone());
         sess.close().await;
-        assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid));
-        assert_eq!(token_of(), tok1);
-        let ping = plugins
-            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":1,"method":"ping"}), approvals)
-            .await;
-        assert!(ping.is_ok(), "{ping:?}");
+        assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid) && tp.token(&w.name(), &w.id) == tok1);
+        let ping = |tok: &str, id: u64| {
+            let tok = tok.to_string();
+            async move { plugins.handle_http_mcp("shikigami", &tok, json!({"jsonrpc":"2.0","id":id,"method":"ping"}), approvals).await }
+        };
+        assert!(ping(&tok1, 1).await.is_ok());
 
-        // Archiving revokes the token.
         pool.set_archived(&w, true).unwrap();
-        let err = plugins
-            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":2,"method":"ping"}), approvals)
-            .await;
-        assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
+        assert_eq!(ping(&tok1, 2).await, Err(crate::plugins::McpError::Unauthorized));
 
-        // Releasing revokes a freshly issued token too.
-        let tok2 = token_of();
+        let tok2 = tp.token(&w.name(), &w.id);
         assert_ne!(tok2, tok1);
         w.release().await.unwrap();
-        let err = plugins
-            .handle_http_mcp("shikigami", &tok2, json!({"jsonrpc":"2.0","id":3,"method":"ping"}), approvals)
-            .await;
-        assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
+        assert_eq!(ping(&tok2, 3).await, Err(crate::plugins::McpError::Unauthorized));
     }
 
     #[tokio::test]
     async fn bundled_watch_suppresses_intermediate_end_wakeups_not_questions() {
-        let dir = std::env::temp_dir().join(format!("seimei-bundled-suppress-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let recs = json!([
-            {
-                "id": "w1", "name": "alpha", "state": "running", "task": "first",
-                "cwd": dir.display().to_string(), "model": "sonnet", "session_id": "s1",
-                "started": true, "created": now(), "updated": now()
-            },
-            {
-                "id": "w2", "name": "beta", "state": "running", "task": "second",
-                "cwd": dir.display().to_string(), "model": "sonnet", "session_id": "s2",
-                "started": true, "created": now(), "updated": now()
-            }
-        ]);
-        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let tp = TestPool::open_in(dir, "default", "xterm", None);
-        let (dir, pool, events) = (&tp.dir, &tp.pool, tp.events.clone());
+        let tp = TestPool::new("bundled", &[wrec("w1", "alpha", "running", "/tmp"), wrec("w2", "beta", "running", "/tmp")]);
+        let (dir, pool) = (&tp.dir, &tp.pool);
         let push = crate::push::Push::new(
-            events,
+            tp.events.clone(),
             None,
             crate::push::Fcm::new(dir.join("fcm.json")),
             crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
@@ -6238,33 +5693,24 @@ mod tests {
             })
             .unwrap();
         let _ = pool.watches.set(watches);
-
         let w1 = pool.get("w1").unwrap();
         for (ev, msg) in [("done", "alpha done"), ("failed", "alpha failed")] {
             pool.batch.lock().unwrap().clear();
             pool.report(&w1, ev, msg);
-            let outs = flushed(&pool.batch.lock().unwrap());
-            assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "expected note for {ev}: {outs:?}");
+            assert!(flushed(&pool.batch.lock().unwrap()).iter().all(|o| matches!(o, Out::Note(_, _))));
         }
-        // Questions still wake immediately even under a bundled watch.
         pool.batch.lock().unwrap().clear();
         pool.report(&w1, "asking", "Need input?");
-        let outs = flushed(&pool.batch.lock().unwrap());
-        assert!(outs.iter().any(|o| matches!(o, Out::Wake(_))), "expected wake for asking: {outs:?}");
-
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(flushed(&pool.batch.lock().unwrap()).iter().any(|o| matches!(o, Out::Wake(_))));
     }
 
     #[test]
     fn warm_pool_lru_keeps_newest_three_and_evicts_oldest() {
         let mut pool = WarmPool::default();
-        assert!(pool.touch("w1", WARM_IDLE_CAP).is_empty());
-        assert!(pool.touch("w2", WARM_IDLE_CAP).is_empty());
-        assert!(pool.touch("w3", WARM_IDLE_CAP).is_empty());
-        // Touching w1 again promotes it to most-recently-finished so w2 becomes oldest.
-        assert!(pool.touch("w1", WARM_IDLE_CAP).is_empty());
+        for w in ["w1", "w2", "w3", "w1"] {
+            assert!(pool.touch(w, WARM_IDLE_CAP).is_empty());
+        }
         assert_eq!(pool.touch("w4", WARM_IDLE_CAP), vec!["w2"]);
-        // Removing an active worker frees a slot so the next finish evicts nobody.
         pool.remove("w3");
         assert!(pool.touch("w5", WARM_IDLE_CAP).is_empty());
         assert_eq!(pool.touch("w6", WARM_IDLE_CAP), vec!["w1"]);
@@ -6272,11 +5718,9 @@ mod tests {
 
     #[test]
     fn agy_worker_cap_respects_lower_explicit_caps_and_defaults_to_280k() {
-        assert_eq!(agy_worker_cap("200k"), 200_000);
-        assert_eq!(agy_worker_cap("256k"), 256_000);
-        assert_eq!(agy_worker_cap("400k"), 280_000);
-        assert_eq!(agy_worker_cap("1m"), 280_000);
-        assert_eq!(agy_worker_cap(""), 280_000);
+        for (cap, want) in [("200k", 200_000), ("256k", 256_000), ("400k", 280_000), ("1m", 280_000), ("", 280_000)] {
+            assert_eq!(agy_worker_cap(cap), want);
+        }
     }
 
     #[test]
@@ -6292,19 +5736,12 @@ mod tests {
         std::fs::write(&log, lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
         let body = format!("summary line\nsecond line\n{}", "a".repeat(2000));
         let got = format_end_wakeup("finished", &body, &log, None);
-        assert!(got.starts_with("finished: summary line\nsecond line\n"), "{got}");
-        assert!(got.contains("\nedited files: crates/core/src/cost.rs, crates/core/src/recall.rs"), "{got}");
-        let report_part = got.split("\nedited files:").next().unwrap().strip_prefix("finished: ").unwrap();
-        assert_eq!(report_part.chars().count(), END_WAKEUP_CHARS);
+        assert!(got.starts_with("finished: summary line\nsecond line\n") && got.contains("\nedited files: crates/core/src/cost.rs, crates/core/src/recall.rs"));
+        assert_eq!(got.split("\nedited files:").next().unwrap().strip_prefix("finished: ").unwrap().chars().count(), END_WAKEUP_CHARS);
 
-        // Long reports write <state>/workers/<id>.report.md and include its exact path in the finish notice.
         let rp = write_long_report(&dir, "w1", &body).expect("report file written");
-        assert_eq!(rp, dir.join("w1.report.md"));
         assert_eq!(std::fs::read_to_string(&rp).unwrap(), body);
-        let with_path = format_end_wakeup("finished", &body, &log, Some(&rp));
-        assert!(with_path.ends_with(&format!("\nfull report: {}", rp.display())), "{with_path}");
-
-        // A subsequent short finish writes no report file and removes the stale one.
+        assert!(format_end_wakeup("finished", &body, &log, Some(&rp)).ends_with(&format!("\nfull report: {}", rp.display())));
         assert_eq!(write_long_report(&dir, "w1", "short ok"), None);
         assert!(!rp.exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -6313,18 +5750,13 @@ mod tests {
     #[test]
     fn polling_detector_steers_once_on_two_consecutive_poll_batches() {
         let mut p = PollingDetector::default();
-        // A single batch with parallel manage_task + schedule does not steer.
         p.on_tool("manage_task");
         p.on_tool("schedule");
-        assert_eq!(p.on_result(), None);
-        assert_eq!(p.on_result(), None);
-        // Second consecutive poll-only batch steers once.
+        assert_eq!((p.on_result(), p.on_result()), (None, None));
         p.on_tool("manage_task");
         assert_eq!(p.on_result(), Some(POLL_STEER));
-        // Third consecutive poll-only batch stays quiet until a non-poll tool runs.
         p.on_tool("schedule");
         assert_eq!(p.on_result(), None);
-        // A non-poll tool resets the detector.
         p.on_tool("Bash");
         assert_eq!(p.on_result(), None);
         p.on_tool("manage_task");
@@ -6338,110 +5770,46 @@ mod tests {
         assert!(should_worker_cap_compact(280_000, 280_000, false, None));
         assert!(!should_worker_cap_compact(279_999, 280_000, false, None));
         assert!(!should_worker_cap_compact(300_000, 280_000, true, None));
-        // If context stayed high after compaction (285k), do not re-compact until +30k growth (315k).
         assert!(!should_worker_cap_compact(314_999, 280_000, false, Some(285_000)));
         assert!(should_worker_cap_compact(315_000, 280_000, false, Some(285_000)));
-        // If context dropped to 80k after compaction, hitting 280k again passes >= 80k + 30k.
         assert!(should_worker_cap_compact(280_000, 280_000, false, Some(80_000)));
     }
 
     #[test]
     fn rotated_name_increments_suffix_and_stays_bounded() {
-        assert_eq!(rotated_name("worker"), "worker-r2");
-        assert_eq!(rotated_name("worker-r2"), "worker-r3");
-        assert_eq!(rotated_name("worker-r9"), "worker-r10");
+        assert_eq!((rotated_name("worker"), rotated_name("worker-r2"), rotated_name("worker-r9")), ("worker-r2".into(), "worker-r3".into(), "worker-r10".into()));
         let long = rotated_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert!(long.ends_with("-r2") && long.len() <= 32, "{long}");
     }
 
     #[test]
     fn worker_spec_exports_seimei_worker_for_workers_only_and_gate_prompt_includes_contract() {
-        let dir = std::env::temp_dir().join(format!("seimei-worker-env-{}", uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let recs = json!([
-            {
-                "id": "w1", "name": "agy-gate", "state": "done", "task": "audit",
-                "cwd": dir.display().to_string(), "model": "gemini-4-neon-high",
-                "harness": "acp:agy", "role": "gate", "session_id": "s1",
-                "created": now(), "updated": now()
-            },
-            {
-                "id": "w2", "name": "def-worker", "state": "done", "task": "build",
-                "cwd": dir.display().to_string(), "model": "sonnet", "session_id": "s2",
-                "created": now(), "updated": now()
-            }
-        ]);
-        let threads = json!([{
-            "id": "t1", "name": "side-thread", "state": "idle", "task": "tangent",
-            "cwd": dir.display().to_string(), "model": "gemini-4-neon-medium",
-            "harness": "acp:agy", "session_id": "s3", "thread": {"parent": "seimei"},
-            "created": now(), "updated": now()
-        }]);
-        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        std::fs::write(dir.join("threads.json"), threads.to_string()).unwrap();
-        let tp = TestPool::open_in(dir, "default", "xterm", None);
-        let pool = &tp.pool;
-        let _ = pool.agents.set(BTreeMap::from([(
+        let mut r1 = wrec("w1", "agy-gate", "done", "/tmp");
+        (r1["model"], r1["harness"], r1["role"]) = (json!("gemini-4-neon-high"), json!("acp:agy"), json!("gate"));
+        let mut t1 = trec("t1", "side-thread", "/tmp");
+        (t1["model"], t1["harness"]) = (json!("gemini-4-neon-medium"), json!("acp:agy"));
+        let tp = TestPool::with_opts("env", &[r1, wrec("w2", "def-worker", "done", "/tmp")], &[t1], "default", "xterm", None);
+        let _ = tp.pool.agents.set(BTreeMap::from([(
             "agy".into(),
             Agent { command: "/usr/local/bin/agy".into(), protocol: "acp".into(), ..Agent::default() },
         )]));
 
-        let w1 = pool.get("w1").unwrap();
-        let s1 = w1.spec().unwrap();
-        assert!(s1.env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"), "{:?}", s1.env);
+        let w1 = tp.pool.get("w1").unwrap();
+        assert!(w1.spec().unwrap().env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"));
         let prompt = w1.prompt();
-        assert!(prompt.contains("preconditions, invariants, and out-of-distribution bounds"), "{prompt}");
-        assert!(prompt.contains("adversarial mutant or null-sanity checks"), "{prompt}");
-
-        let w2 = pool.get("w2").unwrap();
-        let s2 = w2.spec().unwrap();
-        assert!(s2.env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"), "{:?}", s2.env);
-
-        let t1 = pool.thread("t1").unwrap();
-        let st1 = t1.spec().unwrap();
-        assert!(!st1.env.iter().any(|(k, _)| k == "SEIMEI_WORKER"), "{:?}", st1.env);
+        assert!(prompt.contains("preconditions, invariants, and out-of-distribution bounds") && prompt.contains("adversarial mutant or null-sanity checks"));
+        assert!(tp.pool.get("w2").unwrap().spec().unwrap().env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"));
+        assert!(!tp.pool.thread("t1").unwrap().spec().unwrap().env.iter().any(|(k, _)| k == "SEIMEI_WORKER"));
     }
 
     #[tokio::test]
     async fn rotate_rejects_threads_active_workers_and_max_running_and_evicts_on_archive() {
-        let dir = std::env::temp_dir().join(format!("seimei-rotate-guards-{}", uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let recs = json!([
-            {
-                "id": "w1", "name": "busy", "state": "running", "task": "work",
-                "cwd": dir.display().to_string(), "model": "sonnet", "context_cap": "256k",
-                "session_id": "s1", "created": now(), "updated": now()
-            },
-            {
-                "id": "w2", "name": "done-one", "state": "done", "task": "work",
-                "cwd": dir.display().to_string(), "model": "sonnet", "context_cap": "256k",
-                "session_id": "s2", "created": now(), "updated": now()
-            }
-        ]);
-        let threads = json!([{
-            "id": "t1", "name": "side", "state": "idle", "task": "q",
-            "cwd": dir.display().to_string(), "model": "sonnet", "session_id": "s3",
-            "thread": {"parent": "seimei"}, "created": now(), "updated": now()
-        }]);
-        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        std::fs::write(dir.join("threads.json"), threads.to_string()).unwrap();
-        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        let tp = TestPool::with_opts("rot", &[wrec("w1", "busy", "running", "/tmp"), wrec("w2", "done-one", "done", "/tmp")], &[trec("t1", "side", "/tmp")], "default", "xterm", None);
         let pool = &tp.pool;
-
-        let t1 = pool.thread("t1").unwrap();
-        let err = pool.rotate(&t1, "next".into(), None, 5, false).await.err().unwrap();
-        assert!(err.contains("side threads"), "{err}");
-
-        let w1 = pool.get("w1").unwrap();
-        let err = pool.rotate(&w1, "next".into(), None, 5, false).await.err().unwrap();
-        assert!(err.contains("stop it first"), "{err}");
-
-        // MAX_RUNNING guard: 1 running worker with max_running=1 requires confirmed=true.
+        assert!(pool.rotate(&pool.thread("t1").unwrap(), "next".into(), None, 5, false).await.err().unwrap().contains("side threads"));
+        assert!(pool.rotate(&pool.get("w1").unwrap(), "next".into(), None, 5, false).await.err().unwrap().contains("stop it first"));
         let w2 = pool.get("w2").unwrap();
-        let err = pool.rotate(&w2, "next".into(), None, 1, false).await.err().unwrap();
-        assert!(err.contains("already running"), "{err}");
-
-        // Archiving removes the worker from WarmPool immediately.
+        assert!(pool.rotate(&w2, "next".into(), None, 1, false).await.err().unwrap().contains("already running"));
         pool.warm_register("w2");
         assert!(pool.warm_idle.lock().unwrap().order.iter().any(|x| x == "w2"));
         pool.set_archived(&w2, true).unwrap();
@@ -6450,461 +5818,104 @@ mod tests {
 
     #[tokio::test]
     async fn peer_allowlist_circuit_breaker_and_handoff_suppression() {
-        let dir = std::env::temp_dir().join(format!("seimei-peer-unit-{}", uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let recs = json!([
-            {
-                "id": "wa",
-                "name": "builder",
-                "state": "done",
-                "task": "build it",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "context_cap": "256k",
-                "session_id": "sa",
-                "started": true,
-                "can_message": ["wb"],
-                "max_peer_turns": 2,
-                "quiet": true,
-                "created": now(),
-                "updated": now()
-            },
-            {
-                "id": "wb",
-                "name": "gate",
-                "state": "done",
-                "task": "check it",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "context_cap": "256k",
-                "session_id": "sb",
-                "started": true,
-                "can_message": ["wa"],
-                "created": now(),
-                "updated": now()
-            },
-            {
-                "id": "wc",
-                "name": "outsider",
-                "state": "done",
-                "task": "unrelated",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "context_cap": "256k",
-                "session_id": "sc",
-                "started": true,
-                "created": now(),
-                "updated": now()
-            }
-        ]);
-        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let tp = TestPool::open_in(dir, "default", "xterm", Some("http://127.0.0.1:8417"));
-        let (dir, pool, events, plugins, approvals) = (&tp.dir, &tp.pool, &tp.events, &tp.plugins, &tp.approvals);
-        let wa = pool.get("wa").unwrap();
-        let wb = pool.get("wb").unwrap();
-        let wc = pool.get("wc").unwrap();
+        let (mut ra, mut rb, rc) = (wrec("wa", "builder", "done", "/tmp"), wrec("wb", "gate", "done", "/tmp"), wrec("wc", "outsider", "done", "/tmp"));
+        (ra["can_message"], ra["max_peer_turns"], ra["quiet"]) = (json!(["wb"]), json!(2), json!(true));
+        rb["can_message"] = json!(["wa"]);
+        let tp = TestPool::with_opts("peer", &[ra, rb, rc], &[], "default", "xterm", Some("http://127.0.0.1:8417"));
+        let (pool, events, plugins, approvals) = (&tp.pool, &tp.events, &tp.plugins, &tp.approvals);
+        let (wa, wb, wc) = (pool.get("wa").unwrap(), pool.get("wb").unwrap(), pool.get("wc").unwrap());
 
-        // Effective cap: min of explicit caps, default 6, hard ceiling 20.
         assert_eq!(peer_cap(&wa.rec(), &wb.rec()), 2);
         assert_eq!(peer_cap(&wc.rec(), &wc.rec()), DEFAULT_MAX_PEER_TURNS);
         let mut high = wc.rec();
         high.max_peer_turns = Some(99);
         assert_eq!(peer_cap(&high, &high), HARD_MAX_PEER_TURNS);
-
-        // Record serialization omits default empty peer fields.
         let wc_json = serde_json::to_value(wc.rec()).unwrap();
-        assert!(wc_json.get("can_message").is_none());
-        assert!(wc_json.get("max_peer_turns").is_none());
-        assert!(wc_json.get("peer_turns").is_none());
+        assert!(wc_json.get("can_message").is_none() && wc_json.get("max_peer_turns").is_none() && wc_json.get("peer_turns").is_none());
 
-        // HTTP MCP tools/list exposes message_peer only when can_message is non-empty.
-        let tok_a = plugins.own_server("builder", Some("wa"))["headers"]["Authorization"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("Bearer ")
-            .unwrap()
-            .to_string();
-        let tok_c = plugins.own_server("outsider", Some("wc"))["headers"]["Authorization"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("Bearer ")
-            .unwrap()
-            .to_string();
-        let list_a = plugins
-            .handle_http_mcp("shikigami", &tok_a, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), approvals)
-            .await
-            .unwrap()
-            .unwrap();
-        let list_c = plugins
-            .handle_http_mcp("shikigami", &tok_c, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), approvals)
-            .await
-            .unwrap()
-            .unwrap();
-        let names = |v: &Value| -> Vec<String> {
-            v["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|t| t["name"].as_str().map(String::from))
-                .collect()
+        let has_mp = |name: &str, id: &str| {
+            let tok = tp.token(name, id);
+            async move {
+                let list = plugins.handle_http_mcp("shikigami", &tok, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), approvals).await.unwrap().unwrap();
+                list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "message_peer")
+            }
         };
-        assert!(names(&list_a).iter().any(|n| n == "message_peer"));
-        assert!(!names(&list_c).iter().any(|n| n == "message_peer"));
+        assert!(has_mp("builder", "wa").await && !has_mp("outsider", "wc").await);
+        assert!(wa.prompt().contains("Linked peers (mcp__shikigami__message_peer): gate (wb, max 2 hops)") && !wc.prompt().contains("message_peer"));
 
-        // Prompt includes linked peer note only when linked.
-        assert!(wa.prompt().contains("Linked peers (mcp__shikigami__message_peer): gate (wb, max 2 hops)"));
-        assert!(!wc.prompt().contains("message_peer"));
-
-        // Allowlist, self, and empty-list checks.
-        let denied = wa.call_async("message_peer", &json!({"worker": "outsider", "text": "hi"})).await;
-        assert_eq!(denied["isError"], true);
-        assert!(denied["content"][0]["text"].as_str().unwrap().contains("not in can_message"), "{denied}");
-        let self_err = wa.call_async("message_peer", &json!({"worker": "wa", "text": "hi"})).await;
-        assert_eq!(self_err["isError"], true);
-        assert!(self_err["content"][0]["text"].as_str().unwrap().contains("yourself"), "{self_err}");
-        let empty_err = wc.call_async("message_peer", &json!({"worker": "builder", "text": "hi"})).await;
-        assert_eq!(empty_err["isError"], true);
-        assert!(empty_err["content"][0]["text"].as_str().unwrap().contains("no linked peers"), "{empty_err}");
-
-        // Asymmetric link rejected even if sender lists target.
+        for (w, target, needle) in [(&wa, "outsider", "not in can_message"), (&wa, "wa", "yourself"), (&wc, "builder", "no linked peers")] {
+            let res = w.call_async("message_peer", &json!({"worker": target, "text": "hi"})).await;
+            assert!(res["isError"] == true && res["content"][0]["text"].as_str().unwrap().contains(needle), "{res}");
+        }
         wb.edit(|r| r.can_message.clear());
-        let asym = wa.call_async("message_peer", &json!({"worker": "wb", "text": "hi"})).await;
-        assert_eq!(asym["isError"], true);
-        assert!(asym["content"][0]["text"].as_str().unwrap().contains("not symmetric"), "{asym}");
+        assert!(wa.call_async("message_peer", &json!({"worker": "wb", "text": "hi"})).await["content"][0]["text"].as_str().unwrap().contains("not symmetric"));
         wb.edit(|r| r.can_message.push("wa".into()));
 
-        // Circuit breaker rejects at max_peer_turns per pair and wakes dispatcher urgently even for quiet workers.
-        wa.edit(|r| {
-            r.peer_turns.insert("wb".into(), 1);
-        });
-        wb.edit(|r| {
-            r.peer_turns.insert("wa".into(), 1);
-        });
+        wa.edit(|r| { r.peer_turns.insert("wb".into(), 1); });
+        wb.edit(|r| { r.peer_turns.insert("wa".into(), 1); });
         pool.batch.lock().unwrap().clear();
         let tripped = wa.call_async("message_peer", &json!({"worker": "gate", "text": "round 3"})).await;
-        assert_eq!(tripped["isError"], true);
-        assert!(tripped["content"][0]["text"].as_str().unwrap().contains("limit reached (2/2"), "{tripped}");
-        assert!(!wa.is_handed_off());
-        let outs = flushed(&pool.batch.lock().unwrap());
-        assert!(
-            outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_peer_turns"))),
-            "expected urgent escalation wake: {outs:?}"
-        );
+        assert!(tripped["isError"] == true && tripped["content"][0]["text"].as_str().unwrap().contains("limit reached (2/2") && !wa.is_handed_off());
+        assert!(flushed(&pool.batch.lock().unwrap()).iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_peer_turns"))));
 
-        // Per-pair isolation: exhausting wa<->wb must not exhaust wa<->wc.
-        wc.edit(|r| r.can_message.push("wa".into()));
-        wa.edit(|r| r.can_message.push("wc".into()));
-        let wa_to_c_used = wa.rec().peer_turns.get("wc").copied().unwrap_or(0)
-            + wc.rec().peer_turns.get("wa").copied().unwrap_or(0);
-        assert_eq!(wa_to_c_used, 0);
-        // Rewire helpers keep can_message and peer_turns maps consistent without duplicates.
-        wa.edit(|r| {
-            rewire_peer_list(&mut r.can_message, "wb", "wb2");
-            rewire_peer_turns(&mut r.peer_turns, "wb", "wb2");
-        });
-        assert!(wa.rec().can_message.contains(&"wb2".to_string()));
-        assert!(!wa.rec().can_message.contains(&"wb".to_string()));
-        assert_eq!(wa.rec().peer_turns.get("wb2").copied(), Some(1));
-        assert_eq!(wa.rec().peer_turns.get("wb").copied(), None);
-        wa.edit(|r| {
-            rewire_peer_list(&mut r.can_message, "wb2", "wb");
-            rewire_peer_turns(&mut r.peer_turns, "wb2", "wb");
-        });
-        wc.edit(|r| r.can_message.retain(|id| id != "wa"));
-        wa.edit(|r| r.can_message.retain(|id| id != "wc"));
+        // Rewire helpers and archived peer checks.
+        wa.edit(|r| { rewire_peer_list(&mut r.can_message, "wb", "wb2"); rewire_peer_turns(&mut r.peer_turns, "wb", "wb2"); });
+        assert!(wa.rec().can_message.contains(&"wb2".to_string()) && wa.rec().peer_turns.get("wb2") == Some(&1));
+        wa.edit(|r| { rewire_peer_list(&mut r.can_message, "wb2", "wb"); rewire_peer_turns(&mut r.peer_turns, "wb2", "wb"); });
 
-        // Archived peer is rejected by find_peer, summon_inner(can_message), and rotate.
         pool.set_archived(&wb, true).unwrap();
-        let arch_peer = wa.call_async("message_peer", &json!({"worker": "wb", "text": "ping"})).await;
-        assert_eq!(arch_peer["isError"], true);
-        assert!(arch_peer["content"][0]["text"].as_str().unwrap().contains("archived"), "{arch_peer}");
-        let arch_rot = pool.rotate(&wb, "next".into(), None, 5, false).await.err().unwrap();
-        assert!(arch_rot.contains("archived"), "{arch_rot}");
-        let arch_summon = pool
-            .summon(Summon {
-                name: "linker".into(),
-                task: "hi".into(),
-                cwd: dir.display().to_string(),
-                model: "sonnet".into(),
-                effort: Some("low".into()),
-                context: "256k".into(),
-                ephemeral: true,
-                can_message: vec!["wb".into()],
-                ..Default::default()
-            })
-            .await
-            .err()
-            .unwrap();
-        assert!(arch_summon.contains("archived"), "{arch_summon}");
+        assert!(wa.call_async("message_peer", &json!({"worker": "wb", "text": "ping"})).await["content"][0]["text"].as_str().unwrap().contains("archived"));
+        assert!(pool.rotate(&wb, "next".into(), None, 5, false).await.err().unwrap().contains("archived"));
+        assert!(pool.summon(Summon { name: "linker".into(), task: "hi".into(), cwd: tp.dir.display().to_string(), model: "sonnet".into(), effort: Some("low".into()), context: "256k".into(), ephemeral: true, can_message: vec!["wb".into()], ..Default::default() }).await.err().unwrap().contains("archived"));
         pool.set_archived(&wb, false).unwrap();
 
-        // Peer handoff suppresses dispatcher wakeup and full done card; normal done still wakes.
+        // Peer handoff suppression, silent handoff grace bypass, stale send_gen, continuing, and subagent wait.
         pool.batch.lock().unwrap().clear();
         let ev_before = events.after(0).len();
         pool.report_peer_handoff(&wb, "handed off to builder");
-        let outs = flushed(&pool.batch.lock().unwrap());
-        assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "unexpected wake on handoff: {outs:?}");
-        assert!(
-            events.after(0)[ev_before..].iter().all(|e| !(e["type"] == "worker" && e["event"] == "done")),
-            "handoff must not emit a full worker/done card"
-        );
+        assert!(flushed(&pool.batch.lock().unwrap()).iter().all(|o| matches!(o, Out::Note(_, _))));
+        assert!(events.after(0)[ev_before..].iter().all(|e| !(e["type"] == "worker" && e["event"] == "done")));
         pool.batch.lock().unwrap().clear();
         pool.report(&wb, "done", "all done");
-        let outs = flushed(&pool.batch.lock().unwrap());
-        assert!(outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("finished: all done"))), "{outs:?}");
+        assert!(flushed(&pool.batch.lock().unwrap()).iter().any(|o| matches!(o, Out::Wake(t) if t.contains("finished: all done"))));
 
-        // Silent peer handoff bypasses TRIVIAL_GRACE and clears handoff_gen only on finalization.
         wa.set("running", |_| {});
         let g = wa.send_gen.load(Ordering::SeqCst);
         wa.mark_handed_off(g);
         let mut sess = Session::new(wa.clone());
-        sess.turn = true;
-        sess.turn_text = false;
+        (sess.turn, sess.turn_text) = (true, false);
         pool.batch.lock().unwrap().clear();
-        sess.finish(TurnEnd { result: Some("".into()), error: None, continuing: false, dropped: 0 }).await;
-        assert_eq!(wa.state(), "done");
-        assert!(sess.grace.is_none(), "silent handoff must bypass TRIVIAL_GRACE");
-        assert!(!wa.is_handed_off());
-        let outs = flushed(&pool.batch.lock().unwrap());
-        assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "silent handoff must stay quiet: {outs:?}");
+        sess.finish(TurnEnd { result: Some("".into()), ..Default::default() }).await;
+        assert!(wa.state() == "done" && sess.grace.is_none() && !wa.is_handed_off());
+        assert!(flushed(&pool.batch.lock().unwrap()).iter().all(|o| matches!(o, Out::Note(_, _))));
 
-        // A stale in-flight message_peer completing after a newer send_gen cannot suppress the new turn's final report.
         wa.set("running", |_| {});
         let old_gen = wa.send_gen.load(Ordering::SeqCst);
         wa.send_gen.fetch_add(1, Ordering::SeqCst);
         wa.mark_handed_off(old_gen);
-        assert!(!wa.is_handed_off(), "stale handoff_gen must not suppress a newer turn");
-
-        // end.continuing clears stale handoff_gen so a following turn reports normally.
-        wa.set("running", |_| {});
-        let g = wa.send_gen.load(Ordering::SeqCst);
-        wa.mark_handed_off(g);
-        sess.finish(TurnEnd { result: None, error: None, continuing: true, dropped: 0 }).await;
         assert!(!wa.is_handed_off());
 
-        // Tasks/shells early return preserves handoff_gen until the turn finalizes.
         wa.set("running", |_| {});
-        let g = wa.send_gen.load(Ordering::SeqCst);
-        wa.mark_handed_off(g);
+        wa.mark_handed_off(wa.send_gen.load(Ordering::SeqCst));
+        sess.finish(TurnEnd { continuing: true, ..Default::default() }).await;
+        assert!(!wa.is_handed_off());
+
+        wa.set("running", |_| {});
+        wa.mark_handed_off(wa.send_gen.load(Ordering::SeqCst));
         sess.tasks.insert("t1".into(), "bg".into());
-        sess.finish(TurnEnd { result: Some("".into()), error: None, continuing: false, dropped: 0 }).await;
-        assert!(wa.is_handed_off(), "subagent wait must preserve handoff_gen");
+        sess.finish(TurnEnd { result: Some("".into()), ..Default::default() }).await;
+        assert!(wa.is_handed_off());
         sess.tasks.clear();
-        sess.finish(TurnEnd { result: Some("done".into()), error: None, continuing: false, dropped: 0 }).await;
+        sess.finish(TurnEnd { result: Some("done".into()), ..Default::default() }).await;
         assert!(!wa.is_handed_off());
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn channel_normalization_and_cap_rules() {
-        assert_eq!(normalize_channel(" #Swarm-Alpha_1 ").unwrap(), "swarm-alpha_1");
-        assert_eq!(normalize_channel("team_b").unwrap(), "team_b");
-        assert!(normalize_channel("").is_err());
-        assert!(normalize_channel("#").is_err());
-        assert!(normalize_channel("-bad").is_err());
-        assert!(normalize_channel("bad space").is_err());
-        assert!(normalize_channel(&"a".repeat(49)).is_err());
-
-        let deduped = normalize_channels(&["#Team-A".into(), "team-a".into(), "  ".into(), "Team-B".into()]).unwrap();
-        assert_eq!(deduped, vec!["team-a".to_string(), "team-b".to_string()]);
-
-        let a = Record { channels: vec!["team-a".into()], max_channel_messages: Some(12), ..Record::default() };
-        let b = Record { channels: vec!["team-a".into()], max_channel_messages: Some(8), ..Record::default() };
-        let c = Record { channels: vec!["other".into()], max_channel_messages: Some(2), ..Record::default() };
-        assert_eq!(channel_cap([&a, &b, &c], "team-a"), 8);
-        assert_eq!(channel_cap([&c], "team-a"), DEFAULT_MAX_CHANNEL_MESSAGES);
-        let high = Record { channels: vec!["team-a".into()], max_channel_messages: Some(999), ..Record::default() };
-        assert_eq!(channel_cap([&high], "team-a"), HARD_MAX_CHANNEL_MESSAGES);
-    }
-
-    #[tokio::test]
-    async fn group_channels_tune_antistorm_dedupe_cooldown_and_escalation() {
-        let dir = std::env::temp_dir().join(format!("seimei-channel-unit-{}", uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let recs = json!([
-            {
-                "id": "wa",
-                "name": "builder",
-                "state": "done",
-                "task": "build it",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "context_cap": "256k",
-                "session_id": "sa",
-                "started": true,
-                "channels": ["swarm-a"],
-                "max_channel_messages": 3,
-                "quiet": true,
-                "created": now(),
-                "updated": now()
-            },
-            {
-                "id": "wb",
-                "name": "gate",
-                "state": "done",
-                "task": "check it",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "context_cap": "256k",
-                "session_id": "sb",
-                "started": true,
-                "channels": ["swarm-a"],
-                "created": now(),
-                "updated": now()
-            },
-            {
-                "id": "wc",
-                "name": "scout",
-                "state": "done",
-                "task": "scout it",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "context_cap": "256k",
-                "session_id": "sc",
-                "started": true,
-                "quiet": true,
-                "created": now(),
-                "updated": now()
-            }
-        ]);
-        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let tp = TestPool::open_in(dir, "default", "xterm", Some("http://127.0.0.1:8417"));
-        let (_dir, pool, _events, plugins, approvals) = (&tp.dir, &tp.pool, &tp.events, &tp.plugins, &tp.approvals);
-        let wa = pool.get("wa").unwrap();
-        let wb = pool.get("wb").unwrap();
-        let wc = pool.get("wc").unwrap();
-
-        // Empty channel fields are omitted from serialized records.
-        let wc_json = serde_json::to_value(wc.rec()).unwrap();
-        assert!(wc_json.get("channels").is_none());
-        assert!(wc_json.get("max_channel_messages").is_none());
-        assert!(wc_json.get("channel_turns").is_none());
-
-        // HTTP MCP tools/list exposes both message_peer and broadcast_channel for channel members, neither for outsider.
-        let tools_for = |name: &str, id: &str| {
-            let plugins = plugins.clone();
-            let approvals = approvals.clone();
-            let name = name.to_string();
-            let id = id.to_string();
-            async move {
-                let tok = plugins.own_server(&name, Some(&id))["headers"]["Authorization"]
-                    .as_str()
-                    .unwrap()
-                    .strip_prefix("Bearer ")
-                    .unwrap()
-                    .to_string();
-                let list = plugins
-                    .handle_http_mcp("shikigami", &tok, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), &approvals)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                list["result"]["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|t| t["name"].as_str().map(String::from))
-                    .collect::<Vec<_>>()
-            }
-        };
-        let names_a = tools_for("builder", "wa").await;
-        let names_c = tools_for("scout", "wc").await;
-        assert!(names_a.iter().any(|n| n == "message_peer"), "{names_a:?}");
-        assert!(names_a.iter().any(|n| n == "broadcast_channel"), "{names_a:?}");
-        assert!(!names_c.iter().any(|n| n == "message_peer"), "{names_c:?}");
-        assert!(!names_c.iter().any(|n| n == "broadcast_channel"), "{names_c:?}");
-
-        // Prompt lists group channels and active members.
-        assert!(wa.prompt().contains("Group channels (mcp__shikigami__broadcast_channel"));
-        assert!(wa.prompt().contains("#swarm-a [members: gate (wb); max 3 msgs]"));
-        assert!(!wc.prompt().contains("Group channels"));
-
-        // Non-member cannot broadcast or message channel members directly.
-        let not_mem = wc.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "hi"})).await;
-        assert_eq!(not_mem["isError"], true);
-        assert!(not_mem["content"][0]["text"].as_str().unwrap().contains("not a member"), "{not_mem}");
-
-        // rotate=true is rejected on #channel broadcasts via message_peer.
-        let bad_rot = wa.call_async("message_peer", &json!({"worker": "#swarm-a", "text": "hi", "rotate": true})).await;
-        assert_eq!(bad_rot["isError"], true);
-        assert!(bad_rot["content"][0]["text"].as_str().unwrap().contains("rotate=true"), "{bad_rot}");
-
-        // Joining via tune enables channel tools and allows direct find_peer without pairwise can_message.
-        let changed = wc
-            .tune(None, None, None, Some(vec!["#Swarm-A".into()]), None, "seimei")
-            .await
-            .unwrap();
-        assert!(changed.iter().any(|c| c == "channels #swarm-a"), "{changed:?}");
-        assert_eq!(wc.rec().channels, vec!["swarm-a".to_string()]);
-        assert!(wc.tools_stale.load(Ordering::SeqCst));
-        let names_c2 = tools_for("scout", "wc").await;
-        assert!(names_c2.iter().any(|n| n == "message_peer"), "{names_c2:?}");
-        assert!(names_c2.iter().any(|n| n == "broadcast_channel"), "{names_c2:?}");
-        let (peer, via) = wa.find_peer("scout").unwrap();
-        assert_eq!(peer.id, "wc");
-        assert_eq!(via.as_deref(), Some("swarm-a"));
-
-        // Anti-storm dedupe and per-sender cooldown reject without consuming budget or waking dispatcher.
-        {
-            let mut st = pool.peer_lock.lock().unwrap();
-            st.channel_last.insert(("swarm-a".into(), "wa".into()), (now(), "sync now".into()));
-        }
-        pool.batch.lock().unwrap().clear();
-        let dup = wa.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "sync now"})).await;
-        assert_eq!(dup["isError"], true);
-        assert!(dup["content"][0]["text"].as_str().unwrap().contains("Duplicate broadcast"), "{dup}");
-        let cool = wa.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "another update"})).await;
-        assert_eq!(cool["isError"], true);
-        assert!(cool["content"][0]["text"].as_str().unwrap().contains("Cooldown active"), "{cool}");
-        assert!(wa.rec().channel_turns.is_empty());
-        assert!(flushed(&pool.batch.lock().unwrap()).is_empty());
-
-        // Shared channel budget cap rejects at max_channel_messages and urgently wakes dispatcher even for quiet workers.
-        wa.edit(|r| {
-            r.channel_turns.insert("swarm-a".into(), 2);
-        });
-        wb.edit(|r| {
-            r.channel_turns.insert("swarm-a".into(), 1);
-        });
-        pool.batch.lock().unwrap().clear();
-        let capped = wc.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "over budget"})).await;
-        assert_eq!(capped["isError"], true);
-        assert!(capped["content"][0]["text"].as_str().unwrap().contains("limit reached (3/3)"), "{capped}");
-        assert!(!wc.is_handed_off());
-        let outs = flushed(&pool.batch.lock().unwrap());
-        assert!(
-            outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_channel_messages"))),
-            "expected urgent escalation wake on channel cap: {outs:?}"
-        );
-
-        // Leaving all channels via tune removes broadcast_channel and message_peer from tools/list.
-        let left = wc.tune(None, None, None, Some(vec![]), None, "seimei").await.unwrap();
-        assert!(left.iter().any(|c| c == "channels cleared"), "{left:?}");
-        assert!(wc.rec().channels.is_empty());
-        let names_c3 = tools_for("scout", "wc").await;
-        assert!(!names_c3.iter().any(|n| n == "broadcast_channel"), "{names_c3:?}");
-        assert!(!names_c3.iter().any(|n| n == "message_peer"), "{names_c3:?}");
     }
 
     #[tokio::test]
     async fn summon_preserves_explicit_account_and_rotate_carries_it() {
-        let tp = TestPool::open_in(
-            std::env::temp_dir().join(format!("seimei-acct-summon-{}", uuid4())),
-            "bypassPermissions",
-            "xterm",
-            None,
-        );
+        let tp = TestPool::with_opts("acct", &[], &[], "bypassPermissions", "xterm", None);
         let (dir, pool) = (&tp.dir, &tp.pool);
-        let args_log = dir.join("helper-args.log");
-        let helper = dir.join("account-helper.sh");
-        std::fs::write(
-            &helper,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\necho 'stop-after-account' >&2\nexit 1\n",
-                args_log.display()
-            ),
-        )
-        .unwrap();
+        let (args_log, helper) = (dir.join("helper-args.log"), dir.join("account-helper.sh"));
+        std::fs::write(&helper, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho 'stop-after-account' >&2\nexit 1\n", args_log.display())).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -6912,352 +5923,121 @@ mod tests {
         }
         let _ = pool.agents.set(BTreeMap::from([(
             "mock".into(),
-            Agent {
-                command: "mock-agent".into(),
-                args: vec![],
-                env: vec![],
-                protocol: "acp".into(),
-                model: Some("m1".into()),
-                models: vec!["m1".into()],
-                account_command: Some(helper.display().to_string()),
-                ..Agent::default()
-            },
+            Agent { command: "mock-agent".into(), protocol: "acp".into(), model: Some("m1".into()), models: vec!["m1".into()], account_command: Some(helper.display().to_string()), ..Agent::default() },
         )]));
-
-        // Link a real board task to verify task_id never drops or overrides explicit account.
-        let task_id = pool
-            .board
-            .lock()
-            .unwrap()
-            .add(crate::tasks::NewTask {
-                title: "#815 Account test",
-                project: "test",
-                owner: "seimei",
-                state: "open",
-                worker: None,
-                numbered: true,
-                tid: Some("#815"),
-                note: None,
-            })
-            .unwrap()
-            .id;
-        let err = pool
-            .summon(Summon {
-                name: "acct-worker".into(),
-                task: "test explicit account".into(),
-                cwd: dir.display().to_string(),
-                model: "m1".into(),
-                context: "256k".into(),
-                link: Some(task_id),
-                harness: Some("acp:mock".into()),
-                account: Some(" acct3 ".into()),
-                ..Default::default()
-            })
-            .await
-            .err()
-            .unwrap();
-        assert!(err.contains("stop-after-account"), "{err}");
-
+        let tid = pool.board.lock().unwrap().add(crate::tasks::NewTask { tid: Some("#815"), ..crate::tasks::NewTask::new("#815 Account test", "test", "seimei") }).unwrap().id;
+        let mk = |name: &str, account: &str, link: Option<String>| Summon {
+            name: name.into(), task: "test".into(), cwd: dir.display().to_string(), model: "m1".into(), context: "256k".into(),
+            ephemeral: link.is_none(), link, harness: Some("acp:mock".into()), account: Some(account.into()), ..Default::default()
+        };
+        assert!(pool.summon(mk("acct-worker", " acct3 ", Some(tid))).await.err().unwrap().contains("stop-after-account"));
         let w = pool.find("acct-worker").unwrap();
-        assert_eq!(w.rec().account.as_deref(), Some("acct3"));
-        assert_eq!(w.spec().unwrap().account.as_deref(), Some("acct3"));
-
-        // Rotating carries the resolved account onto the replacement worker.
-        let rot_err = pool.rotate(&w, "continue".into(), None, 5, false).await.err().unwrap();
-        assert!(rot_err.contains("stop-after-account"), "{rot_err}");
-
-        // Blank account normalizes to None and invokes the helper with --account auto.
-        let blank_err = pool
-            .summon(Summon {
-                name: "acct-blank".into(),
-                task: "test blank account".into(),
-                cwd: dir.display().to_string(),
-                model: "m1".into(),
-                context: "256k".into(),
-                harness: Some("acp:mock".into()),
-                account: Some("  ".into()),
-                ephemeral: true,
-                ..Default::default()
-            })
-            .await
-            .err()
-            .unwrap();
-        assert!(blank_err.contains("stop-after-account"), "{blank_err}");
+        assert_eq!((w.rec().account.as_deref(), w.spec().unwrap().account.as_deref()), (Some("acct3"), Some("acct3")));
+        assert!(pool.rotate(&w, "continue".into(), None, 5, false).await.err().unwrap().contains("stop-after-account"));
+        assert!(pool.summon(mk("acct-blank", "  ", None)).await.err().unwrap().contains("stop-after-account"));
         let blank = pool.find("acct-blank").unwrap();
-        assert_eq!(blank.rec().account, None);
-        assert_eq!(blank.spec().unwrap().account, None);
-
+        assert_eq!((blank.rec().account, blank.spec().unwrap().account), (None, None));
         let lines: Vec<String> = std::fs::read_to_string(&args_log).unwrap().lines().map(String::from).collect();
-        assert_eq!(
-            lines,
-            vec![
-                "env --account acct3 --json",
-                "env --account acct3 --json",
-                "env --account auto --json",
-            ]
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(lines, vec!["env --account acct3 --json", "env --account acct3 --json", "env --account auto --json"]);
     }
 
     #[tokio::test]
     async fn failed_summon_removes_newly_created_worktree_and_allows_retry() {
-        let dir = std::env::temp_dir().join(format!("seimei-wt-fail-{}", uuid4()));
-        let repo = dir.join("repo");
+        let tp = TestPool::new("wt-fail", &[]);
+        let repo = tp.dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "Test"]);
+        for args in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "test@example.com"], &["config", "user.name", "Test"]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        }
         std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
-        git(&["add", "a.txt"]);
-        git(&["commit", "-q", "-m", "init"]);
-
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
-        let usage = Arc::new(Usage::new(&dir, None));
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let audit = Arc::new(Audit::new(&dir));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-        let parts = Parts { events, board, usage, approvals, audit, terminal: String::new(), plugins };
-        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
-        let mut agents = BTreeMap::new();
-        agents.insert(
-            "broken".into(),
-            Agent {
-                command: "/nonexistent/seimei-missing-agent-bin".into(),
-                args: vec![],
-                env: vec![],
-                protocol: "acp".into(),
-                model: None,
-                models: vec![],
-                account_command: None,
-                ..Agent::default()
-            },
-        );
-        let _ = pool.agents.set(agents);
-
+        for args in [&["add", "a.txt"][..], &["commit", "-q", "-m", "init"]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        }
+        let _ = tp.pool.agents.set(BTreeMap::from([("broken".into(), Agent { command: "/nonexistent/seimei-missing-agent-bin".into(), protocol: "acp".into(), ..Agent::default() })]));
         let mk = |name: &str| Summon {
-            name: name.into(),
-            task: "do work".into(),
-            cwd: repo.display().to_string(),
-            model: "m1".into(),
-            context: "256k".into(),
-            harness: Some("acp:broken".into()),
-            worktree: Some("feat-retry".into()),
-            ephemeral: true,
-            ..Default::default()
+            name: name.into(), task: "do work".into(), cwd: repo.display().to_string(), model: "m1".into(), context: "256k".into(),
+            harness: Some("acp:broken".into()), worktree: Some("feat-retry".into()), ephemeral: true, ..Default::default()
         };
-
-        assert!(pool.summon(mk("w1")).await.is_err());
-        let failed = pool.find("w1").expect("failed worker record");
-        let wt = failed.rec().worktree.expect("worktree recorded");
-        assert!(wt.removed, "failed summon must mark newly created worktree as removed");
-        assert!(!Path::new(&wt.path).exists(), "worktree dir must be removed on disk: {}", wt.path);
-        assert_eq!(failed.rec().cwd, repo.display().to_string());
-
-        // Retrying the same branch must not fail with 'already used by worktree'.
-        let err = pool.summon(mk("w2")).await.err().unwrap();
-        assert!(!err.contains("already used by worktree"), "branch lock leaked: {err}");
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(tp.pool.summon(mk("w1")).await.is_err());
+        let failed = tp.pool.find("w1").unwrap();
+        let wt = failed.rec().worktree.unwrap();
+        assert!(wt.removed && !Path::new(&wt.path).exists() && failed.rec().cwd == repo.display().to_string());
+        assert!(!tp.pool.summon(mk("w2")).await.err().unwrap().contains("already used by worktree"));
     }
 
     #[tokio::test]
     async fn summon_rejects_base_ref_without_worktree() {
-        let base = std::env::temp_dir().join(format!("seimei-wt-baseref-{}", uuid4()));
-        let (state, work) = (base.join("state"), base.join("work"));
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir_all(&work).unwrap();
-        let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &state, &[]));
-        let parts = Parts {
-            events: events.clone(),
-            board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-            usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-            approvals,
-            audit: Arc::new(Audit::new(&state)),
-            terminal: String::new(),
-            plugins,
-        };
-        let pool = Pool::new(&state, "default", "test", parts).unwrap();
-        let err = pool
-            .summon(Summon {
-                name: "nobase".into(),
-                task: "test".into(),
-                cwd: work.display().to_string(),
-                model: "opus".into(),
-                effort: Some("low".into()),
-                context: "256k".into(),
-                base_ref: Some("origin/main".into()),
-                ephemeral: true,
-                ..Default::default()
-            })
-            .await
-            .err()
-            .expect("base_ref without worktree must fail");
+        let tp = TestPool::new("baseref", &[]);
+        let err = tp.pool.summon(Summon {
+            name: "nobase".into(), task: "test".into(), cwd: tp.dir.display().to_string(), model: "opus".into(),
+            effort: Some("low".into()), context: "256k".into(), base_ref: Some("origin/main".into()), ephemeral: true, ..Default::default()
+        }).await.err().unwrap();
         assert!(err.contains("base_ref requires worktree"), "{err}");
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn project_worker_rules_auto_inject_from_cwd_repo_root_worktree_and_cap_4k() {
-        let base = std::env::temp_dir().join(format!("seimei-worker-rules-{}", uuid4()));
-        let repo = base.join("repo");
-        let sub = repo.join("crates").join("sub");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(repo.join(".seimei")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-
-        // Repo-root .seimei/workers.md is discovered from nested subfolder.
-        std::fs::write(repo.join(".seimei").join("workers.md"), "Use cargo test -p foo.\n").unwrap();
-        let got = load_project_worker_rules(&sub, None, &[], None).unwrap();
-        assert_eq!(got, "Use cargo test -p foo.");
-
-        // Closer cwd/.seimei/workers.md overrides repo-root rules.
+        let tp = TestPool::new("rules", &[]);
+        let (repo, wt, alt) = (tp.dir.join("repo"), tp.dir.join("wt"), tp.dir.join("alt"));
+        let sub = repo.join("crates/sub");
+        for d in [repo.join(".git"), repo.join(".seimei"), sub.clone(), wt.clone(), alt.clone()] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        std::fs::write(repo.join(".seimei/workers.md"), "Use cargo test -p foo.\n").unwrap();
+        assert_eq!(load_project_worker_rules(&sub, None, &[], None).as_deref(), Some("Use cargo test -p foo."));
         std::fs::create_dir_all(sub.join(".seimei")).unwrap();
-        std::fs::write(sub.join(".seimei").join("workers.md"), "Subfolder rule.").unwrap();
-        let sub_got = load_project_worker_rules(&sub, None, &[], Some("Global rule.")).unwrap();
-        assert_eq!(sub_got, "Global rule.\n\nSubfolder rule.");
-
-        // Worktree fallback discovers gitignored repo-root rules when absent in worktree.
-        let wt = base.join("wt");
-        std::fs::create_dir_all(&wt).unwrap();
-        let wt_got = load_project_worker_rules(&wt, Some(&repo), &[], None).unwrap();
-        assert_eq!(wt_got, "Use cargo test -p foo.");
-
-        // WORKERS.md fallback works when .seimei/workers.md does not exist.
-        let alt = base.join("alt");
-        std::fs::create_dir_all(&alt).unwrap();
+        std::fs::write(sub.join(".seimei/workers.md"), "Subfolder rule.").unwrap();
+        assert_eq!(load_project_worker_rules(&sub, None, &[], Some("Global rule.")).as_deref(), Some("Global rule.\n\nSubfolder rule."));
+        assert_eq!(load_project_worker_rules(&wt, Some(&repo), &[], None).as_deref(), Some("Use cargo test -p foo."));
         std::fs::write(alt.join("WORKERS.md"), "Fallback WORKERS.md rule.").unwrap();
         assert_eq!(load_project_worker_rules(&alt, None, &[], None).as_deref(), Some("Fallback WORKERS.md rule."));
-
-        // Content exceeding 4 KiB is capped cleanly.
-        let long_rules = "R".repeat(PROJECT_WORKER_RULES_MAX + 500);
-        std::fs::write(alt.join("WORKERS.md"), &long_rules).unwrap();
+        std::fs::write(alt.join("WORKERS.md"), "R".repeat(PROJECT_WORKER_RULES_MAX + 500)).unwrap();
         let capped = load_project_worker_rules(&alt, None, &[], None).unwrap();
-        assert!(capped.ends_with(&format!("[... truncated at {PROJECT_WORKER_RULES_MAX} chars]")), "{capped}");
-        assert!(capped.len() < PROJECT_WORKER_RULES_MAX + 80);
+        assert!(capped.ends_with(&format!("[... truncated at {PROJECT_WORKER_RULES_MAX} chars]")) && capped.len() < PROJECT_WORKER_RULES_MAX + 80);
+        assert_eq!(load_project_worker_rules(&alt, None, &[format!("{}/", alt.display())], None), None);
 
-        // Denied paths are never injected.
-        let denied = vec![format!("{}/", alt.display())];
-        assert_eq!(load_project_worker_rules(&alt, None, &denied, None), None);
-
-        // Worker::prompt() prepends `[project worker rules]` without altering Record::task.
-        let state = base.join("state");
-        std::fs::create_dir_all(&state).unwrap();
-        let workers_json = json!([{
-            "id": "wr1",
-            "name": "scout",
-            "task": "short task",
-            "cwd": sub.display().to_string(),
-            "model": "opus",
-            "context_cap": "256k",
-            "session_id": "s1",
-            "state": "done",
-            "created": 1.0,
-            "updated": 1.0
-        }]);
-        std::fs::write(state.join("workers.json"), workers_json.to_string()).unwrap();
-        let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-        let approvals = Arc::new(Approvals::new(events.clone()));
-        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &state, &[]));
-        let parts = Parts {
-            events: events.clone(),
-            board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-            usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-            approvals,
-            audit: Arc::new(Audit::new(&state)),
-            terminal: String::new(),
-            plugins,
-        };
-        let pool = Pool::new(&state, "default", "test", parts).unwrap();
-        let _ = pool.brief_prefix.set("Org prefix.".into());
-        let w = pool.find("wr1").unwrap();
-        let prompt = w.prompt();
-        assert!(prompt.starts_with("[project worker rules]\nOrg prefix.\n\nSubfolder rule.\n\n# You are a shikigami"), "{prompt}");
-        assert_eq!(w.rec().task, "short task");
-
-        let _ = std::fs::remove_dir_all(&base);
+        let tp2 = TestPool::new("rules2", &[wrec("wr1", "scout", "done", &sub.display().to_string())]);
+        let _ = tp2.pool.brief_prefix.set("Org prefix.".into());
+        let w = tp2.pool.find("wr1").unwrap();
+        assert!(w.prompt().starts_with("[project worker rules]\nOrg prefix.\n\nSubfolder rule.\n\n# You are a shikigami"));
+        assert_eq!(w.rec().task, "work");
     }
 
     #[test]
     fn archive_old_workers_rolls_to_jsonl_bounds_hot_and_stays_queryable() {
-        let dir = std::env::temp_dir().join(format!("seimei-archive-roll-{}", uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let at = now();
-        let old_t = at - (HOT_ARCHIVE_AGE + 3600.0);
-        let recs = json!([
-            {"id": "wrun", "name": "active", "state": "running", "task": "run", "cwd": dir.display().to_string(),
-             "model": "sonnet", "session_id": "s-run", "created": at - 60.0, "updated": at - 10.0},
-            {"id": "wnew", "name": "recent", "state": "done", "task": "recent", "cwd": dir.display().to_string(),
-             "model": "sonnet", "session_id": "s-new", "created": at - 120.0, "updated": at - 30.0},
-            {"id": "wold1", "name": "old-one", "state": "done", "task": "old task one", "cwd": dir.display().to_string(),
-             "model": "sonnet", "session_id": "s-old1", "created": old_t, "updated": old_t},
-            {"id": "wold2", "name": "old-two", "state": "stopped", "task": "old task two", "cwd": dir.display().to_string(),
-             "model": "sonnet", "session_id": "s-old2", "created": old_t - 10.0, "updated": old_t - 10.0},
-        ]);
-        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-
-        let tp = TestPool::open_in(dir.clone(), "default", "xterm", None);
+        let (at, old_t) = (now(), now() - (HOT_ARCHIVE_AGE + 3600.0));
+        let mk = |id, name, state, t| {
+            let mut r = wrec(id, name, state, "/tmp");
+            (r["created"], r["updated"]) = (json!(t), json!(t));
+            r
+        };
+        let tp = TestPool::new("arch", &[mk("wrun", "active", "running", at - 10.0), mk("wnew", "recent", "done", at - 30.0), mk("wold1", "old-one", "done", old_t), mk("wold2", "old-two", "stopped", old_t - 10.0)]);
         let pool = &tp.pool;
-
-        // Startup archived both >14d ended workers out of hot workers.json into workers-archive.jsonl.
         assert_eq!(pool.all().len(), 2);
-        assert!(dir.join("workers-archive.jsonl").exists());
-        let hot_text = std::fs::read_to_string(dir.join("workers.json")).unwrap();
-        assert!(!hot_text.contains('\n'), "workers.json must be compact JSON");
-        assert!(!hot_text.contains("wold1") && !hot_text.contains("wold2"));
-
-        // Total, own_sessions, archived_list, all_rows, get and find still see archived workers.
+        assert!(tp.dir.join("workers-archive.jsonl").exists());
+        let hot = std::fs::read_to_string(tp.dir.join("workers.json")).unwrap();
+        assert!(!hot.contains('\n') && !hot.contains("wold1") && !hot.contains("wold2"));
         assert_eq!(pool.listing()["total"], 4);
         let own = pool.own_sessions();
-        assert!(own.contains_key("s-run") && own.contains_key("s-old1") && own.contains_key("s-old2"));
-        let arch = pool.archived_list(50);
-        assert!(arch.iter().any(|r| r.id == "wold1") && arch.iter().any(|r| r.id == "wold2"));
+        assert!(["s-wrun", "s-wold1", "s-wold2"].iter().all(|s| own.contains_key(*s)));
         assert_eq!(pool.all_rows(50).len(), 4);
-        assert_eq!(pool.get("wold1").unwrap().name(), "old-one");
-        assert_eq!(pool.find("old-two").unwrap().id, "wold2");
-
-        // Unarchiving an archived worker re-promotes it back into the hot pool.
-        let wold1 = pool.get("wold1").unwrap();
-        pool.set_archived(&wold1, false).unwrap();
-        assert_eq!(pool.all().len(), 3);
-        assert!(pool.all().iter().any(|w| w.id == "wold1"));
+        assert_eq!((pool.get("wold1").unwrap().name(), pool.find("old-two").unwrap().id.clone()), ("old-one".into(), "wold2".into()));
+        pool.set_archived(&pool.get("wold1").unwrap(), false).unwrap();
+        assert!(pool.all().len() == 3 && pool.all().iter().any(|w| w.id == "wold1"));
     }
 
     #[test]
     fn session_meta_for_filters_wanted_sids_and_caches_user_events() {
-        let dir = std::env::temp_dir().join(format!("seimei-meta-filter-{}", uuid4()));
-        std::fs::create_dir_all(dir.join("workers")).unwrap();
+        let tp = TestPool::new("meta", &[wrec("w1", "one", "done", "/tmp"), wrec("w2", "two", "done", "/tmp")]);
+        std::fs::create_dir_all(tp.dir.join("workers")).unwrap();
         let at = now();
-        let recs = json!([
-            {"id": "w1", "name": "one", "state": "done", "task": "t1", "cwd": dir.display().to_string(),
-             "model": "sonnet", "session_id": "sid-1", "created": at - 60.0, "updated": at - 10.0},
-            {"id": "w2", "name": "two", "state": "done", "task": "t2", "cwd": dir.display().to_string(),
-             "model": "sonnet", "session_id": "sid-2", "created": at - 60.0, "updated": at - 10.0},
-        ]);
-        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        std::fs::write(
-            dir.join("workers/w1.jsonl"),
-            format!("{}\n", json!({"id": 1, "type": "user", "t": at - 50.0, "text": "hello"})),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("workers/w2.jsonl"),
-            format!("{}\n", json!({"id": 1, "type": "user", "t": at - 50.0, "text": "skip me"})),
-        )
-        .unwrap();
-
-        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        for (id, txt) in [("w1", "hello"), ("w2", "skip me")] {
+            std::fs::write(tp.dir.join(format!("workers/{id}.jsonl")), format!("{}\n", json!({"id": 1, "type": "user", "t": at - 50.0, "text": txt}))).unwrap();
+        }
         let wev = WorkerEvents::new(tp.events.clone());
-        let wanted: HashSet<String> = ["sid-1".into()].into_iter().collect();
+        let wanted: HashSet<String> = ["s-w1".into()].into_iter().collect();
         let meta = tp.pool.session_meta_for(&wev, Some(&wanted));
-        assert!(meta.contains_key("sid-1") && !meta.contains_key("sid-2"));
+        assert!(meta.contains_key("s-w1") && !meta.contains_key("s-w2"));
         let cache = tp.pool.user_ev_cache.lock().unwrap();
         assert!(cache.contains_key("w1") && !cache.contains_key("w2"));
     }

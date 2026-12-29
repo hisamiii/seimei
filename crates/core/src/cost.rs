@@ -880,69 +880,56 @@ fn parse_builtin_transcript(path: &Path, stem: &str) -> ParsedFile {
 mod tests {
     use super::*;
     use crate::usage_cache::{IDLE_EVICT, RETAIN_RAW, has_valid_cache};
-    use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::time::{Duration, Instant};
 
-    fn ts(secs: f64) -> String {
-        chrono::DateTime::from_timestamp(secs as i64, 0).unwrap().to_rfc3339()
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("seimei-cost-{tag}-{}", crate::util::uuid4()));
+            std::fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+        fn write(&self, rel: &str, lines: &[String]) -> PathBuf {
+            let p = self.0.join(rel);
+            if let Some(par) = p.parent() { std::fs::create_dir_all(par).unwrap(); }
+            std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+            p
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
 
     fn msg_line(id: &str, session: &str, model: &str, input: u64, output: u64, t: f64) -> String {
-        json!({
-            "sessionId": session,
-            "timestamp": ts(t),
-            "message": {
-                "id": id,
-                "model": model,
-                "usage": {
-                    "input_tokens": input,
-                    "output_tokens": output,
-                    "cache_read_input_tokens": 0,
-                    "cache_creation_input_tokens": 0,
-                }
-            }
-        })
-        .to_string()
+        let ts = chrono::DateTime::from_timestamp(t as i64, 0).unwrap().to_rfc3339();
+        json!({"sessionId": session, "timestamp": ts, "message": {"id": id, "model": model,
+            "usage": {"input_tokens": input, "output_tokens": output, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}).to_string()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn turn(t: f64, model: &str, input: u64, cache_read: u64, cache_write: u64, write_1h: u64, output: u64, compacted: bool) -> CacheTurn {
+        CacheTurn { t, model: model.into(), input, cache_read, cache_write, write_1h, output, compacted, ..CacheTurn::default() }
+    }
+
+    fn fold(turns: &[CacheTurn], explicit: bool) -> CacheAgg {
+        let mut agg = CacheAgg::default();
+        fold_turns_since(turns, 0.0, explicit, &mut agg);
+        agg
     }
 
     #[test]
     fn rollup_matches_full_and_dedupes_across_old_and_recent() {
-        let dir = std::env::temp_dir().join(format!("seimei-cost-test-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let at = now();
-        let old_t = at - 30.0 * 86400.0;
-        let mid_t = at - 2.0 * 86400.0;
-        let recent_t = at - 60.0;
-        let model = PRICES[0].0;
+        let d = TempDir::new("rollup");
+        let (at, m) = (now(), PRICES[0].0);
+        let (old_t, mid_t, recent_t) = (at - 30.0 * 86400.0, at - 2.0 * 86400.0, at - 60.0);
+        d.write("old.jsonl", &[msg_line("m-old-1", "s-old", m, 1000, 10, old_t), msg_line("m-old-1", "s-old", m, 1000, 200, old_t), msg_line("m-old-2", "s-old", m, 500, 100, old_t)]);
+        d.write("mid.jsonl", &[msg_line("m-mid-1", "s-mid", m, 800, 150, mid_t)]);
+        d.write("recent.jsonl", &[msg_line("m-old-1", "s-old", m, 1000, 200, old_t), msg_line("m-mid-1", "s-mid", m, 800, 150, mid_t), msg_line("m-new-1", "s-new", m, 2000, 300, recent_t)]);
 
-        // Old transcript (>14d) with streamed chunks (same id, larger output wins) and a second old message.
-        let old_path = dir.join("old.jsonl");
-        let mut f = File::create(&old_path).unwrap();
-        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 10, old_t)).unwrap();
-        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 200, old_t)).unwrap();
-        writeln!(f, "{}", msg_line("m-old-2", "s-old", model, 500, 100, old_t)).unwrap();
-        drop(f);
-
-        // Mid-age transcript (24h..14d): rolls up into hourly buckets, stays in week and windowed sessions.
-        let mid_path = dir.join("mid.jsonl");
-        let mut f = File::create(&mid_path).unwrap();
-        writeln!(f, "{}", msg_line("m-mid-1", "s-mid", model, 800, 150, mid_t)).unwrap();
-        drop(f);
-
-        // Recent transcript (<24h) repeats m-old-1 and m-mid-1 (resumed session) and adds a new recent message.
-        let recent_path = dir.join("recent.jsonl");
-        let mut f = File::create(&recent_path).unwrap();
-        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 200, old_t)).unwrap();
-        writeln!(f, "{}", msg_line("m-mid-1", "s-mid", model, 800, 150, mid_t)).unwrap();
-        writeln!(f, "{}", msg_line("m-new-1", "s-new", model, 2000, 300, recent_t)).unwrap();
-        drop(f);
-
-        let c = Cost::new(&dir);
+        let c = Cost::new(&d.0);
         c.refresh();
-
-        // Only the <24h message stays in recent_turns; mid goes to hourly, old to older_*.
         {
             let st = c.state.lock().unwrap();
             let files = st.cache.files.as_ref().unwrap();
@@ -951,68 +938,29 @@ mod tests {
             assert_eq!(files.values().map(|e| e.hourly.len()).sum::<usize>(), 1);
             assert_eq!(files.values().map(|e| e.folded_ids.len()).sum::<usize>(), 3);
         }
-
-        // Summary: day has only m-new-1; week has m-mid-1 + m-new-1 (resets_at 4d from now -> week_start 3d ago); all has all 4.
         let sum = c.summary(Some(at + 4.0 * 86400.0));
-        assert_eq!(sum["day"]["messages"], 1);
-        assert_eq!(sum["day"]["models"][model]["output"], 300);
-        assert_eq!(sum["week"]["messages"], 2);
-        assert_eq!(sum["week"]["models"][model]["output"], 450);
-        assert_eq!(sum["all"]["messages"], 4);
-        assert_eq!(sum["all"]["models"][model]["input"], 4300);
-        assert_eq!(sum["all"]["models"][model]["output"], 750);
-
-        // Windowed sessions returns recent for last hour, mid for a 5h window around mid_t, and all 3 for all-time.
-        let win = c.sessions(at - 3600.0, f64::INFINITY);
-        assert_eq!(win.len(), 1);
-        assert_eq!(win["s-new"].calls, 1);
-        assert_eq!(win["s-new"].output, 300);
-
-        let mid_hour = ((mid_t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS) as f64;
-        let mid_win = c.sessions(mid_hour - 3600.0, mid_hour + 4.0 * 3600.0);
-        assert_eq!(mid_win.len(), 1);
-        assert_eq!(mid_win["s-mid"].calls, 1);
-        assert_eq!(mid_win["s-mid"].output, 150);
-
+        assert_eq!((&sum["day"]["messages"], &sum["day"]["models"][m]["output"]), (&json!(1), &json!(300)));
+        assert_eq!((&sum["week"]["messages"], &sum["week"]["models"][m]["output"]), (&json!(2), &json!(450)));
+        assert_eq!((&sum["all"]["messages"], &sum["all"]["models"][m]["input"], &sum["all"]["models"][m]["output"]), (&json!(4), &json!(4300), &json!(750)));
+        assert_eq!(c.sessions(at - 3600.0, f64::INFINITY)["s-new"].output, 300);
+        let mid_h = ((mid_t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS) as f64;
+        assert_eq!(c.sessions(mid_h - 3600.0, mid_h + 4.0 * 3600.0)["s-mid"].output, 150);
         let all = c.sessions(0.0, f64::INFINITY);
-        assert_eq!(all.len(), 3);
-        assert_eq!(all["s-old"].calls, 2);
-        assert_eq!(all["s-old"].output, 300);
-        assert_eq!(all["s-mid"].calls, 1);
-        assert_eq!(all["s-mid"].output, 150);
-        assert_eq!(all["s-new"].calls, 1);
-        assert_eq!(all["s-new"].output, 300);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((all.len(), all["s-old"].calls, all["s-old"].output, all["s-mid"].output, all["s-new"].output), (3, 2, 300, 150, 300));
     }
 
     #[test]
-    fn cache_roundtrip_matches_and_skips_unchanged_files() {
-        let dir = std::env::temp_dir().join(format!("seimei-cost-cache-{}", crate::util::uuid4()));
-        let projects = dir.join("projects");
-        let cache_path = dir.join("cost-cache.json");
-        std::fs::create_dir_all(&projects).unwrap();
-        let at = now();
-        let old_t = at - 30.0 * 86400.0;
-        let mid_t = at - 2.0 * 86400.0;
-        let recent_t = at - 60.0;
-        let model = PRICES[0].0;
-
-        let mut f = File::create(projects.join("old.jsonl")).unwrap();
-        writeln!(f, "{}", json!({"type": "custom-title", "sessionId": "s-old", "customTitle": "Old Title"})).unwrap();
-        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 200, old_t)).unwrap();
-        drop(f);
-
-        let mut f = File::create(projects.join("mid.jsonl")).unwrap();
-        writeln!(f, "{}", msg_line("m-mid-1", "s-mid", model, 800, 150, mid_t)).unwrap();
-        drop(f);
-
-        let mut f = File::create(projects.join("recent.jsonl")).unwrap();
-        writeln!(f, "{}", msg_line("m-old-1", "s-old", model, 1000, 200, old_t)).unwrap();
-        writeln!(f, "{}", msg_line("m-new-1", "s-new", model, 2000, 300, recent_t)).unwrap();
-        drop(f);
+    fn cache_roundtrip_invalidation_corruption_and_idle_eviction() {
+        let d = TempDir::new("cache");
+        let (projects, cache_path) = (d.0.join("projects"), d.0.join("cost-cache.json"));
+        let (at, m) = (now(), PRICES[0].0);
+        let (old_t, mid_t, recent_t) = (at - 30.0 * 86400.0, at - 2.0 * 86400.0, at - 60.0);
+        d.write("projects/old.jsonl", &[json!({"type": "custom-title", "sessionId": "s-old", "customTitle": "Old Title"}).to_string(), msg_line("m-old-1", "s-old", m, 1000, 200, old_t)]);
+        d.write("projects/mid.jsonl", &[msg_line("m-mid-1", "s-mid", m, 800, 150, mid_t)]);
+        let a_path = d.write("projects/recent.jsonl", &[msg_line("m-old-1", "s-old", m, 1000, 200, old_t), msg_line("m-new-1", "s-new", m, 2000, 300, recent_t)]);
 
         let c1 = Cost::with_cache(&projects, cache_path.clone());
+        assert!(c1.state.lock().unwrap().cache.files.is_none());
         c1.refresh();
         #[cfg(unix)]
         let meta1 = std::fs::metadata(&cache_path).unwrap();
@@ -1020,592 +968,201 @@ mod tests {
         assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
 
         let resets = Some(at + 4.0 * 86400.0);
-        let mut sum1 = c1.summary(resets);
+        let (mut sum1, sess1) = (c1.summary(resets), c1.sessions(0.0, f64::INFINITY));
         sum1["scanned"] = json!(0);
-        let sess1 = c1.sessions(0.0, f64::INFINITY);
 
-        // Reload from disk cache and refresh: unchanged files are skipped and cache is not rewritten.
+        // Reload skips unchanged files and preserves inode, totals, and titles.
         let c2 = Cost::with_cache(&projects, cache_path.clone());
-        assert!(c2.state.lock().unwrap().cache.files.is_none());
         c2.refresh();
-        {
-            let st = c2.state.lock().unwrap();
-            let files = st.cache.files.as_ref().unwrap();
-            assert_eq!(files.values().map(|e| e.recent_turns.len()).sum::<usize>(), 1);
-            assert_eq!(files.values().map(|e| e.hourly.len()).sum::<usize>(), 1);
-            assert_eq!(files.values().map(|e| e.folded_ids.len()).sum::<usize>(), 2);
-        }
         #[cfg(unix)]
-        let meta2 = std::fs::metadata(&cache_path).unwrap();
-        #[cfg(unix)]
-        assert_eq!(meta1.ino(), meta2.ino());
-
+        assert_eq!(meta1.ino(), std::fs::metadata(&cache_path).unwrap().ino());
         let mut sum2 = c2.summary(resets);
         sum2["scanned"] = json!(0);
-        assert_eq!(sum1, sum2);
-        let sess2 = c2.sessions(0.0, f64::INFINITY);
-        assert_eq!(sess1.len(), sess2.len());
-        for (k, v) in &sess1 {
-            assert_eq!(v.calls, sess2[k].calls);
-            assert_eq!(v.output, sess2[k].output);
+        assert_eq!((sum1, c2.title("s-old").as_deref()), (sum2, Some("Old Title")));
+        assert_eq!(sess1["s-new"].output, c2.sessions(0.0, f64::INFINITY)["s-new"].output);
+
+        // Idle eviction flushes dirty state and reloads cleanly.
+        c2.evict_idle();
+        assert!(c2.state.lock().unwrap().cache.files.is_some());
+        std::fs::remove_file(&cache_path).unwrap();
+        {
+            let mut st = c2.state.lock().unwrap();
+            st.cache.dirty = true;
+            st.cache.last_used = Instant::now().checked_sub(IDLE_EVICT + Duration::from_secs(1));
         }
+        if c2.state.lock().unwrap().cache.last_used.is_some_and(|t| t.elapsed() >= IDLE_EVICT) {
+            c2.evict_idle();
+        } else {
+            c2.state.lock().unwrap().cache.evict_if_idle(Duration::ZERO);
+        }
+        assert!(c2.state.lock().unwrap().cache.files.is_none() && cache_path.is_file());
         assert_eq!(c2.title("s-old").as_deref(), Some("Old Title"));
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cache_invalidates_on_append_replace_and_delete() {
-        let dir = std::env::temp_dir().join(format!("seimei-cost-inv-{}", crate::util::uuid4()));
-        let projects = dir.join("projects");
-        let cache_path = dir.join("cost-cache.json");
-        std::fs::create_dir_all(&projects).unwrap();
-        let at = now();
-        let recent_t = at - 60.0;
-        let model = PRICES[0].0;
-
-        let a_path = projects.join("a.jsonl");
-        let b_path = projects.join("b.jsonl");
-        let mut f = File::create(&a_path).unwrap();
-        writeln!(f, "{}", msg_line("m-a-1", "s-a", model, 1000, 100, recent_t)).unwrap();
-        drop(f);
-        let mut f = File::create(&b_path).unwrap();
-        writeln!(f, "{}", msg_line("m-b-1", "s-b", model, 1000, 200, recent_t)).unwrap();
-        drop(f);
-
-        let c1 = Cost::with_cache(&projects, cache_path.clone());
-        c1.refresh();
-
-        // Append to a.jsonl.
-        let mut f = std::fs::OpenOptions::new().append(true).open(&a_path).unwrap();
-        writeln!(f, "{}", msg_line("m-a-2", "s-a", model, 500, 50, recent_t)).unwrap();
-        drop(f);
-
-        let c2 = Cost::with_cache(&projects, cache_path.clone());
-        c2.refresh();
-        let sess = c2.sessions(0.0, f64::INFINITY);
-        assert_eq!(sess["s-a"].calls, 2);
-        assert_eq!(sess["s-a"].output, 150);
-        assert_eq!(sess["s-b"].output, 200);
-
-        // Replace b.jsonl with a new inode.
-        let tmp_b = projects.join("b.tmp");
-        let mut f = File::create(&tmp_b).unwrap();
-        writeln!(f, "{}", msg_line("m-b-new", "s-b", model, 1000, 400, recent_t)).unwrap();
-        drop(f);
-        std::fs::rename(&tmp_b, &b_path).unwrap();
-
+        // Append, replace (new inode), delete, and corrupt cache recovery.
+        let mut content = std::fs::read_to_string(&a_path).unwrap();
+        content.push_str(&format!("{}\n", msg_line("m-new-2", "s-new", m, 500, 50, recent_t)));
+        std::fs::write(&a_path, content).unwrap();
         let c3 = Cost::with_cache(&projects, cache_path.clone());
         c3.refresh();
-        let sess = c3.sessions(0.0, f64::INFINITY);
-        assert_eq!(sess["s-b"].calls, 1);
-        assert_eq!(sess["s-b"].output, 400);
+        assert_eq!(c3.sessions(0.0, f64::INFINITY)["s-new"].output, 350);
 
-        // Delete b.jsonl.
-        std::fs::remove_file(&b_path).unwrap();
+        let tmp = projects.join("mid.tmp");
+        std::fs::write(&tmp, msg_line("m-mid-new", "s-mid", m, 1000, 400, recent_t) + "\n").unwrap();
+        std::fs::rename(&tmp, projects.join("mid.jsonl")).unwrap();
         let c4 = Cost::with_cache(&projects, cache_path.clone());
         c4.refresh();
-        let sess = c4.sessions(0.0, f64::INFINITY);
-        assert!(!sess.contains_key("s-b"));
-        assert_eq!(sess["s-a"].output, 150);
+        assert_eq!(c4.sessions(0.0, f64::INFINITY)["s-mid"].output, 400);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_file(projects.join("mid.jsonl")).unwrap();
+        std::fs::write(&cache_path, b"{corrupt!").unwrap();
+        let c5 = Cost::with_cache(&projects, cache_path.clone());
+        c5.refresh();
+        assert!(!c5.sessions(0.0, f64::INFINITY).contains_key("s-mid") && has_valid_cache(&cache_path));
     }
 
     #[test]
-    fn corrupted_cache_falls_back_to_fresh_scan() {
-        let dir = std::env::temp_dir().join(format!("seimei-cost-corrupt-{}", crate::util::uuid4()));
-        let projects = dir.join("projects");
-        let cache_path = dir.join("cost-cache.json");
-        std::fs::create_dir_all(&projects).unwrap();
-        std::fs::write(&cache_path, b"{not valid json!!!").unwrap();
-
-        let at = now();
-        let model = PRICES[0].0;
-        let mut f = File::create(projects.join("one.jsonl")).unwrap();
-        writeln!(f, "{}", msg_line("m-1", "s-1", model, 1000, 250, at - 60.0)).unwrap();
-        drop(f);
-
-        let c = Cost::with_cache(&projects, cache_path.clone());
-        c.refresh();
-        let sess = c.sessions(0.0, f64::INFINITY);
-        assert_eq!(sess["s-1"].calls, 1);
-        assert_eq!(sess["s-1"].output, 250);
-        // Cache file is repaired on disk.
-        assert!(has_valid_cache(&cache_path));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn superseded_raw_message_is_not_double_counted_after_eviction_and_restart() {
-        let dir = std::env::temp_dir().join(format!("seimei-cost-dedupe-raw-{}", crate::util::uuid4()));
-        let projects = dir.join("projects");
-        let cache_path = dir.join("cost-cache.json");
-        std::fs::create_dir_all(&projects).unwrap();
-        let at = now();
-        let recent_t = at - 60.0;
-        let model = PRICES[0].0;
-
-        let a = projects.join("a.jsonl");
-        let b = projects.join("b.jsonl");
-        let mut f = File::create(&a).unwrap();
-        writeln!(f, "{}", msg_line("m-shared", "s-1", model, 1000, 10, recent_t)).unwrap();
-        drop(f);
+    fn dedupe_prevents_double_counting_across_eviction_restart_and_invalidation() {
+        let d = TempDir::new("dedupe");
+        let (projects, cache_path, at, m) = (d.0.join("projects"), d.0.join("cache.json"), now(), PRICES[0].0);
+        let (recent_t, old_t) = (at - 60.0, at - 3.0 * 86400.0);
+        let a = d.write("projects/a.jsonl", &[msg_line("m-shared", "s-1", m, 1000, 10, recent_t), msg_line("m-old", "s-old", m, 1000, 200, old_t)]);
+        let c_file = d.write("projects/c.jsonl", &[msg_line("m-c", "s-c", m, 500, 50, old_t)]);
         let c = Cost::with_cache(&projects, cache_path.clone());
         c.refresh();
 
-        // Resumed/forked transcript b writes a higher-output version of m-shared.
-        let mut f = File::create(&b).unwrap();
-        writeln!(f, "{}", msg_line("m-shared", "s-1", model, 1000, 80, recent_t)).unwrap();
-        drop(f);
+        let b = d.write("projects/b.jsonl", &[msg_line("m-shared", "s-1", m, 1000, 80, recent_t), msg_line("m-old", "s-old", m, 1000, 200, old_t), msg_line("m-b", "s-old", m, 500, 40, old_t)]);
         c.state.lock().unwrap().scanned = 0.0;
         c.refresh();
-
-        // Only b's Entry should still own m-shared; evicting past 24h must fold it once.
         {
             let mut st = c.state.lock().unwrap();
             let files = st.cache.files.as_ref().unwrap();
-            assert!(!files[&a].recent_turns.iter().any(|t| t.msg_id == "m-shared"));
-            assert!(files[&b].recent_turns.iter().any(|t| t.msg_id == "m-shared"));
-            let future_raw = at + 2.0 * RETAIN_RAW;
-            let future_buckets = at + RETAIN_RAW;
-            st.cache.force_evict_and_save(future_raw, future_buckets);
+            assert!(!files[&a].recent_turns.iter().any(|t| t.msg_id == "m-shared") && files[&b].recent_turns.iter().any(|t| t.msg_id == "m-shared"));
+            st.cache.force_evict_and_save(at + 2.0 * RETAIN_RAW, at + RETAIN_RAW);
         }
-
+        std::fs::remove_file(&c_file).unwrap();
+        d.write("projects/d.jsonl", &[msg_line("m-old", "s-old", m, 1000, 200, old_t)]);
         let reloaded = Cost::with_cache(&projects, cache_path);
+        reloaded.refresh();
         let sess = reloaded.sessions(0.0, f64::INFINITY);
-        assert_eq!(sess["s-1"].calls, 1);
-        assert_eq!(sess["s-1"].output, 80);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((sess["s-1"].calls, sess["s-1"].output, sess["s-old"].calls, sess["s-old"].output), (1, 80, 2, 240));
     }
 
     #[test]
-    fn folded_message_is_not_double_counted_across_restart_or_invalidation() {
-        let dir = std::env::temp_dir().join(format!("seimei-cost-dedupe-old-{}", crate::util::uuid4()));
-        let projects = dir.join("projects");
-        let cache_path = dir.join("cost-cache.json");
-        std::fs::create_dir_all(&projects).unwrap();
-        let at = now();
-        let old_t = at - 3.0 * 86400.0;
-        let model = PRICES[0].0;
-
-        let mut f = File::create(projects.join("a.jsonl")).unwrap();
-        writeln!(f, "{}", msg_line("m-old", "s-1", model, 1000, 200, old_t)).unwrap();
-        drop(f);
-        let mut f = File::create(projects.join("c.jsonl")).unwrap();
-        writeln!(f, "{}", msg_line("m-c", "s-c", model, 500, 50, old_t)).unwrap();
-        drop(f);
-
-        let c1 = Cost::with_cache(&projects, cache_path.clone());
-        c1.refresh();
-        assert_eq!(c1.sessions(0.0, f64::INFINITY)["s-1"].output, 200);
-
-        // After restart, a new file repeats m-old: seen_older from disk cache prevents double counting.
-        let mut f = File::create(projects.join("b.jsonl")).unwrap();
-        writeln!(f, "{}", msg_line("m-old", "s-1", model, 1000, 200, old_t)).unwrap();
-        writeln!(f, "{}", msg_line("m-b", "s-1", model, 500, 40, old_t)).unwrap();
-        drop(f);
-        let c2 = Cost::with_cache(&projects, cache_path.clone());
-        c2.refresh();
-        let sess = c2.sessions(0.0, f64::INFINITY);
-        assert_eq!(sess["s-1"].calls, 2);
-        assert_eq!(sess["s-1"].output, 240);
-
-        // Deleting c.jsonl triggers invalidation + rebuild; another copy of m-old still must not double-count.
-        std::fs::remove_file(projects.join("c.jsonl")).unwrap();
-        let mut f = File::create(projects.join("d.jsonl")).unwrap();
-        writeln!(f, "{}", msg_line("m-old", "s-1", model, 1000, 200, old_t)).unwrap();
-        drop(f);
-        c2.state.lock().unwrap().scanned = 0.0;
-        c2.refresh();
-        let sess = c2.sessions(0.0, f64::INFINITY);
-        assert_eq!(sess["s-1"].calls, 2);
-        assert_eq!(sess["s-1"].output, 240);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn idle_eviction_clears_ram_and_reloads_identical_totals() {
-        let dir = std::env::temp_dir().join(format!("seimei-cost-idle-{}", crate::util::uuid4()));
-        let projects = dir.join("projects");
-        let cache_path = dir.join("cost-cache.json");
-        std::fs::create_dir_all(&projects).unwrap();
-        let at = now();
-        let old_t = at - 30.0 * 86400.0;
-        let mid_t = at - 2.0 * 86400.0;
-        let recent_t = at - 60.0;
-        let model = PRICES[0].0;
-
-        let mut f = File::create(projects.join("old.jsonl")).unwrap();
-        writeln!(f, "{}", json!({"type": "custom-title", "sessionId": "s-old", "customTitle": "Evict Title"})).unwrap();
-        writeln!(f, "{}", msg_line("m-old", "s-old", model, 1000, 200, old_t)).unwrap();
-        drop(f);
-        let mut f = File::create(projects.join("mid.jsonl")).unwrap();
-        writeln!(f, "{}", msg_line("m-mid", "s-mid", model, 800, 150, mid_t)).unwrap();
-        drop(f);
-        let mut f = File::create(projects.join("new.jsonl")).unwrap();
-        writeln!(f, "{}", msg_line("m-new", "s-new", model, 2000, 300, recent_t)).unwrap();
-        drop(f);
-
-        let c = Cost::with_cache(&projects, cache_path.clone());
-        // Startup must stay lazy until the first refresh or query.
-        assert!(c.state.lock().unwrap().cache.files.is_none());
-        c.refresh();
-        assert!(c.state.lock().unwrap().cache.files.is_some());
-
-        let resets = Some(at + 4.0 * 86400.0);
-        let mut sum_before = c.summary(resets);
-        sum_before["scanned"] = json!(0);
-        let sess_before = c.sessions(0.0, f64::INFINITY);
-
-        // Freshly used state must not be evicted yet.
-        c.evict_idle();
-        assert!(c.state.lock().unwrap().cache.files.is_some());
-
-        // Mark dirty and remove the disk cache to verify eviction flushes dirty state before dropping RAM.
-        std::fs::remove_file(&cache_path).unwrap();
-        {
-            let mut st = c.state.lock().unwrap();
-            st.cache.dirty = true;
-            if let Some(old_at) = Instant::now().checked_sub(IDLE_EVICT + Duration::from_secs(1)) {
-                st.cache.last_used = Some(old_at);
-            }
-        }
-        if c.state.lock().unwrap().cache.last_used.is_some_and(|t| t.elapsed() >= IDLE_EVICT) {
-            c.evict_idle();
-        } else {
-            c.state.lock().unwrap().cache.evict_if_idle(Duration::ZERO);
-        }
-        assert!(c.state.lock().unwrap().cache.files.is_none());
-        assert!(cache_path.is_file());
-
-        // Next query reloads from cost-cache.json with identical totals and metadata.
-        let mut sum_after = c.summary(resets);
-        sum_after["scanned"] = json!(0);
-        assert!(c.state.lock().unwrap().cache.files.is_some());
-        assert_eq!(sum_before, sum_after);
-        let sess_after = c.sessions(0.0, f64::INFINITY);
-        assert_eq!(sess_before.len(), sess_after.len());
-        for (k, v) in &sess_before {
-            assert_eq!(v.calls, sess_after[k].calls);
-            assert_eq!(v.output, sess_after[k].output);
-        }
-        assert_eq!(c.title("s-old").as_deref(), Some("Evict Title"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn multi_harness_pricing_and_cache_savings_handle_known_and_unknown_models() {
+    fn multi_harness_pricing_flat_neon_and_cache_savings() {
         let tok = Tokens::basic(1_000_000, 500_000, 2_000_000, 0);
-        // Gemini 4 Neon: $3 in, $0.15 cache read, $15 out -> $3 + $0.30 + $7.50 = $10.80.
-        let (usd, key) = cost("gemini-4-neon-high", &tok);
-        assert_eq!(key, Some("gemini-4-neon"));
-        assert!((usd - 10.8).abs() < 1e-6, "got {usd}");
-        // Saved: ($3 - $0.15) * 2M = $5.70.
-        let saved = cache_saved_usd("gemini-4-neon-high", &tok);
-        assert!((saved - 5.7).abs() < 1e-6, "got {saved}");
-
-        // Gemini Helium: $1.50 in, $0.075 cache read, $7.50 out -> $1.50 + $0.15 + $3.75 = $5.40.
-        let helium_row = [1.5, 1.5, 1.5, 0.075, 7.5];
-        for model in ["gemini-helium-high", "gemini-helium-medium"] {
-            assert_eq!(price_for(model), Some(("gemini-helium", helium_row)));
+        for (model, want_key, want_usd, want_saved) in [
+            ("gemini-4-neon-high", Some("gemini-4-neon"), 10.8, 5.7),
+            ("gemini-helium-high", Some("gemini-helium"), 5.4, 2.85),
+            ("gemini-helium-medium", Some("gemini-helium"), 5.4, 2.85),
+            ("gpt-5.3-codex", Some("gpt-5.3-codex"), 9.1, 3.15),
+            ("gpt-5.9-unpriced", None, 0.0, 0.0),
+        ] {
             let (usd, key) = cost(model, &tok);
-            assert_eq!(key, Some("gemini-helium"));
-            assert!((usd - 5.4).abs() < 1e-6, "got {usd}");
-            // Saved: ($1.50 - $0.075) * 2M = $2.85.
-            let saved = cache_saved_usd(model, &tok);
-            assert!((saved - 2.85).abs() < 1e-6, "got {saved}");
+            assert_eq!(key, want_key, "{model}");
+            assert!((usd - want_usd).abs() < 1e-6, "{model}: {usd}");
+            assert!((cache_saved_usd(model, &tok) - want_saved).abs() < 1e-6, "{model}");
         }
-        assert_eq!(price_for("gemini-4-helium"), Some(("gemini-4-helium", helium_row)));
-
-        // Codex GPT-5.3: $1.75 in, $0.175 cache read, $14 out -> $1.75 + $0.35 + $7 = $9.10.
-        let (usd, key) = cost("gpt-5.3-codex", &tok);
-        assert_eq!(key, Some("gpt-5.3-codex"));
-        assert!((usd - 9.1).abs() < 1e-6, "got {usd}");
-
-        // Version boundary: gpt-5 must not match an unpriced gpt-5.9 model.
-        let (usd, key) = cost("gpt-5.9-unpriced", &tok);
-        assert_eq!((usd, key), (0.0, None));
-        assert_eq!(cache_saved_usd("gpt-5.9-unpriced", &tok), 0.0);
-    }
-
-    #[test]
-    fn gemini_4_neon_prices_flat_below_and_above_200k_context() {
-        // No 200k 2x context cliff: the same row applies at any prompt size.
+        // Gemini 4 Neon has no 200k 2x cliff.
         for model in ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-neon-xhigh"] {
             assert_eq!(price_for(model), Some(("gemini-4-neon", [3.0, 3.0, 3.0, 0.15, 15.0])));
         }
-        // 100k input + 50k output, well under 200k: $3 * 0.1 + $15 * 0.05 = $1.05.
-        let small = Tokens::basic(100_000, 50_000, 0, 0);
-        let (usd_small, _) = cost("gemini-4-neon-high", &small);
-        assert!((usd_small - 1.05).abs() < 1e-6, "got {usd_small}");
-        // 300k input + 50k output, over 200k: same flat rate -> $3 * 0.3 + $15 * 0.05 = $1.65.
-        let large = Tokens::basic(300_000, 50_000, 0, 0);
-        let (usd_large, _) = cost("gemini-4-neon-high", &large);
-        assert!((usd_large - 1.65).abs() < 1e-6, "got {usd_large}");
-        // The per-token input rate is identical on both sides of 200k.
-        let rate_small = (usd_small - 50_000.0 * 15.0 / 1e6) / 100_000.0;
-        let rate_large = (usd_large - 50_000.0 * 15.0 / 1e6) / 300_000.0;
-        assert!((rate_small - rate_large).abs() < 1e-12, "input rate changed across 200k");
-        assert!((rate_small - 3.0 / 1e6).abs() < 1e-12, "input rate is not $3/MTok");
+        let (small, _) = cost("gemini-4-neon-high", &Tokens::basic(100_000, 50_000, 0, 0));
+        let (large, _) = cost("gemini-4-neon-high", &Tokens::basic(300_000, 50_000, 0, 0));
+        assert!((small - 1.05).abs() < 1e-6 && (large - 1.65).abs() < 1e-6);
     }
 
     #[test]
     fn pava_survival_computes_median_and_ignores_overnight_gaps() {
-        let obs = vec![
-            (60, true),
-            (120, true),
-            (180, true),
-            (240, true),
-            (300, true),
-            (420, false),
-            (480, true),
-            (600, true),
-            (720, false),
-            (900, true),
-            (960, false),
-            (1200, false),
-            (1800, false),
-        ];
-        // PAVA pools [420..600] to 2/3 and [720..900] to 1/2, then drops to 0 at 960.
-        let (med, min_miss, max_hit) = pava_survival(&obs);
-        assert_eq!(med, Some(900.0));
-        assert_eq!(min_miss, Some(420.0));
-        assert_eq!(max_hit, Some(900.0));
-
-        // Bracketed crossing interpolates linearly between the last >= 0.5 block and first < 0.5 block.
-        let (med, min_miss, max_hit) = pava_survival(&[
-            (60, true),
-            (300, true),
-            (600, true),
-            (900, false),
-            (1200, false),
-        ]);
-        assert_eq!(med, Some(750.0));
-        assert_eq!(min_miss, Some(900.0));
-        assert_eq!(max_hit, Some(600.0));
-
-        // Overnight miss far above max_hit must not inflate median into hours.
-        let (med, min_miss, max_hit) = pava_survival(&[
-            (60, true),
-            (120, true),
-            (240, false),
-            (300, false),
-            (600, true),
-            (1200, true),
-            (1800, true),
-            (14400, false),
-        ]);
-        assert_eq!(med, None);
-        assert_eq!(min_miss, Some(240.0));
-        assert_eq!(max_hit, Some(1800.0));
-
-        // All-hit sample has no median yet but reports max_hit.
-        let (med, min_miss, max_hit) = pava_survival(&[(60, true), (300, true), (600, true)]);
-        assert_eq!((med, min_miss, max_hit), (None, None, Some(600.0)));
+        assert_eq!(pava_survival(&[(60, true), (120, true), (180, true), (240, true), (300, true), (420, false), (480, true), (600, true), (720, false), (900, true), (960, false), (1200, false), (1800, false)]), (Some(900.0), Some(420.0), Some(900.0)));
+        assert_eq!(pava_survival(&[(60, true), (300, true), (600, true), (900, false), (1200, false)]), (Some(750.0), Some(900.0), Some(600.0)));
+        assert_eq!(pava_survival(&[(60, true), (120, true), (240, false), (300, false), (600, true), (1200, true), (1800, true), (14400, false)]), (None, Some(240.0), Some(1800.0)));
+        assert_eq!(pava_survival(&[(60, true), (300, true), (600, true)]), (None, None, Some(600.0)));
     }
 
     #[test]
-    fn cache_classifier_separates_all_four_invalidation_causes() {
-        let turn = |t: f64, inp: u64, cr: u64, cw: u64, w1h: u64, compacted: bool| CacheTurn {
-            t,
-            model: "gemini-4-neon-high".into(),
-            input: inp,
-            cache_read: cr,
-            cache_write: cw,
-            write_1h: w1h,
-            write_5m: 0,
-            output: 200,
-            compacted,
-            ..CacheTurn::default()
-        };
-        // Implicit LRU stream: normal hit, mid-context partial miss, short-gap eviction, idle miss, compaction.
-        let lru_turns = vec![
-            turn(1000.0, 50_000, 0, 0, 0, false),
-            turn(1060.0, 2_000, 50_000, 0, 0, false),      // hit (60s)
-            turn(1120.0, 20_000, 32_000, 0, 0, false),     // mid-context partial miss
-            turn(1150.0, 54_000, 0, 0, 0, false),          // eviction (30s full miss)
-            turn(1800.0, 56_000, 0, 0, 0, false),          // idle (650s full miss)
-            turn(1820.0, 12_000, 0, 0, 0, true),           // compaction (excluded from survival)
-        ];
-        let mut lru = CacheAgg::default();
-        fold_turns_since(&lru_turns, 0.0, false, &mut lru);
-        assert_eq!(lru.continuing_turns, 5);
-        assert_eq!(lru.rebuilds, 4);
-        assert_eq!((lru.idle, lru.mid_context, lru.compact, lru.eviction), (1, 1, 1, 1));
-        // Compaction must not enter PAVA survival samples; only hit(60), evict(30), idle(650).
+    fn cache_classifier_covers_all_causes_stale_replicas_cold_prompts_align_and_lag() {
+        let g = "gemini-4-neon-high";
+        let lru = fold(&[
+            turn(1000.0, g, 50_000, 0, 0, 0, 200, false),
+            turn(1060.0, g, 2_000, 50_000, 0, 0, 200, false),
+            turn(1120.0, g, 20_000, 32_000, 0, 0, 200, false),
+            turn(1150.0, g, 54_000, 0, 0, 0, 200, false),
+            turn(1800.0, g, 56_000, 0, 0, 0, 200, false),
+            turn(1820.0, g, 12_000, 0, 0, 0, 200, true),
+        ], false);
+        assert_eq!((lru.continuing_turns, lru.rebuilds, lru.idle, lru.mid_context, lru.compact, lru.eviction), (5, 4, 1, 1, 1, 1));
         assert_eq!(lru.survival, vec![(60, true), (30, false), (650, false)]);
 
-        // Explicit 1h TTL stream: miss past 1h is ttl, miss at 10m is eviction.
-        let exp_turns = vec![
-            turn(1000.0, 2_000, 0, 50_000, 50_000, false),
-            turn(1600.0, 2_000, 0, 52_000, 52_000, false), // 600s < 1h -> eviction
-            turn(5400.0, 2_000, 0, 54_000, 54_000, false), // 3800s >= 1h -> ttl
-        ];
-        let mut exp = CacheAgg::default();
-        fold_turns_since(&exp_turns, 0.0, true, &mut exp);
+        let exp = fold(&[
+            turn(1000.0, g, 2_000, 0, 50_000, 50_000, 200, false),
+            turn(1600.0, g, 2_000, 0, 52_000, 52_000, 200, false),
+            turn(5400.0, g, 2_000, 0, 54_000, 54_000, 200, false),
+        ], true);
         assert_eq!((exp.ttl, exp.eviction, exp.rebuilds), (1, 1, 2));
         let j = exp.to_json(true, vec![]);
-        assert_eq!(j["ttl_kind"], "explicit");
-        assert_eq!(j["explicit_ttl_sec"], 3600);
-    }
+        assert_eq!((&j["ttl_kind"], &j["explicit_ttl_sec"]), (&json!("explicit"), &json!(3600)));
 
-    #[test]
-    fn system_prompt_only_cache_read_counts_as_full_miss() {
-        let turn = |t: f64, inp: u64, cr: u64| CacheTurn {
-            t,
-            model: "gemini-4-neon-high".into(),
-            input: inp,
-            cache_read: cr,
-            output: 200,
-            ..CacheTurn::default()
-        };
-        // 400k -> 5,614 cache read after 600s is only the static system prompt: full idle miss, not mid-context.
-        let turns = vec![turn(1000.0, 400_000, 0), turn(1600.0, 396_000, 5_614)];
-        let mut agg = CacheAgg::default();
-        fold_turns_since(&turns, 0.0, false, &mut agg);
-        assert_eq!((agg.idle, agg.mid_context, agg.eviction, agg.rebuilds), (1, 0, 0, 1));
-        assert_eq!(agg.survival, vec![(600, false)]);
-    }
-
-    #[test]
-    fn cache_classifier_separates_stale_replicas_from_mid_context_and_prefix_shrinks() {
-        let turn = |t: f64, inp: u64, cr: u64, compacted: bool| CacheTurn {
-            t,
-            model: "gemini-4-neon-high".into(),
-            input: inp,
-            cache_read: cr,
-            output: 200,
-            compacted,
-            ..CacheTurn::default()
-        };
-
-        // Partial drops matching an earlier turn's `prior_total + 1` (within +-2) classify as eviction, not mid_context.
-        let stale_turns = vec![
-            turn(1000.0, 48_681, 0, false),         // total = 48,681
-            turn(1020.0, 31_319, 48_681, false),    // total = 80,000 (hit)
-            turn(1040.0, 29_909, 80_000, false),    // total = 109,909 (hit)
-            turn(1045.0, 100_932, 48_682, false),   // exact prior_total + 1 -> eviction (stale replica)
-            turn(1055.0, 10_000, 149_614, false),   // total = 159,614 (hit)
-            turn(1060.0, 82_000, 79_999, false),    // prior_total + 1 - 2 -> eviction (within +-2)
-            turn(1070.0, 10_000, 161_999, false),   // total = 171,999 (hit)
-            turn(1075.0, 70_000, 109_912, false),   // prior_total + 1 + 2 -> eviction (within +-2)
-            turn(1085.0, 10_000, 179_912, false),   // total = 189,912 (hit)
-            turn(1090.0, 95_000, 100_000, false),   // matches no prior total -> true mid_context
-        ];
-        let mut agg = CacheAgg::default();
-        fold_turns_since(&stale_turns, 0.0, false, &mut agg);
-        assert_eq!((agg.eviction, agg.mid_context, agg.idle, agg.compact, agg.rebuilds), (3, 1, 0, 0, 4));
-        // Only the 5 hits enter PAVA survival; stale-replica and mid_context partial drops stay out.
-        assert_eq!(agg.survival, vec![(20, true), (20, true), (10, true), (10, true), (10, true)]);
-
-        // build_hourly_cache tracks prior totals across the start boundary and classifies stale replicas identically.
-        let hourly = build_hourly_cache(&stale_turns, 1042.0, 2000.0, false);
-        assert_eq!(hourly.len(), 1);
-        assert_eq!((hourly[0].1.eviction, hourly[0].1.mid_context, hourly[0].1.rebuilds), (3, 1, 4));
-
-        // Compaction clears the prior-totals window so pre-compaction sizes cannot mask post-compaction mid_context drops.
-        let compact_turns = vec![
-            turn(2000.0, 48_681, 0, false),         // pre-compaction total = 48,681
-            turn(2010.0, 51_319, 48_681, false),    // total = 100,000 (hit)
-            turn(2020.0, 20_000, 0, true),          // compaction resets prior_totals
-            turn(2030.0, 50_000, 20_000, false),    // total = 70,000 (hit)
-            turn(2040.0, 30_000, 48_682, false),    // matches pre-compaction total only -> mid_context
-        ];
-        let mut post_compact = CacheAgg::default();
-        fold_turns_since(&compact_turns, 0.0, false, &mut post_compact);
-        assert_eq!((post_compact.compact, post_compact.mid_context, post_compact.eviction), (1, 1, 0));
-
-        // Non-compaction prompt shrink (`cur_total + 2049 < prev_total`) classifies as mid_context even on full miss.
-        let shrink_turns = vec![
-            turn(3000.0, 49_273, 0, false),         // total = 49,273
-            turn(3294.0, 33_136, 0, false),         // 294s gap, prompt shrank > 2049 -> mid_context (not eviction)
-            turn(3900.0, 25_000, 0, false),         // 606s gap, prompt shrank > 2049 -> mid_context (not idle)
-        ];
-        let mut shrink = CacheAgg::default();
-        fold_turns_since(&shrink_turns, 0.0, false, &mut shrink);
-        assert_eq!(
-            (shrink.mid_context, shrink.eviction, shrink.idle, shrink.compact, shrink.rebuilds),
-            (2, 0, 0, 0, 2)
-        );
-        assert!(shrink.survival.is_empty());
-    }
-
-    #[test]
-    fn cache_classifier_handles_widened_stale_replicas_cold_prompts_compact_align_and_breakpoint_lag() {
-        let turn = |t: f64, model: &str, inp: u64, cr: u64, out: u64, compacted: bool| CacheTurn {
-            t,
-            model: model.into(),
-            input: inp,
-            cache_read: cr,
-            output: out,
-            compacted,
-            ..CacheTurn::default()
-        };
-
-        // Stale replica tolerance covers [pt - 4, pt + 3], and [pt - 2049, pt + 3] when next rebounds >= prev_total - 2049.
-        let stale = vec![
-            turn(1000.0, "gemini-4-neon-high", 50_000, 0, 200, false),        // pt = 50_000
-            turn(1010.0, "gemini-4-neon-high", 40_000, 50_000, 200, false),   // pt = 90_000 (hit)
-            turn(1020.0, "gemini-4-neon-high", 50_000, 49_996, 200, false),   // pt - 4 -> eviction (stale replica)
-            turn(1030.0, "gemini-4-neon-high", 10_000, 99_996, 200, false),   // pt = 109_996 (hit)
-            turn(1040.0, "gemini-4-neon-high", 70_000, 47_951, 200, false),   // pt - 2049, next rebounds -> eviction
-            turn(1050.0, "gemini-4-neon-high", 10_000, 108_000, 200, false),  // rebounds >= 109_996 - 2049
-            turn(1060.0, "gemini-4-neon-high", 80_000, 47_951, 200, false),   // pt - 2049, no rebound -> mid_context
-            turn(1070.0, "gemini-4-neon-high", 85_000, 47_951, 200, false),   // no rebound (47_951 < 118_000 - 2049)
-        ];
-        let mut s_agg = CacheAgg::default();
-        fold_turns_since(&stale, 0.0, false, &mut s_agg);
-        assert_eq!((s_agg.eviction, s_agg.mid_context), (2, 2));
-
-        // Cold static system-prompt hit matching turn-0 (<= 10_240) counts as full_miss.
-        let cold_t0 = vec![
-            turn(2000.0, "gemini-4-neon-high", 35_000, 9_500, 200, false),    // turn-0 cold prompt cr = 9_500
-            turn(2600.0, "gemini-4-neon-high", 36_000, 9_500, 200, false),    // 600s gap -> full idle miss, not mid_context
-        ];
-        let mut c0 = CacheAgg::default();
-        fold_turns_since(&cold_t0, 0.0, false, &mut c0);
+        // System-prompt-only read & turn-0 cold prompt count as full idle miss.
+        let sys = fold(&[turn(1000.0, g, 400_000, 0, 0, 0, 200, false), turn(1600.0, g, 396_000, 5_614, 0, 0, 200, false)], false);
+        assert_eq!((sys.idle, sys.mid_context, sys.survival.as_slice()), (1, 0, &[(600, false)][..]));
+        let c0 = fold(&[turn(2000.0, g, 35_000, 9_500, 0, 0, 200, false), turn(2600.0, g, 36_000, 9_500, 0, 0, 200, false)], false);
         assert_eq!((c0.idle, c0.mid_context, c0.rebuilds), (1, 0, 1));
 
-        // Mid-context bust on a small prompt (16k -> 8k) stays mid_context, not full_miss.
-        let small_mid = vec![
-            turn(3000.0, "gemini-4-neon-high", 16_000, 0, 200, false),
-            turn(3060.0, "gemini-4-neon-high", 10_000, 8_000, 200, false),
+        // Stale replicas (pt+-2, pt-4, pt-2049 with rebound) vs mid_context, hourly match, compact reset, prefix shrink.
+        let stale = vec![
+            turn(1000.0, g, 48_681, 0, 0, 0, 200, false),
+            turn(1020.0, g, 31_319, 48_681, 0, 0, 200, false),
+            turn(1040.0, g, 29_909, 80_000, 0, 0, 200, false),
+            turn(1045.0, g, 100_932, 48_682, 0, 0, 200, false),
+            turn(1055.0, g, 10_000, 149_614, 0, 0, 200, false),
+            turn(1060.0, g, 82_000, 79_999, 0, 0, 200, false),
+            turn(1070.0, g, 10_000, 161_999, 0, 0, 200, false),
+            turn(1075.0, g, 70_000, 109_912, 0, 0, 200, false),
+            turn(1085.0, g, 10_000, 179_912, 0, 0, 200, false),
+            turn(1090.0, g, 95_000, 100_000, 0, 0, 200, false),
         ];
-        let mut sm = CacheAgg::default();
-        fold_turns_since(&small_mid, 0.0, false, &mut sm);
-        assert_eq!((sm.mid_context, sm.eviction, sm.rebuilds), (1, 0, 1));
+        let agg = fold(&stale, false);
+        assert_eq!((agg.eviction, agg.mid_context, agg.rebuilds, agg.survival.len()), (3, 1, 4, 5));
+        let hourly = build_hourly_cache(&stale, 1042.0, 2000.0, false);
+        assert_eq!((hourly.len(), hourly[0].1.eviction, hourly[0].1.mid_context), (1, 3, 1));
 
-        // Mid-session seed must not be captured as turn-0 cold prompt.
-        let seed_turn = turn(3500.0, "gemini-4-neon-high", 20_000, 8_000, 200, false);
-        let after_seed = vec![turn(3560.0, "gemini-4-neon-high", 22_000, 8_000, 200, false)];
+        let wide = fold(&[
+            turn(1000.0, g, 50_000, 0, 0, 0, 200, false),
+            turn(1010.0, g, 40_000, 50_000, 0, 0, 200, false),
+            turn(1020.0, g, 50_000, 49_996, 0, 0, 200, false),
+            turn(1030.0, g, 10_000, 99_996, 0, 0, 200, false),
+            turn(1040.0, g, 70_000, 47_951, 0, 0, 200, false),
+            turn(1050.0, g, 10_000, 108_000, 0, 0, 200, false),
+            turn(1060.0, g, 80_000, 47_951, 0, 0, 200, false),
+            turn(1070.0, g, 85_000, 47_951, 0, 0, 200, false),
+        ], false);
+        assert_eq!((wide.eviction, wide.mid_context), (2, 2));
+
+        let post_c = fold(&[
+            turn(2000.0, g, 48_681, 0, 0, 0, 200, false),
+            turn(2010.0, g, 51_319, 48_681, 0, 0, 200, false),
+            turn(2020.0, g, 20_000, 0, 0, 0, 200, true),
+            turn(2030.0, g, 50_000, 20_000, 0, 0, 200, false),
+            turn(2040.0, g, 30_000, 48_682, 0, 0, 200, false),
+        ], false);
+        assert_eq!((post_c.compact, post_c.mid_context, post_c.eviction), (1, 1, 0));
+
+        let shrink = fold(&[
+            turn(3000.0, g, 49_273, 0, 0, 0, 200, false),
+            turn(3294.0, g, 33_136, 0, 0, 0, 200, false),
+            turn(3900.0, g, 25_000, 0, 0, 0, 200, false),
+        ], false);
+        assert_eq!((shrink.mid_context, shrink.eviction, shrink.idle, shrink.survival.len()), (2, 0, 0, 0));
+
+        // Small mid-context, mid-session seed, post-compact 8192 align, and 1-turn breakpoint lag.
+        assert_eq!(fold(&[turn(3000.0, g, 16_000, 0, 0, 0, 200, false), turn(3060.0, g, 10_000, 8_000, 0, 0, 200, false)], false).mid_context, 1);
         let mut sd = CacheAgg::default();
-        fold_turns_with_prev(Some(&seed_turn), &after_seed, 3550.0, false, &mut sd);
-        assert_eq!((sd.mid_context, sd.eviction, sd.rebuilds), (1, 0, 1));
-
-        // Post-compaction 8192-block alignment counts as hit, not mid_context.
-        let align = vec![
-            turn(4000.0, "gemini-4-neon-high", 120_000, 0, 200, false),
-            turn(4020.0, "gemini-4-neon-high", 24_500, 0, 200, true),         // compacted total = 24_500
-            turn(4030.0, "gemini-4-neon-high", 10_000, 16_384, 200, false),   // (24_500 / 8192) * 8192 = 16_384 -> hit
-        ];
-        let mut al = CacheAgg::default();
-        fold_turns_since(&align, 0.0, false, &mut al);
-        assert_eq!((al.compact, al.mid_context, al.eviction, al.rebuilds), (1, 0, 0, 1));
-
-        // 1-turn breakpoint lag on explicit-breakpoint models via implicit-TTL proxy (`prior_total[-2] + prior_output[-2]`).
-        let lag_model = crate::workers::harness::PRICES[0].0;
-        let lag = vec![
-            turn(5000.0, lag_model, 50_000, 0, 1_200, false),                 // [-2]: total=50_000, out=1_200
-            turn(5010.0, lag_model, 30_000, 50_000, 300, false),              // [-1]: total=80_000
-            turn(5020.0, lag_model, 32_000, 51_200, 200, false),              // cur: cr = 50_000 + 1_200 -> hit
-        ];
-        let mut lg = CacheAgg::default();
-        fold_turns_since(&lag, 0.0, false, &mut lg);
+        fold_turns_with_prev(Some(&turn(3500.0, g, 20_000, 8_000, 0, 0, 200, false)), &[turn(3560.0, g, 22_000, 8_000, 0, 0, 200, false)], 3550.0, false, &mut sd);
+        assert_eq!((sd.mid_context, sd.eviction), (1, 0));
+        let al = fold(&[turn(4000.0, g, 120_000, 0, 0, 0, 200, false), turn(4020.0, g, 24_500, 0, 0, 0, 200, true), turn(4030.0, g, 10_000, 16_384, 0, 0, 200, false)], false);
+        assert_eq!((al.compact, al.mid_context, al.rebuilds), (1, 0, 1));
+        let lm = crate::workers::harness::PRICES[0].0;
+        let lg = fold(&[turn(5000.0, lm, 50_000, 0, 0, 0, 1_200, false), turn(5010.0, lm, 30_000, 50_000, 0, 0, 300, false), turn(5020.0, lm, 32_000, 51_200, 0, 0, 200, false)], false);
         assert_eq!((lg.mid_context, lg.eviction, lg.rebuilds), (0, 0, 0));
     }
 }

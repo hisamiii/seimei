@@ -28,7 +28,7 @@ use crate::watches::{DEFAULT_HOURS, NewRule, TRIGGERS, WAKES, Watches, mins};
 use crate::workers::harness::transcript;
 use crate::workers::{ACTIVE, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, Worker};
 
-/// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot, message_peer, broadcast_channel), and "session" (`seimei mcp`).
+/// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot, message_peer), and "session" (`seimei mcp`).
 pub(crate) static SERVER: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("../data/tools.json")).expect("tools.json"));
 
@@ -355,6 +355,22 @@ fn summon_problem_for(a: &Value, agent_models: Option<&[String]>) -> String {
     String::new()
 }
 
+/// Resolves `raw`, checks `denied` on both expanded and canonical paths, and enforces `require_abs`.
+pub fn check_allowed_path(raw: &str, denied: &[String], require_abs: bool) -> Result<std::path::PathBuf, String> {
+    let expanded = std::path::PathBuf::from(crate::paths::expand(raw));
+    if require_abs && !expanded.is_absolute() {
+        return Err("Refused: path must be absolute.".into());
+    }
+    if crate::permissions::path_denied(&expanded, denied) {
+        return Err("Refused: that path is denied.".into());
+    }
+    let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+    if crate::permissions::path_denied(&canon, denied) {
+        return Err("Refused: that path is denied.".into());
+    }
+    Ok(canon)
+}
+
 /// show_image and send_file for whoever calls them: the result for the caller, or an error result.
 /// `from` goes into the event: a shikigami's or session's picture names it and stays in the chat lane, so it never moves the dispatcher's turn.
 pub fn share(
@@ -367,14 +383,10 @@ pub fn share(
     from: Value,
 ) -> Value {
     let caption = chars(&arg(a, "caption"), 300);
-    let expanded = std::path::PathBuf::from(crate::paths::expand(&arg(a, "path")));
-    if crate::permissions::path_denied(&expanded, denied) {
-        return text("Refused: that path is denied.", true);
-    }
-    let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
-    if crate::permissions::path_denied(&canon, denied) {
-        return text("Refused: that path is denied.", true);
-    }
+    let canon = match check_allowed_path(&arg(a, "path"), denied, false) {
+        Ok(p) => p,
+        Err(e) => return text(&e, true),
+    };
     let path = canon.as_path();
     let mut ev = match tool {
         "show_image" => {
@@ -437,18 +449,10 @@ pub fn share_artifact(
     let saved = if let Some(body) = content.filter(|s| !s.is_empty()) {
         artifacts.save(kind, body.as_bytes())
     } else {
-        let expanded = std::path::PathBuf::from(crate::paths::expand(raw_path.trim()));
-        if !expanded.is_absolute() {
-            return text("Refused: path must be absolute.", true);
+        match check_allowed_path(raw_path.trim(), denied, true) {
+            Ok(canon) => artifacts.save_file(kind, &canon),
+            Err(e) => return text(&e, true),
         }
-        if crate::permissions::path_denied(&expanded, denied) {
-            return text("Refused: that path is denied.", true);
-        }
-        let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
-        if crate::permissions::path_denied(&canon, denied) {
-            return text("Refused: that path is denied.", true);
-        }
-        artifacts.save_file(kind, &canon)
     };
     let (aid, kind, size) = match saved {
         Ok(res) => res,
@@ -638,16 +642,11 @@ fn upper_first(s: &str) -> String {
     it.next().map(|c| c.to_uppercase().chain(it).collect()).unwrap_or_default()
 }
 
-/// The shikigami MCP server spec for one worker: `message_peer` is listed when it has peers or channels, and `broadcast_channel` only when it has channels.
-pub fn shikigami_spec(has_peers: bool, has_channels: bool) -> Value {
+/// The shikigami MCP server spec for one worker: `message_peer` is listed only when it has linked peers.
+pub fn shikigami_spec(has_peers: bool) -> Value {
     let mut spec = SERVER["shikigami"].clone();
-    if let Some(tools) = spec["tools"].as_array_mut() {
-        if !has_peers && !has_channels {
-            tools.retain(|t| t["name"] != "message_peer");
-        }
-        if !has_channels {
-            tools.retain(|t| t["name"] != "broadcast_channel");
-        }
+    if !has_peers && let Some(tools) = spec["tools"].as_array_mut() {
+        tools.retain(|t| t["name"] != "message_peer");
     }
     spec
 }
@@ -680,36 +679,6 @@ fn parse_worker_targets(a: &Value) -> Result<(Vec<String>, bool), String> {
     Ok((out, is_batch))
 }
 
-/// Parses optional `channels` (array) and/or `channel` (single string shorthand) tool arguments.
-fn parse_channels_arg(a: &Value) -> Result<Option<Vec<String>>, String> {
-    let mut provided = false;
-    let mut out = vec![];
-    match a.get("channels") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(items)) => {
-            provided = true;
-            for item in items {
-                let s = as_text(item);
-                if !s.trim().is_empty() {
-                    out.push(s);
-                }
-            }
-        }
-        Some(_) => return Err("channels must be a list of channel names.".into()),
-    }
-    match a.get("channel") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(s)) => {
-            provided = true;
-            if !s.trim().is_empty() {
-                out.push(s.clone());
-            }
-        }
-        Some(_) => return Err("channel must be a channel name string.".into()),
-    }
-    Ok(provided.then_some(out))
-}
-
 fn parse_u64_val(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
@@ -723,12 +692,6 @@ fn parse_u32_range(a: &Value, key: &str, max: Option<u32>, err: &str) -> Result<
             .map(Some)
             .ok_or_else(|| err.to_string()),
     }
-}
-
-/// Parses optional `max_channel_messages` within `[1, HARD_MAX_CHANNEL_MESSAGES]`.
-fn parse_max_channel_messages(a: &Value) -> Result<Option<u32>, String> {
-    let cap = crate::workers::HARD_MAX_CHANNEL_MESSAGES;
-    parse_u32_range(a, "max_channel_messages", Some(cap), &format!("max_channel_messages must be an integer between 1 and {cap}."))
 }
 
 /// The summon tool as listed: tools.json's with the plan's models and contexts, plus a tools option when plugins can be granted and a harness option when config has ACP agents.
@@ -830,9 +793,21 @@ fn summon_spec_with(
 
 impl Tools {
     /// One JSON-RPC message; None for a notification.
+    /// Builds the full tool schema lazily only for `initialize` / `tools/list`, skipping `tools.json` cloning on `tools/call`.
     pub async fn handle(self: Arc<Self>, message: Value) -> Option<Value> {
-        let spec = self.spec();
-        serve(&spec, message, |name, args| async move { self.call(&name, &args).await }).await
+        let id = message.get("id").cloned()?;
+        match message["method"].as_str().unwrap_or("") {
+            "ping" => Some(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
+            "tools/call" => {
+                let name = message["params"]["name"].as_str().unwrap_or("").to_string();
+                let res = self.call(&name, &message["params"]["arguments"]).await;
+                Some(json!({"jsonrpc": "2.0", "id": id, "result": res}))
+            }
+            _ => {
+                let spec = self.spec();
+                serve(&spec, message, |name, args| async move { self.call(&name, &args).await }).await
+            }
+        }
     }
 
     /// The server as the harness sees it: summon offers the plugins' tool groups and config `[agents]`, and the watch tool lists the plugins' triggers too.
@@ -891,144 +866,8 @@ impl Tools {
             "ask" => self.ask(a).await,
             "secret" => self.secrets.tool(a).await,
             "threads" => self.threads(a).await,
-            "message" => {
-                let (targets, is_batch) = match parse_worker_targets(a) {
-                    Ok(v) => v,
-                    Err(e) => return text(&e, true),
-                };
-                let tid = arg(a, "task_id");
-                let msg_text = arg(a, "text");
-                if is_batch && targets.len() > 1 && (flag(&a["rotate"]) || !tid.is_empty()) {
-                    return text("Batch message (multiple workers) does not support task_id or rotate.", true);
-                }
-                if !is_batch || (targets.len() == 1 && (flag(&a["rotate"]) || !tid.is_empty())) {
-                    let Some(w) = self.pool.find(&targets[0]) else { return text("No such shikigami.", true) };
-                    if flag(&a["rotate"]) {
-                        let prev_name = w.name();
-                        let prev_id = w.id.clone();
-                        return match self
-                            .pool
-                            .rotate(&w, msg_text, (!tid.is_empty()).then_some(tid), MAX_RUNNING, flag(&a["confirmed"]))
-                            .await
-                        {
-                            Ok(fresh) => {
-                                let r = fresh.rec();
-                                text(
-                                    &format!(
-                                        "Rotated {} ({}) -> fresh {} ({}) in {} with handoff.",
-                                        prev_name, prev_id, r.name, fresh.id, r.cwd
-                                    ),
-                                    false,
-                                )
-                            }
-                            Err(e) => text(&format!("Could not rotate {prev_name}: {e}"), true),
-                        };
-                    }
-                    let prev_task = self.pool.current(&w.id).map(|(id, _)| id);
-                    let switching_task = !tid.is_empty() && prev_task.as_deref() != Some(tid.as_str());
-                    // The board moves before the message goes, so the turn it starts follows the new item.
-                    let mut on = String::new();
-                    if !tid.is_empty() {
-                        match self.board.lock().unwrap().give(&w.id, &w.name(), &tid) {
-                            Ok(t) => on = format!(" {} {} runs on it.", t.id, t.title),
-                            Err(e) => return text(&format!("Not sent: {e}"), true),
-                        }
-                    }
-                    let w_stats = w.clone();
-                    let (ctx_used, compactions) =
-                        tokio::task::spawn_blocking(move || w_stats.freshness_stats()).await.unwrap_or((0, 0));
-                    let asked = w.state() == "asking";
-                    return match w.send(&msg_text, None, vec![]).await {
-                        Ok(()) => {
-                            // A message to a shikigami that asks answers it: its open card in the chat settles.
-                            if asked {
-                                let _ = self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
-                            }
-                            let mut said = format!("Sent to {}.{on}", w.name());
-                            if let Some(notice) =
-                                freshness_notice(&w.name(), &w.id, switching_task, ctx_used, compactions)
-                            {
-                                said += &format!("\n\n{notice}");
-                            }
-                            text(&said, false)
-                        }
-                        Err(e) => text(&e, true),
-                    };
-                }
-                let mut seen = std::collections::HashSet::new();
-                let mut lines = vec![];
-                let (mut sent, mut had_err) = (0usize, false);
-                for key in targets {
-                    let Some(w) = self.pool.find(&key) else {
-                        lines.push(format!("{key}: no such shikigami"));
-                        had_err = true;
-                        continue;
-                    };
-                    if !seen.insert(w.id.clone()) {
-                        continue;
-                    }
-                    let w_stats = w.clone();
-                    let (ctx_used, compactions) =
-                        tokio::task::spawn_blocking(move || w_stats.freshness_stats()).await.unwrap_or((0, 0));
-                    let asked = w.state() == "asking";
-                    match w.send(&msg_text, None, vec![]).await {
-                        Ok(()) => {
-                            if asked {
-                                let _ = self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
-                            }
-                            let mut line = format!("{}: sent", w.name());
-                            if let Some(notice) = freshness_notice(&w.name(), &w.id, false, ctx_used, compactions) {
-                                line.push_str(&format!(" ({notice})"));
-                            }
-                            lines.push(line);
-                            sent += 1;
-                        }
-                        Err(e) => {
-                            lines.push(format!("{}: {e}", w.name()));
-                            had_err = true;
-                        }
-                    }
-                }
-                text(&lines.join("\n"), sent == 0 && had_err)
-            }
-            "stop" => {
-                let (targets, is_batch) = match parse_worker_targets(a) {
-                    Ok(v) => v,
-                    Err(e) => return text(&e, true),
-                };
-                if !is_batch {
-                    let Some(w) = self.pool.find(&targets[0]) else { return text("No such shikigami.", true) };
-                    let state = w.state();
-                    if !crate::workers::stoppable(&state) {
-                        return text(&format!("{} is not running ({state}).", w.name()), false);
-                    }
-                    w.stop().await;
-                    return text(&format!("Stopping {}.", w.name()), false);
-                }
-                let mut seen = std::collections::HashSet::new();
-                let mut lines = vec![];
-                let (mut ok_count, mut had_err) = (0usize, false);
-                for key in targets {
-                    let Some(w) = self.pool.find(&key) else {
-                        lines.push(format!("{key}: no such shikigami"));
-                        had_err = true;
-                        continue;
-                    };
-                    if !seen.insert(w.id.clone()) {
-                        continue;
-                    }
-                    let state = w.state();
-                    if !crate::workers::stoppable(&state) {
-                        lines.push(format!("{}: not running ({state})", w.name()));
-                        ok_count += 1;
-                        continue;
-                    }
-                    w.stop().await;
-                    lines.push(format!("{}: stopping", w.name()));
-                    ok_count += 1;
-                }
-                text(&lines.join("\n"), ok_count == 0 && had_err)
-            }
+            "message" => self.message_workers(a).await,
+            "stop" => self.stop_workers(a).await,
             "adopt" => {
                 let contexts = crate::plan::get().contexts();
                 if !arg(a, "context").is_empty() && !contexts.contains(&arg(a, "context").as_str()) {
@@ -1082,26 +921,8 @@ impl Tools {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
                 let (effort, model) = (arg(a, "effort"), arg(a, "model"));
                 let quiet = a.get("quiet").and_then(Value::as_bool);
-                let channels = match parse_channels_arg(a) {
-                    Ok(c) => c,
-                    Err(e) => return text(&format!("Could not tune: {e}"), true),
-                };
-                let max_channel_messages = match parse_max_channel_messages(a) {
-                    Ok(m) => m,
-                    Err(e) => return text(&format!("Could not tune: {e}"), true),
-                };
                 let pick = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
-                match w
-                    .tune(
-                        pick(&effort).as_deref(),
-                        pick(&model).as_deref(),
-                        quiet,
-                        channels,
-                        max_channel_messages,
-                        "seimei",
-                    )
-                    .await
-                {
+                match w.tune(pick(&effort).as_deref(), pick(&model).as_deref(), quiet, "seimei").await {
                     Err(e) => text(&e, true),
                     Ok(changed) if changed.is_empty() => text(&format!("{} already runs like that.", w.name()), false),
                     Ok(changed) => {
@@ -1129,6 +950,92 @@ impl Tools {
                     .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
             }
         }
+    }
+
+    async fn send_one(&self, w: &Arc<Worker>, msg: &str, switching_task: bool) -> Result<Option<String>, String> {
+        let w_stats = w.clone();
+        let (ctx_used, compactions) =
+            tokio::task::spawn_blocking(move || w_stats.freshness_stats()).await.unwrap_or((0, 0));
+        let asked = w.state() == "asking";
+        w.send(msg, None, vec![]).await?;
+        if asked {
+            let _ = self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
+        }
+        Ok(freshness_notice(&w.name(), &w.id, switching_task, ctx_used, compactions))
+    }
+
+    async fn message_workers(&self, a: &Value) -> Value {
+        let (targets, is_batch) = match parse_worker_targets(a) {
+            Ok(v) => v,
+            Err(e) => return text(&e, true),
+        };
+        let (tid, msg, rotate) = (arg(a, "task_id"), arg(a, "text"), flag(&a["rotate"]));
+        if is_batch && targets.len() > 1 && (rotate || !tid.is_empty()) {
+            return text("Batch message (multiple workers) does not support task_id or rotate.", true);
+        }
+        if !is_batch || (targets.len() == 1 && (rotate || !tid.is_empty())) {
+            let Some(w) = self.pool.find(&targets[0]) else { return text("No such shikigami.", true) };
+            if rotate {
+                let (prev_name, prev_id) = (w.name(), w.id.clone());
+                return match self.pool.rotate(&w, msg, (!tid.is_empty()).then_some(tid), MAX_RUNNING, flag(&a["confirmed"])).await {
+                    Ok(f) => text(&format!("Rotated {prev_name} ({prev_id}) -> fresh {} ({}) in {} with handoff.", f.name(), f.id, f.rec().cwd), false),
+                    Err(e) => text(&format!("Could not rotate {prev_name}: {e}"), true),
+                };
+            }
+            let switching = !tid.is_empty() && self.pool.current(&w.id).map(|(id, _)| id).as_deref() != Some(tid.as_str());
+            let mut on = String::new();
+            if !tid.is_empty() {
+                match self.board.lock().unwrap().give(&w.id, &w.name(), &tid) {
+                    Ok(t) => on = format!(" {} {} runs on it.", t.id, t.title),
+                    Err(e) => return text(&format!("Not sent: {e}"), true),
+                }
+            }
+            return match self.send_one(&w, &msg, switching).await {
+                Ok(notice) => {
+                    let mut said = format!("Sent to {}.{on}", w.name());
+                    if let Some(n) = notice { said += &format!("\n\n{n}"); }
+                    text(&said, false)
+                }
+                Err(e) => text(&e, true),
+            };
+        }
+        let (mut seen, mut lines, mut sent, mut had_err) = (std::collections::HashSet::new(), vec![], 0usize, false);
+        for key in targets {
+            let Some(w) = self.pool.find(&key) else { lines.push(format!("{key}: no such shikigami")); had_err = true; continue };
+            if !seen.insert(w.id.clone()) { continue; }
+            match self.send_one(&w, &msg, false).await {
+                Ok(notice) => {
+                    lines.push(notice.map_or_else(|| format!("{}: sent", w.name()), |n| format!("{}: sent ({n})", w.name())));
+                    sent += 1;
+                }
+                Err(e) => { lines.push(format!("{}: {e}", w.name())); had_err = true; }
+            }
+        }
+        text(&lines.join("\n"), sent == 0 && had_err)
+    }
+
+    async fn stop_workers(&self, a: &Value) -> Value {
+        let (targets, is_batch) = match parse_worker_targets(a) {
+            Ok(v) => v,
+            Err(e) => return text(&e, true),
+        };
+        if !is_batch {
+            let Some(w) = self.pool.find(&targets[0]) else { return text("No such shikigami.", true) };
+            let st = w.state();
+            if !crate::workers::stoppable(&st) { return text(&format!("{} is not running ({st}).", w.name()), false); }
+            w.stop().await;
+            return text(&format!("Stopping {}.", w.name()), false);
+        }
+        let (mut seen, mut lines, mut ok_count, mut had_err) = (std::collections::HashSet::new(), vec![], 0usize, false);
+        for key in targets {
+            let Some(w) = self.pool.find(&key) else { lines.push(format!("{key}: no such shikigami")); had_err = true; continue };
+            if !seen.insert(w.id.clone()) { continue; }
+            let st = w.state();
+            if crate::workers::stoppable(&st) { w.stop().await; lines.push(format!("{}: stopping", w.name())); }
+            else { lines.push(format!("{}: not running ({st})", w.name())); }
+            ok_count += 1;
+        }
+        text(&lines.join("\n"), ok_count == 0 && had_err)
     }
 
     /// The question card AskUserQuestion raises, for a harness without one: the user's pick, or why there is none.
@@ -1191,14 +1098,6 @@ impl Tools {
             Ok(n) => n,
             Err(e) => return text(&e, true),
         };
-        let channels = match parse_channels_arg(a) {
-            Ok(c) => c.unwrap_or_default(),
-            Err(e) => return text(&format!("Could not summon: {e}"), true),
-        };
-        let max_channel_messages = match parse_max_channel_messages(a) {
-            Ok(m) => m,
-            Err(e) => return text(&format!("Could not summon: {e}"), true),
-        };
         let context =
             opt("context").unwrap_or_else(|| crate::plan::get().contexts().last().copied().unwrap_or("256k").into());
         let task_brief = arg(a, "task");
@@ -1226,8 +1125,6 @@ impl Tools {
             role: opt("role"),
             can_message,
             max_peer_turns,
-            channels,
-            max_channel_messages,
             lock,
             after,
             after_handoff,
@@ -1290,11 +1187,6 @@ impl Tools {
                 })
                 .collect();
             said += &format!(" Linked peers: {}.", peers.join(", "));
-        }
-        if !r.channels.is_empty() {
-            let chs: Vec<String> = r.channels.iter().map(|c| format!("#{c}")).collect();
-            let cap = r.max_channel_messages.unwrap_or(crate::workers::DEFAULT_MAX_CHANNEL_MESSAGES);
-            said += &format!(" Channels: {} (max {cap} msgs).", chs.join(", "));
         }
         if let Some(t) = &r.worktree {
             let from_ref = opt("base_ref").map(|b| format!(" (base {b})")).unwrap_or_default();
@@ -2110,60 +2002,89 @@ fn ago(s: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    struct TmpDir(PathBuf);
+    impl TmpDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("seimei-{tag}-{}", crate::util::uuid4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl std::ops::Deref for TmpDir {
+        type Target = Path;
+        fn deref(&self) -> &Path { &self.0 }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn seed_workers(dir: &Path, rows: &[(&str, &str, &str)]) {
+        let list: Vec<Value> = rows.iter().map(|(id, name, state)| json!({
+            "id": id, "name": name, "task": "t", "cwd": dir.display().to_string(),
+            "model": "opus", "context_cap": "256k", "session_id": format!("s-{id}"),
+            "state": state, "created": 1.0, "updated": 1.0
+        })).collect();
+        std::fs::write(dir.join("workers.json"), Value::Array(list).to_string()).unwrap();
+    }
+
+    fn make_test_tools(dir: &Path) -> Arc<Tools> {
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), Some(events.clone()))));
+        let usage = Arc::new(Usage::new(dir, Some(events.clone())));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let parts = crate::workers::Parts {
+            events: events.clone(), board: board.clone(), usage: usage.clone(), approvals: approvals.clone(),
+            audit: Arc::new(crate::audit::Audit::new(dir)), terminal: String::new(),
+            plugins: Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), dir, &[])),
+        };
+        let pool = Pool::new(dir, "default", "test", parts).unwrap();
+        let push = Push::new(events.clone(), None, crate::push::Fcm::new(dir.join("fcm.json")), crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"));
+        Arc::new(Tools {
+            line: Default::default(), adopter: Adopter::new(pool.clone(), approvals.clone(), dir),
+            watches: Arc::new(Watches::new(&dir.join("watches.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(), uploads: pool.uploads.clone(), artifacts: pool.artifacts.clone(), pool,
+            worker_events: Arc::new(WorkerEvents::new(events.clone())), events: events.clone(), board, usage,
+            cost: Arc::new(Cost::new(dir)), secrets: Arc::new(crate::secrets::Secrets::new(dir, events, approvals)),
+            push, ask: false, offer: Default::default(),
+        })
+    }
 
     #[cfg(unix)]
     #[test]
     fn share_refuses_denied_paths_and_symlinks() {
-        let base = std::env::temp_dir().join(format!("seimei-share-deny-{}", crate::util::uuid4()));
+        let base = TmpDir::new("share-deny");
         let secrets = base.join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
-        let secret = secrets.join("api_key");
+        let (secret, link) = (secrets.join("api_key"), base.join("escape.txt"));
         std::fs::write(&secret, "super-secret").unwrap();
-        let link = base.join("escape.txt");
         std::os::unix::fs::symlink(&secret, &link).unwrap();
-
-        let events = EventLog::open(&base.join("events.jsonl")).unwrap();
-        let files = Files::new(&base);
-        let uploads = Uploads::new(&base);
+        let (events, files, uploads) = (EventLog::open(&base.join("events.jsonl")).unwrap(), Files::new(&base), Uploads::new(&base));
         let denied = vec![format!("{}/", secrets.display())];
-
-        for (tool, path) in [
-            ("send_file", &secret),
-            ("show_image", &secret),
-            ("send_file", &link),
-            ("show_image", &link),
-        ] {
+        for (tool, path) in [("send_file", &secret), ("show_image", &secret), ("send_file", &link), ("show_image", &link)] {
             let res = share(&events, &files, &uploads, &denied, tool, &json!({"path": path}), json!({}));
-            assert_eq!(res["isError"], true, "{tool} on {}: {res}", path.display());
-            assert!(res["content"][0]["text"].as_str().unwrap().contains("denied"), "{res}");
+            assert!(res["isError"] == true && res["content"][0]["text"].as_str().unwrap().contains("denied"), "{res}");
         }
-        assert!(events.after(0).is_empty(), "refused share must not emit chat events");
-
-        let _ = std::fs::remove_dir_all(&base);
+        assert!(events.after(0).is_empty());
     }
 
     #[cfg(unix)]
     #[test]
     fn share_artifact_validates_and_round_trips_events() {
-        let base = std::env::temp_dir().join(format!("seimei-artifact-tool-{}", crate::util::uuid4()));
+        let base = TmpDir::new("artifact-tool");
         let secrets = base.join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
-        let secret_html = secrets.join("leak.html");
+        let (secret_html, link_html) = (secrets.join("leak.html"), base.join("link.html"));
         std::fs::write(&secret_html, "<p>secret</p>").unwrap();
-        let link_html = base.join("link.html");
         std::os::unix::fs::symlink(&secret_html, &link_html).unwrap();
-
         let log_path = base.join("events.jsonl");
-        let events = EventLog::open(&log_path).unwrap();
-        let artifacts = Artifacts::new(&base);
+        let (events, artifacts) = (EventLog::open(&log_path).unwrap(), Artifacts::new(&base));
         let denied = vec![format!("{}/", secrets.display())];
-
-        // Validation failures must not emit events.
-        let bad_svg = base.join("bad.svg");
+        let (bad_svg, big_html) = (base.join("bad.svg"), base.join("big.html"));
         std::fs::write(&bad_svg, [0xffu8, 0xfe, 0xfd]).unwrap();
-        let big_html = base.join("big.html");
         std::fs::write(&big_html, vec![b'x'; crate::artifacts::MAX_BYTES + 1]).unwrap();
-        let bad_cases = [
+        for args in [
             json!({"title": "", "kind": "html", "content": "<p>x</p>"}),
             json!({"title": "Bad kind", "kind": "js", "content": "alert(1)"}),
             json!({"title": "Missing body", "kind": "html"}),
@@ -2174,105 +2095,55 @@ mod tests {
             json!({"title": "Bad utf8", "kind": "svg", "path": bad_svg}),
             json!({"title": "Too big inline", "kind": "html", "content": "a".repeat(crate::artifacts::MAX_BYTES + 1)}),
             json!({"title": "Too big file", "kind": "html", "path": big_html}),
-        ];
-        for args in bad_cases {
-            let res = share_artifact(&events, &artifacts, &denied, &args, json!({}));
-            assert_eq!(res["isError"], true, "expected error for {args}: {res}");
+        ] {
+            assert_eq!(share_artifact(&events, &artifacts, &denied, &args, json!({}))["isError"], true, "{args}");
         }
-        assert!(events.after(0).is_empty(), "invalid show_artifact calls must not emit events");
+        assert!(events.after(0).is_empty());
 
-        // An event-lane turn moves to chat when an artifact is shown.
-        events.set_turn(serde_json::Map::from_iter([
-            ("lane".into(), json!("t")),
-            ("turn".into(), json!(7)),
-            ("why".into(), json!("worker done")),
-        ]));
+        events.set_turn(serde_json::Map::from_iter([("lane".into(), json!("t")), ("turn".into(), json!(7)), ("why".into(), json!("worker done"))]));
         let html = "<!doctype html><h1>Demo</h1><script>console.log(1)</script>";
-        let res = share_artifact(
-            &events,
-            &artifacts,
-            &denied,
-            &json!({"title": "Demo Card", "kind": "html", "content": html}),
-            json!({}),
-        );
-        assert_eq!(res["isError"], false, "{res}");
-
+        assert_eq!(share_artifact(&events, &artifacts, &denied, &json!({"title": "Demo Card", "kind": "html", "content": html}), json!({}))["isError"], false);
         let svg_path = base.join("chart.svg");
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"5\"/></svg>";
         std::fs::write(&svg_path, svg).unwrap();
-        let res2 = share_artifact(
-            &events,
-            &artifacts,
-            &denied,
-            &json!({"title": "Chart", "kind": "svg", "path": svg_path}),
-            json!({"from": "worker-1", "worker": "w1", "lane": "c"}),
-        );
-        assert_eq!(res2["isError"], false, "{res2}");
+        assert_eq!(share_artifact(&events, &artifacts, &denied, &json!({"title": "Chart", "kind": "svg", "path": svg_path}), json!({"from": "worker-1", "worker": "w1", "lane": "c"}))["isError"], false);
 
-        // Re-open the log from disk to verify JSONL persistence round-trip.
         drop(events);
-        let reopened = EventLog::open(&log_path).unwrap();
-        let all = reopened.after(0);
+        let all = EventLog::open(&log_path).unwrap().after(0);
         assert_eq!(all.len(), 2);
-        let e1 = &all[0];
-        let aid1 = e1["artifact"].as_str().unwrap();
-        assert_eq!(e1["type"], "artifact");
-        assert_eq!(e1["title"], "Demo Card");
-        assert_eq!(e1["kind"], "html");
-        assert_eq!(e1["size"], html.len());
-        assert_eq!(e1["url"], format!("/api/artifacts/{aid1}"));
-        assert_eq!(e1["lane"], "c");
-        assert!(e1["id"].as_i64().unwrap() > 0);
+        let aid1 = all[0]["artifact"].as_str().unwrap();
+        assert_eq!((&all[0]["type"], &all[0]["title"], &all[0]["kind"], &all[0]["size"], &all[0]["url"], &all[0]["lane"]), (&json!("artifact"), &json!("Demo Card"), &json!("html"), &json!(html.len()), &json!(format!("/api/artifacts/{aid1}")), &json!("c")));
+        assert!(all[0]["id"].as_i64().unwrap() > 0);
         let (p1, k1) = artifacts.load(aid1).unwrap();
-        assert_eq!(k1, "html");
-        assert_eq!(std::fs::read_to_string(p1).unwrap(), html);
-
-        let e2 = &all[1];
-        let aid2 = e2["artifact"].as_str().unwrap();
-        assert_eq!((&e2["type"], &e2["kind"], &e2["from"]), (&json!("artifact"), &json!("svg"), &json!("worker-1")));
-        assert_eq!(e2["url"], format!("/api/artifacts/{aid2}"));
-
-        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((k1, std::fs::read_to_string(p1).unwrap().as_str()), ("html", html));
+        let aid2 = all[1]["artifact"].as_str().unwrap();
+        assert_eq!((&all[1]["type"], &all[1]["kind"], &all[1]["from"], &all[1]["url"]), (&json!("artifact"), &json!("svg"), &json!("worker-1"), &json!(format!("/api/artifacts/{aid2}"))));
     }
 
     #[test]
     fn peek_log_helpers_recover_reports_past_404_and_deep_tool_tails() {
-        let dir = std::env::temp_dir().join(format!("seimei-peek-log-{}", crate::util::uuid4()));
+        let dir = TmpDir::new("peek-log");
         let workers = dir.join("workers");
         std::fs::create_dir_all(&workers).unwrap();
         let log = workers.join("deadbeef.jsonl");
-
-        // Write an early full report, >550 tool lines, then an upstream 404 stub at the end.
         let mut lines = vec![
             json!({"id": 1, "type": "user", "text": "audit the repo"}).to_string(),
             json!({"id": 2, "type": "assistant", "text": "Full audit report: all checks passed."}).to_string(),
         ];
-        for i in 3..560 {
-            lines.push(json!({"id": i, "type": "tool", "name": "Read", "summary": format!("file-{i}.rs")}).to_string());
-        }
+        for i in 3..560 { lines.push(json!({"id": i, "type": "tool", "name": "Read", "summary": format!("file-{i}.rs")}).to_string()); }
         lines.push(json!({"id": 560, "type": "tool_result", "error": true, "text": "exit 1"}).to_string());
         lines.push(json!({"id": 561, "type": "assistant", "text": "⚠ NOT_FOUND (code 404)"}).to_string());
         std::fs::write(&log, lines.join("\n") + "\n").unwrap();
 
         assert_eq!(peek_log_last_assistant(&log).as_deref(), Some("Full audit report: all checks passed."));
         let recent = peek_log_recent(&log, 3);
-        assert_eq!(recent.len(), 3, "{recent:?}");
-        assert!(recent[0].starts_with("[tool] Read: file-559.rs"), "{recent:?}");
-        assert_eq!(recent[1], "[tool error] exit 1");
-        assert_eq!(recent[2], "[assistant] ⚠ NOT_FOUND (code 404)");
-
-        // Path traversal is refused; valid worker id resolves to workers/<id>.jsonl.
-        assert_eq!(safe_worker_log(&dir, "deadbeef"), Some(log));
-        assert_eq!(safe_worker_log(&dir, "../deadbeef"), None);
-        assert_eq!(safe_worker_log(&dir, "a/b"), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(recent.len() == 3 && recent[0].starts_with("[tool] Read: file-559.rs") && recent[1] == "[tool error] exit 1" && recent[2] == "[assistant] ⚠ NOT_FOUND (code 404)");
+        assert_eq!((safe_worker_log(&dir, "deadbeef"), safe_worker_log(&dir, "../deadbeef"), safe_worker_log(&dir, "a/b")), (Some(log), None, None));
     }
 
     #[test]
     fn handoff_extracts_deduped_edited_files_and_compact_summary() {
-        let dir = std::env::temp_dir().join(format!("seimei-handoff-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TmpDir::new("handoff");
         let log = dir.join("w1.jsonl");
         let mut rows = vec![
             json!({"id": 1, "type": "tool", "name": "Read", "summary": "src/ignored.rs"}).to_string(),
@@ -2280,297 +2151,104 @@ mod tests {
             json!({"id": 3, "type": "tool", "name": "Write", "summary": "src/b.rs"}).to_string(),
             json!({"id": 4, "type": "tool", "name": "edit_file", "summary": "src/a.rs"}).to_string(),
         ];
-        for i in 0..25 {
-            rows.push(json!({"id": 10 + i, "type": "tool", "name": "Write", "summary": format!("src/f{i}.rs")}).to_string());
-        }
+        for i in 0..25 { rows.push(json!({"id": 10 + i, "type": "tool", "name": "Write", "summary": format!("src/f{i}.rs")}).to_string()); }
         std::fs::write(&log, rows.join("\n") + "\n").unwrap();
-
         let (files, overflow) = edited_files_from_log(&log, HANDOFF_FILES_MAX);
-        assert_eq!(files.len(), HANDOFF_FILES_MAX);
-        assert_eq!(files[0], "src/a.rs");
-        assert_eq!(files[1], "src/b.rs");
-        assert!(!files.iter().any(|f| f.contains("ignored")), "{files:?}");
-        assert_eq!(overflow, 7);
-
+        assert!(files.len() == HANDOFF_FILES_MAX && files[0] == "src/a.rs" && files[1] == "src/b.rs" && !files.iter().any(|f| f.contains("ignored")) && overflow == 7);
         let block = format_handoff("scout", "w1", Some(&"R".repeat(HANDOFF_SUMMARY_MAX + 50)), &files, overflow);
-        assert!(block.starts_with("## Handoff from scout (w1)\nFinal summary:\n"), "{block}");
-        assert!(block.contains("..."), "{block}");
-        assert!(block.contains("- src/a.rs\n- src/b.rs"), "{block}");
-        assert!(block.contains("- (+7 more)"), "{block}");
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(block.starts_with("## Handoff from scout (w1)\nFinal summary:\n") && block.contains("...") && block.contains("- src/a.rs\n- src/b.rs") && block.contains("- (+7 more)"));
     }
 
     #[test]
     fn agy_summon_schema_uses_neon_guidance_and_drops_haiku_subagent_default() {
-        let mut agents = std::collections::BTreeMap::new();
-        agents.insert(
+        let agents = std::collections::BTreeMap::from([(
             "agy".into(),
-            crate::workers::Agent {
-                command: "/home/u/.local/bin/agy".into(),
-                models: vec![
-                    "gemini-4-neon-low".into(),
-                    "gemini-4-neon-medium".into(),
-                    "gemini-4-neon-high".into(),
-                    "gemini-4-neon-xhigh".into(),
-                ],
-                ..Default::default()
-            },
-        );
-        let spec = summon_spec_with(&[], &agents, Some("acp:agy"));
-        let props = &spec["inputSchema"]["properties"];
+            crate::workers::Agent { command: "/home/u/.local/bin/agy".into(), models: ["low", "medium", "high", "xhigh"].map(|s| format!("gemini-4-neon-{s}")).to_vec(), ..Default::default() },
+        )]);
+        let props = &summon_spec_with(&[], &agents, Some("acp:agy"))["inputSchema"]["properties"];
         let desc = props["model"]["description"].as_str().unwrap_or("");
-        assert!(desc.contains("high for ML/kernel/forensics/adversarial gates"), "{desc}");
-        assert!(desc.contains("never xhigh on visual or iterative work"), "{desc}");
-        assert!(props["subagent_model"].get("default").is_none(), "stale haiku default must be removed");
-        assert!(props["subagent_model"].get("enum").is_none(), "stale model enum must be removed on ACP");
-        assert_eq!(props["role"]["enum"], json!(["build", "gate"]));
+        assert!(desc.contains("high for ML/kernel/forensics/adversarial gates") && desc.contains("never xhigh on visual or iterative work"));
+        assert!(props["subagent_model"].get("default").is_none() && props["subagent_model"].get("enum").is_none() && props["role"]["enum"] == json!(["build", "gate"]));
     }
 
     #[test]
     fn freshness_notice_triggers_on_stale_task_switch_and_three_compactions() {
-        assert_eq!(freshness_notice("w", "id1", false, 250_000, 1), None);
-        assert_eq!(freshness_notice("w", "id1", true, 150_000, 0), None);
-        assert!(
-            freshness_notice("w", "id1", true, 210_000, 0)
-                .is_some_and(|m| m.contains("switching tasks") && m.contains("rotate=true"))
-        );
-        assert!(
-            freshness_notice("w", "id1", true, 90_000, 1)
-                .is_some_and(|m| m.contains("switching tasks") && m.contains("handoff_from=\"id1\""))
-        );
-        assert!(
-            freshness_notice("w", "id1", false, 100_000, 3)
-                .is_some_and(|m| m.contains("3 compactions") && m.contains("rotate=true"))
-        );
+        assert_eq!((freshness_notice("w", "id1", false, 250_000, 1), freshness_notice("w", "id1", true, 150_000, 0)), (None, None));
+        assert!(freshness_notice("w", "id1", true, 210_000, 0).is_some_and(|m| m.contains("switching tasks") && m.contains("rotate=true")));
+        assert!(freshness_notice("w", "id1", true, 90_000, 1).is_some_and(|m| m.contains("switching tasks") && m.contains("handoff_from=\"id1\"")));
+        assert!(freshness_notice("w", "id1", false, 100_000, 3).is_some_and(|m| m.contains("3 compactions") && m.contains("rotate=true")));
     }
 
     #[test]
     fn shikigami_spec_gates_message_peer_and_summon_lists_peer_fields() {
-        let without = shikigami_spec(false, false);
-        let names_without: Vec<&str> = without["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert!(!names_without.contains(&"message_peer"), "{names_without:?}");
-        assert!(!names_without.contains(&"broadcast_channel"), "{names_without:?}");
-        assert!(names_without.contains(&"ask"), "{names_without:?}");
-
-        let peers_only = shikigami_spec(true, false);
-        let names_peers: Vec<&str> = peers_only["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert!(names_peers.contains(&"message_peer"), "{names_peers:?}");
-        assert!(!names_peers.contains(&"broadcast_channel"), "{names_peers:?}");
+        let names = |spec: &Value| spec["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect::<Vec<_>>();
+        let without = names(&shikigami_spec(false));
+        assert!(!without.contains(&"message_peer".into()) && without.contains(&"ask".into()));
+        let peers_only = shikigami_spec(true);
+        assert!(names(&peers_only).contains(&"message_peer".into()));
         let mp = peers_only["tools"].as_array().unwrap().iter().find(|t| t["name"] == "message_peer").unwrap();
-        assert_eq!(mp["inputSchema"]["required"], json!(["worker", "text"]));
-        assert_eq!(mp["inputSchema"]["properties"]["rotate"]["type"], "boolean");
-
-        let with_chan = shikigami_spec(false, true);
-        let names_chan: Vec<&str> = with_chan["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert!(names_chan.contains(&"message_peer"), "{names_chan:?}");
-        assert!(names_chan.contains(&"broadcast_channel"), "{names_chan:?}");
-        let bc = with_chan["tools"].as_array().unwrap().iter().find(|t| t["name"] == "broadcast_channel").unwrap();
-        assert_eq!(bc["inputSchema"]["required"], json!(["channel", "text"]));
-
-        let spec = summon_spec(&[], &[]);
-        let props = &spec["inputSchema"]["properties"];
-        assert_eq!(props["can_message"]["type"], "array");
-        assert_eq!(props["max_peer_turns"]["minimum"], 1);
-        assert_eq!(props["max_peer_turns"]["maximum"], crate::workers::HARD_MAX_PEER_TURNS);
-        assert_eq!(props["channel"]["type"], "string");
-        assert_eq!(props["channels"]["type"], "array");
-        assert_eq!(props["max_channel_messages"]["minimum"], 1);
-        assert_eq!(props["max_channel_messages"]["maximum"], crate::workers::HARD_MAX_CHANNEL_MESSAGES);
+        assert_eq!((&mp["inputSchema"]["required"], &mp["inputSchema"]["properties"]["rotate"]["type"]), (&json!(["worker", "text"]), &json!("boolean")));
+        let props = &summon_spec(&[], &[])["inputSchema"]["properties"];
+        assert_eq!((&props["can_message"]["type"], &props["max_peer_turns"]["minimum"], &props["max_peer_turns"]["maximum"]), (&json!("array"), &json!(1), &json!(crate::workers::HARD_MAX_PEER_TURNS)));
     }
 
     #[test]
     fn whole_window_supports_128k_untruncated_offset_and_tail() {
-        // A 30k-char forensic report fits untruncated in one peek(full=true) call.
         let report_30k = format!("HEADER\n{}\nFOOTER", "x".repeat(30_000));
         let got = whole("w1 is done.", Some(&report_30k), "its log: w1.jsonl");
-        assert!(got.contains("HEADER\n") && got.ends_with("\nFOOTER"), "30k report must not be truncated");
-        assert!(!got.contains("more characters left out"), "{got}");
-
-        // Reports larger than PEEK_FULL_MAX paginate cleanly via offset and tail_chars.
+        assert!(got.contains("HEADER\n") && got.ends_with("\nFOOTER") && !got.contains("more characters left out"));
         let huge = format!("{}END_MARKER", "a".repeat(PEEK_FULL_MAX + 50));
-        let page1 = whole_window("w1", Some(&huge), "w1.jsonl", None, None);
-        assert!(page1.contains("60 more characters left out; all of it is in w1.jsonl"), "{page1}");
+        assert!(whole_window("w1", Some(&huge), "w1.jsonl", None, None).contains("60 more characters left out; all of it is in w1.jsonl"));
         let page2 = whole_window("w1", Some(&huge), "w1.jsonl", Some(PEEK_FULL_MAX), None);
-        assert!(page2.contains("END_MARKER") && !page2.contains("more characters left out"), "{page2}");
+        assert!(page2.contains("END_MARKER") && !page2.contains("more characters left out"));
         let tail = whole_window("w1", Some(&huge), "w1.jsonl", None, Some(25));
-        assert!(tail.contains("tail 25 of") && tail.ends_with("END_MARKER"), "{tail}");
-        let past = whole_window("w1", Some(&huge), "w1.jsonl", Some(PEEK_FULL_MAX + 500), None);
-        assert!(past.contains("past the end"), "{past}");
-    }
-
-    fn make_test_tools(dir: &Path) -> Arc<Tools> {
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), Some(events.clone()))));
-        let usage = Arc::new(Usage::new(dir, Some(events.clone())));
-        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
-        let audit = Arc::new(crate::audit::Audit::new(dir));
-        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), dir, &[]));
-        let parts = crate::workers::Parts {
-            events: events.clone(),
-            board: board.clone(),
-            usage: usage.clone(),
-            approvals: approvals.clone(),
-            audit,
-            terminal: String::new(),
-            plugins,
-        };
-        let pool = Pool::new(dir, "default", "test", parts).unwrap();
-        let push = Push::new(
-            events.clone(),
-            None,
-            crate::push::Fcm::new(dir.join("fcm.json")),
-            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-        );
-        Arc::new(Tools {
-            line: Default::default(),
-            adopter: Adopter::new(pool.clone(), approvals.clone(), dir),
-            watches: Arc::new(Watches::new(&dir.join("watches.json"), push.clone(), Box::new(|_| {}))),
-            files: pool.files.clone(),
-            uploads: pool.uploads.clone(),
-            artifacts: pool.artifacts.clone(),
-            pool,
-            worker_events: Arc::new(WorkerEvents::new(events.clone())),
-            events: events.clone(),
-            board,
-            usage,
-            cost: Arc::new(Cost::new(dir)),
-            secrets: Arc::new(crate::secrets::Secrets::new(dir, events, approvals)),
-            push,
-            ask: false,
-            offer: Default::default(),
-        })
+        assert!(tail.contains("tail 25 of") && tail.ends_with("END_MARKER"));
+        assert!(whole_window("w1", Some(&huge), "w1.jsonl", Some(PEEK_FULL_MAX + 500), None).contains("past the end"));
     }
 
     #[tokio::test]
     async fn restart_refuses_active_workers_unless_forced_and_saves_note() {
-        let dir = std::env::temp_dir().join(format!("seimei-restart-tool-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Seed one running worker record before loading Pool.
-        let workers_json = json!([{
-            "id": "wrun",
-            "name": "builder",
-            "task": "compile",
-            "cwd": dir.display().to_string(),
-            "model": "opus",
-            "context_cap": "256k",
-            "session_id": "s1",
-            "state": "running",
-            "created": 1.0,
-            "updated": 1.0
-        }]);
-        std::fs::write(dir.join("workers.json"), workers_json.to_string()).unwrap();
-
+        let dir = TmpDir::new("restart-tool");
+        seed_workers(&dir, &[("wrun", "builder", "running")]);
         let tools = make_test_tools(&dir);
         let triggered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let t2 = triggered.clone();
-        let _ = tools.pool.on_restart.set(Arc::new(move || {
-            t2.fetch_add(1, Ordering::SeqCst);
-        }));
+        let _ = tools.pool.on_restart.set(Arc::new(move || { t2.fetch_add(1, Ordering::SeqCst); }));
 
-        // Refused without force: no note saved and restart hook not triggered.
         let refused = tools.clone().call("restart", &json!({"note": "check logs"})).await;
-        assert_eq!(refused["isError"], true, "{refused}");
-        assert!(refused["content"][0]["text"].as_str().unwrap().contains("Refused: 1 shikigami active"), "{refused}");
-        assert_eq!(triggered.load(Ordering::SeqCst), 0);
-        assert_eq!(crate::watches::take_after_restart_note(&dir), None);
+        assert!(refused["isError"] == true && refused["content"][0]["text"].as_str().unwrap().contains("Refused: 1 shikigami active"));
+        assert_eq!((triggered.load(Ordering::SeqCst), crate::watches::take_after_restart_note(&dir)), (0, None));
 
-        // Allowed with force=true: saves after_restart note and fires hook once.
         let forced = tools.clone().call("restart", &json!({"force": true, "note": "resume check"})).await;
-        assert_eq!(forced["isError"], false, "{forced}");
-        assert!(forced["content"][0]["text"].as_str().unwrap().contains("Restart scheduled"), "{forced}");
-        assert_eq!(triggered.load(Ordering::SeqCst), 1);
-        assert_eq!(crate::watches::take_after_restart_note(&dir).as_deref(), Some("resume check"));
+        assert!(forced["isError"] == false && forced["content"][0]["text"].as_str().unwrap().contains("Restart scheduled"));
+        assert_eq!((triggered.load(Ordering::SeqCst), crate::watches::take_after_restart_note(&dir).as_deref()), (1, Some("resume check")));
 
-        // Duplicate call while restart is already scheduled does not re-trigger the hook.
         let dup = tools.clone().call("restart", &json!({"force": true})).await;
-        assert_eq!(dup["isError"], false, "{dup}");
-        assert!(dup["content"][0]["text"].as_str().unwrap().contains("already scheduled"), "{dup}");
-        assert_eq!(triggered.load(Ordering::SeqCst), 1);
+        assert!(dup["isError"] == false && dup["content"][0]["text"].as_str().unwrap().contains("already scheduled") && triggered.load(Ordering::SeqCst) == 1);
 
-        // With no active workers (after stopping wrun), restart succeeds without force.
         tools.pool.restart_pending.store(false, Ordering::SeqCst);
         tools.pool.find("wrun").unwrap().stop().await;
-        let clean = tools.clone().call("restart", &json!({"note": "all quiet"})).await;
-        assert_eq!(clean["isError"], false, "{clean}");
-        assert_eq!(triggered.load(Ordering::SeqCst), 2);
-        assert_eq!(crate::watches::take_after_restart_note(&dir).as_deref(), Some("all quiet"));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tools.clone().call("restart", &json!({"note": "all quiet"})).await["isError"], false);
+        assert_eq!((triggered.load(Ordering::SeqCst), crate::watches::take_after_restart_note(&dir).as_deref()), (2, Some("all quiet")));
     }
 
     #[tokio::test]
     async fn batch_stop_and_message_handle_multiple_workers_dedup_and_validation() {
-        let dir = std::env::temp_dir().join(format!("seimei-batch-tools-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let workers_json = json!([
-            {"id": "w1", "name": "alpha", "task": "a", "cwd": dir.display().to_string(), "model": "opus", "context_cap": "256k", "session_id": "s1", "state": "running", "created": 1.0, "updated": 1.0},
-            {"id": "w2", "name": "beta", "task": "b", "cwd": dir.display().to_string(), "model": "opus", "context_cap": "256k", "session_id": "s2", "state": "running", "created": 1.0, "updated": 1.0},
-            {"id": "w3", "name": "gamma", "task": "c", "cwd": dir.display().to_string(), "model": "opus", "context_cap": "256k", "session_id": "s3", "state": "done", "created": 1.0, "updated": 1.0}
-        ]);
-        std::fs::write(dir.join("workers.json"), workers_json.to_string()).unwrap();
+        let dir = TmpDir::new("batch-tools");
+        seed_workers(&dir, &[("w1", "alpha", "running"), ("w2", "beta", "running"), ("w3", "gamma", "done")]);
         let tools = make_test_tools(&dir);
-
-        // Empty targets fail cleanly.
-        let empty_stop = tools.clone().call("stop", &json!({})).await;
-        assert_eq!(empty_stop["isError"], true, "{empty_stop}");
-
-        // Batch stop stops multiple running workers in one call, dedups name/id aliases, and reports done/missing cleanly.
-        let res = tools
-            .clone()
-            .call("stop", &json!({"workers": ["alpha", "w1", "beta", "gamma", "ghost"]}))
-            .await;
-        assert_eq!(res["isError"], false, "{res}");
+        assert_eq!(tools.clone().call("stop", &json!({})).await["isError"], true);
+        let res = tools.clone().call("stop", &json!({"workers": ["alpha", "w1", "beta", "gamma", "ghost"]})).await;
         let body = res["content"][0]["text"].as_str().unwrap();
-        assert_eq!(body.matches("alpha: stopping").count(), 1, "duplicate alias must be deduped: {body}");
-        assert!(body.contains("beta: stopping"), "{body}");
-        assert!(body.contains("gamma: not running (done)"), "{body}");
-        assert!(body.contains("ghost: no such shikigami"), "{body}");
-        assert_eq!(tools.pool.find("w1").unwrap().state(), "stopped");
-        assert_eq!(tools.pool.find("w2").unwrap().state(), "stopped");
+        assert!(res["isError"] == false && body.matches("alpha: stopping").count() == 1 && body.contains("beta: stopping") && body.contains("gamma: not running (done)") && body.contains("ghost: no such shikigami"));
+        assert_eq!((tools.pool.find("w1").unwrap().state().as_str(), tools.pool.find("w2").unwrap().state().as_str()), ("stopped", "stopped"));
+        assert_eq!(tools.clone().call("stop", &json!({"workers": ["nope1", "nope2"]})).await["isError"], true);
 
-        // Batch stop with only missing workers returns isError: true.
-        let miss = tools.clone().call("stop", &json!({"workers": ["nope1", "nope2"]})).await;
-        assert_eq!(miss["isError"], true, "{miss}");
-
-        // Batch message rejects rotate or task_id when targeting multiple workers.
-        let bad_rot = tools
-            .clone()
-            .call("message", &json!({"workers": ["alpha", "beta"], "text": "go", "rotate": true}))
-            .await;
-        assert_eq!(bad_rot["isError"], true, "{bad_rot}");
-        assert!(bad_rot["content"][0]["text"].as_str().unwrap().contains("does not support task_id or rotate"));
-
-        let bad_tid = tools
-            .clone()
-            .call("message", &json!({"workers": ["alpha", "beta"], "text": "go", "task_id": "#1"}))
-            .await;
-        assert_eq!(bad_tid["isError"], true, "{bad_tid}");
-
-        // Batch message with only missing targets returns per-target errors and isError: true.
-        let miss_msg = tools
-            .clone()
-            .call("message", &json!({"workers": ["ghost1", "ghost2"], "text": "ping"}))
-            .await;
-        assert_eq!(miss_msg["isError"], true, "{miss_msg}");
-        let mbody = miss_msg["content"][0]["text"].as_str().unwrap();
-        assert!(mbody.contains("ghost1: no such shikigami") && mbody.contains("ghost2: no such shikigami"), "{mbody}");
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let bad_rot = tools.clone().call("message", &json!({"workers": ["alpha", "beta"], "text": "go", "rotate": true})).await;
+        assert!(bad_rot["isError"] == true && bad_rot["content"][0]["text"].as_str().unwrap().contains("does not support task_id or rotate"));
+        assert_eq!(tools.clone().call("message", &json!({"workers": ["alpha", "beta"], "text": "go", "task_id": "#1"})).await["isError"], true);
+        let miss = tools.clone().call("message", &json!({"workers": ["ghost1", "ghost2"], "text": "ping"})).await;
+        let mb = miss["content"][0]["text"].as_str().unwrap();
+        assert!(miss["isError"] == true && mb.contains("ghost1: no such shikigami") && mb.contains("ghost2: no such shikigami"));
     }
 }

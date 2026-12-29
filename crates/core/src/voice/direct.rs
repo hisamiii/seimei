@@ -1121,7 +1121,7 @@ impl Direct {
                 let t0 = Instant::now();
                 let (pcm, by) = v.tts().speak(&text).await.unwrap_or_else(|e| {
                     eprintln!("seimei: voice: tts: {e}");
-                    (vec![], By::OpenRouter)
+                    (vec![], By::Google)
                 });
                 let pcm = super::speech::stretch(&pcm, speed);
                 let _ = done.send(Done::Audio { epoch, seq, text, pcm, by, ms: t0.elapsed().as_millis() as u64 });

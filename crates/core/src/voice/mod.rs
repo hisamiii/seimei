@@ -22,7 +22,7 @@ const KEYWORD_MAX: usize = 50;
 const KEYWORDS: usize = 200;
 
 /// [voice] in config.toml (docs/config.md).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Config {
     pub on: bool,
     /// How fast the voice talks: 0.5 to 1.5, 1 is normal.
@@ -35,24 +35,14 @@ pub struct Config {
     pub native_audio: bool,
     /// Silence in ms that ends a turn in native-audio mode.
     pub end_native_ms: u32,
-    pub tts_model: String,
-    pub tts_voice: String,
-    /// Optional style instructions for OpenRouter TTS models that support them.
-    pub tts_instructions: String,
     /// Direct Google Gemini TTS model, voice, optional style instructions and API base.
     pub google_tts_model: String,
     pub google_tts_voice: String,
     pub google_tts_instructions: String,
     pub google_tts_url: String,
     /// Optional Google API key override for TTS; defaults to `[asr] google_key_file`.
+    #[serde(skip)]
     pub google_key_file: Option<PathBuf>,
-    /// A voice in the user's HeyGen account, spoken on HeyGen's own API; empty leaves speech to Google or OpenRouter.
-    pub heygen_voice: String,
-    pub heygen_model: String,
-    pub heygen_key_file: PathBuf,
-    pub heygen_url: String,
-    /// HeyGen / OpenRouter speaks when the primary TTS fails.
-    pub tts_fallback: bool,
     /// The silence that ends a direct call's turn, in ms: after words that sound finished, and after words that trail off.
     pub end_finished_ms: u32,
     pub end_trailing_ms: u32,
@@ -65,35 +55,24 @@ impl Config {
     pub fn from_toml(t: Option<&toml::Value>) -> Config {
         let get = |k: &str| t.and_then(|t| t.get(k));
         let tts = get("tts");
-        let tts_sub = |sub: &str, k: &str| tts.and_then(|v| v.get(sub)).and_then(|v| v.get(k));
-        let s = |k: &str, d: &str| get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
-        let ts = |k: &str, sub: Option<(&str, &str)>, flat: &str, d: &str| -> String {
-            sub.and_then(|(p, pk)| tts_sub(p, pk))
+        let ts = |k: &str, gk: &str, flat: &str, d: &str| -> String {
+            tts.and_then(|v| v.get("google")).and_then(|v| v.get(gk))
                 .or_else(|| tts.and_then(|v| v.get(k)))
                 .or_else(|| get(flat))
                 .and_then(|v| v.as_str())
                 .unwrap_or(d)
                 .to_string()
         };
+        let s = |k: &str, d: &str| get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
         let flag = |k: &str, d: bool| get(k).and_then(|v| v.as_bool()).unwrap_or(d);
         let int = |k: &str, d: i64| get(k).and_then(|v| v.as_integer()).unwrap_or(d);
         let num = |k: &str, d: f64| {
             get(k).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).unwrap_or(d)
         };
         let list = |k: &str| -> Vec<String> {
-            get(k)
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
+            get(k).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
         };
-        let google_key = ts("google_key_file", Some(("google", "key_file")), "google_key_file", "");
-        let tts_fallback = tts
-            .and_then(|v| v.get("fallback"))
-            .or_else(|| get("tts_fallback"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let google_key = ts("google_key_file", "key_file", "google_key_file", "");
         Config {
             on: flag("on", false),
             audio_speed: num("audio_speed", 1.0).clamp(0.5, 1.5),
@@ -102,23 +81,13 @@ impl Config {
             keywords: list("keywords"),
             native_audio: flag("native_audio", false),
             end_native_ms: int("end_native_ms", 1400).clamp(300, 10_000) as u32,
-            tts_model: ts("model", Some(("openrouter", "model")), "tts_model", "heygen/heygen-voice-1-turbo"),
-            tts_voice: ts("voice", Some(("openrouter", "voice")), "tts_voice", "bram"),
-            tts_instructions: ts("instructions", Some(("openrouter", "instructions")), "tts_instructions", ""),
-            google_tts_model: ts("google_model", Some(("google", "model")), "google_tts_model", speech::GOOGLE_TTS_MODEL),
-            google_tts_voice: ts("google_voice", Some(("google", "voice")), "google_tts_voice", speech::GOOGLE_TTS_VOICE),
-            google_tts_instructions: ts("google_instructions", Some(("google", "instructions")), "google_tts_instructions", ""),
-            google_tts_url: ts("google_url", Some(("google", "url")), "google_tts_url", speech::GOOGLE_TTS_URL)
+            google_tts_model: ts("google_model", "model", "google_tts_model", speech::GOOGLE_TTS_MODEL),
+            google_tts_voice: ts("google_voice", "voice", "google_tts_voice", speech::GOOGLE_TTS_VOICE),
+            google_tts_instructions: ts("google_instructions", "instructions", "google_tts_instructions", ""),
+            google_tts_url: ts("google_url", "url", "google_tts_url", speech::GOOGLE_TTS_URL)
                 .trim_end_matches('/')
                 .to_string(),
             google_key_file: (!google_key.trim().is_empty()).then(|| expand(&google_key).into()),
-            heygen_voice: ts("heygen_voice", Some(("heygen", "voice")), "heygen_voice", ""),
-            heygen_model: ts("heygen_model", Some(("heygen", "model")), "heygen_model", "heygen-voice-1-turbo"),
-            heygen_key_file: expand(&ts("heygen_key_file", Some(("heygen", "key_file")), "heygen_key_file", "~/.config/heygen/api_key")).into(),
-            heygen_url: ts("heygen_url", Some(("heygen", "url")), "heygen_url", "https://api.heygen.com")
-                .trim_end_matches('/')
-                .to_string(),
-            tts_fallback,
             end_finished_ms: int("end_finished_ms", 1200).clamp(300, 10_000) as u32,
             end_trailing_ms: int("end_trailing_ms", 2500).clamp(300, 10_000) as u32,
             near_db: num("near_db", 15.0).clamp(3.0, 40.0),
@@ -292,54 +261,18 @@ impl Voice {
         asr: Option<Arc<crate::asr::Asr>>,
         line: Arc<Line>,
     ) -> Arc<Voice> {
-        let tts = {
-            let (key, zdr, api) = match asr.as_ref() {
-                Some(a) => (a.cfg.key_file.clone(), a.cfg.zdr, a.cfg.url.as_str()),
-                None => (expand("~/.config/seimei/openrouter-key").into(), false, "https://openrouter.ai/api/v1"),
-            };
-            let or_instructions = if cfg.tts_instructions.is_empty() {
-                cfg.google_tts_instructions.as_str()
-            } else {
-                cfg.tts_instructions.as_str()
-            };
-            let mut tts = speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key, zdr)
-                .with_instructions(or_instructions);
-            if let Some(google_key) =
-                cfg.google_key_file.clone().or_else(|| asr.as_ref().and_then(|a| a.cfg.google_key_file.clone()))
-            {
-                let g_instructions = if cfg.google_tts_instructions.is_empty() {
-                    cfg.tts_instructions.clone()
-                } else {
-                    cfg.google_tts_instructions.clone()
-                };
-                let google = speech::GoogleTts {
-                    model: if cfg.google_tts_model.is_empty() {
-                        speech::GOOGLE_TTS_MODEL.into()
-                    } else {
-                        cfg.google_tts_model.clone()
-                    },
-                    voice: if cfg.google_tts_voice.is_empty() {
-                        speech::GOOGLE_TTS_VOICE.into()
-                    } else {
-                        cfg.google_tts_voice.clone()
-                    },
-                    instructions: g_instructions,
-                    url: cfg.google_tts_url.clone(),
-                    key_file: google_key,
-                };
-                tts = tts.with_google(google, cfg.tts_fallback);
-            }
-            if !cfg.heygen_voice.is_empty() {
-                let heygen = speech::HeyGen {
-                    voice: cfg.heygen_voice.clone(),
-                    model: cfg.heygen_model.clone(),
-                    url: cfg.heygen_url.clone(),
-                    key_file: cfg.heygen_key_file.clone(),
-                };
-                tts = tts.with_heygen(heygen, cfg.tts_fallback);
-            }
-            Some(tts)
-        };
+        let google = cfg
+            .google_key_file
+            .clone()
+            .or_else(|| asr.as_ref().and_then(|a| a.cfg.google_key_file.clone()))
+            .map(|key_file| speech::GoogleTts {
+                model: if cfg.google_tts_model.is_empty() { speech::GOOGLE_TTS_MODEL.into() } else { cfg.google_tts_model.clone() },
+                voice: if cfg.google_tts_voice.is_empty() { speech::GOOGLE_TTS_VOICE.into() } else { cfg.google_tts_voice.clone() },
+                instructions: cfg.google_tts_instructions.clone(),
+                url: cfg.google_tts_url.clone(),
+                key_file,
+            });
+        let tts = Some(speech::Tts::new(google));
         Arc::new(Voice { cfg, line, events, dispatcher, read, asr, tts })
     }
 

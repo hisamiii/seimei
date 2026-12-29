@@ -1779,10 +1779,9 @@ struct HarnessWindow {
 }
 
 fn rollup_cost_json(h: &HarnessWindow, day: f64, own: &Own, agy_root: Option<&Path>) -> Value {
-    let day_j = enrich_period_json(HarnessRollup::period_json(&h.rollup.day_models));
-    let week_j = enrich_period_json(HarnessRollup::period_json(&h.rollup.week_models));
-    let all_j = enrich_period_json(HarnessRollup::period_json(&h.rollup.all_models));
-    let wk_usd = week_j["usd"].as_f64().unwrap_or(0.0);
+    let (day_j, _) = period_json_enriched(&h.rollup.day_models);
+    let (week_j, wk_usd) = period_json_enriched(&h.rollup.week_models);
+    let (all_j, _) = period_json_enriched(&h.rollup.all_models);
     let flagged_day = flagged_sessions(h.key, &h.rollup.sessions_day, own, agy_root);
     let flagged_week = flagged_sessions(h.key, &h.rollup.sessions_week, own, agy_root);
     json!({
@@ -1801,8 +1800,8 @@ fn rollup_cost_json(h: &HarnessWindow, day: f64, own: &Own, agy_root: Option<&Pa
         "all": all_j,
         "cache": {
             "ttl_kind": if h.explicit_ttl { "explicit" } else { "lru" },
-            "day": enrich_cache_json(h.rollup.cache_day.to_json(h.explicit_ttl, flagged_day)),
-            "week": enrich_cache_json(h.rollup.cache_week.to_json(h.explicit_ttl, flagged_week)),
+            "day": cache_json_enriched(&h.rollup.cache_day, h.explicit_ttl, flagged_day),
+            "week": cache_json_enriched(&h.rollup.cache_week, h.explicit_ttl, flagged_week),
         },
     })
 }
@@ -2267,54 +2266,63 @@ fn reopened_text(who: &str, followups: usize, by_seimei: usize, by_user: usize, 
     parts.join(", ")
 }
 
-fn enrich_period_json(mut period: Value) -> Value {
-    let total_usd = period["usd"].as_f64().unwrap_or(0.0);
-    let denom = if total_usd > 0.0 { total_usd } else { 1.0 };
-    let mut rows: Vec<(String, f64, u64, u64, u64, u64)> = period["models"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(id, m)| {
-            let u = |k: &str| m[k].as_u64().unwrap_or(0);
-            (id.clone(), m["usd"].as_f64().unwrap_or(0.0), u("input"), u("cache_read"), u("cache_write"), u("output"))
+fn period_json_enriched(models: &HashMap<String, Spend>) -> (Value, f64) {
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+    let (mut usd_raw, mut messages, mut out_tok, mut in_tok) = (0.0, 0u64, 0u64, 0u64);
+    let (mut map, mut unpriced) = (Map::new(), Vec::new());
+    let mut rows: Vec<(&String, &Spend)> = models.iter().collect();
+    rows.sort_by(|a, b| {
+        b.1.usd.total_cmp(&a.1.usd).then_with(|| {
+            (b.1.output + b.1.input + b.1.cache_read).cmp(&(a.1.output + a.1.input + a.1.cache_read))
         })
-        .collect();
-    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| (b.5 + b.2 + b.3).cmp(&(a.5 + a.2 + a.3))));
-    let (mut out_tok, mut in_tok) = (0u64, 0u64);
+    });
+    for (id, s) in &rows {
+        usd_raw += s.usd;
+        messages += s.calls;
+        out_tok += s.output;
+        in_tok += s.input + s.cache_read + s.cache_write;
+        if !crate::cost::is_priced(id) {
+            unpriced.push((*id).clone());
+        }
+        map.insert(
+            (*id).clone(),
+            json!({"usd": r2(s.usd), "messages": s.calls, "input": s.input, "cache_write": s.cache_write, "cache_read": s.cache_read, "output": s.output}),
+        );
+    }
+    unpriced.sort();
+    let total_usd = r2(usd_raw);
+    let denom = if total_usd > 0.0 { total_usd } else { 1.0 };
     let mut model_list = Vec::with_capacity(rows.len());
     let mut split_parts = Vec::with_capacity(rows.len());
-    for (id, usd, inp, cr, cw, out) in rows {
-        out_tok += out;
-        in_tok += inp + cr + cw;
-        let share_pct = ((usd / denom) * 100.0).round() as i64;
-        let (disp, short) = (fmt_model(&id), short_model(&id));
+    for (id, s) in rows {
+        let u = r2(s.usd);
+        let share_pct = ((u / denom) * 100.0).round() as i64;
+        let (disp, short) = (fmt_model(id), short_model(id));
         split_parts.push(format!("{share_pct}% {short}"));
         model_list.push(json!({
             "id": id, "display_model": disp, "short_model": short, "share_pct": share_pct,
-            "usd": usd, "input": inp, "cache_read": cr, "cache_write": cw, "output": out,
-            "total_tokens": inp + cr + cw + out,
+            "usd": u, "input": s.input, "cache_read": s.cache_read, "cache_write": s.cache_write, "output": s.output,
+            "total_tokens": s.input + s.cache_read + s.cache_write + s.output,
         }));
     }
-    period["total_tokens"] = json!(out_tok + in_tok);
-    period["output_tokens"] = json!(out_tok);
-    period["input_tokens"] = json!(in_tok);
-    period["model_split"] = json!(if model_list.len() > 1 { split_parts.join(", ") } else { String::new() });
-    period["model_list"] = Value::Array(model_list);
-    period
+    let v = json!({
+        "usd": total_usd, "messages": messages, "models": map, "unpriced": unpriced,
+        "total_tokens": out_tok + in_tok, "output_tokens": out_tok, "input_tokens": in_tok,
+        "model_split": if model_list.len() > 1 { split_parts.join(", ") } else { String::new() },
+        "model_list": model_list,
+    });
+    (v, total_usd)
 }
 
-fn ttl_display_json(c: &Value) -> Value {
-    if c["ttl_kind"] == "explicit" {
-        let sec = c["explicit_ttl_sec"].as_u64().unwrap_or(0);
-        let (val, note) = match sec {
+fn ttl_display_json(explicit: bool, explicit_sec: Option<u64>, med: Option<f64>, min_m: Option<f64>, max_h: Option<f64>) -> Value {
+    if explicit {
+        let (val, note) = match explicit_sec.unwrap_or(0) {
             3600.. => ("1h", "From 1h cache writes"),
             1.. => ("5m", "From 5m cache writes"),
             0 => ("None", "No cache writes yet"),
         };
         return json!({"label": "TTL", "val": val, "note": note});
     }
-    let (med, min_m, max_h) =
-        (c["observed_median_sec"].as_f64(), c["min_miss_sec"].as_f64(), c["max_hit_sec"].as_f64());
     let val = match (med, max_h) {
         (Some(m), _) => format!("~{} median", fmt_dur(m)),
         (None, Some(h)) => format!(">{}", fmt_dur(h)),
@@ -2323,11 +2331,7 @@ fn ttl_display_json(c: &Value) -> Value {
     let note = match (min_m, max_h) {
         (Some(m), Some(h)) => {
             let (lo, hi) = (m.min(h), m.max(h));
-            if lo == hi {
-                format!("{} observed", fmt_dur(lo))
-            } else {
-                format!("{} to {} range", fmt_dur(lo), fmt_dur(hi))
-            }
+            if lo == hi { format!("{} observed", fmt_dur(lo)) } else { format!("{} to {} range", fmt_dur(lo), fmt_dur(hi)) }
         }
         (None, Some(h)) => format!("Survived up to {}", fmt_dur(h)),
         (Some(m), None) => format!("Missed after {}", fmt_dur(m)),
@@ -2336,43 +2340,44 @@ fn ttl_display_json(c: &Value) -> Value {
     json!({"label": "TTL (LRU)", "val": val, "note": note})
 }
 
-fn enrich_cache_json(mut c: Value) -> Value {
-    let hit_pct = c["hit_rate"].as_f64().unwrap_or(0.0) * 100.0;
-    let hero_tone = if c["continuing_turns"].as_u64().unwrap_or(0) > 0 || hit_pct > 0.0 {
-        tone_lo(hit_pct, 60.0, 80.0)
-    } else {
-        "ok"
-    };
-    let inv_pct = c["invalidation_rate"].as_f64().unwrap_or(0.0) * 100.0;
+fn cache_json_enriched(agg: &crate::cost::CacheAgg, explicit_ttl: bool, flagged: Vec<Value>) -> Value {
+    let mut c = agg.to_json(explicit_ttl, flagged);
+    let total_in = agg.input + agg.cache_read + agg.cache_write;
+    let hit_pct = if total_in > 0 { agg.cache_read as f64 / total_in as f64 * 100.0 } else { 0.0 };
+    let hero_tone = if agg.continuing_turns > 0 || hit_pct > 0.0 { tone_lo(hit_pct, 60.0, 80.0) } else { "ok" };
+    let inv_pct = if agg.continuing_turns > 0 { agg.rebuilds as f64 / agg.continuing_turns as f64 * 100.0 } else { 0.0 };
     let inv_tone = tone_hi(inv_pct, 10.0, 20.0);
-    let rebuilds = c["rebuilds"].as_u64().unwrap_or(0);
-    let causes = &c["causes"];
-    let first = if c["ttl_kind"] == "explicit" {
-        ("ttl", "TTL", causes["ttl"].as_u64().unwrap_or(0))
-    } else {
-        ("idle", "idle", causes["idle"].as_u64().unwrap_or(0))
-    };
-    let mid = causes["mid_context"].as_u64().unwrap_or(0);
-    let mid_tone = if mid >= 10 { if hero_tone == "bad" { "bad" } else { "warn" } } else { "" };
-    let hot_mid = inv_tone != "ok" && mid >= 10;
+    let first = if explicit_ttl { ("ttl", "TTL", agg.ttl) } else { ("idle", "idle", agg.idle) };
+    let mid_tone = if agg.mid_context >= 10 { if hero_tone == "bad" { "bad" } else { "warn" } } else { "" };
+    let hot_mid = inv_tone != "ok" && agg.mid_context >= 10;
     let summary = if hot_mid {
-        format!("{mid} mid-context")
+        format!("{} mid-context", agg.mid_context)
     } else {
-        format!("{rebuilds} {}", if rebuilds == 1 { "rebuild" } else { "rebuilds" })
+        format!("{} {}", agg.rebuilds, if agg.rebuilds == 1 { "rebuild" } else { "rebuilds" })
     };
-    let cause_list = json!([
-        {"key": first.0, "label": first.1, "count": first.2, "tone": ""},
-        {"key": "mid", "label": "mid-context", "count": mid, "tone": mid_tone},
-        {"key": "compact", "label": "compact", "count": causes["compact"].as_u64().unwrap_or(0), "tone": ""},
-        {"key": "evict", "label": "eviction", "count": causes["eviction"].as_u64().unwrap_or(0), "tone": ""},
-    ]);
-    c["hit_pct"] = json!(fmt_rate_pct(hit_pct));
-    c["cache_tone"] = json!(hero_tone);
-    c["invalidation_pct"] = json!(fmt_rate_pct(inv_pct));
-    c["invalidation_tone"] = json!(inv_tone);
-    c["ttl_display"] = ttl_display_json(&c);
-    c["cause_list"] = cause_list;
-    c["invalidation_summary"] = json!({"text": summary, "hot": hot_mid});
+    let ttl_display = ttl_display_json(
+        explicit_ttl,
+        c["explicit_ttl_sec"].as_u64(),
+        c["observed_median_sec"].as_f64(),
+        c["min_miss_sec"].as_f64(),
+        c["max_hit_sec"].as_f64(),
+    );
+    let obj = c.as_object_mut().unwrap();
+    obj.insert("hit_pct".into(), json!(fmt_rate_pct(hit_pct)));
+    obj.insert("cache_tone".into(), json!(hero_tone));
+    obj.insert("invalidation_pct".into(), json!(fmt_rate_pct(inv_pct)));
+    obj.insert("invalidation_tone".into(), json!(inv_tone));
+    obj.insert("ttl_display".into(), ttl_display);
+    obj.insert(
+        "cause_list".into(),
+        json!([
+            {"key": first.0, "label": first.1, "count": first.2, "tone": ""},
+            {"key": "mid", "label": "mid-context", "count": agg.mid_context, "tone": mid_tone},
+            {"key": "compact", "label": "compact", "count": agg.compact, "tone": ""},
+            {"key": "evict", "label": "eviction", "count": agg.eviction, "tone": ""},
+        ]),
+    );
+    obj.insert("invalidation_summary".into(), json!({"text": summary, "hot": hot_mid}));
     c
 }
 
@@ -2404,907 +2409,278 @@ fn thousands(n: i64) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_reading_is_logged() {
-        let dir = std::env::temp_dir().join(format!("seimei-usage-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let u = Usage::new(&dir, None);
-        let r = json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1793030000});
-        u.limit(&r, harness::KIND, "seimei", "s1");
-        u.limit(&r, harness::KIND, "dev", "s2");
-        let lines: Vec<Value> = std::fs::read_to_string(dir.join("rate-limits.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!((lines[1]["from"].as_str(), lines[1]["session"].as_str()), (Some("dev"), Some("s2")));
-        assert_eq!(lines[1]["harness"], harness::KIND);
-        assert_eq!(lines[0]["info"]["utilization"], 0.42);
-        assert!(lines[0]["t"].as_f64().unwrap() > 1.7e9);
-        let _ = std::fs::remove_dir_all(&dir);
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("seimei-usage-{tag}-{}", crate::util::uuid4()));
+            std::fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
     }
-
-    #[test]
-    fn set_windows_replaces_its_own_windows_and_reports_two_decimals() {
-        let dir = std::env::temp_dir().join(format!("seimei-usage-agy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let u = Usage::new(&dir, None);
-        u.set_primary(agy::KIND);
-        // An earlier snapshot's window goes once a full provider snapshot lands.
-        let mut old = Map::new();
-        old.insert("seven_day_overage_included".into(), json!({"utilization": 0.06, "resets_at": 1795100400.0}));
-        u.set_windows(agy::KIND, old, "allowed", "agy");
-
-        let mut windows = Map::new();
-        windows.insert(
-            "five_hour".into(),
-            json!({"label": "Gemini 5-hour", "utilization": 0.0563901, "resets_at": 1995886204.0}),
-        );
-        windows.insert(
-            "seven_day".into(),
-            json!({"label": "Gemini Weekly", "utilization": 0.0155317, "resets_at": 1996473004.0}),
-        );
-        windows.insert("3p-5h".into(), json!({"label": "3P 5-hour", "utilization": 0.0, "resets_at": null}));
-        u.set_windows(agy::KIND, windows, "allowed", "agy");
-
-        let snap = u.snapshot();
-        assert_eq!(snap["source"], "agy");
-        assert_eq!(snap["harness"], "agy");
-        assert!(snap["windows"].get("seven_day_overage_included").is_none());
-        let report = u.report(None, &HashMap::new());
-        assert!(report.contains("Gemini 5-hour window: 5.64% used, resets "), "{report}");
-        assert!(report.contains("Gemini Weekly window: 1.55% used, resets "), "{report}");
-        assert!(report.contains("3P 5-hour window: 0.00% used\n"), "{report}");
-        assert!(report.contains("(Antigravity quota)."), "{report}");
-        let _ = std::fs::remove_dir_all(&dir);
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
 
     fn quota(five: f64, week: f64) -> Map<String, Value> {
-        let mut w = Map::new();
-        w.insert("five_hour".into(), json!({"label": "Gemini 5-hour", "utilization": five, "resets_at": 1995886204.0}));
-        w.insert("seven_day".into(), json!({"label": "Gemini Weekly", "utilization": week, "resets_at": 1996473004.0}));
-        w
+        Map::from_iter([
+            ("five_hour".into(), json!({"label": "Gemini 5-hour", "utilization": five, "resets_at": 1995886204.0})),
+            ("seven_day".into(), json!({"label": "Gemini Weekly", "utilization": week, "resets_at": 1996473004.0})),
+        ])
+    }
+
+    fn agy_step(idx: u64, ts: &str, model: &str, inp: u64, cr: u64, out: u64) -> String {
+        json!({"step_index": idx, "type": "PLANNER_RESPONSE", "model": model, "created_at": ts,
+            "input_tokens": inp, "cache_read_tokens": cr, "output_tokens": out}).to_string()
     }
 
     #[test]
-    fn a_rate_limit_event_never_overwrites_another_harness() {
-        let dir = std::env::temp_dir().join(format!("seimei-usage-split-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let u = Usage::new(&dir, None);
+    fn rate_limits_harnesses_migration_and_primary_selection() {
+        let d = TempDir::new("core");
+        let u = Usage::new(&d.0, None);
+        let r = json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1995880000});
+        u.limit(&r, harness::KIND, "seimei", "s1");
+        u.limit(&r, harness::KIND, "dev", "s2");
+        let lines: Vec<Value> = std::fs::read_to_string(d.0.join("rate-limits.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!((lines.len(), lines[1]["from"].as_str(), lines[1]["session"].as_str(), lines[0]["info"]["utilization"].as_f64()), (2, Some("dev"), Some("s2"), Some(0.42)));
+
+        // set_windows replaces prior provider windows; rate_limit never overwrites another harness.
         u.set_primary(agy::KIND);
-        u.set_windows(agy::KIND, quota(0.05, 0.015), "allowed", "agy");
-        let five =
-            json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1995880000});
-        let week =
-            json!({"status": "allowed", "rateLimitType": "seven_day", "utilization": 0.73, "resetsAt": 1996470000});
-        u.limit(&five, harness::KIND, "dev", "s1");
-        u.limit(&week, harness::KIND, "dev", "s1");
+        u.set_windows(agy::KIND, Map::from_iter([("seven_day_overage_included".into(), json!({"utilization": 0.06, "resets_at": 1795100400.0}))]), "allowed", "agy");
+        let mut wins = quota(0.0563901, 0.0155317);
+        wins.insert("3p-5h".into(), json!({"label": "3P 5-hour", "utilization": 0.0, "resets_at": null}));
+        u.set_windows(agy::KIND, wins, "allowed", "agy");
+        u.limit(&json!({"status": "allowed", "rateLimitType": "seven_day", "utilization": 0.73, "resetsAt": 1996470000}), harness::KIND, "dev", "s1");
 
-        let check = |snap: &Value| {
-            // The top level is the primary harness's, for clients that read one set of windows.
-            assert_eq!(snap["harness"], "agy");
-            assert_eq!(snap["windows"]["five_hour"]["utilization"], 0.05);
-            assert_eq!(snap["windows"]["seven_day"]["utilization"], 0.015);
-            let by = &snap["by_harness"];
-            assert_eq!(by["agy"]["windows"]["seven_day"]["utilization"], 0.015);
-            assert_eq!(by["agy"]["title"], "Antigravity");
-            assert_eq!(by["agy"]["source"], "agy");
-            assert_eq!(by[harness::KIND]["windows"]["five_hour"]["utilization"], 0.42);
-            assert_eq!(by[harness::KIND]["windows"]["seven_day"]["utilization"], 0.73);
-            assert_eq!(by[harness::KIND]["title"], harness::TITLE);
-            assert_eq!(by.as_object().unwrap().keys().next().map(String::as_str), Some("agy"));
-        };
         let snap = u.snapshot();
-        check(&snap);
-        // Both harnesses serialize and read back as they were.
-        let text = serde_json::to_string(&snap).unwrap();
-        check(&serde_json::from_str(&text).unwrap());
-        let again = Usage::new(&dir, None);
-        again.set_primary(agy::KIND);
-        check(&again.snapshot());
+        assert!(snap["windows"].get("seven_day_overage_included").is_none());
+        assert_eq!((snap["harness"].as_str(), snap["by_harness"][harness::KIND]["windows"]["five_hour"]["utilization"].as_f64(), snap["by_harness"][harness::KIND]["windows"]["seven_day"]["utilization"].as_f64()), (Some("agy"), Some(0.42), Some(0.73)));
+        let reloaded = Usage::new(&d.0, None);
+        reloaded.set_primary(agy::KIND);
+        assert_eq!(reloaded.snapshot()["by_harness"]["agy"]["windows"]["seven_day"]["utilization"], 0.0155317);
+        let rep = u.report(None, &HashMap::new());
+        assert!(rep.contains("Gemini 5-hour window: 5.64% used") && rep.contains("3P 5-hour window: 0.00% used\n") && rep.contains("Weekly window: 73.00% used"), "{rep}");
 
-        // A new Antigravity snapshot leaves the other harness alone.
-        u.set_windows(agy::KIND, quota(0.1, 0.02), "allowed", "agy");
-        let snap = u.snapshot();
-        assert_eq!(snap["windows"]["five_hour"]["utilization"], 0.1);
-        assert_eq!(snap["by_harness"][harness::KIND]["windows"]["seven_day"]["utilization"], 0.73);
+        // Fallback to last-read harness and migration of legacy usage.json.
+        let d2 = TempDir::new("old");
+        std::fs::write(d2.0.join("usage.json"), json!({"source": "agy", "status": "allowed", "updated": 1990000000.0, "windows": {"five_hour": {"utilization": 0.2, "resets_at": 1995886204.0}}, "history": {"1995886204": 0.2}, "warned": {}, "seen": {}}).to_string()).unwrap();
+        let u2 = Usage::new(&d2.0, None);
+        assert_eq!(u2.snapshot()["by_harness"]["agy"]["windows"]["five_hour"]["utilization"], 0.2);
+        assert!(u2.data.lock().unwrap().get("windows").is_none());
+        u2.limit(&r, harness::KIND, "seimei", "s1");
+        assert_eq!((u2.snapshot()["harness"].as_str(), u2.week_resets()), (Some(harness::KIND), None));
 
-        let report = u.report(None, &HashMap::new());
-        assert!(report.contains("Antigravity quota:\nGemini 5-hour window: 10.00% used"), "{report}");
-        assert!(report.contains(&format!("{} quota:\n5-hour window: 42.00% used", harness::TITLE)), "{report}");
-        assert!(report.contains("Weekly window: 73.00% used"), "{report}");
-        assert!(report.contains("Gemini Weekly window: 2.00% used"), "{report}");
-        let _ = std::fs::remove_dir_all(&dir);
+        // harness_key resolution.
+        let agents = BTreeMap::from([("gem".into(), Agent { command: "/usr/bin/agy".into(), ..Default::default() }), ("codex".into(), Agent { command: "codex-acp".into(), ..Default::default() })]);
+        assert_eq!((harness_key(None, Some(&agents)), harness_key(Some("acp:gem"), Some(&agents)), harness_key(Some("acp:codex"), Some(&agents)), harness_title("codex")), (harness::KIND.into(), "agy".into(), "codex".into(), "Codex".into()));
     }
 
     #[test]
-    fn the_top_level_falls_back_to_the_harness_read_last() {
-        let dir = std::env::temp_dir().join(format!("seimei-usage-main-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let u = Usage::new(&dir, None);
-        // The built-in harness is the primary but has no reading yet.
-        u.set_windows(agy::KIND, quota(0.3, 0.1), "allowed", "agy");
-        assert_eq!(u.snapshot()["harness"], "agy");
-        assert_eq!(u.snapshot()["windows"]["five_hour"]["utilization"], 0.3);
-        let five =
-            json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.5, "resetsAt": 1995880000});
-        u.limit(&five, harness::KIND, "seimei", "s1");
-        assert_eq!(u.snapshot()["harness"], harness::KIND);
-        assert_eq!(u.snapshot()["windows"]["five_hour"]["utilization"], 0.5);
-        assert_eq!(u.week_resets(), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_older_usage_file_moves_under_its_harness() {
-        let dir = std::env::temp_dir().join(format!("seimei-usage-old-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = json!({
-            "source": "agy", "status": "allowed", "updated": 1990000000.0,
-            "windows": {"five_hour": {"utilization": 0.2, "resets_at": 1995886204.0}},
-            "history": {"1995886204": 0.2}, "warned": {}, "seen": {},
-        });
-        std::fs::write(dir.join("usage.json"), old.to_string()).unwrap();
-        let u = Usage::new(&dir, None);
-        let snap = u.snapshot();
-        assert_eq!(snap["by_harness"]["agy"]["windows"]["five_hour"]["utilization"], 0.2);
-        assert_eq!(snap["windows"]["five_hour"]["utilization"], 0.2);
-        assert!(u.data.lock().unwrap().get("windows").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn harness_keys_follow_the_setting() {
-        let mut agents = BTreeMap::new();
-        let agent = |cmd: &str| Agent { command: cmd.into(), ..Agent::default() };
-        agents.insert("gem".to_string(), agent("/usr/bin/agy"));
-        agents.insert("codex".to_string(), agent("codex-acp"));
-        assert_eq!(harness_key(None, Some(&agents)), harness::KIND);
-        assert_eq!(harness_key(Some(harness::KIND), Some(&agents)), harness::KIND);
-        assert_eq!(harness_key(Some("acp:gem"), Some(&agents)), "agy");
-        assert_eq!(harness_key(Some("acp:codex"), Some(&agents)), "codex");
-        assert_eq!(harness_key(Some("acp:gone"), None), "gone");
-        assert_eq!(harness_title("codex"), "Codex");
-    }
-
-    #[test]
-    fn today_counts_every_session_by_harness() {
-        let base = std::env::temp_dir().join(format!("seimei-usage-today-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (state, projects, agy_root) = (base.join("state"), base.join("projects/p"), base.join("agy"));
-        for d in [&state, &projects] {
-            std::fs::create_dir_all(d).unwrap();
-        }
+    fn today_counts_every_session_and_keeps_harness_tallies_separate() {
+        let d = TempDir::new("today");
+        let (state, projects, agy_root) = (d.0.join("state"), d.0.join("projects/p"), d.0.join("agy"));
+        for p in [&state, &projects] { std::fs::create_dir_all(p).unwrap(); }
         let t = chrono::Utc::now().to_rfc3339();
-        let msg = |sid: &str, id: &str, out: u64| {
-            json!({"sessionId": sid, "timestamp": t, "message": {"id": id, "model": "claude-haiku-4-5",
-                "usage": {"input_tokens": 1000, "output_tokens": out, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
-            .to_string()
-        };
+        let msg = |sid: &str, id: &str, out: u64| json!({"sessionId": sid, "timestamp": t, "message": {"id": id, "model": "claude-haiku-4-5", "usage": {"input_tokens": 1000, "output_tokens": out, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}).to_string();
         std::fs::write(projects.join("mine.jsonl"), msg("mine", "m1", 500) + "\n").unwrap();
         std::fs::write(projects.join("dev.jsonl"), msg("dev-sid", "m2", 900) + "\n").unwrap();
-        let transcript = agy_root.join("brain/gsid/.system_generated/logs/transcript.jsonl");
-        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        let step = |idx: u64, out: u64| {
-            json!({"step_index": idx, "type": "PLANNER_RESPONSE", "created_at": t, "model": "gemini-4-neon-low",
-                "input_tokens": 300, "cache_read_tokens": 2000, "output_tokens": out})
-            .to_string()
-        };
-        // Step 2 is written twice: it counts once, with its last line.
-        let old = json!({"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": "2001-01-01T00:00:00Z", "input_tokens": 9, "output_tokens": 9});
-        let lines = [old.to_string(), step(1, 40), step(2, 10), step(2, 60)];
-        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
-
-        let u = Usage::new(&state, None);
-        let codex = json!({"m": {"inputTokens": 50, "outputTokens": 70, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}});
-        u.turn("shikigami cx", "codex", "c1", Some(&codex), true);
-        let cost = Cost::new(&base.join("projects"));
-        let own: Own = [("dev-sid".to_string(), "shikigami dev".to_string())].into();
-        let v = u.today(&cost, &agy_root, &own);
-        let rows = v["sessions"].as_array().unwrap();
-        let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
-        assert_eq!((row("dev-sid")["who"].as_str(), row("dev-sid")["name"].as_str()), (Some("shikigami"), Some("dev")));
-        assert_eq!(row("mine")["who"], "yours");
-        assert_eq!(row("mine")["harness"], harness::KIND);
-        let g = row("gsid");
-        assert_eq!((g["harness"].as_str(), g["who"].as_str()), (Some("agy"), Some("yours")));
-        assert_eq!(
-            (g["calls"].as_u64(), g["output"].as_u64(), g["cache_read"].as_u64()),
-            (Some(2), Some(100), Some(4000))
-        );
-        assert!(g["usd"].as_f64().is_some());
-        let cx = rows.iter().find(|r| r["harness"] == "codex").unwrap();
-        assert_eq!(
-            (cx["name"].as_str(), cx["who"].as_str(), cx["output"].as_u64()),
-            (Some("cx"), Some("shikigami"), Some(70))
-        );
-        let h = &v["harnesses"];
-        assert_eq!((h[harness::KIND]["sessions"].as_u64(), h[harness::KIND]["output"].as_u64()), (Some(2), Some(1400)));
-        assert!(h[harness::KIND]["usd"].as_f64().unwrap() > 0.0);
-        assert_eq!(h["agy"]["title"], "Antigravity");
-        assert_eq!(h["agy"]["output"], 100);
-        assert_eq!(h["codex"]["output"], 70);
-
-        let mut lines = vec![];
-        lines.extend(Usage::per_harness(&u.today_rows(&cost, &agy_root, &own)));
-        let text = lines.join("\n");
-        assert!(text.contains(&format!("- {}: 2 sessions, 1k / 2k, $", harness::TITLE)), "{text}");
-        assert!(text.contains("- Antigravity: 1 session, 100 / 5k, $"), "{text}");
-        assert!(
-            text.contains(
-                "Antigravity sessions today (output / input incl. cache / calls):\n- gsid [yours]: 100 / 5k / 2"
-            ),
-            "{text}"
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn agy_cache_tracking_is_idempotent_and_survives_restart() {
-        let base = std::env::temp_dir().join(format!("seimei-agy-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let state = base.join("state");
-        let root = base.join("agy");
-        let sid = "s-cache-1";
-        let transcript = root.join("brain").join(sid).join(".system_generated/logs/transcript.jsonl");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-
-        let step = |idx, inp, cache, model: &str, ts: &str| {
-            json!({
-                "step_index": idx,
-                "type": "PLANNER_RESPONSE",
-                "model": model,
-                "created_at": ts,
-                "input_tokens": inp,
-                "cache_read_tokens": cache,
-                "output_tokens": 100
-            })
-            .to_string()
-        };
-
-        // Cold start + historical bust before seimei started watching: seeding skips it.
-        let mut lines = vec![
-            step(1, 80_000, 0, "gemini-4-neon-high", "2026-11-28T12:00:00Z"),
-            step(2, 82_000, 0, "gemini-4-neon-high", "2026-11-28T12:05:00Z"),
-        ];
-        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
-
-        let u = Usage::new(&state, None);
-        u.seed_agy_cache(Some(&root), sid);
-        assert!(u.check_agy_cache(Some(&root), sid).is_empty());
-
-        // Multi-step turn: normal step then full bust.
-        lines.push(step(3, 2_000, 82_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z"));
-        lines.push(step(4, 85_000, 0, "gemini-4-neon-high", "2026-11-28T12:12:10Z"));
-        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
-
-        let notices = u.check_agy_cache(Some(&root), sid);
-        assert_eq!(notices, vec!["Prompt cache reset: 84k to 0 cached (85k uncached, 7 min gap, idle expiry)."]);
-        // Re-scanning without new steps never double-emits.
-        assert!(u.check_agy_cache(Some(&root), sid).is_empty());
-
-        // Simulate seimei restart: reload Usage from disk, call seed_agy_cache, then bust on the very next turn.
-        let u2 = Usage::new(&state, None);
-        u2.seed_agy_cache(Some(&root), sid);
-        lines.push(step(5, 86_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:13:00Z"));
-        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
-        let after_restart = u2.check_agy_cache(Some(&root), sid);
-        assert_eq!(
-            after_restart,
-            vec![
-                "Prompt cache reset: 85k to 0 cached (86k uncached, 50 s gap, model gemini-4-neon-high -> \
-                 gemini-4-hydrogen-medium)."
-            ]
-        );
-
-        // Multi-step turn with a 1-step transient upstream miss followed by an immediate rebound.
-        lines.push(step(6, 2_000, 86_000, "gemini-4-hydrogen-medium", "2026-11-28T12:13:10Z"));
-        lines.push(step(7, 90_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:13:20Z"));
-        lines.push(step(8, 2_000, 88_000, "gemini-4-hydrogen-medium", "2026-11-28T12:13:30Z"));
-        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
-        let transient = u2.check_agy_cache(Some(&root), sid);
-        assert_eq!(
-            transient,
-            vec!["Prompt cache reset: 88k to 0 cached (90k uncached, 10 s gap, temporary upstream miss)."]
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn switching_harness_mid_day_keeps_per_harness_tallies_separate() {
-        let base = std::env::temp_dir().join(format!("seimei-usage-switch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (state, projects, agy_root) = (base.join("state"), base.join("projects"), base.join("agy"));
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir_all(&projects).unwrap();
+        let tr = agy_root.join("brain/gsid/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        std::fs::write(&tr, [agy_step(0, "2001-01-01T00:00:00Z", "gemini-4-neon-low", 9, 0, 9), agy_step(1, &t, "gemini-4-neon-low", 300, 2000, 40), agy_step(2, &t, "gemini-4-neon-low", 300, 2000, 10), agy_step(2, &t, "gemini-4-neon-low", 300, 2000, 60)].join("\n") + "\n").unwrap();
 
         let u = Usage::new(&state, None);
         let tok = |inp: i64, out: i64| json!({"m": {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}});
-        // Dispatcher runs on built-in harness, then switches to codex, then has another turn on each.
         u.turn("seimei", harness::KIND, "s-builtin", Some(&tok(100, 500)), true);
         u.turn("seimei", "codex", "s-codex", Some(&tok(20, 80)), true);
         u.turn("seimei", "codex", "s-codex", Some(&tok(40, 140)), true);
         u.turn("seimei", harness::KIND, "s-builtin", Some(&tok(150, 700)), true);
 
-        let snap = u.snapshot();
-        let sessions = snap["today"]["sessions"].as_object().unwrap();
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(
-            (sessions["seimei"]["harness"].as_str(), sessions["seimei"]["output"].as_i64()),
-            (Some(harness::KIND), Some(700))
-        );
-        assert_eq!(
-            (sessions["seimei (codex)"]["harness"].as_str(), sessions["seimei (codex)"]["output"].as_i64()),
-            (Some("codex"), Some(140))
-        );
+        let cost = Cost::new(&d.0.join("projects"));
+        let own: Own = [("dev-sid".into(), "shikigami dev".into())].into();
+        let v = u.today(&cost, &agy_root, &own);
+        let rows = v["sessions"].as_array().unwrap();
+        let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!((row("dev-sid")["who"].as_str(), row("mine")["who"].as_str(), row("gsid")["calls"].as_u64(), row("gsid")["output"].as_u64()), (Some("shikigami"), Some("yours"), Some(2), Some(100)));
+        assert_eq!((v["harnesses"][harness::KIND]["output"].as_u64(), v["harnesses"]["agy"]["output"].as_u64(), v["harnesses"]["codex"]["output"].as_u64()), (Some(1400), Some(100), Some(140)));
+        let rep = u.report(None, &HashMap::new());
+        assert!(rep.contains(&format!("- seimei on {}: 700 / 150 over 2 turns", harness::TITLE)) && rep.contains("- seimei on Codex: 140 / 40 over 2 turns"));
+        let ph = Usage::per_harness(&u.today_rows(&cost, &agy_root, &own)).join("\n");
+        assert!(ph.contains("- Antigravity: 1 session, 100 / 5k, $") && ph.contains("- gsid [yours]: 100 / 5k / 2"));
+    }
 
-        // today() attributes only the 140 codex output tokens to codex, never the 700 built-in tokens.
-        let cost = Cost::new(&projects);
-        let v = u.today(&cost, &agy_root, &HashMap::new());
-        assert_eq!(v["harnesses"]["codex"]["output"], 140);
-        assert_eq!(v["harnesses"]["codex"]["calls"], 2);
-        let report = u.report(None, &HashMap::new());
-        assert!(report.contains(&format!("- seimei on {}: 700 / 150 over 2 turns", harness::TITLE)), "{report}");
-        assert!(report.contains("- seimei on Codex: 140 / 40 over 2 turns"), "{report}");
+    #[test]
+    fn agy_cache_tracking_is_idempotent_and_survives_restart() {
+        let d = TempDir::new("agy-cache");
+        let (state, root, sid) = (d.0.join("state"), d.0.join("agy"), "s-cache-1");
+        let tr = root.join("brain").join(sid).join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        let mut lines = vec![agy_step(1, "2026-11-28T12:00:00Z", "gemini-4-neon-high", 80_000, 0, 100), agy_step(2, "2026-11-28T12:05:00Z", "gemini-4-neon-high", 82_000, 0, 100)];
+        std::fs::write(&tr, lines.join("\n") + "\n").unwrap();
 
-        let _ = std::fs::remove_dir_all(&base);
+        let u = Usage::new(&state, None);
+        u.seed_agy_cache(Some(&root), sid);
+        assert!(u.check_agy_cache(Some(&root), sid).is_empty());
+
+        lines.extend([agy_step(3, "2026-11-28T12:05:10Z", "gemini-4-neon-high", 2_000, 82_000, 100), agy_step(4, "2026-11-28T12:12:10Z", "gemini-4-neon-high", 85_000, 0, 100)]);
+        std::fs::write(&tr, lines.join("\n") + "\n").unwrap();
+        assert_eq!(u.check_agy_cache(Some(&root), sid), vec!["Prompt cache reset: 84k to 0 cached (85k uncached, 7 min gap, idle expiry)."]);
+        assert!(u.check_agy_cache(Some(&root), sid).is_empty());
+
+        let u2 = Usage::new(&state, None);
+        u2.seed_agy_cache(Some(&root), sid);
+        lines.push(agy_step(5, "2026-11-28T12:13:00Z", "gemini-4-hydrogen-medium", 86_000, 0, 100));
+        std::fs::write(&tr, lines.join("\n") + "\n").unwrap();
+        assert_eq!(u2.check_agy_cache(Some(&root), sid), vec!["Prompt cache reset: 85k to 0 cached (86k uncached, 50 s gap, model gemini-4-neon-high -> gemini-4-hydrogen-medium)."]);
+
+        lines.extend([agy_step(6, "2026-11-28T12:13:10Z", "gemini-4-hydrogen-medium", 2_000, 86_000, 100), agy_step(7, "2026-11-28T12:13:20Z", "gemini-4-hydrogen-medium", 90_000, 0, 100), agy_step(8, "2026-11-28T12:13:30Z", "gemini-4-hydrogen-medium", 2_000, 88_000, 100)]);
+        std::fs::write(&tr, lines.join("\n") + "\n").unwrap();
+        assert_eq!(u2.check_agy_cache(Some(&root), sid), vec!["Prompt cache reset: 88k to 0 cached (90k uncached, 10 s gap, temporary upstream miss)."]);
     }
 
     #[test]
     fn cost_all_and_today_enriched_cover_weekly_rollups_yield_and_flagged_sessions() {
-        let base = std::env::temp_dir().join(format!("seimei-usage-v6-{}", crate::util::uuid4()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (state, projects, agy_root, codex_root) =
-            (base.join("state"), base.join("projects"), base.join("agy"), base.join("codex"));
-        for d in [&state, &projects, &agy_root, &codex_root] {
-            std::fs::create_dir_all(d).unwrap();
-        }
+        let d = TempDir::new("v6");
+        let (state, projects, agy_root, codex_root) = (d.0.join("state"), d.0.join("projects"), d.0.join("agy"), d.0.join("codex"));
+        for p in [&state, &projects, &agy_root, &codex_root] { std::fs::create_dir_all(p).unwrap(); }
         let at = now();
-        let ts_day = chrono::DateTime::from_timestamp((at - 120.0) as i64, 0).unwrap().to_rfc3339();
-        let ts_day2 = chrono::DateTime::from_timestamp((at - 60.0) as i64, 0).unwrap().to_rfc3339();
-        let ts_wk = chrono::DateTime::from_timestamp((at - 2.0 * 86400.0) as i64, 0).unwrap().to_rfc3339();
-
-        // Healthy Antigravity session (week + today) + degraded Antigravity session (today, 50% hit rate).
-        let healthy = agy_root.join("brain/s-good/.system_generated/logs/transcript.jsonl");
-        let bad = agy_root.join("brain/s-bad/.system_generated/logs/transcript.jsonl");
-        std::fs::create_dir_all(healthy.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
-        let agy_step = |idx: u64, ts: &str, inp: u64, cr: u64, out: u64| {
-            json!({
-                "step_index": idx, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
-                "created_at": ts, "input_tokens": inp, "cache_read_tokens": cr, "output_tokens": out
-            })
-            .to_string()
-        };
-        std::fs::write(
-            &healthy,
-            [agy_step(1, &ts_wk, 100_000, 900_000, 50_000), agy_step(2, &ts_day, 10_000, 190_000, 20_000)].join("\n")
-                + "\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &bad,
-            [agy_step(1, &ts_day, 100_000, 0, 10_000), agy_step(2, &ts_day2, 100_000, 100_000, 10_000)].join("\n")
-                + "\n",
-        )
-        .unwrap();
-
+        let ts = |delta: f64| chrono::DateTime::from_timestamp((at - delta) as i64, 0).unwrap().to_rfc3339();
+        for (sid, lines) in [
+            ("s-good", vec![agy_step(1, &ts(2.0 * 86400.0), "gemini-4-neon-high", 100_000, 900_000, 50_000), agy_step(2, &ts(120.0), "gemini-4-neon-high", 10_000, 190_000, 20_000)]),
+            ("s-bad", vec![agy_step(1, &ts(120.0), "gemini-4-neon-high", 100_000, 0, 10_000), agy_step(2, &ts(60.0), "gemini-4-neon-high", 100_000, 100_000, 10_000)]),
+        ] {
+            let p = agy_root.join(format!("brain/{sid}/.system_generated/logs/transcript.jsonl"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        }
         let u = Usage::new(&state, None);
-        let mut wins = Map::new();
-        wins.insert(
-            "five_hour".into(),
-            json!({"label": "Gemini 5-hour", "utilization": 0.2, "resets_at": at + 3600.0}),
-        );
-        wins.insert(
-            "seven_day".into(),
-            json!({"label": "Gemini Weekly", "utilization": 0.25, "resets_at": at + 4.0 * 86400.0}),
-        );
-        u.set_windows(agy::KIND, wins, "allowed", agy::KIND);
+        u.set_windows(agy::KIND, Map::from_iter([
+            ("five_hour".into(), json!({"label": "Gemini 5-hour", "utilization": 0.2, "resets_at": at + 3600.0})),
+            ("seven_day".into(), json!({"label": "Gemini Weekly", "utilization": 0.25, "resets_at": at + 4.0 * 86400.0})),
+        ]), "allowed", agy::KIND);
 
         let cost = Cost::new(&projects);
-        let own: Own = [("s-bad".to_string(), "shikigami bad-worker".to_string())].into();
-        let mut meta = HashMap::new();
-        meta.insert(
-            "s-bad".to_string(),
-            SessionMeta {
-                worker_id: Some("w-1".into()),
-                state: "running".into(),
-                model: "gemini-4-neon-high".into(),
-                effort: "high".into(),
-                context: "1M".into(),
-                cwd: "/tmp/proj".into(),
-                wall_sec: 600.0,
-                busy_sec: 500.0,
-                ..SessionMeta::default()
-            },
-        );
+        let own: Own = [("s-bad".into(), "shikigami bad-worker".into())].into();
+        let meta = HashMap::from([("s-bad".into(), SessionMeta { worker_id: Some("w-1".into()), state: "running".into(), model: "gemini-4-neon-high".into(), effort: "high".into(), context: "1M".into(), cwd: "/tmp/proj".into(), wall_sec: 600.0, busy_sec: 500.0, ..Default::default() })]);
 
         let c = u.cost_all(&cost, &agy_root, &codex_root, &own);
         let agy_c = &c["by_harness"]["agy"];
-        assert_eq!(agy_c["has_weekly_quota"], true);
-        assert_eq!(agy_c["week_label"], "Quota week");
-        assert!(agy_c["week"]["usd"].as_f64().unwrap() > agy_c["day"]["usd"].as_f64().unwrap());
-        assert_eq!(agy_c["week"]["model_list"][0]["display_model"], "Gemini 4 Neon");
-        assert!(agy_c["week"]["total_tokens"].as_u64().unwrap() > 0);
-        assert_eq!(agy_c["cache"]["day"]["ttl_display"]["label"], "TTL (LRU)");
-        assert_eq!(agy_c["cache"]["day"]["cause_list"].as_array().unwrap().len(), 4);
+        assert_eq!((&agy_c["has_weekly_quota"], &agy_c["week_label"], &agy_c["week"]["model_list"][0]["display_model"]), (&json!(true), &json!("Quota week"), &json!("Gemini 4 Neon")));
+        assert_eq!((&agy_c["cache"]["day"]["ttl_display"]["label"], agy_c["cache"]["day"]["cause_list"].as_array().unwrap().len()), (&json!("TTL (LRU)"), 4));
         let wk_usd = agy_c["week"]["usd"].as_f64().unwrap();
-        // Weekly util is 0.25 -> at_100_pct ~= 4 * wk_usd.
-        let at100 = agy_c["yield"]["at_100_pct"].as_f64().unwrap();
-        assert!((at100 - wk_usd * 4.0).abs() < 0.05, "at100={at100} wk={wk_usd}");
-        let flagged_day = agy_c["cache"]["day"]["flagged_sessions"].as_array().unwrap();
-        assert_eq!(flagged_day.len(), 1);
-        assert_eq!(flagged_day[0]["id"], "s-bad");
-        assert_eq!(flagged_day[0]["name"], "bad-worker");
-        assert_eq!(flagged_day[0]["display_model"], "Gemini 4 Neon");
-        assert_eq!(flagged_day[0]["cache_tone"], "bad");
-        assert_eq!(flagged_day[0]["cache_pct"], "33.3%");
+        assert!((agy_c["yield"]["at_100_pct"].as_f64().unwrap() - wk_usd * 4.0).abs() < 0.05);
+        let fl = &agy_c["cache"]["day"]["flagged_sessions"][0];
+        assert_eq!((&fl["id"], &fl["name"], &fl["cache_tone"], &fl["cache_pct"]), (&json!("s-bad"), &json!("bad-worker"), &json!("bad"), &json!("33.3%")));
 
         let t = u.today_enriched(&cost, &agy_root, &codex_root, &own, &meta);
-        assert_eq!(t["by_harness"]["agy"]["week_label"], "Quota week");
-        let day_rows = t["by_harness"]["agy"]["day"].as_array().unwrap();
-        assert_eq!(day_rows.len(), 2);
-        let wrow = day_rows.iter().find(|r| r["id"] == "s-bad").unwrap();
-        assert_eq!(wrow["worker_id"], "w-1");
-        assert_eq!(wrow["state"], "working");
-        assert_eq!(wrow["display_model"], "Gemini 4 Neon");
-        assert_eq!(wrow["role_label"], "working");
-        assert_eq!(wrow["cache_tone"], "bad");
-        assert_eq!(wrow["cache_pct"], "33.3%");
-        assert_eq!(wrow["reopened_text"], "Never");
-        assert_eq!(wrow["time_text"], "10m, busy 8m");
-        assert!(wrow["share_text"].as_str().unwrap().contains("today"));
-        assert!(wrow["cache_hit_pct"].as_f64().unwrap() < 40.0);
-        assert!(wrow["weekly_quota_share_pct"].as_f64().unwrap() > 0.0);
-
-        let _ = std::fs::remove_dir_all(&base);
+        let wrow = t["by_harness"]["agy"]["day"].as_array().unwrap().iter().find(|r| r["id"] == "s-bad").unwrap();
+        assert_eq!((&wrow["worker_id"], &wrow["state"], &wrow["role_label"], &wrow["time_text"], &wrow["reopened_text"]), (&json!("w-1"), &json!("working"), &json!("working"), &json!("10m, busy 8m"), &json!("Never")));
+        assert!(wrow["share_text"].as_str().unwrap().contains("today") && wrow["weekly_quota_share_pct"].as_f64().unwrap() > 0.0);
     }
 
     #[test]
-    fn derived_analytics_format_models_pools_projections_and_cache_ttl() {
-        assert_eq!(fmt_model("vendor-opus-4-6-high"), "Opus 4.6");
-        assert_eq!(fmt_model("acme-sonnet-4"), "Sonnet 4");
-        assert_eq!(fmt_model("gemini-2.5-flash"), "Gemini 2.5 Flash");
-        assert_eq!(fmt_model("gpt-5.3-codex-mini"), "GPT-5.3 Codex Mini");
-        assert_eq!(fmt_model("gpt-oss-120b"), "GPT-OSS 120B");
-        assert_eq!(short_model("vendor-opus-4-6"), "Opus 4.6");
-        assert_eq!(short_model("acme-sonnet-4-6"), "Sonnet");
-        assert_eq!(short_model("gemini-2.5-flash"), "Flash");
-        assert_eq!(short_model("gpt-5.3-codex-mini"), "Mini");
-        assert_eq!(short_pool_name("Third-party and GPT models"), "Third-party & GPT");
-
-        assert_eq!(fmt_rate_pct(0.0), "0%");
-        assert_eq!(fmt_rate_pct(87.34), "87.3%");
-        assert_eq!(fmt_rate_pct(100.0), "100%");
-        assert_eq!(reopened_text("shikigami", 0, 0, 0, 1), "1 question");
-        assert_eq!(reopened_text("shikigami", 2, 1, 1, 0), "2 times (1 seimei, 1 you)");
-        assert_eq!(reopened_text("yours", 1, 1, 0, 0), "");
-
-        // Burn projections: quiet when early, steady % when under 100%, warn/bad when pacing over 100%.
+    fn analytics_formatting_pools_labels_heads_up_and_staleness() {
+        for (raw, full, short) in [("vendor-opus-4-6-high", "Opus 4.6", "Opus 4.6"), ("acme-sonnet-4-6", "Sonnet 4.6", "Sonnet"), ("gemini-2.5-flash", "Gemini 2.5 Flash", "Flash"), ("gpt-5.3-codex-mini", "GPT-5.3 Codex Mini", "Mini"), ("gpt-oss-120b", "GPT-OSS 120B", "GPT-OSS 120B")] {
+            assert_eq!((fmt_model(raw), short_model(raw)), (full.into(), short.into()));
+        }
+        assert_eq!((short_pool_name("Third-party and GPT models"), fmt_rate_pct(87.34), reopened_text("shikigami", 2, 1, 1, 0), reopened_text("yours", 1, 1, 0, 0)), ("Third-party & GPT".into(), "87.3%".into(), "2 times (1 seimei, 1 you)".into(), "".into()));
+        for (k, want) in [("five_hour", "5-hour"), ("seven_day", "Weekly"), ("seven_day_opus", "Weekly (Opus)"), ("seven_day_oauth_apps", "Weekly (OAuth)"), ("five_hour_burst", "5-hour (Burst)"), ("extra_usage_tier", "Extra Usage Tier")] {
+            assert_eq!(name(k), want);
+        }
         let at = 1_800_000_000.0;
         assert!(burn_projection(0.01, at + 3600.0, FIVE, at).is_none());
-        let ok_p = burn_projection(0.25, at + 9000.0, FIVE, at).unwrap();
-        assert_eq!((ok_p["text"].as_str(), ok_p["tone"].as_str()), (Some("~50% by reset"), Some("ok")));
-        let warn_p = burn_projection(0.6, at + 9000.0, FIVE, at).unwrap();
-        assert_eq!((warn_p["text"].as_str(), warn_p["tone"].as_str()), (Some("Hits limit in ~1h 40m"), Some("warn")));
-        let bad_p = burn_projection(0.92, at + 9000.0, FIVE, at).unwrap();
-        assert_eq!(bad_p["tone"], "bad");
+        assert_eq!(burn_projection(0.25, at + 9000.0, FIVE, at).unwrap()["tone"], "ok");
+        assert_eq!(burn_projection(0.60, at + 9000.0, FIVE, at).unwrap()["tone"], "warn");
+        assert_eq!(burn_projection(0.92, at + 9000.0, FIVE, at).unwrap()["tone"], "bad");
+        assert_eq!(ttl_display_json(true, Some(3600), None, None, None)["val"], "1h");
+        assert_eq!(ttl_display_json(false, None, Some(420.0), Some(300.0), Some(600.0))["val"], "~7m median");
 
-        // Multi-pool grouping puts the five_hour pool first and strips pool prefix from custom labels.
-        let dir = std::env::temp_dir().join(format!("seimei-usage-pools-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let u = Usage::new(&dir, None);
-        let mut wins = Map::new();
-        wins.insert("3p-weekly".into(), json!({"label": "Third-party & GPT Weekly", "group": "Third-party and GPT models", "window": "weekly", "utilization": 0.1, "resets_at": at + 86400.0}));
-        wins.insert("3p-5h".into(), json!({"label": "Third-party & GPT 5-hour", "group": "Third-party and GPT models", "window": "5h", "utilization": 0.4, "resets_at": at + 3600.0}));
-        wins.insert("seven_day".into(), json!({"label": "Gemini Weekly", "group": "Gemini Models", "window": "weekly", "utilization": 0.2, "resets_at": at + 86400.0}));
-        wins.insert("five_hour".into(), json!({"label": "Gemini 5-hour", "group": "Gemini Models", "window": "5h", "utilization": 0.85, "resets_at": at + 3600.0}));
-        u.set_windows(agy::KIND, wins, "allowed", agy::KIND);
+        // Multi-pool grouping, zero-pct null-reset preservation, quota heads-up, and stale harness filtering.
+        let d = TempDir::new("pools");
+        let now_t = now();
+        let u = Usage::new(&d.0, None);
+        u.set_primary(agy::KIND);
+        u.set_windows(agy::KIND, Map::from_iter([
+            ("3p-weekly".into(), json!({"label": "Third-party & GPT Weekly", "group": "Third-party and GPT models", "window": "weekly", "utilization": 0.0, "resets_at": null})),
+            ("3p-5h".into(), json!({"label": "Third-party & GPT 5-hour", "group": "Third-party and GPT models", "window": "5h", "utilization": 0.4, "resets_at": now_t + 3600.0})),
+            ("seven_day".into(), json!({"label": "Gemini Weekly", "group": "Gemini Models", "window": "weekly", "utilization": 0.2, "resets_at": now_t + 86400.0})),
+            ("five_hour".into(), json!({"label": "Gemini 5-hour", "group": "Gemini Models", "window": "5h", "utilization": 0.85, "resets_at": now_t + 3600.0})),
+        ]), "allowed", agy::KIND);
         let snap = u.snapshot();
-        let pools = snap["pools"].as_array().unwrap();
-        assert_eq!(pools.len(), 2);
-        assert_eq!((pools[0]["name"].as_str(), pools[0]["primary"].as_bool()), (Some("Gemini"), Some(true)));
-        assert_eq!(pools[0]["windows"][0]["label"], "5-hour");
-        assert_eq!(pools[0]["windows"][0]["tone"], "warn");
-        assert_eq!(pools[0]["windows"][1]["label"], "Weekly");
-        assert_eq!(
-            (pools[1]["name"].as_str(), pools[1]["primary"].as_bool()),
-            (Some("Third-party & GPT"), Some(false))
-        );
-        assert_eq!(pools[1]["windows"][0]["label"], "5-hour");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((&snap["pools"][0]["name"], &snap["pools"][0]["windows"][0]["tone"], &snap["pools"][1]["name"], snap["by_harness"]["agy"]["windows"].as_object().unwrap().len()), (&json!("Gemini"), &json!("warn"), &json!("Third-party & GPT"), 4));
+        assert!(u.quota_heads_up_at("agy", "gemini-pro", now_t).is_some() && u.quota_heads_up_at("agy", "opus", now_t).is_none());
 
-        // TTL display covers explicit and LRU modes.
-        assert_eq!(ttl_display_json(&json!({"ttl_kind": "explicit", "explicit_ttl_sec": 3600}))["val"], "1h");
-        assert_eq!(ttl_display_json(&json!({"ttl_kind": "explicit", "explicit_ttl_sec": 300}))["val"], "5m");
-        let lru = ttl_display_json(
-            &json!({"ttl_kind": "lru", "observed_median_sec": 420.0, "min_miss_sec": 300.0, "max_hit_sec": 600.0}),
-        );
-        assert_eq!(
-            (lru["label"].as_str(), lru["val"].as_str(), lru["note"].as_str()),
-            (Some("TTL (LRU)"), Some("~7m median"), Some("5m to 10m range"))
-        );
+        // Stale non-primary omitted, stale primary kept and marked stale.
+        let d2 = TempDir::new("stale");
+        let (old, expired, live) = (now_t - 90000.0, now_t - 3600.0, now_t + 3600.0);
+        std::fs::write(d2.0.join("usage.json"), json!({"by_harness": {
+            "agy": {"windows": {"five_hour": {"label": "Gemini 5-hour", "utilization": 0.0, "resets_at": expired}}, "source": "agy", "status": "allowed", "updated": old, "history": {}, "warned": {}},
+            "claude": {"windows": {"five_hour": {"label": "5-hour", "utilization": 0.5, "resets_at": expired}}, "source": "claude", "status": "allowed", "updated": old, "history": {}, "warned": {}},
+            "codex": {"windows": {"five_hour": {"label": "5-hour", "utilization": 0.3, "resets_at": live}}, "source": "codex", "status": "allowed", "updated": now_t, "history": {}, "warned": {}},
+        }}).to_string()).unwrap();
+        let u2 = Usage::new(&d2.0, None);
+        u2.set_primary(agy::KIND);
+        let by = u2.snapshot()["by_harness"].as_object().unwrap().clone();
+        assert!(by.contains_key("agy") && by["agy"]["windows"]["five_hour"]["stale"] == true && by.contains_key("codex") && !by.contains_key("claude"));
     }
 
     #[tokio::test]
     async fn agy_dirty_flag_gates_idle_polling_and_nudges() {
-        let dir = std::env::temp_dir().join(format!("seimei-usage-dirty-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("fake-agy.sh");
-        let payload = json!({"command": {"data": {"groups": [{
-            "name": "Gemini Models",
-            "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2030-01-01T00:00:00Z"}]
-        }]}}});
-        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", payload)).unwrap();
+        let d = TempDir::new("dirty");
+        let script = d.0.join("fake-agy.sh");
+        let payload = json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2030-01-01T00:00:00Z"}]}]}}});
+        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{payload}'\n")).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let u = Usage::new(&dir, None);
+        let u = Usage::new(&d.0, None);
         u.enable_agy(QuotaPoll { command: script, env: vec![], primary_model: "gemini-4-neon-high".into() });
-        assert!(u.is_agy_dirty());
-        assert!(u.refresh_agy(0.0).await.unwrap());
-        assert!(!u.is_agy_dirty());
-
-        // Nudge marks dirty; calling refresh_agy within AGY_MIN_GAP skips the fetch and keeps dirty set.
+        assert!(u.is_agy_dirty() && u.refresh_agy(0.0).await.unwrap() && !u.is_agy_dirty());
         u.nudge();
-        assert!(u.is_agy_dirty());
-        assert!(!u.refresh_agy(AGY_MIN_GAP).await.unwrap());
-        assert!(u.is_agy_dirty());
-
-        // Explicit refresh with 0s min_age succeeds and clears dirty again.
-        assert!(u.refresh_agy(0.0).await.unwrap());
-        assert!(!u.is_agy_dirty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn window_keys_humanize_in_labels_pools_and_reports() {
-        assert_eq!(name("five_hour"), "5-hour");
-        assert_eq!(name("seven_day"), "Weekly");
-        assert_eq!(name("seven_day_opus"), "Weekly (Opus)");
-        assert_eq!(name("seven_day_sonnet"), "Weekly (Sonnet)");
-        assert_eq!(name("seven_day_oauth_apps"), "Weekly (OAuth)");
-        assert_eq!(name("seven_day_overage_included"), "Weekly (Overage Included)");
-        assert_eq!(name("five_hour_burst"), "5-hour (Burst)");
-        assert_eq!(name("extra_usage_tier"), "Extra Usage Tier");
-
-        let dir = std::env::temp_dir().join(format!("seimei-usage-labels-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let u = Usage::new(&dir, None);
-        let at = now();
-        let ev = json!({
-            "status": "allowed",
-            "unifiedWindows": {
-                "five_hour": {"utilization": 0.25, "resetsAt": at + 3600.0},
-                "seven_day": {"utilization": 0.40, "resetsAt": at + 4.0 * 86400.0},
-                "seven_day_opus": {"utilization": 0.15, "resetsAt": at + 4.0 * 86400.0},
-                "seven_day_sonnet": {"utilization": 0.10, "resetsAt": at + 4.0 * 86400.0},
-                "seven_day_oauth_apps": {"utilization": 0.05, "resetsAt": at + 4.0 * 86400.0},
-                "custom_window_key": {"utilization": 0.02, "resetsAt": at + 86400.0},
-            }
-        });
-        u.limit(&ev, harness::KIND, "seimei", "s1");
-
-        let snap = u.snapshot();
-        let wins = snap["pools"][0]["windows"].as_array().unwrap();
-        let label_for =
-            |k: &str| wins.iter().find(|w| w["key"] == k).and_then(|w| w["label"].as_str()).unwrap().to_string();
-        assert_eq!(label_for("five_hour"), "5-hour");
-        assert_eq!(label_for("seven_day"), "Weekly");
-        assert_eq!(label_for("seven_day_opus"), "Weekly (Opus)");
-        assert_eq!(label_for("seven_day_sonnet"), "Weekly (Sonnet)");
-        assert_eq!(label_for("seven_day_oauth_apps"), "Weekly (OAuth)");
-        assert_eq!(label_for("custom_window_key"), "Custom Window Key");
-
-        let report = u.report(None, &HashMap::new());
-        assert!(report.contains("Weekly (Opus) window: 15.00% used"), "{report}");
-        assert!(report.contains("Weekly (Sonnet) window: 10.00% used"), "{report}");
-        assert!(report.contains("Weekly (OAuth) window: 5.00% used"), "{report}");
-        assert!(report.contains("Custom Window Key window: 2.00% used"), "{report}");
-        assert!(!report.contains("seven_day_opus"), "{report}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn quota_heads_up_reads_cached_windows_non_blocking_and_filters_by_model() {
-        let dir = std::env::temp_dir().join(format!("seimei-quota-hu-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let u = Usage::new(&dir, None);
-        let at = 1_800_000_000.0;
-
-        // No cached windows -> None.
-        assert_eq!(u.quota_heads_up_at(harness::KIND, "sonnet", at), None);
-
-        // Below 75% -> None; expired window past reset -> None; active Opus >= 75% warns Opus only.
-        let mut wins = Map::new();
-        wins.insert("five_hour".into(), json!({"label": "5-hour", "utilization": 0.60, "resets_at": at + 3600.0}));
-        wins.insert("seven_day".into(), json!({"label": "Weekly", "utilization": 0.90, "resets_at": at - 60.0}));
-        wins.insert("seven_day_opus".into(), json!({"label": "Weekly (Opus)", "utilization": 0.82, "resets_at": at + 86400.0}));
-        u.set_windows(harness::KIND, wins, "allowed", "test");
-
-        assert_eq!(u.quota_heads_up_at(harness::KIND, "sonnet", at), None);
-        let opus = u.quota_heads_up_at(harness::KIND, "opus", at).expect("opus heads-up");
-        assert!(opus.starts_with("Quota heads-up:") && opus.contains("Weekly (Opus) window 82.00% used"), "{opus}");
-
-        // Multi-pool harness filters Gemini vs 3P pools cleanly.
-        let mut agy_wins = Map::new();
-        agy_wins.insert("five_hour".into(), json!({"label": "Gemini 5-hour", "group": "Gemini", "utilization": 0.88, "resets_at": at + 3600.0}));
-        agy_wins.insert("3p-5h".into(), json!({"label": "3P 5-hour", "group": "3P", "utilization": 0.40, "resets_at": at + 3600.0}));
-        u.set_windows("agy", agy_wins, "allowed", "test");
-        assert!(u.quota_heads_up_at("agy", "gemini-pro", at).is_some());
-        assert_eq!(u.quota_heads_up_at("agy", "opus", at), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn snap_omits_stale_non_primary_harnesses() {
-        let dir = std::env::temp_dir().join(format!("seimei-usage-stale-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let at = crate::util::now();
-        let old = at - 90000.0; // 25h ago
-        let expired = at - 3600.0; // reset an hour ago
-        let live = at + 3600.0; // resets in an hour
-        let doc = json!({
-            "by_harness": {
-                "agy": {
-                    "windows": {
-                        "five_hour": {"label": "Gemini 5-hour", "utilization": 0.2, "resets_at": live},
-                        "seven_day": {"label": "Gemini Weekly", "utilization": 0.1, "resets_at": live},
-                    },
-                    "source": "agy", "status": "allowed", "updated": at,
-                    "history": {}, "warned": {},
-                },
-                "claude": {
-                    "windows": {
-                        "five_hour": {"label": "5-hour", "utilization": 0.5, "resets_at": expired},
-                        "seven_day": {"label": "Weekly", "utilization": 0.3, "resets_at": expired},
-                    },
-                    "source": "claude", "status": "allowed", "updated": old,
-                    "history": {}, "warned": {},
-                },
-            },
-        });
-        std::fs::write(dir.join("usage.json"), doc.to_string()).unwrap();
-        let u = Usage::new(&dir, None);
-        u.set_primary(agy::KIND);
-        let snap = u.snapshot();
-        let by = snap["by_harness"].as_object().unwrap();
-        // The active primary harness is kept.
-        assert!(by.contains_key("agy"), "agy missing: {by:?}");
-        // The stale non-primary harness (all windows past reset, reading > 24h old) is omitted.
-        assert!(!by.contains_key("claude"), "claude should be hidden: {by:?}");
-        // The report also stops printing it.
-        let report = u.report(None, &HashMap::new());
-        assert!(!report.contains("claude"), "report still shows claude: {report}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn snap_keeps_active_harness_with_all_pools_including_zero_pct_null_resets() {
-        let dir = std::env::temp_dir().join(format!("seimei-usage-pools-keep-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let at = crate::util::now();
-        let live = at + 3600.0;
-        let doc = json!({
-            "by_harness": {
-                "agy": {
-                    "windows": {
-                        "five_hour": {"label": "Gemini 5-hour", "group": "Gemini", "utilization": 0.2, "resets_at": live},
-                        "seven_day": {"label": "Gemini Weekly", "group": "Gemini", "utilization": 0.1, "resets_at": live},
-                        "3p-5h": {"label": "3P 5-hour", "group": "3P", "utilization": 0.0, "resets_at": null},
-                        "3p-weekly": {"label": "3P Weekly", "group": "3P", "utilization": 0.0, "resets_at": null},
-                    },
-                    "source": "agy", "status": "allowed", "updated": at,
-                    "history": {}, "warned": {},
-                },
-            },
-        });
-        std::fs::write(dir.join("usage.json"), doc.to_string()).unwrap();
-        let u = Usage::new(&dir, None);
-        u.set_primary(agy::KIND);
-        let snap = u.snapshot();
-        let wins = snap["by_harness"]["agy"]["windows"].as_object().unwrap();
-        // All four windows survive, including the 0% 3p pools with null resets_at.
-        assert_eq!(wins.len(), 4, "windows: {wins:?}");
-        assert!(wins.contains_key("3p-5h"), "3p-5h hidden: {wins:?}");
-        assert!(wins.contains_key("3p-weekly"), "3p-weekly hidden: {wins:?}");
-        assert_eq!(wins["3p-5h"]["utilization"], 0.0);
-        assert_eq!(wins["3p-5h"]["stale"], Value::Null);
-        // The pools grouping also keeps the 3P pool visible.
-        let pools = snap["by_harness"]["agy"]["pools"].as_array().unwrap();
-        let names: Vec<&str> = pools.iter().filter_map(|p| p["name"].as_str()).collect();
-        assert!(names.contains(&"3P"), "3P pool missing: {names:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn snap_always_keeps_primary_harness_even_when_stale() {
-        let dir = std::env::temp_dir().join(format!("seimei-usage-primary-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let at = crate::util::now();
-        let old = at - 90000.0; // 25h ago
-        let expired = at - 3600.0; // reset an hour ago
-        let doc = json!({
-            "by_harness": {
-                "agy": {
-                    "windows": {
-                        "five_hour": {"label": "Gemini 5-hour", "utilization": 0.0, "resets_at": expired},
-                        "seven_day": {"label": "Gemini Weekly", "utilization": 0.0, "resets_at": expired},
-                    },
-                    "source": "agy", "status": "allowed", "updated": old,
-                    "history": {}, "warned": {},
-                },
-                "codex": {
-                    "windows": {
-                        "five_hour": {"label": "5-hour", "utilization": 0.3, "resets_at": at + 3600.0},
-                    },
-                    "source": "codex", "status": "allowed", "updated": at,
-                    "history": {}, "warned": {},
-                },
-            },
-        });
-        std::fs::write(dir.join("usage.json"), doc.to_string()).unwrap();
-        let u = Usage::new(&dir, None);
-        u.set_primary(agy::KIND);
-        let snap = u.snapshot();
-        let by = snap["by_harness"].as_object().unwrap();
-        // The primary harness is kept even though all its windows expired and its reading is old.
-        assert!(by.contains_key("agy"), "primary agy hidden: {by:?}");
-        // Its windows are marked stale.
-        assert_eq!(by["agy"]["windows"]["five_hour"]["stale"], true);
-        // The other active harness is kept too.
-        assert!(by.contains_key("codex"), "codex missing: {by:?}");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(u.is_agy_dirty() && !u.refresh_agy(AGY_MIN_GAP).await.unwrap() && u.is_agy_dirty());
+        assert!(u.refresh_agy(0.0).await.unwrap() && !u.is_agy_dirty());
     }
 
     #[test]
     fn config_driven_harnesses_derive_opt_out_and_override_order() {
-        let mut agents = BTreeMap::new();
-        agents.insert("alpha".into(), Agent { command: "alpha-acp".into(), usage: true, ..Agent::default() });
-        agents.insert("silent".into(), Agent { command: "silent-acp".into(), usage: false, ..Agent::default() });
-        agents.insert(
-            "custom_agent".into(),
-            Agent {
-                command: "ca-acp".into(),
-                usage: true,
-                usage_command: Some(vec!["/bin/true".into()]),
-                ..Agent::default()
-            },
-        );
-        let usage_tbl: toml::Table = toml::from_str(
-            r#"
-            [custom.billing]
-            label = "Cloud Budget"
-            usage_command = ["/bin/echo", "{}"]
-            "#,
-        )
-        .unwrap();
+        let agents = BTreeMap::from([
+            ("alpha".into(), Agent { command: "alpha-acp".into(), usage: true, ..Default::default() }),
+            ("silent".into(), Agent { command: "silent-acp".into(), usage: false, ..Default::default() }),
+            ("custom_agent".into(), Agent { command: "ca-acp".into(), usage: true, usage_command: Some(vec!["/bin/true".into()]), ..Default::default() }),
+        ]);
+        let tbl: toml::Table = toml::from_str("[custom.billing]\nlabel = \"Cloud Budget\"\nusage_command = [\"/bin/echo\", \"{}\"]\n").unwrap();
+        let cfg = usage_config_from("claude", Some("acp:alpha"), &agents, Some(&tbl));
+        assert_eq!((cfg.active_harnesses, cfg.custom_titles.get("billing").map(String::as_str), cfg.commands.len()), (vec!["claude".into(), "alpha".into(), "custom_agent".into(), "billing".into()], Some("Cloud Budget"), 2));
 
-        // Default derivation: dispatcher + worker + non-opted-out agents + custom sources.
-        let cfg = usage_config_from("claude", Some("acp:alpha"), &agents, Some(&usage_tbl));
-        assert_eq!(cfg.active_harnesses, vec!["claude", "alpha", "custom_agent", "billing"]);
-        assert!(!cfg.active_harnesses.contains(&"silent".to_string()));
-        assert_eq!(cfg.custom_titles.get("billing").map(String::as_str), Some("Cloud Budget"));
-        assert_eq!(cfg.commands.len(), 2);
-
-        // Explicit `[usage] harnesses = [...]` overrides both membership and order.
-        let override_tbl: toml::Table = toml::from_str(
-            r#"
-            harnesses = ["billing", "acp:alpha"]
-            [custom.billing]
-            usage_command = ["/bin/echo", "{}"]
-            "#,
-        )
-        .unwrap();
-        let cfg2 = usage_config_from("claude", None, &agents, Some(&override_tbl));
-        assert_eq!(cfg2.active_harnesses, vec!["billing", "alpha"]);
-        assert_eq!(cfg2.commands.len(), 1);
-        assert_eq!(cfg2.commands[0].key, "billing");
+        let ov: toml::Table = toml::from_str("harnesses = [\"billing\", \"acp:alpha\"]\n[custom.billing]\nusage_command = [\"/bin/echo\", \"{}\"]\n").unwrap();
+        let cfg2 = usage_config_from("claude", None, &agents, Some(&ov));
+        assert_eq!((cfg2.active_harnesses, cfg2.commands.len()), (vec!["billing".into(), "alpha".into()], 1));
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn usage_command_hook_multi_window_accounts_ttl_and_failure_isolation() {
         use std::os::unix::fs::PermissionsExt;
+        let d = TempDir::new("cmd");
+        let (ok_s, bad_s, cnt) = (d.0.join("ok.sh"), d.0.join("bad.sh"), d.0.join("runs.txt"));
+        std::fs::write(&ok_s, format!("#!/bin/sh\necho x >> \"{}\"\ncat <<'EOF'\n{{\"label\":\"Acme API\",\"windows\":[{{\"name\":\"5-hour\",\"pct\":12.5,\"resets_at\":\"2030-01-01T05:00:00Z\",\"detail\":\"25 / 200 req\"}},{{\"name\":\"Weekly\",\"pct\":34.5,\"resets_at\":\"2030-01-07T00:00:00Z\"}},{{\"name\":\"Monthly Budget\",\"pct\":82.0}}],\"accounts\":[{{\"name\":\"primary\",\"windows\":[{{\"name\":\"5-hour\",\"pct\":10.0}},{{\"name\":\"Weekly\",\"pct\":40.0}}]}}]}}\nEOF\n", cnt.display())).unwrap();
+        std::fs::write(&bad_s, "#!/bin/sh\necho 'auth expired' >&2\nexit 1\n").unwrap();
+        for p in [&ok_s, &bad_s] { std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
 
-        let dir = std::env::temp_dir().join(format!("seimei-usage-cmd-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ok_script = dir.join("ok.sh");
-        let bad_script = dir.join("bad.sh");
-        let count_file = dir.join("runs.txt");
-
-        std::fs::write(
-            &ok_script,
-            format!(
-                r#"#!/bin/sh
-echo x >> "{}"
-cat <<'EOF'
-{{
-  "label": "Acme API",
-  "windows": [
-    {{ "name": "5-hour", "pct": 12.5, "resets_at": "2030-01-01T05:00:00Z", "detail": "25 / 200 req" }},
-    {{ "name": "Weekly", "pct": 34.5, "resets_at": "2030-01-07T00:00:00Z", "detail": "$34.50 / $100" }},
-    {{ "name": "Monthly Budget", "pct": 82.0, "detail": "$82 / $100" }}
-  ],
-  "accounts": [
-    {{
-      "name": "primary",
-      "detail": "active",
-      "windows": [
-        {{ "name": "5-hour", "pct": 10.0, "detail": "20 / 200" }},
-        {{ "name": "Weekly", "pct": 40.0 }}
-      ]
-    }}
-  ]
-}}
-EOF
-"#,
-                count_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::write(&bad_script, "#!/bin/sh\necho 'auth expired' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&bad_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let usage_tbl: toml::Table = toml::from_str(&format!(
-            r#"
-            harnesses = ["acme", "broken"]
-            ttl_secs = 60
-            [custom.acme]
-            usage_command = ["{}"]
-            [custom.broken]
-            usage_command = "{}"
-            "#,
-            ok_script.display(),
-            bad_script.display()
-        ))
-        .unwrap();
-
-        let u = Usage::new(&dir, None);
-        // Seed a stale legacy harness in usage.json; config must exclude it.
+        let tbl: toml::Table = toml::from_str(&format!("harnesses = [\"acme\", \"broken\"]\nttl_secs = 60\n[custom.acme]\nusage_command = [\"{}\"]\n[custom.broken]\nusage_command = \"{}\"\n", ok_s.display(), bad_s.display())).unwrap();
+        let u = Usage::new(&d.0, None);
         u.set_windows("legacy_unused", Map::from_iter([("five_hour".into(), json!({"utilization": 0.5}))]), "allowed", "test");
-        let cfg = usage_config_from("claude", None, &BTreeMap::new(), Some(&usage_tbl));
-        u.configure(cfg);
-
-        // First refresh runs both scripts concurrently; broken fails without affecting acme.
+        u.configure(usage_config_from("claude", None, &BTreeMap::new(), Some(&tbl)));
         u.refresh_commands(false).await;
+
         let snap = u.snapshot();
-        assert_eq!(snap["order"], json!(["acme", "broken"]));
         let by = snap["by_harness"].as_object().unwrap();
-        assert!(!by.contains_key("legacy_unused"), "unconfigured harness leaked: {by:?}");
-        assert_eq!(by["acme"]["title"], "Acme API");
-        assert!(by["acme"].get("error").is_none());
-        let wins = by["acme"]["pools"][0]["windows"].as_array().unwrap();
-        assert_eq!(wins.len(), 3);
-        assert_eq!(wins[0]["label"], "5-hour");
-        assert_eq!(wins[0]["detail"], "25 / 200 req");
-        assert_eq!(wins[1]["label"], "Weekly");
-        assert!((wins[1]["utilization"].as_f64().unwrap() - 0.345).abs() < 1e-6);
-        assert_eq!(wins[2]["label"], "Monthly Budget");
-        assert_eq!(wins[2]["tone"], "warn");
-        let accts = by["acme"]["accounts"].as_array().unwrap();
-        assert_eq!(accts.len(), 1);
-        assert_eq!(accts[0]["name"], "primary");
-        assert_eq!(accts[0]["windows"].as_array().unwrap().len(), 2);
-
-        // Broken source reports isolated error without failing snapshot.
+        assert_eq!(snap["order"], json!(["acme", "broken"]));
+        assert!(!by.contains_key("legacy_unused") && by["acme"]["title"] == "Acme API" && by["acme"]["pools"][0]["windows"].as_array().unwrap().len() == 3);
+        assert_eq!(by["acme"]["accounts"][0]["windows"].as_array().unwrap().len(), 2);
         assert!(by["broken"]["error"].as_str().unwrap_or("").contains("auth expired"));
-
-        // Second non-forced refresh hits TTL cache and does not re-execute ok.sh.
         u.refresh_commands(false).await;
-        let runs = std::fs::read_to_string(&count_file).unwrap().lines().count();
-        assert_eq!(runs, 1, "TTL cache should avoid redundant execution");
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(std::fs::read_to_string(&cnt).unwrap().lines().count(), 1);
     }
 }

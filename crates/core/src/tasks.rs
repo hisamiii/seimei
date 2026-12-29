@@ -1037,68 +1037,85 @@ impl Board {
     }
 
     fn act(&mut self, a: &Value) -> Result<String> {
-        let s = |k: &str| a[k].as_str().filter(|v| !v.is_empty());
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Args {
+            action: String,
+            id: Option<String>,
+            ids: Option<Vec<Value>>,
+            title: Option<String>,
+            project: Option<String>,
+            name: Option<String>,
+            owner: Option<String>,
+            worker: Option<String>,
+            state: Option<String>,
+            note: Option<String>,
+            numbered: Option<bool>,
+            paused: Option<bool>,
+            color: Option<String>,
+            q: Option<String>,
+        }
+        let p: Args = serde_json::from_value(a.clone()).unwrap_or_default();
+        fn non_empty(o: &Option<String>) -> Option<&str> {
+            o.as_deref().filter(|v| !v.is_empty())
+        }
         let need = |what: &str| Err(Error::Invalid(what.into()));
-        match a["action"].as_str().unwrap_or("") {
+        let fields = |state| Fields {
+            title: p.title.clone(),
+            project: p.project.clone(),
+            owner: p.owner.clone(),
+            worker: p.worker.clone(),
+            state,
+            note: p.note.clone(),
+        };
+        let miss_note = |m: &[String]| {
+            if m.is_empty() { String::new() } else { format!(" (not found: {})", m.join(", ")) }
+        };
+        let plural = |n: usize| if n == 1 { "task" } else { "tasks" };
+        match p.action.as_str() {
             "add" => {
-                let (Some(title), Some(project), Some(owner)) = (s("title"), s("project"), s("owner")) else {
+                let (Some(title), Some(project), Some(owner)) =
+                    (non_empty(&p.title), non_empty(&p.project), non_empty(&p.owner))
+                else {
                     return need("add needs title, project and owner.");
                 };
                 let t = self.add(NewTask {
-                    state: s("state").unwrap_or("open"),
-                    worker: s("worker"),
-                    numbered: a["numbered"].as_bool().unwrap_or(true),
-                    note: s("note"),
+                    state: non_empty(&p.state).unwrap_or("open"),
+                    worker: non_empty(&p.worker),
+                    numbered: p.numbered.unwrap_or(true),
+                    note: non_empty(&p.note),
                     ..NewTask::new(title, project, owner)
                 })?;
                 Ok(format!("Added {} {} ({}, {}, {}).", t.id, t.title, t.project, t.owner, t.state))
             }
             "update" => {
-                let Some(id) = s("id") else { return need("update needs an id.") };
-                let text = |k: &str| a[k].as_str().map(String::from);
-                let fields = Fields {
-                    title: text("title"),
-                    project: text("project"),
-                    owner: text("owner"),
-                    worker: text("worker"),
-                    state: text("state"),
-                    note: text("note"),
-                };
-                let t = self.update(id, &fields)?;
+                let Some(id) = non_empty(&p.id) else { return need("update needs an id.") };
+                let t = self.update(id, &fields(p.state.clone()))?;
                 Ok(format!("{} {}: {} ({}, {}).", t.id, t.title, t.state, t.project, t.owner))
             }
             "done" => {
-                let text = |k: &str| a[k].as_str().map(String::from);
-                if a["ids"].is_array() {
-                    let ids = parse_ids(a);
+                if p.ids.is_some() {
+                    let ids = parse_ids(p.id.as_deref(), p.ids.as_deref());
                     if ids.is_empty() {
                         return need("done needs an id.");
                     }
-                    let (done, missing_ids) = self.done_many(&ids, a["note"].as_str())?;
+                    let (done, missing_ids) = self.done_many(&ids, p.note.as_deref())?;
                     let shown: Vec<String> = done.iter().map(|t| format!("{} {}", t.id, t.title)).collect();
-                    let miss = if missing_ids.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (not found: {})", missing_ids.join(", "))
-                    };
-                    let word = if done.len() == 1 { "task" } else { "tasks" };
-                    return Ok(format!("Done {} {word}: {}{miss}.", done.len(), shown.join(", ")));
+                    return Ok(format!(
+                        "Done {} {}: {}{}.",
+                        done.len(),
+                        plural(done.len()),
+                        shown.join(", "),
+                        miss_note(&missing_ids)
+                    ));
                 }
-                let Some(id) = s("id") else { return need("done needs an id.") };
-                let fields = Fields {
-                    title: text("title"),
-                    project: text("project"),
-                    owner: text("owner"),
-                    worker: text("worker"),
-                    state: Some("done".into()),
-                    note: text("note"),
-                };
-                let t = self.update(id, &fields)?;
+                let Some(id) = non_empty(&p.id) else { return need("done needs an id.") };
+                let t = self.update(id, &fields(Some("done".into())))?;
                 Ok(format!("{} {}: {} ({}, {}).", t.id, t.title, t.state, t.project, t.owner))
             }
             "remove" => {
-                if a["ids"].is_array() {
-                    let ids = parse_ids(a);
+                if p.ids.is_some() {
+                    let ids = parse_ids(p.id.as_deref(), p.ids.as_deref());
                     if ids.is_empty() {
                         return need("remove needs an id.");
                     }
@@ -1109,17 +1126,17 @@ impl Board {
                     } else {
                         format!("; emptied projects: {}", emptied.join(", "))
                     };
-                    let miss = if missing_ids.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (not found: {})", missing_ids.join(", "))
-                    };
-                    let word = if removed.len() == 1 { "task" } else { "tasks" };
-                    return Ok(format!("Removed {} {word}: {}{gone}{miss}.", removed.len(), shown.join(", ")));
+                    return Ok(format!(
+                        "Removed {} {}: {}{gone}{}.",
+                        removed.len(),
+                        plural(removed.len()),
+                        shown.join(", "),
+                        miss_note(&missing_ids)
+                    ));
                 }
-                let Some(id) = s("id") else { return need("remove needs an id.") };
+                let Some(id) = non_empty(&p.id) else { return need("remove needs an id.") };
                 let t = self.remove(id)?;
-                let gone = if self.data.projects.iter().any(|p| p.name == t.project) {
+                let gone = if self.data.projects.iter().any(|pr| pr.name == t.project) {
                     String::new()
                 } else {
                     format!("; {} is empty and left the board", t.project)
@@ -1127,17 +1144,7 @@ impl Board {
                 Ok(format!("Removed {} {}{gone}.", t.id, t.title))
             }
             "order" => {
-                let mut ids: Vec<String> = a["ids"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|v| v.as_str().map_or(v.to_string(), String::from))
-                    .collect();
-                if ids.is_empty()
-                    && let Some(id) = s("id")
-                {
-                    ids.push(id.into());
-                }
+                let ids = parse_ids(p.id.as_deref(), p.ids.as_deref());
                 if ids.is_empty() {
                     return need("order needs ids.");
                 }
@@ -1160,16 +1167,18 @@ impl Board {
                 Ok(format!("Queues now: {}.", queues.join("; ")))
             }
             "project" => {
-                let Some(name) = s("name").or(s("project")) else { return need("project needs a name.") };
+                let Some(name) = non_empty(&p.name).or_else(|| non_empty(&p.project)) else {
+                    return need("project needs a name.");
+                };
                 if !self.data.tasks.iter().any(|t| t.project == name) {
                     return need(&format!("No tasks in project {name}."));
                 }
-                let p = self.set_project(name, a["paused"].as_bool(), a["color"].as_str());
-                let color = p.color.map(|c| format!(", color {c}")).unwrap_or_default();
-                Ok(format!("{}: {}{color}", p.name, if p.paused { "paused" } else { "active" }))
+                let proj = self.set_project(name, p.paused, p.color.as_deref());
+                let color = proj.color.map(|c| format!(", color {c}")).unwrap_or_default();
+                Ok(format!("{}: {}{color}", proj.name, if proj.paused { "paused" } else { "active" }))
             }
             "archive" => {
-                let q = s("q").unwrap_or("");
+                let q = non_empty(&p.q).unwrap_or("");
                 let hits = self.archived(q, 30);
                 if hits.is_empty() {
                     return Ok(if q.is_empty() {
@@ -1178,7 +1187,8 @@ impl Board {
                         format!("Nothing archived matches {q}.")
                     });
                 }
-                let rows: Vec<String> = (hits.iter())
+                let rows: Vec<String> = hits
+                    .iter()
                     .map(|t| {
                         let day = local_time(t.done_at.unwrap_or(t.updated), "%Y-%m-%d");
                         format!("{} {} ({}, {}, done {day})", t.id, t.title, t.project, t.owner)
@@ -1222,24 +1232,24 @@ pub struct Fields {
     pub note: Option<String>,
 }
 
-fn parse_ids(a: &Value) -> Vec<String> {
+fn parse_ids(id: Option<&str>, ids: Option<&[Value]>) -> Vec<String> {
     let mut out = vec![];
     let mut seen = std::collections::HashSet::new();
-    let mut push = |raw: String| {
+    let mut push = |raw: &str| {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let key = norm(trimmed);
-        if seen.insert(key) {
+        if !trimmed.is_empty() && seen.insert(norm(trimmed)) {
             out.push(trimmed.to_string());
         }
     };
-    if let Some(id) = a["id"].as_str() {
-        push(id.into());
+    if let Some(id) = id {
+        push(id);
     }
-    for v in a["ids"].as_array().into_iter().flatten() {
-        push(v.as_str().map_or_else(|| v.to_string(), String::from));
+    for v in ids.into_iter().flatten() {
+        if let Some(s) = v.as_str() {
+            push(s);
+        } else {
+            push(&v.to_string());
+        }
     }
     out
 }

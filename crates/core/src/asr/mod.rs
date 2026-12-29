@@ -24,16 +24,18 @@ const JUNK: [&str; 9] = ["", "thank you.", "thank you", "thanks.", "thanks for w
 const SENT_MAX: u64 = 10 << 20;
 
 /// `[asr]` in config.toml.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Config {
     /// "transcribe" (dictation to text) or "voice_note" (attach recorded WAV directly, zero ASR).
     pub mode: String,
+    #[serde(skip)]
     pub key_file: PathBuf,
     /// OpenRouter's API, which voice calls' speech fallback uses too.
     pub url: String,
     pub model: String,
     pub fallback: String,
     /// Direct Google Gemini API key file (e.g. ~/.config/seimei/google.key); when set, Gemini Live streams first.
+    #[serde(skip)]
     pub google_key_file: Option<PathBuf>,
     pub google_model: String,
     pub google_url: String,
@@ -44,12 +46,14 @@ pub struct Config {
     /// Words and `*` globs never sent.
     pub deny: Vec<String>,
     /// Folders scanned for git repository names when building the auto word list.
+    #[serde(skip)]
     pub roots: Vec<PathBuf>,
     pub sources: Sources,
 }
 
 /// Which context the list may draw on. Pins always go.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Sources {
     pub chat: bool,
     pub names: bool,
@@ -59,46 +63,68 @@ pub struct Sources {
     pub auto: bool,
 }
 
+impl Default for Sources {
+    fn default() -> Self {
+        Self { chat: true, names: true, board: true, window: true, draft: true, auto: true }
+    }
+}
+
 impl Config {
     pub fn from_toml(t: Option<&toml::Value>) -> Config {
-        let s = |k: &str, d: &str| t.and_then(|t| t.get(k)).and_then(|v| v.as_str()).unwrap_or(d).to_string();
-        let src = t.and_then(|t| t.get("sources"));
-        let on = |k: &str| src.and_then(|s| s.get(k)).and_then(|v| v.as_bool()).unwrap_or(true);
-        let google_key = s("google_key_file", "");
+        #[derive(serde::Deserialize)]
+        #[serde(default)]
+        struct Raw {
+            mode: String,
+            key_file: String,
+            url: String,
+            model: String,
+            fallback: String,
+            google_key_file: String,
+            google_model: String,
+            google_url: String,
+            language: String,
+            vocab_max: i64,
+            zdr: bool,
+            deny: Vec<String>,
+            roots: Vec<String>,
+            sources: Sources,
+        }
+        impl Default for Raw {
+            fn default() -> Self {
+                Self {
+                    mode: "transcribe".into(),
+                    key_file: "~/.config/seimei/openrouter-key".into(),
+                    url: "https://openrouter.ai/api/v1".into(),
+                    model: "microsoft/mai-transcribe-2".into(),
+                    fallback: "mistralai/voxtral-mini-transcribe-3-0".into(),
+                    google_key_file: String::new(),
+                    google_model: google::DEFAULT_MODEL.into(),
+                    google_url: google::DEFAULT_URL.into(),
+                    language: "en".into(),
+                    vocab_max: 100,
+                    zdr: false,
+                    deny: Vec::new(),
+                    roots: Vec::new(),
+                    sources: Sources::default(),
+                }
+            }
+        }
+        let r: Raw = t.cloned().and_then(|v| v.try_into().ok()).unwrap_or_default();
         Config {
-            mode: s("mode", "transcribe"),
-            key_file: expand(&s("key_file", "~/.config/seimei/openrouter-key")).into(),
-            url: s("url", "https://openrouter.ai/api/v1").trim_end_matches('/').to_string(),
-            model: s("model", "microsoft/mai-transcribe-2"),
-            fallback: s("fallback", "mistralai/voxtral-mini-transcribe-3-0"),
-            google_key_file: (!google_key.trim().is_empty()).then(|| expand(&google_key).into()),
-            google_model: s("google_model", google::DEFAULT_MODEL),
-            google_url: s("google_url", google::DEFAULT_URL),
-            language: s("language", "en"),
-            vocab_max: t
-                .and_then(|t| t.get("vocab_max"))
-                .and_then(|v| v.as_integer())
-                .unwrap_or(100)
-                .clamp(0, google::MAX_VOCAB as i64) as usize,
-            zdr: t.and_then(|t| t.get("zdr")).and_then(|v| v.as_bool()).unwrap_or(false),
-            deny: t
-                .and_then(|t| t.get("deny"))
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default(),
-            roots: t
-                .and_then(|t| t.get("roots"))
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(|p| expand(p).into())).collect())
-                .unwrap_or_default(),
-            sources: Sources {
-                chat: on("chat"),
-                names: on("names"),
-                board: on("board"),
-                window: on("window"),
-                draft: on("draft"),
-                auto: on("auto"),
-            },
+            mode: r.mode,
+            key_file: expand(&r.key_file).into(),
+            url: r.url.trim_end_matches('/').to_string(),
+            model: r.model,
+            fallback: r.fallback,
+            google_key_file: (!r.google_key_file.trim().is_empty()).then(|| expand(&r.google_key_file).into()),
+            google_model: r.google_model,
+            google_url: r.google_url,
+            language: r.language,
+            vocab_max: r.vocab_max.clamp(0, google::MAX_VOCAB as i64) as usize,
+            zdr: r.zdr,
+            deny: r.deny,
+            roots: r.roots.iter().map(|p| expand(p).into()).collect(),
+            sources: r.sources,
         }
     }
 }

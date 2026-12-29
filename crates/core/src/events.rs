@@ -835,7 +835,7 @@ impl Inner {
             return;
         }
         let trajectory = (kind == "worker" && !matches!(what, Some("asking" | "replied" | "settled")))
-            || matches!(kind, "system" | "peer_message" | "channel_message")
+            || matches!(kind, "system" | "peer_message")
             || (kind == "rate_limit" && ev.get("status").and_then(Value::as_str) != Some("rejected"));
         if trajectory {
             ev.insert("lane".into(), json!("t"));
@@ -847,186 +847,146 @@ impl Inner {
 mod tests {
     use super::*;
 
-    fn log(name: &str) -> (EventLog, std::path::PathBuf) {
-        let p = std::env::temp_dir().join(format!("seimei-events-{}-{name}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        (EventLog::open(&p).unwrap(), p)
+    struct TempLog {
+        l: EventLog,
+        p: std::path::PathBuf,
+    }
+    impl TempLog {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("seimei-events-{}-{name}.jsonl", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            Self { l: EventLog::open(&p).unwrap(), p }
+        }
+        fn seed(&self, n: i64) {
+            for i in 1..=n { let _ = self.l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap(); }
+        }
+    }
+    impl Drop for TempLog {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.p);
+            let mut bad = self.p.as_os_str().to_owned();
+            bad.push(".bad");
+            let _ = std::fs::remove_file(&bad);
+        }
     }
 
     #[test]
     fn broken_lines_are_left_out_and_replay_spans_the_gap() {
-        let (l, p) = log("broken");
-        for n in 0..4 {
-            let _ = l.add(json!({"type": "user", "text": format!("m{n}")})).unwrap();
-        }
-        drop(l);
-        // Event 2 lost its end to a full disk, and the last write stopped mid-character.
-        let text = std::fs::read_to_string(&p).unwrap();
+        let tl = TempLog::new("broken");
+        tl.seed(4);
+        let text = std::fs::read_to_string(&tl.p).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         let mut cut = format!("{}\n{}{}\n{}\n", lines[0], &lines[1][..10], lines[2], lines[3]).into_bytes();
         cut.extend_from_slice(&"{\"type\": \"user\", \"text\": \"\u{e9}".as_bytes()[..27]);
-        std::fs::write(&p, &cut).unwrap();
-        let l = EventLog::open(&p).unwrap();
-        let ids: Vec<i64> = l.after(0).iter().map(|e| id(e)).collect();
-        assert_eq!(ids, [1, 4]);
-        assert_eq!(l.after(1).len(), 1);
-        assert_eq!(l.after(2).len(), 1);
-        assert!(l.get(2).is_none());
-        assert_eq!(l.get(4).unwrap()["text"], "m3");
-        assert_eq!(l.before(Some(4), 10).len(), 1);
+        std::fs::write(&tl.p, &cut).unwrap();
+        let l = EventLog::open(&tl.p).unwrap();
+        assert_eq!(l.after(0).iter().map(|e| id(e)).collect::<Vec<_>>(), [1, 4]);
+        assert_eq!((l.after(1).len(), l.after(2).len(), l.before(Some(4), 10).len()), (1, 1, 1));
+        assert!(l.get(2).is_none() && l.get(4).unwrap()["text"] == "m4");
         assert_eq!(l.add(json!({"type": "user", "text": "next"})).unwrap()["id"], 5);
         drop(l);
-        let mut aside = p.as_os_str().to_owned();
+        let mut aside = tl.p.as_os_str().to_owned();
         aside.push(".bad");
-        assert_eq!(std::fs::read(&aside).unwrap(), cut);
-        assert_eq!(EventLog::open(&p).unwrap().after(0).len(), 3);
-        let _ = std::fs::remove_file(&aside);
-        let _ = std::fs::remove_file(&p);
+        assert!(std::fs::read(&aside).unwrap() == cut && EventLog::open(&tl.p).unwrap().after(0).len() == 3);
     }
 
     #[test]
     fn ids_lanes_and_replay() {
-        let (l, p) = log("lanes");
+        let tl = TempLog::new("lanes");
+        let l = &tl.l;
         let _ = l.add(json!({"type": "user", "text": "hi"})).unwrap();
         l.set_turn(Map::from_iter([("lane".into(), json!("c")), ("re".into(), json!(1))]));
         let a = l.add(json!({"type": "assistant", "text": "yo"})).unwrap();
         assert_eq!((a["id"].as_i64(), &a["lane"], &a["re"]), (Some(2), &json!("c"), &json!(1)));
-        let t = l.add(json!({"type": "tool", "tool_id": "x"})).unwrap();
-        assert!(t.get("re").is_none());
+        assert!(l.add(json!({"type": "tool", "tool_id": "x"})).unwrap().get("re").is_none());
         assert_eq!(l.add(json!({"type": "worker", "event": "done"})).unwrap()["lane"], "t");
         assert!(l.add(json!({"type": "worker", "event": "asking"})).unwrap().get("lane").is_none());
         assert_eq!(l.add(json!({"type": "rate_limit", "status": "allowed"})).unwrap()["lane"], "t");
-        l.set_turn(Map::from_iter([
-            ("lane".into(), json!("t")),
-            ("turn".into(), json!(9)),
-            ("why".into(), json!("w")),
-        ]));
+        l.set_turn(Map::from_iter([("lane".into(), json!("t")), ("turn".into(), json!(9)), ("why".into(), json!("w"))]));
         assert_eq!(l.add(json!({"type": "image", "file": "a.png"})).unwrap()["from"], 9);
-        assert_eq!(l.after(5).len(), 2);
-        assert_eq!(l.before(Some(3), 10).len(), 2);
-        assert_eq!(l.close_open_tools("cut"), 1);
-        drop(l);
-        let again = EventLog::open(&p).unwrap();
-        assert_eq!(again.last_id(), 8);
-        assert_eq!(again.after(7)[0]["tool_id"], "x");
-        std::fs::remove_file(&p).unwrap();
+        assert_eq!((l.after(5).len(), l.before(Some(3), 10).len(), l.close_open_tools("cut")), (2, 2, 1));
+        let again = EventLog::open(&tl.p).unwrap();
+        assert_eq!((again.last_id(), &again.after(7)[0]["tool_id"]), (8, &json!("x")));
     }
 
-    /// A cleared log goes on from the old one's last id: replay, lookup and scrollback count from there.
     #[test]
     fn a_log_that_starts_later() {
-        let (_, p) = log("later");
-        std::fs::write(&p, "{\"id\":14282,\"type\":\"system\",\"text\":\"cleared\",\"lane\":\"t\"}\n").unwrap();
-        let l = EventLog::open(&p).unwrap();
+        let tl = TempLog::new("later");
+        std::fs::write(&tl.p, "{\"id\":14282,\"type\":\"system\",\"text\":\"cleared\",\"lane\":\"t\"}\n").unwrap();
+        let l = EventLog::open(&tl.p).unwrap();
         assert_eq!(l.add(json!({"type": "user", "text": "hi"})).unwrap()["id"], 14283);
         let _ = l.add(json!({"type": "assistant", "text": "yo"})).unwrap();
-        assert_eq!(l.after(14282).len(), 2);
-        assert_eq!(l.after(14283)[0]["text"], "yo");
-        assert_eq!(l.after(0).len(), 3);
-        assert!(l.after(14284).is_empty());
-        assert_eq!(l.get(14283).unwrap()["text"], "hi");
-        assert!(l.get(14281).is_none() && l.get(1).is_none());
-        assert_eq!(l.before(Some(14284), 10).len(), 2);
-        assert_eq!(l.before(None, 10).len(), 3);
-        std::fs::remove_file(&p).unwrap();
+        assert_eq!((l.after(14282).len(), &l.after(14283)[0]["text"], l.after(0).len(), l.after(14284).is_empty()), (2, &json!("yo"), 3, true));
+        assert!(l.get(14283).unwrap()["text"] == "hi" && l.get(14281).is_none() && l.get(1).is_none());
+        assert_eq!((l.before(Some(14284), 10).len(), l.before(None, 10).len()), (2, 3));
     }
 
-    /// A time reads back exactly as it was written: a search's `before=<t>` cursor is compared with it.
-    /// serde_json without float_roundtrip reads this one 1 ULP high.
     #[test]
     fn times_read_back_exactly() {
-        let (_, p) = log("times");
+        let tl = TempLog::new("times");
         let t = "1795962462.4995747";
-        std::fs::write(&p, format!("{{\"id\":1,\"type\":\"user\",\"text\":\"hi\",\"t\":{t}}}\n")).unwrap();
-        let l = EventLog::open(&p).unwrap();
-        assert_eq!(l.get(1).unwrap()["t"].as_f64(), t.parse().ok());
-        std::fs::remove_file(&p).unwrap();
+        std::fs::write(&tl.p, format!("{{\"id\":1,\"type\":\"user\",\"text\":\"hi\",\"t\":{t}}}\n")).unwrap();
+        assert_eq!(EventLog::open(&tl.p).unwrap().get(1).unwrap()["t"].as_f64(), t.parse().ok());
     }
 
     #[tokio::test]
     async fn subscribers_get_events_and_flashes() {
-        let (l, p) = log("subs");
-        let mut rx = l.subscribe();
-        let _ = l.add(json!({"type": "user", "text": "a"})).unwrap();
-        l.flash(json!({"type": "state"}));
-        assert_eq!(rx.recv().await.unwrap()["id"], 1);
-        assert_eq!(rx.recv().await.unwrap()["type"], "state");
-        l.close();
+        let tl = TempLog::new("subs");
+        let mut rx = tl.l.subscribe();
+        let _ = tl.l.add(json!({"type": "user", "text": "a"})).unwrap();
+        tl.l.flash(json!({"type": "state"}));
+        assert_eq!((&rx.recv().await.unwrap()["id"], &rx.recv().await.unwrap()["type"]), (&json!(1), &json!("state")));
+        tl.l.close();
         assert!(rx.recv().await.is_none());
-        std::fs::remove_file(&p).unwrap();
     }
+
+    fn cached_len(l: &EventLog) -> usize { l.inner.lock().unwrap().events.len() }
+    fn has_older(l: &EventLog) -> bool { l.inner.lock().unwrap().has_older }
+    fn has_fd(l: &EventLog) -> bool { l.inner.lock().unwrap().file.is_some() }
 
     #[test]
     fn cache_eviction_falls_back_to_disk() {
-        let (l, p) = log("evict");
+        let tl = TempLog::new("evict");
         let n = (CACHE as i64) + 30;
-        for i in 1..=n {
-            let _ = l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
-        }
-        assert_eq!(l.inner.lock().unwrap().events.len(), CACHE);
-        assert_eq!(l.last_id(), n);
-        assert_eq!(l.get(1).unwrap()["text"], "m1");
-        assert_eq!(l.get(n).unwrap()["text"], format!("m{n}"));
-        assert_eq!(l.after(0).len(), n as usize);
-        assert_eq!(l.after(n - 5).len(), 5);
-        assert_eq!(l.before(Some(10), 5).iter().map(|e| e["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![5, 6, 7, 8, 9]);
-        assert_eq!(l.before(None, 80).len(), 80);
-        let reopened = EventLog::open(&p).unwrap();
-        assert_eq!(reopened.inner.lock().unwrap().events.len(), CACHE);
-        assert_eq!(reopened.last_id(), n);
-        assert_eq!(reopened.get(1).unwrap()["text"], "m1");
-        std::fs::remove_file(&p).unwrap();
+        tl.seed(n);
+        let l = &tl.l;
+        assert_eq!((cached_len(l), l.last_id()), (CACHE, n));
+        assert_eq!((&l.get(1).unwrap()["text"], &l.get(n).unwrap()["text"]), (&json!("m1"), &json!(format!("m{n}"))));
+        assert_eq!((l.after(0).len(), l.after(n - 5).len(), l.before(None, 80).len()), (n as usize, 5, 80));
+        assert_eq!(l.before(Some(10), 5).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![5, 6, 7, 8, 9]);
+        let reopened = EventLog::open(&tl.p).unwrap();
+        assert_eq!((cached_len(&reopened), reopened.last_id(), &reopened.get(1).unwrap()["text"]), (CACHE, n, &json!("m1")));
     }
 
     #[test]
     fn cold_log_serves_from_disk_without_caching() {
-        let (l, p) = log("cold");
-        for i in 1..=5 {
-            let _ = l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
-        }
-        l.set_cache(0);
-        assert_eq!(l.inner.lock().unwrap().events.len(), 0);
-        assert_eq!(l.last_id(), 5);
-        assert_eq!(l.get(3).unwrap()["text"], "m3");
-        assert_eq!(l.after(2).len(), 3);
-        assert_eq!(l.before(Some(4), 2).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![2, 3]);
-        assert_eq!(l.add(json!({"type": "user", "text": "m6"})).unwrap()["id"], 6);
-        assert_eq!(l.inner.lock().unwrap().events.len(), 0);
-        drop(l);
-        let cold = EventLog::open_cold(&p).unwrap();
-        assert_eq!(cold.inner.lock().unwrap().events.len(), 0);
-        assert_eq!(cold.last_id(), 6);
-        assert_eq!(cold.get(1).unwrap()["text"], "m1");
-        assert_eq!(cold.get(6).unwrap()["text"], "m6");
-        assert_eq!(cold.after(4).len(), 2);
+        let tl = TempLog::new("cold");
+        tl.seed(5);
+        tl.l.set_cache(0);
+        assert_eq!((cached_len(&tl.l), tl.l.last_id(), &tl.l.get(3).unwrap()["text"], tl.l.after(2).len()), (0, 5, &json!("m3"), 3));
+        assert_eq!(tl.l.before(Some(4), 2).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!((&tl.l.add(json!({"type": "user", "text": "m6"})).unwrap()["id"], cached_len(&tl.l)), (&json!(6), 0));
+        let cold = EventLog::open_cold(&tl.p).unwrap();
+        assert_eq!((cached_len(&cold), cold.last_id(), &cold.get(1).unwrap()["text"], &cold.get(6).unwrap()["text"], cold.after(4).len()), (0, 6, &json!("m1"), &json!("m6"), 2));
         assert_eq!(cold.before(None, 3).iter().map(|e| id(e)).collect::<Vec<_>>(), vec![4, 5, 6]);
-        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]
     fn streaming_scans_filter_without_loading_other_events() {
-        let (l, p) = log("stream");
-        let _ = l.add(json!({"type": "user", "text": "first"})).unwrap();
-        let _ = l.add(json!({"type": "tool_result", "text": "contains \"type\":\"user\" in output"})).unwrap();
-        let _ = l.add(json!({"type": "worker", "worker": "w1", "event": "done", "text": "big report"})).unwrap();
-        let _ = l.add(json!({"type": "user", "text": "second"})).unwrap();
-        let hot: Vec<String> = l.scan_user_events().iter().map(|e| e["text"].as_str().unwrap().into()).collect();
-        assert_eq!(hot, vec!["first", "second"]);
-        drop(l);
-
-        let cold = EventLog::open_cold(&p).unwrap();
-        let cold_users: Vec<String> =
-            cold.scan_user_events().iter().map(|e| e["text"].as_str().unwrap().into()).collect();
-        assert_eq!(cold_users, vec!["first", "second"]);
-
+        let tl = TempLog::new("stream");
+        for ev in [
+            json!({"type": "user", "text": "first"}),
+            json!({"type": "tool_result", "text": "contains \"type\":\"user\" in output"}),
+            json!({"type": "worker", "worker": "w1", "event": "done", "text": "big report"}),
+            json!({"type": "user", "text": "second"}),
+        ] { let _ = tl.l.add(ev).unwrap(); }
+        let texts = |l: &EventLog| l.scan_user_events().iter().map(|e| e["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(texts(&tl.l), vec!["first", "second"]);
+        let cold = EventLog::open_cold(&tl.p).unwrap();
+        assert_eq!(texts(&cold), vec!["first", "second"]);
         let mut workers = vec![];
-        cold.for_each_matching(0, Some(3), Some(b"\"worker\""), |e| {
-            if e["type"] == "worker" {
-                workers.push(id(&e));
-            }
-        });
+        cold.for_each_matching(0, Some(3), Some(b"\"worker\""), |e| { if e["type"] == "worker" { workers.push(id(&e)); } });
         assert_eq!(workers, vec![3]);
-        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]
@@ -1035,93 +995,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 
-        // Missing file: last_id 0, no open FD, file not created until add().
         let missing = base.join("missing.jsonl");
         let l = EventLog::open_cold(&missing).unwrap();
-        assert_eq!(l.last_id(), 0);
-        assert!(!l.inner.lock().unwrap().has_older);
-        assert!(l.inner.lock().unwrap().file.is_none());
-        assert!(!missing.exists());
+        assert!(l.last_id() == 0 && !has_older(&l) && !has_fd(&l) && !missing.exists());
         assert_eq!(l.add(json!({"type": "user", "text": "a"})).unwrap()["id"], 1);
-        assert!(l.inner.lock().unwrap().file.is_some());
-        assert!(missing.exists());
+        assert!(has_fd(&l) && missing.exists());
 
-        // Empty file: last_id 0, no older events, no open FD.
         let empty = base.join("empty.jsonl");
         std::fs::write(&empty, "").unwrap();
         let l = EventLog::open_cold(&empty).unwrap();
-        assert_eq!(l.last_id(), 0);
-        assert!(!l.inner.lock().unwrap().has_older);
-        assert!(l.inner.lock().unwrap().file.is_none());
+        assert!(l.last_id() == 0 && !has_older(&l) && !has_fd(&l));
 
-        // Multi-line file with a long last line (> TAIL_CHUNK) and trailing blank lines.
         let long = base.join("long.jsonl");
         let big = "x".repeat(20_000);
-        let mut raw = String::new();
-        for i in 1..=20 {
-            raw.push_str(&format!("{{\"id\":{i},\"type\":\"user\",\"text\":\"m{i}\"}}\n"));
-        }
+        let mut raw: String = (1..=20).map(|i| format!("{{\"id\":{i},\"type\":\"user\",\"text\":\"m{i}\"}}\n")).collect();
         raw.push_str(&format!("{{\"id\":21,\"type\":\"assistant\",\"text\":\"{big}\"}}\n\n   \n\n"));
         std::fs::write(&long, raw).unwrap();
         let l = EventLog::open_cold(&long).unwrap();
-        assert_eq!(l.last_id(), 21);
-        assert!(l.inner.lock().unwrap().has_older);
-        assert!(l.inner.lock().unwrap().file.is_none());
-        assert_eq!(l.get(21).unwrap()["text"], big);
+        assert!(l.last_id() == 21 && has_older(&l) && !has_fd(&l) && l.get(21).unwrap()["text"] == big);
         assert_eq!(l.add(json!({"type": "user", "text": "after"})).unwrap()["id"], 22);
-        assert!(l.inner.lock().unwrap().file.is_some());
+        assert!(has_fd(&l));
         l.set_cache(0);
-        assert!(l.inner.lock().unwrap().file.is_none());
-        // Restoring the cache cap lets resumed/unarchived logs cache new events again.
+        assert!(!has_fd(&l));
         l.set_cache(CACHE);
         assert_eq!(l.add(json!({"type": "user", "text": "warm"})).unwrap()["id"], 23);
-        assert_eq!(l.inner.lock().unwrap().events.len(), 1);
-        assert_eq!(l.get(23).unwrap()["text"], "warm");
+        assert!(cached_len(&l) == 1 && l.get(23).unwrap()["text"] == "warm");
 
-        // Corrupt tail with missing trailing newline: repairs file and recovers last valid id.
         let broken = base.join("broken.jsonl");
-        let broken_raw = "{\"id\":1,\"type\":\"user\",\"text\":\"ok\"}\n{\"id\":2,\"type\":\"user\",\"text\":\"cut";
-        std::fs::write(&broken, broken_raw).unwrap();
+        std::fs::write(&broken, "{\"id\":1,\"type\":\"user\",\"text\":\"ok\"}\n{\"id\":2,\"type\":\"user\",\"text\":\"cut").unwrap();
         let l = EventLog::open_cold(&broken).unwrap();
-        assert_eq!(l.last_id(), 1);
-        assert!(l.inner.lock().unwrap().has_older);
-        assert!(l.inner.lock().unwrap().file.is_none());
-        assert!(base.join("broken.jsonl.bad").exists());
+        assert!(l.last_id() == 1 && has_older(&l) && !has_fd(&l) && base.join("broken.jsonl.bad").exists());
         assert_eq!(l.add(json!({"type": "user", "text": "next"})).unwrap()["id"], 2);
         assert_eq!(EventLog::open_cold(&broken).unwrap().last_id(), 2);
-
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn before_with_usize_max_does_not_overflow_when_has_older() {
-        let (l, p) = log("max");
+        let tl = TempLog::new("max");
         let n = (CACHE as i64) + 10;
-        for i in 1..=n {
-            let _ = l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
-        }
-        assert!(l.inner.lock().unwrap().has_older);
-        let all = l.before(None, usize::MAX);
-        assert_eq!(all.len(), n as usize);
-        assert_eq!(id(&all[0]), 1);
-        assert_eq!(id(all.last().unwrap()), n);
-        let _ = std::fs::remove_file(&p);
+        tl.seed(n);
+        assert!(has_older(&tl.l));
+        let all = tl.l.before(None, usize::MAX);
+        assert_eq!((all.len(), id(&all[0]), id(all.last().unwrap())), (n as usize, 1, n));
     }
 
     #[tokio::test]
     async fn internal_subscribers_do_not_count_as_ui_clients() {
-        let (l, p) = log("clients");
-        let l = Arc::new(l);
+        let tl = TempLog::new("clients");
+        let l = Arc::new(EventLog::open(&tl.p).unwrap());
         let _internal = l.subscribe();
         assert!(!l.has_subscribers());
-
-        let waiter = tokio::spawn({
-            let l = l.clone();
-            async move { l.wait_subscriber().await }
-        });
+        let waiter = tokio::spawn({ let l = l.clone(); async move { l.wait_subscriber().await } });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
-
         let mut client = l.subscribe_client();
         assert!(l.has_subscribers());
         waiter.await.unwrap();
@@ -1129,124 +1056,73 @@ mod tests {
         assert_eq!(client.recv().await.unwrap()["text"], "hi");
         drop(client);
         assert!(!l.has_subscribers());
-        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
     fn parse_id_returns_none_when_missing() {
-        assert_eq!(parse_id(br#"{"type":"user"}"#), None);
-        assert_eq!(parse_id(br#"{"id":42,"type":"user"}"#), Some(42));
+        assert_eq!((parse_id(br#"{"type":"user"}"#), parse_id(br#"{"id":42,"type":"user"}"#)), (None, Some(42)));
     }
 
     #[tokio::test]
     async fn concurrent_adds_fan_out_in_strict_id_order() {
-        let (l, p) = log("order");
-        let l = Arc::new(l);
+        let tl = TempLog::new("order");
+        let l = Arc::new(EventLog::open(&tl.p).unwrap());
         let mut rx = l.subscribe();
-        let handles: Vec<_> = (0..4)
-            .map(|t| {
-                let l = l.clone();
-                std::thread::spawn(move || {
-                    for i in 0..50 {
-                        let _ = l.add(json!({"type": "user", "text": format!("{t}-{i}")})).unwrap();
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-        let mut prev = 0;
-        for _ in 0..200 {
-            let ev = rx.recv().await.unwrap();
-            let cur = id(&ev);
-            assert_eq!(cur, prev + 1);
-            prev = cur;
-        }
-        let _ = std::fs::remove_file(&p);
+        let handles: Vec<_> = (0..4).map(|t| {
+            let l = l.clone();
+            std::thread::spawn(move || { for i in 0..50 { let _ = l.add(json!({"type": "user", "text": format!("{t}-{i}")})).unwrap(); } })
+        }).collect();
+        for h in handles { h.join().unwrap(); }
+        for want in 1..=200 { assert_eq!(id(&rx.recv().await.unwrap()), want); }
     }
 
     #[test]
     fn before_with_last_and_after_bounded_detect_gaps_and_resets() {
-        let (l, p) = log("bounded");
-        for i in 1..=15 {
-            let _ = l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
-        }
+        let tl = TempLog::new("bounded");
+        tl.seed(15);
+        let l = &tl.l;
+        let ids = |v: &[Event]| v.iter().map(|e| id(e)).collect::<Vec<_>>();
         let (snap, last) = l.before_with_last(None, 5);
-        assert_eq!(last, 15);
-        assert_eq!(snap.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![11, 12, 13, 14, 15]);
+        assert_eq!((last, ids(&snap)), (15, vec![11, 12, 13, 14, 15]));
         let (empty, head) = l.before_with_last(None, 0);
-        assert!(empty.is_empty());
-        assert_eq!(head, 15);
-
-        // Exact fit within cap does not signal reset.
-        let (evs, reset, h) = l.after_bounded(10, 5);
-        assert!(!reset);
-        assert_eq!(h, 15);
-        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![11, 12, 13, 14, 15]);
-
-        // Overflow beyond cap returns newest `limit` with reset = true.
-        let (evs, reset, h) = l.after_bounded(5, 4);
-        assert!(reset);
-        assert_eq!(h, 15);
-        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![12, 13, 14, 15]);
-
-        // Cursor ahead of head (e.g. log replaced) signals reset = true with tail.
-        let (evs, reset, h) = l.after_bounded(99, 3);
-        assert!(reset);
-        assert_eq!(h, 15);
-        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![13, 14, 15]);
-
-        // Disk-fallback path behaves identically when cache is smaller than the replay window.
+        assert!(empty.is_empty() && head == 15);
+        for (after, limit, want_reset, want_ids) in [(10, 5, false, vec![11, 12, 13, 14, 15]), (5, 4, true, vec![12, 13, 14, 15]), (99, 3, true, vec![13, 14, 15])] {
+            let (evs, reset, h) = l.after_bounded(after, limit);
+            assert_eq!((reset, h, ids(&evs)), (want_reset, 15, want_ids));
+        }
         l.set_cache(2);
         let (evs, reset, _) = l.after_bounded(10, 5);
-        assert!(!reset);
-        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![11, 12, 13, 14, 15]);
+        assert!(!reset && ids(&evs) == vec![11, 12, 13, 14, 15]);
         let (evs, reset, _) = l.after_bounded(5, 4);
-        assert!(reset);
-        assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![12, 13, 14, 15]);
-
-        let _ = std::fs::remove_file(&p);
+        assert!(reset && ids(&evs) == vec![12, 13, 14, 15]);
     }
 
     #[test]
     fn a_failed_append_publishes_nothing_caches_nothing_and_advances_no_id() {
-        let (l, p) = log("append-fail");
-        l.add(json!({"type": "user", "text": "m1"})).unwrap();
-        assert_eq!(l.last_id(), 1);
-        let mut rx = l.subscribe();
-        // Cold, so the next add opens the path itself, and the path is now a directory: the open fails.
-        l.set_cache(0);
-        std::fs::remove_file(&p).unwrap();
-        std::fs::create_dir(&p).unwrap();
-        let err = l.add(json!({"type": "user", "text": "m2"})).unwrap_err();
-        assert!(err.contains("events"), "{err}");
-        assert_eq!(l.last_id(), 1, "a failed append advances no id");
-        assert!(rx.try_recv().is_err(), "a failed append fans out nothing");
-        // The path works again: the next event takes the id the failed one never published, so no client skips it.
-        std::fs::remove_dir(&p).unwrap();
-        let ev = l.add(json!({"type": "user", "text": "m2"})).unwrap();
-        assert_eq!(ev["id"], 2, "the failed append left no gap: {ev}");
+        let tl = TempLog::new("append-fail");
+        tl.seed(1);
+        let mut rx = tl.l.subscribe();
+        tl.l.set_cache(0);
+        std::fs::remove_file(&tl.p).unwrap();
+        std::fs::create_dir(&tl.p).unwrap();
+        assert!(tl.l.add(json!({"type": "user", "text": "m2"})).unwrap_err().contains("events"));
+        assert!(tl.l.last_id() == 1 && rx.try_recv().is_err());
+        std::fs::remove_dir(&tl.p).unwrap();
+        assert_eq!(tl.l.add(json!({"type": "user", "text": "m2"})).unwrap()["id"], 2);
         assert_eq!(rx.try_recv().unwrap()["id"], 2);
-        let _ = std::fs::remove_file(&p);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_failed_write_appends_nothing_and_keeps_the_cache_and_id() {
-        let (l, p) = log("write-fail");
-        l.add(json!({"type": "user", "text": "m1"})).unwrap();
-        // Cold, then the path is a symlink to /dev/full: the open succeeds and the write fails with ENOSPC.
-        l.set_cache(0);
-        std::fs::remove_file(&p).unwrap();
-        std::os::unix::fs::symlink("/dev/full", &p).unwrap();
-        let mut rx = l.subscribe();
-        let cached = l.inner.lock().unwrap().events.len();
-        let err = l.add(json!({"type": "user", "text": "m2"})).unwrap_err();
-        assert!(!err.is_empty(), "the write failure is reported");
-        assert_eq!(l.last_id(), 1, "a failed write advances no id");
-        assert_eq!(l.inner.lock().unwrap().events.len(), cached, "a failed write caches nothing");
-        assert!(rx.try_recv().is_err(), "a failed write fans out nothing");
-        let _ = std::fs::remove_file(&p);
+        let tl = TempLog::new("write-fail");
+        tl.seed(1);
+        tl.l.set_cache(0);
+        std::fs::remove_file(&tl.p).unwrap();
+        std::os::unix::fs::symlink("/dev/full", &tl.p).unwrap();
+        let mut rx = tl.l.subscribe();
+        let cached = cached_len(&tl.l);
+        assert!(!tl.l.add(json!({"type": "user", "text": "m2"})).unwrap_err().is_empty());
+        assert!(tl.l.last_id() == 1 && cached_len(&tl.l) == cached && rx.try_recv().is_err());
     }
 }
