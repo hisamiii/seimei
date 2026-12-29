@@ -1623,13 +1623,13 @@ body:not([data-tab="chat"]):not([data-tab="trajectory"]) .jump, body.spage-open 
 .dfoot { padding: 4px 12px 12px; border-top: 0; }
 .drawer hr { border: 0; height: 2px; border-radius: 1px; background: color-mix(in srgb, var(--outline) 16%, transparent); margin: 8px 12px; }
 .ditem {
-  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 0 12px; border: 0; border-radius: 24px; background: none; color: var(--text);
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 0 12px; border: 0; border-radius: var(--shape-full); background: none; color: var(--text);
   font: 400 14px/20px var(--sans); text-align: left;
   transition: background-color var(--effects-fast-ms) var(--effects-fast), border-radius var(--spring-fast-ms) var(--spring-fast);
 }
-.ditem > svg { flex: none; color: var(--text-2); }
-.ditem > .glyph { flex: none; color: var(--text-2); background: var(--text); width: 22px; height: 22px; }
-.ditem.on { background: var(--primary-container); color: var(--on-primary-container); font-weight: 600; }
+.ditem > svg { flex: none; width: 20px; height: 20px; color: var(--text-2); }
+.ditem > .glyph { flex: none; color: var(--text-2); background: var(--text); width: 20px; height: 20px; }
+.ditem.on { background: var(--primary-container); color: var(--on-primary-container); font-weight: 600; border-radius: var(--shape-full); }
 .ditem.on > .glyph { color: inherit; background-color: currentColor; }
 .ditem.on > svg { color: inherit; background: none; }
 .ditem .lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1637,22 +1637,17 @@ body:not([data-tab="chat"]):not([data-tab="trajectory"]) .jump, body.spage-open 
 .ditem.on .dcount { color: inherit; }
 .ditem .nbadge { position: static; flex: none; }
 .ditem.darch .lbl { color: var(--text-3); }
-.ditem.warn time { color: var(--warn); }
-.ditem.bad time { color: var(--error); }
-.dhd {
-  display: flex; align-items: center; gap: 4px; width: 100%; min-height: 40px; padding: 0 12px; border: 0; border-radius: 20px; background: none; color: var(--text-3);
-  font: 500 12px/16px var(--sans); text-align: left;
-}
-.dhd.on { background: var(--primary-container); color: var(--on-primary-container); font-weight: var(--w-emph); }
-.dhd.on svg { opacity: 1; color: inherit; }
-.dhd svg { opacity: .7; }
-.tile.mini { flex: none; width: 28px; height: 28px; display: grid; place-items: center; }
-.tile.mini svg { width: 16px; height: 16px; }
-.ditem.ag .lbl { display: flex; align-items: baseline; gap: 6px; }
-.ditem.ag .lbl b { font-weight: 400; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
-.ditem.on .lbl b, .ditem.ag.ask .lbl b { font-weight: 600; }
-.ditem.ag .lbl small { flex: 1 1 0; min-width: 40px; font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; }
-.ditem.ag.ask .lbl b { color: var(--warn); }
+.ditem.arch .lbl { color: var(--text-2); }
+.dsec { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; padding: 0 12px; margin-top: 8px; }
+.dsec-lbl { flex: 1; min-width: 0; border: 0; background: none; padding: 0; color: var(--text-3); font: 500 12px/16px var(--sans); text-align: left; cursor: pointer; transition: color var(--effects-fast-ms) var(--effects-fast); }
+.dsec-lbl:hover { color: var(--text-2); }
+.dsec-add { position: relative; flex: none; width: 36px; height: 36px; border: 0; border-radius: 50%; background: none; color: var(--text-2); display: grid; place-items: center; overflow: visible; transition: background-color var(--effects-fast-ms) var(--effects-fast); }
+.dsec-add::before { content: ""; position: absolute; inset: -6px; }
+.dsec-add:hover { background: var(--container-high); }
+.dsec-add:active { background: var(--container-highest); }
+.dtrail { flex: none; display: inline-flex; align-items: center; gap: 4px; }
+.dchev { flex: none; color: var(--text-3); transition: transform var(--spring-fast-ms) var(--spring-fast); }
+.ditem.darch.open .dchev { transform: rotate(90deg); }
 #files, #watches, #threads { padding-top: 4px; }
 .fday { margin: 20px auto 8px; padding: 0 16px; font-size: 14px; line-height: 20px; font-weight: var(--w-emph); color: var(--text-2); }
 .fgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
