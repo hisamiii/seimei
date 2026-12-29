@@ -3423,4 +3423,25 @@ mod tests {
         assert!(SESSION_CACHE.lock().unwrap().values().filter(|e| e.cursor.is_some()).count() <= CURSOR_CACHE_CAP);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn read_steps_tail_bounds_to_steps_keep() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-steps-cap-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let total = STEPS_KEEP + 150;
+        let mut body = String::new();
+        for i in 0..total {
+            body.push_str(
+                &json!({"step_index": i, "type": "PLANNER_RESPONSE", "text": format!("step {i}")}).to_string(),
+            );
+            body.push('\n');
+        }
+        std::fs::write(&path, body).unwrap();
+        let steps = read_steps_tail(&path, TAIL).unwrap();
+        assert_eq!(steps.len(), STEPS_KEEP);
+        assert_eq!(steps.first().unwrap()["step_index"], 150);
+        assert_eq!(steps.last().unwrap()["step_index"], total - 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

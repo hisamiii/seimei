@@ -241,3 +241,22 @@ impl WorkerEvents {
         c.by_worker.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_events_survives_evict_idle_below_cap() {
+        let dir = std::env::temp_dir().join(format!("seimei-wev-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        log.add(json!({"type": "worker", "worker": "w1", "event": "done"})).unwrap();
+        let wev = WorkerEvents::new(log);
+        let first = wev.get();
+        assert_eq!(first["w1"].len(), 1);
+        wev.evict_idle();
+        assert_eq!(wev.cache.lock().unwrap().upto, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

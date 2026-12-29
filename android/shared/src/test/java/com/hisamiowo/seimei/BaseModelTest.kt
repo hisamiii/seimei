@@ -58,4 +58,22 @@ class BaseModelTest {
     @Test fun sessionShapeMatchesWeb() {
         assertEquals(5, Store.SESSION_SHAPE)
     }
+
+    @Test fun pageIncrementalUpdatesAndBoundsRawEvents() {
+        val pg = Page("worker", "w1")
+        val initial = (1L..420L).map { ev(it, "msg-$it") }
+        assertTrue(pg.take(initial, reset = true))
+        assertEquals(Store.PAGE_KEEP, pg.raw.size)
+        assertEquals(420L, pg.last)
+        // Updating an existing streaming event by id replaces in place without growing raw.
+        assertTrue(pg.take(listOf(ev(420L, "msg-420-updated")), reset = false))
+        assertEquals("msg-420-updated", pg.raw.last().getString("text"))
+        assertEquals(Store.PAGE_KEEP, pg.raw.size)
+        // Appending past PAGE_KEEP keeps raw bounded and still resolves updated ids cleanly.
+        assertTrue(pg.take(listOf(ev(421L, "msg-421")), reset = false))
+        assertEquals(Store.PAGE_KEEP, pg.raw.size)
+        assertEquals(421L, pg.last)
+        assertTrue(pg.take(listOf(ev(421L, "msg-421-final")), reset = false))
+        assertEquals("msg-421-final", pg.raw.last().getString("text"))
+    }
 }

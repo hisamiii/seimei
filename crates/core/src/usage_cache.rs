@@ -1404,4 +1404,63 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn harness_rescan_throttle_codex_delta_and_folded_ids_aging() {
+        let base = std::env::temp_dir().join(format!("seimei-ucache-perf-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("codex");
+        let cache_path = base.join("state/codex-cache.json");
+        let log_path = root.join("sessions/2026/12/rollout-delta.jsonl");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+
+        let at = crate::util::now();
+        let ts1 = chrono::DateTime::from_timestamp((at - 120.0) as i64, 0).unwrap().to_rfc3339();
+        let ts2 = chrono::DateTime::from_timestamp((at - 30.0) as i64, 0).unwrap().to_rfc3339();
+        let l1 = [
+            json!({"timestamp": ts1, "type": "session_meta", "payload": {"id": "cx-d", "cwd": "/tmp"}}).to_string(),
+            json!({"timestamp": ts1, "type": "turn_context", "payload": {"model": "gpt-5.3-codex", "effort": "high"}}).to_string(),
+            json!({"timestamp": ts1, "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 10_000, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 200, "total_tokens": 10_200}
+            }}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&log_path, &l1).unwrap();
+
+        let day = crate::cost::day_start(at);
+        let mut cache = HarnessCache::codex(cache_path);
+        let r1 = cache.rollup(&root, day, at - 7.0 * 86400.0);
+        assert_eq!(r1.sessions_day[0].spend.output, 200);
+        assert_eq!(cache.inner.scans, 1);
+
+        // Append a second turn on the same inode; within the 10s rescan window sync_root skips walking disk.
+        let l2 = json!({"timestamp": ts2, "type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": 25_000, "cached_input_tokens": 8_000, "cache_write_input_tokens": 0, "output_tokens": 500, "total_tokens": 25_500}
+        }}})
+        .to_string()
+            + "\n";
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&log_path).unwrap().write_all(l2.as_bytes()).unwrap();
+        let r_throttled = cache.rollup(&root, day, at - 7.0 * 86400.0);
+        assert_eq!(r_throttled.sessions_day[0].spend.output, 200);
+        assert_eq!(cache.inner.scans, 1);
+
+        // After throttle expires, delta parser reads only the appended bytes and produces exact cumulative totals.
+        cache.rescan = Duration::ZERO;
+        let r2 = cache.rollup(&root, day, at - 7.0 * 86400.0);
+        let s = &r2.sessions_day[0];
+        assert_eq!((s.spend.calls, s.spend.input, s.spend.cache_read, s.spend.output), (2, 17_000, 8_000, 500));
+
+        // Verify folded_ids ages out entries older than RETAIN_FOLDED.
+        let mut entry = Entry::default();
+        let very_old = ((at - RETAIN_FOLDED - 7200.0) as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
+        let recent_h = ((at - 2.0 * 86400.0) as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
+        entry.folded_ids.push((very_old, 111));
+        entry.folded_ids.push((recent_h, 222));
+        assert!(entry.evict(at - RETAIN_RAW, at - RETAIN_BUCKETS, false, true));
+        assert_eq!(entry.folded_ids, vec![(recent_h, 222)]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -7204,4 +7204,81 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn archive_old_workers_rolls_to_jsonl_bounds_hot_and_stays_queryable() {
+        let dir = std::env::temp_dir().join(format!("seimei-archive-roll-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = now();
+        let old_t = at - (HOT_ARCHIVE_AGE + 3600.0);
+        let recs = json!([
+            {"id": "wrun", "name": "active", "state": "running", "task": "run", "cwd": dir.display().to_string(),
+             "model": "sonnet", "session_id": "s-run", "created": at - 60.0, "updated": at - 10.0},
+            {"id": "wnew", "name": "recent", "state": "done", "task": "recent", "cwd": dir.display().to_string(),
+             "model": "sonnet", "session_id": "s-new", "created": at - 120.0, "updated": at - 30.0},
+            {"id": "wold1", "name": "old-one", "state": "done", "task": "old task one", "cwd": dir.display().to_string(),
+             "model": "sonnet", "session_id": "s-old1", "created": old_t, "updated": old_t},
+            {"id": "wold2", "name": "old-two", "state": "stopped", "task": "old task two", "cwd": dir.display().to_string(),
+             "model": "sonnet", "session_id": "s-old2", "created": old_t - 10.0, "updated": old_t - 10.0},
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+
+        let tp = TestPool::open_in(dir.clone(), "default", "xterm", None);
+        let pool = &tp.pool;
+
+        // Startup archived both >14d ended workers out of hot workers.json into workers-archive.jsonl.
+        assert_eq!(pool.all().len(), 2);
+        assert!(dir.join("workers-archive.jsonl").exists());
+        let hot_text = std::fs::read_to_string(dir.join("workers.json")).unwrap();
+        assert!(!hot_text.contains('\n'), "workers.json must be compact JSON");
+        assert!(!hot_text.contains("wold1") && !hot_text.contains("wold2"));
+
+        // Total, own_sessions, archived_list, all_rows, get and find still see archived workers.
+        assert_eq!(pool.listing()["total"], 4);
+        let own = pool.own_sessions();
+        assert!(own.contains_key("s-run") && own.contains_key("s-old1") && own.contains_key("s-old2"));
+        let arch = pool.archived_list(50);
+        assert!(arch.iter().any(|r| r.id == "wold1") && arch.iter().any(|r| r.id == "wold2"));
+        assert_eq!(pool.all_rows(50).len(), 4);
+        assert_eq!(pool.get("wold1").unwrap().name(), "old-one");
+        assert_eq!(pool.find("old-two").unwrap().id, "wold2");
+
+        // Unarchiving an archived worker re-promotes it back into the hot pool.
+        let wold1 = pool.get("wold1").unwrap();
+        pool.set_archived(&wold1, false).unwrap();
+        assert_eq!(pool.all().len(), 3);
+        assert!(pool.all().iter().any(|w| w.id == "wold1"));
+    }
+
+    #[test]
+    fn session_meta_for_filters_wanted_sids_and_caches_user_events() {
+        let dir = std::env::temp_dir().join(format!("seimei-meta-filter-{}", uuid4()));
+        std::fs::create_dir_all(dir.join("workers")).unwrap();
+        let at = now();
+        let recs = json!([
+            {"id": "w1", "name": "one", "state": "done", "task": "t1", "cwd": dir.display().to_string(),
+             "model": "sonnet", "session_id": "sid-1", "created": at - 60.0, "updated": at - 10.0},
+            {"id": "w2", "name": "two", "state": "done", "task": "t2", "cwd": dir.display().to_string(),
+             "model": "sonnet", "session_id": "sid-2", "created": at - 60.0, "updated": at - 10.0},
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        std::fs::write(
+            dir.join("workers/w1.jsonl"),
+            format!("{}\n", json!({"id": 1, "type": "user", "t": at - 50.0, "text": "hello"})),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("workers/w2.jsonl"),
+            format!("{}\n", json!({"id": 1, "type": "user", "t": at - 50.0, "text": "skip me"})),
+        )
+        .unwrap();
+
+        let tp = TestPool::open_in(dir, "default", "xterm", None);
+        let wev = WorkerEvents::new(tp.events.clone());
+        let wanted: HashSet<String> = ["sid-1".into()].into_iter().collect();
+        let meta = tp.pool.session_meta_for(&wev, Some(&wanted));
+        assert!(meta.contains_key("sid-1") && !meta.contains_key("sid-2"));
+        let cache = tp.pool.user_ev_cache.lock().unwrap();
+        assert!(cache.contains_key("w1") && !cache.contains_key("w2"));
+    }
 }
