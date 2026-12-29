@@ -1,6 +1,6 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, getJSON, setHello } from './util.js';
-import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
+import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, setCommands } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, sessionOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
@@ -18,6 +18,23 @@ import { initLoader } from './loader.js';
 
 let lastId = 0;
 let replayingReset = false;
+let commandsLoaded = false;
+let commandsInFlight = false;
+// Fallback when initial /api/history failed on an offline cached-chat boot; normal loads use history.commands once.
+function ensureCommands() {
+  if (commandsLoaded || commandsInFlight) return;
+  commandsInFlight = true;
+  getJSON('api/commands')
+    .then((data) => {
+      const list = Array.isArray(data) ? data : data?.commands;
+      if (Array.isArray(list)) {
+        setCommands(list);
+        commandsLoaded = true;
+      }
+    })
+    .catch(() => {})
+    .finally(() => { commandsInFlight = false; });
+}
 // The chat's events as they came (the last KEEP_CHAT), kept in this browser for the next visit.
 let raw = [];
 const KEEP_CHAT = 300;
@@ -387,6 +404,7 @@ function connect() {
     S.awaySince = null;
     lastSeen = Date.now();
     resetWatchdog();
+    if (!commandsLoaded) ensureCommands();
     sendPresence();
     hooks.flushPending?.();
     render();
@@ -536,6 +554,10 @@ async function start() {
   }
   if (r) {
     if (r.name) applyBrand(r.name);
+    if (Array.isArray(r.commands)) {
+      setCommands(r.commands);
+      commandsLoaded = true;
+    }
     if (r.harnesses) setHello(r);
     applyServerTheme(r.theme || null);
     if (!kept?.length) {

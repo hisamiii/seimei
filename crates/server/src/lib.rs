@@ -5,6 +5,7 @@
 
 pub mod adb;
 pub mod asr;
+pub mod commands;
 mod voice;
 
 use std::borrow::Cow;
@@ -661,6 +662,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/static/{version}/{*path}", get(static_file))
         .route("/sw.js", get(service_worker))
         .route("/api/hello", get(hello))
+        .route("/api/commands", get(commands::list))
         .route("/api/history", get(history))
         .route("/api/search", get(search))
         .route("/api/stream", get(stream))
@@ -1439,6 +1441,10 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
     buf.extend_from_slice(b",\"name\":");
     let _ = serde_json::to_writer(&mut buf, &app.brand);
+    if before.is_none() {
+        buf.extend_from_slice(b",\"commands\":");
+        let _ = serde_json::to_writer(&mut buf, &commands::list_json());
+    }
     buf.extend_from_slice(b",\"harnesses\":");
     let _ = serde_json::to_writer(&mut buf, &app.pool.harnesses());
     if let Some(theme) = app.web.read().unwrap().theme_config.api_json() {
@@ -2296,6 +2302,62 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
         }
     }
     let cid = Some(seimei_core::util::chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
+    if names.is_empty()
+        && infos.is_empty()
+        && let Some((cmd_name, cmd_arg)) = commands::parse(&said)
+    {
+        let mut uev = json!({"type": "user", "text": said, "lane": "c"});
+        if let Some(c) = cid.as_deref() {
+            uev["cid"] = json!(c);
+        }
+        // Record atomically with cid dedup so cellular retries never execute side-effecting commands twice.
+        let recorded = app.dispatcher.record_command_event(uev, cid.as_deref()).map_err(|e| {
+            eprintln!("seimei: events: {e}");
+            text(StatusCode::INTERNAL_SERVER_ERROR, "could not record command")
+        })?;
+        let user_ev = match recorded {
+            dispatcher::CommandEvent::Duplicate { id, event, reply } => {
+                let mut body = json!({
+                    "ok": true,
+                    "mode": "command",
+                    "command": cmd_name,
+                    "id": id,
+                    "duplicate": true,
+                });
+                if let Some(ev) = event {
+                    body["event"] = app.sized(&ev).into_owned();
+                }
+                if let Some(rep) = reply {
+                    body["reply"] = app.sized(&rep).into_owned();
+                }
+                return Ok(ok(body));
+            }
+            dispatcher::CommandEvent::Fresh(ev) => ev,
+        };
+        let user_id = user_ev["id"].as_i64().unwrap_or(0);
+        let reply_text = commands::run(&app, cmd_name, cmd_arg).await;
+        let reply_ev = app
+            .events
+            .add(json!({
+                "type": "assistant",
+                "text": reply_text,
+                "lane": "c",
+                "re": user_id,
+                "command": cmd_name,
+            }))
+            .map_err(|e| {
+                eprintln!("seimei: events: {e}");
+                text(StatusCode::INTERNAL_SERVER_ERROR, "could not record command reply")
+            })?;
+        return Ok(ok(json!({
+            "ok": true,
+            "mode": "command",
+            "command": cmd_name,
+            "id": user_id,
+            "event": app.sized(&user_ev),
+            "reply": app.sized(&reply_ev),
+        })));
+    }
     // A reply: the message of seimei's or the card (a report, a question, an approval) this one answers.
     let reply_id = match &b["reply"] {
         Value::Number(n) => n.as_i64(),

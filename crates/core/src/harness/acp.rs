@@ -731,6 +731,14 @@ impl Harness for Session {
         })
     }
 
+    fn active_model(&self) -> Option<String> {
+        Some(self.model.clone()).filter(|m| !m.is_empty())
+    }
+
+    fn available_models(&self) -> Vec<String> {
+        acp::available_config_models(&self.client.session)
+    }
+
     fn set_model(&mut self, model: &str) -> Fut<'_, Result<(), String>> {
         let model = model.to_string();
         Box::pin(async move {

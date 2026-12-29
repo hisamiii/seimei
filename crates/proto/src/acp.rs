@@ -1001,6 +1001,40 @@ pub fn current_config_model(session: &Value) -> Option<String> {
     Some(decode_config_model(raw))
 }
 
+/// Return model ids advertised through ACP `models.availableModels` or `configOptions` (flat or grouped).
+pub fn available_config_models(session: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |id: String| {
+        if !id.is_empty() && !out.iter().any(|x| x == &id) {
+            out.push(id);
+        }
+    };
+    if let Some(arr) = session["models"]["availableModels"].as_array() {
+        for m in arr {
+            if let Some(id) = m["modelId"].as_str().or_else(|| m["id"].as_str()).or_else(|| m.as_str()) {
+                push_unique(id.to_string());
+            }
+        }
+    }
+    if let Some(opt) = find_model_config_option(session)
+        && let Some(entries) = opt["options"].as_array()
+    {
+        for entry in entries {
+            if let Some(v) = entry["value"].as_str() {
+                push_unique(decode_config_model(v));
+            }
+            if let Some(group) = entry["options"].as_array() {
+                for item in group {
+                    if let Some(v) = item["value"].as_str() {
+                        push_unique(decode_config_model(v));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn find_model_config_option(session: &Value) -> Option<&Value> {
     session["configOptions"]
         .as_array()?
@@ -1843,5 +1877,16 @@ for line in sys.stdin:
             ))
         );
         assert_eq!(resolve_config_model(&session, "missing/model"), None);
+        assert_eq!(
+            available_config_models(&session),
+            vec!["deepseek/deepseek-v4.1-flash-1214", "fortytwo/laser-blue"]
+        );
+        let models_session = json!({
+            "models": {
+                "currentModelId": "m-a",
+                "availableModels": [{"modelId": "m-a"}, {"modelId": "m-b"}]
+            }
+        });
+        assert_eq!(available_config_models(&models_session), vec!["m-a", "m-b"]);
     }
 }
