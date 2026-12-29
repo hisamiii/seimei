@@ -1340,6 +1340,17 @@ impl Watcher {
             if !self.events.has_subscribers() {
                 self.events.wait_subscriber().await;
             }
+            if let Some(push) = self.pool.push.get()
+                && !push.any_viewing_sessions()
+            {
+                tokio::select! {
+                    _ = push.wait_session_viewer() => {}
+                    _ = self.nudge.notified() => {}
+                }
+                if !push.any_viewing_sessions() {
+                    continue;
+                }
+            }
             tokio::select! {
                 _ = tokio::time::sleep(FOLLOW) => {}
                 _ = self.nudge.notified() => {}

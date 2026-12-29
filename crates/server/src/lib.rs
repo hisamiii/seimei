@@ -50,7 +50,11 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; font-src 'self'; media-src 'self' blob:; \
                    connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const HEARTBEAT: Duration = Duration::from_secs(15);
+const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(45);
+const MIN_HEARTBEAT_SECS: u64 = 15;
+const MAX_HEARTBEAT_SECS: u64 = 75;
+/// Default SSE replay cap matching client ring buffers; callers may request up to `STREAM_REPLAY_CAP`.
+const DEFAULT_RESET_CAP: usize = 250;
 
 pub(crate) type ApiResult = Result<Response, Response>;
 
@@ -157,6 +161,8 @@ pub struct App {
     pub asr: Option<Arc<seimei_core::asr::Asr>>,
     /// Voice mode (docs/voice.md); None unless `[voice] on`.
     pub voice: Option<Arc<seimei_core::voice::Voice>>,
+    /// Active resumable voice WS calls waiting for transient reconnects.
+    pub voice_calls: voice::ActiveCalls,
     /// The watch's adb relay (docs/watch-adb.md): adb's connections waiting for their watch.
     pub adb: adb::Relay,
     /// Signals open WebSocket streams to close on graceful server shutdown.
@@ -337,6 +343,7 @@ impl App {
             audit: state.join("audit.jsonl"),
             asr,
             voice,
+            voice_calls: Default::default(),
             adb: Default::default(),
             shutdown: tokio::sync::watch::channel(false).0,
             secrets,
@@ -820,6 +827,31 @@ fn host_of(headers: &HeaderMap) -> &str {
     h.rsplit_once(':').map(|(a, _)| a).unwrap_or(h)
 }
 
+fn weak_etag_bytes(bytes: &[u8]) -> HeaderValue {
+    let digest = openssl::sha::sha256(bytes);
+    let mut out = String::with_capacity(37);
+    out.push_str("W/\"");
+    for b in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out.push('"');
+    HeaderValue::from_str(&out).expect("valid ascii etag")
+}
+
+fn strip_weak_etag(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix("W/").or_else(|| t.strip_prefix("w/")).unwrap_or(t)
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let want = strip_weak_etag(etag);
+    if_none_match.split(',').any(|part| {
+        let p = part.trim();
+        p == "*" || strip_weak_etag(p) == want
+    })
+}
+
 fn content_type_is(headers: &HeaderMap, want: &str) -> bool {
     let ct = headers.get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
     ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(want)
@@ -853,6 +885,9 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         return text(StatusCode::UNAUTHORIZED, "Sign in required.");
     }
     let wants_gzip = accepts_gzip(req.headers());
+    let if_none_match = (method == Method::GET)
+        .then(|| req.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(String::from))
+        .flatten();
     let mutating = matches!(method, Method::POST | Method::PUT);
     let path_owned = if mutating { Some(path_str.to_string()) } else { None };
     let mut req = req;
@@ -907,19 +942,54 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     if resp.status().is_client_error() || resp.status().is_server_error() {
         eprintln!("INFO seimei.server: {method} {log_path} {}", resp.status().as_u16());
     }
-    // Compress large in-memory JSON responses when the client accepts gzip; SSE and already-compressed assets pass through.
-    if wants_gzip
+    // Add weak ETag/304 on GET JSON and gzip large in-memory JSON responses; SSE and pre-compressed assets pass through.
+    let is_json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    let exact_len = axum::body::HttpBody::size_hint(resp.body()).exact();
+    let do_etag = method == Method::GET
+        && resp.status() == StatusCode::OK
         && resp.headers().get(header::CONTENT_ENCODING).is_none()
-        && resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("application/json"))
-        && axum::body::HttpBody::size_hint(resp.body()).exact().is_some_and(|n| n >= 1024)
-    {
+        && resp.headers().get(header::ETAG).is_none()
+        && is_json
+        && exact_len.is_some();
+    let do_gzip_only = !do_etag
+        && wants_gzip
+        && resp.headers().get(header::CONTENT_ENCODING).is_none()
+        && is_json
+        && exact_len.is_some_and(|n| n >= 1024);
+    if do_etag || do_gzip_only {
         let (mut parts, body) = resp.into_parts();
         if let Ok(raw) = axum::body::to_bytes(body, usize::MAX).await {
-            if let Some(gz) = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len()) {
+            if do_etag {
+                let etag = weak_etag_bytes(&raw);
+                parts.headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("private, no-cache"));
+                if if_none_match.as_deref().is_some_and(|inm| etag_matches(inm, etag.to_str().unwrap_or(""))) {
+                    let mut not_mod = StatusCode::NOT_MODIFIED.into_response();
+                    let nh = not_mod.headers_mut();
+                    nh.insert(header::ETAG, etag);
+                    if let Some(cc) = parts.headers.get(header::CACHE_CONTROL) {
+                        nh.insert(header::CACHE_CONTROL, cc.clone());
+                    }
+                    nh.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                    resp = not_mod;
+                } else {
+                    parts.headers.insert(header::ETAG, etag);
+                    if wants_gzip
+                        && raw.len() >= 1024
+                        && let Some(gz) = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len())
+                    {
+                        parts.headers.remove(header::CONTENT_LENGTH);
+                        parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                        parts.headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                        resp = Response::from_parts(parts, Body::from(gz));
+                    } else {
+                        resp = Response::from_parts(parts, Body::from(raw));
+                    }
+                }
+            } else if let Some(gz) = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len()) {
                 parts.headers.remove(header::CONTENT_LENGTH);
                 parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
                 parts.headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
@@ -1470,6 +1540,17 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
         .or_else(|| q.get("after").cloned())
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let ping = q
+        .get("ping")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(MIN_HEARTBEAT_SECS, MAX_HEARTBEAT_SECS)))
+        .unwrap_or(DEFAULT_HEARTBEAT);
+    let cap = q
+        .get("cap")
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, STREAM_REPLAY_CAP))
+        .unwrap_or(DEFAULT_RESET_CAP);
+    let params = StreamParams { last, ping, cap };
     let mut sub = app.events.subscribe_client();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
     // A phone or browser with its stream open has the app on screen, so it gets no pushes meanwhile.
@@ -1477,7 +1558,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
     let alive = tx.clone();
     let opened = app.push.opened(device.as_deref(), Box::new(move || !alive.is_closed()));
     tokio::spawn(async move {
-        stream_events(&app, &headers, &mut sub, &tx, last).await;
+        stream_events(&app, &headers, device.as_deref(), &mut sub, &tx, params).await;
         app.push.closed(device.as_deref(), opened);
     });
     (
@@ -1507,19 +1588,29 @@ async fn send_sse(
     }
 }
 
+#[derive(Clone, Copy)]
+struct StreamParams {
+    last: i64,
+    ping: Duration,
+    cap: usize,
+}
+
 async fn stream_events(
     app: &App,
     headers: &HeaderMap,
+    device: Option<&str>,
     sub: &mut seimei_core::events::ClientSub,
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
-    mut last: i64,
+    params: StreamParams,
 ) {
+    let mut last = params.last;
+    let ping = params.ping;
     let mut shut = app.shutdown_rx();
     let ev = app.events.clone();
-    let (missed, reset, head_last) =
-        tokio::task::spawn_blocking(move || ev.after_bounded(last, STREAM_REPLAY_CAP))
-            .await
-            .unwrap_or_else(|_| (vec![], false, last));
+    let cap = params.cap.clamp(1, STREAM_REPLAY_CAP);
+    let (missed, reset, head_last) = tokio::task::spawn_blocking(move || ev.after_bounded(last, cap))
+        .await
+        .unwrap_or_else(|_| (vec![], false, last));
     if reset {
         // Reset browser Last-Event-ID and tell clients to clear their timeline before replaying the bounded tail.
         if !send_sse(tx, &mut shut, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n")).await {
@@ -1552,7 +1643,7 @@ async fn stream_events(
     loop {
         // Re-check the login on a clock, not only when quiet: a busy turn must not outlive an unpaired phone.
         if let Some(a) = &app.auth
-            && checked.elapsed() > HEARTBEAT
+            && checked.elapsed() > ping
         {
             if !a.session(headers) {
                 break;
@@ -1561,11 +1652,15 @@ async fn stream_events(
         }
         let chunk = tokio::select! {
             _ = wait_shutdown(&mut shut) => break,
-            got = tokio::time::timeout(HEARTBEAT, sub.recv()) => match got {
+            got = tokio::time::timeout(ping, sub.recv()) => match got {
                 // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
                 Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
                 Ok(None) => break,
                 Ok(Some(ev)) => {
+                    // Gate external session transcript pulses so clients not viewing a session do not wake up on terminal output.
+                    if ev["type"].as_str() == Some("s") && !app.push.viewing_sessions(device) {
+                        continue;
+                    }
                     if let Some(id) = ev.get("id").and_then(Value::as_i64) {
                         if id <= last {
                             continue;
@@ -1819,7 +1914,7 @@ fn attachment_disposition(name: &str) -> HeaderValue {
 }
 
 /// Authenticated read-only access to a host file from a `file://` link: JSON metadata/text preview, or raw bytes (`?raw=1`).
-async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn local_file(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let raw_path = q.get("path").map(String::as_str).unwrap_or("").trim();
     if raw_path.is_empty() {
         return text(StatusCode::BAD_REQUEST, "missing path");
@@ -1848,12 +1943,50 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
     let img_mime = local_image_mime(&name);
     let want_raw = q.get("raw").is_some_and(|v| !v.is_empty());
     let want_dl = q.get("download").is_some_and(|v| !v.is_empty());
+    let want_thumb = want_raw && !want_dl && img_mime.is_some() && q.get("w").map(String::as_str) == Some("thumb");
     if want_raw || want_dl {
         if size > LOCAL_RAW_CAP {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "file is larger than 50 MB");
         }
-        let Some((body, len)) = stream_file(&canon).await else { return not_found().await };
-        let ctype = if want_dl { "application/octet-stream" } else { img_mime.unwrap_or("application/octet-stream") };
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let etag_s = format!("W/\"{mtime_nanos:x}-{size:x}-{}\"", if want_thumb { "t" } else { "r" });
+        if let Ok(etag) = HeaderValue::from_str(&etag_s)
+            && !want_dl
+            && headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|inm| etag_matches(inm, &etag_s))
+        {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, etag),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache")),
+                ],
+            )
+                .into_response();
+        }
+        let (serve_path, ctype) = if want_thumb {
+            let files = app.files.clone();
+            let src = canon.clone();
+            let thumb = tokio::task::spawn_blocking(move || files.local_thumb(&src, size, mtime_nanos))
+                .await
+                .ok()
+                .flatten();
+            match thumb {
+                Some(p) => (p, "image/webp"),
+                None => (canon, img_mime.unwrap_or("application/octet-stream")),
+            }
+        } else {
+            let ct = if want_dl { "application/octet-stream" } else { img_mime.unwrap_or("application/octet-stream") };
+            (canon, ct)
+        };
+        let Some((body, len)) = stream_file(&serve_path).await else { return not_found().await };
         let mut r = (
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static(ctype)),
@@ -1863,6 +1996,9 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
             body,
         )
             .into_response();
+        if let Ok(etag) = HeaderValue::from_str(&etag_s) {
+            r.headers_mut().insert(header::ETAG, etag);
+        }
         if want_dl || img_mime.is_none() {
             r.headers_mut().insert(header::CONTENT_DISPOSITION, attachment_disposition(&name));
         }
@@ -3210,7 +3346,15 @@ surface = "#fafbff"
         let mut sub = app.events.subscribe_client();
         let app_clone = app.clone();
         let task = tokio::spawn(async move {
-            stream_events(&app_clone, &HeaderMap::new(), &mut sub, &tx, 1).await;
+            stream_events(
+                &app_clone,
+                &HeaderMap::new(),
+                None,
+                &mut sub,
+                &tx,
+                StreamParams { last: 1, ping: DEFAULT_HEARTBEAT, cap: STREAM_REPLAY_CAP },
+            )
+            .await;
         });
         let first = rx.recv().await.unwrap().unwrap();
         assert_eq!(first, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
@@ -3218,17 +3362,202 @@ surface = "#fafbff"
         assert!(String::from_utf8_lossy(&second).starts_with("id: 6\n"), "got: {:?}", second);
         task.abort();
 
+        // Bounded cap (default 250) replays only the requested tail on reset.
+        let (tx_cap, mut rx_cap) = mpsc::channel(DEFAULT_RESET_CAP + 32);
+        let mut sub_cap = app.events.subscribe_client();
+        let app_clone_cap = app.clone();
+        let task_cap = tokio::spawn(async move {
+            stream_events(
+                &app_clone_cap,
+                &HeaderMap::new(),
+                None,
+                &mut sub_cap,
+                &tx_cap,
+                StreamParams { last: 1, ping: DEFAULT_HEARTBEAT, cap: DEFAULT_RESET_CAP },
+            )
+            .await;
+        });
+        let first_cap = rx_cap.recv().await.unwrap().unwrap();
+        assert_eq!(first_cap, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
+        let second_cap = rx_cap.recv().await.unwrap().unwrap();
+        let expected_first_id = (STREAM_REPLAY_CAP + 5) - DEFAULT_RESET_CAP + 1;
+        assert!(
+            String::from_utf8_lossy(&second_cap).starts_with(&format!("id: {expected_first_id}\n")),
+            "got: {:?}",
+            second_cap
+        );
+        task_cap.abort();
+
         // Cursor ahead of log head also emits reset before replaying the head tail.
         let (tx2, mut rx2) = mpsc::channel(STREAM_REPLAY_CAP + 32);
         let mut sub2 = app.events.subscribe_client();
         let app_clone2 = app.clone();
         let task2 = tokio::spawn(async move {
-            stream_events(&app_clone2, &HeaderMap::new(), &mut sub2, &tx2, 999_999).await;
+            stream_events(
+                &app_clone2,
+                &HeaderMap::new(),
+                None,
+                &mut sub2,
+                &tx2,
+                StreamParams { last: 999_999, ping: DEFAULT_HEARTBEAT, cap: DEFAULT_RESET_CAP },
+            )
+            .await;
         });
         let first2 = rx2.recv().await.unwrap().unwrap();
         assert_eq!(first2, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
         task2.abort();
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_events_gates_session_pulses_by_presence_view() {
+        let (app, dir) = test_app("sse-session-gate", None, Default::default(), |_, _, _| {});
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut sub = app.events.subscribe_client();
+        let app_clone = app.clone();
+        let task = tokio::spawn(async move {
+            stream_events(
+                &app_clone,
+                &HeaderMap::new(),
+                None,
+                &mut sub,
+                &tx,
+                StreamParams { last: 0, ping: Duration::from_secs(60), cap: 250 },
+            )
+            .await;
+        });
+        // Drain the 5 initial snapshot messages.
+        for _ in 0..5 {
+            let _ = rx.recv().await.unwrap().unwrap();
+        }
+        // Not viewing sessions -> "s" pulse is dropped, normal event passes through.
+        app.push.shows(None, "chat");
+        app.events.flash(json!({"type": "s", "pid": 4242}));
+        app.events.flash(json!({"type": "state", "busy": false, "connected": true}));
+        let msg = String::from_utf8_lossy(&rx.recv().await.unwrap().unwrap()).into_owned();
+        assert!(msg.contains("\"type\":\"state\""), "expected state after dropped s, got: {msg}");
+
+        // Switch presence to "session" -> "s" pulse is delivered immediately.
+        app.push.shows(None, "session");
+        app.events.flash(json!({"type": "s", "pid": 4242}));
+        let msg2 = String::from_utf8_lossy(&rx.recv().await.unwrap().unwrap()).into_owned();
+        assert!(msg2.contains("\"type\":\"s\"") && msg2.contains("4242"), "expected s pulse, got: {msg2}");
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn get_bytes(
+        port: u16,
+        path: &str,
+        extra_headers: &str,
+    ) -> (u16, HashMap<String, String>, Vec<u8>) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra_headers}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let body = if split + 4 <= raw.len() { raw[split + 4..].to_vec() } else { Vec::new() };
+        let mut lines = head.lines();
+        let code = lines.next().unwrap_or("").split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (code, headers, body)
+    }
+
+    fn make_test_png(w: u32, h: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let c = crc32(&out[start..]);
+            out.extend_from_slice(&c.to_be_bytes());
+        }
+        let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+        for y in 0..h {
+            raw.push(0); // filter type None
+            for x in 0..w {
+                let v = ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 0xff) as u8;
+                raw.push(v);
+                raw.push(v.wrapping_add(50));
+                raw.push((x ^ y) as u8);
+            }
+        }
+        use std::io::Write;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+        enc.write_all(&raw).unwrap();
+        let idat = enc.finish().unwrap();
+        let mut out = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &idat);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[tokio::test]
+    async fn get_json_etag_and_local_webp_thumb() {
+        let (app, dir) = test_app("etag-thumb", None, Default::default(), |_, _, _| {});
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app)).await;
+        });
+
+        // GET /api/hello emits a weak ETag and returns 304 on matching If-None-Match.
+        let (code, hdrs, body) = get_bytes(port, "/api/hello", "").await;
+        assert_eq!(code, 200);
+        let etag = hdrs.get("etag").expect("weak etag header").clone();
+        assert!(etag.starts_with("W/\""), "expected weak etag, got {etag}");
+        assert!(!body.is_empty());
+
+        let (code304, hdrs304, body304) = get_bytes(port, "/api/hello", &format!("If-None-Match: {etag}\r\n")).await;
+        assert_eq!(code304, 304);
+        assert_eq!(hdrs304.get("etag").map(String::as_str), Some(etag.as_str()));
+        assert!(body304.is_empty());
+
+        // /api/local?raw=1&w=thumb converts a >64 KiB PNG to WebP and honors ETag/304.
+        let png_path = dir.join("big.png");
+        let png_bytes = make_test_png(256, 256);
+        assert!(png_bytes.len() > (64 << 10), "expected >64 KiB test PNG, got {}", png_bytes.len());
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        let orig_len = png_bytes.len() as u64;
+        let encoded = percent_encoding::utf8_percent_encode(
+            &png_path.display().to_string(),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        let url = format!("/api/local?raw=1&w=thumb&path={encoded}");
+        let (code, hdrs, thumb_body) = get_bytes(port, &url, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("image/webp"));
+        assert!((thumb_body.len() as u64) < orig_len, "thumb {} should be smaller than {orig_len}", thumb_body.len());
+        let local_etag = hdrs.get("etag").expect("local etag").clone();
+        let (code304_2, _, body304_2) = get_bytes(port, &url, &format!("If-None-Match: {local_etag}\r\n")).await;
+        assert_eq!(code304_2, 304);
+        assert!(body304_2.is_empty());
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

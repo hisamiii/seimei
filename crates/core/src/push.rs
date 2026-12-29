@@ -491,6 +491,7 @@ pub struct Push {
     pub webpush: WebPush,
     pub stream: Stream,
     st: Mutex<State>,
+    session_wake: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -499,8 +500,10 @@ struct State {
     /// device -> its open event streams.
     open: HashMap<String, Vec<(u64, Alive)>>,
     left: HashMap<String, f64>,
-    /// device -> what its app shows: "chat", another tab, or "page" (an agent's page).
+    /// device -> what its app shows: "chat", another tab, "page", or "session".
     view: HashMap<String, String>,
+    /// Latest view reported when auth is disabled (single local client).
+    no_auth_view: Option<String>,
     approvals: Vec<(String, Value)>,
     /// Cards with a notification out (approval:<aid>): withdrawn one by one as they settle.
     shown_approvals: Vec<String>,
@@ -558,6 +561,7 @@ impl Push {
             webpush,
             stream: Stream::default(),
             st: Mutex::default(),
+            session_wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -598,9 +602,39 @@ impl Push {
 
     /// The app on this phone switched views.
     pub fn shows(&self, dev: Option<&str>, view: &str) {
+        let mut s = self.st.lock().unwrap();
         if let Some(d) = dev {
-            self.st.lock().unwrap().view.insert(d.into(), view.into());
+            s.view.insert(d.into(), view.into());
+        } else {
+            s.no_auth_view = Some(view.into());
         }
+        drop(s);
+        if view == "session" {
+            self.session_wake.notify_waiters();
+        }
+    }
+
+    /// Whether this client currently has an external session view open (gates SSE `"s"` pulses).
+    pub fn viewing_sessions(&self, dev: Option<&str>) -> bool {
+        let s = self.st.lock().unwrap();
+        match dev {
+            Some(d) => s.view.get(d).is_some_and(|v| v == "session"),
+            None => s.no_auth_view.as_deref() == Some("session"),
+        }
+    }
+
+    /// Whether any connected client is currently viewing a session page.
+    pub fn any_viewing_sessions(&self) -> bool {
+        let s = self.st.lock().unwrap();
+        if s.no_auth_view.as_deref() == Some("session") {
+            return true;
+        }
+        s.open.iter().any(|(d, streams)| !streams.is_empty() && s.view.get(d).is_some_and(|v| v == "session"))
+    }
+
+    /// Waits until some client switches to a session view.
+    pub async fn wait_session_viewer(&self) {
+        self.session_wake.notified().await;
     }
 
     /// True while the phone's app or page has a stream open, so pushes wait.

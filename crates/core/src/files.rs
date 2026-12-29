@@ -15,8 +15,36 @@ pub const MAX_BYTES: usize = 20 << 20;
 /// What the model accepts per image; bigger uploads are refused (the page shrinks photos first).
 pub const MAX_MODEL_BYTES: usize = 5 << 20;
 const THUMB: u32 = 1280;
-/// An original this small is its own thumbnail.
+/// An original this small is its own thumbnail; PNGs convert above 64 KiB because WebP shrinks them 3-5x.
 const THUMB_MIN_BYTES: u64 = 300 << 10;
+const THUMB_MIN_PNG_BYTES: u64 = 64 << 10;
+const LOCAL_THUMB_CAP: usize = 128;
+
+fn thumb_min_bytes(path: &Path) -> u64 {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        THUMB_MIN_PNG_BYTES
+    } else {
+        THUMB_MIN_BYTES
+    }
+}
+
+/// Deterministic 128-bit FNV-1a key for caching local file thumbnails by canonical path, size, and mtime.
+fn local_thumb_key(src: &Path, size: u64, mtime_nanos: u128) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x100000001b3);
+            h2 ^= b as u64;
+        }
+    };
+    mix(src.as_os_str().as_encoded_bytes());
+    mix(&size.to_le_bytes());
+    mix(&mtime_nanos.to_le_bytes());
+    format!("local-{h1:016x}{h2:016x}-{THUMB}.webp")
+}
 const MAX_PIXELS: u64 = 100_000_000;
 const VIDEO_MAX_SIDE: u32 = 1280;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
@@ -128,7 +156,7 @@ impl Files {
             return Some(out);
         }
         let size = std::fs::metadata(&src).ok()?.len();
-        if size <= THUMB_MIN_BYTES {
+        if size <= thumb_min_bytes(&src) {
             return Some(src);
         }
         match make_thumb(&src, &out, name.ends_with(".webp")) {
@@ -139,6 +167,52 @@ impl Files {
                 Some(src)
             }
             None => Some(src),
+        }
+    }
+
+    /// Cached WebP thumbnail for an arbitrary host image served via `/api/local?raw=1&w=thumb`.
+    /// Returns None when the original should be served directly (small enough, animated, or not smaller).
+    pub fn local_thumb(&self, src: &Path, size: u64, mtime_nanos: u128) -> Option<PathBuf> {
+        if size <= thumb_min_bytes(src) {
+            return None;
+        }
+        let out = self.thumbs.join(local_thumb_key(src, size, mtime_nanos));
+        if out.is_file() {
+            return Some(out);
+        }
+        let is_webp = src.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("webp"));
+        match make_thumb(src, &out, is_webp) {
+            Some(()) if std::fs::metadata(&out).map(|m| m.len() < size).unwrap_or(false) => {
+                self.prune_local_thumbs();
+                Some(out)
+            }
+            Some(()) => {
+                let _ = std::fs::remove_file(&out);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn prune_local_thumbs(&self) {
+        let Ok(rd) = std::fs::read_dir(&self.thumbs) else { return };
+        let mut local: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                if !name.to_string_lossy().starts_with("local-") {
+                    return None;
+                }
+                let mtime = e.metadata().ok()?.modified().unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, e.path()))
+            })
+            .collect();
+        if local.len() <= LOCAL_THUMB_CAP {
+            return;
+        }
+        local.sort_by_key(|(t, _)| *t);
+        for (_, p) in local.iter().take(local.len() - LOCAL_THUMB_CAP) {
+            let _ = std::fs::remove_file(p);
         }
     }
 }
