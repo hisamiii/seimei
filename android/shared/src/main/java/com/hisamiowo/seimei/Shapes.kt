@@ -1,205 +1,67 @@
 package com.hisamiowo.seimei
-
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.unit.*
-
-// The M3 Expressive shapes a shikigami wears as its identity, the same as web/style.css (generated from androidx
-// MaterialShapes.kt).
-// 60 points each, so any two interpolate.
-val SHAPES: Map<String, FloatArray> =
-  mapOf(
-    "pentagon" to
-      floatArrayOf(0.506f, 0.030f, 0.555f, 0.038f, 0.599f, 0.061f, 0.639f, 0.089f, 0.677f, 0.116f, 0.713f, 0.142f,
-        0.749f, 0.167f, 0.785f, 0.192f, 0.822f, 0.218f, 0.860f, 0.245f, 0.902f, 0.275f, 0.947f, 0.308f, 0.980f, 0.351f,
-        0.998f, 0.401f, 0.998f, 0.454f, 0.983f, 0.506f, 0.967f, 0.555f, 0.951f, 0.602f, 0.936f, 0.648f, 0.920f, 0.694f,
-        0.905f, 0.741f, 0.888f, 0.790f, 0.871f, 0.843f, 0.847f, 0.895f, 0.808f, 0.936f, 0.759f, 0.962f, 0.702f, 0.970f,
-        0.646f, 0.970f, 0.594f, 0.970f, 0.543f, 0.970f, 0.494f, 0.970f, 0.444f, 0.970f, 0.394f, 0.970f, 0.340f, 0.970f,
-        0.283f, 0.970f, 0.228f, 0.957f, 0.181f, 0.927f, 0.146f, 0.883f, 0.125f, 0.829f, 0.107f, 0.777f, 0.091f, 0.729f,
-        0.076f, 0.682f, 0.060f, 0.636f, 0.045f, 0.591f, 0.029f, 0.543f, 0.013f, 0.494f, 0.001f, 0.441f, 0.005f, 0.388f,
-        0.027f, 0.339f, 0.064f, 0.299f, 0.109f, 0.267f, 0.150f, 0.238f, 0.188f, 0.211f, 0.224f, 0.186f, 0.260f, 0.160f,
-        0.296f, 0.135f, 0.332f, 0.109f, 0.370f, 0.083f, 0.411f, 0.054f, 0.457f, 0.035f
-      ),
-    "clover4" to
-      floatArrayOf(0.506f, 0.070f, 0.555f, 0.037f, 0.610f, 0.013f, 0.669f, 0.002f, 0.730f, 0.002f, 0.789f, 0.014f,
-        0.845f, 0.038f, 0.895f, 0.073f, 0.937f, 0.117f, 0.969f, 0.169f, 0.990f, 0.225f, 1.000f, 0.285f, 0.997f, 0.346f,
-        0.982f, 0.404f, 0.956f, 0.458f, 0.930f, 0.506f, 0.963f, 0.555f, 0.987f, 0.610f, 0.998f, 0.669f, 0.998f, 0.730f,
-        0.986f, 0.789f, 0.962f, 0.845f, 0.927f, 0.895f, 0.883f, 0.937f, 0.832f, 0.969f, 0.775f, 0.990f, 0.715f, 1.000f,
-        0.654f, 0.997f, 0.596f, 0.982f, 0.542f, 0.956f, 0.494f, 0.930f, 0.445f, 0.963f, 0.390f, 0.987f, 0.331f, 0.998f,
-        0.270f, 0.998f, 0.211f, 0.986f, 0.155f, 0.962f, 0.105f, 0.927f, 0.063f, 0.883f, 0.031f, 0.832f, 0.010f, 0.775f,
-        0.001f, 0.715f, 0.003f, 0.654f, 0.018f, 0.596f, 0.044f, 0.542f, 0.070f, 0.494f, 0.037f, 0.445f, 0.013f, 0.390f,
-        0.002f, 0.331f, 0.002f, 0.270f, 0.014f, 0.211f, 0.038f, 0.155f, 0.073f, 0.105f, 0.117f, 0.063f, 0.169f, 0.031f,
-        0.225f, 0.010f, 0.285f, 0.001f, 0.346f, 0.003f, 0.404f, 0.018f, 0.458f, 0.044f
-      ),
-    "cookie9" to
-      floatArrayOf(0.506f, 0.005f, 0.557f, 0.016f, 0.603f, 0.044f, 0.645f, 0.072f, 0.691f, 0.086f, 0.745f, 0.088f,
-        0.796f, 0.104f, 0.837f, 0.135f, 0.867f, 0.178f, 0.881f, 0.231f, 0.898f, 0.277f, 0.928f, 0.316f, 0.968f, 0.355f,
-        0.992f, 0.402f, 1.000f, 0.454f, 0.990f, 0.506f, 0.965f, 0.555f, 0.952f, 0.602f, 0.956f, 0.655f, 0.957f, 0.710f,
-        0.939f, 0.761f, 0.905f, 0.803f, 0.858f, 0.831f, 0.810f, 0.853f, 0.774f, 0.887f, 0.743f, 0.934f, 0.702f, 0.971f,
-        0.652f, 0.991f, 0.598f, 0.993f, 0.544f, 0.978f, 0.494f, 0.972f, 0.443f, 0.982f, 0.388f, 0.995f, 0.334f, 0.988f,
-        0.286f, 0.963f, 0.249f, 0.922f, 0.218f, 0.877f, 0.179f, 0.847f, 0.129f, 0.825f, 0.085f, 0.793f, 0.055f, 0.749f,
-        0.042f, 0.697f, 0.047f, 0.641f, 0.046f, 0.590f, 0.030f, 0.543f, 0.006f, 0.493f, 0.000f, 0.441f, 0.012f, 0.390f,
-        0.041f, 0.344f, 0.081f, 0.307f, 0.108f, 0.267f, 0.121f, 0.217f, 0.139f, 0.167f, 0.172f, 0.126f, 0.216f, 0.098f,
-        0.269f, 0.087f, 0.321f, 0.083f, 0.365f, 0.067f, 0.408f, 0.035f, 0.455f, 0.012f
-      ),
-    "sunny" to
-      floatArrayOf(0.506f, 0.000f, 0.556f, 0.023f, 0.600f, 0.060f, 0.638f, 0.093f, 0.678f, 0.113f, 0.728f, 0.117f,
-        0.782f, 0.122f, 0.838f, 0.134f, 0.872f, 0.174f, 0.879f, 0.232f, 0.883f, 0.285f, 0.890f, 0.333f, 0.915f, 0.371f,
-        0.949f, 0.411f, 0.986f, 0.455f, 1.000f, 0.506f, 0.977f, 0.556f, 0.940f, 0.600f, 0.907f, 0.638f, 0.887f, 0.678f,
-        0.882f, 0.728f, 0.878f, 0.782f, 0.866f, 0.838f, 0.826f, 0.872f, 0.768f, 0.879f, 0.715f, 0.883f, 0.667f, 0.890f,
-        0.629f, 0.915f, 0.589f, 0.949f, 0.545f, 0.986f, 0.493f, 1.000f, 0.444f, 0.977f, 0.400f, 0.940f, 0.362f, 0.907f,
-        0.322f, 0.887f, 0.273f, 0.882f, 0.218f, 0.878f, 0.162f, 0.866f, 0.129f, 0.826f, 0.121f, 0.768f, 0.117f, 0.715f,
-        0.110f, 0.667f, 0.085f, 0.629f, 0.051f, 0.589f, 0.014f, 0.545f, 0.000f, 0.493f, 0.023f, 0.444f, 0.060f, 0.400f,
-        0.093f, 0.362f, 0.113f, 0.322f, 0.117f, 0.273f, 0.122f, 0.218f, 0.134f, 0.162f, 0.174f, 0.129f, 0.232f, 0.121f,
-        0.285f, 0.117f, 0.333f, 0.110f, 0.371f, 0.085f, 0.411f, 0.051f, 0.455f, 0.014f
-      ),
-    "cookie6" to
-      floatArrayOf(0.506f, 0.000f, 0.558f, 0.007f, 0.608f, 0.024f, 0.652f, 0.051f, 0.691f, 0.085f, 0.731f, 0.112f,
-        0.776f, 0.131f, 0.825f, 0.149f, 0.869f, 0.176f, 0.907f, 0.213f, 0.936f, 0.256f, 0.956f, 0.304f, 0.966f, 0.355f,
-        0.965f, 0.407f, 0.955f, 0.458f, 0.952f, 0.506f, 0.958f, 0.554f, 0.966f, 0.605f, 0.965f, 0.658f, 0.952f, 0.708f,
-        0.930f, 0.756f, 0.898f, 0.797f, 0.858f, 0.831f, 0.812f, 0.856f, 0.764f, 0.873f, 0.721f, 0.894f, 0.682f, 0.924f,
-        0.642f, 0.957f, 0.596f, 0.981f, 0.546f, 0.996f, 0.493f, 1.000f, 0.442f, 0.993f, 0.392f, 0.976f, 0.348f, 0.949f,
-        0.309f, 0.915f, 0.269f, 0.888f, 0.224f, 0.869f, 0.175f, 0.851f, 0.131f, 0.824f, 0.093f, 0.787f, 0.064f, 0.744f,
-        0.044f, 0.696f, 0.034f, 0.645f, 0.035f, 0.593f, 0.045f, 0.542f, 0.048f, 0.494f, 0.042f, 0.446f, 0.034f, 0.395f,
-        0.035f, 0.342f, 0.048f, 0.291f, 0.070f, 0.244f, 0.102f, 0.203f, 0.142f, 0.169f, 0.188f, 0.144f, 0.236f, 0.127f,
-        0.279f, 0.106f, 0.318f, 0.076f, 0.358f, 0.043f, 0.404f, 0.019f, 0.454f, 0.004f
-      ),
-    "puffy-diamond" to
-      floatArrayOf(0.506f, 0.000f, 0.558f, 0.012f, 0.604f, 0.043f, 0.637f, 0.096f, 0.647f, 0.181f, 0.691f, 0.179f,
-        0.732f, 0.190f, 0.767f, 0.211f, 0.795f, 0.241f, 0.814f, 0.278f, 0.822f, 0.320f, 0.839f, 0.354f, 0.920f, 0.370f,
-        0.967f, 0.407f, 0.993f, 0.455f, 1.000f, 0.506f, 0.988f, 0.558f, 0.957f, 0.604f, 0.905f, 0.637f, 0.819f, 0.647f,
-        0.821f, 0.691f, 0.810f, 0.732f, 0.789f, 0.767f, 0.759f, 0.795f, 0.722f, 0.814f, 0.680f, 0.822f, 0.646f, 0.839f,
-        0.630f, 0.920f, 0.593f, 0.967f, 0.545f, 0.993f, 0.493f, 1.000f, 0.442f, 0.988f, 0.396f, 0.957f, 0.363f, 0.905f,
-        0.353f, 0.819f, 0.309f, 0.821f, 0.268f, 0.810f, 0.233f, 0.789f, 0.204f, 0.759f, 0.186f, 0.722f, 0.178f, 0.680f,
-        0.161f, 0.646f, 0.080f, 0.630f, 0.033f, 0.593f, 0.007f, 0.545f, 0.000f, 0.493f, 0.012f, 0.442f, 0.043f, 0.396f,
-        0.096f, 0.363f, 0.181f, 0.353f, 0.179f, 0.309f, 0.190f, 0.268f, 0.211f, 0.233f, 0.241f, 0.204f, 0.278f, 0.186f,
-        0.320f, 0.178f, 0.354f, 0.161f, 0.370f, 0.080f, 0.407f, 0.033f, 0.455f, 0.007f
-      ),
-    "gem" to
-      floatArrayOf(0.506f, 0.000f, 0.558f, 0.008f, 0.607f, 0.029f, 0.650f, 0.058f, 0.690f, 0.087f, 0.729f, 0.115f,
-        0.767f, 0.143f, 0.805f, 0.170f, 0.844f, 0.199f, 0.882f, 0.230f, 0.912f, 0.270f, 0.932f, 0.314f, 0.943f, 0.362f,
-        0.950f, 0.410f, 0.957f, 0.458f, 0.964f, 0.506f, 0.971f, 0.556f, 0.978f, 0.608f, 0.985f, 0.664f, 0.978f, 0.720f,
-        0.958f, 0.772f, 0.924f, 0.817f, 0.879f, 0.850f, 0.828f, 0.875f, 0.780f, 0.897f, 0.734f, 0.917f, 0.688f, 0.938f,
-        0.642f, 0.959f, 0.595f, 0.980f, 0.545f, 0.996f, 0.493f, 1.000f, 0.442f, 0.993f, 0.393f, 0.975f, 0.346f, 0.954f,
-        0.300f, 0.933f, 0.255f, 0.912f, 0.208f, 0.890f, 0.160f, 0.868f, 0.109f, 0.843f, 0.067f, 0.806f, 0.036f, 0.760f,
-        0.019f, 0.707f, 0.016f, 0.650f, 0.024f, 0.595f, 0.031f, 0.543f, 0.038f, 0.494f, 0.045f, 0.446f, 0.052f, 0.399f,
-        0.060f, 0.350f, 0.073f, 0.303f, 0.096f, 0.259f, 0.127f, 0.222f, 0.166f, 0.191f, 0.205f, 0.164f, 0.243f, 0.136f,
-        0.281f, 0.109f, 0.320f, 0.081f, 0.361f, 0.052f, 0.405f, 0.023f, 0.455f, 0.005f
-      ),
-    "flower" to
-      floatArrayOf(0.506f, 0.000f, 0.556f, 0.030f, 0.594f, 0.084f, 0.618f, 0.152f, 0.649f, 0.176f, 0.711f, 0.146f,
-        0.778f, 0.128f, 0.838f, 0.134f, 0.870f, 0.176f, 0.869f, 0.239f, 0.845f, 0.307f, 0.817f, 0.364f, 0.865f, 0.387f,
-        0.932f, 0.414f, 0.982f, 0.456f, 1.000f, 0.506f, 0.970f, 0.556f, 0.915f, 0.594f, 0.848f, 0.618f, 0.824f, 0.649f,
-        0.854f, 0.711f, 0.872f, 0.778f, 0.866f, 0.838f, 0.824f, 0.870f, 0.761f, 0.869f, 0.693f, 0.845f, 0.636f, 0.817f,
-        0.613f, 0.865f, 0.586f, 0.932f, 0.544f, 0.982f, 0.493f, 1.000f, 0.444f, 0.970f, 0.406f, 0.915f, 0.382f, 0.848f,
-        0.351f, 0.824f, 0.289f, 0.854f, 0.222f, 0.872f, 0.162f, 0.866f, 0.130f, 0.824f, 0.131f, 0.761f, 0.155f, 0.693f,
-        0.184f, 0.636f, 0.135f, 0.613f, 0.068f, 0.586f, 0.018f, 0.544f, 0.000f, 0.493f, 0.030f, 0.444f, 0.084f, 0.406f,
-        0.152f, 0.382f, 0.176f, 0.351f, 0.146f, 0.289f, 0.128f, 0.222f, 0.134f, 0.162f, 0.176f, 0.130f, 0.239f, 0.131f,
-        0.307f, 0.155f, 0.364f, 0.184f, 0.387f, 0.135f, 0.414f, 0.068f, 0.456f, 0.018f
-      ),
-    "cookie4" to
-      floatArrayOf(0.506f, 0.060f, 0.553f, 0.054f, 0.605f, 0.036f, 0.666f, 0.011f, 0.730f, 0.001f, 0.794f, 0.006f,
-        0.854f, 0.026f, 0.907f, 0.060f, 0.950f, 0.106f, 0.980f, 0.160f, 0.997f, 0.222f, 0.998f, 0.286f, 0.983f, 0.350f,
-        0.958f, 0.409f, 0.943f, 0.459f, 0.940f, 0.506f, 0.946f, 0.553f, 0.964f, 0.605f, 0.989f, 0.666f, 1.000f, 0.730f,
-        0.994f, 0.794f, 0.974f, 0.854f, 0.940f, 0.907f, 0.894f, 0.950f, 0.840f, 0.980f, 0.778f, 0.997f, 0.714f, 0.998f,
-        0.650f, 0.983f, 0.591f, 0.958f, 0.541f, 0.943f, 0.494f, 0.940f, 0.447f, 0.946f, 0.395f, 0.964f, 0.334f, 0.989f,
-        0.270f, 1.000f, 0.206f, 0.994f, 0.146f, 0.974f, 0.093f, 0.940f, 0.050f, 0.894f, 0.019f, 0.840f, 0.003f, 0.778f,
-        0.002f, 0.714f, 0.017f, 0.650f, 0.042f, 0.591f, 0.057f, 0.541f, 0.060f, 0.494f, 0.054f, 0.447f, 0.036f, 0.395f,
-        0.011f, 0.334f, 0.001f, 0.270f, 0.006f, 0.206f, 0.026f, 0.146f, 0.060f, 0.093f, 0.106f, 0.050f, 0.160f, 0.019f,
-        0.222f, 0.003f, 0.286f, 0.002f, 0.350f, 0.017f, 0.409f, 0.042f, 0.459f, 0.057f
-      ),
-    "cookie12" to
-      floatArrayOf(0.506f, 0.000f, 0.557f, 0.019f, 0.601f, 0.054f, 0.648f, 0.063f, 0.706f, 0.054f, 0.756f, 0.070f,
-        0.790f, 0.112f, 0.811f, 0.164f, 0.847f, 0.196f, 0.901f, 0.217f, 0.936f, 0.256f, 0.945f, 0.309f, 0.937f, 0.364f,
-        0.953f, 0.410f, 0.989f, 0.455f, 1.000f, 0.506f, 0.981f, 0.557f, 0.946f, 0.601f, 0.937f, 0.648f, 0.946f, 0.706f,
-        0.929f, 0.756f, 0.888f, 0.790f, 0.836f, 0.811f, 0.804f, 0.847f, 0.783f, 0.901f, 0.744f, 0.936f, 0.691f, 0.945f,
-        0.636f, 0.937f, 0.590f, 0.953f, 0.545f, 0.989f, 0.493f, 1.000f, 0.443f, 0.981f, 0.399f, 0.946f, 0.352f, 0.937f,
-        0.294f, 0.946f, 0.244f, 0.929f, 0.210f, 0.888f, 0.189f, 0.836f, 0.153f, 0.804f, 0.099f, 0.783f, 0.064f, 0.744f,
-        0.055f, 0.691f, 0.063f, 0.636f, 0.047f, 0.590f, 0.011f, 0.545f, 0.000f, 0.493f, 0.019f, 0.443f, 0.054f, 0.399f,
-        0.063f, 0.352f, 0.054f, 0.294f, 0.070f, 0.244f, 0.112f, 0.210f, 0.164f, 0.189f, 0.196f, 0.153f, 0.217f, 0.099f,
-        0.256f, 0.064f, 0.309f, 0.055f, 0.364f, 0.063f, 0.410f, 0.047f, 0.455f, 0.011f
-      ),
-    "clover8" to
-      floatArrayOf(0.506f, 0.034f, 0.558f, 0.011f, 0.613f, 0.001f, 0.668f, 0.006f, 0.719f, 0.025f, 0.764f, 0.057f,
-        0.799f, 0.100f, 0.822f, 0.152f, 0.861f, 0.184f, 0.911f, 0.209f, 0.952f, 0.247f, 0.981f, 0.293f, 0.997f, 0.346f,
-        0.999f, 0.401f, 0.986f, 0.455f, 0.966f, 0.506f, 0.990f, 0.558f, 0.999f, 0.613f, 0.994f, 0.668f, 0.975f, 0.719f,
-        0.943f, 0.764f, 0.900f, 0.799f, 0.848f, 0.822f, 0.817f, 0.861f, 0.791f, 0.911f, 0.753f, 0.952f, 0.707f, 0.981f,
-        0.654f, 0.997f, 0.599f, 0.999f, 0.545f, 0.986f, 0.494f, 0.966f, 0.442f, 0.990f, 0.387f, 0.999f, 0.332f, 0.994f,
-        0.281f, 0.975f, 0.236f, 0.943f, 0.201f, 0.900f, 0.178f, 0.848f, 0.139f, 0.817f, 0.089f, 0.791f, 0.048f, 0.753f,
-        0.019f, 0.707f, 0.003f, 0.654f, 0.001f, 0.599f, 0.014f, 0.545f, 0.034f, 0.494f, 0.011f, 0.442f, 0.001f, 0.387f,
-        0.006f, 0.332f, 0.025f, 0.281f, 0.057f, 0.236f, 0.100f, 0.201f, 0.152f, 0.178f, 0.184f, 0.139f, 0.209f, 0.089f,
-        0.247f, 0.048f, 0.293f, 0.019f, 0.346f, 0.003f, 0.401f, 0.001f, 0.455f, 0.014f
-      ),
-    "soft-burst" to
-      floatArrayOf(0.506f, 0.001f, 0.554f, 0.041f, 0.591f, 0.099f, 0.627f, 0.127f, 0.677f, 0.116f, 0.745f, 0.088f,
-        0.799f, 0.100f, 0.814f, 0.161f, 0.809f, 0.229f, 0.822f, 0.273f, 0.869f, 0.294f, 0.940f, 0.311f, 0.977f, 0.352f,
-        0.953f, 0.410f, 0.909f, 0.462f, 0.894f, 0.505f, 0.920f, 0.550f, 0.967f, 0.606f, 0.973f, 0.661f, 0.920f, 0.694f,
-        0.853f, 0.710f, 0.816f, 0.736f, 0.810f, 0.787f, 0.816f, 0.860f, 0.788f, 0.908f, 0.726f, 0.903f, 0.662f, 0.877f,
-        0.617f, 0.876f, 0.582f, 0.914f, 0.544f, 0.977f, 0.493f, 1.000f, 0.446f, 0.959f, 0.409f, 0.901f, 0.373f, 0.873f,
-        0.323f, 0.884f, 0.255f, 0.912f, 0.201f, 0.900f, 0.186f, 0.840f, 0.191f, 0.771f, 0.178f, 0.728f, 0.131f, 0.707f,
-        0.060f, 0.689f, 0.023f, 0.648f, 0.047f, 0.590f, 0.091f, 0.538f, 0.106f, 0.495f, 0.080f, 0.450f, 0.033f, 0.394f,
-        0.027f, 0.339f, 0.080f, 0.306f, 0.147f, 0.290f, 0.184f, 0.264f, 0.190f, 0.213f, 0.184f, 0.140f, 0.212f, 0.092f,
-        0.274f, 0.097f, 0.338f, 0.123f, 0.383f, 0.124f, 0.418f, 0.086f, 0.456f, 0.023f
-      ),
-    "very-sunny" to
-      floatArrayOf(0.506f, 0.000f, 0.557f, 0.022f, 0.595f, 0.079f, 0.628f, 0.124f, 0.665f, 0.142f, 0.715f, 0.138f,
-        0.782f, 0.122f, 0.838f, 0.134f, 0.872f, 0.174f, 0.874f, 0.236f, 0.858f, 0.300f, 0.861f, 0.345f, 0.884f, 0.381f,
-        0.936f, 0.413f, 0.987f, 0.455f, 1.000f, 0.506f, 0.978f, 0.557f, 0.921f, 0.595f, 0.876f, 0.628f, 0.858f, 0.665f,
-        0.862f, 0.715f, 0.878f, 0.782f, 0.866f, 0.838f, 0.826f, 0.872f, 0.764f, 0.874f, 0.700f, 0.858f, 0.655f, 0.861f,
-        0.619f, 0.884f, 0.587f, 0.936f, 0.545f, 0.987f, 0.493f, 1.000f, 0.443f, 0.978f, 0.405f, 0.921f, 0.372f, 0.876f,
-        0.335f, 0.858f, 0.285f, 0.862f, 0.218f, 0.878f, 0.162f, 0.866f, 0.128f, 0.826f, 0.126f, 0.764f, 0.142f, 0.700f,
-        0.139f, 0.655f, 0.116f, 0.619f, 0.064f, 0.587f, 0.013f, 0.545f, 0.000f, 0.493f, 0.022f, 0.443f, 0.079f, 0.405f,
-        0.124f, 0.372f, 0.142f, 0.335f, 0.138f, 0.285f, 0.122f, 0.218f, 0.134f, 0.162f, 0.174f, 0.128f, 0.236f, 0.126f,
-        0.300f, 0.142f, 0.345f, 0.139f, 0.381f, 0.116f, 0.413f, 0.064f, 0.455f, 0.013f
-      )
-  )
-
-/** The identity shapes, in the order the web's shapeOf (util.js) picks from, so each name keeps its shape. */
-private val IDENTITY =
-  listOf("cookie4", "cookie12", "cookie6", "sunny", "cookie9", "flower", "clover8", "clover4", "puffy-diamond", "gem",
-    "pentagon"
-  )
-
-private fun nameHash(name: String): Long {
-  var h = 0L
-  for (c in name) h = (h * 101 + c.code) and 0xFFFFFFFFL
-  return h
-}
-
-/** A shikigami's shape: the same for a name everywhere, and the same as on the web. */
-fun shapeOf(name: String): String = IDENTITY[(nameHash(name) % IDENTITY.size).toInt()]
-
-/** Where in the 4.8 s morph cycle a working tile starts, in ms (util.js phaseOf): working tiles don't move in step. */
-fun phaseOf(name: String): Int {
-  var x = nameHash(name) xor 736562L
-  x = x xor (x ushr 16)
-  x = (x * 0x45d9f3bL) and 0xFFFFFFFFL
-  x = x xor (x ushr 16)
-  return (x % 96).toInt() * 50
-}
-
-/** Writes [from] morphed [t] of the way to [to] into [path], scaled to [width] x [height]. */
-fun writePolyPath(path: Path, from: FloatArray, to: FloatArray, t: Float, width: Float, height: Float) {
-  path.rewind()
-  var k = 0
-  while (k < from.size) {
-    val x = (from[k] + (to[k] - from[k]) * t) * width
-    val y = (from[k + 1] + (to[k + 1] - from[k + 1]) * t) * height
-    if (k == 0) path.moveTo(x, y) else path.lineTo(x, y)
-    k += 2
-  }
-  path.close()
-}
-
-/** A library shape, or the morph [t] of the way from [from] to [to]. */
-class PolyShape(private val from: FloatArray, private val to: FloatArray = from, private val t: Float = 0f) : Shape {
-  override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
-    val p = Path()
-    writePolyPath(p, from, to, t, size.width, size.height)
-    return Outline.Generic(p)
-  }
-}
-
-private val SHAPE_CACHE: Map<String, PolyShape> = SHAPES.mapValues { PolyShape(it.value) }
-
-fun shape(name: String): PolyShape = SHAPE_CACHE.getValue(name)
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import java.util.Base64
+import java.util.zip.Inflater
+private val a1=listOf("pentagon","clover4","cookie9","sunny","cookie6","puffy-diamond","gem","flower",
+"cookie4","cookie12","clover8","soft-burst","very-sunny")
+private const val a2=
+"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"+
+"KesaQev4V0QdAVA="
+private fun a0():Map<S,FloatArray>{val z=Inflater()
+z.setInput(Base64.getDecoder().decode(a2))
+val b=Z(3120)
+var n=0
+while(!z.finished()&&n<b.size)n+=z.inflate(b,n,b.size-n)
+z.end()
+val all=FloatArray(1560){((b[it].toInt() shl 8) or (b[it+1560].toInt() and 255))/1000f}
+return a1.withIndex().associate{(i,s)->s to all.copyOfRange(i*120,i*120+120)}}
+val SHAPES:Map<S,FloatArray> =a0()
+private val a4=listOf("cookie4","cookie12","cookie6","sunny","cookie9","flower","clover8","clover4",
+"puffy-diamond","gem","pentagon")
+private fun a5(name:S):Long{var h=0L
+for(c in name)h=(h*101+c.code) and 0xFFFFFFFFL
+return h}
+fun shapeOf(name:S):S=a4[(a5(name)%a4.size).toInt()]
+fun phaseOf(name:S):I{var x=a5(name) xor 736562L
+x=x xor (x ushr 16)
+x=(x*0x45d9f3bL) and 0xFFFFFFFFL
+x=x xor (x ushr 16)
+return (x%96).toInt()*50}
+fun writePolyPath(path:Path,from:FloatArray,to:FloatArray,t:Float,width:Float,height:Float){path.rewind()
+var k=0
+while(k<from.size){val x=(from[k]+(to[k]-from[k])*t)*width
+val y=(from[k+1]+(to[k+1]-from[k+1])*t)*height
+if(k==0)path.moveTo(x,y)else path.lineTo(x,y)
+k+=2}
+path.close()}
+class hm(val from:FloatArray,val to:FloatArray=from,val t:Float=0f):Shape{
+override fun createOutline(size:Size,layoutDirection:LayoutDirection,density:Density):Outline{val p=Path()
+writePolyPath(p,from,to,t,size.width,size.height)
+return Outline.Generic(p)}}
+private val a3:Map<S,hm> =SHAPES.mapValues{hm(it.value)}
+fun shape(name:S):hm=a3.getValue(name)
