@@ -8,10 +8,8 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
+    sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
 use tokio::sync::mpsc;
@@ -63,49 +61,33 @@ impl Default for Config {
         }
     }
 }
-#[derive(serde::Deserialize, Default)]
-struct Legacy {
-    google_key_file: Option<String>,
-    tts: Option<LegacyTts>,
-}
-#[derive(serde::Deserialize, Default)]
-struct LegacyTts {
-    google_key_file: Option<String>,
-    google_model: Option<String>,
-    google_voice: Option<String>,
-    google_instructions: Option<String>,
-    google_url: Option<String>,
-    google: Option<LegacyGoogle>,
-}
-#[derive(serde::Deserialize, Default)]
-struct LegacyGoogle {
-    key_file: Option<String>,
-    model: Option<String>,
-    voice: Option<String>,
-    instructions: Option<String>,
-    url: Option<String>,
-}
 fn de_u32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     Ok(i64::deserialize(d)?.clamp(0, i64::from(u32::MAX)) as u32)
+}
+fn legacy<'a>(t: &'a toml::Value, path: &[&str]) -> Option<&'a str> {
+    path.iter().try_fold(t, |v, k| v.get(*k)).and_then(|v| v.as_str())
 }
 impl Config {
     pub fn from_toml(t: Option<&toml::Value>) -> Config {
         let mut c: Config = t.cloned().and_then(|v| v.try_into().ok()).unwrap_or_default();
         if let Some(t) = t {
-            let l: Legacy = t.clone().try_into().unwrap_or_default();
-            let tts = l.tts.unwrap_or_default();
-            let g = tts.google.unwrap_or_default();
-            let pick = |nested: Option<String>, mid: Option<String>, dst: &mut String| {
-                if let Some(v) = nested.or(mid) {
-                    *dst = v;
+            let pick = |paths: &[&[&str]], dst: &mut String| {
+                if let Some(v) = paths.iter().find_map(|p| legacy(t, p)) {
+                    *dst = v.into();
                 }
             };
-            pick(g.model, tts.google_model, &mut c.google_tts_model);
-            pick(g.voice, tts.google_voice, &mut c.google_tts_voice);
-            pick(g.instructions, tts.google_instructions, &mut c.google_tts_instructions);
-            pick(g.url, tts.google_url, &mut c.google_tts_url);
-            if let Some(k) = g.key_file.or(tts.google_key_file).or(l.google_key_file) {
-                c.google_key_file = (!k.trim().is_empty()).then(|| expand(&k).into());
+            pick(&[&["tts", "google", "model"], &["tts", "google_model"]], &mut c.google_tts_model);
+            pick(&[&["tts", "google", "voice"], &["tts", "google_voice"]], &mut c.google_tts_voice);
+            pick(
+                &[&["tts", "google", "instructions"], &["tts", "google_instructions"]],
+                &mut c.google_tts_instructions,
+            );
+            pick(&[&["tts", "google", "url"], &["tts", "google_url"]], &mut c.google_tts_url);
+            let key = legacy(t, &["tts", "google", "key_file"])
+                .or_else(|| legacy(t, &["tts", "google_key_file"]))
+                .or_else(|| legacy(t, &["google_key_file"]));
+            if let Some(k) = key {
+                c.google_key_file = (!k.trim().is_empty()).then(|| expand(k).into());
             }
         }
         c.audio_speed = c.audio_speed.clamp(0.5, 1.5);
@@ -259,24 +241,18 @@ impl Voice {
     ) -> Arc<Voice> {
         let google =
             cfg.google_key_file.clone().or_else(|| asr.as_ref().and_then(|a| a.cfg.google_key_file.clone())).map(
-                |key_file| speech::GoogleTts {
-                    model: if cfg.google_tts_model.is_empty() {
-                        speech::GOOGLE_TTS_MODEL.into()
-                    } else {
-                        cfg.google_tts_model.clone()
-                    },
-                    voice: if cfg.google_tts_voice.is_empty() {
-                        speech::GOOGLE_TTS_VOICE.into()
-                    } else {
-                        cfg.google_tts_voice.clone()
-                    },
-                    instructions: cfg.google_tts_instructions.clone(),
-                    url: cfg.google_tts_url.clone(),
-                    key_file,
+                |key_file| {
+                    let pick = |v: &str, d: &str| if v.is_empty() { d.to_string() } else { v.to_string() };
+                    speech::GoogleTts {
+                        model: pick(&cfg.google_tts_model, speech::GOOGLE_TTS_MODEL),
+                        voice: pick(&cfg.google_tts_voice, speech::GOOGLE_TTS_VOICE),
+                        instructions: cfg.google_tts_instructions.clone(),
+                        url: cfg.google_tts_url.clone(),
+                        key_file,
+                    }
                 },
             );
-        let tts = Some(speech::Tts::new(google));
-        Arc::new(Voice { cfg, line, events, dispatcher, read, asr, tts })
+        Arc::new(Voice { cfg, line, events, dispatcher, read, asr, tts: Some(speech::Tts::new(google)) })
     }
     pub fn tts(&self) -> &speech::Tts {
         self.tts.as_ref().expect("tts configured")
@@ -326,5 +302,75 @@ impl Voice {
     pub async fn call(self: Arc<Self>, up: mpsc::Receiver<Up>, down: mpsc::Sender<Down>, speed: Option<f64>) {
         let session = CallSession::new(self, down, speed);
         direct::call(session, up).await;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tone(ms: u32, amp: f64) -> Vec<i16> {
+        (0..(ms * 16) as usize).map(|i| (amp * 32767.0 * (i as f64 * 0.12).sin()) as i16).collect()
+    }
+    fn marks(c: &mut vad::Cutter, parts: &[(u32, f64)]) -> Vec<String> {
+        let name = |c: vad::Cut| format!("{c:?}").split(['(', ' ']).next().unwrap().to_string();
+        parts.iter().flat_map(|(m, a)| c.push(&tone(*m, *a))).map(name).collect()
+    }
+    #[test]
+    fn audio_and_speech() {
+        let samples = [0i16, 1000, -1000, 32767];
+        let bytes = pcm::i16_to_pcm(&samples);
+        let w = pcm::wav(&samples);
+        let parsed = pcm::parse_wav(&w).unwrap();
+        assert_eq!(pcm::pcm_to_i16(&bytes), samples);
+        assert_eq!((parsed.sample_rate, parsed.channels, parsed.pcm), (speech::RATE, 1, bytes.as_slice()));
+        assert_eq!(pcm::decode_audio(&w, 8000).unwrap(), bytes);
+        let mono = pcm::pcm_to_i16(&pcm::to_16k_mono(&pcm::i16_to_pcm(&[100, 300, -100, 100]), speech::RATE, 2));
+        assert_eq!(mono, vec![200, 0]);
+        assert!(pcm::parse_wav(b"short").is_err() && pcm::decode_audio(&[], speech::RATE).is_err());
+        assert_eq!(speech::resample(&vec![1000i16; 44100], 44100, 16000).len(), 16000);
+        let split = |text: &str| {
+            let mut s = speech::Splitter::new();
+            let mut got = s.push(text);
+            got.extend(s.end());
+            got
+        };
+        assert_eq!(split("One two three four five, six."), ["One two three four five,", "six."]);
+        assert_eq!(split("**Done.** See [doc](x) now.\n"), ["Done.", "See doc now."]);
+        let loud = speech::normalize_pcm(&pcm::i16_to_pcm(&vec![2800i16; 8000]));
+        assert!(pcm::pcm_to_i16(&loud).len() == 8000 && pcm::pcm_to_i16(&loud)[0] > 5000);
+        let pcm = pcm::i16_to_pcm(&vec![1000i16; 16_000]);
+        assert_eq!(speech::stretch(&pcm, 1.0), pcm);
+        let secs = speech::stretch(&pcm, 1.25).len() as f64 / 32_000.0;
+        assert!((0.78..0.84).contains(&secs), "{secs} s");
+    }
+    #[test]
+    fn cutter_turns() {
+        let mut c = vad::Cutter::default();
+        let got = marks(&mut c, &[(1000, 0.002), (800, 0.3), (260, 0.002), (600, 0.3), (2600, 0.002)]);
+        assert_eq!(got.iter().filter(|s| *s == "Start").count(), 1, "{got:?}");
+        assert_eq!(got.iter().filter(|s| *s == "Clause").count(), 2, "{got:?}");
+        assert_eq!((got.last().map(String::as_str), c.in_turn()), (Some("End"), false));
+        let mut c = vad::Cutter::default();
+        let got = marks(&mut c, &[(1000, 0.002), (800, 0.3), (1500, 0.002), (600, 0.3), (1500, 0.002)]);
+        assert!(got.iter().filter(|s| *s != "Clause").map(String::as_str).eq(["Start", "Pause", "Resume", "Pause"]));
+        c.set_end(400);
+        assert_eq!(marks(&mut c, &[(20, 0.002)]), ["End"]);
+        let mut c = vad::Cutter::default();
+        c.set_gate(Some(-30.0));
+        assert!(marks(&mut c, &[(1000, 0.002), (800, 0.022), (600, 0.002)]).is_empty());
+    }
+    #[test]
+    fn finished_fillers_and_language() {
+        let done = ["Is the build done?", "Okay, thanks.", "Да, давай.", "Check the board!"];
+        let open = ["how do you handle stuff like pauses,", "so the build is, um.", "and then...", "ну типа"];
+        assert!(done.iter().all(|w| direct::finished(w)));
+        assert!(open.iter().all(|w| !direct::finished(w)));
+        assert!(direct::fillers_only("Mm. Mm.") && direct::fillers_only("Um, uh.") && direct::fillers_only("Эм."));
+        assert!(!direct::fillers_only("Mm. Mm. Yeah.") && !direct::fillers_only("In the") && !direct::fillers_only(""));
+        let ru = vec!["ru".to_string()];
+        assert_eq!(direct::language_of("Что там с билдом?", &ru), Some("ru"));
+        assert_eq!(direct::language_of("Okay, сделай это.", &ru), Some("ru"));
+        assert_eq!(direct::language_of("Is the yah run done?", &ru), Some("en"));
+        assert_eq!(direct::language_of("Да", &[]), Some("ru"));
+        assert_eq!(direct::language_of("3.5", &ru), None);
     }
 }

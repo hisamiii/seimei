@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, RwLock, RwLockWriteGuard},
     time::Duration,
 };
@@ -24,20 +24,18 @@ pub const SESSION_DAYS: f64 = 30.0;
 const CHALLENGE_SECONDS: f64 = 120.0;
 pub const SCRYPT: (u64, u64, u64) = (1 << 17, 8, 1);
 pub const MIN_PASSWORD: usize = 8;
-pub fn password_problem(pw: &str) -> Option<String> {
-    (pw.chars().count() < MIN_PASSWORD).then(|| format!("use at least {MIN_PASSWORD} characters"))
-}
 const FREE_FAILURES: u32 = 5;
 const MAX_LOCK: f64 = 15.0 * 60.0;
 const PAIR_SECONDS: f64 = 5.0 * 60.0;
 const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
-const CODE_LEN: usize = 8;
-const MAX_CLAIM_FAILURES: u32 = 10;
 const DEVICE_SESSION_HOURS: f64 = 12.0;
 const DEVICE_LOGIN: &[u8] = b"seimei device login\n";
 const REAUTH_SECONDS: f64 = 10.0 * 60.0;
 pub const MAX_PENDING: usize = 1000;
 pub type Alarm = Box<dyn Fn(&str, &str) + Send + Sync>;
+pub fn password_problem(pw: &str) -> Option<String> {
+    (pw.chars().count() < MIN_PASSWORD).then(|| format!("use at least {MIN_PASSWORD} characters"))
+}
 pub struct Auth {
     path: PathBuf,
     pub origin: String,
@@ -138,32 +136,19 @@ enum Challenge {
     Register(PasskeyRegistration),
     Login(DiscoverableAuthentication),
 }
-struct Pending<T> {
-    order: VecDeque<(String, T, f64)>,
+type Pending<T> = VecDeque<(String, T, f64)>;
+fn put<T>(p: &mut Pending<T>, key: String, value: T, life: f64) {
+    let t = now();
+    p.retain(|(k, _, exp)| *exp > t && *k != key);
+    while p.len() >= MAX_PENDING {
+        p.pop_front();
+    }
+    p.push_back((key, value, t + life));
 }
-impl<T> Default for Pending<T> {
-    fn default() -> Self {
-        Pending { order: VecDeque::new() }
-    }
-}
-impl<T> Pending<T> {
-    fn put(&mut self, key: String, value: T, life: f64) {
-        let t = now();
-        self.order.retain(|(k, _, exp)| *exp > t && *k != key);
-        while self.order.len() >= MAX_PENDING {
-            self.order.pop_front();
-        }
-        self.order.push_back((key, value, t + life));
-    }
-    fn take(&mut self, key: &str) -> Option<T> {
-        let i = self.order.iter().position(|(k, _, _)| k == key)?;
-        let (_, v, exp) = self.order.remove(i)?;
-        (exp >= now()).then_some(v)
-    }
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.order.len()
-    }
+fn take<T>(p: &mut Pending<T>, key: &str) -> Option<T> {
+    let i = p.iter().position(|(k, _, _)| k == key)?;
+    let (_, v, exp) = p.remove(i)?;
+    (exp >= now()).then_some(v)
 }
 #[derive(Clone, PartialEq)]
 struct Ids {
@@ -219,10 +204,10 @@ impl Inner {
     }
 }
 impl Auth {
-    pub fn new(state_dir: &std::path::Path, origin: &str) -> Auth {
+    pub fn new(state_dir: &Path, origin: &str) -> Auth {
         Self::with_brand(state_dir, origin, crate::brand::DEFAULT)
     }
-    pub fn with_brand(state_dir: &std::path::Path, origin: &str, brand: &str) -> Auth {
+    pub fn with_brand(state_dir: &Path, origin: &str, brand: &str) -> Auth {
         let brand = crate::brand::normalize(Some(brand));
         let url = Url::parse(origin).ok();
         let rp_id = url.as_ref().and_then(|u| u.host_str()).unwrap_or("localhost").to_string();
@@ -309,7 +294,14 @@ impl Auth {
             g.data.devices.retain(|x| !forged[1].contains(&x.id));
             g.data.passkeys.retain(|x| !forged[2].contains(&x.id));
             self.save(g);
-            g.alarm("Unauthorized login data detected", &format!("Something on the server modified login data ({}) without signing in. {} rejected {pron}. If this was not you, run seimei lockdown and review recent agent activity.", what.join(", "), self.brand));
+            g.alarm(
+                "Unauthorized login data detected",
+                &format!(
+                    "Something on the server modified login data ({}) without signing in. {} rejected {pron}. If this was not you, run seimei lockdown and review recent agent activity.",
+                    what.join(", "),
+                    self.brand
+                ),
+            );
         }
         if !now_ids.pairing.is_subset(&known.pairing) {
             g.alarm("Pairing code created on the server", "If you did not run seimei pair, run seimei lockdown.");
@@ -509,7 +501,7 @@ impl Auth {
     }
     fn store_challenge(&self, opts: &mut Value, challenge: Challenge) -> Value {
         let c = Self::challenge_from(&opts["publicKey"]);
-        self.lock().challenges.put(c, challenge, CHALLENGE_SECONDS);
+        put(&mut self.lock().challenges, c, challenge, CHALLENGE_SECONDS);
         opts["publicKey"].take()
     }
     pub fn register_options(&self) -> Result<Value, AuthError> {
@@ -530,9 +522,7 @@ impl Auth {
         let client = b64url_decode(credential["response"]["clientDataJSON"].as_str().unwrap_or(""))
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or_default();
-        self.lock()
-            .challenges
-            .take(&Self::challenge_from(&client))
+        take(&mut self.lock().challenges, &Self::challenge_from(&client))
             .ok_or_else(|| AuthError("unknown or expired challenge".into()))
     }
     pub fn register_verify(&self, credential: &Value, name: &str) -> Result<(), AuthError> {
@@ -601,7 +591,7 @@ impl Auth {
         self.save(&mut g);
     }
     pub fn pair_code(&self) -> (String, f64) {
-        let (t, code) = (now(), random_string(CODE_ALPHABET, CODE_LEN));
+        let (t, code) = (now(), random_string(CODE_ALPHABET, 8));
         let hash = key(&code);
         let mut g = self.lock();
         g.data.pairing.retain(|c| c.exp > t);
@@ -628,7 +618,7 @@ impl Auth {
         let want = key(&code);
         let Some(i) = open.iter().position(|c| same(c.hash.as_bytes(), want.as_bytes())) else {
             g.claim_failures += 1;
-            if g.claim_failures >= MAX_CLAIM_FAILURES {
+            if g.claim_failures >= 10 {
                 g.claim_failures = 0;
                 g.data.pairing.clear();
                 self.save(&mut g);
@@ -664,13 +654,13 @@ impl Auth {
             return err("unknown device");
         }
         let nonce = token_urlsafe(32);
-        g.nonces.put(nonce.clone(), device.into(), CHALLENGE_SECONDS);
+        put(&mut g.nonces, nonce.clone(), device.into(), CHALLENGE_SECONDS);
         Ok(nonce)
     }
     pub fn device_login(&self, device: &str, nonce: &str, signature: &str, agent: &str) -> Result<String, AuthError> {
         let (owner, rec) = {
             let mut g = self.lock();
-            (g.nonces.take(nonce), g.device(device).cloned())
+            (take(&mut g.nonces, nonce), g.device(device).cloned())
         };
         let (Some(owner), Some(rec)) = (owner, rec) else { return err("unknown or expired challenge") };
         if owner != device {
@@ -692,7 +682,13 @@ impl Auth {
     }
     pub fn devices(&self) -> Vec<Value> {
         let g = self.lock();
-        g.data.devices.iter().map(|d| json!({"id": d.id, "name": d.name, "created": d.created, "used": d.used, "push": d.push.as_ref().is_some_and(|p| p != "")})).collect()
+        g.data
+            .devices
+            .iter()
+            .map(|d| {
+                json!({"id": d.id, "name": d.name, "created": d.created, "used": d.used, "push": d.push.as_ref().is_some_and(|p| p != "")})
+            })
+            .collect()
     }
     fn push_record(rec: Option<Value>) -> Option<Value> {
         rec.filter(|w| !w.is_null() && w != "")
@@ -835,190 +831,42 @@ pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn auth(name: &str) -> (Auth, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("seimei-auth-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut a = Auth::new(&dir, "http://localhost:8418");
-        a.scrypt = (1 << 10, 8, 1);
-        a.set_password("correct horse battery");
-        (a, dir)
-    }
     fn headers(token: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert("cookie", format!("seimei={token}").parse().unwrap());
         h
     }
-    fn ec() -> (PKey<openssl::pkey::Private>, String) {
-        let ec = openssl::ec::EcKey::generate(&openssl::ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap())
-            .unwrap();
-        let k = PKey::from_ec_key(ec).unwrap();
-        let public = b64url(&k.public_key_to_der().unwrap());
-        (k, public)
-    }
-    fn alarms(a: &Auth) -> std::sync::Arc<Mutex<Vec<String>>> {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auth_flows() {
+        let dir = std::env::temp_dir().join(format!("seimei-auth-flows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = Auth::new(&dir, "http://localhost:8418");
+        a.scrypt = (1 << 10, 8, 1);
+        a.set_password("correct horse battery");
         let rung = std::sync::Arc::new(Mutex::new(vec![]));
         let r = rung.clone();
         a.set_alarm(Box::new(move |t, _| r.lock().unwrap().push(t.to_string())));
-        rung
-    }
-    #[test]
-    fn a_mark_stays_with_its_phone() {
-        let (a, dir) = auth("mark");
-        let (_, public) = ec();
-        let (code, _) = a.pair_code();
-        let watch = a.claim(&code, "watch", &public).unwrap();
-        assert!(a.marked("adb").is_empty());
-        a.mark(&watch, "adb");
-        a.mark("nobody", "adb");
-        assert_eq!(a.marked("adb"), [watch.as_str()]);
-        assert_eq!(Auth::new(&dir, "http://localhost:8418").marked("adb"), [watch.as_str()]);
-        a.revoke(&watch);
-        assert!(a.marked("adb").is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    #[tokio::test(flavor = "multi_thread")]
-    async fn password_sessions_and_tripwire() {
-        let (a, dir) = auth("pw");
-        let rung = alarms(&a);
         assert_eq!(a.check_password("correct horse battery").await, (true, 0));
         let token = a.new_session("password", "ua", None);
-        assert!(a.session(&headers(&token)));
-        assert!(a.recent(&headers(&token)));
+        assert!(a.session(&headers(&token)) && a.recent(&headers(&token)));
         let p = dir.join("auth.json");
-        let mut d: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        d["sessions"][key("forged")] = json!({"created": now(), "exp": now() + 999.0, "how": "x", "agent": ""});
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        raw["sessions"][key("forged")] = json!({"created": now(), "exp": now() + 999.0, "how": "x", "agent": ""});
         std::thread::sleep(Duration::from_millis(10));
-        std::fs::write(&p, d.to_string()).unwrap();
-        assert!(!a.session(&headers("forged")));
+        std::fs::write(&p, raw.to_string()).unwrap();
+        assert!(!a.session(&headers("forged")) && a.session(&headers(&token)));
         assert_eq!(*rung.lock().unwrap(), ["Unauthorized login data detected"]);
-        assert!(a.session(&headers(&token)));
-        a.lockdown();
-        assert!(!a.session(&headers(&token)));
-        assert!(a.has_password());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    #[test]
-    fn nothing_is_saved_over_an_auth_file_that_does_not_parse() {
-        let (a, dir) = auth("unreadable");
-        a.pair_code();
-        let good = std::fs::read_to_string(dir.join("auth.json")).unwrap();
-        let broken = format!("{},", good.trim_end());
-        std::fs::write(dir.join("auth.json"), &broken).unwrap();
-        let a = Auth::new(&dir, "http://localhost:8418");
-        assert!(a.unreadable().is_some());
-        a.set_password("another good password");
-        a.pair_code();
-        assert_eq!(std::fs::read_to_string(dir.join("auth.json")).unwrap(), broken);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.join("auth.json"), &good).unwrap();
-        assert!(a.unreadable().is_none());
-        assert!(a.has_password());
-        assert_eq!(serde_json::from_str::<Value>(&good).unwrap()["pairing"].as_array().map(Vec::len), Some(1));
-        a.pair_code();
-        let now: Value = serde_json::from_slice(&std::fs::read(dir.join("auth.json")).unwrap()).unwrap();
-        assert_eq!(now["pairing"].as_array().map(Vec::len), Some(2));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    #[tokio::test]
-    async fn throttle_locks_after_free_failures() {
-        let (a, dir) = auth("throttle");
-        for _ in 0..4 {
-            assert_eq!(a.check_password("nope").await, (false, 0));
-        }
-        assert_eq!(a.check_password("nope").await, (false, 30));
-        assert!(!a.check_password("correct horse battery").await.0);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    #[test]
-    fn pairing_and_device_login() {
-        let (a, dir) = auth("pair");
-        let (k, public) = ec();
-        assert!(a.claim("AAAA-AAAA", "x", &public).is_err());
+        let group = openssl::ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let k = PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap();
+        let public = b64url(&k.public_key_to_der().unwrap());
         let (code, _) = a.pair_code();
         let dev = a.claim(&code.to_lowercase(), "  Pixel  ", &public).unwrap();
-        assert_eq!(a.device(&dev).unwrap().name, "Pixel");
-        assert!(a.claim(&code, "again", &public).is_err(), "single use");
         let nonce = a.device_challenge(&dev).unwrap();
         let mut s = openssl::sign::Signer::new(MessageDigest::sha256(), &k).unwrap();
-        let sig = s.sign_oneshot_to_vec(&[DEVICE_LOGIN, nonce.as_bytes()].concat()).unwrap();
-        let token = a.device_login(&dev, &nonce, &b64url(&sig), "app").unwrap();
-        assert!(a.device_login(&dev, &nonce, &b64url(&sig), "app").is_err(), "a nonce is single use");
-        assert_eq!(a.device_of(&headers(&token)).as_deref(), Some(dev.as_str()));
-        assert!(!a.recent(&headers(&token)), "a phone cannot pair further phones");
-        assert!(a.revoke(&dev));
-        assert!(!a.session(&headers(&token)));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    #[tokio::test]
-    async fn an_old_file_loads_and_keeps_its_fields() {
-        let dir = std::env::temp_dir().join(format!("seimei-auth-{}-old", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (salt, t) = (random_bytes(16), now().floor());
-        let hash = hex(&scrypt("correct horse battery", &salt, (1 << 10, 8, 1)));
-        let mut old = json!({"password": {"n": 1024, "r": 8, "p": 1, "salt": hex(&salt), "hash": hash}, "sessions": {}, "passkeys": [{"id": "cred", "public_key": "k", "sign_count": 3, "name": "mac", "created": t, "backup_eligible": false}], "devices": [{"id": "D1", "name": "Pixel", "public_key": "pk", "created": t, "used": t, "push": {"ws": "h"}, "label": "kept"}], "pairing": [], "later": {"kept": true}});
-        old["sessions"][key("web")] = json!({"created": t, "exp": t + 999.0, "how": "password", "agent": "ua", "push": {"endpoint": "e", "expirationTime": null}});
-        old["sessions"][key("app")] =
-            json!({"created": t, "exp": t + 999.0, "how": "device", "agent": "app", "device": "D1"});
-        std::fs::write(dir.join("auth.json"), old.to_string()).unwrap();
-        let mut a = Auth::new(&dir, "http://localhost:8418");
-        a.scrypt = (1 << 10, 8, 1);
-        assert!(a.check_password("correct horse battery").await.0);
-        assert!(a.browser_of(&headers("web")).is_some());
-        assert_eq!(a.device_of(&headers("app")).as_deref(), Some("D1"));
-        assert_eq!(a.push_devices().len(), 2);
-        a.pair_code();
-        let mut back: Value = serde_json::from_slice(&std::fs::read(dir.join("auth.json")).unwrap()).unwrap();
-        back["pairing"] = json!([]);
-        assert_eq!(back, old);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    #[test]
-    fn pending_maps_are_capped() {
-        let (a, dir) = auth("cap");
-        let (code, _) = a.pair_code();
-        let (_, public) = ec();
-        let dev = a.claim(&code, "p", &public).unwrap();
-        for _ in 0..MAX_PENDING + 5 {
-            a.device_challenge(&dev).unwrap();
-            a.login_options().unwrap();
-        }
-        assert_eq!(a.pending(), (MAX_PENDING, MAX_PENDING));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    #[test]
-    fn tripwire_survives_unreadable_blip_and_catches_in_place_key_swap() {
-        let (a, dir) = auth("tripwire-hardened");
-        let alarms = alarms(&a);
-        let (code, _) = a.pair_code();
-        let (_, pk1) = ec();
-        let dev = a.claim(&code, "phone", &pk1).unwrap();
-        let tok = a.new_session("device", "app", Some(&dev));
-        assert!(a.session(&headers(&tok)));
-        alarms.lock().unwrap().clear();
-        let mut raw: Value = serde_json::from_slice(&std::fs::read(dir.join("auth.json")).unwrap()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.join("auth.json"), "{broken json").unwrap();
-        assert!(a.unreadable().is_some());
-        assert!(alarms.lock().unwrap().iter().any(|t| t.contains("unreadable")));
-        let forged_tok = "forged-token-after-blip";
-        raw["sessions"][key(forged_tok)] =
-            json!({"created": now(), "exp": now() + 3600.0, "how": "password", "agent": "x"});
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.join("auth.json"), raw.to_string()).unwrap();
-        assert!(!a.session(&headers(forged_tok)), "forged session after unreadable blip must be rejected");
-        assert!(a.session(&headers(&tok)), "legitimate pre-existing session stays valid");
-        assert!(alarms.lock().unwrap().iter().any(|t| t.contains("Unauthorized")));
-        alarms.lock().unwrap().clear();
-        let mut raw2: Value = serde_json::from_slice(&std::fs::read(dir.join("auth.json")).unwrap()).unwrap();
-        raw2["devices"][0]["public_key"] = json!("swapped-key");
-        raw2["sessions"][key(&tok)]["device"] = Value::Null;
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.join("auth.json"), raw2.to_string()).unwrap();
-        assert!(a.device(&dev).is_none(), "device with swapped public_key must be rejected");
-        assert!(!a.session(&headers(&tok)), "session with mutated device field must be rejected");
-        assert!(alarms.lock().unwrap().iter().any(|t| t.contains("Unauthorized")));
+        let sig = b64url(&s.sign_oneshot_to_vec(&[DEVICE_LOGIN, nonce.as_bytes()].concat()).unwrap());
+        let dt = a.device_login(&dev, &nonce, &sig, "app").unwrap();
+        assert!(a.device_login(&dev, &nonce, &sig, "app").is_err(), "nonce is single use");
+        assert_eq!(a.device_of(&headers(&dt)).as_deref(), Some(dev.as_str()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

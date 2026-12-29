@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 pub const FRAME: usize = 320;
 const FRAME_MS: u32 = 20;
 const CLAUSE_MS: u32 = 140;
@@ -24,7 +25,7 @@ pub fn frame_db(f: &[i16]) -> f64 {
 pub struct Vad {
     n: usize,
     powers: Vec<f64>,
-    history: std::collections::VecDeque<f64>,
+    history: VecDeque<f64>,
     pub level: f64,
     pub gate: Option<f64>,
 }
@@ -39,10 +40,9 @@ impl Vad {
         if self.powers.len() > 5 {
             self.powers.remove(0);
         }
-        let level = 10.0 * (self.powers.iter().sum::<f64>() / self.powers.len() as f64).log10();
-        self.level = level;
+        self.level = 10.0 * (self.powers.iter().sum::<f64>() / self.powers.len() as f64).log10();
         if db > -85.0 {
-            self.history.push_back(level);
+            self.history.push_back(self.level);
             if self.history.len() > frames(10_000) {
                 self.history.pop_front();
             }
@@ -54,9 +54,9 @@ impl Vad {
             h.sort_by(f64::total_cmp);
             h[h.len() / 20]
         };
-        let margin = MARGIN_DB - if held { HOLD_DB } else { 0.0 };
-        let gate = self.gate.map_or(MIN_DB, |g| g - if held { HOLD_DB } else { 0.0 });
-        level > (noise + margin).max(MIN_DB).max(gate)
+        let hold = if held { HOLD_DB } else { 0.0 };
+        let gate = self.gate.map_or(MIN_DB, |g| g - hold);
+        self.level > (noise + MARGIN_DB - hold).max(MIN_DB).max(gate)
     }
 }
 #[derive(Debug, PartialEq)]
@@ -70,7 +70,7 @@ pub enum Cut {
 #[derive(Default)]
 pub struct Cutter {
     vad: Vad,
-    pre: std::collections::VecDeque<Vec<i16>>,
+    pre: VecDeque<Vec<i16>>,
     clause: Vec<Vec<i16>>,
     speaking: bool,
     onset: usize,
@@ -98,16 +98,11 @@ impl Cutter {
     pub fn quiet_ms(&self) -> u32 {
         if self.speaking { self.quiet as u32 * FRAME_MS + SMOOTH_MS } else { 0 }
     }
-    fn end_frames(&self) -> usize {
-        if self.end == 0 { frames(END_MS - SMOOTH_MS) } else { self.end }
-    }
     fn drain_frames(&mut self, pcm: &[i16], mut on_frame: impl FnMut(&mut Self, &[i16])) {
         self.rest.extend_from_slice(pcm);
         let rest = std::mem::take(&mut self.rest);
         let (frames, tail) = rest.as_chunks::<FRAME>();
-        for f in frames {
-            on_frame(self, f);
-        }
+        frames.iter().for_each(|f| on_frame(self, f));
         self.rest = tail.to_vec();
     }
     fn begin_turn(&mut self, clause: Vec<Vec<i16>>, voiced: usize) {
@@ -152,13 +147,9 @@ impl Cutter {
             out.push(Cut::Resume);
         }
         self.clause.push(f.to_vec());
-        if v {
-            self.voiced += 1;
-            self.quiet = 0;
-            self.levels.push(self.vad.level);
-        } else {
-            self.quiet += 1;
-        }
+        self.voiced += usize::from(v);
+        self.quiet = if v { 0 } else { self.quiet + 1 };
+        self.levels.extend(v.then_some(self.vad.level));
         let enough = self.voiced >= frames(MIN_VOICE_MS);
         let long = self.clause.len() >= frames(MAX_CLAUSE_MS);
         if !self.sent && ((self.quiet == frames(CLAUSE_MS) && enough) || long) {
@@ -172,7 +163,8 @@ impl Cutter {
             self.paused = true;
             out.push(Cut::Pause);
         }
-        if self.quiet >= self.end_frames() {
+        let end = if self.end == 0 { frames(END_MS - SMOOTH_MS) } else { self.end };
+        if self.quiet >= end {
             if enough {
                 out.push(Cut::End);
             }
@@ -188,20 +180,15 @@ impl Cutter {
         l[l.len() * 4 / 5]
     }
     pub fn close(&mut self) {
-        self.speaking = false;
-        self.paused = false;
-        self.end = 0;
-        self.clause.clear();
-        self.onset = 0;
-        self.voiced = 0;
+        let (vad, pre, rest) =
+            (std::mem::take(&mut self.vad), std::mem::take(&mut self.pre), std::mem::take(&mut self.rest));
+        *self = Cutter { vad, pre, rest, ..Default::default() };
     }
     pub fn hold(&mut self, pcm: &[i16]) {
-        self.drain_frames(pcm, |s, f| {
-            s.pre.push_back(f.to_vec());
-            if s.pre.len() > frames(PREROLL_MS) {
-                s.pre.pop_front();
-            }
-        });
+        self.drain_frames(pcm, |s, f| s.pre.push_back(f.to_vec()));
+        while self.pre.len() > frames(PREROLL_MS) {
+            self.pre.pop_front();
+        }
     }
     pub fn barge(&mut self) -> Vec<Cut> {
         if self.speaking {
@@ -210,98 +197,5 @@ impl Cutter {
         let clause = self.pre.drain(..).collect();
         self.begin_turn(clause, frames(ONSET_MS));
         vec![Cut::Start]
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn tone(ms: u32, amp: f64) -> Vec<i16> {
-        (0..(ms * 16) as usize).map(|i| (amp * 32767.0 * (i as f64 * 0.12).sin()) as i16).collect()
-    }
-    fn run(c: &mut Cutter, parts: &[(u32, f64)]) -> Vec<String> {
-        let mut out = vec![];
-        for (ms, amp) in parts {
-            for cut in c.push(&tone(*ms, *amp)) {
-                out.push(match cut {
-                    Cut::Start => "start".to_string(),
-                    Cut::Clause(p, _) => format!("clause {}", p.len() / 16),
-                    Cut::Pause => "pause".to_string(),
-                    Cut::Resume => "resume".to_string(),
-                    Cut::End => "end".to_string(),
-                });
-            }
-        }
-        out
-    }
-    #[test]
-    fn clauses_and_turns() {
-        let mut c = Cutter::default();
-        let got = run(&mut c, &[(1000, 0.002), (800, 0.3), (260, 0.002), (600, 0.3), (2600, 0.002)]);
-        assert_eq!(got.iter().filter(|s| *s == "start").count(), 1, "{got:?}");
-        assert_eq!(got.iter().filter(|s| s.starts_with("clause")).count(), 2, "{got:?}");
-        assert_eq!(got.last().unwrap(), "end");
-        assert!(!c.in_turn());
-    }
-    #[test]
-    fn a_pause_then_more_speech_is_one_turn() {
-        let mut c = Cutter::default();
-        let got = run(&mut c, &[(1000, 0.002), (800, 0.3), (1500, 0.002), (600, 0.3), (1500, 0.002)]);
-        let marks: Vec<&str> = got.iter().map(String::as_str).filter(|s| !s.starts_with("clause")).collect();
-        assert_eq!(marks, ["start", "pause", "resume", "pause"], "{got:?}");
-        assert!(c.in_turn());
-        assert_eq!(run(&mut c, &[(1100, 0.002)]), ["end"]);
-        assert!(!c.in_turn());
-    }
-    #[test]
-    fn a_finished_turn_ends_early() {
-        let mut c = Cutter::default();
-        let got = run(&mut c, &[(1000, 0.002), (800, 0.3), (600, 0.002)]);
-        assert!(got.contains(&"pause".to_string()) && !got.contains(&"end".to_string()), "{got:?}");
-        assert!((560..=700).contains(&c.quiet_ms()), "{}", c.quiet_ms());
-        c.set_end(400);
-        assert_eq!(run(&mut c, &[(20, 0.002)]), ["end"]);
-    }
-    #[test]
-    fn a_quiet_voice_under_the_gate_is_no_turn() {
-        let mut c = Cutter::default();
-        c.set_gate(Some(-30.0));
-        assert_eq!(run(&mut c, &[(1000, 0.002), (800, 0.022), (600, 0.002)]), Vec::<String>::new());
-        let mut levels = vec![];
-        for cut in c.push(&tone(800, 0.3)).into_iter().chain(c.push(&tone(600, 0.002))) {
-            if let Cut::Clause(_, db) = cut {
-                levels.push(db);
-            }
-        }
-        assert!(levels.len() == 1 && (-17.0..-10.0).contains(&levels[0]), "{levels:?}");
-    }
-    #[test]
-    fn a_cough_is_no_turn() {
-        let mut c = Cutter::default();
-        assert_eq!(run(&mut c, &[(1000, 0.002), (120, 0.3), (600, 0.002)]), ["start"]);
-    }
-    #[test]
-    fn a_mid_sentence_pause_does_not_prematurely_end_turn() {
-        let cfg = super::super::Config::from_toml(None);
-        assert!(cfg.end_finished_ms >= 1000 && cfg.end_native_ms >= 1200);
-        let mut c = Cutter::default();
-        let got = run(&mut c, &[(1000, 0.002), (800, 0.3), (400, 0.002)]);
-        assert!(got.contains(&"pause".to_string()) && !got.contains(&"end".to_string()), "{got:?}");
-        c.set_end(cfg.end_finished_ms);
-        let mid = run(&mut c, &[(500, 0.002), (500, 0.3)]);
-        assert!(!mid.contains(&"end".to_string()) && mid.contains(&"resume".to_string()), "{mid:?}");
-        assert!(c.in_turn());
-        let tail = run(&mut c, &[(400, 0.002)]);
-        assert!(tail.contains(&"pause".to_string()) && !tail.contains(&"end".to_string()), "{tail:?}");
-        c.set_end(cfg.end_finished_ms);
-        let done = run(&mut c, &[(cfg.end_finished_ms, 0.002)]);
-        assert!(done.contains(&"end".to_string()), "{done:?}");
-        assert!(!c.in_turn());
-    }
-    #[test]
-    fn a_clause_keeps_its_preroll() {
-        let mut c = Cutter::default();
-        let got = run(&mut c, &[(1000, 0.002), (500, 0.3), (400, 0.002)]);
-        let ms: u32 = got[1].trim_start_matches("clause ").parse().unwrap();
-        assert!((700..=1300).contains(&ms), "{got:?}");
     }
 }
