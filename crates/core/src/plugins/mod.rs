@@ -1000,6 +1000,7 @@ where
     Fut: Future<Output = Option<Value>> + Send + 'static,
 {
     let running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
+    let mut seq: u64 = 0;
     let mut lines = tokio::io::BufReader::new(rd).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -1009,21 +1010,22 @@ where
             }
             continue;
         }
-        let id = msg.get("id").cloned();
-        let key = id.as_ref().map(|i| i.to_string());
-        let (wr2, running2, handle2) = (wr.clone(), running.clone(), handle.clone());
+        // Track every in-flight task (including socket calls with no JSON-RPC id) so EOF aborts pending cards.
+        let key = msg.get("id").map(|i| i.to_string()).unwrap_or_else(|| {
+            seq += 1;
+            format!("anon:{seq}")
+        });
+        let (wr2, running2, handle2, key2) = (wr.clone(), running.clone(), handle.clone(), key.clone());
         let task = tokio::spawn(async move {
             if let Some(r) = handle2(msg).await {
                 let mut out = wr2.lock().await;
                 let _ = out.write_all(ipc::line(&r).as_bytes()).await;
                 let _ = out.flush().await;
             }
-            if let Some(k) = key {
-                running2.lock().unwrap().remove(&k);
-            }
+            running2.lock().unwrap().remove(&key2);
         });
-        if let Some(k) = id.map(|i| i.to_string()) {
-            running.lock().unwrap().insert(k, task.abort_handle());
+        if !task.is_finished() {
+            running.lock().unwrap().insert(key, task.abort_handle());
         }
     }
     for (_, h) in running.lock().unwrap().drain() {
