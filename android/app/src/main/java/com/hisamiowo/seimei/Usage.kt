@@ -76,12 +76,12 @@ E=if(V)F else if(F=="day")"week" else "day"
 H=true
 G=g}}}
 data class QR(val bg:Color,val content: Kf)
-@Cp fun e5(q:J?,x:B,z:B,A:Int,C:(Int)->Unit,D:Fn){ val E=remember(q){q.oa("pools")}
-val F=remember(q){q.oa("accounts")}
+@Cp fun e5(q:J?,x:B,z:B,A:Int,C:(Int)->Unit,D:Fn){ val E=remember(q){q.oaL("pools")}
+val F=remember(q){q.oaL("accounts")}
 val G=q.s("error")
 val H=E.dI{it.b("primary")}?:E.dI()
 val I=H.s("name")
-val N=H.oa("windows")
+val N=H.oaL("windows")
 val O=E.bI{it!==H}.map{it to ""}+F.map{it to it.s("detail")}
 val P=if(G.nn())1 else 0
 val Q=if(A>=0)P+N.size+A else -1
@@ -89,7 +89,7 @@ val R=iJ{ if(G.nn())add(QR(KEC){ j(M){ Tx("Couldn't refresh usage")
 Tx(G)}})
 N.forEachIndexed{i,w->add(QR(tb(K,w.s("tone"))){e7(w)})}
 O.forEachIndexed{R,(T,U)->
-add(QR(SC){e6(T.s("name").oe("Account"),U,T.oa("windows"),A==R){C(R)}})}}
+add(QR(SC){e6(T.s("name").oe("Account"),U,T.oaL("windows"),A==R){C(R)}})}}
 j(M,S8){ if(I.nn())Tx(I,M)
 j(M,S2){ if(R.bB())ES(if(x)"No quota readings for this harness yet" else "Loading quota…")
 else R.forEach{r->e3(r.bg){r.content()}}}
@@ -188,9 +188,9 @@ if(x==null||(x.o("all")?.l("messages")?:0L)==0L)return
 val D=x.o("week")?:J()
 val E=x.o("day")?:J()
 val F=x.o("all")?:J()
-val G=remember(D){D.oa("model_list")}
-val H=remember(E){E.oa("model_list")}
-val I=remember(F){F.oa("model_list")}
+val G=remember(D){D.oaL("model_list")}
+val H=remember(E){E.oaL("model_list")}
+val I=remember(F){F.oaL("model_list")}
 val N=x.d("week_start")
 val O=when(A){ "week"->if(G.size>1)0 else -1
 "day"->if(H.size>1)1 else -1
@@ -246,8 +246,8 @@ Tx("Unpriced models counted as \$0: $z")}}}
 @Cp fun ej(q:J?,x:S,z:S,A:Int,C:Sf,D:(Int)->Unit, E:Sf){ val c=q.o("cache")?.o(x)?:return
 val F=c.s("invalidation_tone").oe("ok")
 val G=c.o("invalidation_summary")
-val H=c.oa("cause_list")
-val I=c.oa("flagged_sessions")
+val H=c.oaL("cause_list")
+val I=c.oaL("flagged_sessions")
 val N=if(I.nn())3 else 2
 val O=if(A in 1 until N)A else -1
 j(M,S8){ SH("Cache"){e4(x,z,C)}
@@ -280,7 +280,7 @@ val D=listOfNotNull("${fmtTok(t.l("input"))} in","${fmtTok(t.l("cache_read"))} c
 t.l("cache_write").hA{it>0L}?.fB{"${fmtTok(it)} cache write"}, "${fmtTok(t.l("output"))} out").hT(", ")
 return fM("Cost" to "${usd(m.d("usd"))}"+(if(m.b("adopted"))", with its time as your session" else ""),
 "Tokens" to D,"Time" to "${fmtDur(m.d("wall"))}, busy ${fmtDur(m.d("busy"))}",
-"Reopened" to C)+m.oa("tunes").fB{e->if(e.bB())hU()
+"Reopened" to C)+m.oaL("tunes").fB{e->if(e.bB())hU()
 else fM("Changes" to e.hT(", "){"${it.s("what")} at ${clock(it.d("t"))}"})}}
 @Cp fun UsageRing(iK:iO,on:B=false){ val w=primaryUsageWindow(iK.usage)
 val q=w?.d("utilization")?:0.0

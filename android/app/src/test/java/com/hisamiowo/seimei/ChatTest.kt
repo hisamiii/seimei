@@ -138,7 +138,7 @@ class ChatTest{
  Color(0xFFF9E2AF))
  fun L(vararg evs:JO):Pair<C,C>{
   val k=Asks()
-  val a=C(z,asks=k)
+  val a=C(z,"c",k)
   val b=C(z,"t",k)
   for(x in evs)if(x.inTraj()){
    b.add(x)
@@ -174,7 +174,7 @@ class ChatTest{
  "Report: pp2048 1612 ms at matched clock, GPU"))
   val (line,b)=searchLine(a,"g")
   Q(a.archived,line.startsWith("…")&&!line.startsWith("…12"))
-  E("g",line.substring(b,b+1).lowercase(),"Sweep the q",10,searchLine(a,"q"),a.line,-1,searchLine(a,""))}
+  E("g",line.substring(b,b+1).lowercase(),"Sweep the q" to 10,searchLine(a,"q"),a.line to -1,searchLine(a,""))}
  @Test fun t26(){
   val c=H(u("g"),a("o"),w("asking","a","n","\nw\n"),w("summoned","c","x","t"),K("a1","command","d",d="x",x=0.0))
   val b=c.items.mapNotNull{it.quote("c")}
@@ -451,7 +451,7 @@ class StoreTest{
   Y(ch === a.chat)
   X(4,a.items.size)}
  @Test fun t4()=t{s,_ ->
- val a=l("a".repeat(2e5),"b".repeat(1e5))
+ val a=l("a".repeat(200_000),"b".repeat(100_000))
   val b=a.map{x->Thread{repeat(50){s.write(K.CHAT,O("t",x).toString())}}}
   b.forEach{it.start()}
   b.forEach{it.join()}

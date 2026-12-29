@@ -4,11 +4,11 @@ import android.app.RemoteInput as RI
 import com.hisamiowo.seimei.shared.R
 import java.util.UUID
 import kotlinx.coroutines.*private val gV=R.drawable.ic_notify
-val hI=PI.FLAG_IMMUTABLE
+private const val hI=PI.FLAG_IMMUTABLE
 val hH=PI.FLAG_UPDATE_CURRENT
 val hX=PI.FLAG_MUTABLE
 val gU=Notification.VISIBILITY_PRIVATE
-val HI=NM.IMPORTANCE_HIGH
+const val HI=NM.IMPORTANCE_HIGH
 val LOW=NM.IMPORTANCE_LOW
 val iG=NM.IMPORTANCE_MIN
 val iH=NM.IMPORTANCE_DEFAULT

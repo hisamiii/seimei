@@ -136,7 +136,7 @@ if(c4.caption.nn())Tx(c4.caption)}}}
 @Cp fun cX(c6:S,c7:S){ val I=when(c7){ "error"->ERR
 "warn"->P2 else ->P3}
 Box(Fw,AC){Tx(c6)}}
-@Cp fun a8(m:y.Msg,ce:iO){ val I=m.fromName.ifEmpty{m.fromWorker}
+@Cp fun a8(m:y.Msg,ce:iO){ val I=m.a6.ifEmpty{m.fromWorker}
 x(M.fw(.92f),S6){ Rw(M.clickable{ce.aD(m.fromWorker)},S6,v=CV){ Tx(I)
 if(m.peerCap>0&&m.peerHop>0)Tx("Hop ${m.peerHop}/${m.peerCap}")}
 if(m.text.nn())Md(m.text,15,OS)}}
@@ -328,7 +328,7 @@ val I=a.secret
 if(I!=null)return when(o){ "approved"->"Saved as ${I.name}"
 "denied"->"Refused"
 "expired"->"Timed out" else ->b7[o]?:o}
-if(a.action=="question")return when(o){ "approved"->"Answered: "+(d?.chosen?.ifEmpty{null}?:"\"${d?.note.orEmpty()}\"")
+if(a.action=="question")return when(o){ "approved"->"Answered: "+(d?.chosen?.ifEmpty{null}?:"\"${d?.b2.orEmpty()}\"")
 "expired"->"Timed out"
 "denied"->if(d?.by =="chat")"Answered in chat" else "Skipped" else ->b7[o]?:o}
 return when{ o=="expired"&&a.expires==0.0->"Timed out (denied)"
@@ -338,7 +338,7 @@ d.chosen.hQ("Always allow")->"Always allowed"+d.chosen.rp("Always allow")
 d.chosen.hQ("Allow ")->"Allowed "+d.chosen.rp("Allow ") else ->d.chosen}
 o=="approved"&&a.action=="plan"->"Approved"
 o=="denied"&&d?.by =="chat"->"Denied (replied in chat)"
-o=="denied"&&!d?.note.isNullOrEmpty()->"Denied: \"${d.note}\"" else ->b7[o]?:o}}
+o=="denied"&&!d?.b2.isNullOrEmpty()->"Denied: \"${d.b2}\"" else ->b7[o]?:o}}
 @Cp fun b9(o:Opt):AnnotatedString{
 val I=SpanStyle(fontFamily=MONO,background=if(o.broad)TW.copy(alpha=.2f)else SCHi)
 val K=SpanStyle(color=if(o.broad)OWC.copy(alpha=.85f)else P3,fontSize=12.sp)

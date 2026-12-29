@@ -285,7 +285,7 @@ val status=ev.str("status")
 val used=if(JsonReader(ev).has("utilization"))"${pct(ev.optDouble("utilization"))} used, " else ""
 val what=mapOf("rejected" to "limit reached","allowed" to "limit cleared")[status]?:"${used}ahead of pace"
 val gc=ev.od("resets_at",0.0)
-return "$name $what"+if(gc>0&&status!="allowed")", resets ${resetsAt(gc)}" else ""}
+return "$name $what"+if(gc>0&&status!="allowed")", resets ${gs(gc)}" else ""}
 fun gs(t:D):S{val at=Instant.ofEpochMilli((t*1000).toLong()).atZone(ZoneId.systemDefault())
 return if(at.toLocalDate()==LocalDate.now())clock(t)
 else at.dayOfWeek.getDisplayName(TextStyle.SHORT,Locale.ENGLISH).lowercase()+" "+clock(t)}

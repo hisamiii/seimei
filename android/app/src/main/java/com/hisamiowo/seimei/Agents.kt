@@ -22,7 +22,7 @@ val Agent.k get()=kind
 @Cp fun<T>st(v:T)=remember{ hY(v)}
 @Cp fun<T>st(k:Any?,v:T)=remember(k){ hY(v)}
 @Cp fun<T>sv(k:Any?,v:T)=rememberSaveable(k){ hY(v)}
-@Cp fun Bx(m:Mo=M,c:Alignment=AC,ac:@Cp BoxScope.()->Unit)=Box(m,c,content=ac)
+@Cp fun Bx(m:Mo=M,c:Alignment=AC,ac:@androidx.compose.runtime.Composable BoxScope.()->Unit)=Box(m,c,content=ac)
 fun eQ(iK:iO):Pair<Int,Int>{
  val a=(iK.workers.map(::ad)+iK.sessions.map{fromSession(it,iK.seen)}).bI{!it.archived}
  return a.count{it.st=="work"}to a.count{it.st=="ask"}}
@@ -262,7 +262,7 @@ fun gJ(iL:Page):S?{ if(iL.k=="worker")return null
  ListRow(R16,M.pad(16,0,16,4),bg=SC,padding=pv(14,4,4,4),
  leading={Ic(hn,tint=P3)},trailing={TextButton(onClick){Tx(hp)}}){Tx(ho,M.pad(0,6,0,6),P2,fs=14.sp,lh=19.sp)}
  }
-@Cp fun cI(iK:iO,iL:Page,ask:J){ val q=ask.oa("questions").dI()
+@Cp fun cI(iK:iO,iL:Page,ask:J){ val q=ask.oaL("questions").dI()
  val E=ask.b("answerable")&&iL.reach==null
  var hq by sv(ask.s("tool_id"),0)
  var u by sv(ask.s("tool_id"),0L)
@@ -274,7 +274,7 @@ fun gJ(iL:Page):S?{ if(iL.k=="worker")return null
    Gap(12)
    Col(M.weight(1f)){Tx(q?.s("question")?:ask.s("text").oe("A question"),OWC,fs=16.sp,lh=24.sp,fw=FM,
     m=M.semantics{heading()})}}
-  if(q!=null&&iL.reach==null)Col(v=S2){val hr=q.oa("options")
+  if(q!=null&&iL.reach==null)Col(v=S2){val hr=q.oaL("options")
    for((i,o)in hr.withIndex()){val n=i+1
     val hs=E&&hq==0
     ListRow(segment(i,hr.size),modifier=M.alpha(if(E||hq==n)1f else.7f),
@@ -335,7 +335,7 @@ fun parseHarnesses(hello:J?):aN{ if(hello==null)return aN(emptyMap(),"","")
  if(ii!=null){val ij=ii.s("default").oe(hello.s("default_harness")).oe(hello.s("harness")).rp("acp:")
   val ik=ii.s("thread").oe(ij).rp("acp:")
   val il=linkedMapOf<S,aA>()
-  val im=ii.oa("items")
+  val im=ii.oaL("items")
   if(im.nn())for(v in im){val io=v.s("id").rp("acp:")
    if(io.nn())il[io]=ph(io,v)}else{val ip=ii.o("list")?:ii
    for(k in ip.keys()){val v=ip.o(k)?:continue

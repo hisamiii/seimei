@@ -212,7 +212,7 @@ var opening=0
 var b7:S?=null
 val az=Al<J>()
 val ax=StringBuilder()
-var at="c"
+private var at="c"
 var b1=0L
 var b5:Job?=null
 var ac=0L
@@ -282,7 +282,7 @@ online=false
 stream=jl{val gz=onConnectStart(this,began)
 var wait=1000L
 var fresh=false
-while(isActive&&activeTransport){if(!bp)return@launch
+while(isActive&&activeTransport){if(!bp)return@jl
 val ch=Channel<J>(Channel.UNLIMITED)
 val gd=launch{for(first in ch){
 var d=ao(first,deferPublish=true)
@@ -298,7 +298,7 @@ api.stream(bo,onOpen={ch.trySend(h3)}){ch.trySend(it)}}catch(e:CancellationExcep
 throw e}catch(e:Exception){err=e}
 ch.close()
 gd.join()
-if(err!=null)when(onStreamError(err)){false->return@launch
+if(err!=null)when(onStreamError(err)){false->return@jl
 true->fresh=true
 null->if(err !is IO&&err !is JSONException)throw err}
 if(!isActive||!activeTransport||!bp)break
@@ -356,7 +356,7 @@ a0(r)}
 fun a3(c8:Long,now:B,snapshot:()->(()->U)?):Job?=
 if(now)snapshot()?.let{w->ji{w()}}
 else jl{delay(c8)
-val w=snapshot()?:return@launch
+val w=snapshot()?:return@jl
 withContext(Dispatchers.IO+NonCancellable){w()}}
 fun d0(now:B=false){if(!be||events.em()||prefs.device==null)return
 c9?.cancel()
@@ -520,7 +520,7 @@ page=it}else null
 if(ft==null&&(kind==i8||kind==i9))b7=id
 jl{val kept=withContext(Dispatchers.IO){store.read(Store.pageKey(kind,id))}
 ?.takeIf{kind!=ib||it.oi("shape")==Store.SESSION_SHAPE}
-if(tk!=opening)return@launch
+if(tk!=opening)return@jl
 var ca:Page?=null
 if(kept!=null){val pg=ft?:Page(kind,id)
 if(pg.raw.em()){pg.take(kept.oa(ix).objects(),reset=true)
@@ -538,7 +538,7 @@ var ap=ca?:ft
 try{val r=if(kind==ib)
 c7(id,ca?.next,ca?.row?.str(ii).orEmpty(),dropOnReset=false)
 else api.get("api/${kind}s/$id"+if(ca!=null&&ca.last>0)"?after=${ca.last}" else "")
-if(tk!=opening)return@launch
+if(tk!=opening)return@jl
 val bf=if(b7==id)ArrayList(az)else el()
 b7=null
 az.clear()
@@ -652,7 +652,7 @@ if(files.any{it.id==null}||(text.em()&&ready.em())){shown?.let{pg.sent.remove(it
 if(pg.draft.em()&&text.ne())pg.draft=text
 pg.files=files.filter{it.id!=null}+pg.files
 pg.note="Couldn't upload the attachment"
-return@launch}
+return@jl}
 val body=J().put(ia,text).put("files",A(ready))
 if(shown!=null&&(pg.kind==i8||pg.kind==i9))body.put("cid",shown.cid)
 when{pg.kind==i8->{
@@ -784,7 +784,7 @@ jl{try{
 api.post("api/approvals/$aid",J().put("decision",if(approve)"approve" else "deny").apply{
 option?.let{put("option",it)}
 if(!note.isNullOrEmpty())put("note",note)})
-landed(true)}catch(e:IO){if(e is HttpError&&e.code==409)return@launch
+landed(true)}catch(e:IO){if(e is HttpError&&e.code==409)return@jl
 landed(false)
 onFail()
 if(retryOnFail)tell("Couldn't send your answer"){decide(aid,approve,option,note,landed,true,onFail)}

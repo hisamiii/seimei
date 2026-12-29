@@ -90,7 +90,7 @@ G.removeExtra("event")}}
 @Cp fun Glyph(ac:Dp){ Box(M.size(ac),AC){
 Icon(painterResource(R.drawable.ic_seimei_monochrome),null,M.requiredSize(ac*1.8f),tint=OPC)}}
 @Cp fun Mark(af:Int=72){ Box(M.size(af.dp),AC){Glyph((af*0.6f).dp)}}
-@Cp fun da(G:S,H:S,N: @Cp ColumnScope.()->Unit){
+@Cp fun da(G:S,H:S,N: @androidx.compose.runtime.Composable ColumnScope.()->Unit){
 Col(Fs.safeDrawingPadding().imePadding().verticalScroll(A()),h=CH){ Mark()
 Tx(G)
 Tx(H)
@@ -430,7 +430,7 @@ fun u.maxW(n:Int)=widthIn(max=n.dp)
 fun u.cb(c:Color,s:Shape=R16)=clip(s).background(c)
 @Cp fun LR(s:Shape=R16,m:u=M,bg:Color=SC,oc:(Fn)?=null,
 h:Dp=64.dp,p:PaddingValues=pv(12,10),l:(Kf)?=null,
-t:(@Cp RowScope.()->Unit)?=null,c: @Cp ColumnScope.()->Unit)=ListRow(s,m,bg,oc,h,p,l,t,c)
+t:(@androidx.compose.runtime.Composable RowScope.()->Unit)?=null,c: @androidx.compose.runtime.Composable ColumnScope.()->Unit)=ListRow(s,m,bg,oc,h,p,l,t,c)
 @Cp fun Gap(w:Int)=Spacer(M.wd(w))
 @Cp fun GapH(h:Int)=Spacer(M.ht(h))
 @Cp fun <T>ms(v:T)=E{hY(v)}
@@ -439,7 +439,7 @@ t:(@Cp RowScope.()->Unit)?=null,c: @Cp ColumnScope.()->Unit)=ListRow(s,m,bg,oc,h
 @Cp fun mi(v:Int)=E{mutableIntStateOf(v)}
 fun J?.o(k:S)=this?.optJSONObject(k)
 fun J?.a(k:S)=this?.optJSONArray(k)
-fun J?.oa(k:S)=this?.optJSONArray(k).objects()
+fun J?.oaL(k:S)=this?.optJSONArray(k).objects()
 fun J?.s(k:S)=this?.str(k).orEmpty()
 fun J?.i(k:S)=this?.optInt(k)?:0
 fun J?.l(k:S)=this?.optLong(k)?:0L
@@ -466,7 +466,7 @@ typealias Fn=()->Unit
 typealias Sf=(S)->Unit
 typealias Lst<T> =List<T>
 typealias Mo=u
-typealias Kf=@Cp ()->Unit
+typealias Kf=@androidx.compose.runtime.Composable ()->Unit
 val Fw=M.fw()
 val Fs=M.fs()
 val Z48=M.sz(48)
@@ -478,8 +478,8 @@ val TU=F.Unspecified
 fun J?.b(k:S,d:B)=this?.optBoolean(k,d)?:d
 fun J?.d(k:S,def:Double)=this?.optDouble(k,def)?:def
 fun J.p(k:S,v:Any?)=put(k,v)
-@Cp inline fun Col(m:Mo=M,v:y.Vertical=y.Top,h:z.Horizontal=z.Start,c:@Cp ColumnScope.()->Unit)=Column(m,v,h,content=c)
-@Cp inline fun Rw(m:Mo=M,h:y.Horizontal=y.Start,v:z.Vertical=CV,c:@Cp RowScope.()->Unit)=Row(m,h,v,content=c)
+@Cp inline fun Col(m:Mo=M,v:y.Vertical=y.Top,h:z.Horizontal=z.Start,c:@androidx.compose.runtime.Composable ColumnScope.()->Unit)=Column(m,v,h,content=c)
+@Cp inline fun Rw(m:Mo=M,h:y.Horizontal=y.Start,v:z.Vertical=CV,c:@androidx.compose.runtime.Composable RowScope.()->Unit)=Row(m,h,v,content=c)
 
 fun Any.s()=toString()
 fun CharSequence.bB()=isEmpty()

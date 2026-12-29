@@ -213,7 +213,7 @@ companion object{
 val TOGGLE="toggle"
 val RESOURCES="1"}}
 class CallService:BaseCallService(){
-companion object:CallServiceHost(CallService::class.java,soft=true,trackLevels=false){
+companion object:CallServiceHost(CallService::class.java,true,false){
 fun start(ctx:X,api:Api,speed:Double?):B=startWith(ctx,api,speed,Pf(ctx).voiceEcho)
 override fun saveEcho(ctx:X,echo:Double){Pf(ctx).voiceEcho=echo}}
 override val host:CallServiceHost get()=Companion

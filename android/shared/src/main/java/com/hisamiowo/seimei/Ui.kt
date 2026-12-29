@@ -28,6 +28,7 @@ import androidx.compose.ui.layout.*
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.*
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.*
@@ -35,6 +36,7 @@ import androidx.compose.ui.unit.dp as d
 import androidx.compose.ui.window.*
 import androidx.lifecycle.*
 import androidx.lifecycle.compose.*
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.hisamiowo.seimei.shared.R
 import java.time.*
 import java.time.format.*
