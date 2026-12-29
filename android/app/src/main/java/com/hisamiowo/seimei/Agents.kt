@@ -130,54 +130,76 @@ fun agentCounts(vm: Seimei): Pair<Int, Int> {
     return all.count { it.state == "work" } to all.count { it.state == "ask" }
 }
 
+/** Exception-first sort rank: asking/card -> failed -> running -> idle -> done. */
+internal fun agentRank(a: Agent): Int = when {
+    a.state == "ask" || a.card.isNotEmpty() -> 0
+    a.bad -> 1
+    a.state == "work" -> 2
+    a.state == "idle" -> 3
+    else -> 4
+}
+
 // ---------- the list ----------
 
 @Composable
 fun AgentsTab(vm: Seimei) {
     if (vm.archOpen) return ArchiveList(vm)
     var showAll by remember { mutableStateOf(false) }
-    val (items, ask, work, idle) = remember(vm.workers, vm.sessions, vm.seen) {
-        val active = (vm.workers.filter { it.str("state") in ACTIVE }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
-            .filter { !it.archived }
-        fun by(st: String) = active.filter { it.state == st }.sortedByDescending { it.since }
-        listOf(active, by("ask"), by("work"), by("idle"))
-    }
-    // One given to the user (released) is with their sessions now.
-    val done = remember(vm.allWorkers, vm.workers) {
-        (vm.allWorkers ?: vm.workers).filter { it.str("state") !in ACTIVE && !it.optBoolean("archived") && it.str("state") != "released" }
-            .sortedByDescending { it.optDouble("updated") }
+    val all = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) {
+        val liveWorkers = vm.workers.filter { it.str("state") in ACTIVE }.map(::fromWorker)
+        val liveIds = liveWorkers.mapTo(HashSet()) { it.id }
+        val doneWorkers = (vm.allWorkers ?: vm.workers)
+            .filter { it.str("id") !in liveIds && it.str("state") !in ACTIVE && it.str("state") != "released" }
             .map(::fromWorker)
+        val sess = vm.sessions.map { fromSession(it, vm.seen) }
+        (liveWorkers + sess + doneWorkers).filter { !it.archived }
     }
     val archived = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
-    if (items.isEmpty() && done.isEmpty() && archived.isEmpty()) {
+    if (all.isEmpty() && archived.isEmpty()) {
         EmptyState(Icons.agents, "No shikigami or sessions yet", "Ask ${vm.brand} to summon a shikigami or open a terminal session.")
         return
     }
-    val groups = listOf(Triple("Needs you", PEACH, ask), Triple("Working", MAUVE, work), Triple("Idle", LocalExtraText3, idle))
+    // Exception-first: asking/card and failed agents surface at the top, followed by calm project groups.
+    val (exceptions, rest) = remember(all) {
+        val (exc, norm) = all.partition { agentRank(it) <= 1 }
+        exc.sortedWith(compareBy<Agent>(::agentRank).thenByDescending { it.since }) to
+            norm.sortedWith(compareBy<Agent>(::agentRank).thenByDescending { it.since })
+    }
+    val activeRest = remember(rest) { rest.filter { it.state != "done" } }
+    val doneRest = remember(rest) { rest.filter { it.state == "done" } }
+    val shownDone = if (showAll) doneRest else doneRest.take(15)
+    val projectGroups = remember(activeRest, shownDone) {
+        (activeRest + shownDone)
+            .groupBy { it.project.ifEmpty { "General" } }
+            .entries
+            .map { (proj, rows) -> proj to rows.sortedWith(compareBy<Agent>(::agentRank).thenByDescending { it.since }) }
+            .sortedWith(compareBy<Pair<String, List<Agent>>> { it.second.minOf(::agentRank) }.thenByDescending { it.second.maxOf { r -> r.since } })
+    }
     val list = rememberLazyListState()
     LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
-        for ((title, color, list) in groups) {
-            if (list.isEmpty()) continue
-            item("h-$title") { GroupTitle(title, color) }
-            itemsIndexed(list, key = { _, it -> "${it.kind}-${it.id}" }) { i, a ->
-                val shape = segment(i, list.size, if (a.state == "ask") 28.dp else 20.dp, if (a.state == "ask") 8.dp else 4.dp)
-                if (a.state == "idle") SwipeToArchive(a, vm, shape) { AgentRow(a, shape = shape, gap = false) { vm.open(a) } }
-                else AgentRow(a, shape = shape) { vm.open(a) }
+        if (exceptions.isNotEmpty()) {
+            item("h-needs") { GroupTitle("Needs attention", PEACH) }
+            itemsIndexed(exceptions, key = { _, it -> "exc-${it.kind}-${it.id}" }) { i, a ->
+                val shape = segment(i, exceptions.size)
+                val retry = if (a.kind == "worker" && a.end == "failed") ({ vm.workerRetry(a.id) }) else null
+                if (a.state == "done") SwipeToArchive(a, vm, shape) { AgentRow(a, shape = shape, gap = false, onRetry = retry) { vm.open(a) } }
+                else AgentRow(a, shape = shape, onRetry = retry) { vm.open(a) }
             }
         }
-        if (done.isNotEmpty()) {
-            val shown = if (showAll) done else done.take(15)
-            item("h-done") { GroupTitle("Finished", LocalExtraText3) }
-            itemsIndexed(shown, key = { _, it -> "done-${it.id}" }) { i, a ->
-                val shape = segment(i, shown.size)
-                SwipeToArchive(a, vm, shape) { AgentRow(a, shape = shape, gap = false) { vm.open(a) } }
+        for ((project, rows) in projectGroups) {
+            val hasRunning = rows.any { it.state == "work" }
+            item("h-proj-$project") { GroupTitle(project, if (hasRunning) MAUVE else LocalExtraText3) }
+            itemsIndexed(rows, key = { _, it -> "${it.kind}-${it.id}" }) { i, a ->
+                val shape = segment(i, rows.size)
+                if (a.state == "idle" || a.state == "done") SwipeToArchive(a, vm, shape) { AgentRow(a, shape = shape, gap = false, showProject = false) { vm.open(a) } }
+                else AgentRow(a, shape = shape, showProject = false) { vm.open(a) }
             }
-            if (done.size > shown.size) item("all") {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    TextButton({ showAll = true }) {
-                        Text("Show all ${done.size}", style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
-                    }
+        }
+        if (doneRest.size > shownDone.size) item("all") {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                TextButton({ showAll = true }) {
+                    Text("Show all ${doneRest.size} finished", style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
                 }
             }
         }
@@ -204,7 +226,7 @@ fun searchLine(a: Agent, q: String): Pair<String, Int> {
 
 /** Swipe left to archive (in the Archived list: to bring it back). */
 @Composable
-fun SwipeToArchive(a: Agent, vm: Seimei, shape: Shape = RoundedCornerShape(20.dp), content: @Composable () -> Unit) {
+fun SwipeToArchive(a: Agent, vm: Seimei, shape: Shape = RoundedCornerShape(16.dp), content: @Composable () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val state = rememberSwipeToDismissBoxState()
     val scope = rememberCoroutineScope()
@@ -241,7 +263,7 @@ fun SwipeToArchive(a: Agent, vm: Seimei, shape: Shape = RoundedCornerShape(20.dp
 fun ArchivedRow(n: Int, sub: String = "$n archived ${if (n == 1) "agent" else "agents"}", onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().padding(top = 12.dp).heightIn(min = 64.dp).clip(RoundedCornerShape(20.dp))
+        Modifier.fillMaxWidth().padding(top = 12.dp).heightIn(min = 64.dp).clip(RoundedCornerShape(16.dp))
             .background(cs.surfaceContainer).clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -307,8 +329,8 @@ fun Seimei.open(a: Agent) = when (a.kind) {
 fun GroupTitle(title: String, color: Color) =
     Text(title, color = color, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 16.dp, top = 20.dp, bottom = 8.dp).semantics { heading() })
 
-/** A row's corners in a segmented group: big outer ones on the group's ends, small ones between the rows. */
-fun segment(i: Int, n: Int, outer: Dp = 20.dp, inner: Dp = 4.dp): Shape =
+/** A row's corners in a segmented group: M3E 16dp outer on the group's ends, 4dp inner between rows. */
+fun segment(i: Int, n: Int, outer: Dp = 16.dp, inner: Dp = 4.dp): Shape =
     RoundedCornerShape(if (i == 0) outer else inner, if (i == 0) outer else inner, if (i == n - 1) outer else inner, if (i == n - 1) outer else inner)
 
 /** The user turned animations off (Remove animations, or animator duration scale 0): motion goes, states stay. */
@@ -421,14 +443,22 @@ fun RelativeTimeText(
 }
 
 @Composable
-fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(20.dp), gap: Boolean = true, onClick: () -> Unit) {
+fun AgentRow(
+    a: Agent,
+    query: String = "",
+    shape: Shape = RoundedCornerShape(16.dp),
+    gap: Boolean = true,
+    showProject: Boolean = true,
+    onRetry: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     val t = LocalTokens.current
     val cs = MaterialTheme.colorScheme
-    val ask = a.state == "ask"
+    val ask = a.state == "ask" || a.card.isNotEmpty()
     Column {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(shape)
-            .background(if (ask) t.warnContainer else if (a.state == "done") cs.surfaceContainer.copy(alpha = .55f).compositeOver(cs.surfaceContainerLow) else cs.surfaceContainer)
+            .background(if (ask) t.warnContainer else if (a.bad) t.errorContainer else if (a.state == "done") cs.surfaceContainer.copy(alpha = .55f).compositeOver(cs.surfaceContainerLow) else cs.surfaceContainer)
             .clickable(onClick = onClick)
             .padding(start = 10.dp, end = 16.dp, top = if (ask) 12.dp else 10.dp, bottom = if (ask) 12.dp else 10.dp),
         verticalAlignment = if (ask) Alignment.Top else Alignment.CenterVertically,
@@ -437,12 +467,14 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(20.
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // Name and tag take the room left of the time, so the time lines up at the right edge.
                 Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                    // Who asks has an emphasized name
-                    Text(a.name, style = MaterialTheme.typography.bodyLarge, fontWeight = if (ask) FontWeight.Bold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        color = if (ask) t.onWarnContainer else if (a.state == "done" || a.archived) LocalExtra.current.text2 else Color.Unspecified, modifier = Modifier.weight(1f, fill = false))
-                    // A thread that went to seimei says so
+                    Text(a.name, style = MaterialTheme.typography.bodyLarge, fontWeight = if (ask || a.bad) FontWeight.Bold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = when {
+                            ask -> t.onWarnContainer
+                            a.bad -> t.onErrorContainer
+                            a.state == "done" || a.archived -> LocalExtra.current.text2
+                            else -> Color.Unspecified
+                        }, modifier = Modifier.weight(1f, fill = false))
                     if (a.sent > 0) Text("Sent", Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(cs.secondaryContainer)
                         .padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall,
                         color = cs.onSecondaryContainer)
@@ -451,27 +483,45 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(20.
                         color = LocalExtra.current.text2)
                 }
                 Spacer(Modifier.width(8.dp))
-                // New since you looked: the time in primary, no dot
                 RelativeTimeText(
                     since = a.since,
                     done = a.state == "done",
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    color = if (a.fresh) cs.primary else if (ask) t.onWarnContainer.copy(alpha = .8f) else LocalExtra.current.text3,
+                    color = when {
+                        a.fresh -> cs.primary
+                        ask -> t.onWarnContainer.copy(alpha = .8f)
+                        a.bad -> t.onErrorContainer.copy(alpha = .8f)
+                        else -> LocalExtra.current.text3
+                    },
                     fontWeight = if (a.fresh) FontWeight.Medium else null,
                 )
             }
             Spacer(Modifier.height(3.dp))
-            // One paragraph, the project inline, so a wrapped question starts its second line at the edge
             val (line, at) = searchLine(a, query)
+            val displayLine = if (a.card.isNotEmpty() && a.state != "ask") a.card else line
             val mark = MaterialTheme.colorScheme.primary.copy(alpha = .3f)
             Text(buildAnnotatedString {
-                if (a.project.isNotEmpty() && a.project != a.name) withStyle(SpanStyle(fontWeight = FontWeight.Medium,
-                    color = if (ask) t.onWarnContainer else LocalExtra.current.text2)) { append("${a.project} · ") }
+                if (showProject && a.project.isNotEmpty() && a.project != a.name) withStyle(SpanStyle(fontWeight = FontWeight.Medium,
+                    color = if (ask) t.onWarnContainer else if (a.bad) t.onErrorContainer else LocalExtra.current.text2)) { append("${a.project}, ") }
                 val start = length
-                append(line)
-                if (at >= 0) addStyle(SpanStyle(background = mark), start + at, start + at + query.length)
-            }, style = MaterialTheme.typography.bodyMedium, maxLines = if (ask) 2 else 1, overflow = TextOverflow.Ellipsis,
-                color = when (a.state) { "ask" -> t.onWarnContainer; "work" -> cs.onSurface; else -> LocalExtra.current.text3 })
+                append(displayLine)
+                if (at >= 0 && displayLine == line) addStyle(SpanStyle(background = mark), start + at, start + at + query.length)
+            }, style = MaterialTheme.typography.bodyMedium, maxLines = if (ask || a.bad) 2 else 1, overflow = TextOverflow.Ellipsis,
+                color = when {
+                    ask -> t.onWarnContainer
+                    a.bad -> t.onErrorContainer
+                    a.state == "work" -> cs.onSurface
+                    else -> LocalExtra.current.text3
+                })
+        }
+        if (onRetry != null) {
+            Spacer(Modifier.width(8.dp))
+            FilledTonalButton(
+                onClick = onRetry,
+                modifier = Modifier.heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(containerColor = t.error, contentColor = t.onError),
+            ) { Text("Retry", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold) }
         }
     }
     if (gap) Spacer(Modifier.height(2.dp))
@@ -580,7 +630,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     Text(if (draft) "New side thread" else a.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (thread) {
                         val word = if (draft) "New" else if (a.state == "work") "Working" else if (pg.row.str("shikigami").isNotEmpty()) "Shikigami" else "Idle"
-                        Text(listOf(pg.row.str("model"), word).filter { it.isNotEmpty() }.joinToString(" · "), Modifier.padding(top = 2.dp),
+                        Text(listOf(pg.row.str("model"), word).filter { it.isNotEmpty() }.joinToString(", "), Modifier.padding(top = 2.dp),
                             style = MaterialTheme.typography.labelMedium, maxLines = 1,
                             color = if (a.state == "work") cs.primary else LocalExtra.current.text3)
                     } else Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -594,7 +644,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(" · ", style = MaterialTheme.typography.labelMedium, color = LocalExtra.current.text3)
+                            Text(", ", style = MaterialTheme.typography.labelMedium, color = LocalExtra.current.text3)
                         }
                         val word = when (a.state) {
                             "ask" -> "Needs you"
@@ -603,8 +653,8 @@ fun AgentPage(vm: Seimei, pg: Page) {
                             else -> stateText(pg.row)
                         }
                         val ago = short(a.since)
-                        val base = if (a.state == "done" || ago == "now") word else "$word · $ago"
-                        Text(if (a.quiet) "$base · quiet" else base,
+                        val base = if (a.state == "done" || ago == "now") word else "$word, $ago"
+                        Text(if (a.quiet) "$base, quiet" else base,
                             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                             color = when (a.state) { "ask" -> PEACH; "work" -> cs.primary; else -> LocalExtra.current.text3 },
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -767,139 +817,74 @@ fun QuestionCard(vm: Seimei, pg: Page, ask: JSONObject) {
 fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(Seimei.MAX_FILES)) { vm.pageAttach(it) }
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.pageAttach(it) }
-    var menu by remember { mutableStateOf(false) }
     val cs = MaterialTheme.colorScheme
     val why = blocked(pg)
-    Column(Modifier.fillMaxWidth().onSizeChanged { vm.pageBarPx = it.height }.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) {
-        val note = pg.note ?: why
-        if (note != null) Text(note, fontSize = 13.sp, color = if (pg.note != null) cs.error else LocalExtra.current.text3,
-            modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp))
-        // A draft thread about a message of seimei's shows which one
-        val quote = pg.row.optJSONObject("quote")?.str("text")?.takeIf { pg.kind == "thread" && pg.id.isEmpty() && it.isNotEmpty() }
-        if (quote != null) Row(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.reply, null, Modifier.size(16.dp), tint = LocalExtra.current.text3)
-            Spacer(Modifier.width(8.dp))
-            Text(anchorText(quote), fontSize = 13.sp, color = LocalExtra.current.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        if (pg.files.isNotEmpty()) Row(Modifier.padding(bottom = 8.dp).sideScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (d in pg.files) Box(Modifier.clip(RoundedCornerShape(12.dp))) {
-                val preview = d.preview
-                if (preview != null) Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
-                    Image(preview, d.name, Modifier.fillMaxSize().alpha(if (d.uploading) .55f else 1f),
-                        contentScale = ContentScale.Crop)
-                    if (d.uploading) Loader(20.dp, contained = false)
-                    if (d.gif) GifBadge(Modifier.align(Alignment.BottomStart).padding(4.dp))
-                } else Row(
-                    Modifier.height(64.dp).widthIn(max = 200.dp).background(cs.surfaceContainerHigh)
-                        .padding(start = 12.dp, end = 30.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (d.uploading) Loader(20.dp, contained = false)
-                    else Icon(Icons.doc, null, Modifier.size(20.dp), tint = LocalExtra.current.text2)
-                    Spacer(Modifier.width(8.dp))
-                    Text(d.name, style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text2, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-                // A 48dp touch area in the corner around the small visible circle.
-                Box(Modifier.align(Alignment.TopEnd).size(48.dp).clip(RoundedCornerShape(topEnd = 12.dp, bottomStart = 12.dp))
-                    .clickable { vm.pageDetach(d) }, contentAlignment = Alignment.TopEnd) {
-                    Box(Modifier.padding(2.dp).size(22.dp).clip(CircleShape).background(Color.Black.copy(alpha = .6f)), contentAlignment = Alignment.Center) {
-                        Icon(Icons.close, "Remove ${d.name}", Modifier.size(12.dp), tint = Color.White)
-                    }
-                }
-            }
-        }
-        Row(verticalAlignment = Alignment.Bottom) {
-            val name = if (a.name.length > 22) a.name.take(21).trim() + "…" else a.name
-            val x = LocalTokens.current
-            val asking = pg.ask != null || (pg.kind == "worker" && pg.row.str("state") == "asking")
-            val d = vm.dictation
-            // The 52 pill of the chat's composer, the attach button inside it
-            if (d.state == Dictation.State.RECORDING && d.target == pg.chatKey) RecordingBar(d, pg.draft, Modifier.weight(1f))
-            else Row(Modifier.weight(1f).heightIn(min = 52.dp).clip(RoundedCornerShape(26.dp)).background(cs.surfaceContainerHigh),
-                verticalAlignment = Alignment.Bottom) {
-                Box(Modifier.padding(start = 4.dp, bottom = 2.dp)) {
-                    IconButton({ menu = true }, Modifier.size(48.dp), enabled = why == null) {
-                        Icon(Icons.attach, "Attach photos or files", Modifier.size(22.dp), tint = x.text3)
-                    }
-                    DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem({ Text("Photos") }, {
-                            menu = false
-                            pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        }, leadingIcon = { Icon(Icons.photo, null) })
-                        DropdownMenuItem({ Text("Files") }, {
-                            menu = false
-                            pickFiles.launch(arrayOf("*/*"))
-                        }, leadingIcon = { Icon(Icons.doc, null) })
-                    }
-                }
-                val hint = when {
-                    pg.kind == "thread" && pg.id.isEmpty() -> "Ask on the side"
-                    why != null -> if (pg.kind == "thread") why else "Can't reply from here right now"
-                    asking -> "Your answer"
-                    else -> "Message $name"
-                }
-                DraftField(pg.draft, { pg.draft = it }, hint, pg.chatKey, d,
-                    Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp),
-                    maxLines = 6, enabled = why == null,
-                    onReceiveContent = { uris, mime, hold -> vm.pageAttach(uris, mime, hold) })
-                if (vm.asrOn) MicSlot(d, pg.chatKey, enabled = why == null) { vm.asrHint(pg.chatKey, pg.draft) }
-            }
-            Spacer(Modifier.width(8.dp))
-            val typing = pg.draft.isNotBlank() || pg.files.isNotEmpty()
-            // Asking: the answer goes through Send; Stop is in the details sheet.
-            val runs = when (pg.kind) {
-                "thread" -> pg.row.str("state") in setOf("running", "starting")
-                "worker" -> pg.row.str("state") in ACTIVE && pg.row.str("state") != "asking"
-                "session" -> sessionStoppable(pg)
-                else -> false
-            }
-            LaunchedEffect(runs) { if (!runs) pg.stopping = false }
-            LaunchedEffect(pg.stopping) {
-                if (pg.stopping) {
-                    delay(3000)
-                    pg.stopping = false
-                }
-            }
-            if (runs && !typing) {
-                // The square Stop: 16 corners on primary-container
-                Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
-                    .background(if (pg.stopping) cs.onSurface.copy(alpha = .12f) else cs.primaryContainer)
-                    .clickable(enabled = !pg.stopping, onClickLabel = if (pg.stopping) "Stopping" else "Stop") {
-                        pg.stopping = true
-                        vm.workerStop(pg.id, pg.kind) { pg.stopping = false }
-                    }
-                    .semantics { contentDescription = if (pg.stopping) "Stopping" else "Stop" },
-                    contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(14.dp).clip(RoundedCornerShape(4.dp))
-                        .background(if (pg.stopping) cs.onSurface.copy(alpha = .38f) else cs.onPrimaryContainer))
-                }
-            } else {
-                FilledIconButton(vm::pageSend, Modifier.size(52.dp), enabled = typing && why == null) {
-                    Icon(Icons.send, "Send", Modifier.size(20.dp))
-                }
-            }
-        }
+    val name = if (a.name.length > 22) a.name.take(21).trim() + "…" else a.name
+    val asking = pg.ask != null || (pg.kind == "worker" && pg.row.str("state") == "asking")
+    val hint = when {
+        pg.kind == "thread" && pg.id.isEmpty() -> "Ask on the side"
+        why != null -> if (pg.kind == "thread") why else "Can't reply from here right now"
+        asking -> "Your answer"
+        else -> "Message $name"
     }
+    val runs = when (pg.kind) {
+        "thread" -> pg.row.str("state") in setOf("running", "starting")
+        "worker" -> pg.row.str("state") in ACTIVE && pg.row.str("state") != "asking"
+        "session" -> sessionStoppable(pg)
+        else -> false
+    }
+    LaunchedEffect(runs) { if (!runs) pg.stopping = false }
+    LaunchedEffect(pg.stopping) { if (pg.stopping) { delay(3000); pg.stopping = false } }
+    val note = pg.note ?: why
+    val quote = pg.row.optJSONObject("quote")?.str("text")?.takeIf { pg.kind == "thread" && pg.id.isEmpty() && it.isNotEmpty() }
+    ComposerBar(
+        vm = vm, draft = pg.draft, onDraft = { pg.draft = it }, hint = hint, target = pg.chatKey, asrChat = pg.chatKey,
+        attachments = pg.files, onDetach = { if (it is Attachment.Doc) vm.pageDetach(it) },
+        onPickPhotos = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+        onPickFiles = { pickFiles.launch(arrayOf("*/*")) },
+        onReceiveContent = { uris, mime, hold -> vm.pageAttach(uris, mime, hold) },
+        onSend = vm::pageSend, running = runs, stopping = pg.stopping,
+        onStop = { pg.stopping = true; vm.workerStop(pg.id, pg.kind) { pg.stopping = false } },
+        enabled = why == null, maxLines = 6,
+        modifier = Modifier.onSizeChanged { vm.pageBarPx = it.height }.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+        topSlot = if (note != null || quote != null) ({
+            if (note != null) Text(note, fontSize = 13.sp, color = if (pg.note != null) cs.error else LocalExtra.current.text3,
+                modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp))
+            if (quote != null) Row(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.reply, null, Modifier.size(16.dp), tint = LocalExtra.current.text3)
+                Spacer(Modifier.width(8.dp))
+                Text(anchorText(quote), fontSize = 13.sp, color = LocalExtra.current.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }) else null,
+    )
 }
 
 @Composable
-fun Fact(key: String, value: String, mono: Boolean = false) {
+fun Fact(key: String, value: String, mono: Boolean = false, shape: Shape = RoundedCornerShape(16.dp)) {
     if (value.isEmpty()) return
-    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape).background(cs.surfaceContainerHigh)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(key, style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3, modifier = Modifier.width(104.dp))
         Text(value,
             style = (if (mono) MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace) else MaterialTheme.typography.bodyMedium)
-                .copy(fontFeatureSettings = "tnum"))
+                .copy(fontFeatureSettings = "tnum"),
+            modifier = Modifier.weight(1f))
     }
 }
 
-/** A tappable fact: model, effort and permissions of a live shikigami open the Change sheet. */
+/** A tappable fact: aligned identically with Fact in 16/4/2 M3E segmented lists. */
 @Composable
-fun TuneFact(key: String, value: String, shape: Shape = RoundedCornerShape(14.dp), onClick: () -> Unit) {
+fun TuneFact(key: String, value: String, shape: Shape = RoundedCornerShape(16.dp), onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape).background(cs.surfaceContainerHigh).clickable(onClick = onClick)
-        .padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape).background(cs.surfaceContainerHigh).clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(key, style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3, modifier = Modifier.width(104.dp))
         Text(value.ifEmpty { "default" }, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
         Icon(Icons.chev, null, Modifier.size(18.dp), tint = LocalExtra.current.text3)
@@ -945,8 +930,8 @@ fun parseHarnesses(hello: JSONObject?): ParsedHarnesses {
     if (hello == null) return ParsedHarnesses(emptyMap(), "", "")
     val raw = hello.optJSONObject("harnesses")
     if (raw != null) {
-        val def = raw.str("default").ifEmpty { hello.str("default_harness") }.ifEmpty { hello.str("harness") }
-        val thread = raw.str("thread").ifEmpty { def }
+        val def = raw.str("default").ifEmpty { hello.str("default_harness") }.ifEmpty { hello.str("harness") }.removePrefix("acp:")
+        val thread = raw.str("thread").ifEmpty { def }.removePrefix("acp:")
         val out = linkedMapOf<String, HarnessCaps>()
         val items = raw.optJSONArray("items")
         if (items != null && items.length() > 0) {
@@ -965,7 +950,7 @@ fun parseHarnesses(hello: JSONObject?): ParsedHarnesses {
         }
         return ParsedHarnesses(out, def, thread)
     }
-    val def = hello.str("default_harness").ifEmpty { hello.str("harness") }
+    val def = hello.str("default_harness").ifEmpty { hello.str("harness") }.removePrefix("acp:")
     val top = hello.optJSONArray("models").strList()
     return ParsedHarnesses(
         if (top.isNotEmpty()) mapOf("default" to HarnessCaps(top, true, EFFORTS)) else emptyMap(),
@@ -1030,12 +1015,17 @@ fun ChangeSheet(vm: Seimei, pg: Page, done: () -> Unit) {
     val scope = rememberCoroutineScope()
     val models = vm.modelsFor(r)
     val efforts = vm.effortsFor(r)
+    val harnessId = r.str("harness").removePrefix("acp:").ifEmpty { vm.defaultHarness }
+    val harnessLabel = vm.harnesses[harnessId]?.label?.ifEmpty { harnessId.cap() } ?: harnessId.cap()
     val effortNow = r.str("effort_next").ifEmpty { r.str("effort") }.ifEmpty { r.str("effort_now") }
     var effort by remember { mutableStateOf(effortNow.ifEmpty { "high" }) }
     var model by remember { mutableStateOf(r.str("model")) }
     var mode by remember { mutableStateOf(r.str("mode")) }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    if (harnessLabel.isNotEmpty()) {
+        Fact("Harness", harnessLabel)
+    }
     if (efforts.isNotEmpty()) {
         Text("Effort", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
         Pills(efforts, effort) { effort = it }
@@ -1103,79 +1093,87 @@ fun Details(vm: Seimei, pg: Page) {
         return
     }
     Sheet({ pg.details = false }, r.str("name")) {
-        Text(if (pg.kind == "worker") "Shikigami" else "Session ${r.str("kind")}".trim(),
-            style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
+        if (pg.kind != "worker") {
+            Text("Session ${r.str("kind")}".trim(), style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
+        }
         // A permission card it waits on.
         if (pg.kind == "worker" && r.str("card").isNotEmpty()) Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(tk.warnContainer).padding(horizontal = 14.dp, vertical = 12.dp),
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(tk.warnContainer).padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.lock, null, Modifier.size(18.dp), tint = tk.onWarnContainer)
             Spacer(Modifier.width(10.dp))
             Text("Needs you: ${r.str("card").removePrefix("wants to ").substringBefore(':')}",
                 style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = tk.onWarnContainer)
         }
-        // Facts as a quiet key/value list; what can be done sits below as full-width tonal buttons.
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Fact("Folder", home(r.str("cwd")), mono = true)
+        val effort = r.str("effort").ifEmpty { r.str("effort_now") }
+        val effortText = if (r.str("effort_next").isNotEmpty()) "${effort.ifEmpty { "default" }} -> ${r.str("effort_next")} at its next turn"
+            else if (effort.isEmpty()) "" else effort + if (pg.kind == "worker" && r.str("effort").isEmpty()) " (default)" else ""
+        val hasModel = vm.modelsFor(r).isNotEmpty()
+        val hasEffort = vm.effortsFor(r).isNotEmpty()
+        val harnessId = r.str("harness").removePrefix("acp:").ifEmpty { vm.defaultHarness }
+        val harnessDisplay = vm.harnesses[harnessId]?.label?.ifEmpty { harnessId.cap() } ?: harnessId.cap()
+        val tunable = pg.kind == "worker" && r.str("state") !in listOf("released", "laptop")
+        // Tunable settings group (16/4/2 M3E segmented list, identical alignment with Fact rows below).
+        if (tunable) {
+            var muting by remember { mutableStateOf(false) }
+            val quiet = r.optBoolean("quiet")
+            val toggleQuiet = {
+                if (!muting) {
+                    muting = true
+                    scope.launch {
+                        vm.workerTune(pg, JSONObject().put("quiet", !quiet))?.let { vm.snack = it }
+                        muting = false
+                    }
+                }
+            }
+            val rows = 2 + (if (hasModel) 1 else 0) + (if (hasEffort) 1 else 0)
+            var idx = 0
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (hasModel) TuneFact("Model", r.str("model"), segment(idx++, rows)) { changing = true }
+                if (hasEffort) TuneFact("Effort", effortText, segment(idx++, rows)) { changing = true }
+                TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), segment(idx++, rows)) { changing = true }
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(idx, rows)).background(cs.surfaceContainerHigh)
+                        .clickable(enabled = !muting, onClick = toggleQuiet).padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Wakeups", style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3, modifier = Modifier.width(104.dp))
+                    Text(if (quiet) "Muted" else "On", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    Switch(checked = !quiet, onCheckedChange = { toggleQuiet() }, enabled = !muting)
+                }
+            }
+        }
+        // Aligned static facts in a 16/4/2 M3E segmented list (zero column drift).
+        val staticFacts = buildList<Triple<String, String, Boolean>> {
+            if (harnessDisplay.isNotEmpty()) add(Triple("Harness", harnessDisplay, false))
+            if (!tunable || !hasModel) r.str("model").takeIf { it.isNotEmpty() }?.let { add(Triple("Model", it, false)) }
+            if (!tunable && effortText.isNotEmpty()) add(Triple("Effort", effortText, false))
+            if (!tunable && pg.kind == "worker") add(Triple("Wakeups", if (r.optBoolean("quiet")) "Muted" else "On", false))
+            home(r.str("cwd")).takeIf { it.isNotEmpty() }?.let { add(Triple("Folder", it, true)) }
             r.optJSONObject("worktree")?.let { wt ->
                 val label = "${wt.str("branch")} of ${home(wt.str("repo"))}" + if (wt.optBoolean("removed")) " (removed)" else ""
-                Fact("Worktree", label, mono = true)
+                add(Triple("Worktree", label, true))
             }
-            val effort = r.str("effort").ifEmpty { r.str("effort_now") }
-            val effortText = if (r.str("effort_next").isNotEmpty()) "${effort.ifEmpty { "default" }} → ${r.str("effort_next")} at its next turn"
-                else if (effort.isEmpty()) "" else effort + if (pg.kind == "worker" && r.str("effort").isEmpty()) " · default" else ""
-            // Model, effort and permissions of a live shikigami open the Change sheet; Wakeups toggles directly.
-            val hasModel = vm.modelsFor(r).isNotEmpty()
-            val hasEffort = vm.effortsFor(r).isNotEmpty()
-            if (pg.kind == "worker" && r.str("state") !in listOf("released", "laptop")) {
-                var muting by remember { mutableStateOf(false) }
-                val quiet = r.optBoolean("quiet")
-                val toggleQuiet = {
-                    if (!muting) {
-                        muting = true
-                        scope.launch {
-                            vm.workerTune(pg, JSONObject().put("quiet", !quiet))?.let { vm.snack = it }
-                            muting = false
-                        }
-                    }
-                }
-                val rows = 2 + (if (hasModel) 1 else 0) + (if (hasEffort) 1 else 0)
-                var idx = 0
-                if (!hasModel) Fact("Model", r.str("model"))
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    if (hasModel) TuneFact("Model", r.str("model"), segment(idx++, rows)) { changing = true }
-                    if (hasEffort) TuneFact("Effort", effortText, segment(idx++, rows)) { changing = true }
-                    TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), segment(idx++, rows)) { changing = true }
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(idx, rows)).background(cs.surfaceContainerHigh)
-                            .clickable(enabled = !muting, onClick = toggleQuiet).padding(horizontal = 14.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Wakeups", style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3, modifier = Modifier.width(104.dp))
-                        Text(if (quiet) "Muted" else "On", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                        Switch(checked = !quiet, onCheckedChange = { toggleQuiet() }, enabled = !muting)
-                    }
-                }
-            } else {
-                Fact("Model", r.str("model"))
-                Fact("Effort", effortText)
-                if (pg.kind == "worker") Fact("Wakeups", if (r.optBoolean("quiet")) "Muted" else "On")
-            }
-            Fact("Compacts at", r.str("context_cap"))
-            Fact("Subagents", r.str("subagents"))
+            r.str("context_cap").takeIf { it.isNotEmpty() }?.let { add(Triple("Compacts at", it, false)) }
+            r.str("subagents").takeIf { it.isNotEmpty() }?.let { add(Triple("Subagents", it, false)) }
             val chs = r.optJSONArray("channels").strList()
-            if (chs.isNotEmpty()) Fact("Channels", chs.joinToString(", ") { "#$it" }, mono = true)
+            if (chs.isNotEmpty()) add(Triple("Channels", chs.joinToString(", ") { "#$it" }, true))
             val peers = r.optJSONArray("can_message").strList()
-            if (peers.isNotEmpty()) Fact("Linked peers", "${peers.size} linked")
-            Fact("Context", r.context()?.let { "$it% used" } ?: "")
-            if (pg.kind == "worker") Fact("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
-            else Fact("Last active", atTime(r.optDouble("active")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
-            // What its run took (metrics.rs), once the server has priced it.
-            if (pg.kind == "worker") pg.metrics?.let { m -> for ((k, v) in metricFacts(m, vm.brand)) Fact(k, v) }
+            if (peers.isNotEmpty()) add(Triple("Linked peers", "${peers.size} linked", false))
+            r.context()?.let { add(Triple("Context", "$it% used", false)) }
+            if (pg.kind == "worker") add(Triple("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap(), false))
+            else add(Triple("Last active", atTime(r.optDouble("active")).let { if (it.startsWith("at ")) "today $it" else it }.cap(), false))
+            if (pg.kind == "worker") pg.metrics?.let { m -> for ((k, v) in metricFacts(m, vm.brand)) add(Triple(k, v, false)) }
         }
+        if (staticFacts.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                staticFacts.forEachIndexed { idx, (k, v, mono) -> Fact(k, v, mono = mono, shape = segment(idx, staticFacts.size)) }
+            }
+        }
+        // Current task sits ABOVE Terminal / Stop actions, with rendered Markdown.
+        if (pg.kind == "worker" && r.str("task").isNotEmpty()) TaskRow(r.str("task"), r.optJSONObject("now"))
         val state = r.str("state")
         if (pg.kind == "worker" && state != "laptop" && state != "released" && r.optBoolean("started", true)) {
-            // A running worker gets stopped first, so it takes a second tap.
             var armed by remember { mutableStateOf(false) }
             var sending by remember { mutableStateOf(false) }
             var error by remember { mutableStateOf<String?>(null) }
@@ -1206,7 +1204,7 @@ fun Details(vm: Seimei, pg: Page) {
                 containerColor = cs.error.copy(alpha = .16f).compositeOver(cs.surfaceContainer), contentColor = cs.error)) {
                 Box(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(cs.error))
                 Spacer(Modifier.width(8.dp))
-                Text("Stop ${r.str("name")}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Stop", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         val agent = if (pg.kind == "worker") fromWorker(r) else fromSession(r, vm.seen)
@@ -1218,7 +1216,6 @@ fun Details(vm: Seimei, pg: Page) {
             Spacer(Modifier.width(8.dp))
             Text(if (agent.archived) "Unarchive" else "Archive")
         }
-        if (pg.kind == "worker" && r.str("task").isNotEmpty()) TaskRow(r.str("task"), r.optJSONObject("now"))
         if (pg.kind == "session") Text(if (pg.via == "seimei") "Relayed via ${vm.brand} (terminal is read-only)."
             else if (pg.via == "job") "Messages go to its background job as your replies."
             else pg.reach ?: "Typed into its terminal on the server",
@@ -1226,7 +1223,7 @@ fun Details(vm: Seimei, pg: Page) {
     }
 }
 
-// Its board item now when it has one; the summon text, its first task, opens under it.
+// Its board item now when it has one; the summon text, its first task, opens under it with rendered Markdown.
 @Composable
 fun TaskRow(text: String, now: JSONObject? = null) {
     var open by remember(text) { mutableStateOf(false) }
@@ -1235,19 +1232,20 @@ fun TaskRow(text: String, now: JSONObject? = null) {
     val full = if (now != null) "${now.str("title")}\n\nFirst task: $text" else text
     val cs = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainerHigh)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { open = !open }.padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { open = !open }.padding(start = 12.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(cs.secondaryContainer), contentAlignment = Alignment.Center) {
                 Icon(Icons.list, null, Modifier.size(18.dp), tint = cs.onSecondaryContainer)
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(head, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                if (!open) Text(preview, fontSize = 13.sp, color = LocalExtra.current.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(head, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                if (!open) Text(mdInline(preview), style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Icon(Icons.chev, null, Modifier.size(20.dp).then(if (open) Modifier.rotate(90f) else Modifier), tint = LocalExtra.current.text3)
         }
-        if (open) Text(full, fontSize = 14.sp, color = LocalExtra.current.text2,
-            modifier = Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState()).padding(start = 14.dp, end = 14.dp, bottom = 12.dp))
+        if (open) Box(Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 14.dp)) {
+            Md(full, 14, LocalExtra.current.text2)
+        }
     }
 }

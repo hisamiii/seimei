@@ -126,10 +126,11 @@ fun expired(t: Double, now: Double = System.currentTimeMillis() / 1000.0) = t > 
 
 fun sizeText(n: Long) = if (n >= 1 shl 20) "%.1f MB".format(n / 1048576.0) else "${maxOf(1L, Math.round(n / 1024.0))} KB"
 
-/** One step inside a collapsed activity group: a tool call or a thinking/update block. */
+/** One step inside a collapsed activity group: a tool call, thinking block, or quiet worker update. */
 sealed interface ActivityStep {
     data class Tool(val call: Call) : ActivityStep
     data class Thought(val text: String) : ActivityStep
+    data class WorkerNote(val worker: Item.Worker) : ActivityStep
 }
 
 data class Call(val id: String, val name: String, val summary: String, val running: Boolean = true,
@@ -628,6 +629,52 @@ fun doingPhrase(name: String): String = when {
     name == "mcp__shikigami__message_peer" -> "messaging a peer"
     name == "mcp__shikigami__broadcast_channel" -> "broadcasting to a channel"
     else -> "using " + if (name.startsWith("mcp__")) name.split("__").last().replace('_', ' ') else name
+}
+
+/** Default chat view: drops redundant trajectory fold/trigger lines and collapses contiguous tool/thought/worker-done runs into one quiet pill. */
+fun compactChatItems(rows: List<Item>): List<Item> {
+    val out = ArrayList<Item>(rows.size)
+    var quietKey: String? = null
+    val quietSteps = ArrayList<ActivityStep>()
+    fun flushQuiet() {
+        val k = quietKey ?: return
+        out.add(Item.Activity(k, quietSteps.toList()))
+        quietKey = null
+        quietSteps.clear()
+    }
+    for (item in rows) {
+        when {
+            item is Item.Fold || item is Item.Trig -> continue
+            item is Item.Activity -> {
+                if (quietKey == null) quietKey = item.key
+                quietSteps.addAll(item.steps)
+            }
+            item is Item.Worker && item.event in setOf("summoned", "done") -> {
+                if (quietKey == null) quietKey = item.key
+                quietSteps.add(ActivityStep.WorkerNote(item))
+            }
+            else -> {
+                flushQuiet()
+                out.add(item)
+            }
+        }
+    }
+    flushQuiet()
+    return out
+}
+
+/** Label for an activity pill covering tools, thoughts, and folded worker updates. */
+fun activityStepsLabel(steps: List<ActivityStep>, live: String? = null): String {
+    val calls = steps.mapNotNull { (it as? ActivityStep.Tool)?.call }
+    val workerNotes = steps.count { it is ActivityStep.WorkerNote }
+    if (calls.isEmpty()) {
+        return when {
+            workerNotes > 0 -> plural(workerNotes, "1 agent update", "agent updates").cap()
+            else -> "Thought"
+        }
+    }
+    val base = activityLabel(calls, live)
+    return if (workerNotes > 0) "$base, ${plural(workerNotes, "1 agent update", "agent updates")}" else base
 }
 
 /** The calls done so far, then the one still running (live, or not yet streaming) as what it does now. */

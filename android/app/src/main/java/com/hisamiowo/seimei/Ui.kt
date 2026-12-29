@@ -89,6 +89,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.LocalContentColor
@@ -183,50 +187,77 @@ object ExpressiveMotion {
     fun <T> defaultEffects(): FiniteAnimationSpec<T> = spring(dampingRatio = 1f, stiffness = 1600f)
 }
 
+val SeimeiShapes = Shapes(
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp),
+)
+
 @Composable
-fun SeimeiTheme(theme: String, mode: String, accent: String?, custom: org.json.JSONObject? = null, content: @Composable () -> Unit) {
+fun SeimeiTheme(
+    theme: String,
+    mode: String,
+    accent: String?,
+    custom: org.json.JSONObject? = null,
+    flavor: String = "mocha",
+    content: @Composable () -> Unit,
+) {
     val ctx = LocalContext.current
     val dark = isDark(mode)
-    val t = remember(theme, dark, accent, custom) { themeTokens(ctx, theme, dark, accent, custom) }
+    val t = remember(theme, dark, accent, custom, flavor) { themeTokens(ctx, theme, dark, accent, custom, flavor) }
     val scheme = remember(t, dark) { schemeOf(t, dark) }
     androidx.compose.runtime.CompositionLocalProvider(LocalTokens provides t, LocalExtra provides Extra(t.ok, t.warn, t.text2, t.text3)) {
-        MaterialTheme(colorScheme = scheme, typography = SeimeiType, content = content)
+        // material3 1.4.0 keeps MaterialExpressiveTheme/MotionScheme internal; ExpressiveMotion + SeimeiShapes provide the expressive motion and corner tokens.
+        MaterialTheme(colorScheme = scheme, shapes = SeimeiShapes, typography = SeimeiType, content = content)
     }
 }
 
-/** Shared M3 Expressive connected button group: 48dp tall, 2dp gaps, outer pill and 8dp inner corners, spring morph to full pill when selected. */
+/** Shared M3 Expressive connected button group: 48dp touch targets, 2dp gaps, outer pill and 8dp inner corners, spring morph to pill when selected. */
 @Composable
 fun ConnectedButtonGroup(
     options: List<Pair<String, String>>,
     selected: String,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
+    fillWidth: Boolean = true,
+    compact: Boolean = false,
 ) {
     val cs = MaterialTheme.colorScheme
+    val tk = LocalTokens.current
     val still = reducedMotion()
     val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
-    Row(modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+    Row((if (fillWidth) modifier.fillMaxWidth() else modifier).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         for ((i, opt) in options.withIndex()) {
             val (value, label) = opt
             val on = value == selected
             val inner by animateDpAsState(if (on) 24.dp else 8.dp, cornerSpec, label = "corner")
             val start = if (i == 0) 24.dp else inner
             val end = if (i == options.lastIndex) 24.dp else inner
+            val shape = RoundedCornerShape(start, end, end, start)
+            val bg = if (compact) (if (on) tk.tonal else cs.surfaceContainer) else (if (on) cs.primary else cs.surfaceContainerHigh)
+            val fg = if (compact) (if (on) tk.onTonal else tk.text2) else (if (on) cs.onPrimary else cs.onSurface)
+            val src = remember { MutableInteractionSource() }
+            val cell = (if (fillWidth) Modifier.weight(1f) else Modifier).heightIn(min = 48.dp)
             Box(
-                Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(start, end, end, start))
-                    .background(if (on) cs.primary else cs.surfaceContainerHigh)
-                    .selectable(selected = on, role = Role.RadioButton) { onSelect(value) }
-                    .padding(horizontal = 8.dp),
+                if (compact) cell.selectable(selected = on, interactionSource = src, indication = null, role = Role.RadioButton) { onSelect(value) }
+                else cell.clip(shape).background(bg).selectable(selected = on, role = Role.RadioButton) { onSelect(value) }.padding(horizontal = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    label,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (on) cs.onPrimary else cs.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Box(
+                    if (compact) Modifier.height(36.dp).clip(shape).background(bg).indication(src, LocalIndication.current).padding(horizontal = 12.dp) else Modifier,
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                        color = fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -282,7 +313,7 @@ class MainActivity : ComponentActivity() {
         openTab(intent)
         if (savedInstanceState == null) takeShare(intent)
         setContent {
-            SeimeiTheme(vm.theme, vm.themeMode, vm.accent, vm.customTheme) {
+            SeimeiTheme(vm.theme, vm.themeMode, vm.accent, vm.customTheme, vm.flavor) {
                 // Status and navigation bar icons follow the theme's side, not only the system's.
                 val dark = isDark(vm.themeMode)
                 LaunchedEffect(dark) {
@@ -331,7 +362,7 @@ class MainActivity : ComponentActivity() {
         intent?.removeExtra("thread")
         // "Reply ready": the chat opens at that message.
         intent?.getStringExtra("event")?.toLongOrNull()?.let {
-            if (vm.lane == "k") vm.showLane("c")
+            if (vm.tab == "tasks") vm.show("chat")
             vm.focus = it
         }
         intent?.removeExtra("tab")
@@ -568,8 +599,8 @@ fun status(vm: Seimei): Status = when {
     else -> Status("idle", "")
 }
 
-val TABS = listOf("chat", "search", "threads", "agents", "watches", "files", "usage", "settings")
-val TITLES = mapOf("chat" to "seimei", "search" to "Search", "threads" to "Side threads", "agents" to "Agents", "watches" to "Watches",
+val TABS = listOf("chat", "trajectory", "tasks", "search", "threads", "agents", "watches", "files", "usage", "settings")
+val TITLES = mapOf("chat" to "seimei", "trajectory" to "Trajectory", "tasks" to "Tasks", "search" to "Search", "threads" to "Side threads", "agents" to "Agents", "watches" to "Watches",
     "files" to "Files", "usage" to "Usage", "settings" to "Settings")
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -657,15 +688,13 @@ fun AppScreen(vm: Seimei) {
     Column(Modifier.fillMaxSize().imePadding()) {
         // Under a page the header can still take a key press: the drawer opens only on the pages themselves
         Header(vm) { if (vm.page == null) drawer.open() }
-        // Lane tabs sit directly below the header on the same bar fill so the sheet's rounded corners never clip them.
-        if (vm.tab == "chat") LaneTabs(vm)
         val bar = barColor(vm)
         val sheetCorner by animateDpAsState(
             if (vm.lifted && vm.page == null) 0.dp else 28.dp,
             if (still) snap() else ExpressiveMotion.defaultEffects(),
             label = "sheetCorner",
         )
-        // The page sheet: surface-low under the header/tabs, backed by barColor so rounded top corners never expose a darker gap.
+        // The page sheet: surface-low under the single header, backed by barColor so rounded top corners never expose a darker gap.
         androidx.compose.runtime.CompositionLocalProvider(LocalTabVisible provides (vm.page == null)) {
         Box(
             Modifier.weight(1f)
@@ -679,7 +708,9 @@ fun AppScreen(vm: Seimei) {
                 else fadeIn(ExpressiveMotion.defaultEffects()) togetherWith fadeOut(ExpressiveMotion.fastEffects())
             }, label = "tab") { tab ->
                 when (tab) {
-                    "chat" -> Lanes(vm, still)
+                    "chat" -> ChatTab(vm, "c")
+                    "trajectory" -> ChatTab(vm, "t")
+                    "tasks" -> TasksTab(vm)
                     "search" -> SearchTab(vm)
                     "threads" -> ThreadsTab(vm)
                     "agents" -> AgentsTab(vm)
@@ -694,7 +725,7 @@ fun AppScreen(vm: Seimei) {
         // The bottom container: the chat's composer on surface-container, 28 corners on top (optically wraps inner pill).
         // A voice call's bar takes the composer's place, and stays on every tab while the call runs.
         val call = CallService.call
-        val composing = vm.tab == "chat" && vm.lane != "k" || call != null
+        val composing = vm.tab == "chat" || call != null
         Column(Modifier.onSizeChanged { vm.barPx = it.height }.background(MaterialTheme.colorScheme.surfaceContainerLow)
             .then(if (composing) Modifier.clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(MaterialTheme.colorScheme.surfaceContainer) else Modifier)) {
             if (call != null) CallBar(vm, call)
@@ -748,18 +779,6 @@ fun AppScreen(vm: Seimei) {
     vm.localPreview?.let { LocalFileSheet(vm, it) { vm.localPreview = null } }
     vm.localImageViewer?.let { LocalLightbox(vm, it) { vm.localImageViewer = null } }
     vm.openArtifact?.let { ArtifactSheet(vm, it) { vm.openArtifact = null } }
-}
-
-/** Chat, Trajectory and Tasks: lateral expressive spatial slide between lanes. */
-@Composable
-private fun Lanes(vm: Seimei, still: Boolean) {
-    val order = "ctk"
-    AnimatedContent(vm.lane, Modifier.fillMaxSize(), transitionSpec = {
-        val dir = if (order.indexOf(targetState) > order.indexOf(initialState)) 1 else -1
-        if (still) EnterTransition.None togetherWith ExitTransition.None
-        else slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it * dir } togetherWith
-            slideOutHorizontally(ExpressiveMotion.defaultSpatial()) { -it * dir }
-    }, label = "lane") { l -> if (l == "k") TasksTab(vm) else ChatTab(vm, l) }
 }
 
 /** Predictive back for a screen: during the gesture it shrinks toward 90% and leans to the swipe edge (8dp margin, rounded corners).

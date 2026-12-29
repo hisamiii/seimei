@@ -55,7 +55,7 @@ fun sessionLine(d: JSONObject?): String {
     d ?: return ""
     val what = if (d.str("tool") == "Bash") d.str("what") else "${doingPhrase(d.str("tool"))}: ${d.str("what")}"
     val since = d.optDouble("since", 0.0)
-    return (if (d.str("tool") == "Bash") what else what.cap()) + if (since > 0) " · ${elapsed(since).substringBefore(' ')}" else ""
+    return (if (d.str("tool") == "Bash") what else what.cap()) + if (since > 0) " ${elapsed(since).substringBefore(' ')}" else ""
 }
 
 /** Seconds ago as now, 5m, 3h, 2d. */
@@ -102,6 +102,8 @@ data class Agent(
     val peers: List<String> = emptyList(),
     /** True for untouched idle sessions that only have a raw harness id fallback name. */
     val untitled: Boolean = false,
+    /** Open approval card summary when the worker waits on a permission card. */
+    val card: String = "",
 )
 
 private val RAW_SESSION_NAME = Regex("^(?:(vibe|dsh) [0-9a-f]{6,}|pid \\d+)$", RegexOption.IGNORE_CASE)
@@ -137,6 +139,7 @@ fun fromWorker(w: JSONObject): Agent {
         find = listOf(w.str("name"), w.str("task"), w.str("summary"), w.str("lock"), w.str("blocked_reason"),
             w.optJSONObject("now")?.let { "${it.str("id")} ${it.str("title")}" } ?: ""),
         peers = peers,
+        card = w.str("card"),
     )
 }
 

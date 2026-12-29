@@ -32,7 +32,10 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.wear.compose.material3.ListHeader
+import androidx.wear.compose.material3.MotionScheme
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -121,10 +124,23 @@ fun WearTheme(name: String, custom: org.json.JSONObject? = null, content: @Compo
             onErrorContainer = t.onErrorContainer,
         )
     }
-    MaterialTheme(colorScheme = cs, typography = WearTypography) {
+    MaterialTheme(colorScheme = cs, typography = WearTypography, motionScheme = MotionScheme.expressive()) {
         CompositionLocalProvider(LocalT provides t, LocalTokens provides t, content = content)
     }
 }
+
+/** Responsive horizontal round-bezel inset (8.5% of screen width, at least 14dp) so cards never clip on circular displays. */
+@Composable
+fun bezelHorizontalInset(): Dp = (LocalConfiguration.current.screenWidthDp * 0.085f).dp.coerceAtLeast(14.dp)
+
+/** Responsive top inset clearing curved TimeText on round bezels. */
+@Composable
+fun bezelTopInset(): Dp = (LocalConfiguration.current.screenHeightDp * 0.16f).dp.coerceAtLeast(34.dp)
+
+/** Responsive bottom inset clearing the bottom rim arc or EdgeButton. */
+@Composable
+fun bezelBottomInset(hasEdgeButton: Boolean = false): Dp =
+    (LocalConfiguration.current.screenHeightDp * if (hasEdgeButton) 0.28f else 0.22f).dp.coerceAtLeast(if (hasEdgeButton) 60.dp else 48.dp)
 
 /** True while the watch is in ambient mode, where nothing may animate. */
 @Composable
@@ -199,10 +215,12 @@ fun Modifier.crown(state: ScrollableState, reverse: Boolean = false, active: Boo
     return this.rotaryScrollable(RotaryScrollableDefaults.behavior(state), focus, reverse)
 }
 
-/** A small state title over a list's group: "Needs you", "Working". */
+/** A Wear M3 section header over a list's group: "Needs you", "Working". */
 @Composable
 fun Label(text: String, color: Color, modifier: Modifier = Modifier) =
-    T(text, modifier.fillMaxWidth().padding(top = 6.dp, bottom = 3.dp), LABEL, color, FontWeight.SemiBold, 1, align = TextAlign.Center)
+    ListHeader(modifier = modifier, contentColor = color) {
+        T(text, size = LABEL, color = color, weight = FontWeight.SemiBold, lines = 1, align = TextAlign.Center)
+    }
 
 /** Applies Wear M3E TransformingLazyColumn scroll scaling and edge morphing to an item. */
 @Composable

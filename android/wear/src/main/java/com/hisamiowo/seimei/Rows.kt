@@ -70,7 +70,7 @@ private fun Blocks(blocks: List<Block>, color: Color) {
             is Block.Code -> Text(b.text, color = color, style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), softWrap = false,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(t.surfaceLowest)
                     .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
-            is Block.Math -> Text(renderInlineMath(b.tex), color = color, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Serif), softWrap = false,
+            is Block.Math -> Text(formatMath(b.tex), color = color, style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace), softWrap = false,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(t.surfaceLowest)
                     .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
             is Block.LocalImage -> Text(b.alt.ifBlank { b.path.substringAfterLast('/') }, color = t.primary, style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace))
@@ -107,8 +107,8 @@ private fun Blocks(blocks: List<Block>, color: Color) {
 fun Chip(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, bold: String = "", onClick: (() -> Unit)? = null) {
     val t = LocalT.current
     Row(
-        Modifier.heightIn(min = if (onClick != null) 48.dp else 32.dp)
-            .clip(RoundedCornerShape(if (onClick != null) 16.dp else 8.dp)).background(t.container)
+        Modifier.heightIn(min = if (onClick != null) 48.dp else 36.dp)
+            .clip(RoundedCornerShape(16.dp)).background(t.container)
             .let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(start = 10.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -131,7 +131,7 @@ fun iconFor(name: String) = when {
 
 /** What a shikigami card says on its line: "finished", "asks", the model and effort when summoned. */
 private fun workerWord(w: Item.Worker): String = when (w.event) {
-    "summoned" -> listOf(modelName(w.model), w.effort).filter { it.isNotEmpty() }.joinToString(" · ")
+    "summoned" -> listOf(modelName(w.model), w.effort).filter { it.isNotEmpty() }.joinToString(" ")
     "done" -> "finished"
     "failed" -> "failed"
     "asking" -> w.settled?.lowercase() ?: "asks"
@@ -153,7 +153,7 @@ fun ItemRow(it: Item, vm: Model, lane: String, onFold: (String) -> Unit = {}) {
         is Item.Trig -> T(it.text, size = LABEL, color = t.text3, lines = 1)
         is Item.Note -> T(it.text + if (it.n > 1) " (${it.n}x)" else "", size = SMALL, lines = 3,
             color = when (it.level) { "error" -> t.error; "warn" -> t.warn; else -> t.text3 })
-        is Item.Activity -> Chip(activityLabel(it.calls), it.calls.lastOrNull()?.let { c -> iconFor(c.name) } ?: Icons.think)
+        is Item.Activity -> Chip(activityStepsLabel(it.steps), it.calls.lastOrNull()?.let { c -> iconFor(c.name) } ?: Icons.think)
         is Item.Worker -> {
             val open = { vm.push(Screen.Agent("worker", it.worker)) }
             if (it.event == "asking" && it.settled == null && it.text.isNotEmpty()) Column(

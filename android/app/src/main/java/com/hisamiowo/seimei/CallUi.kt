@@ -107,8 +107,8 @@ fun CallBar(vm: Seimei, c: VoiceCall) {
             }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Round(if (c.muted) x.onTonal else x.tonal, if (c.muted) "Unmute" else "Mute", c::toggleMute) {
-                Icon(if (c.muted) Icons.micOff else Icons.mic, null, Modifier.size(22.dp), tint = if (c.muted) x.tonal else x.onTonal)
+            Round(if (c.muted) cs.errorContainer else x.tonal, if (c.muted) "Unmute" else "Mute", c::toggleMute) {
+                Icon(if (c.muted) Icons.micOff else Icons.mic, null, Modifier.size(22.dp), tint = if (c.muted) cs.onErrorContainer else x.onTonal)
             }
             val pill = RoundedCornerShape(28.dp)
             val them = c.playing && !c.talking
@@ -119,11 +119,12 @@ fun CallBar(vm: Seimei, c: VoiceCall) {
                     c.label,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Medium,
+                    color = cs.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 // Newest at the end, which stays in view when the pill is narrow.
-                val barColor = if (them) cs.onPrimaryContainer.copy(alpha = .75f) else cs.primary
+                val barColor = if (them) cs.secondary else cs.primary
                 Canvas(Modifier.weight(1f).height(30.dp).clipToBounds()) {
                     val ls = c.levels
                     if (ls.isEmpty()) return@Canvas

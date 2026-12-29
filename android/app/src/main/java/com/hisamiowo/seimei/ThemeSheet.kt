@@ -56,7 +56,9 @@ fun ThemeSheet(vm: Seimei, done: () -> Unit) {
         for (pair in appAvailableThemes(vm.customTheme).chunked(2)) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             for (name in pair) {
                 val usable = name != "material-you" || dynamicColors
-                val t = remember(name, dark, vm.accent, vm.customTheme) { themeTokens(ctx, name, dark, vm.accent, vm.customTheme) }
+                val t = remember(name, dark, vm.accent, vm.customTheme, vm.flavor) {
+                    themeTokens(ctx, name, dark, vm.accent, vm.customTheme, vm.flavor)
+                }
                 val (title, sub) = when (name) {
                     CUSTOM_THEME -> {
                         val c = vm.customTheme
@@ -70,6 +72,7 @@ fun ThemeSheet(vm: Seimei, done: () -> Unit) {
                         val s = when {
                             !usable -> "Needs Android 12"
                             name == "material-you" -> "From your wallpaper"
+                            name == "catppuccin" && dark -> CATPPUCCIN_FLAVORS.firstOrNull { it.first == vm.flavor }?.second ?: "Mocha"
                             else -> f.getJSONObject(if (dark) "dark" else "light").getString("label")
                         }
                         f.getString("name") to s
@@ -80,6 +83,12 @@ fun ThemeSheet(vm: Seimei, done: () -> Unit) {
             if (pair.size == 1) Spacer(Modifier.weight(1f))
         }
         if (vm.theme == "catppuccin" || vm.theme == "oled") {
+            if (dark && vm.theme == "catppuccin") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Flavor", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text2)
+                    ConnectedButtonGroup(CATPPUCCIN_FLAVORS, vm.flavor, { vm.setTheme(flavor = it) })
+                }
+            }
             val f = themeFile(ctx, "catppuccin")
             val accents = f.getJSONObject("accents").getJSONObject(if (dark) "dark" else "light")
             val on = vm.accent ?: f.getString("accent")

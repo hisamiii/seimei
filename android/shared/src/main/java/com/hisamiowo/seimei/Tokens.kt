@@ -68,13 +68,41 @@ private fun tokensOf(o: JSONObject): Tokens {
     return Tokens(m, List(t?.length() ?: 0) { hex(t!!.getString(it)) })
 }
 
-/** A fixed theme's side, with Catppuccin's accent. */
-fun fixedTokens(ctx: Context, name: String, dark: Boolean, accent: String?): Tokens {
+/** Catppuccin surface ladders (Mocha, Macchiato, Frappe, Latte) with crust/mantle wells and high-contrast primary-on-crust. */
+private val CATPPUCCIN_DARK_LADDER = mapOf(
+    "mocha" to mapOf(
+        "surface-lowest" to "#11111b", "surface-low" to "#181825", "surface" to "#1e1e2e",
+        "container" to "#242535", "container-high" to "#2b2b3d", "container-highest" to "#313244",
+        "text" to "#cdd6f4", "text-2" to "#bac2de", "text-3" to "#a6adc8", "outline" to "#6c7086",
+        "on-primary" to "#11111b",
+    ),
+    "macchiato" to mapOf(
+        "surface-lowest" to "#181926", "surface-low" to "#1e2030", "surface" to "#24273a",
+        "container" to "#2a2d42", "container-high" to "#30344b", "container-highest" to "#363a4f",
+        "text" to "#cad3f5", "text-2" to "#b8c0e0", "text-3" to "#a5adcb", "outline" to "#6e738d",
+        "on-primary" to "#181926",
+    ),
+    "frappe" to mapOf(
+        "surface-lowest" to "#232634", "surface-low" to "#292c3c", "surface" to "#303446",
+        "container" to "#363a4e", "container-high" to "#3c4055", "container-highest" to "#414559",
+        "text" to "#c6d0f5", "text-2" to "#b5bfe2", "text-3" to "#a5adce", "outline" to "#737994",
+        "on-primary" to "#232634",
+    ),
+)
+
+val CATPPUCCIN_FLAVORS = listOf("mocha" to "Mocha", "macchiato" to "Macchiato", "frappe" to "Frappe")
+
+/** A fixed theme's side, with Catppuccin's accent and optional dark flavor (mocha, macchiato, frappe). */
+fun fixedTokens(ctx: Context, name: String, dark: Boolean, accent: String?, flavor: String = "mocha"): Tokens {
     val f = themeFile(ctx, name)
     val side = if (dark) "dark" else "light"
     val o = JSONObject(f.getJSONObject(side).toString())
     val acc = f.optJSONObject("accents")?.optJSONObject(side)?.optJSONObject(accent ?: f.optString("accent"))
     if (acc != null) for (k in acc.keys()) o.put(k, acc.getString(k))
+    if (name == "catppuccin" && dark) {
+        val ladder = CATPPUCCIN_DARK_LADDER[flavor] ?: CATPPUCCIN_DARK_LADDER.getValue("mocha")
+        for ((k, v) in ladder) o.put(k, v)
+    }
     return tokensOf(o)
 }
 
@@ -84,10 +112,10 @@ fun customTokens(custom: JSONObject, dark: Boolean): Tokens? {
     return runCatching { tokensOf(side) }.getOrNull()
 }
 
-/** Catppuccin Mocha with mauve, the default before the files are read (previews, tests). */
+/** Catppuccin Mocha with mauve-on-crust primary, the default before the files are read (previews, tests). */
 val MOCHA = Tokens(mapOf(
-    "surface" to 0xFF1E1E2E, "surface-low" to 0xFF181825, "surface-lowest" to 0xFF11111B, "container" to 0xFF26263A,
-    "container-high" to 0xFF313244, "container-highest" to 0xFF3A3B50, "primary" to 0xFFCBA6F7, "on-primary" to 0xFF2D1B47,
+    "surface" to 0xFF1E1E2E, "surface-low" to 0xFF181825, "surface-lowest" to 0xFF11111B, "container" to 0xFF242535,
+    "container-high" to 0xFF2B2B3D, "container-highest" to 0xFF313244, "primary" to 0xFFCBA6F7, "on-primary" to 0xFF11111B,
     "primary-container" to 0xFF3D3552, "on-primary-container" to 0xFFECDCFF, "inverse-primary" to 0xFF7028D9, "tint" to 0xFF2A2633,
     "tonal" to 0xFF35384D, "on-tonal" to 0xFFDFE3FF, "ok" to 0xFFA6E3A1, "warn" to 0xFFFAB387, "error" to 0xFFF38BA8,
     "text" to 0xFFCDD6F4, "text-2" to 0xFFBAC2DE, "text-3" to 0xFFA6ADC8, "outline" to 0xFF6C7086,

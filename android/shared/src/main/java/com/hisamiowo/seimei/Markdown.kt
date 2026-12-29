@@ -18,7 +18,7 @@ sealed interface Block {
     data class Para(val text: AnnotatedString) : Block
     data class Heading(val level: Int, val text: AnnotatedString) : Block
     data class Code(val text: String) : Block
-    data class Math(val tex: String, val node: MathNode) : Block
+    data class Math(val tex: String) : Block
     data class LocalImage(val path: String, val alt: String) : Block
     data class Quote(val blocks: List<Block>) : Block
     data class Bullets(val ordered: Boolean, val start: Int, val items: List<List<Block>>) : Block
@@ -75,9 +75,9 @@ class Markdown(private val c: MdColors) {
             val g = m.groupValues
             when {
                 g[1].isNotEmpty() -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = c.codeBg, fontSize = CODE_EM)) { append(g[1]) }
-                g[2].isNotEmpty() -> appendMath(parseMath(g[2], display = false))
-                g[3].isNotEmpty() -> appendMath(parseMath(g[3], display = false))
-                g[4].isNotEmpty() -> appendMath(parseMath(g[4], display = false))
+                g[2].isNotEmpty() -> appendMath(g[2])
+                g[3].isNotEmpty() -> appendMath(g[3])
+                g[4].isNotEmpty() -> appendMath(g[4])
                 g[6].isNotEmpty() -> fileLink(g[5], g[6])
                 g[7].isNotEmpty() -> link(g[8]) { inline(g[7]) }
                 g[9].isNotEmpty() -> link(g[9]) { append(g[9]) }
@@ -223,7 +223,7 @@ class Markdown(private val c: MdColors) {
                         }
                         body.joinToString("\n")
                     }
-                    out.add(Block.Math(tex, parseMath(tex, display = true)))
+                    out.add(Block.Math(tex))
                 }
                 img != null -> {
                     out.add(img)

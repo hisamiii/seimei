@@ -97,7 +97,6 @@ import java.time.LocalDate
 /** How many recent rows each section shows; its header opens the rest. */
 private const val RECENT_THREADS = 3
 private const val RECENT_AGENTS = 4
-private const val RECENT_WATCHES = 3
 
 /** Total waiting items shown on the menu badge: unread threads, agents waiting on the user, and unread chat messages. */
 fun drawerNewsCount(vm: Seimei): Int =
@@ -173,6 +172,12 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                 on = tab == "chat", trail = if (n > 0) ({ Text(if (n > 99) "99+" else "$n", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
                 vm.show("chat")
             }
+            val taskNeeds = remember(vm.board) { vm.board?.let(::board)?.let(::now)?.needs ?: 0 }
+            Item("Trajectory", { Ico(Icons.clock) }, on = tab == "trajectory") { vm.show("trajectory") }
+            Item("Tasks", { Ico(Icons.list) }, on = tab == "tasks",
+                trail = if (taskNeeds > 0) ({ Text("$taskNeeds", style = numStyle, fontWeight = FontWeight.SemiBold, color = LocalTokens.current.warn) }) else null) {
+                vm.show("tasks")
+            }
             Item("Search", { Ico(Icons.search) }, on = tab == "search") { vm.show("search") }
             Rule()
             Head("Side threads", on = tab == "threads") { vm.show("threads") }
@@ -204,12 +209,10 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                 }
             }
             Rule()
-            Head("Watches", on = tab == "watches") { vm.show("watches") }
-            for (w in vm.watches.take(RECENT_WATCHES)) {
-                Item(w.str("title"), { Ico(Icons.watch[w.str("group")] ?: Icons.watch.getValue("ping")) },
-                    trail = if (w.str("group") == "time") ({ Text(due(w.optDouble("at")), style = numStyle, color = x.text3) }) else null) { vm.show("watches") }
-            }
-            Rule()
+            val watchPanel = vm.panels.firstOrNull { it.id == "watches" }
+            val watchBadge = watchPanel?.badge?.ifEmpty { null } ?: vm.watches.size.takeIf { it > 0 }?.toString()
+            Item("Watches", { Ico(Icons.watch.getValue("time")) }, on = tab == "watches",
+                trail = watchBadge?.let { { Text(it, style = numStyle, color = x.text3) } }) { vm.show("watches") }
             Item("Files", { Ico(Icons.files) }, on = tab == "files") { vm.show("files") }
         }
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
@@ -335,7 +338,7 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = x.text3)
             }
             val sub = if (g == "time") listOf(w.str("sub"), if (at > 0) ahead(at) else "", w.str("every").let { if (it.isEmpty()) "" else "every $it" })
-                .filter { it.isNotEmpty() }.joinToString(" · ") else w.str("sub")
+                .filter { it.isNotEmpty() }.joinToString(", ") else w.str("sub")
             if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"), color = x.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -472,7 +475,7 @@ fun SettingsTab(vm: Seimei) {
         }
         Spacer(Modifier.height(20.dp))
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(20.dp)).background(cs.surfaceContainer)
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainer)
                 .clickable { confirmLogout = true }.padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

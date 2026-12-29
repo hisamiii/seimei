@@ -128,20 +128,24 @@ private fun HitRow(h: JSONObject, i: Int, n: Int, brand: String, onClick: () -> 
                 Text(clock(h.optDouble("t")), Modifier.padding(start = 8.dp),
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = x.text3)
             }
-            Text(snippet(h, cs.primary, cs.onSurface, x.text2), style = MaterialTheme.typography.bodyMedium, color = x.text3, maxLines = 3,
+            Text(snippet(h, cs.primary, cs.onSurface, x.text2, cs.surfaceContainerHigh), style = MaterialTheme.typography.bodyMedium, color = x.text3, maxLines = 3,
                 overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
-/** A hit's words around its matches, the matches marked; the user's own words open with "You:". */
-private fun snippet(h: JSONObject, mark: Color, strong: Color, who: Color): AnnotatedString = buildAnnotatedString {
-    if (h.str("type") == "user" || (h.str("type") == "voice" && h.str("who") == "user")) {
-        withStyle(SpanStyle(color = who, fontWeight = FontWeight.Medium)) { append("You: ") }
-    }
-    val parts = h.optJSONArray("parts") ?: return@buildAnnotatedString
-    for (i in 0 until parts.length()) {
-        val p = parts.optString(i)
-        if (i % 2 == 1) withStyle(SpanStyle(background = mark.copy(alpha = 0.3f), color = strong)) { append(p) } else append(p)
+/** A hit's words around its matches, with inline Markdown rendered and matches highlighted; the user's own words open with "You:". */
+private fun snippet(h: JSONObject, mark: Color, strong: Color, who: Color, codeBg: Color): AnnotatedString {
+    val md = Markdown(MdColors(mark, codeBg))
+    return buildAnnotatedString {
+        if (h.str("type") == "user" || (h.str("type") == "voice" && h.str("who") == "user")) {
+            withStyle(SpanStyle(color = who, fontWeight = FontWeight.Medium)) { append("You: ") }
+        }
+        val parts = h.optJSONArray("parts") ?: return@buildAnnotatedString
+        for (i in 0 until parts.length()) {
+            val rendered = md.inline(parts.optString(i))
+            if (i % 2 == 1) withStyle(SpanStyle(background = mark.copy(alpha = 0.3f), color = strong)) { append(rendered) }
+            else append(rendered)
+        }
     }
 }
