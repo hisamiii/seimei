@@ -1,8 +1,6 @@
 // Lightweight math display helper: monospace formula block with Unicode Greek and operator replacements.
-// Everything is HTML-escaped first so untrusted TeX never injects markup.
-
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-const esc = (s) => s.replace(/[&<>"']/g, (c) => ESC[c]);
+export const esc = (s) => s.replace(/[&<>"']/g, (c) => ESC[c]);
 
 const SYM = {
   alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
@@ -21,8 +19,7 @@ const SYM = {
 };
 
 function prettyTex(src) {
-  return String(src || '')
-    .trim()
+  return String(src || '').trim()
     .replace(/\\(?:left|right|bigl|bigr|Bigl|Bigr)\s*/g, '')
     .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
     .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')

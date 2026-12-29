@@ -4,7 +4,7 @@
   "label": "True black",
   "surface": "#000000",
   "surface-low": "#000000",
-  "surface-lowest": "#0a0a0f",
+  "surface-lowest": "#000000",
   "container": "#121218",
   "container-high": "#1b1b24",
   "container-highest": "#252530",

@@ -1,7 +1,8 @@
-// Voice calls (docs/voice.md): hands-free PCM16 call over /api/voice/ws using Web Audio with client-side barge-in.
-import { $, S, brand, el, snack, say, toLogin } from './util.js';
+// Voice calls: hands-free PCM16 call over /api/voice/ws using Web Audio with client-side barge-in.
+import { $, h, svg, ICON } from './dom.js';
+import { S, brand, say, getJSON, openSocket } from './core.js';
+import { snack, sheetForm, closeSheet } from './ui.js';
 import { render } from './chat.js';
-import { sheetForm, closeSheet } from './sheet.js';
 import { Down, Barge, BARGE, RATE, FRAME, toPcm16, fromPcm16, level } from './pcm.js';
 import { frameDb } from './phrases.js';
 
@@ -14,52 +15,46 @@ const LABEL = { connecting: 'Connecting…', listening: 'Listening', speaking: '
 const RECONNECT_MS = [500, 1000, 2000, 4000, 4000];
 let call = null, starting = false, tickTimer = 0;
 
-for (let i = 0; i < BARS; i++) lvl.append(document.createElement('i'));
-
-function voiceWsUrl(c, resume) {
-  const url = new URL('api/voice/ws', location.href);
-  const sp = speed();
-  if (sp) url.searchParams.set('speed', String(sp));
-  url.searchParams.set(resume ? 'resume' : 'call', c.id);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  return url;
-}
+for (let i = 0; i < BARS; i++) lvl.append(h('i'));
+mute.append(svg(ICON.mic, 22), svg(ICON.mute, 22, 'off'));
+end.append(svg(ICON.hangup, 30, '', true));
 
 function attachSocket(c, resume = false) {
-  const ws = new WebSocket(voiceWsUrl(c, resume));
-  ws.binaryType = 'arraybuffer';
+  const ws = openSocket('api/voice/ws', {
+    params: { speed: speed(), [resume ? 'resume' : 'call']: c.id },
+    onOpen: () => {
+      if (call !== c || c.ws !== ws) return;
+      c.wasOpen = true;
+      c.retries = 0;
+      if (resume && c.muted) send(c, { type: 'mute', muted: true });
+    },
+    onMessage: (m) => {
+      if (call !== c || c.ws !== ws) return;
+      if (typeof m.data === 'string') return message(c, JSON.parse(m.data));
+      c.got++;
+      play(c, m.data);
+    },
+    onClose: (e) => {
+      if (call !== c || c.ws !== ws) return;
+      if (e.code === 1006 && !c.wasOpen) {
+        getJSON('api/voice');
+        return hangUp("Couldn't start the call");
+      }
+      if (c.wasOpen && e.code !== 1000 && c.retries < RECONNECT_MS.length) {
+        const wait = RECONNECT_MS[c.retries++];
+        c.state = 'reconnecting';
+        label(c);
+        clearTimeout(c.retryTimer);
+        c.retryTimer = setTimeout(() => {
+          c.retryTimer = 0;
+          if (call === c) attachSocket(c, true);
+        }, wait);
+        return;
+      }
+      hangUp(c.wasOpen ? '' : "Couldn't start the call");
+    },
+  });
   c.ws = ws;
-  ws.onopen = () => {
-    if (call !== c || c.ws !== ws) return;
-    c.wasOpen = true;
-    c.retries = 0;
-    if (resume && c.muted) send(c, { type: 'mute', muted: true });
-  };
-  ws.onmessage = (m) => {
-    if (call !== c || c.ws !== ws) return;
-    if (typeof m.data === 'string') return message(c, JSON.parse(m.data));
-    c.got++;
-    play(c, m.data);
-  };
-  ws.onclose = (e) => {
-    if (call !== c || c.ws !== ws) return;
-    if (e.code === 1006 && !c.wasOpen) {
-      fetch('api/voice').then((r) => { if (r.status === 401) toLogin(); }).catch(() => {});
-      return hangUp("Couldn't start the call");
-    }
-    if (c.wasOpen && e.code !== 1000 && c.retries < RECONNECT_MS.length) {
-      const wait = RECONNECT_MS[c.retries++];
-      c.state = 'reconnecting';
-      label(c);
-      clearTimeout(c.retryTimer);
-      c.retryTimer = setTimeout(() => {
-        c.retryTimer = 0;
-        if (call === c) attachSocket(c, true);
-      }, wait);
-      return;
-    }
-    hangUp(c.wasOpen ? '' : "Couldn't start the call");
-  };
 }
 
 function show(on) {
@@ -117,14 +112,8 @@ async function start() {
     show(true);
     label(c);
     tick();
-  } finally {
-    starting = false;
-  }
+  } finally { starting = false; }
 }
-
-const upFrame = (c, pcm) => {
-  if (c.ws?.readyState === WebSocket.OPEN) c.ws.send(pcm.buffer);
-};
 
 function up(c, x) {
   if (call !== c) return;
@@ -142,15 +131,13 @@ function up(c, x) {
       send(c, { type: 'barge' });
     }
     c.mic = c.muted ? 0 : level(f);
-    upFrame(c, toPcm16(f));
+    if (c.ws?.readyState === WebSocket.OPEN) c.ws.send(toPcm16(f).buffer);
   }
   c.pending = buf.slice(i);
 }
-
 function send(c, msg) {
   if (c.ws?.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify(msg));
 }
-
 function play(c, data) {
   const f = fromPcm16(data);
   if (!f.length) return;
@@ -170,12 +157,10 @@ function play(c, data) {
   c.sources.add(node);
   node.onended = () => c.sources.delete(node);
 }
-
 function prunePlayed(c) {
   const cutAt = c.ctx.currentTime - ECHO_S;
   while (c.played.length && c.played[0][1] < cutAt) c.played.shift();
 }
-
 function playLevel(c) {
   prunePlayed(c);
   const now = c.ctx.currentTime;
@@ -183,7 +168,6 @@ function playLevel(c) {
   for (const [a, , d] of c.played) if (a <= now) db = Math.max(db ?? -Infinity, d);
   return db;
 }
-
 function learned() {
   try {
     const v = localStorage.getItem(ECHO_KEY);
@@ -191,7 +175,6 @@ function learned() {
   } catch {}
   return BARGE.echoStart;
 }
-
 function stats(c) {
   const t = c.stream.getAudioTracks()[0]?.getSettings() || {};
   send(c, {
@@ -201,31 +184,21 @@ function stats(c) {
     mic: { echo_cancellation: t.echoCancellation, noise_suppression: t.noiseSuppression, auto_gain: t.autoGainControl, rate: t.sampleRate },
   });
 }
-
 function cut(c) {
   c.stats.cut += Math.max(0, c.until - c.ctx.currentTime);
-  for (const n of c.sources) {
-    try { n.stop(); } catch {}
-  }
+  for (const n of c.sources) { try { n.stop(); } catch {} }
   c.sources.clear();
   c.until = 0;
 }
-
 function message(c, m) {
   if (m.type === 'state') {
     c.state = m.state;
     label(c);
     if (m.state === 'ended') hangUp('');
-  } else if (m.type === 'mute') {
-    setMute(c, m.muted === true);
-  } else if (m.type === 'flush') {
-    c.stats.flushes++;
-    cut(c);
-  } else if (m.type === 'error') {
-    snack(m.text);
-  }
+  } else if (m.type === 'mute') setMute(c, m.muted === true);
+  else if (m.type === 'flush') { c.stats.flushes++; cut(c); }
+  else if (m.type === 'error') snack(m.text);
 }
-
 function label(c) {
   const talking = !c.muted && c.barge.talking();
   const playing = c.ctx.currentTime < c.until;
@@ -233,26 +206,17 @@ function label(c) {
   pill.classList.toggle('me', talking);
   pill.classList.toggle('them', playing && !talking);
 }
-
 function tick() {
   tickTimer = 0;
   const c = call;
   if (!c) return;
   const now = performance.now();
-  if (now - (c.statsAt || c.t0) > STATS_MS) {
-    c.statsAt = now;
-    stats(c);
-  }
-  if (document.hidden) {
-    tickTimer = setTimeout(tick, 1000);
-    return;
-  }
+  if (now - (c.statsAt || c.t0) > STATS_MS) { c.statsAt = now; stats(c); }
+  if (document.hidden) { tickTimer = setTimeout(tick, 1000); return; }
   const playing = c.ctx.currentTime < c.until;
   c.levels.shift();
   c.levels.push(c.muted ? 0 : playing && !c.barge.talking() ? c.heard : c.mic);
-  for (let i = 0; i < BARS; i++) {
-    lvl.children[i].style.transform = `scaleY(${(4 + 24 * c.levels[i]) / 28})`;
-  }
+  for (let i = 0; i < BARS; i++) lvl.children[i].style.transform = `scaleY(${(4 + 24 * c.levels[i]) / 28})`;
   const sec = Math.floor((now - c.t0) / 1000);
   if (sec !== c.lastSec) {
     c.lastSec = sec;
@@ -261,14 +225,9 @@ function tick() {
   label(c);
   tickTimer = setTimeout(tick, 80);
 }
-
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && call) {
-    clearTimeout(tickTimer);
-    tick();
-  }
+  if (!document.hidden && call) { clearTimeout(tickTimer); tick(); }
 });
-
 function hangUp(why) {
   const c = call;
   if (!c) return;
@@ -293,21 +252,15 @@ function hangUp(why) {
   if (why) snack(why);
   say('Call ended');
 }
-
 function confirmCall() {
   if (call) return;
   sheetForm({
-    view: 'call-confirm',
-    title: 'Start voice call?',
-    parts: [el('p', 'usage-note', `Connects your microphone for a live voice conversation with ${brand()}.`)],
+    view: 'call-confirm', title: 'Start voice call?',
+    parts: [h('p', { class: 'usage-note' }, `Connects your microphone for a live voice conversation with ${brand()}.`)],
     okLabel: 'Start call',
-    onOk: async () => {
-      closeSheet();
-      start();
-    },
+    onOk: async () => { closeSheet(); start(); },
   });
 }
-
 $('talk').addEventListener('click', confirmCall);
 end.addEventListener('click', () => hangUp(''));
 
@@ -315,19 +268,14 @@ function speed() {
   try {
     const v = Number(localStorage.getItem(SPEED_KEY));
     return SPEEDS.includes(v) ? v : null;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
-
 const times = (v) => `${v.toFixed(1)}×`;
-
 function showSpeed() {
   const v = speed() ?? 1;
   speedBtn.textContent = times(v);
   speedBtn.setAttribute('aria-label', `Speed ${times(v)}`);
 }
-
 speedBtn.addEventListener('click', () => {
   const v = SPEEDS[(SPEEDS.indexOf(speed() ?? 1) + 1) % SPEEDS.length];
   try { localStorage.setItem(SPEED_KEY, String(v)); } catch {}
@@ -342,7 +290,6 @@ function setMute(c, on) {
   mute.setAttribute('aria-label', on ? 'Unmute' : 'Mute');
   label(c);
 }
-
 mute.addEventListener('click', () => {
   if (!call) return;
   setMute(call, !call.muted);
@@ -350,8 +297,5 @@ mute.addEventListener('click', () => {
 });
 
 if (window.isSecureContext && navigator.mediaDevices?.getUserMedia && window.AudioContext) {
-  fetch('api/voice').then((r) => (r.ok ? r.json() : {})).then((j) => {
-    S.voice = !!j.enabled;
-    render();
-  }).catch(() => {});
+  getJSON('api/voice').then((j) => { S.voice = !!j?.enabled; render(); });
 }

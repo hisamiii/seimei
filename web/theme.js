@@ -1,8 +1,5 @@
-// Themes: each is a token file in themes/ (contrib/themes.py builds them); the page sets its tokens as CSS variables on <html>.
-// Light or dark follows the system unless pinned.
-// Material You builds an M3 scheme from a seed: the phone app's wallpaper (api/theme), else one picked here.
-// theme-boot.js puts the last tokens back before the first paint.
-
+// Themes: each is a token file in themes/; the page sets its tokens as CSS variables on <html>.
+// Light or dark follows the system unless pinned. Material You builds an M3 scheme from a seed.
 const KEY = 'seimei.theme', VARS = 'seimei.themeVars', SEED = 'seimei.themeSeed';
 const THEMES = ['catppuccin', 'oled', 'rose-pine', 'gruvbox', 'nord', 'material-you'];
 const files = {};
@@ -18,64 +15,46 @@ function readMetaTheme() {
     return v && typeof v === 'object' ? v : null;
   } catch { return null; }
 }
-
 let serverCfg = readMetaTheme();
 
 export function availableThemes() {
   return serverCfg?.custom ? ['custom', ...THEMES] : THEMES;
 }
-
 function load(k) {
   try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; }
 }
 function save(k, v) {
   try { localStorage.setItem(k, JSON.stringify(v)); } catch {}
 }
-
 export function prefs() {
   const list = availableThemes();
   const base = {
-    theme: serverCfg?.preset || 'catppuccin',
-    mode: serverCfg?.mode || 'system',
-    flavor: serverCfg?.flavor || 'mocha',
-    accent: serverCfg?.accent || null,
-    seed: serverCfg?.seed || null,
+    theme: serverCfg?.preset || 'catppuccin', mode: serverCfg?.mode || 'system',
+    flavor: serverCfg?.flavor || 'mocha', accent: serverCfg?.accent || null, seed: serverCfg?.seed || null,
   };
   const saved = load(KEY) || {};
   const p = { ...base };
-  for (const k of ['theme', 'mode', 'flavor', 'accent', 'seed']) {
-    if (saved[k] !== undefined && saved[k] !== null) p[k] = saved[k];
-  }
+  for (const k of ['theme', 'mode', 'flavor', 'accent', 'seed']) if (saved[k] !== undefined && saved[k] !== null) p[k] = saved[k];
   if (!list.includes(p.theme)) p.theme = list.includes(base.theme) ? base.theme : 'catppuccin';
   return p;
 }
-
 export function isDark(p = prefs()) {
   return p.mode === 'dark' || (p.mode === 'system' && dark.matches);
 }
-
 export async function file(name) {
   if (!files[name]) files[name] = fetch(new URL(`./themes/${name}.json`, import.meta.url)).then((r) => r.json());
   return files[name];
 }
-
-// The seed Material You uses here: the phone's, else the one picked on this page, else the M3 baseline.
 export function seedOf(p = prefs()) {
   return serverSeed?.seed || p.seed || '#6750a4';
 }
-export function phoneSeed() {
-  return serverSeed;
-}
+export function phoneSeed() { return serverSeed; }
 
-function rgb(h) {
-  return [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
-}
-// t of a, the rest b: the same rule contrib/themes.py and Theme.kt use.
+function rgb(h) { return [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)); }
 function mix(a, b, t) {
   const x = rgb(a), y = rgb(b);
   return '#' + x.map((v, i) => Math.round(v * t + y[i] * (1 - t)).toString(16).padStart(2, '0')).join('');
 }
-
 function extras(t, isDark) {
   const s = t.surface;
   const on = (c) => isDark ? mix(c, '#ffffff', .46) : mix(c, '#000000', .5);
@@ -88,8 +67,6 @@ function extras(t, isDark) {
     'on-ok': isDark ? mix(t.ok, '#000000', .18) : '#ffffff',
   };
 }
-
-// An M3 scheme as seimei's tokens.
 async function material(f, isDark, seed) {
   const { Hct, SchemeTonalSpot, argbFromHex, hexFromArgb } = await import('./mcu.js');
   const m = new SchemeTonalSpot(Hct.fromInt(argbFromHex(seed)), isDark, 0);
@@ -112,8 +89,6 @@ async function material(f, isDark, seed) {
   t.tints = side.tints;
   return t;
 }
-
-// The tokens of [name] on one side, with its flavor/accent (Catppuccin/OLED) or seed (Material You).
 export async function tokens(name, isDark, p = prefs()) {
   const f = await file(name);
   if (f.dynamic) return material(f, isDark, seedOf(p));
@@ -136,19 +111,15 @@ export async function tokens(name, isDark, p = prefs()) {
   if (!t['on-ok']) t['on-ok'] = isDark ? mix(t.ok, '#000000', .18) : '#ffffff';
   return t;
 }
-
 export function setVars(node, t) {
   for (const [k, v] of Object.entries(t)) if (typeof v === 'string' && k !== 'label') node.style.setProperty(`--${k}`, v);
 }
-
 function serverSig() {
   const meta = document.querySelector('meta[name="seimei-theme"]')?.content || '';
   const css = document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || '';
   return `${meta}|${css}`;
 }
-
 export let current = null;
-
 async function apply(p = prefs()) {
   const d = isDark(p);
   const list = availableThemes();
@@ -158,42 +129,26 @@ async function apply(p = prefs()) {
   root.style.colorScheme = d ? 'dark' : 'light';
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.surface);
   current = t;
-  save(VARS, {
-    dark: d,
-    sig: serverSig(),
-    vars: Object.fromEntries(Object.entries(t).filter(([k, v]) => typeof v === 'string' && k !== 'label')),
-  });
+  save(VARS, { dark: d, sig: serverSig(), vars: Object.fromEntries(Object.entries(t).filter(([k, v]) => typeof v === 'string' && k !== 'label')) });
   for (const f of listeners) f(t);
   return t;
 }
-
-export function onTheme(f) {
-  listeners.add(f);
-}
-
+export function onTheme(f) { listeners.add(f); }
 let seedFetched = false;
 function fetchServerSeed() {
   if (seedFetched) return;
   seedFetched = true;
   fetch('api/theme').then((r) => (r.ok ? r.json() : null)).then(phone).catch(() => {});
 }
-
 export function set(change) {
-  const stored = { ...(load(KEY) || {}), ...change };
-  save(KEY, stored);
+  save(KEY, { ...(load(KEY) || {}), ...change });
   const p = prefs();
   if (p.theme === 'material-you') fetchServerSeed();
   return apply(p);
 }
-
-// Updates server-provided [theme] defaults/palette from API responses (e.g. api/history).
 export function applyServerTheme(cfg) {
   const next = cfg && typeof cfg === 'object' ? {
-    preset: cfg.preset || null,
-    mode: cfg.mode || null,
-    accent: cfg.accent || null,
-    seed: cfg.seed || null,
-    custom: !!cfg.custom,
+    preset: cfg.preset || null, mode: cfg.mode || null, accent: cfg.accent || null, seed: cfg.seed || null, custom: !!cfg.custom,
   } : null;
   if (cfg?.custom && typeof cfg.custom === 'object') files.custom = Promise.resolve(cfg.custom);
   else if (!next?.custom) delete files.custom;
@@ -201,16 +156,12 @@ export function applyServerTheme(cfg) {
   serverCfg = next;
   if (!same || (cfg?.custom && typeof cfg.custom === 'object')) apply();
 }
-
-// The phone's seed came in (api/theme or the event stream): Material You follows it.
 export function phone(rec) {
   if (!rec?.seed || rec.seed === serverSeed?.seed) return;
   serverSeed = rec;
   save(SEED, rec);
   if (prefs().theme === 'material-you') apply();
 }
-
-// [seed]: ask the server for the phone's seed only when Material You is active.
 export async function init(seed = true) {
   dark.addEventListener('change', () => { if (prefs().mode === 'system') apply(); });
   await apply();

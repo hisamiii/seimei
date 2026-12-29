@@ -1,25 +1,10 @@
-// Cuts dictation into phrases at pauses (docs/asr.md) so each phrase is transcribed while the next is spoken.
+// Cuts dictation into phrases at pauses so each phrase is transcribed while the next is spoken.
 // An energy VAD: the level, smoothed over 100 ms, against the room's noise floor (the 5th percentile of the last 10 s).
-// No DOM here: mic.js feeds it 20 ms frames, and node runs it on a WAV in the tests.
-
 export const CUT = {
-  frameMs: 20,
-  // A pause this long ends a phrase; at specMs into it the phrase is sent already.
-  silenceMs: 400,
-  specMs: 250,
-  maxPhraseMs: 15000,
-  // Phrases with less voice are dropped: a cough comes back as "Thank you."
-  minVoiceMs: 300,
-  prerollMs: 500,
-  // Voice starts this far above the floor and holds down to holdDb less.
-  marginDb: 8,
-  holdDb: 6,
-  minDb: -62,
-  // The mic pops when it opens.
-  warmupMs: 400,
+  frameMs: 20, silenceMs: 400, specMs: 250, maxPhraseMs: 15000, minVoiceMs: 300, prerollMs: 500,
+  marginDb: 8, holdDb: 6, minDb: -62, warmupMs: 400,
 };
 
-/** A frame's level in dBFS, from samples in -1..1. */
 export function frameDb(f) {
   let s = 0;
   for (let i = 0; i < f.length; i++) s += f[i] * f[i];
@@ -27,10 +12,7 @@ export function frameDb(f) {
   return 20 * Math.log10(Math.max(rms, 1 / 32768));
 }
 
-// 0.25 dB histogram bins across [-100, 0] dBFS for O(1) noise-floor percentile lookup without sorting.
-const HIST_BINS = 400;
-const HIST_MIN_DB = -100;
-const HIST_SCALE = 4;
+const HIST_BINS = 400, HIST_MIN_DB = -100, HIST_SCALE = 4;
 
 export class Vad {
   constructor(c) {
@@ -45,7 +27,6 @@ export class Vad {
     this.histLen = 0;
     this.ringPos = 0;
   }
-
   voice(f, inPhrase) {
     this.n++;
     const db = frameDb(f);
@@ -57,14 +38,10 @@ export class Vad {
     let powerSum = 0;
     for (let i = 0; i < this.powerCount; i++) powerSum += this.powers[i];
     const level = 10 * Math.log10(Math.max(powerSum / this.powerCount, 1e-12));
-    // Digital silence (a muted mic) says nothing about the room.
     if (db > -85) {
       const bin = Math.max(0, Math.min(HIST_BINS - 1, Math.round((level - HIST_MIN_DB) * HIST_SCALE)));
-      if (this.histLen === this.histCap) {
-        this.bins[this.ring[this.ringPos]]--;
-      } else {
-        this.histLen++;
-      }
+      if (this.histLen === this.histCap) this.bins[this.ring[this.ringPos]]--;
+      else this.histLen++;
       this.ring[this.ringPos] = bin;
       this.bins[bin]++;
       this.ringPos = (this.ringPos + 1) % this.histCap;
@@ -75,10 +52,7 @@ export class Vad {
       let acc = 0;
       for (let b = 0; b < HIST_BINS; b++) {
         acc += this.bins[b];
-        if (acc > target) {
-          noise = HIST_MIN_DB + b / HIST_SCALE;
-          break;
-        }
+        if (acc > target) { noise = HIST_MIN_DB + b / HIST_SCALE; break; }
       }
     }
     const margin = this.c.marginDb - (inPhrase ? this.c.holdDb : 0);
@@ -86,10 +60,6 @@ export class Vad {
   }
 }
 
-/**
- * Feed it frames with push(); it calls send(seq, frames) for each phrase and cancel(seq) when speech goes on after an early send.
- * cancel returns false when that phrase's text is in the draft already: what follows is then a phrase of its own.
- */
 export class Phrases {
   constructor({ send, cancel }, c = CUT) {
     this.send = send;
@@ -104,11 +74,7 @@ export class Phrases {
     this.early = null;
     this.seq = 0;
   }
-
-  frames(ms) {
-    return Math.round(ms / this.c.frameMs);
-  }
-
+  frames(ms) { return Math.round(ms / this.c.frameMs); }
   push(f) {
     const c = this.c;
     const v = this.vad.voice(f, !!this.phrase);
@@ -116,7 +82,6 @@ export class Phrases {
       this.pre.push(f);
       if (this.pre.length > this.frames(c.prerollMs)) this.pre.shift();
       this.onset = v ? this.onset + 1 : 0;
-      // 60 ms of voice starts a phrase, with the audio from just before it.
       if (this.onset >= this.frames(60)) {
         this.phrase = this.pre;
         this.pre = [];
@@ -129,7 +94,6 @@ export class Phrases {
     if (v) {
       this.voiced++;
       if (this.quiet && this.early !== null) {
-        // Speech went on after the early send: drop that text, or start anew from the pause when it is shown already.
         if (!this.cancel(this.early)) {
           this.phrase = this.phrase.slice(-(this.quiet + 1));
           this.voiced = 1;
@@ -137,9 +101,7 @@ export class Phrases {
         this.early = null;
       }
       this.quiet = 0;
-    } else {
-      this.quiet++;
-    }
+    } else this.quiet++;
     const enough = this.voiced * c.frameMs >= c.minVoiceMs;
     if (c.specMs && this.quiet === this.frames(c.specMs) && this.early === null && enough) {
       this.early = this.seq;
@@ -147,7 +109,6 @@ export class Phrases {
     }
     if (this.quiet >= this.frames(c.silenceMs) || this.phrase.length >= this.frames(c.maxPhraseMs)) {
       if (this.early === null && enough) {
-        // 200 ms of the pause stays with it.
         this.send(this.seq++, this.phrase.slice(0, this.phrase.length - Math.max(0, this.quiet - this.frames(200))));
       }
       this.phrase = null;
@@ -155,8 +116,6 @@ export class Phrases {
       this.early = null;
     }
   }
-
-  /** Stopped: what is left of a phrase goes too. */
   end() {
     if (this.phrase && this.early === null && this.voiced * this.c.frameMs >= this.c.minVoiceMs) this.send(this.seq++, this.phrase);
     this.phrase = null;

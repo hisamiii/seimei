@@ -1,43 +1,30 @@
-// The Search page (api/search): what was said in the chat, the side threads and the shikigami, newest first; a hit opens where it was said.
-import { $, brand, el, svg, clock, dayKey, dayLabel, getJSON, finePointer } from './util.js';
+// The Search page (api/search): what was said in the chat, side threads and shikigami, newest first.
+import { $, h, svg, patch, ICON } from './dom.js';
+import { brand, clock, dayKey, dayLabel, getJSON, finePointer } from './core.js';
 import { mdInline } from './md.js';
 import { nav } from './drawer.js';
 import { THR } from './threads.js';
 import { openAt } from './agents.js';
 
-export const SEARCH = 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5';
-const BOT = 'M8 8h8a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3v-5a3 3 0 0 1 3-3zM12 4v4M9.5 13v.5M14.5 13v.5';
 const WAIT = 250;
-
 const page = $('search');
-let query = '';
-let hits = [];
-let more = false;
-// Only the latest search draws: an answer to an older query is dropped.
-let run = 0;
-let timer = 0;
-let input = null;
-let list = null;
+let query = '', hits = [], more = false, run = 0, timer = 0, input = null, list = null;
 
 function build() {
-  const field = el('label', 'asearch');
-  input = el('input');
-  input.type = 'search';
-  input.placeholder = 'Search';
-  input.setAttribute('aria-label', 'Search chat, side threads, and agents');
-  input.addEventListener('input', () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => find(input.value.trim()), WAIT);
-  });
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      clearTimeout(timer);
-      find(input.value.trim());
+  input = h('input', { type: 'search', placeholder: 'Search', 'aria-label': 'Search chat, side threads, and agents' });
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => find(input.value.trim()), WAIT); });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(timer); find(input.value.trim()); } });
+  list = h('div', { class: 'slist' });
+  page.replaceChildren(h('label', { class: 'asearch' }, svg(ICON.search, 20), input), list);
+  list.addEventListener('click', (e) => {
+    const row = e.target.closest('[data-hit]');
+    if (row) { open(hits[+row.dataset.hit]); return; }
+    const older = e.target.closest('[data-older]');
+    if (older) {
+      older.disabled = true;
+      find(query, hits.at(-1).t).then(() => { older.disabled = false; });
     }
   });
-  field.append(svg(SEARCH, 20), input);
-  list = el('div', 'slist');
-  page.replaceChildren(field, list);
 }
 
 export function showSearch() {
@@ -48,12 +35,7 @@ export function showSearch() {
 
 async function find(q, before = null) {
   const mine = ++run;
-  if (!q) {
-    query = '';
-    hits = [];
-    more = false;
-    return draw();
-  }
+  if (!q) { query = ''; hits = []; more = false; return draw(); }
   const r = await getJSON(`api/search?q=${encodeURIComponent(q)}${before != null ? `&before=${before}` : ''}`);
   if (!r || mine !== run) return;
   query = q;
@@ -62,70 +44,45 @@ async function find(q, before = null) {
   draw();
 }
 
-// Where a hit was said, and who said it.
-function place(h) {
-  if (h.in === 'chat') {
-    const g = el('i', 'glyph g22');
-    g.setAttribute('aria-hidden', 'true');
-    return { icon: g, name: brand(), tag: h.lane === 't' ? 'Trajectory' : '' };
+function place(hit) {
+  if (hit.in === 'chat') {
+    return { icon: h('i', { class: 'glyph g22', 'aria-hidden': 'true' }), name: brand(), tag: hit.lane === 't' ? 'Trajectory' : '' };
   }
-  return { icon: svg(h.in === 'thread' ? THR : BOT, 20), name: h.name, tag: h.in === 'thread' ? 'Side thread' : 'Agent' };
+  return { icon: svg(hit.in === 'thread' ? THR : ICON.bot, 20), name: hit.name, tag: hit.in === 'thread' ? 'Side thread' : 'Agent' };
 }
 
-function row(h) {
-  const b = el('button', 'agent shit sl');
-  b.type = 'button';
-  const { icon, name, tag } = place(h);
-  const t = el('span', 'tile done');
-  t.append(icon);
-  const top = el('span', 'top');
-  top.append(el('b', null, name));
-  if (tag) top.append(el('span', 'tag', tag));
-  top.append(el('time', null, clock(h.t)));
-  const sub = el('span', 'sub');
-  if (h.type === 'user' || (h.type === 'voice' && h.who === 'user')) sub.append(el('span', 'who', 'You: '));
-  const snippet = el('span', 'md-snip');
-  snippet.innerHTML = (h.parts || []).map((p, i) => (i % 2 ? `<mark>${mdInline(p)}</mark>` : mdInline(p))).join('');
-  sub.append(snippet);
-  const txt = el('span', 'txt');
-  txt.append(top, sub);
-  b.append(t, txt);
-  b.addEventListener('click', () => open(h));
-  return b;
+function row(hit, idx) {
+  const { icon, name, tag } = place(hit);
+  const top = h('span', { class: 'top' }, h('b', null, name), tag ? h('span', { class: 'tag' }, tag) : null, h('time', null, clock(hit.t)));
+  const sub = h('span', { class: 'sub' });
+  if (hit.type === 'user' || (hit.type === 'voice' && hit.who === 'user')) sub.append(h('span', { class: 'who' }, 'You: '));
+  sub.append(h('span', { class: 'md-snip', html: (hit.parts || []).map((p, i) => (i % 2 ? `<mark>${mdInline(p)}</mark>` : mdInline(p))).join('') }));
+  return h('button', { class: 'agent shit sl', type: 'button', dataset: { key: `${hit.in}:${hit.id}`, hit: String(idx) } },
+    h('span', { class: 'tile done' }, icon), h('span', { class: 'txt' }, top, sub));
 }
 
-function open(h) {
-  if (h.in === 'chat') nav.chatEvent(h.lane === 't' ? 't' : 'c', h.id);
-  else openAt(h.in, h.log, h.id);
+function open(hit) {
+  if (hit.in === 'chat') nav.chatEvent(hit.lane === 't' ? 't' : 'c', hit.id);
+  else openAt(hit.in, hit.log, hit.id);
 }
 
 function draw() {
   if (!list) return;
   const parts = [];
-  let day = null;
-  let sec = null;
-  for (const h of hits) {
-    if (dayKey(h.t) !== day) {
-      day = dayKey(h.t);
-      sec = el('section', 'agroup');
-      sec.append(el('h2', null, dayLabel(h.t)));
+  let day = null, sec = null;
+  hits.forEach((hit, idx) => {
+    if (dayKey(hit.t) !== day) {
+      day = dayKey(hit.t);
+      sec = h('section', { class: 'agroup', dataset: { key: `d:${day}`, patch: '' } }, h('h2', null, dayLabel(hit.t)));
       parts.push(sec);
     }
-    sec.append(row(h));
-  }
-  if (more) {
-    const b = el('button', 'older sl', 'Older matches');
-    b.addEventListener('click', () => {
-      b.disabled = true;
-      find(query, hits.at(-1).t).then(() => { b.disabled = false; });
-    });
-    parts.push(b);
-  }
+    sec.append(row(hit, idx));
+  });
+  if (more) parts.push(h('button', { class: 'older sl', type: 'button', dataset: { older: '' } }, 'Older matches'));
   if (!hits.length) {
-    const empty = el('div', 'empty');
-    if (query) empty.append(el('b', null, 'No matches'), el('span', null, 'All search terms must appear in the same message.'));
-    else empty.append(el('b', null, 'Search your history'), el('span', null, 'Search messages, side threads, and agents'));
-    parts.push(empty);
+    parts.push(h('div', { class: 'empty' },
+      h('b', null, query ? 'No matches' : 'Search your history'),
+      h('span', null, query ? 'All search terms must appear in the same message.' : 'Search messages, side threads, and agents')));
   }
-  list.replaceChildren(...parts);
+  patch(list, parts, 'key');
 }

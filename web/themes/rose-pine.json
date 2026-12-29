@@ -30,6 +30,8 @@
   "error-container": "#3f2738",
   "on-error-container": "#f6bdcd",
   "on-warn": "#362a1a",
+  "on-error": "#191724",
+  "on-ok": "#191724",
   "tints": [
    "#9ccfd8",
    "#c4a7e7",
@@ -73,6 +75,8 @@
   "error-container": "#f0e0dd",
   "on-error-container": "#5a323d",
   "on-warn": "#ffffff",
+  "on-error": "#ffffff",
+  "on-ok": "#ffffff",
   "tints": [
    "#56949f",
    "#907aa9",
