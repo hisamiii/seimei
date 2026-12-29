@@ -741,19 +741,15 @@ impl Cost {
         self.state.lock().unwrap().cache.rollup(day, week)
     }
 
-    /// Today, this week and all time: USD, messages and the per-model split, for the Usage tab.
-    pub fn summary(&self, resets_at: Option<f64>) -> Value {
-        let at = now();
-        let (day, week) = (day_start(at), week_start(at, resets_at));
-        let mut st = self.state.lock().unwrap();
-        let rollup = st.cache.rollup(day, week);
-        let scanned = st.scanned;
+    /// Formats the legacy top-level cost summary from an already-computed rollup to avoid a second rollup pass.
+    pub fn summary_from(&self, rollup: &HarnessRollup, day: f64, week: f64, has_weekly_quota: bool) -> Value {
+        let scanned = self.state.lock().unwrap().scanned;
         json!({
             "type": "cost",
             "harness": crate::workers::harness::KIND,
             "day_start": day,
             "week_start": week,
-            "has_weekly_quota": resets_at.is_some(),
+            "has_weekly_quota": has_weekly_quota,
             "first_ts": rollup.first_ts,
             "prices_checked": PRICES_CHECKED,
             "scanned": scanned,
@@ -762,6 +758,14 @@ impl Cost {
             "week": HarnessRollup::period_json(&rollup.week_models),
             "all": HarnessRollup::period_json(&rollup.all_models),
         })
+    }
+
+    /// Today, this week and all time: USD, messages and the per-model split, for the Usage tab.
+    pub fn summary(&self, resets_at: Option<f64>) -> Value {
+        let at = now();
+        let (day, week) = (day_start(at), week_start(at, resets_at));
+        let rollup = self.rollup(day, week);
+        self.summary_from(&rollup, day, week, resets_at.is_some())
     }
 }
 

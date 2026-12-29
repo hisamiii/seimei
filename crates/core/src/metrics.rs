@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -17,7 +16,8 @@ use crate::util::local_time;
 use crate::workers::Record;
 
 const REOPEN: f64 = 24.0 * 3600.0;
-const IDLE_EVICT: Duration = Duration::from_secs(120);
+/// Cap cached compact worker events so the index stays small (~100 KiB) without forcing 77 MiB rescans every 2 minutes.
+const MAX_CACHED_EVENTS: usize = 50_000;
 static ACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\W*(thanks?|thank you|thx|ty|ok(ay)?|great|nice|cool|perfect|good|got it|done|👍|❤️?|lgtm)\W*$")
         .unwrap()
@@ -197,10 +197,9 @@ pub type ByWorker = Arc<HashMap<String, Vec<WorkerEv>>>;
 struct WorkerEventsCache {
     upto: i64,
     by_worker: ByWorker,
-    last_used: Option<Instant>,
 }
 
-/// The main event log's worker events by worker, cached compactly and evicted when idle.
+/// The main event log's worker events by worker, cached compactly across idle periods.
 pub struct WorkerEvents {
     log: Arc<EventLog>,
     cache: Mutex<WorkerEventsCache>,
@@ -208,22 +207,21 @@ pub struct WorkerEvents {
 
 impl WorkerEvents {
     pub fn new(log: Arc<EventLog>) -> WorkerEvents {
-        WorkerEvents { log, cache: Mutex::new(WorkerEventsCache { upto: 0, by_worker: Arc::default(), last_used: None }) }
+        WorkerEvents { log, cache: Mutex::new(WorkerEventsCache { upto: 0, by_worker: Arc::default() }) }
     }
 
-    /// Drops the cached index after IDLE_EVICT without metrics or usage queries.
+    /// Drops the cached index only if it grew past `MAX_CACHED_EVENTS`, avoiding full `events.jsonl` rescans on short idle gaps.
     pub fn evict_idle(&self) {
         let mut c = self.cache.lock().unwrap();
-        if c.last_used.is_some_and(|at| at.elapsed() >= IDLE_EVICT) {
+        let total: usize = c.by_worker.values().map(Vec::len).sum();
+        if total > MAX_CACHED_EVENTS {
             c.upto = 0;
             c.by_worker = Arc::default();
-            c.last_used = None;
         }
     }
 
     pub fn get(&self) -> ByWorker {
         let mut c = self.cache.lock().unwrap();
-        c.last_used = Some(Instant::now());
         let upto = self.log.last_id();
         if upto > c.upto {
             let after = c.upto;

@@ -631,7 +631,38 @@ fn sync_inner(
 
     let existing = load_file_states(api, conn.ptr)?;
     let sources = collect_sources(state_dir, extra_memory_dir);
-    let mut seen = HashSet::new();
+
+    // Pre-check whether any source file, deleted path, or events.jsonl actually changed before opening a write tx.
+    let mut dirty_sources: Vec<(&'static str, PathBuf, String, i64, i64)> = Vec::new();
+    let mut seen = HashSet::with_capacity(sources.len());
+    for (source, fpath) in sources {
+        let key = fpath.to_string_lossy().into_owned();
+        seen.insert(key.clone());
+        let Ok(meta) = std::fs::metadata(&fpath) else { continue };
+        let mtime_ns = file_mtime_ns(&meta);
+        let size = meta.len() as i64;
+        if existing.get(&key).is_some_and(|&(m, s, _)| m == mtime_ns && s == size) {
+            continue;
+        }
+        dirty_sources.push((source, fpath, key, mtime_ns, size));
+    }
+    let removed_paths: Vec<(String, String)> = existing
+        .into_iter()
+        .filter(|(p, _)| !seen.contains(p))
+        .map(|(p, (_, _, src))| (p, src))
+        .collect();
+    let events_dirty = {
+        let ev_path = state_dir.join("events.jsonl");
+        let saved_offset = get_meta(api, conn.ptr, "events_offset")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let saved_ino = get_meta(api, conn.ptr, "events_ino")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        match std::fs::metadata(&ev_path) {
+            Ok(meta) => meta.len() != saved_offset || crate::util::dev_ino(&meta).1 != saved_ino,
+            Err(_) => saved_offset > 0 || saved_ino > 0,
+        }
+    };
+    if !stats.rebuilt && dirty_sources.is_empty() && removed_paths.is_empty() && !events_dirty {
+        return Ok(stats);
+    }
 
     api.exec_sql(conn.ptr, "BEGIN IMMEDIATE")?;
     let res = (|| -> Result<(), (i32, String)> {
@@ -644,15 +675,7 @@ fn sync_inner(
             return Err((rc, api.last_error(conn.ptr)));
         }
 
-        for (source, fpath) in sources {
-            let key = fpath.to_string_lossy().into_owned();
-            seen.insert(key.clone());
-            let Ok(meta) = std::fs::metadata(&fpath) else { continue };
-            let mtime_ns = file_mtime_ns(&meta);
-            let size = meta.len() as i64;
-            if existing.get(&key).is_some_and(|&(m, s, _)| m == mtime_ns && s == size) {
-                continue;
-            }
+        for (source, fpath, key, mtime_ns, size) in dirty_sources {
             if source == "tasks" {
                 if !index_tasks_file(api, conn.ptr, insert_stmt.ptr, &fpath)? {
                     continue;
@@ -681,22 +704,22 @@ fn sync_inner(
             stats.files_indexed += 1;
         }
 
-        for (old_path, (_, _, old_source)) in existing {
-            if !seen.contains(&old_path) {
-                if old_source == "tasks" {
-                    let fname = Path::new(&old_path).file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if !fname.is_empty() {
-                        delete_task_file(api, conn.ptr, fname)?;
-                    }
-                } else {
-                    delete_by_path(api, conn.ptr, &old_path)?;
+        for (old_path, old_source) in removed_paths {
+            if old_source == "tasks" {
+                let fname = Path::new(&old_path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !fname.is_empty() {
+                    delete_task_file(api, conn.ptr, fname)?;
                 }
-                delete_file_state(api, conn.ptr, &old_path)?;
-                stats.files_removed += 1;
+            } else {
+                delete_by_path(api, conn.ptr, &old_path)?;
             }
+            delete_file_state(api, conn.ptr, &old_path)?;
+            stats.files_removed += 1;
         }
 
-        stats.events_indexed = index_events(api, conn.ptr, insert_stmt.ptr, state_dir)?;
+        if events_dirty {
+            stats.events_indexed = index_events(api, conn.ptr, insert_stmt.ptr, state_dir)?;
+        }
         Ok(())
     })();
 

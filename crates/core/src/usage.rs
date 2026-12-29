@@ -682,7 +682,7 @@ impl Usage {
         h["source"] = json!("command");
         h["status"] = json!("allowed");
         h["updated"] = json!(now());
-        self.changed(&mut d);
+        self.flush_locked(d);
     }
 
     /// Record a command hook failure without clobbering any previously cached reading for `key`.
@@ -692,7 +692,7 @@ impl Usage {
         h["source"] = json!("command");
         h["error"] = json!(err);
         h["error_at"] = json!(now());
-        self.changed(&mut d);
+        self.flush_locked(d);
     }
 
     /// Background task: poll Antigravity and configured external `usage_command` sources on startup, periodically, and on nudge.
@@ -987,10 +987,14 @@ impl Usage {
         out
     }
 
-    fn changed(&self, d: &mut Value) {
-        save_json(&self.path, d);
-        if let Some(ev) = &self.events {
-            ev.flash(self.snap(d));
+    /// Releases the `data` lock before performing disk `fsync` and SSE flash.
+    fn flush_locked(&self, mut d: std::sync::MutexGuard<'_, Value>) {
+        let snap = self.events.as_ref().map(|_| self.snap(&mut d));
+        let copy = d.clone();
+        drop(d);
+        save_json(&self.path, &copy);
+        if let (Some(ev), Some(s)) = (&self.events, snap) {
+            ev.flash(s);
         }
     }
 
@@ -1021,7 +1025,7 @@ impl Usage {
         h["source"] = json!(key);
         h["status"] = json!(status);
         h["updated"] = json!(now());
-        self.changed(&mut d);
+        self.flush_locked(d);
     }
 
     /// From a rate-limit event of one harness (from: the dispatcher, "seimei", or a shikigami's name; session: its session id): every window's share used and its reset.
@@ -1055,7 +1059,7 @@ impl Usage {
         h["source"] = Value::Null;
         h["status"] = raw["status"].clone();
         h["updated"] = json!(now());
-        self.changed(&mut d);
+        self.flush_locked(d);
     }
 
     /// One chat note per threshold per window period.
@@ -1100,7 +1104,9 @@ impl Usage {
         seen.insert(session.into(), Value::Object(totals.clone()));
         cap_map(seen, 300);
         let Some(base) = base else {
-            save_json(&self.path, &*d);
+            let copy = d.clone();
+            drop(d);
+            save_json(&self.path, &copy);
             return;
         };
         let mut turn: Vec<(String, i64)> =
@@ -1126,7 +1132,7 @@ impl Usage {
         for (k, v) in turn {
             s[&k] = json!(s[&k].as_i64().unwrap_or(0) + v);
         }
-        self.changed(&mut d);
+        self.flush_locked(d);
     }
 
     /// Seed any harness-specific prompt-cache tracker when resuming a session.
@@ -1168,7 +1174,9 @@ impl Usage {
         }
         cache.insert(session.into(), val);
         cap_map(cache, 300);
-        save_json(&self.path, &*d);
+        let copy = d.clone();
+        drop(d);
+        save_json(&self.path, &copy);
     }
 
     /// Check new `PLANNER_RESPONSE` steps for an Antigravity session and return any prompt cache invalidation notices.
@@ -1446,8 +1454,8 @@ impl Usage {
         let at = now();
         let day = crate::cost::day_start(at);
         let rollups = self.harness_rollups(cost, agy_root, codex_root, at, day);
-        let mut doc = if self.is_harness_active(harness::KIND) {
-            cost.summary(self.week_resets())
+        let mut doc = if let Some(builtin) = rollups.iter().find(|h| h.key == harness::KIND) {
+            cost.summary_from(&builtin.rollup, day, builtin.week, builtin.has_wk)
         } else {
             json!({
                 "harness": null,

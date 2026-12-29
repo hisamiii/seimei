@@ -609,9 +609,6 @@ impl EventLog {
         drop(g);
         let mut out = vec![];
         scan_disk_from(&self.path, (last > 0).then(|| last.saturating_add(1)), |trimmed| {
-            if last > 0 && parse_id(trimmed).is_some_and(|eid| eid <= last) {
-                return true;
-            }
             if let Ok(ev) = serde_json::from_slice::<Value>(trimmed)
                 && id(&ev) > last
             {
@@ -753,9 +750,6 @@ impl EventLog {
         };
         let mut rev = Vec::with_capacity(limit.min(4096));
         let _ = visit_lines_rev(&mut file, 0, stop_at, |line| {
-            if parse_id(line).is_some_and(|eid| eid >= upper) {
-                return true;
-            }
             if let Ok(ev) = serde_json::from_slice::<Value>(line) {
                 if id(&ev) >= upper {
                     return true;

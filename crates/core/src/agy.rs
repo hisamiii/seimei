@@ -38,6 +38,8 @@ const TAIL: u64 = 16 << 20;
 const BRIEF_TAIL: u64 = 512 << 10;
 /// Maximum timeline events returned per session page response (matching `sessions::timeline` and client `PAGE_KEEP`).
 const PAGE_EVENTS: usize = 400;
+/// Maximum parsed steps retained in `CachedSteps` (covers `PAGE_EVENTS` without keeping 50-80 MiB of parsed JSON).
+const STEPS_KEEP: usize = 600;
 /// Maximum entries kept in the per-path brief cache.
 const BRIEF_CACHE_CAP: usize = 32;
 /// Maximum entries kept in the parsed tail-step cache for active views.
@@ -81,6 +83,13 @@ impl CachedBrief {
 
 struct CachedSteps {
     stamp: u64,
+    steps: Arc<Vec<Value>>,
+}
+
+struct CachedMerged {
+    tr_stamp: u64,
+    db_stamp: u64,
+    wal_stamp: u64,
     steps: Arc<Vec<Value>>,
 }
 
@@ -131,13 +140,18 @@ impl<T> Slot<T> {
 struct AgySessionCache {
     brief: Option<Slot<CachedBrief>>,
     steps: Option<Slot<CachedSteps>>,
+    merged: Option<Slot<CachedMerged>>,
     db_tail: Option<Slot<CachedDbTail>>,
     cursor: Option<Slot<TranscriptCursor>>,
 }
 
 impl AgySessionCache {
     fn is_empty(&self) -> bool {
-        self.brief.is_none() && self.steps.is_none() && self.db_tail.is_none() && self.cursor.is_none()
+        self.brief.is_none()
+            && self.steps.is_none()
+            && self.merged.is_none()
+            && self.db_tail.is_none()
+            && self.cursor.is_none()
     }
 }
 
@@ -207,6 +221,7 @@ pub fn evict_idle() {
     let mut cache = SESSION_CACHE.lock().unwrap();
     cache.retain(|_, e| {
         drop_stale(&mut e.steps);
+        drop_stale(&mut e.merged);
         drop_stale(&mut e.db_tail);
         drop_stale(&mut e.brief);
         if let Some(s) = e.cursor.as_mut()
@@ -796,14 +811,32 @@ fn read_steps_tail(path: &Path, tail: u64) -> Result<Vec<Value>, String> {
             out.push(step);
         }
     }
+    if out.len() > STEPS_KEEP {
+        let drop = out.len() - STEPS_KEEP;
+        out.drain(..drop);
+    }
     Ok(out)
 }
 
 /// Read and cache the parsed `TAIL` steps of `path`, overlaid with live unflushed SQLite rows when available.
 fn read_steps_cached(path: &Path, db: Option<&Path>) -> Result<Arc<Vec<Value>>, String> {
     let stamp = sessions::file_stamp(path);
+    if let Some(db_path) = db {
+        let (db_stamp, wal_stamp) = db_stamps(db_path);
+        let mut cache = SESSION_CACHE.lock().unwrap();
+        if let Some(hit) = cache
+            .get_mut(path)
+            .and_then(|e| e.merged.as_mut())
+            .filter(|h| h.val.tr_stamp == stamp && h.val.db_stamp == db_stamp && h.val.wal_stamp == wal_stamp)
+        {
+            return Ok(hit.touch().steps.clone());
+        }
+    }
     let base = if stamp == 0 {
-        clear_slot(path, |e| e.steps = None);
+        clear_slot(path, |e| {
+            e.steps = None;
+            e.merged = None;
+        });
         Arc::new(vec![])
     } else {
         let cached = {
@@ -824,7 +857,10 @@ fn read_steps_cached(path: &Path, db: Option<&Path>) -> Result<Arc<Vec<Value>>, 
             let steps = match read_steps_tail(path, TAIL) {
                 Ok(s) => Arc::new(s),
                 Err(_) if !path.exists() => {
-                    clear_slot(path, |e| e.steps = None);
+                    clear_slot(path, |e| {
+                        e.steps = None;
+                        e.merged = None;
+                    });
                     Arc::new(vec![])
                 }
                 Err(e) => return Err(e),
@@ -837,11 +873,18 @@ fn read_steps_cached(path: &Path, db: Option<&Path>) -> Result<Arc<Vec<Value>>, 
     let Some(db_path) = db else {
         return Ok(base);
     };
+    let (db_stamp, wal_stamp) = db_stamps(db_path);
     let overlay = read_db_tail_cached(db_path, overlay_watermark(&base));
-    if overlay.is_empty() {
-        return Ok(base);
-    }
-    Ok(Arc::new(merge_steps(&base, &overlay)))
+    let merged = if overlay.is_empty() { base } else { Arc::new(merge_steps(&base, &overlay)) };
+    let mut cache = SESSION_CACHE.lock().unwrap();
+    cache_put(
+        &mut cache,
+        path,
+        STEPS_CACHE_CAP,
+        |e| &mut e.merged,
+        CachedMerged { tr_stamp: stamp, db_stamp, wal_stamp, steps: merged.clone() },
+    );
+    Ok(merged)
 }
 
 /// Read and cache a session's list-row summary from its transcript and live SQLite WAL tail.

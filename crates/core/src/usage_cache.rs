@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,11 +17,18 @@ use crate::cost::{
 };
 use crate::util::{has_bytes, now, parse_rfc3339, write_json_compact};
 
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 pub(crate) const RETAIN_RAW: f64 = 86400.0;
 pub(crate) const RETAIN_BUCKETS: f64 = 14.0 * 86400.0;
+/// Age out folded message-id hashes after 60 days (and cap per-entry) so `folded_ids` never grows unbounded.
+pub(crate) const RETAIN_FOLDED: f64 = 60.0 * 86400.0;
+const MAX_FOLDED_IDS: usize = 4096;
 pub(crate) const BUCKET_SECS: i64 = 3600;
 pub(crate) const IDLE_EVICT: Duration = Duration::from_secs(120);
+/// Minimum interval between disk writes of a transcript cache file (dirty data also flushes on idle eviction and Drop).
+const SAVE_COOLDOWN: Duration = Duration::from_secs(60);
+/// Minimum interval between filesystem walks in `HarnessCache::sync_root`.
+const HARNESS_RESCAN: Duration = Duration::from_secs(10);
 
 /// One session's aggregated spend and metadata over a queried period.
 #[derive(Clone, Default)]
@@ -169,13 +176,47 @@ pub(crate) struct Entry {
     prev_before_recent: HashMap<String, CacheTurn>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) recent_turns: Vec<CacheTurn>,
+    /// Folded message-id hashes with their hourly bucket timestamp so entries age out past `RETAIN_BUCKETS`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) folded_ids: Vec<u64>,
+    pub(crate) folded_ids: Vec<(i64, u64)>,
+    /// Last parsed byte offset and Codex cumulative token watermark for incremental tail parsing.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    byte_offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_prev: Option<(u64, [u64; 4])>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    codex_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    codex_effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    codex_cwd: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_compacted: bool,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Entry {
     fn resolve_sid<'a>(&'a self, key: &'a str) -> &'a str {
         if key.is_empty() { &self.sid } else { key }
+    }
+
+    fn append_turns(&mut self, turns: Vec<CacheTurn>) {
+        for mut turn in turns {
+            let sid = if turn.sid.is_empty() { self.sid.clone() } else { turn.sid.clone() };
+            if turn.t > 0.0 {
+                self.first_ts = if self.first_ts == 0.0 { turn.t } else { self.first_ts.min(turn.t) };
+            }
+            let info = self.sessions.entry(sid.clone()).or_default();
+            info.note_ts(turn.t);
+            if !turn.model.is_empty() {
+                info.model = turn.model.clone();
+            }
+            turn.sid = if sid == self.sid { String::new() } else { sid };
+            self.recent_turns.push(turn);
+        }
     }
 
     fn from_parsed(
@@ -195,19 +236,7 @@ impl Entry {
             sessions: parsed.sessions,
             ..Entry::default()
         };
-        for mut turn in parsed.turns {
-            let sid = if turn.sid.is_empty() { entry.sid.clone() } else { turn.sid.clone() };
-            if turn.t > 0.0 {
-                entry.first_ts = if entry.first_ts == 0.0 { turn.t } else { entry.first_ts.min(turn.t) };
-            }
-            let info = entry.sessions.entry(sid.clone()).or_default();
-            info.note_ts(turn.t);
-            if !turn.model.is_empty() {
-                info.model = turn.model.clone();
-            }
-            turn.sid = if sid == entry.sid { String::new() } else { sid };
-            entry.recent_turns.push(turn);
-        }
+        entry.append_turns(parsed.turns);
         entry.evict(cutoff_raw, cutoff_buckets, explicit_ttl, dedupe);
         entry
     }
@@ -221,8 +250,9 @@ impl Entry {
         for turn in self.recent_turns.drain(..) {
             if turn.t < cutoff_raw {
                 changed = true;
-                if dedupe && !turn.msg_id.is_empty() {
-                    self.folded_ids.push(hash_id(&turn.msg_id));
+                if dedupe && !turn.msg_id.is_empty() && turn.t >= cutoff_buckets - (RETAIN_FOLDED - RETAIN_BUCKETS) {
+                    let hour = (turn.t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
+                    self.folded_ids.push((hour, hash_id(&turn.msg_id)));
                 }
                 let (usd, mkey, tok) = turn.spend_cost();
                 if turn.t >= cutoff_buckets {
@@ -275,7 +305,14 @@ impl Entry {
 
         let before_cb = self.hourly_cache.len();
         self.hourly_cache.retain(|(h, _)| (*h as f64) >= cutoff_buckets);
-        changed || self.hourly_cache.len() != before_cb
+        let cutoff_folded = cutoff_buckets - (RETAIN_FOLDED - RETAIN_BUCKETS);
+        let before_fi = self.folded_ids.len();
+        self.folded_ids.retain(|(h, _)| (*h as f64) >= cutoff_folded);
+        if self.folded_ids.len() > MAX_FOLDED_IDS {
+            let drop = self.folded_ids.len() - MAX_FOLDED_IDS;
+            self.folded_ids.drain(..drop);
+        }
+        changed || self.hourly_cache.len() != before_cb || self.folded_ids.len() != before_fi
     }
 
     fn add_models_since(&self, start: f64, out: &mut HashMap<String, Spend>) {
@@ -354,9 +391,21 @@ pub(crate) struct TranscriptCache {
     dedupe: bool,
     pub(crate) files: Option<HashMap<PathBuf, Entry>>,
     pub(crate) last_used: Option<Instant>,
+    pub(crate) last_save: Option<Instant>,
     pub(crate) dirty: bool,
     #[cfg(test)]
     scans: usize,
+}
+
+impl Drop for TranscriptCache {
+    fn drop(&mut self) {
+        if self.dirty
+            && let (Some(path), Some(files)) = (self.path.as_deref(), self.files.as_ref())
+        {
+            let _ = save_cache(path, files);
+            self.dirty = false;
+        }
+    }
 }
 
 impl TranscriptCache {
@@ -367,6 +416,7 @@ impl TranscriptCache {
             dedupe,
             files: None,
             last_used: None,
+            last_save: None,
             dirty: false,
             #[cfg(test)]
             scans: 0,
@@ -397,12 +447,22 @@ impl TranscriptCache {
                 return;
             }
             self.dirty = false;
+            self.last_save = Some(Instant::now());
         }
         self.files = None;
         self.last_used = None;
     }
 
     pub(crate) fn sync(&mut self, paths: Vec<(PathBuf, String)>, parse: ParseFileFn) {
+        self.sync_with(paths, parse, None);
+    }
+
+    fn sync_with(
+        &mut self,
+        paths: Vec<(PathBuf, String)>,
+        parse: ParseFileFn,
+        delta: Option<fn(&Path, &mut Entry) -> bool>,
+    ) {
         let at = now();
         let (cutoff_raw, cutoff_buckets) = (at - RETAIN_RAW, at - RETAIN_BUCKETS);
         let (explicit_ttl, dedupe, cache_path) = (self.explicit_ttl, self.dedupe, self.path.clone());
@@ -422,21 +482,34 @@ impl TranscriptCache {
         let prev_count = files.len();
         let mut kept: HashMap<PathBuf, Entry> = HashMap::with_capacity(disk.len());
         let mut changed = Vec::new();
+        let mut delta_scanned = 0usize;
         for (path, sid, sig) in disk {
             match files.remove(&path) {
                 Some(c) if (c.ino, c.len, c.mtime, c.mtime_nsec) == sig => {
                     kept.insert(path, c);
                 }
+                Some(mut c) if !dedupe && c.ino == sig.0 && sig.1 > c.len && c.byte_offset > 0 && delta.is_some() => {
+                    if delta.unwrap()(&path, &mut c) {
+                        c.len = sig.1;
+                        c.mtime = sig.2;
+                        c.mtime_nsec = sig.3;
+                        c.evict(cutoff_raw, cutoff_buckets, explicit_ttl, dedupe);
+                        kept.insert(path, c);
+                        delta_scanned += 1;
+                    } else {
+                        changed.push((path, sid, sig));
+                    }
+                }
                 _ => changed.push((path, sid, sig)),
             }
         }
-        let mut dirty = !files.is_empty() || !changed.is_empty() || kept.len() != prev_count;
-        let scanned = changed.len();
+        let mut dirty = !files.is_empty() || !changed.is_empty() || delta_scanned > 0 || kept.len() != prev_count;
+        let scanned = changed.len() + delta_scanned;
 
         let (mut seen_folded, mut live_best) = (HashSet::new(), HashMap::new());
         if dedupe && !changed.is_empty() {
             for (p, e) in &kept {
-                seen_folded.extend(e.folded_ids.iter().copied());
+                seen_folded.extend(e.folded_ids.iter().map(|(_, h)| *h));
                 for t in &e.recent_turns {
                     if !t.msg_id.is_empty() {
                         live_best.insert(t.msg_id.clone(), (p.clone(), t.output));
@@ -475,7 +548,12 @@ impl TranscriptCache {
                     true
                 });
             }
-            kept.insert(path, Entry::from_parsed(parsed, sig, cutoff_raw, cutoff_buckets, explicit_ttl, dedupe));
+            let mut entry = Entry::from_parsed(parsed, sig, cutoff_raw, cutoff_buckets, explicit_ttl, dedupe);
+            if delta.is_some() {
+                // Capture incremental Codex cursor watermark when performing a full parse.
+                seed_codex_cursor(&path, &mut entry);
+            }
+            kept.insert(path, entry);
         }
 
         for entry in kept.values_mut() {
@@ -486,7 +564,17 @@ impl TranscriptCache {
         *files = kept;
 
         if dirty || self.dirty {
-            self.dirty = cache_path.as_deref().is_none_or(|p| !save_cache(p, self.files.as_ref().unwrap()));
+            let save_due = self.last_save.is_none_or(|t| t.elapsed() >= SAVE_COOLDOWN);
+            if save_due && let Some(p) = cache_path.as_deref() {
+                if save_cache(p, self.files.as_ref().unwrap()) {
+                    self.dirty = false;
+                    self.last_save = Some(Instant::now());
+                } else {
+                    self.dirty = true;
+                }
+            } else {
+                self.dirty = true;
+            }
         }
         #[cfg(test)]
         {
@@ -633,23 +721,54 @@ pub struct HarnessCache {
     inner: TranscriptCache,
     collect: fn(&Path) -> Vec<(PathBuf, String)>,
     parse: ParseFileFn,
+    delta: Option<fn(&Path, &mut Entry) -> bool>,
+    last_sync: Option<Instant>,
+    last_root: Option<PathBuf>,
+    rescan: Duration,
 }
 
 impl HarnessCache {
     pub fn agy(path: PathBuf) -> HarnessCache {
-        HarnessCache { inner: TranscriptCache::open(Some(path), false, false), collect: collect_agy, parse: parse_agy_transcript }
+        HarnessCache {
+            inner: TranscriptCache::open(Some(path), false, false),
+            collect: collect_agy,
+            parse: parse_agy_transcript,
+            delta: None,
+            last_sync: None,
+            last_root: None,
+            rescan: HARNESS_RESCAN,
+        }
     }
 
     pub fn codex(path: PathBuf) -> HarnessCache {
-        HarnessCache { inner: TranscriptCache::open(Some(path), false, false), collect: collect_codex, parse: parse_codex_transcript }
+        HarnessCache {
+            inner: TranscriptCache::open(Some(path), false, false),
+            collect: collect_codex,
+            parse: parse_codex_transcript,
+            delta: Some(parse_codex_delta),
+            last_sync: None,
+            last_root: None,
+            rescan: HARNESS_RESCAN,
+        }
     }
 
     pub fn evict_idle(&mut self) {
         self.inner.evict_idle();
+        if self.inner.files.is_none() {
+            self.last_sync = None;
+        }
     }
 
     fn sync_root(&mut self, root: &Path) {
-        self.inner.sync((self.collect)(root), self.parse);
+        if self.last_root.as_deref() == Some(root)
+            && self.last_sync.is_some_and(|t| t.elapsed() < self.rescan)
+            && self.inner.files.is_some()
+        {
+            return;
+        }
+        self.inner.sync_with((self.collect)(root), self.parse, self.delta);
+        self.last_sync = Some(Instant::now());
+        self.last_root = Some(root.to_path_buf());
     }
 
     pub fn rollup(&mut self, root: &Path, day: f64, week: f64) -> HarnessRollup {
@@ -752,19 +871,34 @@ fn codex_tok4(v: &Value) -> [u64; 4] {
     ]
 }
 
-fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
-    let Ok(file) = File::open(path) else {
-        return ParsedFile { sid: fallback_sid.to_string(), sessions: HashMap::new(), turns: vec![] };
-    };
+fn parse_codex_from(
+    path: &Path,
+    start_offset: u64,
+    sid: &mut String,
+    model: &mut String,
+    effort: &mut String,
+    cwd: &mut String,
+    prev_tot: &mut Option<(u64, [u64; 4])>,
+    compacted: &mut bool,
+) -> Option<(Vec<CacheTurn>, u64)> {
+    let mut file = File::open(path).ok()?;
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return None;
+    }
     let (mut reader, mut buf) = (BufReader::new(file), Vec::new());
-    let (mut sid, mut model, mut effort, mut cwd) = (fallback_sid.to_string(), String::new(), String::new(), String::new());
-    let (mut turns, mut prev_tot, mut compacted) = (Vec::new(), None::<(u64, [u64; 4])>, false);
+    let mut offset = start_offset;
+    let mut turns = Vec::new();
 
     loop {
         buf.clear();
-        if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
+        let n = reader.read_until(b'\n', &mut buf).unwrap_or(0);
+        if n == 0 {
             break;
         }
+        if !buf.ends_with(b"\n") {
+            break;
+        }
+        offset += n as u64;
         if ![b"\"token_count\"".as_slice(), b"\"turn_context\"", b"\"session_meta\"", b"\"compacted\"", b"\"context_compacted\""]
             .into_iter()
             .any(|needle| has_bytes(&buf, needle))
@@ -777,37 +911,37 @@ fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
         match v["type"].as_str().unwrap_or("") {
             "session_meta" => {
                 if let Some(id) = non_empty("id").or_else(|| non_empty("session_id")) {
-                    sid = id;
+                    *sid = id;
                 }
                 if let Some(c) = non_empty("cwd") {
-                    cwd = c;
+                    *cwd = c;
                 }
             }
             "turn_context" => {
                 if let Some(m) = non_empty("model") {
-                    model = m;
+                    *model = m;
                 }
                 if let Some(e) = non_empty("effort") {
-                    effort = e;
+                    *effort = e;
                 }
                 if let Some(c) = non_empty("cwd") {
-                    cwd = c;
+                    *cwd = c;
                 }
             }
-            "compacted" => compacted = true,
+            "compacted" => *compacted = true,
             "event_msg" => match p["type"].as_str().unwrap_or("") {
-                "context_compacted" => compacted = true,
+                "context_compacted" => *compacted = true,
                 "token_count" => {
                     let (tot, last) = (&p["info"]["total_token_usage"], &p["info"]["last_token_usage"]);
                     let [d_in_all, d_cached, d_write, d_out] = if tot.is_object() {
                         let t_total = tot["total_tokens"].as_u64().unwrap_or(0);
                         let cur = codex_tok4(tot);
-                        let delta = match prev_tot {
+                        let delta = match *prev_tot {
                             Some((pt, _)) if t_total <= pt => continue,
                             Some((_, prev)) => std::array::from_fn(|i| cur[i].saturating_sub(prev[i])),
                             None => cur,
                         };
-                        prev_tot = Some((t_total, cur));
+                        *prev_tot = Some((t_total, cur));
                         delta
                     } else if last.is_object() {
                         codex_tok4(last)
@@ -826,7 +960,7 @@ fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
                         cache_read: d_cached,
                         cache_write: d_write,
                         output: d_out,
-                        compacted: std::mem::take(&mut compacted),
+                        compacted: std::mem::take(compacted),
                         ..CacheTurn::default()
                     });
                 }
@@ -835,7 +969,61 @@ fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
             _ => {}
         }
     }
+    Some((turns, offset))
+}
 
+fn seed_codex_cursor(path: &Path, entry: &mut Entry) {
+    let mut sid = entry.sid.clone();
+    let (mut model, mut effort, mut cwd) = (String::new(), String::new(), String::new());
+    let (mut prev_tot, mut compacted) = (None, false);
+    if let Some((_, offset)) =
+        parse_codex_from(path, 0, &mut sid, &mut model, &mut effort, &mut cwd, &mut prev_tot, &mut compacted)
+    {
+        entry.byte_offset = offset;
+        entry.codex_prev = prev_tot;
+        entry.codex_model = model;
+        entry.codex_effort = effort;
+        entry.codex_cwd = cwd;
+        entry.codex_compacted = compacted;
+    }
+}
+
+fn parse_codex_delta(path: &Path, entry: &mut Entry) -> bool {
+    let Some((turns, new_offset)) = parse_codex_from(
+        path,
+        entry.byte_offset,
+        &mut entry.sid,
+        &mut entry.codex_model,
+        &mut entry.codex_effort,
+        &mut entry.codex_cwd,
+        &mut entry.codex_prev,
+        &mut entry.codex_compacted,
+    ) else {
+        return false;
+    };
+    entry.byte_offset = new_offset;
+    if !entry.codex_model.is_empty() || !entry.codex_effort.is_empty() || !entry.codex_cwd.is_empty() {
+        let info = entry.sessions.entry(entry.sid.clone()).or_default();
+        if !entry.codex_model.is_empty() {
+            info.model = entry.codex_model.clone();
+        }
+        if !entry.codex_effort.is_empty() {
+            info.effort = entry.codex_effort.clone();
+        }
+        if !entry.codex_cwd.is_empty() {
+            info.cwd = entry.codex_cwd.clone();
+        }
+    }
+    entry.append_turns(turns);
+    true
+}
+
+fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
+    let (mut sid, mut model, mut effort, mut cwd) = (fallback_sid.to_string(), String::new(), String::new(), String::new());
+    let (mut prev_tot, mut compacted) = (None, false);
+    let turns = parse_codex_from(path, 0, &mut sid, &mut model, &mut effort, &mut cwd, &mut prev_tot, &mut compacted)
+        .map(|(t, _)| t)
+        .unwrap_or_default();
     let mut sessions = HashMap::new();
     if !effort.is_empty() || !cwd.is_empty() || !model.is_empty() {
         sessions.insert(sid.clone(), SessionInfo { model, effort, cwd, ..SessionInfo::default() });
@@ -1145,8 +1333,9 @@ mod tests {
         assert_eq!(r.sessions_day[0].spend.output, 50);
         assert_eq!(c2.inner.scans, 0);
 
-        // Appending a new step invalidates the entry and updates the cache on disk.
+        // Appending a new step invalidates the entry and updates the cache on disk (bypass 10s rescan throttle).
         std::fs::write(&transcript, format!("{}\n{}\n", step(1, 50), step(2, 75))).unwrap();
+        c2.rescan = Duration::ZERO;
         let r = c2.rollup(&root, day, day);
         assert_eq!((r.sessions_day[0].spend.calls, r.sessions_day[0].spend.output), (2, 125));
         assert_eq!(c2.inner.scans, 1);
