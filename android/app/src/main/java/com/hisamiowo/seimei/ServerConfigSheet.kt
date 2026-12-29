@@ -1,6 +1,10 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.*
 import androidx.compose.material3.*
@@ -165,10 +169,14 @@ private fun buildPayload(d: Map<String, String>, baseCfg: JSONObject): Result<JS
   return Result.success(JSONObject().put("config", root))
 }
 
+@Composable
 private fun sectionShape(i: Int, n: Int, open: Int): Shape {
-  if (open < 0) return segment(i, n)
-  val top = if (i == 0 || i == open || i == open + 1) 16.dp else 4.dp
-  val bottom = if (i == n - 1 || i == open || i == open - 1) 16.dp else 4.dp
+  val targetTop = if (open < 0) (if (i == 0) 16.dp else 4.dp) else if (i == 0 || i == open || i == open + 1) 16.dp else 4.dp
+  val targetBot =
+    if (open < 0) (if (i == n - 1) 16.dp else 4.dp) else if (i == n - 1 || i == open || i == open - 1) 16.dp else 4.dp
+  val spec = if (reducedMotion()) snap<Dp>() else ExpressiveMotion.fastSpatial()
+  val top by animateDpAsState(targetTop, spec, label = "cfgTop")
+  val bottom by animateDpAsState(targetBot, spec, label = "cfgBot")
   return RoundedCornerShape(top, top, bottom, bottom)
 }
 
@@ -198,17 +206,32 @@ private fun Fields(fields: List<FieldSpec>, draft: Map<String, String>, onDraft:
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PluginsField(draft: Map<String, String>, onDraft: (Map<String, String>) -> Unit) {
+  val cs = Colors
+  val still = reducedMotion()
+  val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
+  val colorSpec = if (still) snap<Color>() else ExpressiveMotion.fastEffects()
   val enabled = draft["plugins.enabled"].orEmpty().split(",").filter { it.isNotEmpty() }
-  FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+  FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
     for (p in BUILTIN_PLUGINS) {
-      FilterChip(
-        selected = p in enabled,
-        onClick = {
-          val next = if (p in enabled) enabled - p else enabled + p
-          onDraft(draft + ("plugins.enabled" to next.joinToString(",")))
-        },
-        label = { Text(p) }
-      )
+      val on = p in enabled
+      val src = remember { MutableInteractionSource() }
+      val pressed by src.collectIsPressedAsState()
+      val r by animateDpAsState(if (pressed) 8.dp else if (on) 20.dp else 12.dp, cornerSpec, label = "plugR")
+      val bg by animateColorAsState(if (on) cs.primaryContainer else cs.surfaceContainer, colorSpec, label = "plugBg")
+      val fg by animateColorAsState(if (on) cs.onPrimaryContainer else cs.onSurfaceVariant, colorSpec, label = "plugFg")
+      Box(
+        Modifier.heightIn(min = 40.dp)
+          .clip(RoundedCornerShape(r))
+          .background(bg)
+          .clickable(interactionSource = src, indication = LocalIndication.current) {
+            val next = if (on) enabled - p else enabled + p
+            onDraft(draft + ("plugins.enabled" to next.joinToString(",")))
+          }
+          .padding(horizontal = 14.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+      ) {
+        Text(p, style = Type.labelLarge, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium, color = fg)
+      }
     }
   }
   Fields(PLUGIN_FIELDS, draft, onDraft)
@@ -352,7 +375,7 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
       }
     else if (loadError != null) {
       Text(loadError ?: "Could not load config", style = Type.bodyMedium, color = Colors.error)
-      OutlinedButton({ reloadRound++ }) { Text("Retry") }
+      FilledTonalButton({ reloadRound++ }) { Text("Retry") }
     } else {
       ConnectedButtonGroup(
         listOf("form" to "Sections", "toml" to "Source"),
@@ -431,7 +454,8 @@ private fun Banner(bg: Color, fg: Color, title: String, detail: String = "") {
 private fun ConfigSection(title: String, expanded: Boolean, shape: Shape, toggle: () -> Unit,
   content: @Composable () -> Unit
 ) {
-  Column(Modifier.fillMaxWidth().clip(shape).background(Colors.surfaceContainerHigh)) {
+  val sizeSpec = if (reducedMotion()) snap<IntSize>() else ExpressiveMotion.defaultSpatial()
+  Column(Modifier.fillMaxWidth().clip(shape).background(Colors.surfaceContainerHigh).animateContentSize(sizeSpec)) {
     ListRow(
       RoundedCornerShape(0.dp),
       bg = Color.Transparent,

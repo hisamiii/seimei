@@ -438,7 +438,7 @@ private fun TaskRow(vm: Seimei, t: Task, shape: Shape, kind: String, inset: Bool
 @Composable
 private fun SwipeToTick(vm: Seimei, t: Task, shape: Shape, content: @Composable () -> Unit) {
   if (!t.you || t.state == "done") return content()
-  SwipeAction({ vm.tick(t.id, true) }, "Done", Icons.check, shape) { content() }
+  SwipeAction({ vm.tick(t.id, true) }, "Done", Icons.check, shape, gap = 0.dp) { content() }
 }
 
 @Composable
@@ -489,6 +489,10 @@ private fun ProjectRow(p: Project, open: Boolean, shape: Shape, sub: String? = n
     sub
       ?: if (p.live.isEmpty()) if (p.done.size == 1) "1 done" else "${p.done.size} done"
       else summary(p).joinToString(", ") { it.first }
+  val deg by
+    animateFloatAsState(if (open) 180f else 0f, if (reducedMotion()) snap() else ExpressiveMotion.fastSpatial(),
+      label = "projChev"
+    )
   ListRow(
     shape,
     Modifier.semantics(mergeDescendants = true) {
@@ -499,7 +503,8 @@ private fun ProjectRow(p: Project, open: Boolean, shape: Shape, sub: String? = n
     onClick = onClick,
     minHeight = 64.dp,
     padding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-    trailing = { Icon(if (open) Icons.expand else Icons.chev, null, Modifier.size(20.dp), tint = Palette.text3) }
+    selected = open && sub == null,
+    trailing = { Icon(Icons.expand, null, Modifier.size(20.dp).rotate(deg), tint = Palette.text3) }
   ) {
     Text(p.name, style = Type.bodyLarge, fontWeight = FontWeight.SemiBold,
       color = if (sub != null) Palette.text2 else Colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis

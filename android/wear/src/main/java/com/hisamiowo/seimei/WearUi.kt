@@ -1,7 +1,9 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
+import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.*
 import androidx.compose.runtime.*
@@ -39,23 +41,33 @@ private val WearTypography = Typography(defaultFontFamily = Sans)
 fun WearTheme(name: String, custom: org.json.JSONObject? = null, content: @Composable () -> Unit) {
   val ctx = LocalContext.current
   val t = remember(name, custom) { resolveTheme(ctx, name, true, custom = custom, materialYou = false) }
+  val dyn = if (name == "material-you") dynamicColorScheme(ctx) else null
   val cs =
-    remember(t) {
-      val secondary = mix(t.primary, t.text2, 0.45f)
-      ColorScheme(primary = t.primary, primaryDim = mix(t.primary, t.surface, 0.80f),
-        primaryContainer = t.primaryContainer, onPrimary = t.onPrimary, onPrimaryContainer = t.onPrimaryContainer,
-        secondary = secondary, secondaryDim = mix(secondary, t.surface, 0.80f), secondaryContainer = t.tonal,
-        onSecondary = onTone(secondary), onSecondaryContainer = t.onTonal, tertiary = t.warn,
-        tertiaryDim = mix(t.warn, t.surface, 0.80f), tertiaryContainer = t.warnContainer, onTertiary = t.onWarn,
-        onTertiaryContainer = t.onWarnContainer, surfaceContainerLow = Color.Black, surfaceContainer = t.container,
-        surfaceContainerHigh = t.containerHigh, onSurface = t.text, onSurfaceVariant = t.text2, outline = t.outline,
-        outlineVariant = t.containerHighest, background = Color.Black, onBackground = t.text, error = t.error,
-        errorDim = mix(t.error, t.surface, 0.80f), errorContainer = t.errorContainer, onError = t.onError,
-        onErrorContainer = t.onErrorContainer
-      )
+    remember(t, dyn) {
+      if (dyn != null) {
+        dyn.copy(background = Color.Black, surfaceContainerLow = Color.Black)
+      } else {
+        val secondary = mix(t.primary, t.text2, 0.45f)
+        ColorScheme(primary = t.primary, primaryDim = mix(t.primary, t.surface, 0.80f),
+          primaryContainer = t.primaryContainer, onPrimary = t.onPrimary, onPrimaryContainer = t.onPrimaryContainer,
+          secondary = secondary, secondaryDim = mix(secondary, t.surface, 0.80f), secondaryContainer = t.tonal,
+          onSecondary = onTone(secondary), onSecondaryContainer = t.onTonal, tertiary = t.warn,
+          tertiaryDim = mix(t.warn, t.surface, 0.80f), tertiaryContainer = t.warnContainer, onTertiary = t.onWarn,
+          onTertiaryContainer = t.onWarnContainer, surfaceContainerLow = Color.Black, surfaceContainer = t.container,
+          surfaceContainerHigh = t.containerHigh, onSurface = t.text, onSurfaceVariant = t.text2, outline = t.outline,
+          outlineVariant = t.containerHighest, background = Color.Black, onBackground = t.text, error = t.error,
+          errorDim = mix(t.error, t.surface, 0.80f), errorContainer = t.errorContainer, onError = t.onError,
+          onErrorContainer = t.onErrorContainer
+        )
+      }
     }
   MaterialTheme(colorScheme = cs, typography = WearTypography, motionScheme = MotionScheme.expressive()) {
-    CompositionLocalProvider(LocalT provides t, LocalTokens provides t, content = content)
+    CompositionLocalProvider(
+      LocalT provides t,
+      LocalTokens provides t,
+      LocalExtra provides Extra(t.ok, t.warn, t.text2, t.text3),
+      content = content
+    )
   }
 }
 
@@ -74,15 +86,17 @@ fun bezelBottomInset(hasEdgeButton: Boolean = false): Dp =
 @Composable fun ambient() = LocalAmbientModeManager.current?.currentAmbientMode is AmbientMode.Ambient
 
 @Composable
-private fun wearTypeFor(size: TextUnit): TextStyle =
-  when {
-    size >= TITLE -> Type.titleMedium
-    size >= BODY1 -> Type.bodyLarge
-    size >= BODY -> Type.bodyMedium
-    size >= SMALL1 -> Type.bodySmall
-    size >= SMALL -> Type.labelMedium
-    else -> Type.labelSmall
+private fun wearTypeFor(size: TextUnit): TextStyle {
+  val ty = MaterialTheme.typography
+  return when {
+    size >= TITLE -> ty.titleMedium
+    size >= BODY1 -> ty.bodyLarge
+    size >= BODY -> ty.bodyMedium
+    size >= SMALL1 -> ty.bodySmall
+    size >= SMALL -> ty.labelMedium
+    else -> ty.labelSmall
   }
+}
 
 @Composable
 fun T(text: String, modifier: Modifier = Modifier, size: TextUnit = BODY, color: Color = LocalT.current.text,
@@ -155,14 +169,28 @@ fun TransformingLazyColumnItemScope.WearRow(name: String, spec: TransformationSp
   lead: (@Composable () -> Unit)? = null, trail: (@Composable RowScope.() -> Unit)? = null,
   weight: FontWeight = FontWeight.Medium, color: Color = LocalT.current.text, onClick: (() -> Unit)? = null
 ) {
+  val src = if (onClick != null) remember { MutableInteractionSource() } else null
+  val pressed = src?.collectIsPressedAsState()?.value ?: false
+  val resolvedShape =
+    if (onClick != null && shape is RoundedCornerShape) {
+      val r by
+        animateDpAsState(if (pressed) 14.dp else 24.dp,
+          if (reducedMotion()) snap() else ExpressiveMotion.fastSpatial(), label = "wearRowR"
+        )
+      RoundedCornerShape(r)
+    } else shape
   Row(
     modifier
       .then(transformMod(spec))
       .fillMaxWidth()
       .heightIn(min = height)
-      .clip(shape)
+      .clip(resolvedShape)
       .background(bg)
-      .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+      .let {
+        if (onClick != null)
+          it.clickable(interactionSource = src, indication = LocalIndication.current, onClick = onClick)
+        else it
+      }
       .padding(horizontal = 12.dp, vertical = 6.dp),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(8.dp)

@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.lazy.*
@@ -112,7 +113,11 @@ private fun StepList(steps: List<ActivityStep>, vm: Seimei, thoughtOnly: Boolean
 
 @Composable
 private fun Chevron(open: Boolean, size: Dp = 20.dp, tint: Color = Palette.text3) {
-  Icon(Icons.chev, null, Modifier.size(size).rotate(if (open) 90f else 0f), tint = tint)
+  val deg by
+    animateFloatAsState(if (open) 90f else 0f, if (reducedMotion()) snap() else ExpressiveMotion.fastSpatial(),
+      label = "chev"
+    )
+  Icon(Icons.chev, null, Modifier.size(size).rotate(deg), tint = tint)
 }
 
 @Composable
@@ -243,7 +248,17 @@ fun ChatTab(vm: Seimei, lane: String) {
           textAlign = TextAlign.Center
         )
       }
-    if (!followState.on) {
+    val stillJump = reducedMotion()
+    AnimatedVisibility(
+      visible = !followState.on,
+      modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+      enter =
+        if (stillJump) EnterTransition.None
+        else scaleIn(ExpressiveMotion.fastSpatial(), initialScale = 0.85f) + fadeIn(ExpressiveMotion.fastEffects()),
+      exit =
+        if (stillJump) ExitTransition.None
+        else scaleOut(ExpressiveMotion.fastSpatial(), targetScale = 0.85f) + fadeOut(ExpressiveMotion.fastEffects())
+    ) {
           FilledTonalButton(
             onClick = {
               scope.launch {
@@ -257,9 +272,7 @@ fun ChatTab(vm: Seimei, lane: String) {
               }
             },
             modifier =
-              Modifier.align(Alignment.BottomEnd)
-                .padding(16.dp)
-                .height(48.dp)
+              Modifier.height(48.dp)
                 .shadow(3.dp, RoundedCornerShape(16.dp))
                 .semantics(mergeDescendants = true) {
                   contentDescription = if (missed > 0) "Jump to latest, $missed new" else "Jump to latest"
@@ -805,10 +818,12 @@ fun ActivityChip(a: Item.Activity, vm: Seimei, live: JSONObject? = null) {
 fun ThoughtRow(text: String, expandedByDefault: Boolean = false) {
   var open by remember { mutableStateOf(false) }
   val showFull = open || expandedByDefault
+  val sizeSpec = if (reducedMotion()) snap<IntSize>() else ExpressiveMotion.fastSpatial()
   Row(
     Modifier.fillMaxWidth()
       .heightIn(min = if (expandedByDefault) 0.dp else 48.dp)
       .clip(RoundedCornerShape(8.dp))
+      .animateContentSize(sizeSpec)
       .clickable(enabled = !expandedByDefault) { open = !open }
       .padding(vertical = 8.dp, horizontal = 6.dp),
     verticalAlignment = Alignment.Top
@@ -892,7 +907,8 @@ fun LivePill(a: Item.Activity, vm: Seimei, live: JSONObject, open: Boolean, togg
 fun CallRow(c: Call) {
   var open by remember { mutableStateOf(false) }
   val expandable = c.command.isNotEmpty() || (!c.running && c.out.isNotEmpty())
-  Column {
+  val sizeSpec = if (reducedMotion()) snap<IntSize>() else ExpressiveMotion.fastSpatial()
+  Column(Modifier.animateContentSize(sizeSpec)) {
     ListRow(RoundedCornerShape(8.dp), bg = Color.Transparent, onClick = if (expandable) ({ open = !open }) else null,
       minHeight = if (expandable) 48.dp else 0.dp, padding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
     ) {
@@ -1075,7 +1091,11 @@ fun HopCard(h: Item.Hop) {
           )
         }
         Spacer(Modifier.width(6.dp))
-        Icon(Icons.expand, null, Modifier.size(18.dp).rotate(if (open) 180f else 0f), tint = Palette.text3)
+        val deg by
+          animateFloatAsState(if (open) 180f else 0f, if (reducedMotion()) snap() else ExpressiveMotion.fastSpatial(),
+            label = "hopChev"
+          )
+        Icon(Icons.expand, null, Modifier.size(18.dp).rotate(deg), tint = Palette.text3)
       }
     ) {
       Text(
@@ -1731,27 +1751,59 @@ fun ComposerBar(vm: Seimei, draft: String, onDraft: (String) -> Unit, hint: Stri
           if (vm.asrOn) MicSlot(d, target, enabled = enabled) { vm.asrHint(asrChat, draft) }
         }
       Spacer(Modifier.width(8.dp))
-      if (running && !typing)
-        Box(
-          Modifier.size(52.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (stopping) Colors.onSurface.copy(alpha = .12f) else Colors.primaryContainer)
-            .clickable(enabled = !stopping, onClickLabel = if (stopping) "Stopping" else "Stop", onClick = onStop)
-            .semantics { contentDescription = if (stopping) "Stopping" else "Stop" },
-          contentAlignment = Alignment.Center
-        ) {
+      val stillBtn = reducedMotion()
+      AnimatedContent(
+        targetState = running && !typing,
+        transitionSpec = {
+          if (stillBtn) EnterTransition.None togetherWith ExitTransition.None
+          else
+            (scaleIn(ExpressiveMotion.fastSpatial(), initialScale = 0.8f) + fadeIn(ExpressiveMotion.fastEffects()))
+              .togetherWith(
+                scaleOut(ExpressiveMotion.fastSpatial(), targetScale = 0.8f) + fadeOut(ExpressiveMotion.fastEffects())
+              )
+        },
+        label = "sendOrStop"
+      ) { showStop ->
+        val src = remember { MutableInteractionSource() }
+        val pressed by src.collectIsPressedAsState()
+        val cornerSpec = if (stillBtn) snap<Dp>() else ExpressiveMotion.fastSpatial()
+        if (showStop) {
+          val stopR by animateDpAsState(if (pressed) 10.dp else 16.dp, cornerSpec, label = "stopR")
           Box(
-            Modifier.size(16.dp)
-              .clip(RoundedCornerShape(4.dp))
-              .background(if (stopping) Colors.onSurface.copy(alpha = .38f) else Colors.onPrimaryContainer)
-          )
+            Modifier.size(52.dp)
+              .clip(RoundedCornerShape(stopR))
+              .background(if (stopping) Colors.onSurface.copy(alpha = .12f) else Colors.primaryContainer)
+              .clickable(interactionSource = src, indication = LocalIndication.current, enabled = !stopping,
+                onClickLabel = if (stopping) "Stopping" else "Stop", onClick = onStop
+              )
+              .semantics { contentDescription = if (stopping) "Stopping" else "Stop" },
+            contentAlignment = Alignment.Center
+          ) {
+            Box(
+              Modifier.size(16.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (stopping) Colors.onSurface.copy(alpha = .38f) else Colors.onPrimaryContainer)
+            )
+          }
+        } else {
+          val sendR by animateDpAsState(if (pressed) 14.dp else 26.dp, cornerSpec, label = "sendR")
+          val active = typing && enabled
+          val bg = if (active) Colors.primary else Colors.onSurface.copy(alpha = 0.12f)
+          val fg = if (active) Colors.onPrimary else Colors.onSurface.copy(alpha = 0.38f)
+          Box(
+            Modifier.size(52.dp)
+              .clip(RoundedCornerShape(sendR))
+              .background(bg)
+              .clickable(interactionSource = src, indication = LocalIndication.current, enabled = active,
+                onClickLabel = "Send", onClick = onSend
+              )
+              .semantics { contentDescription = "Send" },
+            contentAlignment = Alignment.Center
+          ) {
+            Icon(Icons.send, null, Modifier.size(20.dp), tint = fg)
+          }
         }
-      else
-        FilledIconButton(onSend, Modifier.size(52.dp), enabled = typing && enabled,
-          colors = IconButtonDefaults.filledIconButtonColors()
-        ) {
-          Icon(Icons.send, "Send", Modifier.size(20.dp))
-        }
+      }
     }
   }
 }

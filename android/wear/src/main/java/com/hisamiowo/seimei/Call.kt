@@ -1,6 +1,9 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.*
 import androidx.compose.runtime.*
@@ -18,10 +21,25 @@ fun CallBar(c: VoiceCall, vm: Model) {
   val time = "%d:%02d".format(c.seconds / 60, c.seconds % 60)
   val status = if (c.state == "connecting" || c.state == "reconnecting") c.label else time
   val speed = Voice.speedText(vm.voiceSpeed)
+  val still = reducedMotion()
+  val speedSrc = remember { MutableInteractionSource() }
+  val speedPressed by speedSrc.collectIsPressedAsState()
+  val speedR by
+    animateDpAsState(if (speedPressed) 12.dp else 24.dp, if (still) snap() else ExpressiveMotion.fastSpatial(),
+      label = "wearSpeedR"
+    )
   Column(Modifier.fillMaxWidth(0.86f), horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.spacedBy(4.dp)
   ) {
-    if (c.saying.isNotBlank())
+    AnimatedVisibility(
+      visible = c.saying.isNotBlank(),
+      enter =
+        if (still) EnterTransition.None
+        else expandVertically(ExpressiveMotion.fastSpatial()) + fadeIn(ExpressiveMotion.defaultEffects()),
+      exit =
+        if (still) ExitTransition.None
+        else shrinkVertically(ExpressiveMotion.fastSpatial()) + fadeOut(ExpressiveMotion.fastEffects())
+    ) {
       Box(
         Modifier.fillMaxWidth()
           .clip(RoundedCornerShape(12.dp))
@@ -30,6 +48,7 @@ fun CallBar(c: VoiceCall, vm: Model) {
       ) {
         T(c.saying, size = SMALL, color = t.text, lines = 2, align = TextAlign.Center)
       }
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
     ) {
@@ -48,9 +67,11 @@ fun CallBar(c: VoiceCall, vm: Model) {
       Column(
         Modifier.weight(1f)
           .heightIn(min = 48.dp)
-          .clip(CircleShape)
+          .clip(RoundedCornerShape(speedR))
           .background(t.containerHigh)
-          .clickable(onClickLabel = "Change playback speed") { vm.nextSpeed() }
+          .clickable(interactionSource = speedSrc, indication = LocalIndication.current,
+            onClickLabel = "Change playback speed"
+          ) { vm.nextSpeed() }
           .semantics { contentDescription = "Status $status, speed $speed" }
           .padding(horizontal = 6.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

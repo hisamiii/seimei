@@ -569,11 +569,18 @@ function hopCard(ev) {
   const meta = [ev.hop && ev.cap && `${ev.hop}/${ev.cap}`, ev.rotated && 'rotated',
     Array.isArray(ev.recipients) && ev.recipients.join(', ')].filter(Boolean).join(', ');
   const det = h('div.hop-body.md', { hidden: true, html: md(ev.text || '') });
-  return h('div.hop', button('hop-chip sl', { onClick: () => (det.hidden = !det.hidden) },
-    svg(ev.channel ? ICON.channel : ICON.open, 16),
-    button('sl', { onClick: (e) => (e.stopPropagation(), ev.from_worker && openWorker(ev.from_worker)) },
-      h('b', ev.from_name || ev.from_worker || 'agent')),
-    h('span', '->'), h('b', to), meta && h('span.tag', meta), svg(ICON.down, 16)), det);
+  const chip = button('hop-chip sl', {
+    'aria-expanded': 'false',
+    onClick: () => {
+      const open = (det.hidden = !det.hidden, !det.hidden);
+      chip.setAttribute('aria-expanded', String(open));
+    },
+  },
+  svg(ev.channel ? ICON.channel : ICON.open, 16),
+  button('sl', { onClick: (e) => (e.stopPropagation(), ev.from_worker && openWorker(ev.from_worker)) },
+    h('b', ev.from_name || ev.from_worker || 'agent')),
+  h('span', '->'), h('b', to), meta && h('span.tag', meta), svg(ICON.down, 16));
+  return h('div.hop', chip, det);
 }
 
 const OUTCOME = { expired: 'Timed out (denied)', cancelled: 'Cancelled', restart: 'Server restarted' };
@@ -1202,8 +1209,8 @@ function agentRow(x, isArch = false) {
   const sub = x.project && x.project !== x.name
     ? [h('span.proj', x.project), x.line && ' - ', h('span.line', x.line || '')] : [h('span.line', x.line || '')];
   const row = button(`agent sl ${x.state}${x.bad ? ' bad' : ''}`, { onClick: open }, tile(x),
-    h('span.tx', h('span.top', h('b', x.name), x.cohort && h('span.tag', `cohort: ${x.cohort}`),
-      x.workspaceName && h('span.tag', x.workspaceName), x.quiet && h('span.tag', 'Quiet'),
+    h('span.tx', h('span.top', h('b', x.name), x.cohort && h('span.tag.ws-cohort', `cohort: ${x.cohort}`),
+      x.workspaceName && h('span.tag.ws-active', x.workspaceName), x.quiet && h('span.tag', 'Quiet'),
       h('time.rel', { dataset: { ts: x.since, fmt: x.state === 'done' ? 'when' : 'rel' } },
         x.state === 'done' ? when(x.since) : relTime(x.since))), h('span.sub', ...sub)));
   if (x.state === 'done' || x.state === 'idle') {
@@ -1279,7 +1286,7 @@ function threadRow(t) {
   };
   const agentTag = wc > 0 ? (aw > 0 ? `${aw}/${wc} active` : `${wc} agent${wc === 1 ? '' : 's'}`) : '';
   return button(`agent sl ${x.state}`, { onClick: () => openThread(t.id) }, tile(x),
-    h('span.tx', h('span.top', h('b', x.name), agentTag && h('span.tag', agentTag),
+    h('span.tx', h('span.top', h('b', x.name), agentTag && h(`span.tag${aw > 0 ? '.ws-active' : ''}`, agentTag),
       h('time.rel', { dataset: { ts: x.since, fmt: 'rel' } }, relTime(x.since)),
       unread > 0 && h('i.nbadge', unread > 99 ? '99+' : String(unread))), h('span.sub', h('span.line', x.line))));
 }
@@ -1289,9 +1296,9 @@ export function renderThreads() {
   const live = S.threads.filter((t) => !t.archived);
   const isWork = (t) => ACT.has(t.state) || Number(t.active_workers || 0) > 0;
   const [work, idle] = [live.filter(isWork), live.filter((t) => !isWork(t))];
-  const parts = [h('div.row.wrap',
-    btn('tonal sm', 'New workspace', () => openDraftThread()),
-    btn('tonal sm', 'Fork chat', () => forkWorkspace()))];
+  const parts = [h('div.cbg.ws-bar',
+    button('btn filled sl', { onClick: () => openDraftThread() }, svg(ICON.newthread, 18), 'New workspace'),
+    button('btn tonal sl', { onClick: () => forkWorkspace() }, svg(ICON.open, 18), 'Fork chat'))];
   if (work.length) parts.push(h('h2.shd.tg.run', 'Working'), h('div.grp', ...work.map(threadRow)));
   if (idle.length) parts.push(h('h2.shd.tg', 'Idle'), h('div.grp', ...idle.map(threadRow)));
   if (!live.length) {
@@ -1422,14 +1429,16 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
     const kids = kind === 'thread' && Array.isArray(m.workers) ? m.workers : [];
     wsBar.hidden = kids.length === 0;
     if (kids.length > 0) {
-      setKids(wsBar,
+      setKids(wsBar, h('div.cbg',
         ...kids.map((cw) => button('btn tonal sm sl', { onClick: () => openWorker(cw.id) },
           svg(ICON.bot, 14), h('span', `${cw.name} (${stLbl(cw.state)})`),
-          cw.cohort && h('span.tag', cw.cohort))),
-        btn('text sm', '+ Spawn', () => openPromoteSheet(id, m, (t) => {
-          Object.assign(st.meta, t);
-          syncHead();
-        })));
+          cw.cohort && h('span.tag.ws-cohort', cw.cohort))),
+        button('btn filled sm sl', {
+          onClick: () => openPromoteSheet(id, m, (t) => {
+            Object.assign(st.meta, t);
+            syncHead();
+          }),
+        }, '+ Spawn')));
     }
     comp.sync();
   }

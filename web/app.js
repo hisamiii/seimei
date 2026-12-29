@@ -160,10 +160,12 @@ function renderTasks() {
     };
     if (act.length) parts.push(h('div.grp.board', ...act.flatMap(pNodes)));
     if (paused.length) {
-      parts.push(button('tall sl', { onClick: () => ((T.paused = !T.paused), renderTasks()) },
-        h('span', h('b', `${paused.length} paused project${paused.length === 1 ? '' : 's'}`),
-          h('small', paused.map(([n]) => n).join(', '))), svg(ICON.down, 20)),
-        T.paused && h('div.grp.board', ...paused.flatMap(pNodes)));
+      parts.push(button('tall sl', {
+        'aria-expanded': String(T.paused), onClick: () => ((T.paused = !T.paused), renderTasks()),
+      },
+      h('span', h('b', `${paused.length} paused project${paused.length === 1 ? '' : 's'}`),
+        h('small', paused.map(([n]) => n).join(', '))), svg(ICON.down, 20)),
+      T.paused && h('div.grp.board', ...paused.flatMap(pNodes)));
     }
     const doneTotal = (S.tasksArchived || 0) + tasks.filter(isDone).length;
     if (doneTotal) parts.push(archRow(`${doneTotal} done`, () => (archTasks.open(), renderTasks())));
@@ -346,10 +348,12 @@ function renderUsage() {
     const [k, tok] = [s.id || s.name, s.tokens || {}];
     const [open, tot] = [U.open.has(k), Number(tok.input || 0) + Number(tok.output || 0) + Number(tok.cache_read || 0)];
     return h('div',
-      button('usbtn sl', { onClick: () => (open ? U.open.delete(k) : U.open.add(k), renderUsage()) },
-        h('span.tile.sh.ustile', { style: { '--me': wearShape(k) } }, svg(ICON.spark, 18)),
-        h('span.tx', h('span.usname.trunc', s.name || s.id || 'Session')),
-        h('span.ustrail', h('b', fmtUsd(s.usd)), h('small', `${fmtTok(tot)} tok`)), svg(ICON.down, 18)),
+      button('usbtn sl', {
+        'aria-expanded': String(open), onClick: () => (open ? U.open.delete(k) : U.open.add(k), renderUsage()),
+      },
+      h('span.tile.sh.ustile', { style: { '--me': wearShape(k) } }, svg(ICON.spark, 18)),
+      h('span.tx', h('span.usname.trunc', s.name || s.id || 'Session')),
+      h('span.ustrail', h('b', fmtUsd(s.usd)), h('small', `${fmtTok(tot)} tok`)), svg(ICON.down, 18)),
       open && h('div.usdetail',
         h('div.utok-grid', ...[['Input', tok.input], ['Cache read', tok.cache_read],
           ['Cache write', tok.cache_write], ['Output', tok.output]].map(([l, v]) => h('div.utok-cell',

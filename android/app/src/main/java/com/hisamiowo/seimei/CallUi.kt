@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.*
@@ -80,7 +80,16 @@ fun CallBar(vm: Seimei, c: VoiceCall) {
   Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 2.dp),
     verticalArrangement = Arrangement.spacedBy(8.dp)
   ) {
-    AnimatedVisibility(c.saying.isNotBlank()) {
+    val still = reducedMotion()
+    AnimatedVisibility(
+      visible = c.saying.isNotBlank(),
+      enter =
+        if (still) EnterTransition.None
+        else expandVertically(ExpressiveMotion.fastSpatial()) + fadeIn(ExpressiveMotion.defaultEffects()),
+      exit =
+        if (still) ExitTransition.None
+        else shrinkVertically(ExpressiveMotion.fastSpatial()) + fadeOut(ExpressiveMotion.fastEffects())
+    ) {
       Row(
         Modifier.fillMaxWidth()
           .clip(RoundedCornerShape(16.dp))

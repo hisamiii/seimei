@@ -37,21 +37,21 @@ import kotlinx.coroutines.*
 private val Base = Typography()
 val SeimeiType =
   Typography(
-    displayLarge = Base.displayLarge.copy(fontFamily = Sans),
-    displayMedium = Base.displayMedium.copy(fontFamily = Sans),
-    displaySmall = Base.displaySmall.copy(fontFamily = Sans),
-    headlineLarge = Base.headlineLarge.copy(fontFamily = Sans),
-    headlineMedium = Base.headlineMedium.copy(fontFamily = Sans),
-    headlineSmall = Base.headlineSmall.copy(fontFamily = Sans),
-    titleLarge = Base.titleLarge.copy(fontFamily = Sans),
-    titleMedium = Base.titleMedium.copy(fontFamily = Sans),
-    titleSmall = Base.titleSmall.copy(fontFamily = Sans),
+    displayLarge = Base.displayLarge.copy(fontFamily = Sans, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp),
+    displayMedium = Base.displayMedium.copy(fontFamily = Sans, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.4).sp),
+    displaySmall = Base.displaySmall.copy(fontFamily = Sans, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp),
+    headlineLarge = Base.headlineLarge.copy(fontFamily = Sans, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.25).sp),
+    headlineMedium = Base.headlineMedium.copy(fontFamily = Sans, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.2).sp),
+    headlineSmall = Base.headlineSmall.copy(fontFamily = Sans, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.1).sp),
+    titleLarge = Base.titleLarge.copy(fontFamily = Sans, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.15).sp),
+    titleMedium = Base.titleMedium.copy(fontFamily = Sans, fontWeight = FontWeight.SemiBold),
+    titleSmall = Base.titleSmall.copy(fontFamily = Sans, fontWeight = FontWeight.SemiBold),
     bodyLarge = Base.bodyLarge.copy(fontFamily = Sans),
     bodyMedium = Base.bodyMedium.copy(fontFamily = Sans),
     bodySmall = Base.bodySmall.copy(fontFamily = Sans),
-    labelLarge = Base.labelLarge.copy(fontFamily = Sans),
-    labelMedium = Base.labelMedium.copy(fontFamily = Sans),
-    labelSmall = Base.labelSmall.copy(fontFamily = Sans)
+    labelLarge = Base.labelLarge.copy(fontFamily = Sans, fontWeight = FontWeight.Medium),
+    labelMedium = Base.labelMedium.copy(fontFamily = Sans, fontWeight = FontWeight.Medium),
+    labelSmall = Base.labelSmall.copy(fontFamily = Sans, fontWeight = FontWeight.Medium)
   )
 val TNUM: TextStyle
   @Composable get() = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
@@ -194,7 +194,7 @@ fun FirstRun(title: String, line: String, content: @Composable ColumnScope.() ->
 fun ServerScreen(vm: Seimei) {
   var typed by remember { mutableStateOf(vm.lastServer.removePrefix("https://")) }
   FirstRun("Server address", "Find this in web settings under Phone app.") {
-    OutlinedTextField(
+    TextField(
       typed,
       {
         typed = it.trim()
@@ -207,6 +207,8 @@ fun ServerScreen(vm: Seimei) {
       keyboardOptions =
         KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Go),
       keyboardActions = KeyboardActions(onGo = { vm.checkServer(typed) }),
+      shape = RoundedCornerShape(16.dp),
+      colors = fieldColors(),
       modifier = Modifier.fillMaxWidth()
     )
     Spacer(Modifier.height(16.dp))
@@ -223,9 +225,9 @@ private fun PairField(value: String, onChange: (String) -> Unit, label: String,
   visual: VisualTransformation = VisualTransformation.None, textStyle: TextStyle? = null,
   keyboardOptions: KeyboardOptions = KeyboardOptions.Default
 ) {
-  OutlinedTextField(value, onChange, label = { Text(label) }, singleLine = true, visualTransformation = visual,
+  TextField(value, onChange, label = { Text(label) }, singleLine = true, visualTransformation = visual,
     textStyle = textStyle ?: LocalTextStyle.current, keyboardOptions = keyboardOptions,
-    modifier = Modifier.fillMaxWidth()
+    shape = RoundedCornerShape(16.dp), colors = fieldColors(), modifier = Modifier.fillMaxWidth()
   )
 }
 
@@ -487,7 +489,7 @@ fun AppScreen(vm: Seimei) {
           val bar = barColor(vm)
           val sheetCorner by
             animateDpAsState(if (vm.lifted && vm.page == null) 0.dp else 28.dp,
-              if (still) snap() else ExpressiveMotion.defaultEffects(), label = "sheetCorner"
+              if (still) snap() else ExpressiveMotion.fastSpatial(), label = "sheetCorner"
             )
           CompositionLocalProvider(LocalTabVisible provides (vm.page == null)) {
             Box(

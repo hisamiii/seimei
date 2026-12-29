@@ -2,6 +2,7 @@ package com.hisamiowo.seimei
 
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
@@ -61,7 +62,7 @@ data class Extra(val ok: Color, val warn: Color, val text2: Color, val text3: Co
 
 val LocalExtra = staticCompositionLocalOf { Extra(MOCHA.ok, MOCHA.warn, MOCHA.text2, MOCHA.text3) }
 
-/** Material 3 Expressive spring physics shared across transitions, drawers, sheets, and shape morphs. */
+/** Material 3 Expressive spring physics (matching MotionScheme.expressive()) shared across all UI transitions. */
 object ExpressiveMotion {
   fun <T> fastSpatial(): FiniteAnimationSpec<T> = spring(dampingRatio = 0.6f, stiffness = 800f)
 
@@ -72,6 +73,8 @@ object ExpressiveMotion {
   fun <T> fastEffects(): FiniteAnimationSpec<T> = spring(dampingRatio = 1f, stiffness = 3800f)
 
   fun <T> defaultEffects(): FiniteAnimationSpec<T> = spring(dampingRatio = 1f, stiffness = 1600f)
+
+  fun <T> slowEffects(): FiniteAnimationSpec<T> = spring(dampingRatio = 1f, stiffness = 800f)
 }
 
 /** The user turned animations off (Remove animations, or animator duration scale 0): motion goes, states stay. */
@@ -92,12 +95,21 @@ fun segment(i: Int, n: Int, outer: Dp = 16.dp, inner: Dp = 4.dp): Shape =
     if (i == n - 1) outer else inner
   )
 
+data class SegmentPosition(val top: Dp, val bottom: Dp, val shape: Shape)
+
+val LocalSegmentPosition = compositionLocalOf<SegmentPosition?> { null }
+
 data class GroupRow(val key: String, val content: @Composable (Shape) -> Unit)
 
 fun LazyListScope.grouped(key: String, rows: List<GroupRow>, outer: Dp = 16.dp, inner: Dp = 4.dp, gap: Dp = 2.dp) {
   itemsIndexed(rows, key = { _, r -> "$key-${r.key}" }) { i, r ->
-    Box(Modifier.padding(bottom = if (i < rows.lastIndex) gap else 0.dp)) {
-      r.content(segment(i, rows.size, outer, inner))
+    val top = if (i == 0) outer else inner
+    val bottom = if (i == rows.lastIndex) outer else inner
+    val shape = RoundedCornerShape(top, top, bottom, bottom)
+    CompositionLocalProvider(LocalSegmentPosition provides SegmentPosition(top, bottom, shape)) {
+      Box(Modifier.padding(bottom = if (i < rows.lastIndex) gap else 0.dp)) {
+        r.content(shape)
+      }
     }
   }
 }
@@ -108,8 +120,13 @@ fun GroupedColumn(rows: List<GroupRow>, modifier: Modifier = Modifier, outer: Dp
 ) {
   Column(modifier) {
     rows.forEachIndexed { i, r ->
-      Box(Modifier.padding(bottom = if (i < rows.lastIndex) gap else 0.dp)) {
-        r.content(segment(i, rows.size, outer, inner))
+      val top = if (i == 0) outer else inner
+      val bottom = if (i == rows.lastIndex) outer else inner
+      val shape = RoundedCornerShape(top, top, bottom, bottom)
+      CompositionLocalProvider(LocalSegmentPosition provides SegmentPosition(top, bottom, shape)) {
+        Box(Modifier.padding(bottom = if (i < rows.lastIndex) gap else 0.dp)) {
+          r.content(shape)
+        }
       }
     }
   }
@@ -214,9 +231,7 @@ fun SheetScaffold(onDismiss: () -> Unit, title: String, titleAnnotated: Annotate
   }
 }
 
-/**
- * Shared M3 Expressive connected button group: 48dp touch targets, 2dp gaps, outer pill and 8dp inner corners, spring morph to pill when selected.
- */
+/** Shared M3 Expressive connected button group: 48dp touch targets, 2dp gaps, outer pill and 8dp inner corners that morph to 4dp on press and pill when selected. */
 @Composable
 fun ConnectedButtonGroup(options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit,
   modifier: Modifier = Modifier, fillWidth: Boolean = true, compact: Boolean = false
@@ -224,20 +239,35 @@ fun ConnectedButtonGroup(options: List<Pair<String, String>>, selected: String, 
   val cs = Colors
   val still = reducedMotion()
   val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
+  val colorSpec = if (still) snap<Color>() else ExpressiveMotion.fastEffects()
+  val outer = if (compact) 18.dp else 24.dp
   Row((if (fillWidth) modifier.fillMaxWidth() else modifier).selectableGroup(),
     horizontalArrangement = Arrangement.spacedBy(2.dp)
   ) {
     for ((i, opt) in options.withIndex()) {
       val (value, label) = opt
       val on = value == selected
-      val inner by animateDpAsState(if (on) 24.dp else 8.dp, cornerSpec, label = "corner")
-      val start = if (i == 0) 24.dp else inner
-      val end = if (i == options.lastIndex) 24.dp else inner
-      val shape = RoundedCornerShape(start, end, end, start)
-      val bg =
-        if (compact) (if (on) Tk.tonal else cs.surfaceContainer) else (if (on) cs.primary else cs.surfaceContainerHigh)
-      val fg = if (compact) (if (on) Tk.onTonal else Tk.text2) else (if (on) cs.onPrimary else cs.onSurface)
       val src = remember { MutableInteractionSource() }
+      val pressed by src.collectIsPressedAsState()
+      val targetInner = when {
+        on -> outer
+        pressed -> 4.dp
+        else -> 8.dp
+      }
+      val inner by animateDpAsState(targetInner, cornerSpec, label = "corner")
+      val start = if (i == 0) outer else inner
+      val end = if (i == options.lastIndex) outer else inner
+      val shape = RoundedCornerShape(start, end, end, start)
+      val bg by animateColorAsState(
+        if (compact) (if (on) Tk.tonal else cs.surfaceContainer) else (if (on) cs.primary else cs.surfaceContainerHigh),
+        colorSpec,
+        label = "segBg"
+      )
+      val fg by animateColorAsState(
+        if (compact) (if (on) Tk.onTonal else Tk.text2) else (if (on) cs.onPrimary else cs.onSurface),
+        colorSpec,
+        label = "segFg"
+      )
       val cell = (if (fillWidth) Modifier.weight(1f) else Modifier).heightIn(min = 48.dp)
       Box(
         if (compact)
@@ -248,7 +278,9 @@ fun ConnectedButtonGroup(options: List<Pair<String, String>>, selected: String, 
           cell
             .clip(shape)
             .background(bg)
-            .selectable(selected = on, role = Role.RadioButton) { onSelect(value) }
+            .selectable(selected = on, interactionSource = src, indication = LocalIndication.current,
+              role = Role.RadioButton
+            ) { onSelect(value) }
             .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center
       ) {
@@ -343,7 +375,7 @@ fun PressButtonGroup(specs: List<PressSpec>, modifier: Modifier = Modifier, gap:
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SwipeAction(onAction: () -> Unit, actionLabel: String, icon: ImageVector, shape: Shape = RoundedCornerShape(16.dp),
-  enabled: Boolean = true, content: @Composable () -> Unit
+  enabled: Boolean = true, gap: Dp = 2.dp, content: @Composable () -> Unit
 ) {
   val cs = Colors
   val state = rememberSwipeToDismissBoxState()
@@ -359,7 +391,7 @@ fun SwipeAction(onAction: () -> Unit, actionLabel: String, icon: ImageVector, sh
   }
   SwipeToDismissBox(
     state,
-    modifier = Modifier.padding(bottom = 2.dp),
+    modifier = if (gap > 0.dp) Modifier.padding(bottom = gap) else Modifier,
     backgroundContent = {
       Row(Modifier.fillMaxSize().clip(shape).background(cs.secondaryContainer).padding(end = 24.dp),
         horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically
@@ -392,21 +424,55 @@ fun SwipeAction(onAction: () -> Unit, actionLabel: String, icon: ImageVector, sh
   }
 }
 
-/** A standard list row: shape, background, click, leading tile, title/subtitle, trailing content. */
+/** A standard list row: M3E spring corner morph on hover/press/select, background, click, leading/trailing slots. */
 @Composable
 fun ListRow(shape: Shape, modifier: Modifier = Modifier, bg: Color = Colors.surfaceContainer,
   onClick: (() -> Unit)? = null, minHeight: Dp = 64.dp,
   padding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+  selected: Boolean = false, pressCorner: Dp? = null,
   leading: (@Composable () -> Unit)? = null, trailing: (@Composable RowScope.() -> Unit)? = null,
   content: @Composable ColumnScope.() -> Unit
 ) {
+  val seg = LocalSegmentPosition.current
+  val still = reducedMotion()
+  val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
+  val src = if (onClick != null) remember { MutableInteractionSource() } else null
+  val pressed = src?.collectIsPressedAsState()?.value ?: false
+  val hovered = src?.collectIsHoveredAsState()?.value ?: false
+  val resolvedShape =
+    when {
+      seg != null && shape == seg.shape && (onClick != null || selected) -> {
+        val targetTop = when {
+          selected -> 24.dp
+          pressed || hovered -> 12.dp
+          else -> seg.top
+        }
+        val targetBot = when {
+          selected -> 24.dp
+          pressed || hovered -> 12.dp
+          else -> seg.bottom
+        }
+        val top by animateDpAsState(targetTop, cornerSpec, label = "segTop")
+        val bot by animateDpAsState(targetBot, cornerSpec, label = "segBot")
+        RoundedCornerShape(top, top, bot, bot)
+      }
+      pressCorner != null && onClick != null -> {
+        val r by animateDpAsState(if (pressed) pressCorner else 24.dp, cornerSpec, label = "rowR")
+        RoundedCornerShape(r)
+      }
+      else -> shape
+    }
   Row(
     modifier
       .fillMaxWidth()
       .heightIn(min = minHeight)
-      .clip(shape)
+      .clip(resolvedShape)
       .background(bg)
-      .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+      .let {
+        if (onClick != null)
+          it.clickable(interactionSource = src, indication = LocalIndication.current, onClick = onClick)
+        else it
+      }
       .padding(padding),
     verticalAlignment = Alignment.CenterVertically
   ) {
@@ -617,8 +683,9 @@ fun Blocks(blocks: List<Block>, size: Int, color: Color, onCopy: ((String) -> Un
       Block.Rule ->
         Box(
           Modifier.fillMaxWidth()
-            .padding(vertical = 4.dp)
-            .size(1.dp)
+            .padding(vertical = 6.dp)
+            .height(2.dp)
+            .clip(CircleShape)
             .background(Colors.surfaceContainerHigh)
         )
       is Block.Table ->
@@ -633,10 +700,18 @@ fun Blocks(blocks: List<Block>, size: Int, color: Color, onCopy: ((String) -> Un
           ) {
             Box(Modifier.horizontalScroll(scroll)) {
               Column(Modifier.width(IntrinsicSize.Max)) {
-                TableRow(b.head, head = true, size, cell)
-                for (r in b.rows) {
-                  Box(Modifier.fillMaxWidth().size(1.dp).background(Colors.surfaceContainerHighest))
-                  TableRow(r, head = false, size, cell)
+                Box(Modifier.fillMaxWidth().background(Colors.surfaceContainerHigh)) {
+                  TableRow(b.head, head = true, size, cell)
+                }
+                b.rows.forEachIndexed { i, r ->
+                  Box(
+                    Modifier.fillMaxWidth()
+                      .background(
+                        if (i % 2 == 1) Colors.surfaceContainerHigh.copy(alpha = 0.45f) else Color.Transparent
+                      )
+                  ) {
+                    TableRow(r, head = false, size, cell)
+                  }
                 }
               }
             }
@@ -755,7 +830,7 @@ fun ImageGrid(images: List<String>, max: Int = 4, modifier: Modifier = Modifier,
 fun FormField(label: String, value: String, onChange: (String) -> Unit, placeholder: String = "", mono: Boolean = false,
   lines: Int = 1, error: String? = null, keyboardOptions: KeyboardOptions = KeyboardOptions.Default
 ) {
-  OutlinedTextField(
+  TextField(
     value,
     onChange,
     Modifier.fillMaxWidth(),
@@ -769,7 +844,8 @@ fun FormField(label: String, value: String, onChange: (String) -> Unit, placehol
     isError = error != null,
     supportingText = error?.let { { Text(it) } },
     keyboardOptions = keyboardOptions,
-    shape = RoundedCornerShape(12.dp)
+    shape = RoundedCornerShape(16.dp),
+    colors = fieldColors()
   )
 }
 
@@ -793,10 +869,35 @@ fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
 fun ChipRow(label: String, options: List<String>, selected: String, labelOf: (String) -> String = { it },
   onSelect: (String) -> Unit
 ) {
+  val cs = Colors
+  val still = reducedMotion()
+  val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
+  val colorSpec = if (still) snap<Color>() else ExpressiveMotion.fastEffects()
   Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
     if (label.isNotEmpty()) Text(label, style = Type.labelMedium, color = Palette.text3)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-      for (o in options) FilterChip(selected = o == selected, onClick = { onSelect(o) }, label = { Text(labelOf(o)) })
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      for (o in options) {
+        val on = o == selected
+        val src = remember { MutableInteractionSource() }
+        val pressed by src.collectIsPressedAsState()
+        val r by animateDpAsState(if (pressed) 8.dp else if (on) 20.dp else 12.dp, cornerSpec, label = "chipR")
+        val bg by animateColorAsState(if (on) cs.primaryContainer else cs.surfaceContainerHigh, colorSpec, label = "chipBg")
+        val fg by animateColorAsState(if (on) cs.onPrimaryContainer else cs.onSurfaceVariant, colorSpec, label = "chipFg")
+        Box(
+          Modifier.heightIn(min = 40.dp)
+            .clip(RoundedCornerShape(r))
+            .background(bg)
+            .selectable(selected = on, interactionSource = src, indication = LocalIndication.current,
+              role = Role.RadioButton
+            ) { onSelect(o) }
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          Text(labelOf(o), style = Type.labelLarge, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+            color = fg
+          )
+        }
+      }
     }
   }
 }
@@ -892,28 +993,54 @@ fun predictiveBack(enabled: Boolean = true, onBack: () -> Unit): Modifier {
 /** False for tab content occluded behind an open agent/thread/session page, pausing hidden loaders. */
 val LocalTabVisible = androidx.compose.runtime.compositionLocalOf { true }
 
-/** Native Material 3 loading indicator, optionally housed in a primary-container circle. */
+private val LOADER_SHAPES =
+  listOf("cookie9", "clover4", "sunny", "flower", "cookie6", "puffy-diamond", "soft-burst").map { SHAPES.getValue(it) }
+
+/** M3 Expressive morphing-shape loading indicator, optionally housed in a primary-container circle. */
 @Composable
 fun Loader(size: Dp = 48.dp, contained: Boolean = true, color: Color = Colors.primary, modifier: Modifier = Modifier) {
   val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
   val active = started && LocalTabVisible.current && !reducedMotion()
-  val stroke = (size.value * 0.085f).coerceIn(2f, 4f).dp
-  val ringSize = if (contained) size * 0.58f else size * 0.8f
-  val track = color.copy(alpha = 0.2f)
+  val shapeSize = if (contained) size * (38f / 48f) else size * 0.8f
+  val activeColor = if (contained && color == Colors.primary) Colors.onPrimaryContainer else color
+  val progress =
+    if (active) {
+      val inf = rememberInfiniteTransition(label = "m3eLoader")
+      inf.animateFloat(
+          initialValue = 0f,
+          targetValue = LOADER_SHAPES.size.toFloat(),
+          animationSpec = infiniteRepeatable(tween(4550, easing = LinearEasing)),
+          label = "morph"
+        )
+        .value
+    } else 0f
+  val deg =
+    if (active) {
+      val inf = rememberInfiniteTransition(label = "m3eLoaderSpin")
+      inf.animateFloat(
+          initialValue = 0f,
+          targetValue = 360f,
+          animationSpec = infiniteRepeatable(tween(3600, easing = LinearEasing)),
+          label = "spin"
+        )
+        .value
+    } else 0f
+  val path = remember { Path() }
   Box(
     modifier
       .size(size)
       .then(if (contained) Modifier.clip(CircleShape).background(Colors.primaryContainer) else Modifier),
     contentAlignment = Alignment.Center
   ) {
-    if (active)
-      CircularProgressIndicator(Modifier.size(ringSize), color = color, trackColor = track, strokeWidth = stroke,
-        strokeCap = androidx.compose.ui.graphics.StrokeCap.Round
-      )
-    else
-      CircularProgressIndicator(progress = { 0.72f }, modifier = Modifier.size(ringSize), color = color,
-        trackColor = track, strokeWidth = stroke, strokeCap = androidx.compose.ui.graphics.StrokeCap.Round
-      )
+    Canvas(Modifier.size(shapeSize).rotate(deg)) {
+      val n = LOADER_SHAPES.size
+      val idx = progress.toInt() % n
+      val next = (idx + 1) % n
+      val frac = progress - progress.toInt()
+      val smooth = frac * frac * (3f - 2f * frac)
+      writePolyPath(path, LOADER_SHAPES[idx], LOADER_SHAPES[next], smooth, this.size.width, this.size.height)
+      drawPath(path, activeColor)
+    }
   }
 }
 

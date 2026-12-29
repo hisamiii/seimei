@@ -1,6 +1,9 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -102,9 +105,10 @@ fun Drawer(vm: Model) {
     }
   }
   @Composable fun Time(s: String) = T(s, size = SMALL0, color = t.text3, lines = 1, tnum = true)
+  val edgeSize = if (isLargeWatch()) EdgeButtonSize.Medium else EdgeButtonSize.Small
   Screen(
     edgeButton = {
-      EdgeButton(onClick = { vm.go(Screen.Settings) }, buttonSize = EdgeButtonSize.Small) {
+      EdgeButton(onClick = { vm.go(Screen.Settings) }, buttonSize = edgeSize) {
         Ico(Icons.tune, 18.dp, t.onPrimary, desc = "Settings")
       }
     }
@@ -345,21 +349,34 @@ private fun Question(vm: Model, ask: JSONObject) {
       Md(q?.str("question") ?: ask.str("text").ifEmpty { "A question" }, t.onWarnContainer)
     }
     val opts = q?.optJSONArray("options").objects()
+    val stillQ = reducedMotion()
+    val qColorSpec = if (stillQ) snap<Color>() else ExpressiveMotion.fastEffects()
+    val qCornerSpec = if (stillQ) snap<Dp>() else ExpressiveMotion.fastSpatial()
     for ((i, o) in opts.withIndex()) {
       val n = i + 1
+      val src = remember { MutableInteractionSource() }
+      val pressed by src.collectIsPressedAsState()
+      val isLast = i == opts.lastIndex
+      val topR by animateDpAsState(if (picked == n) 16.dp else if (pressed) 12.dp else 4.dp, qCornerSpec, label = "qTop")
+      val botR by animateDpAsState(
+        if (picked == n || isLast) 16.dp else if (pressed) 12.dp else 4.dp, qCornerSpec, label = "qBot"
+      )
+      val bg by animateColorAsState(if (picked == n) t.primaryContainer else t.container, qColorSpec, label = "qBg")
       Box(
         Modifier.fillMaxWidth()
           .heightIn(min = 48.dp)
-          .clip(segment(i + 1, opts.size + 1))
-          .background(if (picked == n) t.primaryContainer else t.container)
-          .clickable(enabled = picked == 0 && ask.optBoolean("answerable", true)) {
+          .clip(RoundedCornerShape(topR, topR, botR, botR))
+          .background(bg)
+          .clickable(interactionSource = src, indication = LocalIndication.current,
+            enabled = picked == 0 && ask.optBoolean("answerable", true)
+          ) {
             picked = n
             vm.pageAnswer(n) { ok -> if (!ok) picked = 0 }
           }
           .padding(horizontal = 10.dp, vertical = 10.dp),
         contentAlignment = Alignment.CenterStart
       ) {
-        T(o.str("label"), size = BODY, color = t.text, lines = 3)
+        T(o.str("label"), size = BODY, color = if (picked == n) t.onPrimaryContainer else t.text, lines = 3)
       }
     }
   }
@@ -460,8 +477,9 @@ private fun TransformingLazyColumnItemScope.UsageRow(title: String, sub: String,
 private fun Gauge(util: Double, label: String, resets: Double, modifier: Modifier = Modifier) {
   val t = LocalT.current
   val tone = if (util >= .9) t.error else t.text2
+  val gaugeSize = if (isLargeWatch()) 72.dp else 64.dp
   Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-    Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(gaugeSize), contentAlignment = Alignment.Center) {
       Canvas(Modifier.fillMaxSize()) {
         val w = 4.5.dp.toPx()
         val r = (size.minDimension - w) / 2f
@@ -564,7 +582,7 @@ fun SettingsScreen(vm: Model) {
   val ctx = LocalContext.current
   Screen { spec ->
     item("h") { Label("Theme", t.text2) }
-    items(availableThemes(vm.customTheme).filter { it != "material-you" }, key = { it }) { name ->
+    items(availableThemes(vm.customTheme), key = { it }) { name ->
       val picked = vm.theme == name
       val label =
         if (name == CUSTOM_THEME) vm.customTheme?.optString("name")?.ifEmpty { null } ?: "Custom"
@@ -600,11 +618,12 @@ fun PairScreen(vm: Model) {
   var server by rememberSaveable { mutableStateOf(vm.prefs.server) }
   var code by rememberSaveable { mutableStateOf("") }
   var editServer by rememberSaveable { mutableStateOf(vm.prefs.server.isEmpty()) }
+  val pairEdge = if (isLargeWatch()) EdgeButtonSize.Medium else EdgeButtonSize.Small
   Screen(
     top = 34.dp,
     bottom = 64.dp,
     edgeButton = {
-      EdgeButton(onClick = { vm.pair(server, code) }, buttonSize = EdgeButtonSize.Small, enabled = !vm.pairBusy) {
+      EdgeButton(onClick = { vm.pair(server, code) }, buttonSize = pairEdge, enabled = !vm.pairBusy) {
         T(if (vm.pairBusy) "Pairing…" else "Pair", size = SMALL1, color = t.onPrimary, weight = FontWeight.SemiBold,
           lines = 1
         )

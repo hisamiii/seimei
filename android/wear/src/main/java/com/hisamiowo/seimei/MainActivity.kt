@@ -4,6 +4,8 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.*
 import androidx.activity.compose.*
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.*
@@ -116,7 +118,7 @@ private fun AmbientScreen(vm: Model) {
       horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
       T(vm.brand, size = TITLE, color = dim, weight = FontWeight.Normal, lines = 1, align = TextAlign.Center)
-      Box(Modifier.border(1.dp, dim.copy(alpha = 0.6f), CircleShape).padding(horizontal = 12.dp, vertical = 4.dp),
+      Box(Modifier.clip(CircleShape).background(Color(0xFF141414)).padding(horizontal = 12.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center
       ) {
         T(status, size = SMALL, color = dim, lines = 1, align = TextAlign.Center)
@@ -128,14 +130,30 @@ private fun AmbientScreen(vm: Model) {
 @Composable
 private fun Nav(vm: Model) {
   val stack = vm.stack
+  val still = reducedMotion()
   BackHandler(stack.size > 1 || vm.homePage != 0) { if (stack.size > 1) vm.back() else vm.homePage = 0 }
   if (stack.size == 1) return Show(vm, stack.last())
   val state = rememberSwipeToDismissBoxState()
   BasicSwipeToDismissBox(onDismissed = vm::back, state = state, backgroundKey = stack[stack.size - 2],
     contentKey = stack.last()
   ) { background ->
+    val target = if (background) stack[stack.size - 2] else stack.last()
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-      Show(vm, if (background) stack[stack.size - 2] else stack.last())
+      if (background) Show(vm, target)
+      else
+        AnimatedContent(
+          targetState = target,
+          transitionSpec = {
+            if (still) EnterTransition.None togetherWith ExitTransition.None
+            else
+              (slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it / 6 } +
+                fadeIn(ExpressiveMotion.defaultEffects()))
+                .togetherWith(fadeOut(ExpressiveMotion.fastEffects()))
+          },
+          label = "wearNav"
+        ) { screen ->
+          Show(vm, screen)
+        }
     }
   }
 }

@@ -1,5 +1,6 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -39,16 +40,22 @@ private fun toneBg(tk: Tokens, tone: String): Color =
     else -> tk.container
   }
 
+@Composable
 private fun segShape(i: Int, n: Int, open: Int): Shape {
-  if (open < 0) return segment(i, n)
-  val top = if (i == 0 || i == open || i == open + 1) 16.dp else 4.dp
-  val bottom = if (i == n - 1 || i == open || i == open - 1) 16.dp else 4.dp
+  val targetTop = if (open < 0) (if (i == 0) 16.dp else 4.dp) else if (i == 0 || i == open || i == open + 1) 16.dp else 4.dp
+  val targetBot =
+    if (open < 0) (if (i == n - 1) 16.dp else 4.dp) else if (i == n - 1 || i == open || i == open - 1) 16.dp else 4.dp
+  val spec = if (reducedMotion()) snap<Dp>() else ExpressiveMotion.fastSpatial()
+  val top by animateDpAsState(targetTop, spec, label = "uTop")
+  val bottom by animateDpAsState(targetBot, spec, label = "uBot")
   return RoundedCornerShape(top, top, bottom, bottom)
 }
 
 @Composable
-private fun SegBlock(shape: Shape, bg: Color = Colors.surfaceContainer, content: @Composable () -> Unit
-) = Box(Modifier.fillMaxWidth().clip(shape).background(bg)) { content() }
+private fun SegBlock(shape: Shape, bg: Color = Colors.surfaceContainer, content: @Composable () -> Unit) {
+  val sizeSpec = if (reducedMotion()) snap<IntSize>() else ExpressiveMotion.defaultSpatial()
+  Box(Modifier.fillMaxWidth().clip(shape).background(bg).animateContentSize(sizeSpec)) { content() }
+}
 
 @Composable
 private fun EmptySeg(text: String) {

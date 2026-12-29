@@ -5,6 +5,7 @@ import androidx.activity.result.*
 import androidx.activity.result.contract.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.selection.*
@@ -636,21 +637,42 @@ fun AgentPage(vm: Seimei, pg: Page) {
         List(arr?.length() ?: 0) { i -> arr!!.optJSONObject(i) }.filterNotNull()
       } else emptyList()
       if (wsKids.isNotEmpty()) {
+        val stillChip = reducedMotion()
+        val chipSpec = if (stillChip) snap<Dp>() else ExpressiveMotion.fastSpatial()
         Row(
           Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
-          horizontalArrangement = Arrangement.spacedBy(8.dp)
+          horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-          for (cw in wsKids) {
+          wsKids.forEachIndexed { idx, cw ->
             val cid = cw.str("id")
-            val lbl = buildString {
-              append(cw.str("name").ifEmpty { cid })
-              append(" (")
-              append(cw.str("state"))
-              append(")")
-              val coh = cw.str("cohort")
-              if (coh.isNotEmpty()) append(" · $coh")
+            val coh = cw.str("cohort")
+            val lbl = "${cw.str("name").ifEmpty { cid }} (${cw.str("state")})"
+            val src = remember { MutableInteractionSource() }
+            val pressed by src.collectIsPressedAsState()
+            val inner by animateDpAsState(if (pressed) 4.dp else 8.dp, chipSpec, label = "wsChip$idx")
+            val start = if (idx == 0) 20.dp else inner
+            val end = if (idx == wsKids.lastIndex) 20.dp else inner
+            val chipShape = RoundedCornerShape(start, end, end, start)
+            Row(
+              Modifier.heightIn(min = 40.dp)
+                .clip(chipShape)
+                .background(Colors.secondaryContainer)
+                .clickable(interactionSource = src, indication = LocalIndication.current) { vm.openWorker(cid) }
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Text(lbl, style = Type.labelMedium, fontWeight = FontWeight.Medium, color = Colors.onSecondaryContainer)
+              if (coh.isNotEmpty())
+                Text(
+                  coh,
+                  Modifier.clip(RoundedCornerShape(8.dp))
+                    .background(Colors.tertiaryContainer)
+                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                  style = Type.labelSmall,
+                  color = Colors.onTertiaryContainer
+                )
             }
-            AssistChip(onClick = { vm.openWorker(cid) }, label = { Text(lbl, style = Type.labelMedium) })
           }
         }
       }

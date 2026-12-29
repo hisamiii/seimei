@@ -2,7 +2,9 @@ package com.hisamiowo.seimei
 
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
@@ -203,13 +205,19 @@ fun ApprovalCard(a: Item.Approval, vm: Model) {
 @Composable
 fun Pill(label: String, bg: Color, fg: Color, modifier: Modifier = Modifier,
   icon: androidx.compose.ui.graphics.vector.ImageVector? = null, minHeight: Dp = 48.dp, onClick: () -> Unit
-) =
+) {
+  val src = remember { MutableInteractionSource() }
+  val pressed by src.collectIsPressedAsState()
+  val r by
+    animateDpAsState(if (pressed) 12.dp else minHeight / 2,
+      if (reducedMotion()) snap() else ExpressiveMotion.fastSpatial(), label = "wearPillR"
+    )
   Row(
     modifier
       .heightIn(min = minHeight)
-      .clip(RoundedCornerShape(minHeight / 2))
+      .clip(RoundedCornerShape(r))
       .background(bg)
-      .clickable(onClick = onClick)
+      .clickable(interactionSource = src, indication = LocalIndication.current, onClick = onClick)
       .padding(horizontal = 10.dp),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.Center
@@ -220,6 +228,7 @@ fun Pill(label: String, bg: Color, fg: Color, modifier: Modifier = Modifier,
     }
     T(label, size = SMALL1, color = fg, weight = FontWeight.Medium, lines = 1)
   }
+}
 
 private val pictures =
   object : LruCache<String, ImageBitmap>(4_096) {

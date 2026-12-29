@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
@@ -236,28 +238,38 @@ fun TrajectoryPage(vm: Model, active: Boolean, goto: String?, done: () -> Unit) 
 
 @Composable
 fun BoxScope.JumpDown(state: LazyListState, f: Follow, open: Int = -1) {
-  if (f.on) return
   val t = LocalT.current
   val scope = rememberCoroutineScope()
-  Box(
-    Modifier.align(Alignment.BottomCenter)
-      .size(48.dp)
-      .clip(CircleShape)
-      .clickable {
-        scope.launch {
-          val last = state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-          if (open > last) state.animateScrollToItem(open)
-          else {
-            state.animateScrollToItem(0)
-            f.on = true
+  val still = reducedMotion()
+  AnimatedVisibility(
+    visible = !f.on,
+    modifier = Modifier.align(Alignment.BottomCenter),
+    enter =
+      if (still) EnterTransition.None
+      else scaleIn(ExpressiveMotion.fastSpatial(), initialScale = 0.75f) + fadeIn(ExpressiveMotion.fastEffects()),
+    exit =
+      if (still) ExitTransition.None
+      else scaleOut(ExpressiveMotion.fastSpatial(), targetScale = 0.75f) + fadeOut(ExpressiveMotion.fastEffects())
+  ) {
+    Box(
+      Modifier.size(48.dp)
+        .clip(CircleShape)
+        .clickable {
+          scope.launch {
+            val last = state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            if (open > last) state.animateScrollToItem(open)
+            else {
+              state.animateScrollToItem(0)
+              f.on = true
+            }
           }
         }
+        .semantics { contentDescription = "Jump to latest" },
+      contentAlignment = Alignment.Center
+    ) {
+      Box(Modifier.size(32.dp).clip(CircleShape).background(t.containerHighest), contentAlignment = Alignment.Center) {
+        Ico(Icons.down, 16.dp, t.text)
       }
-      .semantics { contentDescription = "Jump to latest" },
-    contentAlignment = Alignment.Center
-  ) {
-    Box(Modifier.size(32.dp).clip(CircleShape).background(t.containerHighest), contentAlignment = Alignment.Center) {
-      Ico(Icons.down, 16.dp, t.text)
     }
   }
 }
@@ -332,10 +344,14 @@ fun Composer(text: String, onChange: (String) -> Unit, hint: String, target: Str
     }
     return
   }
+  val sizeSpec = if (reducedMotion()) snap<IntSize>() else ExpressiveMotion.fastSpatial()
   Column(
-    Modifier.fillMaxWidth(0.86f).heightIn(min = 48.dp).clip(shape).background(t.containerHigh).let {
-      if (recording) it.border(1.5.dp, t.primary, shape) else it
-    }
+    Modifier.fillMaxWidth(0.86f)
+      .heightIn(min = 48.dp)
+      .clip(shape)
+      .background(t.containerHigh)
+      .animateContentSize(sizeSpec)
+      .let { if (recording) it.border(2.dp, t.primary, shape) else it }
   ) {
     if (recording && d.results.isNotEmpty())
       T(d.results.joinToString(" "), Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp),
@@ -349,7 +365,7 @@ fun Composer(text: String, onChange: (String) -> Unit, hint: String, target: Str
           if (!grown) it.heightIn(min = 48.dp).padding(start = 12.dp, top = 14.dp, bottom = 14.dp)
           else it.padding(start = 12.dp, end = 12.dp, top = 8.dp)
         },
-        textStyle = Type.bodyMedium.copy(color = t.text),
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = t.text),
         cursorBrush = SolidColor(t.primary),
         maxLines = if (grown) 4 else 1,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -382,6 +398,15 @@ private fun PillAction(desc: String, enabled: Boolean = true, shape: Shape = Cir
   onClick: () -> Unit, content: @Composable BoxScope.() -> Unit
 ) {
   val src = remember { MutableInteractionSource() }
+  val pressed by src.collectIsPressedAsState()
+  val resolvedShape =
+    if (shape == CircleShape) {
+      val r by
+        animateDpAsState(if (pressed) 10.dp else 18.dp, if (reducedMotion()) snap() else ExpressiveMotion.fastSpatial(),
+          label = "wearActR"
+        )
+      RoundedCornerShape(r)
+    } else shape
   Box(
     Modifier.size(48.dp)
       .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
@@ -390,7 +415,7 @@ private fun PillAction(desc: String, enabled: Boolean = true, shape: Shape = Cir
   ) {
     Box(
       Modifier.size(36.dp)
-        .clip(shape)
+        .clip(resolvedShape)
         .let { if (bg != Color.Unspecified) it.background(bg) else it }
         .indication(src, LocalIndication.current),
       contentAlignment = Alignment.Center,

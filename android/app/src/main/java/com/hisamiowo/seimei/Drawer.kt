@@ -1,5 +1,6 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
@@ -58,12 +59,15 @@ private fun DrawerBadge(text: String, color: Color = Palette.text3, bold: Boolea
 private fun DrawerItem(label: String, icon: @Composable () -> Unit, selected: Boolean = false, sub: String = "",
   trail: (@Composable () -> Unit)? = null, onClick: () -> Unit
 ) {
-  ListRow(RoundedCornerShape(24.dp), Modifier.padding(horizontal = 12.dp),
-    bg = if (selected) Colors.primaryContainer else Colors.surfaceContainer, onClick = onClick, minHeight = 56.dp,
-    padding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), leading = icon, trailing = trail?.let { { it() } }
+  val colorSpec = if (reducedMotion()) snap<Color>() else ExpressiveMotion.fastEffects()
+  val bg by animateColorAsState(if (selected) Colors.primaryContainer else Color.Transparent, colorSpec, label = "dBg")
+  val fg by animateColorAsState(if (selected) Colors.onPrimaryContainer else Colors.onSurface, colorSpec, label = "dFg")
+  ListRow(RoundedCornerShape(24.dp), Modifier.padding(horizontal = 12.dp), bg = bg, onClick = onClick,
+    minHeight = 56.dp, padding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), selected = selected,
+    pressCorner = 14.dp, leading = icon, trailing = trail?.let { { it() } }
   ) {
-    Text(label, style = Type.labelLarge, color = if (selected) Colors.onPrimaryContainer else Colors.onSurface,
-      maxLines = 1, overflow = TextOverflow.Ellipsis
+    Text(label, style = Type.labelLarge, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+      color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis
     )
     if (sub.isNotEmpty())
       Text(sub, style = Type.bodySmall, color = Palette.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -72,18 +76,21 @@ private fun DrawerItem(label: String, icon: @Composable () -> Unit, selected: Bo
 
 @Composable
 private fun DrawerHead(label: String, on: Boolean, onClick: () -> Unit) {
+  val colorSpec = if (reducedMotion()) snap<Color>() else ExpressiveMotion.fastEffects()
+  val bg by animateColorAsState(if (on) Colors.primaryContainer else Color.Transparent, colorSpec, label = "dhBg")
+  val fg by animateColorAsState(if (on) Colors.onPrimaryContainer else Palette.text2, colorSpec, label = "dhFg")
   ListRow(
     RoundedCornerShape(24.dp),
     Modifier.padding(horizontal = 12.dp).semantics { heading() },
-    bg = if (on) Colors.primaryContainer else Colors.surfaceContainer,
+    bg = bg,
     onClick = onClick,
     minHeight = 48.dp,
     padding = PaddingValues(start = 16.dp, end = 12.dp),
+    selected = on,
+    pressCorner = 14.dp,
     trailing = { Icon(Icons.chev, null, Modifier.size(18.dp), tint = if (on) Colors.onPrimaryContainer else Palette.text3) }
   ) {
-    Text(label, style = Type.labelLarge, fontWeight = FontWeight.SemiBold,
-      color = if (on) Colors.onPrimaryContainer else Palette.text2
-    )
+    Text(label, style = Type.labelLarge, fontWeight = FontWeight.SemiBold, color = fg)
   }
 }
 

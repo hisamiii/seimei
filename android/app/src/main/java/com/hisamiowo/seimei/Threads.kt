@@ -1,6 +1,8 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.*
@@ -35,9 +37,35 @@ fun ThreadsTab(vm: Seimei) {
     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)
   ) {
     item("ws-actions") {
-      Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilledTonalButton({ vm.openDraft() }, Modifier.heightIn(min = 44.dp)) { Text("New workspace") }
-        FilledTonalButton({ vm.forkWorkspace() }, Modifier.heightIn(min = 44.dp)) { Text("Fork chat") }
+      val still = reducedMotion()
+      val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
+      val newSrc = remember { MutableInteractionSource() }
+      val forkSrc = remember { MutableInteractionSource() }
+      val newDown by newSrc.collectIsPressedAsState()
+      val forkDown by forkSrc.collectIsPressedAsState()
+      val newInner by animateDpAsState(if (newDown) 4.dp else 8.dp, cornerSpec, label = "wsNewR")
+      val forkInner by animateDpAsState(if (forkDown) 4.dp else 8.dp, cornerSpec, label = "wsForkR")
+      Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        Button(
+          onClick = { vm.openDraft() },
+          modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+          shape = RoundedCornerShape(24.dp, newInner, newInner, 24.dp),
+          interactionSource = newSrc
+        ) {
+          Icon(Icons.compose, null, Modifier.size(18.dp))
+          Spacer(Modifier.width(8.dp))
+          Text("New workspace")
+        }
+        FilledTonalButton(
+          onClick = { vm.forkWorkspace() },
+          modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+          shape = RoundedCornerShape(forkInner, 24.dp, 24.dp, forkInner),
+          interactionSource = forkSrc
+        ) {
+          Icon(Icons.thread, null, Modifier.size(18.dp))
+          Spacer(Modifier.width(8.dp))
+          Text("Fork chat")
+        }
       }
     }
     for ((title, color, rows) in listOf(Triple("Working", 0, work), Triple("Idle", 1, idle))) {
@@ -285,13 +313,19 @@ private fun AgentSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit)
 @Composable
 fun TonalPill(text: String, onClick: () -> Unit) {
   val t = Tk
+  val src = remember { MutableInteractionSource() }
+  val pressed by src.collectIsPressedAsState()
+  val r by
+    animateDpAsState(if (pressed) 12.dp else 24.dp, if (reducedMotion()) snap() else ExpressiveMotion.fastSpatial(),
+      label = "pillR"
+    )
   Text(
     text,
     Modifier.padding(top = 11.dp)
       .heightIn(min = 48.dp)
-      .clip(CircleShape)
+      .clip(RoundedCornerShape(r))
       .background(t.tonal)
-      .clickable(onClick = onClick)
+      .clickable(interactionSource = src, indication = LocalIndication.current, onClick = onClick)
       .padding(horizontal = 16.dp, vertical = 14.dp),
     fontSize = 14.sp,
     lineHeight = 20.sp,
