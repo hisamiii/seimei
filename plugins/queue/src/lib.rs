@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration; seimei_core::builtin_factory! {
+use std::time::Duration;
+seimei_core::builtin_factory! {
     name: "queue", what: "GPU turns: every session's GPU and NPU commands take turns",
     needs: "claude-queue (its shim and command prefix)", found: || util::on_path("claude-queue"), hosted: false,
     make: |cfg, _| Ok(Arc::new(Queue::new(cfg))),
@@ -52,7 +53,8 @@ pub fn names(state: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for w in read_json(&state.join("workers.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
         if w["state"] != "released" {
-            let name = w["name"].as_str().unwrap_or(""); out.insert(queue_name(name), format!("shikigami {name}"));
+            let name = w["name"].as_str().unwrap_or("");
+            out.insert(queue_name(name), format!("shikigami {name}"));
         }
     }
     out.insert("seimei".into(), "seimei (you)".into());
@@ -64,17 +66,27 @@ pub fn names(state: &Path) -> HashMap<String, String> {
     out
 }
 fn job_line(j: &Value, at: f64, names: &HashMap<String, String>) -> String {
-    let agent = as_text(&j["agent"]); let who = names.get(&agent).cloned().unwrap_or(agent);
-    let since = at - j["since"].as_f64().unwrap_or(at); format!(
-        "pid {} ({who}) {}, {} for {}", j["pid"], chars(&as_text(&j["cmd"]), 80), as_text(&j["device"]), mins(since)
+    let agent = as_text(&j["agent"]);
+    let who = names.get(&agent).cloned().unwrap_or(agent);
+    let since = at - j["since"].as_f64().unwrap_or(at);
+    format!(
+        "pid {} ({who}) {}, {} for {}",
+        j["pid"],
+        chars(&as_text(&j["cmd"]), 80),
+        as_text(&j["device"]),
+        mins(since)
     )
 }
 pub fn describe(snap: &Value, names: &HashMap<String, String>) -> String {
-    let at = snap["t"].as_f64().unwrap_or_else(now); let mut lines = vec![];
+    let at = snap["t"].as_f64().unwrap_or_else(now);
+    let mut lines = vec![];
     match snap.get("holder") {
-        Some(Value::Null) => lines.push("Nobody holds the GPU/NPU turn.".to_string()), Some(h) => {
+        Some(Value::Null) => lines.push("Nobody holds the GPU/NPU turn.".to_string()),
+        Some(h) => {
             lines.push(format!("{} holds the turn: {}", as_text(&h["id"]), job_line(h, at, names)));
-            if h["ended"] == true { lines.push("Its processes are gone; the turn passes on in a few seconds.".into()); }
+            if h["ended"] == true {
+                lines.push("Its processes are gone; the turn passes on in a few seconds.".into());
+            }
         }
         None => {
             return "Another daemon (claude-queue's cqd) holds the queue socket; seimei's queue starts once it stops."
@@ -112,9 +124,12 @@ async fn call_inner(tool: &str, session: &dyn Session) -> Result<String, String>
         .await
         .ok_or("The queue is not running (seimei serve is down, or the queue plugin is off).")?;
     match tool {
-        "queue" => Ok(describe(&snap, &names(session.state()))), "queue_stop" => {
+        "queue" => Ok(describe(&snap, &names(session.state()))),
+        "queue_stop" => {
             let h = &snap["holder"];
-            if h.is_null() { return Err("Nobody holds the turn.".into()); }
+            if h.is_null() {
+                return Err("Nobody holds the turn.".into());
+            }
             let req = json!({"op": "stop", "id": h["id"]});
             match run_blocking(move || ask(&req)).await {
                 Some(r) if r["ok"] == true => {
@@ -128,7 +143,9 @@ async fn call_inner(tool: &str, session: &dyn Session) -> Result<String, String>
     }
 }
 pub struct Queue {
-    lib: PathBuf, gate: Arc<Gate>, told: Mutex<HashSet<String>>,
+    lib: PathBuf,
+    gate: Arc<Gate>,
+    told: Mutex<HashSet<String>>,
 }
 impl Queue {
     pub fn new(cfg: &toml::Table) -> Queue {
@@ -136,11 +153,17 @@ impl Queue {
         Queue { lib: PathBuf::from(seimei_core::paths::expand(lib)), gate: Arc::default(), told: Mutex::default() }
     }
     pub fn env(&self, name: &str) -> Vec<(String, String)> {
-        if !self.lib.join("queue-prefix").exists() { return vec![]; }
-        let qdir = runtime_dir(); let _ = std::fs::create_dir_all(&qdir);
-        let path = |p: &str| self.lib.join(p).display().to_string(); vec![
-            ("CLAUDE_QUEUE".into(), queue_name(name)), ("CLAUDE_QUEUE_DIR".into(), qdir.display().to_string()),
-            ("CLAUDE_QUEUE_LIB".into(), path("devgate.so")), ("CLAUDE_CODE_SHELL_PREFIX".into(), path("queue-prefix")),
+        if !self.lib.join("queue-prefix").exists() {
+            return vec![];
+        }
+        let qdir = runtime_dir();
+        let _ = std::fs::create_dir_all(&qdir);
+        let path = |p: &str| self.lib.join(p).display().to_string();
+        vec![
+            ("CLAUDE_QUEUE".into(), queue_name(name)),
+            ("CLAUDE_QUEUE_DIR".into(), qdir.display().to_string()),
+            ("CLAUDE_QUEUE_LIB".into(), path("devgate.so")),
+            ("CLAUDE_CODE_SHELL_PREFIX".into(), path("queue-prefix")),
         ]
     }
     pub fn wrap(&self, name: &str, argv: Vec<String>) -> Vec<String> {
@@ -156,8 +179,12 @@ impl Queue {
         Ok(())
     }
     pub async fn watch(&self, watches: &Watches, state: &Path) {
-        if !self.gate.serving.load(std::sync::atomic::Ordering::Relaxed) { return; }
-        let snap = self.gate.state.lock().unwrap().status(now()); self.forget_gone(&snap); let at = now();
+        if !self.gate.serving.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let snap = self.gate.state.lock().unwrap().status(now());
+        self.forget_gone(&snap);
+        let at = now();
         let waiters = snap["waiters"].as_array().cloned().unwrap_or_default();
         if snap["holder"].is_null() && waiters.is_empty() {
             watches.fire("queue_free", "the queue", "nothing holds or waits for the GPU/NPU turn");
@@ -174,14 +201,17 @@ impl Queue {
         }
     }
     pub fn news(&self, snap: &Value, names: impl FnOnce() -> HashMap<String, String>) -> Vec<(String, String)> {
-        self.forget_gone(snap); let at = snap["t"].as_f64().unwrap_or_else(now);
+        self.forget_gone(snap);
+        let at = snap["t"].as_f64().unwrap_or_else(now);
         let new: Vec<(&Value, String)> = (snap["waiters"].as_array().into_iter().flatten())
             .map(|w| (w, format!("queue:{}:{}", w["pid"], w["since"])))
             .filter(|(w, key)| {
                 at - w["since"].as_f64().unwrap_or(at) >= WAIT_NEWS && self.told.lock().unwrap().insert(key.clone())
             })
             .collect();
-        if new.is_empty() { return vec![]; }
+        if new.is_empty() {
+            return vec![];
+        }
         let names = names();
         let holder = if snap["holder"].is_null() { "nobody".into() } else { job_line(&snap["holder"], at, &names) };
         new.into_iter()
@@ -191,12 +221,14 @@ impl Queue {
     fn forget_gone(&self, snap: &Value) {
         let live: Vec<String> = (snap["waiters"].as_array().into_iter().flatten())
             .map(|w| format!(":{}:{}", w["pid"], w["since"]))
-            .collect(); self.told.lock().unwrap().retain(|k| live.iter().any(|l| k.ends_with(l.as_str())));
+            .collect();
+        self.told.lock().unwrap().retain(|k| live.iter().any(|l| k.ends_with(l.as_str())));
     }
 }
 fn wait_minutes(target: &str) -> Option<f64> {
     match strip(target) {
-        "" | "*" => Some(10.0), t => t.parse().ok().filter(|m: &f64| m.is_finite()),
+        "" | "*" => Some(10.0),
+        t => t.parse().ok().filter(|m: &f64| m.is_finite()),
     }
 }
 #[cfg(test)]
@@ -210,11 +242,16 @@ mod tests {
     fn names_are_read_only_for_news_and_told_waits_are_forgotten_once_gone() {
         let q = Queue::new(&toml::Table::new());
         let w = json!([{"agent": "a", "pid": 5, "cmd": "x", "device": "/dev/kfd", "since": 0.0}]);
-        let asked = std::cell::Cell::new(0); let names = || {
-            asked.set(asked.get() + 1); HashMap::new()
-        }; assert!(q.news(&snap(10.0, w.clone()), names).is_empty()); assert_eq!(asked.get(), 0, "no news, no names");
+        let asked = std::cell::Cell::new(0);
+        let names = || {
+            asked.set(asked.get() + 1);
+            HashMap::new()
+        };
+        assert!(q.news(&snap(10.0, w.clone()), names).is_empty());
+        assert_eq!(asked.get(), 0, "no news, no names");
         assert_eq!(q.news(&snap(700.0, w.clone()), names).len(), 1);
-        assert!(q.news(&snap(710.0, w.clone()), names).is_empty(), "told once"); assert_eq!(asked.get(), 1);
+        assert!(q.news(&snap(710.0, w.clone()), names).is_empty(), "told once");
+        assert_eq!(asked.get(), 1);
         assert!(q.news(&snap(720.0, json!([])), names).is_empty());
         assert!(q.told.lock().unwrap().is_empty(), "the waiter left");
     }
@@ -229,11 +266,15 @@ mod tests {
         std::fs::write(dir.join("watches.json"), rule.to_string()).unwrap();
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
         let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
-        let told = Arc::new(Mutex::new(0)); let t = told.clone();
+        let told = Arc::new(Mutex::new(0));
+        let t = told.clone();
         let watches = Watches::new(&dir.join("watches.json"), push, Box::new(move |_| *t.lock().unwrap() += 1));
-        let q = Queue::new(&toml::Table::new()); q.watch(&watches, &dir).await;
+        let q = Queue::new(&toml::Table::new());
+        q.watch(&watches, &dir).await;
         assert_eq!(*told.lock().unwrap(), 0, "another daemon may hold the queue");
-        q.gate.serving.store(true, Ordering::Relaxed); q.watch(&watches, &dir).await;
-        assert_eq!(*told.lock().unwrap(), 1); let _ = std::fs::remove_dir_all(&dir);
+        q.gate.serving.store(true, Ordering::Relaxed);
+        q.watch(&watches, &dir).await;
+        assert_eq!(*told.lock().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

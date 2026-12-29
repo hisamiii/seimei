@@ -31,7 +31,6 @@ pub mod plugins;
 pub mod procfs;
 #[cfg(not(windows))]
 pub mod procfs;
-pub mod sys;
 pub mod push;
 pub mod recall;
 pub mod runtime;
@@ -40,6 +39,7 @@ pub mod secrets;
 pub mod sessions;
 pub mod sqlite;
 pub mod style;
+pub mod sys;
 pub mod tasks;
 pub mod terminal;
 pub mod theme;

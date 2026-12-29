@@ -47,7 +47,8 @@ seimei_core::builtin_factory! {
         eprintln!("seimei: desktop backend: {}", d.b.meta().name); Ok(Arc::new(DesktopPlugin(Arc::new(d))))
     },
 }
-pub struct DesktopPlugin(pub Arc<Desktop>); seimei_core::plugin! {
+pub struct DesktopPlugin(pub Arc<Desktop>);
+seimei_core::plugin! {
     DesktopPlugin, call: |this, tool, args, session| { this.0.call(tool, args, session).await },
     prompt: |this, about| { Some(this.0.prompt(about)) }, start: |this, host| {
         let (d, h) = (this.0.clone(), host.clone());
@@ -71,26 +72,40 @@ pub struct Hooks {
 }
 #[derive(Default)]
 struct Seen {
-    up: Option<bool>, windows: HashMap<i64, Value>, listed: bool,
+    up: Option<bool>,
+    windows: HashMap<i64, Value>,
+    listed: bool,
 }
 #[derive(Default)]
 struct Times {
-    driving_until: f64, halted_until: f64,
+    driving_until: f64,
+    halted_until: f64,
 }
 pub struct Desktop {
-    pub b: Box<dyn Backend>, state: PathBuf, secret: PathBuf, driving: PathBuf, hooks: OnceLock<Hooks>,
-    ours: Mutex<HashMap<i64, Value>>, seen: Mutex<Seen>, waiting: Mutex<Vec<(i64, oneshot::Sender<Value>)>>,
-    input: Mutex<(Device, Device)>, times: Mutex<Times>,
+    pub b: Box<dyn Backend>,
+    state: PathBuf,
+    secret: PathBuf,
+    driving: PathBuf,
+    hooks: OnceLock<Hooks>,
+    ours: Mutex<HashMap<i64, Value>>,
+    seen: Mutex<Seen>,
+    waiting: Mutex<Vec<(i64, oneshot::Sender<Value>)>>,
+    input: Mutex<(Device, Device)>,
+    times: Mutex<Times>,
 }
 pub(crate) fn number(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.0)
 }
-fn sleep(s: f64) { std::thread::sleep(Duration::from_secs_f64(s)); }
+fn sleep(s: f64) {
+    std::thread::sleep(Duration::from_secs_f64(s));
+}
 fn label(w: &Value) -> String {
     format!("{}: {} \"{}\"", as_text(&w["id"]), as_text(&w["app_id"]), as_text(&w["title"]))
 }
 fn native_argv(action: &Value, args: &Value) -> Vec<String> {
-    let mut argv = vec![as_text(action)]; argv.extend(args.as_array().into_iter().flatten().map(as_text)); argv
+    let mut argv = vec![as_text(action)];
+    argv.extend(args.as_array().into_iter().flatten().map(as_text));
+    argv
 }
 fn native(b: &dyn Backend, action: &Value, args: &Value) -> Result<String, String> {
     b.action(&native_argv(action, args)).map(|o| if o.is_empty() { "Done.".into() } else { o })
@@ -98,25 +113,40 @@ fn native(b: &dyn Backend, action: &Value, args: &Value) -> Result<String, Strin
 impl Desktop {
     pub fn new(name: Option<&str>, ctx: Ctx, state: &Path, sink: Option<PathBuf>) -> Result<Desktop, String> {
         let name = match name {
-            Some(n) => n, None => backend::detect(&ctx, &|k| std::env::var(k).unwrap_or_default()).ok_or_else(|| {
+            Some(n) => n,
+            None => backend::detect(&ctx, &|k| std::env::var(k).unwrap_or_default()).ok_or_else(|| {
                 "no niri, sway, Hyprland, KDE Plasma or GNOME session found; set [plugins.desktop] backend".to_string()
             })?,
-        }; let driving = ctx.run.join("seimei-driving");
-        let input = (Device::new(true, sink.clone()), Device::new(false, sink)); Ok(Desktop {
-            b: backend::make(name, ctx)?, state: state.into(), secret: state.join("unlock"), driving,
-            hooks: OnceLock::new(), ours: Mutex::default(), seen: Mutex::default(), waiting: Mutex::default(),
-            input: Mutex::new(input), times: Mutex::default(),
+        };
+        let driving = ctx.run.join("seimei-driving");
+        let input = (Device::new(true, sink.clone()), Device::new(false, sink));
+        Ok(Desktop {
+            b: backend::make(name, ctx)?,
+            state: state.into(),
+            secret: state.join("unlock"),
+            driving,
+            hooks: OnceLock::new(),
+            ours: Mutex::default(),
+            seen: Mutex::default(),
+            waiting: Mutex::default(),
+            input: Mutex::new(input),
+            times: Mutex::default(),
         })
     }
-    pub fn attach(&self, hooks: Hooks) { let _ = self.hooks.set(hooks); }
+    pub fn attach(&self, hooks: Hooks) {
+        let _ = self.hooks.set(hooks);
+    }
     fn system(&self, ev: Value, note: Option<&str>) {
         if let Some(h) = self.hooks.get() {
             let _ = h.events.add(ev);
-            if let Some(n) = note { (h.note)(n); }
+            if let Some(n) = note {
+                (h.note)(n);
+            }
         }
     }
     pub fn prompt(&self, about: &str) -> String {
-        let m = self.b.meta(); PROMPT
+        let m = self.b.meta();
+        PROMPT
             .replace("{about}", about.split(" (").next().unwrap_or(about))
             .replace("{cli}", m.cli)
             .replace("{restarts}", m.restarts)
@@ -128,33 +158,49 @@ impl Desktop {
     }
     pub fn native_card(&self, tool: &str, inp: &Value) -> Option<Value> {
         let b = &self.b;
-        if tool != b.meta().name { return None; }
-        let args = native_argv(&inp["action"], &inp["args"]); let hit = b.action_hit(&args, &self.ours())?; Some(
+        if tool != b.meta().name {
+            return None;
+        }
+        let args = native_argv(&inp["action"], &inp["args"]);
+        let hit = b.action_hit(&args, &self.ours())?;
+        Some(
             json!({"action": "desktop", "target": hit, "detail": format!("{} {}", b.meta().action_cmd, args.join(" "))}),
         )
     }
-    pub fn own_window(&self, wid: i64, how: Value) { self.ours.lock().unwrap().insert(wid, how); }
-    pub fn disown(&self, wid: i64) { self.ours.lock().unwrap().remove(&wid); }
+    pub fn own_window(&self, wid: i64, how: Value) {
+        self.ours.lock().unwrap().insert(wid, how);
+    }
+    pub fn disown(&self, wid: i64) {
+        self.ours.lock().unwrap().remove(&wid);
+    }
     pub async fn run(self: Arc<Self>) {
-        let mut down_since: Option<Instant> = None; let label = self.b.meta().label;
+        let mut down_since: Option<Instant> = None;
+        let label = self.b.meta().label;
         loop {
             let me = self.clone();
             if !tokio::task::spawn_blocking(move || me.b.up()).await.unwrap_or(false) {
-                let since = *down_since.get_or_insert_with(Instant::now); let went = {
+                let since = *down_since.get_or_insert_with(Instant::now);
+                let went = {
                     let mut seen = self.seen.lock().unwrap();
                     let went = seen.up == Some(true) && since.elapsed() > DOWN_GRACE;
-                    if went { seen.up = Some(false); }
+                    if went {
+                        seen.up = Some(false);
+                    }
                     went
                 };
                 if went {
                     self.ours.lock().unwrap().clear();
-                    let text = format!("Desktop disconnected ({label} is not running)."); let note = format!(
+                    let text = format!("Desktop disconnected ({label} is not running).");
+                    let note = format!(
                         "The desktop went down: {label} is not running, so desktop tools fail until it is back."
-                    ); self.system(json!({"type": "system", "level": "warn", "text": text}), Some(&note));
+                    );
+                    self.system(json!({"type": "system", "level": "warn", "text": text}), Some(&note));
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await; continue;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
             }
-            down_since = None; let me = self.clone();
+            down_since = None;
+            let me = self.clone();
             let r = tokio::task::spawn_blocking(move || me.b.events(&mut |kind, body| me.event(kind, body))).await;
             if let Ok(Err(e)) = r {
                 eprintln!("seimei: {label} event stream ended: {e}");
@@ -168,7 +214,8 @@ impl Desktop {
             "up" => {
                 seen.listed = false;
                 if seen.up == Some(false) {
-                    let label = self.b.meta().label; self.system(
+                    let label = self.b.meta().label;
+                    self.system(
                         json!({"type": "system", "text": "Desktop reconnected."}),
                         Some(&format!("The desktop is back: {label} is running again.")),
                     );
@@ -176,21 +223,31 @@ impl Desktop {
                 seen.up = Some(true);
             }
             "windows" => {
-                let list = body.as_array().cloned().unwrap_or_default(); let new: Vec<Value> = list
+                let list = body.as_array().cloned().unwrap_or_default();
+                let new: Vec<Value> = list
                     .iter()
                     .filter(|w| !seen.windows.contains_key(&w["id"].as_i64().unwrap_or(-1)))
                     .cloned()
-                    .collect(); let first = !seen.listed; seen.listed = true;
+                    .collect();
+                let first = !seen.listed;
+                seen.listed = true;
                 seen.windows = list.into_iter().filter_map(|w| Some((w["id"].as_i64()?, w))).collect();
                 self.ours.lock().unwrap().retain(|wid, _| seen.windows.contains_key(wid));
-                if !first { new.iter().for_each(|w| self.matched(w)); }
+                if !first {
+                    new.iter().for_each(|w| self.matched(w));
+                }
             }
             "opened" => {
                 let Some(wid) = body["id"].as_i64() else { return };
-                if seen.windows.insert(wid, body.clone()).is_none() { self.matched(&body); }
+                if seen.windows.insert(wid, body.clone()).is_none() {
+                    self.matched(&body);
+                }
             }
             "closed" => {
-                if let Some(wid) = body.as_i64() { seen.windows.remove(&wid); self.ours.lock().unwrap().remove(&wid); }
+                if let Some(wid) = body.as_i64() {
+                    seen.windows.remove(&wid);
+                    self.ours.lock().unwrap().remove(&wid);
+                }
             }
             "urgent" => {
                 if let Some(w) = body[0].as_i64().and_then(|wid| seen.windows.get_mut(&wid)) {
@@ -203,25 +260,35 @@ impl Desktop {
     fn matched(&self, w: &Value) {
         let tree = self.b.ctx().ancestors(w["pid"].as_i64().unwrap_or(0));
         let mut waiting = self.waiting.lock().unwrap();
-        let (hit, rest): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(pid, _)| tree.contains(pid)); *waiting = rest;
-        for (_, tx) in hit { let _ = tx.send(w.clone()); }
+        let (hit, rest): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(pid, _)| tree.contains(pid));
+        *waiting = rest;
+        for (_, tx) in hit {
+            let _ = tx.send(w.clone());
+        }
     }
     pub fn overview(&self) -> Result<String, String> {
-        let b = &self.b; let (wins, mut spaces, outs) = (b.windows()?, b.workspaces()?, b.outputs()?);
-        let layouts = b.layouts()?; let ours = self.ours(); let mut lines: Vec<String> = outs
+        let b = &self.b;
+        let (wins, mut spaces, outs) = (b.windows()?, b.workspaces()?, b.outputs()?);
+        let layouts = b.layouts()?;
+        let ours = self.ours();
+        let mut lines: Vec<String> = outs
             .iter()
             .map(|(n, o)| {
                 format!(
-                    "Output {n}: {}x{} logical, scale {}", as_text(&o["width"]), as_text(&o["height"]),
+                    "Output {n}: {}x{} logical, scale {}",
+                    as_text(&o["width"]),
+                    as_text(&o["height"]),
                     as_text(&o["scale"])
                 )
             })
-            .collect(); let focused = wins.iter().find(|w| truthy(&w["is_focused"])).map(|w| w["id"].clone());
+            .collect();
+        let focused = wins.iter().find(|w| truthy(&w["is_focused"])).map(|w| w["id"].clone());
         let out_of = |s: &Value| if truthy(&s["output"]) { as_text(&s["output"]) } else { String::new() };
         spaces.sort_by(|a, b| (out_of(a), a["idx"].as_f64()).partial_cmp(&(out_of(b), b["idx"].as_f64())).unwrap());
         let pos = |w: &Value| -> Vec<f64> {
             match w["pos"].as_array() {
-                Some(p) if !p.is_empty() => p.iter().map(number).collect(), _ => vec![99.0, 99.0],
+                Some(p) if !p.is_empty() => p.iter().map(number).collect(),
+                _ => vec![99.0, 99.0],
             }
         };
         for ws in &spaces {
@@ -231,12 +298,15 @@ impl Desktop {
                 head += &format!(" \"{}\"", as_text(&ws["name"]));
             }
             head += &format!(" on {}", as_text(&ws["output"]));
-            if truthy(&ws["is_active"]) { head += " (active)"; }
+            if truthy(&ws["is_active"]) {
+                head += " (active)";
+            }
             lines.push(head + if here.is_empty() { ": empty" } else { ":" });
             here.sort_by(|a, b| pos(a).partial_cmp(&pos(b)).unwrap_or(std::cmp::Ordering::Equal));
             for w in here {
                 let flags: Vec<&str> = [
-                    ("focused", focused.as_ref() == Some(&w["id"])), ("urgent", truthy(&w["is_urgent"])),
+                    ("focused", focused.as_ref() == Some(&w["id"])),
+                    ("urgent", truthy(&w["is_urgent"])),
                     ("floating", truthy(&w["is_floating"])),
                     ("opened by seimei", w["id"].as_i64().is_some_and(|i| ours.contains(&i))),
                 ]
@@ -258,7 +328,8 @@ impl Desktop {
             let cur = names.get(l["current_idx"].as_u64().unwrap_or(0) as usize).cloned().unwrap_or_default();
             lines.push(format!("Keyboard layout: {cur} (of {})", names.join(", ")));
         }
-        lines.push(if b.locked() { "Screen locked" } else { "Screen unlocked" }.into()); Ok(lines.join("\n"))
+        lines.push(if b.locked() { "Screen locked" } else { "Screen unlocked" }.into());
+        Ok(lines.join("\n"))
     }
     fn screen_scale(&self) -> Result<f64, String> {
         let outs = self.b.outputs()?;
@@ -268,36 +339,50 @@ impl Desktop {
     }
     pub fn screenshot(&self, window: Option<i64>) -> Result<(Vec<u8>, &'static str), String> {
         match window {
-            None => Ok((self.b.screen(self.screen_scale()?, 80)?, "image/jpeg")), Some(wid) => {
+            None => Ok((self.b.screen(self.screen_scale()?, 80)?, "image/jpeg")),
+            Some(wid) => {
                 self.b.window(wid)?.ok_or_else(|| format!("no window {wid}"))?;
                 Ok((self.b.window_shot(wid)?, "image/png"))
             }
         }
     }
     pub fn region(&self, area: Option<&[f64]>, target: Option<&str>) -> Result<(Vec<u8>, String, String), String> {
-        let outs = self.b.outputs()?; let o = &outs.first().ok_or("no outputs")?.1;
-        let (ow, oh) = (number(&o["width"]) as i64, number(&o["height"]) as i64); let (x, y, w, h) = match target {
+        let outs = self.b.outputs()?;
+        let o = &outs.first().ok_or("no outputs")?.1;
+        let (ow, oh) = (number(&o["width"]) as i64, number(&o["height"]) as i64);
+        let (x, y, w, h) = match target {
             Some(t) => {
                 let half = oh.div_euclid(2);
                 match t {
-                    "top" => (0, 0, ow, half), "bottom" => (0, half, ow, oh - half),
+                    "top" => (0, 0, ow, half),
+                    "bottom" => (0, half, ow, oh - half),
                     _ => return Err("target is top or bottom".into()),
                 }
             }
             None => {
                 let a = area.filter(|a| a.len() == 4 && a[2] > 0.0 && a[3] > 0.0);
                 let a = a.ok_or("region is [x, y, w, h] with a positive width and height")?;
-                let scale = self.screen_scale()?; let r = |v: f64| (v / scale).round_ties_even() as i64;
+                let scale = self.screen_scale()?;
+                let r = |v: f64| (v / scale).round_ties_even() as i64;
                 (r(a[0]), r(a[1]), r(a[2]), r(a[3]))
             }
-        }; let (x, y) = (x.max(0), y.max(0)); let w = w.min(number(&o["x"]) as i64 + ow - x);
+        };
+        let (x, y) = (x.max(0), y.max(0));
+        let w = w.min(number(&o["x"]) as i64 + ow - x);
         let h = h.min(number(&o["y"]) as i64 + oh - y);
-        if w <= 0 || h <= 0 { return Err("the region is off the screen".into()); }
-        let geo = format!("{x},{y} {w}x{h}"); let full = if truthy(&o["scale"]) { number(&o["scale"]) } else { 1.0 };
+        if w <= 0 || h <= 0 {
+            return Err("the region is off the screen".into());
+        }
+        let geo = format!("{x},{y} {w}x{h}");
+        let full = if truthy(&o["scale"]) { number(&o["scale"]) } else { 1.0 };
         let ladder = [
-            ("png", 0, full), ("jpeg", 90, full), ("jpeg", 75, full), ("jpeg", 75, full * 0.7),
+            ("png", 0, full),
+            ("jpeg", 90, full),
+            ("jpeg", 75, full),
+            ("jpeg", 75, full * 0.7),
             ("jpeg", 70, full * 0.5),
-        ]; let mut out = vec![];
+        ];
+        let mut out = vec![];
         for (kind, q, s) in ladder {
             out = self.b.region(&geo, s, kind, q)?;
             if out.len() <= REGION_MAX {
@@ -307,38 +392,54 @@ impl Desktop {
         Ok((out, "image/jpeg".into(), geo))
     }
     pub async fn spawn(self: &Arc<Self>, command: &str, own_workspace: bool) -> Result<Option<Value>, String> {
-        let wait = Duration::from_secs(15); let (me, cmd) = (self.clone(), command.to_string()); let pid =
+        let wait = Duration::from_secs(15);
+        let (me, cmd) = (self.clone(), command.to_string());
+        let pid =
             tokio::task::spawn_blocking(move || backend::start(&*me.b, &cmd)).await.map_err(|e| e.to_string())??;
         let ctx = self.b.ctx().clone();
-        let mine = |w: &Value| ctx.ancestors(w["pid"].as_i64().unwrap_or(0)).contains(&pid); let (known, rx) = {
-            let seen = self.seen.lock().unwrap(); let known = seen.windows.values().find(|w| mine(w)).cloned();
+        let mine = |w: &Value| ctx.ancestors(w["pid"].as_i64().unwrap_or(0)).contains(&pid);
+        let (known, rx) = {
+            let seen = self.seen.lock().unwrap();
+            let known = seen.windows.values().find(|w| mine(w)).cloned();
             let mut rx = None;
             if known.is_none() && seen.up == Some(true) {
-                let (tx, r) = oneshot::channel(); self.waiting.lock().unwrap().push((pid, tx)); rx = Some(r);
+                let (tx, r) = oneshot::channel();
+                self.waiting.lock().unwrap().push((pid, tx));
+                rx = Some(r);
             }
             (known, rx)
-        }; let w = match (known, rx) {
-            (Some(w), _) => w, (None, Some(rx)) => {
+        };
+        let w = match (known, rx) {
+            (Some(w), _) => w,
+            (None, Some(rx)) => {
                 let got = tokio::time::timeout(wait, rx).await;
                 self.waiting.lock().unwrap().retain(|(p, t)| *p != pid && !t.is_closed());
                 match got {
-                    Ok(Ok(w)) => w, _ => return Ok(None),
+                    Ok(Ok(w)) => w,
+                    _ => return Ok(None),
                 }
             }
             (None, None) => {
                 let end = Instant::now() + wait;
                 loop {
-                    let me = self.clone(); let wins =
+                    let me = self.clone();
+                    let wins =
                         tokio::task::spawn_blocking(move || me.b.windows()).await.map_err(|e| e.to_string())??;
-                    if let Some(w) = wins.into_iter().find(|w| mine(w)) { break w; }
-                    if Instant::now() >= end { return Ok(None); }
+                    if let Some(w) = wins.into_iter().find(|w| mine(w)) {
+                        break w;
+                    }
+                    if Instant::now() >= end {
+                        return Ok(None);
+                    }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
-        }; let wid = w["id"].as_i64().unwrap_or(-1);
+        };
+        let wid = w["id"].as_i64().unwrap_or(-1);
         self.ours.lock().unwrap().insert(wid, json!({"command": command, "pid": pid, "opened": now()}));
         if own_workspace {
-            let me = self.clone(); tokio::task::spawn_blocking(move || me.b.to_named_workspace(wid, WORKSPACE))
+            let me = self.clone();
+            tokio::task::spawn_blocking(move || me.b.to_named_workspace(wid, WORKSPACE))
                 .await
                 .map_err(|e| e.to_string())??;
         }
@@ -349,12 +450,17 @@ impl Desktop {
     }
     fn drive(&self) -> Result<(), String> {
         let mut t = self.times.lock().unwrap();
-        if now() < t.halted_until { return Err(STOPPED.into()); }
+        if now() < t.halted_until {
+            return Err(STOPPED.into());
+        }
         t.driving_until = now() + 20.0;
-        let _ = std::fs::write(&self.driving, json!({"until": t.driving_until}).to_string()); Ok(())
+        let _ = std::fs::write(&self.driving, json!({"until": t.driving_until}).to_string());
+        Ok(())
     }
     pub fn halt(&self) -> String {
-        let mut t = self.times.lock().unwrap(); t.halted_until = now() + 60.0; t.driving_until = 0.0;
+        let mut t = self.times.lock().unwrap();
+        t.halted_until = now() + 60.0;
+        t.driving_until = 0.0;
         let _ = std::fs::remove_file(&self.driving);
         "Desktop input is blocked for a minute: do not drive the desktop again until they say so.".into()
     }
@@ -362,56 +468,89 @@ impl Desktop {
         self.b.window(wid.as_i64()?).ok().map(|w| w.is_some())
     }
     fn target(&self, wid: i64) -> Result<Value, String> {
-        if self.halted() { return Err(STOPPED.into()); }
-        if self.b.locked() { return Err("the screen is locked; unlock it first".into()); }
+        if self.halted() {
+            return Err(STOPPED.into());
+        }
+        if self.b.locked() {
+            return Err("the screen is locked; unlock it first".into());
+        }
         if self.b.window(wid)?.is_none() {
             return Err(format!("no window {wid}"));
         }
-        if self.b.focused_id() != Some(wid) { self.b.focus(wid)?; sleep(0.25); }
+        if self.b.focused_id() != Some(wid) {
+            self.b.focus(wid)?;
+            sleep(0.25);
+        }
         match self.b.window(wid)? {
             Some(w) if truthy(&w["is_focused"]) => Ok(w),
             _ => Err(format!("window {wid} did not take focus, so nothing was sent")),
         }
     }
     fn us_layout(&self) -> Result<Option<i64>, String> {
-        let Some(l) = self.b.layouts()? else { return Ok(None) }; let cur = l["current_idx"].as_i64().unwrap_or(0);
-        if cur == 0 || !l["names"][0].as_str().is_some_and(|n| n.starts_with("English (US)")) { return Ok(None); }
-        self.b.switch_layout(0)?; sleep(0.05); Ok(Some(cur))
+        let Some(l) = self.b.layouts()? else { return Ok(None) };
+        let cur = l["current_idx"].as_i64().unwrap_or(0);
+        if cur == 0 || !l["names"][0].as_str().is_some_and(|n| n.starts_with("English (US)")) {
+            return Ok(None);
+        }
+        self.b.switch_layout(0)?;
+        sleep(0.05);
+        Ok(Some(cur))
     }
     pub fn unlock(&self) -> Result<String, String> {
         let mut input = self.input.lock().unwrap();
-        if !self.b.locked() { return Ok("The screen is not locked.".into()); }
-        if self.halted() { return Err("the user pressed the stop key at the desktop; ask them first".into()); }
+        if !self.b.locked() {
+            return Ok("The screen is not locked.".into());
+        }
+        if self.halted() {
+            return Err("the user pressed the stop key at the desktop; ask them first".into());
+        }
         if !self.secret.exists() {
             return Err(
                 "no screen password saved; the user sets one with `seimei screen-password` in a terminal on the server"
                     .into(),
             );
         }
-        self.drive()?; let back = self.us_layout()?; let typed = (|| {
-            input.1.combo("esc")?; sleep(0.2);
+        self.drive()?;
+        let back = self.us_layout()?;
+        let typed = (|| {
+            input.1.combo("esc")?;
+            sleep(0.2);
             let secret = std::fs::read_to_string(&self.secret).map_err(|e| e.to_string())?;
-            input.1.type_text(&secret, 0.02)?; input.1.combo("enter")
+            input.1.type_text(&secret, 0.02)?;
+            input.1.combo("enter")
         })();
-        if let Some(back) = back { sleep(0.5); let _ = self.b.switch_layout(back); }
+        if let Some(back) = back {
+            sleep(0.5);
+            let _ = self.b.switch_layout(back);
+        }
         typed?;
         for _ in 0..30 {
             sleep(0.2);
-            if !self.b.locked() { return Ok("Unlocked.".into()); }
+            if !self.b.locked() {
+                return Ok("Unlocked.".into());
+            }
         }
         Ok("Typed the password, but the screen is still locked (wrong saved password, or the locker needs a moment)."
             .into())
     }
     fn keyboard(&self, wid: i64, send: impl FnOnce(&mut Device) -> Result<(), String>) -> Result<(), String> {
-        let mut input = self.input.lock().unwrap(); self.target(wid)?; self.drive()?; let back = self.us_layout()?;
+        let mut input = self.input.lock().unwrap();
+        self.target(wid)?;
+        self.drive()?;
+        let back = self.us_layout()?;
         let sent = send(&mut input.1);
-        if let Some(back) = back { self.b.switch_layout(back)?; }
+        if let Some(back) = back {
+            self.b.switch_layout(back)?;
+        }
         sent
     }
     pub fn type_into(&self, wid: i64, text: &str) -> Result<(), String> {
-        let chars: Vec<char> = text.chars().collect(); self.keyboard(wid, |kb| {
+        let chars: Vec<char> = text.chars().collect();
+        self.keyboard(wid, |kb| {
             for (i, chunk) in chars.chunks(64).enumerate() {
-                if self.halted() { return Err(STOPPED.to_string()); }
+                if self.halted() {
+                    return Err(STOPPED.to_string());
+                }
                 if self.b.focused_id() != Some(wid) {
                     return Err(format!("focus moved away from window {wid} after {} characters; stopped", i * 64));
                 }
@@ -423,36 +562,48 @@ impl Desktop {
     pub fn keys(&self, wid: i64, combos: &[String]) -> Result<(), String> {
         self.keyboard(wid, |kb| {
             for c in combos {
-                if self.halted() { return Err(STOPPED.to_string()); }
+                if self.halted() {
+                    return Err(STOPPED.to_string());
+                }
                 if self.b.focused_id() != Some(wid) {
                     return Err(format!("focus moved away from window {wid}; stopped"));
                 }
-                kb.combo(c)?; sleep(0.05);
+                kb.combo(c)?;
+                sleep(0.05);
             }
             Ok(())
         })
     }
     pub fn click(&self, x: f64, y: f64, window: &Value, button: &str, count: i64, scroll: i64) -> Result<(), String> {
         let mut input = self.input.lock().unwrap();
-        if self.b.locked() { return Err("the screen is locked; unlock it first".into()); }
+        if self.b.locked() {
+            return Err("the screen is locked; unlock it first".into());
+        }
         if !window.is_null() && self.b.focused_id().map(|f| json!(f)).as_ref() != Some(window) {
             return Err(format!("window {} is no longer focused; focus it and take a new screenshot", as_text(window)));
         }
-        let scale = self.screen_scale()?; let (sx, sy) = (x / scale, y / scale); let outs = self.b.outputs()?;
-        if outs.len() > 1 { return Err("pointer input is only set up for a single display".into()); }
-        let o = &outs.first().ok_or("no outputs")?.1; self.drive()?;
+        let scale = self.screen_scale()?;
+        let (sx, sy) = (x / scale, y / scale);
+        let outs = self.b.outputs()?;
+        if outs.len() > 1 {
+            return Err("pointer input is only set up for a single display".into());
+        }
+        let o = &outs.first().ok_or("no outputs")?.1;
+        self.drive()?;
         input.0.move_to((sx - number(&o["x"])) / number(&o["width"]), (sy - number(&o["y"])) / number(&o["height"]))?;
         sleep(0.05);
         if scroll != 0 {
             input.0.scroll(scroll)
         } else if count != 0 {
-            let code = uinput::button(button).ok_or("button is left, right or middle")?; input.0.click(code, count)
+            let code = uinput::button(button).ok_or("button is left, right or middle")?;
+            input.0.click(code, count)
         } else {
             Ok(())
         }
     }
     async fn blocking<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Desktop) -> T + Send + 'static) -> T {
-        let me = self.clone(); run_blocking(move || f(&me)).await
+        let me = self.clone();
+        run_blocking(move || f(&me)).await
     }
     pub async fn call(self: &Arc<Self>, tool: &str, args: &Value, session: &dyn Session) -> Value {
         let (t, a) = (tool.to_string(), args.clone());
@@ -466,18 +617,22 @@ impl Desktop {
             let now = self.blocking(move |d| d.native_card(&t, &a)).await;
             if now.as_ref().map(|c| &c["target"]) != Some(&card["target"]) {
                 return text(
-                    "The focus moved while the card waited, so nothing was closed. Name the window by its id.", true,
+                    "The focus moved while the card waited, so nothing was closed. Name the window by its id.",
+                    true,
                 );
             }
         }
         match tool {
-            "screenshot" => self.screenshot_tool(args).await, "clipboard_read" => self.clipboard(session).await,
+            "screenshot" => self.screenshot_tool(args).await,
+            "clipboard_read" => self.clipboard(session).await,
             _ => mcp_result(self.text_tool(tool, args).await),
         }
     }
     async fn text_tool(self: &Arc<Self>, tool: &str, args: &Value) -> Result<String, String> {
-        let name = self.b.meta().name; Ok(match tool {
-            "desktop" => self.blocking(|d| d.overview()).await?, t if t == name => {
+        let name = self.b.meta().name;
+        Ok(match tool {
+            "desktop" => self.blocking(|d| d.overview()).await?,
+            t if t == name => {
                 let (action, rest) = (req(args, "action")?.clone(), args["args"].clone());
                 self.blocking(move |d| native(&*d.b, &action, &rest)).await?
             }
@@ -502,42 +657,54 @@ impl Desktop {
             }
             "type_text" => {
                 let (w, t) = (req_i64(args, "window")?, req_str(args, "text")?);
-                self.blocking(move |d| d.type_into(w, &t)).await?; "Typed.".into()
+                self.blocking(move |d| d.type_into(w, &t)).await?;
+                "Typed.".into()
             }
             "press_keys" => {
                 let w = req_i64(args, "window")?;
                 let keys: Vec<String> = req(args, "keys")?.as_array().into_iter().flatten().map(as_text).collect();
-                self.blocking(move |d| d.keys(w, &keys)).await?; "Pressed.".into()
+                self.blocking(move |d| d.keys(w, &keys)).await?;
+                "Pressed.".into()
             }
             "click" | "scroll" => self.click_tool(tool, args).await?,
             "ui_tree" | "ui_action" => self.a11y_tool(tool, args).await?,
-            "unlock_screen" => self.blocking(|d| d.unlock()).await?, _ => return Err(format!("no tool {tool}")),
+            "unlock_screen" => self.blocking(|d| d.unlock()).await?,
+            _ => return Err(format!("no tool {tool}")),
         })
     }
     async fn screenshot_tool(self: &Arc<Self>, args: &Value) -> Value {
-        let window = args.get("window").cloned().unwrap_or(Value::Null); let shot = async {
+        let window = args.get("window").cloned().unwrap_or(Value::Null);
+        let shot = async {
             if truthy(&args["region"]) || truthy(&args["target"]) {
                 let area: Option<Vec<f64>> = args["region"].as_array().map(|a| a.iter().map(number).collect());
                 let target = args["target"].as_str().filter(|t| !t.is_empty()).map(String::from);
                 let (data, mime, geo) = self.blocking(move |d| d.region(area.as_deref(), target.as_deref())).await?;
                 return Ok((
-                    data, mime, format!("Region {geo} (logical pixels) at full resolution; not for click coordinates."),
+                    data,
+                    mime,
+                    format!("Region {geo} (logical pixels) at full resolution; not for click coordinates."),
                 ));
             }
             let wid = if window.is_null() { None } else { Some(int(&window)?) };
-            let (data, mime) = self.blocking(move |d| d.screenshot(wid)).await?; let note = match wid {
+            let (data, mime) = self.blocking(move |d| d.screenshot(wid)).await?;
+            let note = match wid {
                 None => "Whole screen; click coordinates are pixels of this image.".into(),
                 Some(_) => format!("Window {}.", as_text(&window)),
-            }; Ok::<_, String>((data, mime.to_string(), note))
-        }; self.deliver(shot.await, args)
+            };
+            Ok::<_, String>((data, mime.to_string(), note))
+        };
+        self.deliver(shot.await, args)
     }
     fn deliver(&self, shot: Result<(Vec<u8>, String, String), String>, args: &Value) -> Value {
         let (data, mime, mut note) = match shot {
-            Ok(s) => s, Err(e) => return text(&e, true),
+            Ok(s) => s,
+            Err(e) => return text(&e, true),
         };
         if truthy(&args["show"]) {
-            let files = seimei_core::files::Files::new(&self.state); let name = match files.save(&data) {
-                Ok((name, _)) => name, Err(e) => return text(&e, true),
+            let files = seimei_core::files::Files::new(&self.state);
+            let name = match files.save(&data) {
+                Ok((name, _)) => name,
+                Err(e) => return text(&e, true),
             };
             let caption = chars(&if truthy(&args["caption"]) { as_text(&args["caption"]) } else { String::new() }, 300);
             self.system(json!({"type": "image", "file": name, "caption": caption}), None);
@@ -545,7 +712,8 @@ impl Desktop {
             return json!({"content": [{"type": "image", "data": b64(&data), "mimeType": mime}, {"type": "text", "text": note}]});
         }
         match shot_file(&self.state.join("shots"), &data, &mime) {
-            Ok(path) => text(&format!("{}\n{note}", path.display()), false), Err(e) => text(&e, true),
+            Ok(path) => text(&format!("{}\n{note}", path.display()), false),
+            Err(e) => text(&e, true),
         }
     }
     async fn click_tool(self: &Arc<Self>, tool: &str, args: &Value) -> Result<String, String> {
@@ -556,7 +724,8 @@ impl Desktop {
             return self.blocking(move |d| d.click(x, y, &window, "left", 0, amount)).await.map(|_| "Scrolled.".into());
         }
         let button = args.get("button").map_or("left".into(), as_text);
-        let count = opt_i64(args, "count")?.unwrap_or(1); let moved = args.get("count").is_some_and(|c| !truthy(c));
+        let count = opt_i64(args, "count")?.unwrap_or(1);
+        let moved = args.get("count").is_some_and(|c| !truthy(c));
         self.blocking(move |d| d.click(x, y, &window, &button, count, 0)).await?;
         Ok(if moved { "Moved." } else { "Clicked." }.into())
     }
@@ -571,8 +740,10 @@ impl Desktop {
         mcp_result(self.blocking(|d| read_clipboard(&d.b.env()?)).await)
     }
     async fn a11y_tool(self: &Arc<Self>, tool: &str, args: &Value) -> Result<String, String> {
-        let wid = req_i64(args, "window")?; let found = self.blocking(move |d| d.b.window(wid)).await?;
-        let pid = as_text(&found.ok_or_else(|| format!("no window {wid}"))?["pid"]); let r = if tool == "ui_tree" {
+        let wid = req_i64(args, "window")?;
+        let found = self.blocking(move |d| d.b.window(wid)).await?;
+        let pid = as_text(&found.ok_or_else(|| format!("no window {wid}"))?["pid"]);
+        let r = if tool == "ui_tree" {
             let depth = opt_i64(args, "depth")?.unwrap_or(12).to_string();
             let filter = if truthy(&args["filter"]) { as_text(&args["filter"]) } else { String::new() };
             a11y(&["tree", &pid, &depth, &filter]).await
@@ -583,11 +754,17 @@ impl Desktop {
         } else {
             return Err("Give action or set_text.".into());
         };
-        if let Some(e) = r.get("error") { return Err(as_text(e)); }
-        if tool == "ui_action" { return Ok(r.to_string()); }
+        if let Some(e) = r.get("error") {
+            return Err(as_text(e));
+        }
+        if tool == "ui_action" {
+            return Ok(r.to_string());
+        }
         let nodes = r["nodes"].as_array().cloned().unwrap_or_default();
         let mut head = format!("{}: {} elements", as_text(&r["app"]), nodes.len());
-        if truthy(&r["truncated"]) { head += " (cut off)"; }
+        if truthy(&r["truncated"]) {
+            head += " (cut off)";
+        }
         if truthy(&r["deeper"]) {
             head += &format!(", {} subtrees deeper than the depth", as_text(&r["deeper"]));
         }
@@ -614,30 +791,41 @@ impl Desktop {
     }
 }
 async fn a11y(args: &[&str]) -> Value {
-    let mut argv = vec!["/usr/bin/python3", "-I", "-W", "ignore", "-c", HELPER]; argv.extend(args);
-    let argv: Vec<String> = argv.into_iter().map(String::from).collect(); let r = tokio::task::spawn_blocking(move || {
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect(); backend::exec(&refs, &[], None, 30.0)
+    let mut argv = vec!["/usr/bin/python3", "-I", "-W", "ignore", "-c", HELPER];
+    argv.extend(args);
+    let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+    let r = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        backend::exec(&refs, &[], None, 30.0)
     })
     .await
-    .expect("a11y"); let (code, out, err) = match r {
-        Ok(o) => (o.code, o.text(), o.err()), Err(e) => (124, String::new(), e),
-    }; serde_json::from_str(&out).unwrap_or_else(|_| {
-        let msg = if err.is_empty() { out } else { err }; let msg: Vec<char> = msg.trim().chars().collect();
+    .expect("a11y");
+    let (code, out, err) = match r {
+        Ok(o) => (o.code, o.text(), o.err()),
+        Err(e) => (124, String::new(), e),
+    };
+    serde_json::from_str(&out).unwrap_or_else(|_| {
+        let msg = if err.is_empty() { out } else { err };
+        let msg: Vec<char> = msg.trim().chars().collect();
         let tail: String = msg[msg.len().saturating_sub(500)..].iter().collect();
         json!({"error": if tail.is_empty() { format!("exit {code}") } else { tail }})
     })
 }
 fn read_clipboard(env: &backend::Env) -> Result<String, String> {
     let types = backend::exec(&["wl-paste", "--list-types"], env, None, 3.0)?.text();
-    if types.trim().is_empty() { return Ok("The clipboard is empty.".into()); }
+    if types.trim().is_empty() {
+        return Ok("The clipboard is empty.".into());
+    }
     let texty = |t: &str| t.starts_with("text/") || ["UTF8_STRING", "STRING", "TEXT"].contains(&t);
     if !types.lines().any(texty) {
         return Ok(format!(
-            "The clipboard holds no text ({}).", types.split_whitespace().collect::<Vec<_>>().join(", ")
+            "The clipboard holds no text ({}).",
+            types.split_whitespace().collect::<Vec<_>>().join(", ")
         ));
     }
     let all =
         String::from_utf8_lossy(&backend::exec(&["wl-paste", "-n", "-t", "text"], env, None, 3.0)?.stdout).into_owned();
-    let n = all.chars().count(); let cut = chars(&all, 20000);
+    let n = all.chars().count();
+    let cut = chars(&all, 20000);
     Ok(if n > 20000 { format!("{cut}\n[cut at 20000 of {n} characters]") } else { cut })
 }

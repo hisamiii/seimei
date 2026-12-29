@@ -42,27 +42,11 @@ pub enum Ev {
     Reply(String),
     Thinking,
     Update(String),
-    Tool {
-        id: String,
-        name: String,
-        input: Value,
-        display: Option<(String, String)>,
-        agent: Option<String>,
-    },
-    Result {
-        id: String,
-        text: String,
-        error: bool,
-    },
+    Tool { id: String, name: String, input: Value, display: Option<(String, String)>, agent: Option<String> },
+    Result { id: String, text: String, error: bool },
     Plan(Vec<seimei_proto::acp::PlanEntry>),
-    TaskStarted {
-        id: String,
-        shell: bool,
-        description: String,
-    },
-    TaskEnded {
-        id: String,
-    },
+    TaskStarted { id: String, shell: bool, description: String },
+    TaskEnded { id: String },
     Own(String),
     Compacted,
     Usage(String, Option<Value>),
@@ -113,23 +97,43 @@ pub struct Spec {
 pub trait Harness: Send {
     fn pid(&self) -> Option<u32>;
     fn session_id(&self) -> String;
-    fn account(&self) -> Option<String> { None }
+    fn account(&self) -> Option<String> {
+        None
+    }
     fn resumes(&self) -> bool;
-    fn takes_audio(&self) -> bool { false }
-    fn can_steer(&self) -> bool { true }
+    fn takes_audio(&self) -> bool {
+        false
+    }
+    fn can_steer(&self) -> bool {
+        true
+    }
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String>;
     fn recv(&mut self) -> Fut<'_, Option<Ev>>;
     fn interrupt(&mut self) -> Fut<'_, Result<(), String>>;
     fn compact(&mut self) -> Fut<'_, Result<(), String>>;
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>>;
     fn close(&mut self) -> Fut<'_, ()>;
-    fn active_model(&self) -> Option<String> { None }
-    fn available_models(&self) -> Vec<String> { vec![] }
-    fn set_model(&mut self, _model: &str) -> Fut<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
-    fn set_mode(&mut self, _mode: &str) -> Fut<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
-    fn set_effort(&mut self, _effort: &str) -> Result<(), String> { Ok(()) }
-    fn uses_http_mcp(&self) -> bool { false }
-    fn clear_queued(&mut self) -> usize { 0 }
+    fn active_model(&self) -> Option<String> {
+        None
+    }
+    fn available_models(&self) -> Vec<String> {
+        vec![]
+    }
+    fn set_model(&mut self, _model: &str) -> Fut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn set_mode(&mut self, _mode: &str) -> Fut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn set_effort(&mut self, _effort: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn uses_http_mcp(&self) -> bool {
+        false
+    }
+    fn clear_queued(&mut self) -> usize {
+        0
+    }
 }
 
 /// Start a session on the configured harness.

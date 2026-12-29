@@ -1,8 +1,8 @@
+use crate::util::has_bytes;
+use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
-use serde_json::Value;
-use crate::util::has_bytes;
 pub struct JsonlTail {
     reader: BufReader<File>,
     offset: u64,

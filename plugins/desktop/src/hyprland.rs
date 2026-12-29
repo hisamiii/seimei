@@ -18,15 +18,23 @@ use std::time::Duration;
 const QUERIES: [&str; 7] = ["clients", "workspaces", "monitors", "activewindow", "devices", "layers", "version"];
 const CLOSE: [&str; 5] = ["killactive", "forcekillactive", "closewindow", "killwindow", "forcekillwindow"];
 const WINDOW_EVENTS: [&str; 8] = [
-    "openwindow", "closewindow", "windowtitle", "windowtitlev2", "movewindow", "movewindowv2", "changefloatingmode",
+    "openwindow",
+    "closewindow",
+    "windowtitle",
+    "windowtitlev2",
+    "movewindow",
+    "movewindowv2",
+    "changefloatingmode",
     "activewindowv2",
 ];
 static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"address:(0x[0-9a-fA-F]+)").unwrap());
 pub struct Hyprland {
-    ctx: Ctx, urgent: Mutex<HashSet<i64>>,
+    ctx: Ctx,
+    urgent: Mutex<HashSet<i64>>,
 }
 fn id(address: &str) -> i64 {
-    let a = address.trim_start_matches("0x").trim_start_matches("0X"); i64::from_str_radix(a, 16).unwrap_or(0)
+    let a = address.trim_start_matches("0x").trim_start_matches("0X");
+    i64::from_str_radix(a, 16).unwrap_or(0)
 }
 fn addr(wid: i64) -> String {
     format!("address:0x{wid:x}")
@@ -44,7 +52,9 @@ impl Hyprland {
             .iter()
             .flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten())
             .filter_map(|d| Some((d.path().join(".socket.sock").metadata().ok()?.modified().ok()?, d.path())))
-            .collect(); found.sort_by_key(|f| std::cmp::Reverse(f.0)); found.into_iter().map(|(_, d)| d).collect()
+            .collect();
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        found.into_iter().map(|(_, d)| d).collect()
     }
     fn find_dir(&self) -> Option<PathBuf> {
         self.dirs().into_iter().find(|d| listening(&d.join(".socket.sock")))
@@ -61,14 +71,21 @@ impl Hyprland {
             .map_err(|e| format!("hyprctl {what} is not JSON: {e}"))
     }
     fn dispatch(&self, args: &[&str]) -> Result<String, String> {
-        let out = self.request(&format!("dispatch {}", args.join(" ")))?; let out = out.trim();
-        if !out.is_empty() && out != "ok" { return Err(out.into()); }
+        let out = self.request(&format!("dispatch {}", args.join(" ")))?;
+        let out = out.trim();
+        if !out.is_empty() && out != "ok" {
+            return Err(out.into());
+        }
         Ok(String::new())
     }
 }
 const META: Meta = Meta {
-    name: "hyprland", label: "Hyprland", cli: "`hyprctl`, grim or ydotool", restarts: "Hyprland",
-    ends: "exiting Hyprland", action_cmd: "hyprctl dispatch",
+    name: "hyprland",
+    label: "Hyprland",
+    cli: "`hyprctl`, grim or ydotool",
+    restarts: "Hyprland",
+    ends: "exiting Hyprland",
+    action_cmd: "hyprctl dispatch",
 };
 impl Backend for Hyprland {
     crate::impl_backend! {
@@ -83,18 +100,27 @@ impl Backend for Hyprland {
         }, session: Some(this.find_dir()?.file_name()?.to_str()?.to_string()),
     }
     fn windows(&self) -> Result<Vec<Value>, String> {
-        let active = self.get("activewindow")?; let focused = active.get("address").cloned().unwrap_or(Value::Null);
-        let urgent = self.urgent.lock().unwrap().clone(); let mut out = vec![];
+        let active = self.get("activewindow")?;
+        let focused = active.get("address").cloned().unwrap_or(Value::Null);
+        let urgent = self.urgent.lock().unwrap().clone();
+        let mut out = vec![];
         for c in self.get("clients")?.as_array().into_iter().flatten() {
-            if c.get("mapped").is_some_and(|m| !truthy(m)) || truthy(&c["hidden"]) { continue; }
-            let wid = id(c["address"].as_str().unwrap_or("")); let ws = &c["workspace"];
+            if c.get("mapped").is_some_and(|m| !truthy(m)) || truthy(&c["hidden"]) {
+                continue;
+            }
+            let wid = id(c["address"].as_str().unwrap_or(""));
+            let ws = &c["workspace"];
             let or = |a: &Value, b: &Value| if truthy(a) { a.clone() } else { b.clone() };
             let at = if truthy(&c["at"]) { c["at"].clone() } else { json!([0, 0]) };
-            let mut pos = vec![or(&ws["id"], &json!(0))]; pos.extend(at.as_array().cloned().unwrap_or_default());
+            let mut pos = vec![or(&ws["id"], &json!(0))];
+            pos.extend(at.as_array().cloned().unwrap_or_default());
             out.push(
                 Window::new(
-                    json!(wid), or(&c["class"], &or(&c["initialClass"], &json!(""))), or(&c["title"], &json!("")),
-                    c["pid"].clone(), ws["id"].clone(),
+                    json!(wid),
+                    or(&c["class"], &or(&c["initialClass"], &json!(""))),
+                    or(&c["title"], &json!("")),
+                    c["pid"].clone(),
+                    ws["id"].clone(),
                 )
                 .set("is_focused", c["address"] == focused)
                 .set("is_urgent", urgent.contains(&wid))
@@ -107,9 +133,11 @@ impl Backend for Hyprland {
         Ok(out)
     }
     fn workspaces(&self) -> Result<Vec<Value>, String> {
-        let monitors = self.get("monitors")?; let active: Vec<&Value> =
+        let monitors = self.get("monitors")?;
+        let active: Vec<&Value> =
             monitors.as_array().into_iter().flatten().map(|m| &m["activeWorkspace"]["id"]).collect();
-        let all = self.get("workspaces")?; Ok(all
+        let all = self.get("workspaces")?;
+        Ok(all
             .as_array()
             .into_iter()
             .flatten()
@@ -137,7 +165,9 @@ impl Backend for Hyprland {
         Ok(out)
     }
     fn query(&self, what: &str) -> Result<String, String> {
-        if !QUERIES.contains(&what) { return Err(one_of(&QUERIES)); }
+        if !QUERIES.contains(&what) {
+            return Err(one_of(&QUERIES));
+        }
         Ok(self.get(what)?.to_string())
     }
     fn action(&self, args: &[String]) -> Result<String, String> {
@@ -145,11 +175,17 @@ impl Backend for Hyprland {
     }
     fn action_hit(&self, args: &[String], ours: &Ours) -> Option<String> {
         let first = args.first()?.as_str();
-        if first == "exit" { return hit_exit("exit Hyprland"); }
-        if first == "exec" || first == "execr" { return hit_exec(&args[1..]); }
+        if first == "exit" {
+            return hit_exit("exit Hyprland");
+        }
+        if first == "exec" || first == "execr" {
+            return hit_exec(&args[1..]);
+        }
         if CLOSE.contains(&first) {
             let rest = args[1..].join(" ");
-            if let Some(m) = ADDRESS.captures(&rest) { return self.close_hit(Some(id(&m[1])), ours); }
+            if let Some(m) = ADDRESS.captures(&rest) {
+                return self.close_hit(Some(id(&m[1])), ours);
+            }
             if first == "killactive" || first == "forcekillactive" || rest.is_empty() {
                 return self.close_hit(None, ours);
             }
@@ -172,18 +208,25 @@ impl Backend for Hyprland {
     }
     fn events(&self, emit: Emit) -> Result<(), String> {
         let s = UnixStream::connect(self.dir()?.join(".socket2.sock")).map_err(|e| e.to_string())?;
-        emit("up", Value::Null); emit("windows", Value::Array(self.windows()?));
+        emit("up", Value::Null);
+        emit("windows", Value::Array(self.windows()?));
         for line in BufReader::new(s).lines() {
             let line = line.map_err(|e| e.to_string())?;
             let (kind, data) = line.split_once(">>").unwrap_or((&line, ""));
             if kind == "urgent" {
-                let wid = id(data); self.urgent.lock().unwrap().insert(wid); emit("urgent", json!([wid, true]));
+                let wid = id(data);
+                self.urgent.lock().unwrap().insert(wid);
+                emit("urgent", json!([wid, true]));
             } else if WINDOW_EVENTS.contains(&kind) {
                 if kind == "activewindowv2" && !data.is_empty() && data != "," {
                     let wid = id(data);
-                    if self.urgent.lock().unwrap().remove(&wid) { emit("urgent", json!([wid, false])); }
+                    if self.urgent.lock().unwrap().remove(&wid) {
+                        emit("urgent", json!([wid, false]));
+                    }
                 }
-                if kind == "closewindow" { self.urgent.lock().unwrap().remove(&id(data)); }
+                if kind == "closewindow" {
+                    self.urgent.lock().unwrap().remove(&id(data));
+                }
                 emit("windows", Value::Array(self.windows()?));
             }
         }

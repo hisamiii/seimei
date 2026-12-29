@@ -26,31 +26,43 @@ pub fn install_extension(home: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 pub struct Gnome {
-    ctx: Ctx, reach: Reach,
+    ctx: Ctx,
+    reach: Reach,
 }
 impl Gnome {
     pub fn new(ctx: Ctx) -> Gnome {
-        let reach = Wayland::new(&ctx).reach("GNOME", META.label, None); Gnome { ctx, reach }
+        let reach = Wayland::new(&ctx).reach("GNOME", META.label, None);
+        Gnome { ctx, reach }
     }
     pub fn call(&self, req: Value) -> Result<Value, String> {
-        let conn = dbus::session(&self.env()?, &self.ctx.run)?; let reply = conn
+        let conn = dbus::session(&self.env()?, &self.ctx.run)?;
+        let reply = conn
             .call_method(
-                Some("org.seimei.Desktop"), "/org/seimei/Desktop", Some("org.seimei.Desktop"), "Call",
+                Some("org.seimei.Desktop"),
+                "/org/seimei/Desktop",
+                Some("org.seimei.Desktop"),
+                "Call",
                 &(req.to_string(),),
             )
             .map_err(|e| {
                 let s = e.to_string();
                 if s.contains("ServiceUnknown") || s.contains("UnknownMethod") { missing() } else { s }
-            })?; let text: String = reply.body().deserialize().map_err(|e| e.to_string())?;
+            })?;
+        let text: String = reply.body().deserialize().map_err(|e| e.to_string())?;
         let out: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         match out.get("error").and_then(|e| e.as_str()) {
-            Some(e) => Err(e.to_string()), None => Ok(out),
+            Some(e) => Err(e.to_string()),
+            None => Ok(out),
         }
     }
     fn shot(&self, mut req: Value) -> Result<Vec<u8>, String> {
         let path = self.ctx.run.join(format!("seimei-gnome-{}.png", seimei_core::util::token_urlsafe(6)));
-        req["op"] = json!("shot"); req["path"] = json!(path.display().to_string()); let r = self.call(req);
-        let data = std::fs::read(&path); let _ = std::fs::remove_file(&path); r?;
+        req["op"] = json!("shot");
+        req["path"] = json!(path.display().to_string());
+        let r = self.call(req);
+        let data = std::fs::read(&path);
+        let _ = std::fs::remove_file(&path);
+        r?;
         data.map_err(|e| format!("the extension's screenshot: {e}"))
     }
     fn image(&self, req: Value) -> Result<image::DynamicImage, String> {
@@ -64,8 +76,12 @@ impl Gnome {
     }
 }
 const META: Meta = Meta {
-    name: "gnome", label: "GNOME", cli: "`gdbus`, `gnome-screenshot` or `gnome-extensions`", restarts: "GNOME Shell",
-    ends: "logout", action_cmd: "gnome",
+    name: "gnome",
+    label: "GNOME",
+    cli: "`gdbus`, `gnome-screenshot` or `gnome-extensions`",
+    restarts: "GNOME Shell",
+    ends: "logout",
+    action_cmd: "gnome",
 };
 impl Backend for Gnome {
     crate::impl_backend! {

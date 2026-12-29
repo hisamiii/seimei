@@ -23,16 +23,25 @@ pub fn runtime_path(name: &str, dev: bool) -> PathBuf {
         {
             crate::util::data_dir().join("run")
         }
-    }); run.join("seimei").join(if dev { format!("{name}-dev.sock") } else { format!("{name}.sock") })
+    });
+    run.join("seimei").join(if dev { format!("{name}-dev.sock") } else { format!("{name}.sock") })
 }
 pub struct Link {
-    name: &'static str, missing: &'static str, writer: tokio::sync::Mutex<Option<(u64, OwnedWriteHalf)>>,
-    pending: Mutex<Pending>, conns: AtomicU64, ids: AtomicU64,
+    name: &'static str,
+    missing: &'static str,
+    writer: tokio::sync::Mutex<Option<(u64, OwnedWriteHalf)>>,
+    pending: Mutex<Pending>,
+    conns: AtomicU64,
+    ids: AtomicU64,
 }
 impl Link {
     pub fn new(name: &'static str, missing: &'static str) -> Link {
         Link {
-            name, missing, writer: Default::default(), pending: Mutex::default(), conns: AtomicU64::new(0),
+            name,
+            missing,
+            writer: Default::default(),
+            pending: Mutex::default(),
+            conns: AtomicU64::new(0),
             ids: AtomicU64::new(0),
         }
     }
@@ -42,13 +51,19 @@ impl Link {
         }
     }
     async fn listen(self: &std::sync::Arc<Self>, path: &Path) -> std::io::Result<()> {
-        let dir = path.parent().unwrap_or(Path::new(".")); std::fs::create_dir_all(dir)?;
-        crate::util::set_mode(dir, 0o700)?; let _ = std::fs::remove_file(path);
-        let listener = seimei_proto::local::LocalListener::bind(path)?; crate::util::set_mode(path, 0o600)?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        crate::util::set_mode(dir, 0o700)?;
+        let _ = std::fs::remove_file(path);
+        let listener = seimei_proto::local::LocalListener::bind(path)?;
+        crate::util::set_mode(path, 0o600)?;
         loop {
-            let (sock, _) = listener.accept().await?; let conn = self.conns.fetch_add(1, Ordering::Relaxed);
-            let (rd, wr) = sock.into_split(); *self.writer.lock().await = Some((conn, wr));
-            eprintln!("seimei: {} connected", self.name); let me = self.clone();
+            let (sock, _) = listener.accept().await?;
+            let conn = self.conns.fetch_add(1, Ordering::Relaxed);
+            let (rd, wr) = sock.into_split();
+            *self.writer.lock().await = Some((conn, wr));
+            eprintln!("seimei: {} connected", self.name);
+            let me = self.clone();
             tokio::spawn(async move { me.read(conn, rd).await });
         }
     }
@@ -56,10 +71,15 @@ impl Link {
         let mut lines = tokio::io::BufReader::new(rd).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let Some((id, r)) = ipc::reply(&line) else { continue };
-            if let Some(tx) = self.pending.lock().unwrap().remove(&id) { let _ = tx.send(r); }
+            if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+                let _ = tx.send(r);
+            }
         }
         let mut w = self.writer.lock().await;
-        if w.as_ref().is_some_and(|(c, _)| *c == conn) { *w = None; self.pending.lock().unwrap().clear(); }
+        if w.as_ref().is_some_and(|(c, _)| *c == conn) {
+            *w = None;
+            self.pending.lock().unwrap().clear();
+        }
         eprintln!("seimei: {} disconnected", self.name);
     }
     pub fn connection(&self) -> u64 {
@@ -69,18 +89,22 @@ impl Link {
         self.writer.lock().await.is_some()
     }
     pub async fn call(&self, op: &str, timeout: u64, args: Value) -> Result<Value, String> {
-        let id = self.ids.fetch_add(1, Ordering::Relaxed) + 1; let (tx, rx) = oneshot::channel(); {
+        let id = self.ids.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        {
             let mut w = self.writer.lock().await;
             let Some((_, wr)) = w.as_mut() else { return Err(self.missing.into()) };
             self.pending.lock().unwrap().insert(id, tx);
             if wr.write_all(ipc::line(&json!({"id": id, "op": op, "args": args})).as_bytes()).await.is_err() {
-                self.pending.lock().unwrap().remove(&id); return Err(format!("{} went away", self.name));
+                self.pending.lock().unwrap().remove(&id);
+                return Err(format!("{} went away", self.name));
             }
         }
         let got = tokio::time::timeout(Duration::from_secs(timeout), rx).await;
         self.pending.lock().unwrap().remove(&id);
         match got {
-            Ok(Ok(r)) => r, Ok(Err(_)) => Err(format!("{} went away", self.name)),
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(format!("{} went away", self.name)),
             Err(_) => Err(format!("{} did not answer in time", self.name)),
         }
     }

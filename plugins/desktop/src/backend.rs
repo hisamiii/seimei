@@ -19,21 +19,25 @@ pub struct Ctx {
 }
 impl Ctx {
     pub fn system() -> Ctx {
-        let uid = unsafe { libc::getuid() }; let run = std::env::var("XDG_RUNTIME_DIR").ok().filter(|r| !r.is_empty());
+        let uid = unsafe { libc::getuid() };
+        let run = std::env::var("XDG_RUNTIME_DIR").ok().filter(|r| !r.is_empty());
         Ctx {
-            run: run.map_or_else(|| PathBuf::from(format!("/run/user/{uid}")), PathBuf::from), proc: "/proc".into(),
+            run: run.map_or_else(|| PathBuf::from(format!("/run/user/{uid}")), PathBuf::from),
+            proc: "/proc".into(),
             home: seimei_core::paths::home(),
         }
     }
     pub fn ancestors(&self, pid: i64) -> Vec<i64> {
-        let mut out = vec![]; let mut pid = pid;
+        let mut out = vec![];
+        let mut pid = pid;
         for _ in 0..32 {
             out.push(pid);
             match std::fs::read_to_string(self.proc.join(pid.to_string()).join("stat"))
                 .ok()
                 .and_then(|s| s.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(1)?.parse().ok()))
             {
-                Some(p) if p > 1 => pid = p, _ => break,
+                Some(p) if p > 1 => pid = p,
+                _ => break,
             }
         }
         out
@@ -80,17 +84,22 @@ pub trait Backend: Send + Sync {
     fn query(&self, what: &str) -> Result<String, String>;
     fn query_model(&self, what: &str, spaces: &str, queries: &[&str]) -> Result<String, String>
     where
-        Self: Sized, {
+        Self: Sized,
+    {
         Ok(model(self, what, spaces)?.ok_or_else(|| one_of(queries))?.to_string())
     }
     fn action(&self, args: &[String]) -> Result<String, String>;
     fn action_hit(&self, args: &[String], ours: &Ours) -> Option<String> {
-        if args.first()? != "close" { return None; }
+        if args.first()? != "close" {
+            return None;
+        }
         self.close_hit(args.get(1).and_then(|n| n.parse().ok()), ours)
     }
     fn close_hit(&self, wid: Option<i64>, ours: &Ours) -> Option<String> {
         let wid = wid.or_else(|| self.focused_id());
-        if wid.is_some_and(|w| ours.contains(&w)) { return None; }
+        if wid.is_some_and(|w| ours.contains(&w)) {
+            return None;
+        }
         match wid.and_then(|w| self.window(w).ok().flatten()) {
             Some(w) => Some(format!("close {} \"{}\"", super::as_text(&w["app_id"]), super::as_text(&w["title"]))),
             None => Some("close a window".into()),
@@ -107,8 +116,10 @@ pub trait Backend: Send + Sync {
     fn spawn_sh(&self, script: &str) -> Result<(), String> {
         let mut c = Command::new("sh");
         c.args(["-c", script]).envs(self.env()?).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        detach(&mut c); let mut child = c.spawn().map_err(|e| format!("sh: {e}"))?;
-        std::thread::spawn(move || child.wait()); Ok(())
+        detach(&mut c);
+        let mut child = c.spawn().map_err(|e| format!("sh: {e}"))?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
     }
     fn screen(&self, scale: f64, quality: i64) -> Result<Vec<u8>, String> {
         let (s, q) = (format!("{scale:.3}"), quality.to_string());
@@ -117,8 +128,11 @@ pub trait Backend: Send + Sync {
     fn region(&self, geo: &str, scale: f64, kind: &str, quality: i64) -> Result<Vec<u8>, String> {
         let (s, q) = (format!("{scale:.3}"), quality.to_string());
         let mut argv = vec!["grim", "-g", geo, "-s", &s, "-t", kind];
-        if kind == "jpeg" { argv.extend(["-q", &q]); }
-        argv.push("-"); run(&argv, &self.env()?, None, 20.0)
+        if kind == "jpeg" {
+            argv.extend(["-q", &q]);
+        }
+        argv.push("-");
+        run(&argv, &self.env()?, None, 20.0)
     }
     fn window_shot(&self, wid: i64) -> Result<Vec<u8>, String>;
     fn events(&self, emit: Emit) -> Result<(), String>;
@@ -127,12 +141,14 @@ pub fn detach(c: &mut Command) {
     // SAFETY: setsid only moves the child into a session of its own; it runs between fork and exec.
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(c, || {
-            libc::setsid(); Ok(())
+            libc::setsid();
+            Ok(())
         });
     }
 }
 pub fn running(ctx: &Ctx, f: impl Fn(&str) -> bool) -> bool {
-    let Ok(dir) = std::fs::read_dir(&ctx.proc) else { return false }; dir.flatten().any(|p| {
+    let Ok(dir) = std::fs::read_dir(&ctx.proc) else { return false };
+    dir.flatten().any(|p| {
         p.file_name().to_str().is_some_and(digits)
             && std::fs::read_to_string(p.path().join("comm")).is_ok_and(|c| f(c.trim()))
     })
@@ -144,39 +160,49 @@ pub fn private_file(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 pub fn start(b: &dyn Backend, command: &str) -> Result<i64, String> {
     let pidfile = std::env::temp_dir().join(format!("seimei-spawn-{}", seimei_core::util::token_urlsafe(6)));
-    private_file(&pidfile, b"")?; let started = b.spawn_sh(&format!("echo $$ > {}; exec {command}", pidfile.display()));
+    private_file(&pidfile, b"")?;
+    let started = b.spawn_sh(&format!("echo $$ > {}; exec {command}", pidfile.display()));
     let mut pid = None;
     if started.is_ok() {
         for _ in 0..40 {
             if let Ok(p) = std::fs::read_to_string(&pidfile).unwrap_or_default().trim().parse::<i64>() {
-                pid = Some(p); break;
+                pid = Some(p);
+                break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let _ = std::fs::remove_file(&pidfile); started?; pid.ok_or_else(|| "the command did not start".into())
+    let _ = std::fs::remove_file(&pidfile);
+    started?;
+    pid.ok_or_else(|| "the command did not start".into())
 }
 pub fn mako_rows(raw: &str) -> Option<Vec<Value>> {
-    let rows: Value = serde_json::from_str(if raw.is_empty() { "[]" } else { raw }).ok()?; Some(match rows {
-        Value::Array(a) => a, Value::Object(o) => o
+    let rows: Value = serde_json::from_str(if raw.is_empty() { "[]" } else { raw }).ok()?;
+    Some(match rows {
+        Value::Array(a) => a,
+        Value::Object(o) => o
             .get("data")
             .and_then(|d| d.as_array())
             .into_iter()
             .flatten()
             .flat_map(|g| g.as_array().cloned().unwrap_or_default())
-            .collect(), _ => vec![],
+            .collect(),
+        _ => vec![],
     })
 }
 pub fn geometry(geo: &str) -> Result<(f64, f64, f64, f64), String> {
     let nums: Vec<f64> = geo.split([',', ' ', 'x']).filter_map(|n| n.trim().parse().ok()).collect();
     match nums[..] {
-        [x, y, w, h] => Ok((x, y, w, h)), _ => Err(format!("not a geometry: {geo}")),
+        [x, y, w, h] => Ok((x, y, w, h)),
+        _ => Err(format!("not a geometry: {geo}")),
     }
 }
 pub fn model(b: &dyn Backend, what: &str, spaces: &str) -> Result<Option<Value>, String> {
     Ok(Some(match what {
-        "windows" => Value::Array(b.windows()?), w if w == spaces => Value::Array(b.workspaces()?),
-        "outputs" => Value::Object(b.outputs()?.into_iter().collect()), _ => return Ok(None),
+        "windows" => Value::Array(b.windows()?),
+        w if w == spaces => Value::Array(b.workspaces()?),
+        "outputs" => Value::Object(b.outputs()?.into_iter().collect()),
+        _ => return Ok(None),
     }))
 }
 pub fn one_of(queries: &[&str]) -> String {
@@ -189,7 +215,9 @@ pub fn newest(dir: &Path, prefix: &str, suffix: &str) -> Vec<PathBuf> {
         .flatten()
         .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix)))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect(); found.sort_by_key(|f| std::cmp::Reverse(f.0)); found.into_iter().map(|(_, p)| p).collect()
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|(_, p)| p).collect()
 }
 pub fn listening(path: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
@@ -199,7 +227,8 @@ pub fn nested(ctx: &Ctx, sock: &Path) -> bool {
     let Some(pid) = name.strip_suffix(".sock").and_then(|n| n.rsplit('.').next()).and_then(|p| p.parse::<i64>().ok())
     else {
         return false;
-    }; let Some(env) = seimei_core::procfs::environ_in(&ctx.proc, pid) else { return false };
+    };
+    let Some(env) = seimei_core::procfs::environ_in(&ctx.proc, pid) else { return false };
     ["WAYLAND_DISPLAY", "DISPLAY", "WLR_BACKENDS"].iter().any(|k| env.get(*k).is_some_and(|v| !v.is_empty()))
 }
 pub fn session_socket(ctx: &Ctx, prefix: &str, suffix: &str) -> Option<PathBuf> {
@@ -220,7 +249,8 @@ pub fn rect_shot(b: &dyn Backend, wid: i64) -> Result<Vec<u8>, String> {
 }
 pub fn script_file(script: &str) -> Result<PathBuf, String> {
     let path = std::env::temp_dir().join(format!("seimei-exec-{}.sh", seimei_core::util::token_urlsafe(6)));
-    std::fs::write(&path, format!("rm -f {}\n{script}\n", path.display())).map_err(|e| e.to_string())?; Ok(path)
+    std::fs::write(&path, format!("rm -f {}\n{script}\n", path.display())).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 pub fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
@@ -251,11 +281,15 @@ impl Wayland {
             .flatten()
             .filter_map(|e| e.file_name().to_str().map(String::from))
             .filter(|n| n.starts_with("wayland-") && !n.ends_with(".lock"))
-            .collect(); (found.len() == 1).then(|| found[0].clone())
+            .collect();
+        (found.len() == 1).then(|| found[0].clone())
     }
 }
 pub struct Reach {
-    desk: &'static str, label: &'static str, pinned: Option<Env>, found: std::sync::Mutex<Option<Env>>,
+    desk: &'static str,
+    label: &'static str,
+    pinned: Option<Env>,
+    found: std::sync::Mutex<Option<Env>>,
 }
 impl Reach {
     pub fn new(desk: &'static str, label: &'static str, pinned: Option<Env>) -> Reach {
@@ -271,7 +305,9 @@ impl Reach {
             return if alive(e) { Ok(e.clone()) } else { Err(self.down()) };
         }
         let mut found = self.found.lock().unwrap();
-        if !found.as_ref().is_some_and(alive) { *found = desktop_env(ctx, self.desk); }
+        if !found.as_ref().is_some_and(alive) {
+            *found = desktop_env(ctx, self.desk);
+        }
         found.clone().ok_or_else(|| self.down())
     }
     pub fn wayland(&self, ctx: &Ctx) -> Result<String, String> {
@@ -286,19 +322,33 @@ impl Reach {
 }
 fn desktop_env(ctx: &Ctx, desk: &str) -> Option<Env> {
     const KEYS: [&str; 6] = [
-        "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DISPLAY",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
         "XAUTHORITY",
-    ]; let wl = Wayland::new(ctx); let pick = |vars: &dyn Fn(&str) -> Option<String>| -> Option<Env> {
-        if !vars("XDG_CURRENT_DESKTOP")?.to_uppercase().split(':').any(|d| d == desk) { return None; }
+    ];
+    let wl = Wayland::new(ctx);
+    let pick = |vars: &dyn Fn(&str) -> Option<String>| -> Option<Env> {
+        if !vars("XDG_CURRENT_DESKTOP")?.to_uppercase().split(':').any(|d| d == desk) {
+            return None;
+        }
         let display = vars("WAYLAND_DISPLAY")?;
-        if !listening(&wl.socket(&display)) { return None; }
+        if !listening(&wl.socket(&display)) {
+            return None;
+        }
         Some(KEYS.iter().filter_map(|k| Some((k.to_string(), vars(k)?))).collect())
     };
-    if let Some(e) = pick(&|k| std::env::var(k).ok().filter(|v| !v.is_empty())) { return Some(e); }
+    if let Some(e) = pick(&|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
+        return Some(e);
+    }
     for pid in seimei_core::procfs::pids_in(&ctx.proc) {
         let Some(vars) = seimei_core::procfs::environ_in(&ctx.proc, pid) else { continue };
         let get = |k: &str| vars.get(k).filter(|v| !v.is_empty()).cloned();
-        if let Some(e) = pick(&get) { return Some(e); }
+        if let Some(e) = pick(&get) {
+            return Some(e);
+        }
     }
     None
 }
@@ -308,11 +358,14 @@ pub fn encode(img: image::DynamicImage, scale: f64, kind: &str, quality: i64) ->
         img.resize_exact(w as u32, h as u32, image::imageops::FilterType::Triangle)
     } else {
         img
-    }; let mut out = std::io::Cursor::new(vec![]);
+    };
+    let mut out = std::io::Cursor::new(vec![]);
     if kind == "jpeg" {
         let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100) as u8);
         img.to_rgb8().write_with_encoder(enc).map_err(|e| e.to_string())?;
-    } else { img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?; }
+    } else {
+        img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    }
     Ok(out.into_inner())
 }
 pub struct Window {
@@ -320,7 +373,10 @@ pub struct Window {
 }
 impl Window {
     pub fn new(
-        id: impl Into<Value>, app_id: impl Into<Value>, title: impl Into<Value>, pid: impl Into<Value>,
+        id: impl Into<Value>,
+        app_id: impl Into<Value>,
+        title: impl Into<Value>,
+        pid: impl Into<Value>,
         workspace_id: impl Into<Value>,
     ) -> Window {
         Window {
@@ -329,14 +385,18 @@ impl Window {
         }
     }
     pub fn set(mut self, k: &str, v: impl Into<Value>) -> Self {
-        self.v[k] = v.into(); self
+        self.v[k] = v.into();
+        self
     }
     pub fn build(self) -> Value {
         self.v
     }
 }
 pub fn output(
-    x: impl Into<Value>, y: impl Into<Value>, width: impl Into<Value>, height: impl Into<Value>,
+    x: impl Into<Value>,
+    y: impl Into<Value>,
+    width: impl Into<Value>,
+    height: impl Into<Value>,
     scale: impl Into<Value>,
 ) -> Value {
     json!({"x": x.into(), "y": y.into(), "width": width.into(), "height": height.into(), "scale": scale.into()})
@@ -348,11 +408,19 @@ impl Shot {
     }
 }
 pub fn emit_diff(emit: Emit, wins: &mut Vec<Value>, now: Vec<Value>) {
-    if now != *wins { *wins = now; emit("windows", Value::Array(wins.clone())); }
+    if now != *wins {
+        *wins = now;
+        emit("windows", Value::Array(wins.clone()));
+    }
 }
 pub fn poll_windows(b: &dyn Backend, emit: Emit, interval: Duration) -> Result<(), String> {
-    let mut wins = b.windows()?; emit("up", Value::Null); emit("windows", Value::Array(wins.clone()));
-    loop { std::thread::sleep(interval); emit_diff(emit, &mut wins, b.windows()?); }
+    let mut wins = b.windows()?;
+    emit("up", Value::Null);
+    emit("windows", Value::Array(wins.clone()));
+    loop {
+        std::thread::sleep(interval);
+        emit_diff(emit, &mut wins, b.windows()?);
+    }
 }
 pub fn hit_exec(args: &[String]) -> Option<String> {
     Some(format!("run {} on your desktop", args.join(" ")))
@@ -362,8 +430,10 @@ pub fn hit_exit(what: &str) -> Option<String> {
 }
 pub fn make(name: &str, ctx: Ctx) -> Result<Box<dyn Backend>, String> {
     Ok(match name {
-        "niri" => Box::new(super::niri::Niri::new(ctx)), "sway" => Box::new(super::sway::Sway::new(ctx)),
-        "hyprland" => Box::new(super::hyprland::Hyprland::new(ctx)), "kde" => Box::new(super::kde::Kde::new(ctx)),
+        "niri" => Box::new(super::niri::Niri::new(ctx)),
+        "sway" => Box::new(super::sway::Sway::new(ctx)),
+        "hyprland" => Box::new(super::hyprland::Hyprland::new(ctx)),
+        "kde" => Box::new(super::kde::Kde::new(ctx)),
         "gnome" => Box::new(super::gnome::Gnome::new(ctx)),
         _ => return Err(format!("[plugins.desktop] backend is one of {}", NAMES.join(", "))),
     })
@@ -381,10 +451,16 @@ pub fn detect(ctx: &Ctx, env: &dyn Fn(&str) -> String) -> Option<&'static str> {
         .flatten()
         .flatten()
         .any(|d| d.path().join(".socket.sock").exists());
-    if !env("HYPRLAND_INSTANCE_SIGNATURE").is_empty() || hypr || desk == "hyprland" { return Some("hyprland"); }
+    if !env("HYPRLAND_INSTANCE_SIGNATURE").is_empty() || hypr || desk == "hyprland" {
+        return Some("hyprland");
+    }
     let wayland = env("XDG_SESSION_TYPE") == "wayland" || !env("WAYLAND_DISPLAY").is_empty();
-    if wayland && desk.contains("kde") { return Some("kde"); }
-    if wayland && desk.contains("gnome") { return Some("gnome"); }
+    if wayland && desk.contains("kde") {
+        return Some("kde");
+    }
+    if wayland && desk.contains("gnome") {
+        return Some("gnome");
+    }
     None
 }
 #[macro_export]

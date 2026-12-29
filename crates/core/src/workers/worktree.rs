@@ -46,8 +46,12 @@ pub async fn validate_add(cwd: &Path, branch: &str, base_ref: Option<&str>) -> R
         return Err(format!("worktree: \"{branch}\" is not a branch name git takes"));
     }
     if let Some(b) = base_ref.map(str::trim).filter(|b| !b.is_empty()) {
-        if b.starts_with('-') { return Err(format!("worktree: invalid base_ref \"{b}\"")); }
-        if !has_commit(&top, b).await { return Err(format!("worktree: base_ref \"{b}\" does not exist in {}", top.display())); }
+        if b.starts_with('-') {
+            return Err(format!("worktree: invalid base_ref \"{b}\""));
+        }
+        if !has_commit(&top, b).await {
+            return Err(format!("worktree: base_ref \"{b}\" does not exist in {}", top.display()));
+        }
     }
     Ok(top)
 }
@@ -55,14 +59,20 @@ pub async fn validate_add(cwd: &Path, branch: &str, base_ref: Option<&str>) -> R
 pub async fn add(cwd: &Path, branch: &str, base_ref: Option<&str>, path: &Path) -> Result<(Worktree, PathBuf), String> {
     let top = validate_add(cwd, branch, base_ref).await?;
     let base = base_ref.map(str::trim).filter(|b| !b.is_empty());
-    if path.exists() { return Err(format!("worktree: {} is there already", path.display())); }
+    if path.exists() {
+        return Err(format!("worktree: {} is there already", path.display()));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("worktree: {}: {e}", parent.display()))?;
     }
     let p = path.display().to_string();
     // An existing branch is checked out as it is so its commits stay intact.
     let known = git(&top, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await.is_ok();
-    let args = if known { vec!["worktree", "add", &p, branch] } else { vec!["worktree", "add", "-b", branch, &p, base.unwrap_or("HEAD")] };
+    let args = if known {
+        vec!["worktree", "add", &p, branch]
+    } else {
+        vec!["worktree", "add", "-b", branch, &p, base.unwrap_or("HEAD")]
+    };
     git(&top, &args).await.map_err(|e| format!("git worktree add: {e}"))?;
     let inner = path.join(cwd.strip_prefix(&top).unwrap_or(Path::new("")));
     Ok((Worktree { path: p, repo: top.display().to_string(), branch: branch.into(), removed: false }, inner))
@@ -78,7 +88,9 @@ pub async fn remove(wt: &Worktree, force: bool) -> Result<(), String> {
         return git(repo, &["worktree", "prune"]).await.map(|_| ()).map_err(|e| format!("git worktree prune: {e}"));
     }
     let mut args = vec!["worktree", "remove"];
-    if force { args.push("--force"); }
+    if force {
+        args.push("--force");
+    }
     args.push(&wt.path);
     git(repo, &args).await.map(|_| ()).map_err(|e| format!("git worktree remove: {e}"))
 }
@@ -93,7 +105,9 @@ pub async fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<(),
 
 pub async fn resolve_merge_target(repo: &Path, into: Option<&str>) -> Result<String, String> {
     if let Some(explicit) = into.map(str::trim).filter(|s| !s.is_empty()) {
-        if explicit.starts_with('-') { return Err(format!("invalid merge target \"{explicit}\"")); }
+        if explicit.starts_with('-') {
+            return Err(format!("invalid merge target \"{explicit}\""));
+        }
         if !has_commit(repo, explicit).await {
             return Err(format!("merge target \"{explicit}\" does not exist in {}", repo.display()));
         }
@@ -101,10 +115,14 @@ pub async fn resolve_merge_target(repo: &Path, into: Option<&str>) -> Result<Str
     }
     if let Ok(sym) = git(repo, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).await {
         let short = sym.strip_prefix("refs/remotes/").unwrap_or(&sym);
-        if !short.is_empty() && has_commit(repo, short).await { return Ok(short.into()); }
+        if !short.is_empty() && has_commit(repo, short).await {
+            return Ok(short.into());
+        }
     }
     for cand in ["origin/main", "origin/master", "main", "master", "HEAD"] {
-        if has_commit(repo, cand).await { return Ok(cand.into()); }
+        if has_commit(repo, cand).await {
+            return Ok(cand.into());
+        }
     }
     Err(format!("could not determine merge target ref in {}", repo.display()))
 }
@@ -187,14 +205,27 @@ pub async fn inspect(
         (dirty, merged, target, p, r)
     };
     WorktreeStatus {
-        path: wt.path.clone(), repo: wt.repo.clone(), branch: wt.branch.clone(),
-        worker_id, worker_name, worker_state, active_worker, exists, dirty_files, merged, merge_target,
-        stale: !exists || orphan || (prunable && !active_worker), prunable, reason,
+        path: wt.path.clone(),
+        repo: wt.repo.clone(),
+        branch: wt.branch.clone(),
+        worker_id,
+        worker_name,
+        worker_state,
+        active_worker,
+        exists,
+        dirty_files,
+        merged,
+        merge_target,
+        stale: !exists || orphan || (prunable && !active_worker),
+        prunable,
+        reason,
     }
 }
 
 pub async fn inspect_orphan_dir(dir: &Path, into: Option<&str>) -> Option<WorktreeStatus> {
-    if !dir.is_dir() { return None; }
+    if !dir.is_dir() {
+        return None;
+    }
     let common = git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await.ok()?;
     let repo = PathBuf::from(&common).parent()?.display().to_string();
     let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await.unwrap_or_default();
@@ -203,16 +234,22 @@ pub async fn inspect_orphan_dir(dir: &Path, into: Option<&str>) -> Option<Worktr
 }
 
 pub fn format_list(items: &[WorktreeStatus]) -> String {
-    if items.is_empty() { return "No seimei worktrees found.".into(); }
-    items.iter().map(|item| {
-        let who = match (&item.worker_name, &item.worker_id, &item.worker_state) {
-            (Some(n), Some(id), Some(st)) => format!("{n} ({id}, {st})"),
-            _ => "orphan".into(),
-        };
-        let tag = if item.prunable { "prunable" } else { "keep" };
-        let br = if item.branch.is_empty() { "(detached)" } else { &item.branch };
-        format!("[{tag}] {who} | branch {br} | {} | {}", item.path, item.reason)
-    }).collect::<Vec<_>>().join("\n")
+    if items.is_empty() {
+        return "No seimei worktrees found.".into();
+    }
+    items
+        .iter()
+        .map(|item| {
+            let who = match (&item.worker_name, &item.worker_id, &item.worker_state) {
+                (Some(n), Some(id), Some(st)) => format!("{n} ({id}, {st})"),
+                _ => "orphan".into(),
+            };
+            let tag = if item.prunable { "prunable" } else { "keep" };
+            let br = if item.branch.is_empty() { "(detached)" } else { &item.branch };
+            format!("[{tag}] {who} | branch {br} | {} | {}", item.path, item.reason)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -276,11 +313,14 @@ mod tests {
 
         let wt_merged_path = base.join("wt-merged");
         let (wt_merged, _) = add(&repo, "feat/merged", None, &wt_merged_path).await.unwrap();
-        let st = inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("done".into()), false, Some("main")).await;
+        let st = inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("done".into()), false, Some("main"))
+            .await;
         assert!(st.prunable && st.merged && st.dirty_files == 0, "{st:?}");
 
         std::fs::write(wt_merged_path.join("untracked.txt"), "wip\n").unwrap();
-        let st_dirty = inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("done".into()), false, Some("main")).await;
+        let st_dirty =
+            inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("done".into()), false, Some("main"))
+                .await;
         assert!(!st_dirty.prunable && st_dirty.dirty_files == 1, "{st_dirty:?}");
         assert!(st_dirty.reason.contains("uncommitted"), "{}", st_dirty.reason);
         std::fs::remove_file(wt_merged_path.join("untracked.txt")).unwrap();
@@ -290,11 +330,15 @@ mod tests {
         std::fs::write(wt_unmerged_path.join("new.txt"), "work\n").unwrap();
         git(&wt_unmerged_path, &["add", "new.txt"]).await.unwrap();
         git(&wt_unmerged_path, &["commit", "-m", "unmerged work"]).await.unwrap();
-        let st_unmerged = inspect(&wt_unmerged, Some("w2".into()), Some("beta".into()), Some("done".into()), false, Some("main")).await;
+        let st_unmerged =
+            inspect(&wt_unmerged, Some("w2".into()), Some("beta".into()), Some("done".into()), false, Some("main"))
+                .await;
         assert!(!st_unmerged.prunable && !st_unmerged.merged && st_unmerged.dirty_files == 0, "{st_unmerged:?}");
         assert!(st_unmerged.reason.contains("not merged"), "{}", st_unmerged.reason);
 
-        let st_active = inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("running".into()), true, Some("main")).await;
+        let st_active =
+            inspect(&wt_merged, Some("w1".into()), Some("alpha".into()), Some("running".into()), true, Some("main"))
+                .await;
         assert!(!st_active.prunable && st_active.active_worker, "{st_active:?}");
 
         remove(&wt_merged, false).await.unwrap();
