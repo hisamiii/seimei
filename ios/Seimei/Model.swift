@@ -17,7 +17,7 @@ struct Answer {
 }
 
 enum Destination: Hashable {
-    case chat, search, threads, agents, watches, files, usage, settings
+    case chat, trajectory, tasks, search, projects, agents, usage, settings
 }
 
 enum DetailRoute: Hashable {
@@ -113,6 +113,7 @@ final class Model {
         }
     }
     var showArchivedThreads = false
+    var tasksFilter = "now"
     var composerHeight: CGFloat = 68
     private(set) var brand: String
     private(set) var harnesses: ParsedHarnesses = .empty
@@ -145,8 +146,13 @@ final class Model {
             brand = info.brand
             UserDefaults.standard.set(info.brand, forKey: "brand")
         }
-        if !info.harnesses.map.isEmpty || !info.harnesses.defaultHarness.isEmpty { harnesses = info.harnesses }
+        if !info.harnesses.items.isEmpty || !info.harnesses.defaultHarness.isEmpty { harnesses = info.harnesses }
         if let st = info.theme { applyServerTheme(st) }
+    }
+
+    private func applyHarnesses(_ raw: [String: Any]) {
+        let parsed = HarnessRegistry(json: ["harnesses": raw])
+        if !parsed.items.isEmpty || !parsed.defaultHarness.isEmpty { harnesses = parsed }
     }
 
     private func applyServerTheme(_ config: ServerThemeConfig) {
@@ -226,6 +232,7 @@ final class Model {
     private(set) var taskBoard: TaskBoard?
     private(set) var taskArchive: [TaskItem] = []
     var tasks: [TaskItem] { taskBoard?.tasks ?? [] }
+    private(set) var panels: [Panel] = []
     private(set) var watches: [WatchRule] = []
     private(set) var gallery: [GalleryItem]?
     private(set) var secrets: [SecretEntry] = []
@@ -276,7 +283,7 @@ final class Model {
     @ObservationIgnored private let backgroundKeepAlive = BackgroundKeepAlive()
     @ObservationIgnored private var keepAliveTimedOut = false
     @ObservationIgnored private var currentScenePhase: ScenePhase = .inactive
-    @ObservationIgnored private var pendingDeepLink: LiveActivityRoute?
+    @ObservationIgnored private var pendingDeepLink: DeepLinkRoute?
     @ObservationIgnored private var loadingHistory = false
     @ObservationIgnored private var batchingLiveActivitySync = false
     @ObservationIgnored private var lastPresenceKey: String?
@@ -372,7 +379,7 @@ final class Model {
         let unreadThreads = threads.filter { !$0.archived }.reduce(0) { $0 + $1.unreadCount }
         let askingW = workers.filter { !$0.archived && $0.state == "asking" }.count
         let askingS = sessions.filter { !$0.archived && $0.uiState == "ask" }.count
-        let chatHidden = !(destination == .chat && chatLane == "c" && navPath.isEmpty)
+        let chatHidden = !(destination == .chat && navPath.isEmpty)
         return unreadThreads + askingW + askingS + (chatHidden ? unreadChat : 0)
     }
 
@@ -653,7 +660,8 @@ final class Model {
         resetDetailState(); detailLoadGeneration = 0
         navPath = []; showArchivedThreads = false; destination = .chat; chatLane = "c"
         workers = []; allWorkers = nil; slashCommands = []; sessions = []; threads = []; allThreads = nil
-        threadsArchived = 0; lastThreadCwd = ""; taskBoard = nil; taskArchive = []; watches = []
+        threadsArchived = 0; lastThreadCwd = ""; taskBoard = nil; taskArchive = []; panels = []; watches = []
+        tasksFilter = "now"
         gallery = nil; secrets = []; auditEntries = []
         usageSnapshot = UsageSnapshot(json: [:]); usageTodaySnapshot = UsageTodaySnapshot(json: [:]); costSnapshot = CostSnapshot(json: [:])
         searchHits = []; searchMore = false; searchedQuery = ""; pushSending = nil; pushTestStatus = nil
@@ -695,6 +703,7 @@ final class Model {
                                 self.sendPresence(focused: self.currentScenePhase == .active, immediate: true)
                             }
                             if let hello = try? await Pairing(api: currentApi).hello() { await MainActor.run { self?.applyHello(hello) } }
+                            await self?.refreshState()
                             await self?.refreshTasks()
                             if await self?.detailId != nil { await self?.refreshDetail(reset: false) }
                         },
@@ -744,6 +753,7 @@ final class Model {
         if let u = r["usage"] as? [String: Any] { updateUsage(u) }
         if let tb = r["tasks"] as? [String: Any] { taskBoard = TaskBoard(json: tb) }
         if r["name"] != nil || r["harnesses"] != nil || r["theme"] != nil { applyHello(HelloInfo(json: r)) }
+        if let rawPanels = r["panels"] { applyPanels(rawPanels) }
         if let rawCmds = r["commands"] { let parsed = SlashCommand.list(from: rawCmds); if !parsed.isEmpty { slashCommands = parsed } }
         if slashCommands.isEmpty { refreshCommands() }
         let echoed = Set(evs.filter { jsonStr($0, "from_worker").isEmpty }.map { jsonStr($0, "cid") }.filter { !$0.isEmpty })
@@ -798,7 +808,7 @@ final class Model {
     }
 
     private func applyState(_ st: [String: Any]) {
-        let nextConn = (st["connected"] as? Bool) ?? false, nextBusy = (st["busy"] as? Bool) ?? false, nextH = jsonStr(st, "harness")
+        let nextConn = (st["connected"] as? Bool) ?? false, nextBusy = (st["busy"] as? Bool) ?? false, nextH = canonicalHarnessId(jsonStr(st, "harness"))
         if dispatcherConnected != nextConn { dispatcherConnected = nextConn }
         if dispatcherBusy != nextBusy { dispatcherBusy = nextBusy }
         if harness != nextH { harness = nextH }
@@ -807,12 +817,38 @@ final class Model {
     }
 
     private func applyThreads(_ obj: [String: Any]) {
-        let parsed = ((obj["list"] as? [[String: Any]]) ?? (obj["threads"] as? [[String: Any]]) ?? []).compactMap(ThreadInfo.init)
+        let parsed = ThreadInfo.list(from: obj)
         let open = parsed.filter { !$0.archived }
         if threads != open { threads = open }
         let archived = (obj["archived"] as? NSNumber).map { max(0, $0.intValue) } ?? parsed.filter(\.archived).count
         if threadsArchived != archived { threadsArchived = archived }
         syncLiveActivity()
+    }
+
+    private func applyPanels(_ raw: Any?) {
+        let next = Panel.list(from: raw)
+        if panels != next { panels = next }
+        if let watchesPanel = next.first(where: { $0.id == "watches" }) {
+            let rules = watchesPanel.watchRules
+            if watches != rules { watches = rules }
+        }
+        watchesFetchedAt = Date()
+    }
+
+    /// Refreshes the v1.0 `/api/state` snapshot; falls back to legacy endpoints if absent.
+    func refreshState() async {
+        guard let r = try? await api.get("api/state") else {
+            await refreshPanels(force: false)
+            return
+        }
+        if let st = r["state"] as? [String: Any] { applyState(st) }
+        if let h = r["harnesses"] as? [String: Any] { applyHarnesses(h) }
+        if let p = r["panels"] { applyPanels(p) }
+        if let ws = r["workers"] as? [[String: Any]] {
+            let next = ws.compactMap(WorkerInfo.init)
+            if workers != next { workers = next; syncLiveActivity() }
+        }
+        if let th = r["threads"] as? [String: Any] { applyThreads(th) }
     }
 
     private func updateUsage(_ raw: [String: Any]) {
@@ -896,6 +932,7 @@ final class Model {
             let next = TaskBoard(json: ev)
             if taskBoard != next { taskBoard = next; syncLiveActivity() }
         case "usage": updateUsage(ev)
+        case "panels": applyPanels(ev["panels"])
         default: break
         }
     }
@@ -942,7 +979,7 @@ final class Model {
     }
 
     func loadImage(file: String, thumb: Bool) async -> UIImage? {
-        await fetchCachedImage(path: "api/files/\(Api.escape(file))\(thumb ? "?w=thumb" : "")")
+        await fetchCachedImage(path: Api.filePath(file, thumb: thumb))
     }
 
     func downloadUpload(_ file: FileRef) async throws -> URL {
@@ -950,15 +987,15 @@ final class Model {
         return try await downloadTempFile(path: "api/uploads/\(Api.escape(file.id))", filename: safe)
     }
 
-    func loadLocalImage(path: String) async -> UIImage? {
+    func loadLocalImage(path: String, thumb: Bool = true) async -> UIImage? {
         guard !path.isEmpty else { return nil }
-        return await fetchCachedImage(path: "api/local?path=\(Api.escape(path))&raw=1")
+        return await fetchCachedImage(path: Api.localPath(path, raw: true, thumb: thumb))
     }
 
     func downloadLocalFile(_ file: LocalRef) async throws -> URL {
         guard !file.path.isEmpty else { throw ApiError.status(403, "path is denied") }
         let safe = URL(fileURLWithPath: file.name.isEmpty ? file.path : file.name).lastPathComponent
-        return try await downloadTempFile(path: "api/local?path=\(Api.escape(file.path))&download=1", filename: safe)
+        return try await downloadTempFile(path: Api.localPath(file.path, raw: true, thumb: false, download: true), filename: safe)
     }
 
     func fetchArtifact(_ artifact: ArtifactRef) async throws -> String { try await api.text(artifact.fetchPath) }
@@ -970,11 +1007,18 @@ final class Model {
     // MARK: - Navigation & Jumping
 
     func navigate(to dest: Destination, archivedThreads: Bool = false) {
-        navPath = []; showArchivedThreads = dest == .threads ? archivedThreads : false; destination = dest
+        navPath = []
+        showArchivedThreads = dest == .projects ? archivedThreads : false
+        chatLane = dest == .trajectory ? "t" : "c"
+        destination = dest
     }
 
     func showLane(_ lane: String, goto key: String? = nil) {
-        navPath = []; destination = .chat; chatLane = lane
+        switch lane {
+        case "t": navigate(to: .trajectory)
+        case "k": navigate(to: .tasks)
+        default: navigate(to: .chat)
+        }
         if let key { jumpToItem(key) }
     }
 
@@ -1082,7 +1126,9 @@ final class Model {
             let outputStr = live.map { jsonStr($0, "output") } ?? ""
             detailLiveTool = tool.isEmpty ? nil : tool; detailLiveWhat = what.isEmpty ? nil : what
             detailLiveLines = !outputStr.isEmpty ? outputStr.components(separatedBy: "\n").filter { !$0.isEmpty } : ((live?["lines"] as? [String]) ?? [])
-        } else if kind == "thread", let row = r["thread"] as? [String: Any], let updated = ThreadInfo(json: row) {
+        } else if kind == "thread",
+                  let row = (r["thread"] as? [String: Any]) ?? (r["workspace"] as? [String: Any]),
+                  let updated = ThreadInfo(json: row) {
             upsertThread(updated)
         } else if kind == "worker", let row = r["worker"] as? [String: Any], let updated = WorkerInfo(json: row) {
             upsertWorker(updated)
@@ -1147,10 +1193,6 @@ final class Model {
         }
     }
 
-    func settleWorkerAsk(id: String) {
-        postAction("api/workers/\(Api.escape(id))/settle") { [weak self] _ in await self?.refreshWorkers() }
-    }
-
     func setWorkerArchived(id: String, archived: Bool) {
         setArchived(
             path: "api/workers/\(Api.escape(id))/archive", archived: archived,
@@ -1177,7 +1219,7 @@ final class Model {
 
     func refreshThreads() async {
         guard let r = try? await api.get("api/threads") else { return }
-        let all = ((r["threads"] as? [[String: Any]]) ?? (r["list"] as? [[String: Any]]) ?? []).compactMap(ThreadInfo.init)
+        let all = ThreadInfo.list(from: r)
         let cwd = jsonStr(r, "cwd"); if !cwd.isEmpty { lastThreadCwd = cwd }
         if allThreads != all { allThreads = all }
         let open = all.filter { !$0.archived }
@@ -1191,8 +1233,8 @@ final class Model {
         guard !trimmed.isEmpty else { return nil }
         var body: [String: Any] = ["text": trimmed, "cid": UUID().uuidString]
         if quoteId > 0 { body["quote"] = quoteId }
-        guard let r = try? await api.post("api/threads", body), let row = r["thread"] as? [String: Any], let created = ThreadInfo(json: row) else {
-            showToast("Couldn't start side thread"); return nil
+        guard let r = try? await api.post("api/threads", body), let created = ThreadInfo.row(from: r) else {
+            showToast("Couldn't start project"); return nil
         }
         upsertThread(created); return created
     }
@@ -1221,7 +1263,7 @@ final class Model {
     func threadShikigami(id: String, name: String, cwd: String, model: String, effort: String, task: String) async -> String? {
         var body: [String: Any] = ["name": name, "cwd": cwd, "model": model, "task": task]
         if !effort.isEmpty { body["effort"] = effort }
-        return await postError("api/threads/\(Api.escape(id))/shikigami", body, fallback: "Couldn't make this a shikigami.") { [weak self] _ in
+        return await postError("api/threads/\(Api.escape(id))/shikigami", body, fallback: "Couldn't make this an agent.") { [weak self] _ in
             await self?.refreshDetail(reset: false)
             self?.showToast("Summoned \(name)")
         }
@@ -1332,9 +1374,9 @@ final class Model {
     private var currentPresenceView: String {
         if !navPath.isEmpty { return "page" }
         switch destination {
-        case .chat: return chatLane == "c" ? "chat" : (chatLane == "t" ? "trajectory" : "tasks")
-        case .search: return "search"; case .threads: return "threads"; case .agents: return "agents"
-        case .watches: return "watches"; case .files: return "files"; case .usage: return "usage"; case .settings: return "settings"
+        case .chat: return "chat"; case .trajectory: return "trajectory"; case .tasks: return "tasks"
+        case .search: return "search"; case .projects: return "projects"; case .agents: return "agents"
+        case .usage: return "usage"; case .settings: return "settings"
         }
     }
 
@@ -1397,7 +1439,7 @@ final class Model {
         let images = chatAttachedImages, files = chatAttachedFiles
         guard !trimmed.isEmpty || !images.isEmpty || !files.isEmpty else { return }
         guard online else { showToast("Can't reach the server yet"); return }
-        if destination == .chat && chatLane == "t" { chatLane = "c" }
+        if destination == .trajectory { navigate(to: .chat) }
         chatDraft = ""; flushDraftSave(); chatAttachedImages = []; chatAttachedFiles = []
         sendMessage(text: trimmed, images: images, files: files)
     }
@@ -1446,9 +1488,11 @@ final class Model {
                     let encoded: [[String: String]] = await Task.detached(priority: .userInitiated) {
                         rawImages.compactMap { Model.encodePhotoPayload($0) }
                     }.value
-                    body["images"] = encoded; body["files"] = uploadedIds
-                    if let reply = pending.reply { body["reply"] = reply.id }
-                    _ = try await api.post("api/send", body)
+                    let sendBody = SendPayload.body(
+                        text: pending.text, images: encoded, files: uploadedIds,
+                        cid: pending.id, reply: pending.reply?.id
+                    )
+                    _ = try await api.post(SendPayload.path, sendBody)
                     startSendGrace()
                 }
             } catch {
@@ -1520,8 +1564,16 @@ final class Model {
         if let res = await c { let next = CostSnapshot(json: res); if costSnapshot != next { costSnapshot = next } }
     }
 
-    func refreshWatches(force: Bool = true) async {
+    func refreshPanels(force: Bool = true) async {
         if !force && Date().timeIntervalSince(watchesFetchedAt) < 30 { return }
+        if let r = try? await api.get("api/panels") {
+            applyPanels(r["panels"])
+            return
+        }
+        await refreshLegacyWatches()
+    }
+
+    private func refreshLegacyWatches() async {
         if let r = try? await api.get("api/watches"), let list = r["watches"] as? [[String: Any]] {
             watchesFetchedAt = Date()
             let next = list.compactMap(WatchRule.init)
@@ -1529,9 +1581,32 @@ final class Model {
         }
     }
 
+    func refreshWatches(force: Bool = true) async {
+        await refreshPanels(force: force)
+    }
+
     func removeWatch(_ id: String) {
-        postAction("api/watches/\(Api.escape(id))/remove") { [weak self] _ in
-            await self?.refreshWatches(); self?.showToast("Watch removed")
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.api.panelAction(panel: "watches", action: "remove", id: id)
+            } catch {
+                _ = try? await self.api.post("api/watches/\(Api.escape(id))/remove")
+            }
+            await self.refreshPanels()
+            self.showToast("Watch removed")
+        }
+    }
+
+    func performPanelAction(panel: String, id: String, action: PanelAction) async -> String? {
+        do {
+            _ = try await api.panelAction(panel: panel, action: action.id, id: id)
+            await refreshPanels()
+            return nil
+        } catch ApiError.status(_, let msg) where !msg.isEmpty {
+            return msg
+        } catch {
+            return "Couldn't run \(action.label.lowercased())"
         }
     }
 
@@ -1724,15 +1799,31 @@ final class Model {
     }
 
     func handleDeepLink(_ url: URL) {
-        guard let route = LiveActivityRoute.parse(url) else { return }
+        guard let route = DeepLinkRoute.parse(url) else { return }
         if phase == .open { applyDeepLink(route) } else { pendingDeepLink = route; if phase == .locked { unlock() } }
     }
 
     private func applyPendingDeepLink() { if let route = pendingDeepLink { applyDeepLink(route) } }
 
-    private func applyDeepLink(_ route: LiveActivityRoute) {
+    private func applyDeepLink(_ route: DeepLinkRoute) {
         pendingDeepLink = nil
-        switch route { case .chat: showLane("c"); case .agents: navigate(to: .agents) }
+        switch route {
+        case .chat(let threadId):
+            if let tid = threadId?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
+                navigate(to: .projects)
+                openThread(tid)
+            } else {
+                showLane("c")
+            }
+        case .agents:
+            navigate(to: .agents)
+        case .tasks:
+            tasksFilter = "now"
+            navigate(to: .tasks)
+        case .watches:
+            tasksFilter = "watches"
+            navigate(to: .tasks)
+        }
     }
 
     func handleBackgroundRefresh(_ task: BGAppRefreshTask) {
