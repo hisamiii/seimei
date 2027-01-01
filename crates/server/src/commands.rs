@@ -199,6 +199,21 @@ pub fn help_text(cwd: Option<&Path>) -> String {
         let usage = if c.args.is_empty() { format!("/{}", c.name) } else { format!("/{} {}", c.name, c.args) };
         lines.push(format!("- `{usage}` - {}", c.summary));
     }
+    append_skills(cwd, &mut lines);
+    lines.join("\n")
+}
+
+/// `/help` markdown for project threads: only the commands they support, plus discovered skills.
+pub fn thread_help_text(cwd: Option<&Path>) -> String {
+    let mut lines = vec!["Available slash commands:".to_string()];
+    if let Some(help) = COMMANDS.iter().find(|c| c.name == "help") {
+        lines.push(format!("- `/help` - {}", help.summary));
+    }
+    append_skills(cwd, &mut lines);
+    lines.join("\n")
+}
+
+fn append_skills(cwd: Option<&Path>, lines: &mut Vec<String>) {
     let found = skills::discover(cwd);
     if !found.is_empty() {
         lines.push("Skills:".into());
@@ -210,7 +225,6 @@ pub fn help_text(cwd: Option<&Path>) -> String {
             }
         }
     }
-    lines.join("\n")
 }
 
 fn codes<S: AsRef<str>>(items: &[S]) -> String {

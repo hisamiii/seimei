@@ -1805,6 +1805,9 @@ impl Session {
         (self.stopping, self.stop_due, self.grace, self.shell_wait) = (false, None, None, false);
         self.tasks.clear();
         if self.w.is_thread() {
+            if let Some(push) = self.pool.push.get() {
+                push.end_turn(Some(&self.w.id));
+            }
             self.w.set("idle", |_| {});
         } else {
             self.w.set("stopped", |r| r.summary = "Stopped.".into());

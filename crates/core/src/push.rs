@@ -1188,6 +1188,7 @@ impl Push {
             Some(d) => {
                 let id = s.live.add(d, alive);
                 s.view.remove(d);
+                s.unfocused.remove(d);
                 s.pings.clear();
                 s.keyed.clear();
                 id
@@ -1271,6 +1272,7 @@ impl Push {
         match thread {
             Some(id) => {
                 s.thread_turn_from_pc.remove(id);
+                s.thread_pushed_turn.remove(id);
             }
             None => s.main_turn_from_pc = false,
         }
@@ -1598,7 +1600,8 @@ impl Push {
             data["thread"] = json!(tid);
         }
         let n = self.fire(data, 3600, if reply { Only::OffChat } else { Only::Closed });
-        if n > 0
+        if reply
+            && n > 0
             && let Some(tid) = thread
         {
             self.st.lock().unwrap().thread_pushed_turn.insert(tid.to_string());
@@ -2079,9 +2082,12 @@ mod tests {
             .unwrap();
         assert_eq!((m.title.as_str(), m.body.as_str(), m.priority), ("kuro", "backup done", 2));
         let utf8 = ntfy
-            .build_message(&mk(json!({"kind": "ping", "title": "ビルド完了", "body": "ok", "alert": "1"})), "kuro")
+            .build_message(
+                &mk(json!({"kind": "ping", "title": "\u{30d3}\u{30eb}\u{30c9}\u{5b8c}\u{4e86}", "body": "ok", "alert": "1"})),
+                "kuro",
+            )
             .unwrap();
-        assert_eq!(utf8.title, "kuro: ビルド完了");
+        assert_eq!(utf8.title, "kuro: \u{30d3}\u{30eb}\u{30c9}\u{5b8c}\u{4e86}");
         assert!(utf8.title_header.starts_with("=?utf-8?B?") && utf8.title_header.ends_with("?="));
         assert!(utf8.title_header.is_ascii());
         let deep_ntfy = Ntfy::new(NtfyConfig {
@@ -2097,11 +2103,11 @@ mod tests {
         assert_eq!(main_m.click.as_deref(), Some("seimei://chat"));
         let thread_m = deep_ntfy
             .build_message(
-                &mk(json!({"kind": "ping", "title": "scout", "body": "sold", "thread": "338b0d0c", "tab": "chat"})),
+                &mk(json!({"kind": "ping", "title": "alpha", "body": "done", "thread": "t-demo1", "tab": "chat"})),
                 "kuro",
             )
             .unwrap();
-        assert_eq!(thread_m.click.as_deref(), Some("seimei://chat?thread=338b0d0c"));
+        assert_eq!(thread_m.click.as_deref(), Some("seimei://chat?thread=t-demo1"));
         let bare_deep = Ntfy::new(NtfyConfig {
             url: "https://ntfy.example".into(),
             topic: "alerts".into(),
@@ -2114,13 +2120,45 @@ mod tests {
             .unwrap();
         assert_eq!(bare_main.click.as_deref(), Some("seimei://chat"));
         let bare_thread = bare_deep
-            .build_message(&mk(json!({"kind": "ping", "title": "scout", "body": "sold", "thread": "t1"})), "kuro")
+            .build_message(&mk(json!({"kind": "ping", "title": "alpha", "body": "done", "thread": "t1"})), "kuro")
             .unwrap();
         assert_eq!(bare_thread.click.as_deref(), Some("seimei://chat?thread=t1"));
         let web_thread = ntfy
-            .build_message(&mk(json!({"kind": "ping", "title": "scout", "body": "sold", "thread": "338b0d0c"})), "kuro")
+            .build_message(&mk(json!({"kind": "ping", "title": "alpha", "body": "done", "thread": "t-demo1"})), "kuro")
             .unwrap();
-        assert_eq!(web_thread.click.as_deref(), Some("https://seimei.example/#thread=338b0d0c"));
+        assert_eq!(web_thread.click.as_deref(), Some("https://seimei.example/#thread=t-demo1"));
+    }
+
+    #[test]
+    fn opened_clears_stale_unfocused() {
+        let dir = std::env::temp_dir().join(format!("seimei-push-focus-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("e.jsonl")).unwrap());
+        let p = Push::new(events, None, Fcm::new(dir.join("none.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+        p.set_focused(Some("anon:pc"), false);
+        assert!(!p.is_open("anon:pc"));
+        let id = p.opened(Some("anon:pc"), Box::new(|| true));
+        assert!(p.is_open("anon:pc"));
+        p.set_focused(Some("anon:pc"), false);
+        assert!(!p.is_open("anon:pc"));
+        p.closed(Some("anon:pc"), id);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn end_turn_clears_thread_pushed_guard_and_pc_origin() {
+        let dir = std::env::temp_dir().join(format!("seimei-push-endturn-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("e.jsonl")).unwrap());
+        let p = Push::new(events, None, Fcm::new(dir.join("none.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+        p.begin_turn(Some("t1"), true);
+        p.st.lock().unwrap().thread_pushed_turn.insert("t1".into());
+        assert!(p.turn_from_pc(Some("t1")));
+        p.end_turn(Some("t1"));
+        let s = p.st.lock().unwrap();
+        assert!(!s.thread_turn_from_pc.contains("t1"));
+        assert!(!s.thread_pushed_turn.contains("t1"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

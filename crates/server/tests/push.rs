@@ -97,7 +97,7 @@ impl Fx {
                 push: push.clone(),
                 dispatcher: dispatcher::Config::new(&Default::default(), "default", "box", false),
                 shikigami: "default".into(),
-                terminal: "kitty".into(),
+                terminal: "terminal".into(),
                 plugins,
                 asr: None,
                 voice: Default::default(),
@@ -148,21 +148,21 @@ async fn thread_notify_suppresses_duplicate_reply_push_and_exact_dups_are_droppe
 
     // A project thread pushes once during a user turn; the closing reply does not double-push.
     p.begin_thread_turn("t1");
-    assert_eq!(p.ping_for(Some("t1"), "scout", "item sold", "normal", None, true), 1);
+    assert_eq!(p.ping_for(Some("t1"), "alpha", "build finished", "normal", None, true), 1);
     settle().await;
     let got = f.ntfy.lock().unwrap().clone();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].1.get("click").unwrap().to_str().unwrap(), "seimei://chat?thread=t1");
-    assert_eq!(p.thread("t1", "scout", "item sold on OLX"), 0);
+    assert_eq!(p.thread("t1", "alpha", "build finished on deploy"), 0);
     settle().await;
     assert_eq!(f.ntfy.lock().unwrap().len(), 1, "auto-push is skipped after notify in same turn");
 
     // A fresh user turn clears the per-turn guard; only the first reply block pushes.
     p.begin_thread_turn("t1");
-    assert_eq!(p.thread("t1", "scout", "first block"), 1);
+    assert_eq!(p.thread("t1", "alpha", "first block"), 1);
     settle().await;
     assert_eq!(f.ntfy.lock().unwrap().len(), 2);
-    assert_eq!(p.thread("t1", "scout", "second replaced block"), 0);
+    assert_eq!(p.thread("t1", "alpha", "second replaced block"), 0);
     settle().await;
     assert_eq!(f.ntfy.lock().unwrap().len(), 2);
 
@@ -200,15 +200,15 @@ async fn ntfy_emits_seimei_app_click_header_with_thread_target() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].1.get("click").unwrap().to_str().unwrap(), "seimei://chat");
 
-    let thread_ping = json!({"kind": "ping", "alert": "1", "title": "scout", "body": "sold",
-                             "thread": "338b0d0c", "tab": "chat"})
+    let thread_ping = json!({"kind": "ping", "alert": "1", "title": "alpha", "body": "done",
+                             "thread": "t-demo1", "tab": "chat"})
     .as_object()
     .unwrap()
     .clone();
     assert_eq!(ntfy.send(&thread_ping, "kuro").await, "ok");
     let got = f.ntfy.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
-    assert_eq!(got[1].1.get("click").unwrap().to_str().unwrap(), "seimei://chat?thread=338b0d0c");
+    assert_eq!(got[1].1.get("click").unwrap().to_str().unwrap(), "seimei://chat?thread=t-demo1");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -223,8 +223,8 @@ async fn pc_originated_turns_suppress_reply_and_thread_pushes_while_alerts_work(
     p.begin_turn(None, true);
     p.begin_turn(Some("t1"), true);
     assert_eq!(p.ping("kuro replied", "main answer", "normal", None, true), 0);
-    assert_eq!(p.thread("t1", "scout", "thread answer"), 0);
-    assert_eq!(p.ping_for(Some("t1"), "scout", "thread notify reply", "normal", None, true), 0);
+    assert_eq!(p.thread("t1", "alpha", "thread answer"), 0);
+    assert_eq!(p.ping_for(Some("t1"), "alpha", "thread notify reply", "normal", None, true), 0);
     settle().await;
     assert!(f.ntfy.lock().unwrap().is_empty(), "ntfy must not get reply pushes for PC turns");
 
@@ -264,7 +264,7 @@ async fn pc_originated_turns_suppress_reply_and_thread_pushes_while_alerts_work(
     p.begin_turn(None, false);
     p.begin_turn(Some("t1"), false);
     assert_eq!(p.ping("kuro replied", "phone main answer", "normal", None, true), 1);
-    assert_eq!(p.thread("t1", "scout", "phone thread answer"), 1);
+    assert_eq!(p.thread("t1", "alpha", "phone thread answer"), 1);
     settle().await;
     assert_eq!(f.ntfy.lock().unwrap().len(), 6);
 }
@@ -307,4 +307,31 @@ async fn http_nologin_presence_tracks_desktop_stream_and_focus() {
     assert_eq!(f.ntfy.lock().unwrap().len(), 1);
 
     drop(sse);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_arrival_after_pushed_user_turn_and_non_reply_ping_keep_reply_push() {
+    let (f, addr) = fake_ntfy().await;
+    let fx = Fx::new("arrival-push", ntfy_cfg(addr, "arrival-push", None)).await;
+    let p = fx.push.clone();
+
+    // A user turn pushes once; its guard clears when the turn ends, so a worker arrival reply still pushes.
+    p.begin_thread_turn("t1");
+    assert_eq!(p.ping_for(Some("t1"), "alpha", "build finished", "normal", None, true), 1);
+    settle().await;
+    assert_eq!(f.ntfy.lock().unwrap().len(), 1);
+    p.end_turn(Some("t1"));
+    p.begin_turn(Some("t1"), false);
+    assert_eq!(p.thread("t1", "alpha", "worker result"), 1);
+    settle().await;
+    assert_eq!(f.ntfy.lock().unwrap().len(), 2);
+
+    // A non-reply progress ping does not block the turn's closing reply push.
+    p.begin_thread_turn("t2");
+    assert_eq!(p.ping_for(Some("t2"), "alpha", "progress update", "normal", None, false), 1);
+    settle().await;
+    assert_eq!(f.ntfy.lock().unwrap().len(), 3);
+    assert_eq!(p.thread("t2", "alpha", "final result"), 1);
+    settle().await;
+    assert_eq!(f.ntfy.lock().unwrap().len(), 4);
 }

@@ -536,14 +536,9 @@ impl Pool {
                 t.fork_context_injected = true;
             }
         });
+        w.send_with(&body, shown.as_deref(), files, extra).await?;
         if let Some(push) = self.push.get() {
             push.begin_turn(Some(&w.id), from_pc && !by_seimei);
-        }
-        if let Err(e) = w.send_with(&body, shown.as_deref(), files, extra).await {
-            if let Some(push) = self.push.get() {
-                push.end_turn(Some(&w.id));
-            }
-            return Err(e);
         }
         if !by_seimei {
             self.thread_seen(w, w.log.last_id());
@@ -693,7 +688,13 @@ impl Pool {
         let mut extra = Map::new();
         extra.insert("from".into(), json!("workspace"));
         let prompt = format!("[workspace] {summary}");
+        if let Some(push) = self.push.get() {
+            push.begin_turn(Some(&ws.id), false);
+        }
         if let Err(e) = ws.send_with(&prompt, Some(summary), vec![], extra).await {
+            if let Some(push) = self.push.get() {
+                push.end_turn(Some(&ws.id));
+            }
             ws.add(json!({
                 "type": "system",
                 "level": "warn",

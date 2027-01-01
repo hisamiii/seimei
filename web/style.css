@@ -273,6 +273,7 @@ a, .btn.text, .tt.slot.run, .urefresh, .pcode { color: var(--primary); }
 .seg button:active:not(.on) { border-radius: 4px; scale: .97; }
 .seg button:first-child:active:not(.on) { border-radius: var(--r) 4px 4px var(--r); }
 .seg button:last-child:active:not(.on) { border-radius: 4px var(--r) var(--r) 4px; }
+.seg button:only-child:active:not(.on) { border-radius: var(--r); scale: .97; }
 .seg button.on { border-radius: var(--r); }
 .seg.sm { display: inline-flex; width: auto; }
 .seg.sm button { flex: none; min-height: 40px; height: 40px; padding: 0 12px; font-size: 12px; line-height: 16px; }
@@ -287,6 +288,7 @@ a, .btn.text, .tt.slot.run, .urefresh, .pcode { color: var(--primary); }
 .cbg > .btn:active { border-radius: 4px; scale: .97; }
 .cbg > .btn:first-child:active { border-radius: var(--r) 4px 4px var(--r); }
 .cbg > .btn:last-child:active { border-radius: 4px var(--r) var(--r) 4px; }
+.cbg > .btn:only-child:active { border-radius: var(--r); scale: .97; }
 .cbg > .btn.on { border-radius: var(--r); }
 .ws-bar { margin-block: 10px 6px; }
 

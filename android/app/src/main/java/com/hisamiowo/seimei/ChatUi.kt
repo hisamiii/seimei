@@ -1671,7 +1671,7 @@ fun ComposerBar(vm: Seimei, draft: String, onDraft: (String) -> Unit, hint: Stri
       SlashPicker(vm, draft) { text, submit ->
         onDraft(text)
         if (submit) onSend()
-        focus?.requestFocus()
+        runCatching { focus?.requestFocus() }
       }
     if (attachments.isNotEmpty())
       Row(Modifier.padding(bottom = 8.dp).sideScroll(rememberScrollState()),

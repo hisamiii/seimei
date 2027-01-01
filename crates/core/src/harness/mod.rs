@@ -6,6 +6,13 @@ pub mod registry;
 
 pub use registry::{Capabilities, HarnessEntry, HarnessRegistry, Protocol, canonical_id, is_builtin, label_for};
 
+/// Global skill folders for built-in harnesses, relative to home.
+pub fn skill_dirs() -> Vec<&'static str> {
+    let mut dirs = claude::skill_dirs().to_vec(); // lint: allow scoped-name
+    dirs.extend(crate::agy::skill_dirs());
+    dirs
+}
+
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;

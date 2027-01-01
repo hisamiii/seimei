@@ -353,6 +353,21 @@ async fn skills_discovery_slash_dispatch_and_thread_help() {
         "{thread_help_text}"
     );
     assert!(!thread_help_text.contains("/demo-skill"), "{thread_help_text}");
+    assert!(thread_help_text.contains("/help"), "{thread_help_text}");
+    let listed: Vec<&str> = thread_help_text.lines().filter_map(|l| l.strip_prefix("- `")?.split('`').next()).collect();
+    for main_only in ["/compact", "/model", "/task", "/fork", "/thread", "/usage", "/workers", "/watches"] {
+        assert!(
+            !listed.iter().any(|c| *c == main_only || c.starts_with(&format!("{main_only} "))),
+            "unsupported {main_only} listed: {thread_help_text}"
+        );
+    }
+    let (st, _, dup) =
+        fx.post_json(&format!("/api/threads/{tid}/send"), &[], json!({"text": "/help", "cid": "c-thread-help"})).await;
+    assert_eq!((st, dup["duplicate"].as_bool(), dup["id"].as_i64()), (200, Some(true), thread_help["id"].as_i64()));
+    let thread = fx.app.pool.thread(&tid).unwrap();
+    let help_replies =
+        thread.log.after(0).iter().filter(|e| e["type"] == "assistant" && e.get("command").is_some()).count();
+    assert_eq!(help_replies, 1, "duplicate thread /help must not append another reply");
 }
 
 #[tokio::test]

@@ -183,6 +183,19 @@ const SCHEMA: &[Sec] = &[
     Sec("host", false, false, true, &[f("about", Kind::Str)]),
     Sec("sessions", false, false, true, &[fc("terminal", Kind::Str)]),
     Sec(
+        "ntfy",
+        false,
+        false,
+        true,
+        &[
+            f("url", Kind::Url),
+            fc("topic", Kind::Str),
+            fh("token_file", Kind::Str),
+            fc("click_url", Kind::Url),
+            f("enabled", Kind::Bool),
+        ],
+    ),
+    Sec(
         "dispatcher",
         false,
         false,
@@ -1196,5 +1209,31 @@ fn toml_val(v: &toml::Value) -> toml_edit::Value {
         toml::Value::Datetime(d) => toml_edit::Value::from(*d),
         toml::Value::Array(arr) => arr.iter().map(toml_val).collect(),
         toml::Value::Table(t) => t.iter().map(|(k, val)| (k.as_str(), toml_val(val))).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_lists_ntfy_section_and_validates_click_url() {
+        let schema = field_schema();
+        let section =
+            schema.as_array().unwrap().iter().find(|s| s["section"] == "ntfy").expect("ntfy section in schema");
+        let keys: Vec<&str> = section["fields"].as_array().unwrap().iter().filter_map(|f| f["key"].as_str()).collect();
+        for key in ["url", "topic", "click_url", "enabled"] {
+            assert!(keys.contains(&key), "missing {key}: {keys:?}");
+        }
+        let ok: toml::Table =
+            "[ntfy]\nurl = \"https://ntfy.example\"\ntopic = \"alerts\"\nclick_url = \"seimei://chat\"\n"
+                .parse()
+                .unwrap();
+        assert!(validate_table(&ok).is_ok());
+        let bad: toml::Table =
+            "[ntfy]\nurl = \"https://ntfy.example\"\ntopic = \"alerts\"\nclick_url = \"javascript:x\"\n"
+                .parse()
+                .unwrap();
+        assert!(validate_table(&bad).is_err());
     }
 }

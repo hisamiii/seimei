@@ -29,8 +29,9 @@ pub fn discover(cwd: Option<&Path>) -> Vec<Skill> {
     }
     if let Some(home) = skills_home() {
         roots.push(home.join(".agents/skills"));
-        roots.push(home.join(".claude/skills"));
-        roots.push(home.join(".gemini/config/skills"));
+        for dir in seimei_core::harness::skill_dirs() {
+            roots.push(home.join(dir));
+        }
     }
     discover_in_roots(&roots)
 }

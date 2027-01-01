@@ -2096,8 +2096,26 @@ async fn thread_post(
             let cwd = PathBuf::from(w.with_rec(|r| r.cwd.clone()));
             let no_media = files.is_empty() && b["images"].as_array().is_none_or(|a| a.is_empty());
             if no_media && let Some(("help", _)) = commands::parse(&said_txt) {
+                let cid_s = as_text(&b["cid"]);
+                let cid = cut(&cid_s, 40);
+                let cid_opt = (!cid.is_empty()).then_some(cid);
+                if let Some(cid) = cid_opt
+                    && let Some(ev) =
+                        w.log.after(0).into_iter().rev().find(|e| e["type"] == "user" && e["cid"].as_str() == Some(cid))
+                {
+                    let id = ev["id"].as_i64().unwrap_or(0);
+                    let reply = w.log.after(id).into_iter().find(|e| {
+                        e["type"] == "assistant" && e["re"].as_i64() == Some(id) && e.get("command").is_some()
+                    });
+                    let mut out = json!({"ok": true, "mode": "command", "command": "help", "id": id, "duplicate": true,
+                            "event": app.sized(&ev)});
+                    if let Some(rep) = reply {
+                        out["reply"] = app.sized(&rep).into_owned();
+                    }
+                    return Ok(ok(out));
+                }
                 let mut uev = json!({"type": "user", "text": said_txt});
-                if let Some(cid) = b["cid"].as_str().filter(|c| !c.is_empty()) {
+                if let Some(cid) = cid_opt {
                     uev["cid"] = json!(cid);
                 }
                 let user_ev = w.log.add(uev).map_err(|e| {
@@ -2107,7 +2125,7 @@ async fn thread_post(
                 let uid = user_ev["id"].as_i64().unwrap_or(0);
                 let reply_ev = w
                     .log
-                    .add(json!({"type": "assistant", "text": commands::help_text(Some(&cwd)), "re": uid, "command": "help"}))
+                    .add(json!({"type": "assistant", "text": commands::thread_help_text(Some(&cwd)), "re": uid, "command": "help"}))
                     .map_err(|e| {
                         eprintln!("seimei: thread log: {e}");
                         ApiError::internal("could not record command reply")
