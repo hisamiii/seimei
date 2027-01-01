@@ -1,0 +1,41 @@
+[package]
+name = "seimei-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "seimei-gpui"
+path = "src/main.rs"
+
+[dependencies]
+arboard.workspace = true
+auto-launch = "0.6"
+base64.workspace = true
+cpal = "0.18"
+futures-util.workspace = true
+gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "windows-manifest"] }
+gpui_platform = { package = "gpui_ce_platform", version = "0.3.0" }
+image.workspace = true
+mimalloc = { version = "0.1", default-features = false }
+resvg = { version = "0.48", default-features = false, features = ["text"] }
+seimei-client.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+tiny-skia = "0.12"
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+toml_edit.workspace = true
+tray-icon = "0.27"
+url.workspace = true
+usvg = { version = "0.48", default-features = false, features = ["text"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+glib = "0.22"
+gtk = "0.19"
+wl-clipboard-rs = "0.9.5"
+
+[dev-dependencies]
+gpui = { package = "gpui-ce", version = "0.3.0", features = ["test-support"] }
