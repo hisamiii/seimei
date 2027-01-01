@@ -846,6 +846,14 @@ impl SeimeiApp {
         crate::views::config_editor::config_field_input_focused(&focused, cx)
     }
 
+    /// Returns true when a modal sheet, lightbox, confirm dialog, or narrow modal drawer owns the screen.
+    fn has_palette_modal(&self, is_rail: bool) -> bool {
+        self.state.sheet.is_some()
+            || self.state.lightbox.is_some()
+            || self.state.confirm.is_some()
+            || (!is_rail && self.state.drawer_open)
+    }
+
     fn effective_preset(&self) -> &str {
         self.prefs
             .theme_override()
@@ -1892,10 +1900,7 @@ impl SeimeiApp {
             && !ev.keystroke.modifiers.alt
         {
             let vw: f32 = window.viewport_size().width.into();
-            let modal_open = self.state.sheet.is_some()
-                || self.state.lightbox.is_some()
-                || self.state.confirm.is_some()
-                || (vw < header::RAIL_BREAKPOINT_PX && self.state.drawer_open);
+            let modal_open = self.has_palette_modal(vw >= header::RAIL_BREAKPOINT_PX);
             cx.stop_propagation();
             if modal_open {
                 if self.state.palette_open {
@@ -1919,8 +1924,8 @@ impl SeimeiApp {
     }
 
     fn handle_root_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let palette_modal = self.state.sheet.is_some() || self.state.lightbox.is_some() || self.state.confirm.is_some();
-        if self.state.palette_open && !palette_modal {
+        let palette_is_rail = f32::from(window.viewport_size().width) >= header::RAIL_BREAKPOINT_PX;
+        if self.state.palette_open && !self.has_palette_modal(palette_is_rail) {
             match ev.keystroke.key.as_str() {
                 "escape" => {
                     self.close_command_palette(cx);
@@ -2178,11 +2183,7 @@ impl Render for SeimeiApp {
         // Mount scroll pump before the shell so smooth-scroll offsets advance before ActiveScreenView lays out.
         root = root.child(self.scroll_pump_view.clone()).child(shell);
 
-        if self.state.palette_open
-            && self.state.sheet.is_none()
-            && self.state.lightbox.is_none()
-            && self.state.confirm.is_none()
-        {
+        if self.state.palette_open && !self.has_palette_modal(is_rail) {
             root = root.child(views::palette::render_command_palette(self, is_rail, cx));
         }
 
@@ -3656,6 +3657,37 @@ mod tests {
             assert!(app.dispatch_agents_triage_key("p", cx));
             assert_eq!(app.state.agents_peek.len(), 2);
             assert!(!app.dispatch_agents_triage_key("x", cx));
+        });
+        win.draw();
+    }
+
+    #[test]
+    fn palette_modal_guard_covers_narrow_drawer_and_modals() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = TempDir::new("palette-guard");
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |app, _, _| {
+            assert!(!app.has_palette_modal(false));
+            assert!(!app.has_palette_modal(true));
+            app.state.drawer_open = true;
+            assert!(app.has_palette_modal(false));
+            assert!(!app.has_palette_modal(true));
+            app.state.drawer_open = false;
+            app.state.sheet = Some(ActiveSheet::ServerConfig);
+            assert!(app.has_palette_modal(false));
+            assert!(app.has_palette_modal(true));
+            app.state.sheet = None;
+            app.state.lightbox = Some(crate::state::LightboxState::new("a.png".into(), None, "a.png".into()));
+            assert!(app.has_palette_modal(true));
+            app.state.lightbox = None;
+            app.state.confirm = Some(ConfirmDialog {
+                headline: "h".into(),
+                body: "b".into(),
+                confirm_label: "ok".into(),
+                danger: false,
+                action: ConfirmAction::Logout,
+            });
+            assert!(app.has_palette_modal(true));
         });
         win.draw();
     }
