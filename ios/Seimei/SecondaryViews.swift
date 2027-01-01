@@ -738,9 +738,6 @@ struct UsageView: View {
     @State private var showAllSessions = false
     @State private var expandedPeriod: String?
     @State private var expandedCauses = false
-    @State private var pickModel = ""
-    @State private var pickEffort = ""
-    @State private var pickAccount = "auto"
 
     private var usageSnap: UsageSnapshot { model.usageSnapshot }
     private var todaySnap: UsageTodaySnapshot { model.usageTodaySnapshot }
@@ -811,8 +808,9 @@ struct UsageView: View {
                                 expandedPeriod = nil; expandedCauses = false
                             }
                         ),
-                        modelId: $pickModel, effort: $pickEffort, account: $pickAccount,
-                        options: harnesses.map { HarnessOption(id: $0.key, label: $0.title) }
+                        modelId: .constant(""), effort: .constant(""), account: .constant("auto"),
+                        options: harnesses.map { HarnessOption(id: $0.key, label: $0.title) },
+                        cascade: []
                     )
                 }
                 if hUsage == nil && sessionRows.isEmpty && hCost == nil {
@@ -1272,7 +1270,7 @@ struct SettingsView: View {
                         ("Theme", "paintpalette", { activeSheet = .theme }),
                         ("Activity log", "shield", { activeSheet = .audit }),
                         ("Secrets", "key", { activeSheet = .secrets }),
-                        ("Log out", "rectangle.portrait.and.arrow.right", { model.lock() }),
+                        ("Log out", "rectangle.portrait.and.arrow.right", { model.logout() }),
                     ]
                     ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
                         let s = segmentShape(index: idx, count: rows.count)

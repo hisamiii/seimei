@@ -28,17 +28,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         return true
     }
 
-    /// The server sets "approval" on a card with an answer and "reply" on the chat's and side threads' notes.
+    /// The server sets "approval" or "approval_always" on a card with an answer and "reply" on chat notes.
     /// An answer opens the app, which sends it only once a login with the device key works.
     private static var categories: Set<UNNotificationCategory> {
         let answer: UNNotificationActionOptions = [.foreground, .authenticationRequired]
         let deny = UNNotificationAction(identifier: "deny", title: "Deny", options: answer.union(.destructive))
         let allow = UNNotificationAction(identifier: "allow", title: "Allow", options: answer)
+        let always = UNNotificationAction(identifier: "always", title: "Always Allow", options: answer)
         let reply = UNTextInputNotificationAction(
             identifier: "reply", title: "Reply", options: [.foreground], textInputButtonTitle: "Send",
             textInputPlaceholder: "Message")
         return [
             UNNotificationCategory(identifier: "approval", actions: [deny, allow], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "approval_always", actions: [deny, allow, always], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "reply", actions: [reply], intentIdentifiers: [], options: []),
         ]
     }

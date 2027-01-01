@@ -49,9 +49,8 @@ struct AgentsView: View {
     var body: some View { if showArchive { archiveList } else { mainList } }
 
     private var mainList: some View {
-        let rows = AgentGrouping.ordered(
-            (activeItems + (showAllDone ? finished : Array(finished.prefix(15)))).filter { !$0.archived }
-        )
+        let roster = AgentRoster.visible(active: activeItems, finished: finished, showAllDone: showAllDone)
+        let rows = roster.rows
         let groups = AgentGrouping.groups(rows, view: viewMode)
         let archList = archivedItems
         let selectedRows = rows.filter { selected.contains($0.key) }
@@ -76,7 +75,7 @@ struct AgentsView: View {
                         } else {
                             ForEach(groups) { group in groupSection(group) }
                         }
-                        if !showAllDone && finished.count > 15 {
+                        if roster.hiddenDone > 0 {
                             Button { withAnimation(Motion.spring) { showAllDone = true } } label: {
                                 Text("Show all \(finished.count)").font(.subheadline.weight(.medium)).foregroundStyle(t.primary)
                                     .frame(maxWidth: .infinity, minHeight: 40).contentShape(Rectangle())
@@ -419,7 +418,6 @@ struct AgentsView: View {
         let allQuiet = !workers.isEmpty && workers.allSatisfy(\.quiet)
         let stoppable = rows.filter(\.isStoppable)
         let idle = rows.filter { $0.isStoppable && $0.isIdle }
-        let mainStop = idle.isEmpty ? stoppable : idle
         let lead = rows.first { $0.role == "lead" }
         return HStack(spacing: 2) {
             toolbarButton(allQuiet ? "Quiet on" : "Quiet", on: allQuiet) {
@@ -444,18 +442,22 @@ struct AgentsView: View {
             }
             HStack(spacing: 2) {
                 Button {
-                    stopMany(mainStop, label: "Stopped")
+                    stopMany(idle, label: "Stopped")
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "stop.fill").font(.system(size: 10, weight: .semibold))
                         Text("Stop").font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(t.onErrorContainer).padding(.horizontal, 12).frame(minHeight: 44)
-                    .background(t.errorContainer, in: Capsule()).contentShape(Capsule())
+                    .background(t.errorContainer.opacity(idle.isEmpty ? 0.5 : 1), in: Capsule()).contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(idle.isEmpty)
+                .accessibilityLabel("Stop idle")
                 Menu {
-                    Button("Stop idle") { stopMany(idle.isEmpty ? stoppable : idle, label: "Stopped") }
+                    if !idle.isEmpty {
+                        Button("Stop idle") { stopMany(idle, label: "Stopped") }
+                    }
                     if !stoppable.isEmpty {
                         Button("Stop all \(stoppable.count)", role: .destructive) { stopMany(stoppable, label: "Stopped") }
                     }
@@ -659,7 +661,6 @@ private struct WorkerDetailsSheet: View {
     @State private var selectedHarness: String
     @State private var selectedModel: String
     @State private var selectedEffort: String
-    @State private var selectedAccount = "auto"
     @State private var selectedMode: String
     @State private var quietWakeups: Bool
     @State private var error: String?
@@ -672,7 +673,7 @@ private struct WorkerDetailsSheet: View {
     init(worker: WorkerInfo, model: Model) {
         self.worker = worker; self.model = model
         let harness = canonicalHarnessId(worker.harness)
-        let fallback = model.harnesses.defaultHarness.isEmpty ? "claude" : model.harnesses.defaultHarness
+        let fallback = model.harnesses.defaultHarness
         _selectedHarness = State(initialValue: harness.isEmpty ? fallback : harness)
         _selectedModel = State(initialValue: worker.model)
         _selectedEffort = State(initialValue: worker.effort)
@@ -717,9 +718,9 @@ private struct WorkerDetailsSheet: View {
                         Text("Model & effort").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
                         HarnessPickerView(
                             model: model, harness: $selectedHarness, modelId: $selectedModel,
-                            effort: $selectedEffort, account: $selectedAccount,
-                            options: [HarnessOption(id: selectedHarness, label: model.harnesses.label(for: selectedHarness))],
-                            allowHarnessChange: false
+                            effort: $selectedEffort, account: .constant("auto"),
+                            options: selectedHarness.isEmpty ? [] : [HarnessOption(id: selectedHarness, label: model.harnesses.label(for: selectedHarness))],
+                            cascade: [.models, .efforts], preserveExisting: true, allowHarnessChange: false
                         ) { change in
                             guard change == .model || change == .effort else { return }
                             Task {

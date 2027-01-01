@@ -160,10 +160,9 @@ public struct HarnessRegistry: Equatable, Sendable {
             }
         }
         if parsed.isEmpty && json["harnesses"] == nil,
-           let top = Self.stringList(json["models"]), !top.isEmpty {
-            let id = def.isEmpty ? "claude" : def
+           let top = Self.stringList(json["models"]), !top.isEmpty, !def.isEmpty {
             parsed = [HarnessItem(
-                id: id, models: top, defaultModel: "", effort: true, efforts: defaultHarnessEfforts,
+                id: def, models: top, defaultModel: "", effort: true, efforts: defaultHarnessEfforts,
                 defaultEffort: "", capabilities: HarnessCapabilities(effort: true)
             )]
         }

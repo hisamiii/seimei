@@ -11,6 +11,14 @@ final class PushNoteTests: XCTestCase {
             "sound": "default", "interruption-level": "time-sensitive",
         ] as [String: Any],
         "kind": "approval", "tag": "approval:1a2b3c4d", "group": "approvals", "alert": "1", "tab": "chat",
+        "title": "Run a command", "body": "ls -la", "aid": "1a2b3c4d", "perm": "1",
+    ]
+    let alwaysCard: [AnyHashable: Any] = [
+        "aps": [
+            "alert": ["title": "Run a command", "body": "ls -la"], "thread-id": "approvals",
+            "category": "approval_always", "sound": "default", "interruption-level": "time-sensitive",
+        ] as [String: Any],
+        "kind": "approval", "tag": "approval:1a2b3c4d", "group": "approvals", "alert": "1", "tab": "chat",
         "title": "Run a command", "body": "ls -la", "aid": "1a2b3c4d", "perm": "1", "always": "r1",
     ]
 
@@ -19,6 +27,7 @@ final class PushNoteTests: XCTestCase {
         XCTAssertEqual(note.tag, "approval:1a2b3c4d")
         XCTAssertEqual(note.aid, "1a2b3c4d")
         XCTAssertTrue(note.perm)
+        XCTAssertNil(note.always)
         XCTAssertFalse(note.cancel)
         XCTAssertFalse(note.test)
         XCTAssertNil(note.thread)
@@ -31,6 +40,21 @@ final class PushNoteTests: XCTestCase {
         XCTAssertEqual(deny.body["decision"] as? String, "deny")
         XCTAssertEqual(deny.body["option"] as? String, "deny")
         XCTAssertEqual(deny.body.count, 2)
+    }
+
+    func testAlwaysAllowCard() throws {
+        let note = try XCTUnwrap(PushNote(userInfo: alwaysCard))
+        XCTAssertEqual(note.always, "r1")
+        let allow = try XCTUnwrap(note.decision(true))
+        XCTAssertEqual(allow.body["option"] as? String, "once")
+        let always = try XCTUnwrap(note.decision(true, always: true))
+        XCTAssertEqual(always.path, "api/approvals/1a2b3c4d")
+        XCTAssertEqual(always.body["decision"] as? String, "approve")
+        XCTAssertEqual(always.body["option"] as? String, "r1")
+        let deny = try XCTUnwrap(note.decision(false))
+        XCTAssertEqual(deny.body["option"] as? String, "deny")
+        let fallback = try XCTUnwrap(PushNote(userInfo: card)?.decision(true, always: true))
+        XCTAssertEqual(fallback.body["option"] as? String, "once")
     }
 
     /// A card that is no permission request (a plan, a computer action) names no option.

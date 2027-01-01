@@ -51,6 +51,10 @@ public struct AgentSummary: Identifiable, Equatable, Sendable {
         if uiState == "idle" { return 3 }
         return 4
     }
+    /// Only plain completed workers are capped behind "Show all"; exceptions stay visible.
+    public var isNominalDone: Bool {
+        kind == .worker && rawState == "done" && !isAsk && !isFailed && card.isEmpty && question.isEmpty
+    }
 
     public init(worker w: WorkerInfo) {
         kind = .worker
@@ -266,8 +270,8 @@ public enum AgentGrouping {
             )
         }
         return groups.sorted { a, b in
-            if a.isGeneral != b.isGeneral { return !a.isGeneral }
             if a.rank != b.rank { return a.rank < b.rank }
+            if a.isGeneral != b.isGeneral { return !a.isGeneral }
             if a.order != b.order { return a.rank == 0 ? a.order < b.order : a.order > b.order }
             return a.key < b.key
         }
@@ -278,6 +282,23 @@ public enum AgentGrouping {
             return [row.cohort, row.workspaceName, row.workspaceId, row.groupProject].first { !$0.isEmpty } ?? "General"
         }
         return row.groupProject
+    }
+}
+
+public struct AgentRoster: Equatable, Sendable {
+    public let rows: [AgentSummary]
+    public let hiddenDone: Int
+
+    public static let doneLimit = 15
+
+    public static func visible(
+        active: [AgentSummary], finished: [AgentSummary], showAllDone: Bool, doneLimit: Int = doneLimit
+    ) -> AgentRoster {
+        let exceptions = finished.filter { !$0.isNominalDone }
+        let done = finished.filter(\.isNominalDone)
+        let shownDone = showAllDone ? done : Array(done.prefix(doneLimit))
+        let rows = AgentGrouping.ordered((active + exceptions + shownDone).filter { !$0.archived })
+        return AgentRoster(rows: rows, hiddenDone: max(0, done.count - shownDone.count))
     }
 }
 

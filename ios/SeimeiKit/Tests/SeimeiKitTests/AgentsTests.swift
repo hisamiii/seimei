@@ -74,18 +74,26 @@ final class AgentsTests: XCTestCase {
 
         XCTAssertTrue(AgentGrouping.groups(rows, view: .status).isEmpty)
         let project = AgentGrouping.groups(rows, view: .project)
-        XCTAssertEqual(project.map(\.title), ["Project One", "Project Three", "Project Two", "General"])
-        XCTAssertEqual(project.first?.health.run, 1)
-        XCTAssertEqual(project.first?.health.done, 1)
-        XCTAssertFalse(project[0].autoExpand)
-        XCTAssertTrue(project.last?.autoExpand == true)
-        XCTAssertEqual(project.last?.health.ask, 1)
-        XCTAssertEqual(project[0].rows.map(\.id), ["lead", "child"])
+        XCTAssertEqual(project.map(\.title), ["General", "Project One", "Project Three", "Project Two"])
+        XCTAssertTrue(project[0].autoExpand)
+        XCTAssertEqual(project[0].health.ask, 1)
+        XCTAssertEqual(project[1].health.run, 1)
+        XCTAssertEqual(project[1].health.done, 1)
+        XCTAssertFalse(project[1].autoExpand)
+        XCTAssertEqual(project[1].rows.map(\.id), ["lead", "child"])
 
         let swarm = AgentGrouping.groups(rows, view: .swarm)
         XCTAssertTrue(swarm.contains { $0.title == "#alpha" && $0.subtitle == "1 agent" })
         XCTAssertTrue(swarm.contains { $0.title == "#Project One" && $0.subtitle == "2 agents" })
         XCTAssertTrue(swarm.contains { $0.title == "#General" && $0.isGeneral })
+    }
+
+    func testGeneralGroupSortsLastAmongEqualRank() {
+        let general = AgentSummary(worker: worker("g", "running", updated: 500))
+        let project = AgentSummary(worker: worker("p", "running", updated: 300, extra: ["workspace_name": "Project A"]))
+        let groups = AgentGrouping.groups([general, project], view: .project)
+        XCTAssertEqual(groups.map(\.title), ["Project A", "General"])
+        XCTAssertTrue(groups.last?.isGeneral == true)
     }
 
     func testGroupHealthCountsAndRanking() {
@@ -146,6 +154,33 @@ final class AgentsTests: XCTestCase {
         XCTAssertEqual((retry["files"] as? [Any])?.count, 0)
         XCTAssertEqual(WorkerActions.quietBody(true)["quiet"] as? Bool, true)
         XCTAssertEqual(WorkerActions.quietBody(false)["quiet"] as? Bool, false)
+    }
+
+    func testAgentRosterKeepsExceptionsAboveDoneCap() {
+        let failed = AgentSummary(worker: worker("failed", "failed", updated: 10))
+        let blocked = AgentSummary(worker: worker("blocked", "blocked", updated: 9, extra: ["blocked_reason": "lock"]))
+        let queued = AgentSummary(worker: worker("queued", "queued", updated: 8))
+        let cardDone = AgentSummary(worker: worker("cardDone", "done", updated: 7, extra: ["card": "Question?"]))
+        let done = (0..<20).map {
+            AgentSummary(worker: worker("done\($0)", "done", updated: 1000 + Double($0)))
+        }.sorted { $0.updated > $1.updated }
+        let roster = AgentRoster.visible(
+            active: [], finished: [failed, blocked, queued, cardDone] + done, showAllDone: false
+        )
+        XCTAssertEqual(roster.hiddenDone, 5)
+        let ids = roster.rows.map(\.id)
+        for id in ["failed", "blocked", "queued", "cardDone"] {
+            XCTAssertTrue(ids.contains(id), "expected \(id) to remain visible")
+        }
+        let firstDone = ids.firstIndex { $0.hasPrefix("done") } ?? ids.count
+        XCTAssertLessThan(ids.firstIndex(of: "failed") ?? ids.count, firstDone)
+        XCTAssertLessThan(ids.firstIndex(of: "blocked") ?? ids.count, firstDone)
+        XCTAssertEqual(roster.rows.count, 19)
+        let expanded = AgentRoster.visible(
+            active: [], finished: [failed, blocked, queued, cardDone] + done, showAllDone: true
+        )
+        XCTAssertEqual(expanded.hiddenDone, 0)
+        XCTAssertEqual(expanded.rows.count, 24)
     }
 
     func testHarnessPickerCascadeCapabilitiesAndSpawnPayload() {
@@ -243,6 +278,41 @@ final class AgentsTests: XCTestCase {
         XCTAssertEqual(harnessEffortLabel("medium"), "Med")
         XCTAssertEqual(harnessEffortLabel("xhigh"), "XHigh")
         XCTAssertEqual(harnessEffortLabel("high"), "High")
+        XCTAssertTrue(state.usesSegmentedControl)
+        let fourItems = ["a", "b", "c", "d"].map {
+            HarnessItem(id: $0, label: $0.uppercased(), models: ["m"], defaultModel: "m")
+        }
+        XCTAssertTrue(HarnessPickerState(registry: HarnessRegistry(items: Array(fourItems.prefix(3)), defaultHarness: "a")).usesSegmentedControl)
+        XCTAssertFalse(HarnessPickerState(registry: HarnessRegistry(items: fourItems, defaultHarness: "a")).usesSegmentedControl)
+    }
+
+    func testHarnessPickerPreservesExistingTuneSelection() {
+        let reg = HarnessRegistry(json: [
+            "harnesses": [
+                "default": "alpha",
+                "items": [[
+                    "id": "alpha", "label": "Alpha", "models": ["small", "large"], "default_model": "large",
+                    "effort": true, "efforts": ["low", "high"], "default_effort": "high",
+                    "capabilities": ["effort": true, "account": false],
+                ]],
+            ],
+        ])
+        let spawn = HarnessPickerState(registry: reg, selected: "alpha", model: "custom-model", effort: "")
+        XCTAssertEqual(spawn.model, "large")
+        XCTAssertEqual(spawn.effort, "high")
+
+        let tune = HarnessPickerState(
+            registry: reg, selected: "alpha", model: "custom-model", effort: "", preserveExisting: true
+        )
+        XCTAssertEqual(tune.model, "custom-model")
+        XCTAssertEqual(tune.effort, "")
+        XCTAssertEqual(tune.efforts, ["low", "high"])
+
+        let withEffort = HarnessPickerState(
+            registry: reg, selected: "alpha", model: "custom-model", effort: "custom-effort", preserveExisting: true
+        )
+        XCTAssertEqual(withEffort.model, "custom-model")
+        XCTAssertEqual(withEffort.effort, "custom-effort")
     }
 
     func testAgentPeekLatestOutput() {

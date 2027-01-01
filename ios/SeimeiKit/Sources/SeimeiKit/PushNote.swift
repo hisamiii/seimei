@@ -8,6 +8,8 @@ public struct PushNote: Sendable {
     public let aid: String?
     /// A permission card: its answer names an option.
     public let perm: Bool
+    /// The rule option id for "Always Allow" cards (`approval_always`).
+    public let always: String?
     public let thread: String?
     /// A take-back: the card was settled elsewhere, so its notification goes.
     public let cancel: Bool
@@ -23,17 +25,24 @@ public struct PushNote: Sendable {
         self.tag = tag
         aid = field("aid")
         perm = field("perm") == "1"
+        always = field("always")
         thread = tag.hasPrefix("thread:") ? field("thread") : nil
         cancel = field("cancel") == "1"
         test = field("test") == "1"
     }
 
-    /// Allow or Deny from the notification, as the page's buttons send it; nil when the note takes no answer.
-    public func decision(_ allow: Bool) -> Post? {
+    /// Allow, Always Allow, or Deny from the notification, as the page's buttons send it.
+    public func decision(_ allow: Bool, always alwaysAllow: Bool = false) -> Post? {
         guard let aid else { return nil }
         var body: [String: Any] = ["decision": allow ? "approve" : "deny"]
-        if perm {
-            body["option"] = allow ? "once" : "deny"
+        if allow {
+            if alwaysAllow, let always, !always.isEmpty {
+                body["option"] = always
+            } else if perm {
+                body["option"] = "once"
+            }
+        } else if perm {
+            body["option"] = "deny"
         }
         return Post(path: "api/approvals/" + Api.escape(aid), body: body)
     }

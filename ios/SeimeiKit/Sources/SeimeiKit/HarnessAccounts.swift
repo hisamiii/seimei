@@ -52,6 +52,18 @@ public struct HarnessOption: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Controls which cascade sections a harness picker renders for its surface.
+public struct HarnessCascadeOptions: OptionSet, Equatable, Sendable {
+    public let rawValue: Int
+
+    public init(rawValue: Int) { self.rawValue = rawValue }
+
+    public static let models = HarnessCascadeOptions(rawValue: 1 << 0)
+    public static let efforts = HarnessCascadeOptions(rawValue: 1 << 1)
+    public static let accounts = HarnessCascadeOptions(rawValue: 1 << 2)
+    public static let all: HarnessCascadeOptions = [.models, .efforts, .accounts]
+}
+
 /// The clean spawn/tune selection produced by the harness picker cascade.
 public struct HarnessSelection: Equatable, Sendable {
     public let harness, model, effort, account: String
@@ -80,7 +92,8 @@ public struct HarnessPickerState: Equatable, Sendable {
         selected: String = "",
         model: String = "",
         effort: String = "",
-        account: String = "auto"
+        account: String = "auto",
+        preserveExisting: Bool = false
     ) {
         var list: [HarnessItem] = []
         if rawOptions.isEmpty {
@@ -108,12 +121,15 @@ public struct HarnessPickerState: Equatable, Sendable {
         }
         if list.isEmpty {
             let id = canonicalHarnessId(selected)
-            let fallbackId = id.isEmpty ? (canonicalHarnessId(registry.defaultHarness).isEmpty ? "claude" : canonicalHarnessId(registry.defaultHarness)) : id
-            list = [HarnessItem(
-                id: fallbackId, label: fallbackId, models: defaultHarnessModels, defaultModel: defaultHarnessModels.first ?? "",
-                effort: true, efforts: defaultHarnessEfforts, defaultEffort: "",
-                capabilities: HarnessCapabilities(effort: true)
-            )]
+            let registryDefault = canonicalHarnessId(registry.defaultHarness)
+            let fallbackId = id.isEmpty ? (registryDefault.isEmpty ? (registry.items.first?.id ?? "") : registryDefault) : id
+            if !fallbackId.isEmpty {
+                list = [HarnessItem(
+                    id: fallbackId, label: fallbackId, models: defaultHarnessModels, defaultModel: defaultHarnessModels.first ?? "",
+                    effort: true, efforts: defaultHarnessEfforts, defaultEffort: "",
+                    capabilities: HarnessCapabilities(effort: true)
+                )]
+            }
         }
         self.harnesses = list
         self.options = list.map { HarnessOption(id: $0.id, label: $0.label) }
@@ -131,7 +147,7 @@ public struct HarnessPickerState: Equatable, Sendable {
         self.model = ""
         self.effort = ""
         self.account = "auto"
-        normalize(seedModel: model, seedEffort: effort, seedAccount: account)
+        normalize(seedModel: model, seedEffort: effort, seedAccount: account, preserveExisting: preserveExisting)
     }
 
     public var item: HarnessItem? {
@@ -153,6 +169,8 @@ public struct HarnessPickerState: Equatable, Sendable {
 
     public var accountPath: String? { supportsAccount ? Api.harnessAccountsPath(selectedId) : nil }
 
+    public var usesSegmentedControl: Bool { harnesses.count <= 3 }
+
     public var selection: HarnessSelection {
         HarnessSelection(harness: selectedId, model: model, effort: effort, account: supportsAccount ? account : "")
     }
@@ -164,7 +182,7 @@ public struct HarnessPickerState: Equatable, Sendable {
         model = ""
         effort = ""
         account = "auto"
-        normalize(seedModel: "", seedEffort: "", seedAccount: "auto")
+        normalize(seedModel: "", seedEffort: "", seedAccount: "auto", preserveExisting: false)
     }
 
     public mutating func selectModel(_ next: String) {
@@ -199,16 +217,20 @@ public struct HarnessPickerState: Equatable, Sendable {
         return body
     }
 
-    private mutating func normalize(seedModel: String, seedEffort: String, seedAccount: String) {
+    private mutating func normalize(seedModel: String, seedEffort: String, seedAccount: String, preserveExisting: Bool) {
         let modelList = models
-        if modelList.contains(seedModel) {
+        if preserveExisting && !seedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            model = seedModel
+        } else if modelList.contains(seedModel) {
             model = seedModel
         } else {
             let defModel = item?.defaultModel ?? ""
             model = modelList.contains(defModel) ? defModel : (modelList.first ?? "")
         }
         let effortList = efforts
-        if effortList.contains(seedEffort) {
+        if preserveExisting {
+            effort = seedEffort
+        } else if effortList.contains(seedEffort) {
             effort = seedEffort
         } else {
             let defEffort = item?.defaultEffort ?? ""

@@ -250,6 +250,9 @@ final class Model {
     // Internal stream, cache & log state (non-UI, excluded from @Observable tracking).
     @ObservationIgnored private var device: String?
     @ObservationIgnored private var pendingPushToken: Data?
+    @ObservationIgnored private var pushTask: Task<Void, Never>?
+    @ObservationIgnored private var pushEpoch = 0
+    @ObservationIgnored private var pushPaused = false
     @ObservationIgnored private var pendingAnswers: [Answer] = []
     @ObservationIgnored private var away: Date? = .distantPast
     @ObservationIgnored private let http: URLSession = {
@@ -503,6 +506,7 @@ final class Model {
     private func finishOpenSession(token: String?, cookie: String?) {
         if self.token != token || self.cookie != cookie { ETagStore.shared.clear() }
         self.token = token; self.cookie = cookie; busy = false; phase = .open
+        pushPaused = false
         applyPendingDeepLink(); registerPush(); flushPendingPushToken(); sendPendingAnswers(); startStream()
     }
 
@@ -636,26 +640,42 @@ final class Model {
         clearSendGrace(); consecutiveBehindSyncs = 0; backgroundKeepAlive.stop(); stopBackgroundSync(); endLiveActivityBgTask()
         ETagStore.shared.clear()
         harnessAccountCache = [:]
+        pushPaused = true; pushEpoch += 1
         if clearLiveActivity { liveActivity.endImmediately() }
         stopStream()
         if isAuthenticated {
             let old = api
-            Task {
-                _ = try? await old.post(PushNote.registrationPath, PushNote.clearRegistration())
-                _ = try? await old.post("api/auth/logout")
-            }
+            Task { _ = try? await old.post("api/auth/logout") }
         }
         token = nil; cookie = nil; online = false; awaySince = nil; phase = .locked
+    }
+
+    /// Explicit logout from Settings: clear the APNs record before dropping credentials.
+    func logout() {
+        guard !busy else { return }
+        busy = true
+        pushPaused = true; pushEpoch += 1
+        let pendingPush = pushTask
+        let oldApi = isAuthenticated ? api : nil
+        Task {
+            await pendingPush?.value
+            if let oldApi { _ = try? await oldApi.post(PushNote.registrationPath, PushNote.clearRegistration()) }
+            busy = false
+            lock()
+        }
     }
 
     func unpair() {
         guard !busy else { return }
         stopStream()
+        pushPaused = true; pushEpoch += 1
+        let pendingPush = pushTask
         let curDev = device, existingApi = isAuthenticated ? api : nil
         busy = true
         Task {
+            UIApplication.shared.unregisterForRemoteNotifications()
+            await pendingPush?.value
             if let curDev, let existingApi {
-                UIApplication.shared.unregisterForRemoteNotifications()
                 _ = try? await existingApi.post(PushNote.registrationPath, PushNote.clearRegistration())
                 _ = try? await existingApi.post("api/devices/\(Api.escape(curDev))/revoke")
             }
@@ -668,6 +688,7 @@ final class Model {
         clearSendGrace(); consecutiveBehindSyncs = 0; backgroundKeepAlive.stop(); stopBackgroundSync()
         endLiveActivityBgTask(); liveActivity.endImmediately()
         UIApplication.shared.unregisterForRemoteNotifications()
+        pushPaused = true; pushEpoch += 1; pushTask = nil
         pendingPushToken = nil; harnessAccountCache = [:]
         pendingDeepLink = nil; PhoneKey.delete()
         remember(server: server, device: nil, name: name, faceID: faceID)
@@ -1917,22 +1938,29 @@ final class Model {
     func pushToken(_ deviceToken: Data) { pendingPushToken = deviceToken; flushPendingPushToken() }
 
     private func flushPendingPushToken() {
-        guard phase == .open, token != nil, let deviceToken = pendingPushToken else { return }
+        guard !pushPaused, phase == .open, token != nil, let deviceToken = pendingPushToken else { return }
         #if DEBUG
         let sandbox = true
         #else
         let sandbox = false
         #endif
         let body = PushNote.registration(deviceToken: deviceToken, sandbox: sandbox), currentApi = api
-        Task { [weak self] in
-            if let res = try? await currentApi.post(PushNote.registrationPath, body) { self?.pushSending = res["sending"] as? Bool }
+        let epoch = pushEpoch, previous = pushTask
+        pushTask = Task { [weak self] in
+            await previous?.value
+            guard let self, self.pushEpoch == epoch, !self.pushPaused, self.phase == .open, self.token != nil else { return }
+            if let res = try? await currentApi.post(PushNote.registrationPath, body) { self.pushSending = res["sending"] as? Bool }
         }
     }
 
     func act(on note: PushNote, action: String, text: String?) {
         switch action {
-        case "allow", "deny":
-            if let post = note.decision(action == "allow") { answer(Answer(post: post, failed: "Couldn't send your answer. Answer the card in the chat.")) }
+        case "allow":
+            if let post = note.decision(true) { answer(Answer(post: post, failed: "Couldn't send your answer. Answer the card in the chat.")) }
+        case "always", "approval_always":
+            if let post = note.decision(true, always: true) { answer(Answer(post: post, failed: "Couldn't send your answer. Answer the card in the chat.")) }
+        case "deny":
+            if let post = note.decision(false) { answer(Answer(post: post, failed: "Couldn't send your answer. Answer the card in the chat.")) }
         case "reply":
             let said = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !said.isEmpty { answer(Answer(post: note.replyRequest(text: said), failed: "Couldn't send your reply.")) }

@@ -833,8 +833,6 @@ private struct ThreadDetailsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedModel: String
-    @State private var selectedEffort: String
-    @State private var selectedAccount = "auto"
     @State private var selectedHarness: String
     @State private var promoteHarness: String
     @State private var promoteModel: String
@@ -851,12 +849,11 @@ private struct ThreadDetailsSheet: View {
         self.thread = thread; self.model = model
         let raw = canonicalHarnessId(thread.harness)
         let fallback = model.harnesses.threadHarness.isEmpty ? model.harnesses.defaultHarness : model.harnesses.threadHarness
-        let harness = raw.isEmpty ? (fallback.isEmpty ? (model.harness.isEmpty ? "claude" : model.harness) : fallback) : raw
+        let harness = raw.isEmpty ? (fallback.isEmpty ? canonicalHarnessId(model.harness) : fallback) : raw
         _selectedHarness = State(initialValue: harness)
         _promoteHarness = State(initialValue: harness)
         _selectedModel = State(initialValue: thread.model)
         _promoteModel = State(initialValue: thread.model)
-        _selectedEffort = State(initialValue: "")
         _promoteEffort = State(initialValue: "high")
         _shikiName = State(initialValue: thread.name)
         _shikiCwd = State(initialValue: model.lastThreadCwd.isEmpty ? "~" : model.lastThreadCwd)
@@ -891,12 +888,12 @@ private struct ThreadDetailsSheet: View {
 
         if thread.shikigami.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Model & effort").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
+                Text("Model").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
                 HarnessPickerView(
                     model: model, harness: $selectedHarness, modelId: $selectedModel,
-                    effort: $selectedEffort, account: $selectedAccount,
-                    options: [HarnessOption(id: selectedHarness, label: model.harnesses.label(for: selectedHarness))],
-                    allowHarnessChange: false
+                    effort: .constant(""), account: .constant("auto"),
+                    options: selectedHarness.isEmpty ? [] : [HarnessOption(id: selectedHarness, label: model.harnesses.label(for: selectedHarness))],
+                    cascade: [.models], preserveExisting: true, allowHarnessChange: false
                 ) { change in
                     guard change == .model, !selectedModel.isEmpty else { return }
                     Task { error = await model.threadTune(id: thread.id, model: selectedModel) }
@@ -931,7 +928,7 @@ private struct ThreadDetailsSheet: View {
             Text("Harness").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
             HarnessPickerView(
                 model: model, harness: $promoteHarness, modelId: $promoteModel,
-                effort: $promoteEffort, account: $promoteAccount
+                effort: $promoteEffort, account: $promoteAccount, cascade: .all
             )
             TextField("What it should do", text: $shikiTask, axis: .vertical).lineLimit(3...6)
                 .padding(12).background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12))
