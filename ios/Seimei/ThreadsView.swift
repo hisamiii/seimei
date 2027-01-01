@@ -833,25 +833,33 @@ private struct ThreadDetailsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedModel: String
+    @State private var selectedEffort: String
+    @State private var selectedAccount = "auto"
+    @State private var selectedHarness: String
+    @State private var promoteHarness: String
+    @State private var promoteModel: String
+    @State private var promoteEffort: String
+    @State private var promoteAccount = "auto"
     @State private var showPromote = false
     @State private var shikiName: String
     @State private var shikiCwd: String
-    @State private var shikiEffort: String
     @State private var shikiTask = ""
     @State private var busy = false
     @State private var error: String?
 
-    private var availableModels: [String] { model.modelsFor(harness: thread.harness, model: thread.model, thread: true) }
-    private var availableEfforts: [String] { model.effortsFor(harness: thread.harness, model: thread.model, thread: true) }
-
     init(thread: ThreadInfo, model: Model) {
         self.thread = thread; self.model = model
-        let models = model.modelsFor(harness: thread.harness, model: thread.model, thread: true)
-        let efforts = model.effortsFor(harness: thread.harness, model: thread.model, thread: true)
-        _selectedModel = State(initialValue: thread.model.isEmpty ? (models.first ?? "") : thread.model)
+        let raw = canonicalHarnessId(thread.harness)
+        let fallback = model.harnesses.threadHarness.isEmpty ? model.harnesses.defaultHarness : model.harnesses.threadHarness
+        let harness = raw.isEmpty ? (fallback.isEmpty ? (model.harness.isEmpty ? "claude" : model.harness) : fallback) : raw
+        _selectedHarness = State(initialValue: harness)
+        _promoteHarness = State(initialValue: harness)
+        _selectedModel = State(initialValue: thread.model)
+        _promoteModel = State(initialValue: thread.model)
+        _selectedEffort = State(initialValue: "")
+        _promoteEffort = State(initialValue: "high")
         _shikiName = State(initialValue: thread.name)
         _shikiCwd = State(initialValue: model.lastThreadCwd.isEmpty ? "~" : model.lastThreadCwd)
-        _shikiEffort = State(initialValue: efforts.contains("high") ? "high" : (efforts.first ?? ""))
     }
 
     var body: some View {
@@ -874,7 +882,7 @@ private struct ThreadDetailsSheet: View {
     private var detailsBody: some View {
         Text("Project").font(.caption).foregroundStyle(t.text3)
         VStack(spacing: 8) {
-            if !thread.harness.isEmpty { DetailFactRow(label: "Harness", value: thread.harness) }
+            if !thread.harness.isEmpty { DetailFactRow(label: "Harness", value: model.harnesses.label(for: thread.harness)) }
             DetailFactRow(label: "Model", value: thread.model.isEmpty ? "default" : thread.model)
             if let pct = thread.contextPercent { DetailFactRow(label: "Context", value: "\(pct)% used") }
             if thread.created > 0 { DetailFactRow(label: "Started", value: whenText(thread.created)) }
@@ -882,13 +890,16 @@ private struct ThreadDetailsSheet: View {
         .padding(14).background(t.containerHigh, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
         if thread.shikigami.isEmpty {
-            if !availableModels.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Change model").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
-                    OptionPillGrid(options: availableModels.map { ($0, $0) }, selected: selectedModel, maxCols: 2) { m in
-                        selectedModel = m
-                        Task { error = await model.threadTune(id: thread.id, model: m) }
-                    }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Model & effort").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
+                HarnessPickerView(
+                    model: model, harness: $selectedHarness, modelId: $selectedModel,
+                    effort: $selectedEffort, account: $selectedAccount,
+                    options: [HarnessOption(id: selectedHarness, label: model.harnesses.label(for: selectedHarness))],
+                    allowHarnessChange: false
+                ) { change in
+                    guard change == .model, !selectedModel.isEmpty else { return }
+                    Task { error = await model.threadTune(id: thread.id, model: selectedModel) }
                 }
             }
             Button { withAnimation(Motion.snappy) { showPromote = true } } label: {
@@ -917,9 +928,11 @@ private struct ThreadDetailsSheet: View {
             TextField("Name", text: $shikiName).padding(12).background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12))
             TextField("Folder", text: $shikiCwd).font(.system(size: 14, design: .monospaced))
                 .padding(12).background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12))
-            if !availableEfforts.isEmpty {
-                OptionPillGrid(options: availableEfforts.map { ($0, $0) }, selected: shikiEffort, maxCols: 3, height: 36) { shikiEffort = $0 }
-            }
+            Text("Harness").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
+            HarnessPickerView(
+                model: model, harness: $promoteHarness, modelId: $promoteModel,
+                effort: $promoteEffort, account: $promoteAccount
+            )
             TextField("What it should do", text: $shikiTask, axis: .vertical).lineLimit(3...6)
                 .padding(12).background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12))
             if let error { Text(error).font(.caption).foregroundStyle(t.error) }
@@ -932,7 +945,14 @@ private struct ThreadDetailsSheet: View {
                 Button {
                     busy = true
                     Task {
-                        error = await model.threadShikigami(id: thread.id, name: shikiName, cwd: shikiCwd, model: selectedModel, effort: shikiEffort, task: shikiTask)
+                        let picker = HarnessPickerState(
+                            registry: model.harnesses, selected: promoteHarness,
+                            model: promoteModel, effort: promoteEffort, account: promoteAccount
+                        )
+                        error = await model.threadShikigami(
+                            id: thread.id, name: shikiName, cwd: shikiCwd, picker: picker, task: shikiTask,
+                            project: thread.name
+                        )
                         busy = false
                         if error == nil { dismiss() }
                     }

@@ -259,6 +259,7 @@ final class Model {
     }()
     @ObservationIgnored private let imageCache = NSCache<NSString, UIImage>()
     @ObservationIgnored private let thumbCache = NSCache<NSString, UIImage>()
+    @ObservationIgnored private var harnessAccountCache: [String: [HarnessAccount]] = [:]
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private var networkAvailable = true
     @ObservationIgnored private var networkInterfaceMask: UInt8 = 0
@@ -519,7 +520,9 @@ final class Model {
         }
     }
 
-    func changeServer() { error = nil; pairServer = nil; ETagStore.shared.clear() }
+    func changeServer() {
+        error = nil; pairServer = nil; ETagStore.shared.clear(); harnessAccountCache = [:]
+    }
 
     func pair(server typed: String, code: String, name: String, faceID: Bool) {
         guard !busy, let origin = normalizeOrigin(typed) else { return }
@@ -632,9 +635,16 @@ final class Model {
     func lock(clearLiveActivity: Bool = true) {
         clearSendGrace(); consecutiveBehindSyncs = 0; backgroundKeepAlive.stop(); stopBackgroundSync(); endLiveActivityBgTask()
         ETagStore.shared.clear()
+        harnessAccountCache = [:]
         if clearLiveActivity { liveActivity.endImmediately() }
         stopStream()
-        if isAuthenticated { let old = api; Task { _ = try? await old.post("api/auth/logout") } }
+        if isAuthenticated {
+            let old = api
+            Task {
+                _ = try? await old.post(PushNote.registrationPath, PushNote.clearRegistration())
+                _ = try? await old.post("api/auth/logout")
+            }
+        }
         token = nil; cookie = nil; online = false; awaySince = nil; phase = .locked
     }
 
@@ -644,7 +654,11 @@ final class Model {
         let curDev = device, existingApi = isAuthenticated ? api : nil
         busy = true
         Task {
-            if let curDev, let existingApi { _ = try? await existingApi.post("api/devices/\(Api.escape(curDev))/revoke") }
+            if let curDev, let existingApi {
+                UIApplication.shared.unregisterForRemoteNotifications()
+                _ = try? await existingApi.post(PushNote.registrationPath, PushNote.clearRegistration())
+                _ = try? await existingApi.post("api/devices/\(Api.escape(curDev))/revoke")
+            }
             busy = false; forget(why: nil)
         }
     }
@@ -653,6 +667,8 @@ final class Model {
         ETagStore.shared.clear()
         clearSendGrace(); consecutiveBehindSyncs = 0; backgroundKeepAlive.stop(); stopBackgroundSync()
         endLiveActivityBgTask(); liveActivity.endImmediately()
+        UIApplication.shared.unregisterForRemoteNotifications()
+        pendingPushToken = nil; harnessAccountCache = [:]
         pendingDeepLink = nil; PhoneKey.delete()
         remember(server: server, device: nil, name: name, faceID: faceID)
         pairServer = nil; token = nil; cookie = nil; pendingAnswers = []; pendingMessages = []
@@ -1192,13 +1208,33 @@ final class Model {
         if let mode, !mode.isEmpty { body["mode"] = mode }
         if let quiet { body["quiet"] = quiet }
         guard !body.isEmpty else { return nil }
-        return await postError("api/workers/\(Api.escape(id))/tune", body, fallback: "Couldn't update settings.") { [weak self] res in
+        return await postError(WorkerActions.tunePath(id), body, fallback: "Couldn't update settings.") { [weak self] res in
             guard let self, let updated = WorkerInfo(json: res) else { return }
             self.upsertWorker(updated)
             if var list = self.allWorkers, let idx = list.firstIndex(where: { $0.id == updated.id }) {
                 list[idx] = updated.preservingContext(from: list[idx]); self.allWorkers = list
             }
         }
+    }
+
+    func workerRetry(id: String) {
+        postAction(WorkerActions.retryPath(id), WorkerActions.retryBody(), failMessage: "Couldn't retry") { [weak self] _ in
+            self?.showToast("Retrying\u{2026}")
+        }
+    }
+
+    func workerPeekOutput(id: String) async -> String {
+        guard let r = try? await api.get("api/workers/\(Api.escape(id))") else { return "" }
+        return AgentPeek.latestOutput(from: (r["events"] as? [[String: Any]]) ?? [])
+    }
+
+    func harnessAccounts(for harness: String) async -> [HarnessAccount] {
+        let clean = canonicalHarnessId(harness)
+        guard !clean.isEmpty else { return [] }
+        if let hit = harnessAccountCache[clean] { return hit }
+        guard let list = try? await api.harnessAccounts(id: clean) else { return [] }
+        harnessAccountCache[clean] = list
+        return list
     }
 
     func setWorkerArchived(id: String, archived: Bool) {
@@ -1268,12 +1304,17 @@ final class Model {
         }
     }
 
-    func threadShikigami(id: String, name: String, cwd: String, model: String, effort: String, task: String) async -> String? {
-        var body: [String: Any] = ["name": name, "cwd": cwd, "model": model, "task": task]
-        if !effort.isEmpty { body["effort"] = effort }
+    func threadShikigami(
+        id: String, name: String, cwd: String, picker: HarnessPickerState, task: String,
+        parentId: String = "", project: String = "", role: String = ""
+    ) async -> String? {
+        let body = picker.spawnBody(
+            name: name, cwd: cwd, task: task,
+            parentId: parentId, threadId: id, project: project, role: role
+        )
         return await postError("api/threads/\(Api.escape(id))/shikigami", body, fallback: "Couldn't make this an agent.") { [weak self] _ in
             await self?.refreshDetail(reset: false)
-            self?.showToast("Summoned \(name)")
+            self?.showToast("Summoned \(name.isEmpty ? "agent" : name)")
         }
     }
 
@@ -1647,7 +1688,7 @@ final class Model {
     func sendTestPush() {
         pushTestStatus = "Sending\u{2026}"
         Task {
-            pushTestStatus = await postError("api/devices/push/test", [:], fallback: "Couldn't send test notification") ?? "Sent"
+            pushTestStatus = await postError(PushNote.testPath, [:], fallback: "Couldn't send test notification") ?? "Sent"
         }
     }
 
@@ -1884,7 +1925,7 @@ final class Model {
         #endif
         let body = PushNote.registration(deviceToken: deviceToken, sandbox: sandbox), currentApi = api
         Task { [weak self] in
-            if let res = try? await currentApi.post("api/devices/push", body) { self?.pushSending = res["sending"] as? Bool }
+            if let res = try? await currentApi.post(PushNote.registrationPath, body) { self?.pushSending = res["sending"] as? Bool }
         }
     }
 

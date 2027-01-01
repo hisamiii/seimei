@@ -738,6 +738,9 @@ struct UsageView: View {
     @State private var showAllSessions = false
     @State private var expandedPeriod: String?
     @State private var expandedCauses = false
+    @State private var pickModel = ""
+    @State private var pickEffort = ""
+    @State private var pickAccount = "auto"
 
     private var usageSnap: UsageSnapshot { model.usageSnapshot }
     private var todaySnap: UsageTodaySnapshot { model.usageTodaySnapshot }
@@ -745,27 +748,44 @@ struct UsageView: View {
 
     private var harnesses: [(key: String, title: String)] {
         var seen = Set<String>(), out: [(String, String)] = []
-        for k in usageSnap.orderedKeys where seen.insert(k).inserted { out.append((k, usageSnap.byHarness[k]?.title ?? k)) }
-        for k in todaySnap.byHarness.keys.sorted() where seen.insert(k).inserted { out.append((k, todaySnap.byHarness[k]?.title ?? k)) }
-        for k in costSnap.byHarness.keys.sorted() where seen.insert(k).inserted { out.append((k, costSnap.byHarness[k]?.title ?? k)) }
-        if out.isEmpty, let fb = costSnap.fallback, fb.all.messages > 0 { out.append((fb.key, fb.title)) }
+        func add(_ raw: String, _ title: String) {
+            let clean = canonicalHarnessId(raw)
+            guard !clean.isEmpty, seen.insert(clean).inserted else { return }
+            let label = canonicalHarnessId(title)
+            out.append((clean, label.isEmpty ? clean : label))
+        }
+        for k in usageSnap.orderedKeys { add(k, usageSnap.byHarness[k]?.title ?? k) }
+        for k in todaySnap.byHarness.keys.sorted() { add(k, todaySnap.byHarness[k]?.title ?? k) }
+        for k in costSnap.byHarness.keys.sorted() { add(k, costSnap.byHarness[k]?.title ?? k) }
+        if out.isEmpty, let fb = costSnap.fallback, fb.all.messages > 0 { add(fb.key, fb.title) }
         return out
     }
 
     private var activeHarness: String {
-        if !pickedHarness.isEmpty && harnesses.contains(where: { $0.key == pickedHarness }) { return pickedHarness }
-        if !usageSnap.harness.isEmpty && harnesses.contains(where: { $0.key == usageSnap.harness }) { return usageSnap.harness }
+        let picked = canonicalHarnessId(pickedHarness)
+        if !picked.isEmpty && harnesses.contains(where: { $0.key == picked }) { return picked }
+        let snap = canonicalHarnessId(usageSnap.harness)
+        if !snap.isEmpty && harnesses.contains(where: { $0.key == snap }) { return snap }
         return harnesses.first?.key ?? ""
     }
 
-    private var hUsage: UsageHarnessSnapshot? { usageSnap.byHarness[activeHarness] }
-    private var hToday: UsageTodayHarness? { todaySnap.byHarness[activeHarness] }
-    private var hCost: CostHarnessSnapshot? { costSnap.byHarness[activeHarness] ?? costSnap.fallback.flatMap { $0.key == activeHarness ? $0 : nil } }
+    private func byHarness<T>(_ map: [String: T], _ active: String) -> T? {
+        map[active] ?? map["acp:\(active)"] ?? map.first { canonicalHarnessId($0.key) == active }?.value
+    }
+
+    private var hUsage: UsageHarnessSnapshot? { byHarness(usageSnap.byHarness, activeHarness) }
+    private var hToday: UsageTodayHarness? { byHarness(todaySnap.byHarness, activeHarness) }
+    private var hCost: CostHarnessSnapshot? {
+        byHarness(costSnap.byHarness, activeHarness)
+            ?? costSnap.fallback.flatMap { canonicalHarnessId($0.key) == activeHarness ? $0 : nil }
+    }
     private var weekLabel: String { hToday?.weekLabel ?? hCost?.weekLabel ?? hUsage?.weekLabel ?? "7 days" }
 
     private var sessionRows: [UsageSessionRow] {
         if let ht = hToday { return sessionScope == "week" ? ht.week : ht.day }
-        return sessionScope == "day" ? todaySnap.fallbackSessions.filter { activeHarness.isEmpty || $0.harness.isEmpty || $0.harness == activeHarness } : []
+        return sessionScope == "day" ? todaySnap.fallbackSessions.filter {
+            activeHarness.isEmpty || $0.harness.isEmpty || canonicalHarnessId($0.harness) == activeHarness
+        } : []
     }
 
     private var activeCache: CachePeriod? {
@@ -779,10 +799,21 @@ struct UsageView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if harnesses.count > 1 {
-                    SegmentedSwitch(options: harnesses.map { ($0.key, $0.title) }, selection: Binding(
-                        get: { activeHarness },
-                        set: { pickedHarness = $0; expandedPoolId = nil; expandedSessionId = nil; showAllSessions = false; expandedPeriod = nil; expandedCauses = false }
-                    ))
+                    HarnessPickerView(
+                        model: model,
+                        harness: Binding(
+                            get: { activeHarness },
+                            set: { next in
+                                let clean = canonicalHarnessId(next)
+                                guard clean != activeHarness else { return }
+                                pickedHarness = clean
+                                expandedPoolId = nil; expandedSessionId = nil; showAllSessions = false
+                                expandedPeriod = nil; expandedCauses = false
+                            }
+                        ),
+                        modelId: $pickModel, effort: $pickEffort, account: $pickAccount,
+                        options: harnesses.map { HarnessOption(id: $0.key, label: $0.title) }
+                    )
                 }
                 if hUsage == nil && sessionRows.isEmpty && hCost == nil {
                     Text("No usage data yet").font(.system(size: 14)).foregroundStyle(t.text3).frame(maxWidth: .infinity).padding(.top, 64)
@@ -1299,7 +1330,7 @@ private struct AboutSheet: View {
                 VStack(spacing: 8) {
                     DetailFactRow(label: "Server", value: Server.shown(model.server))
                     if !model.name.isEmpty { DetailFactRow(label: "Device", value: model.name) }
-                    if !model.harness.isEmpty { DetailFactRow(label: "Harness", value: model.harness) }
+                    if !model.harness.isEmpty { DetailFactRow(label: "Harness", value: model.harnesses.label(for: model.harness)) }
                 }.padding(14).background(t.containerHigh, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 Spacer()
                 Button { confirmUnpair = true } label: {

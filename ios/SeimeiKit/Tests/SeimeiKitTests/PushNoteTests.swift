@@ -114,6 +114,12 @@ final class PushNoteTests: XCTestCase {
         let body = PushNote.registration(deviceToken: Data([0x00, 0x0f, 0xab, 0xff]), sandbox: true)
         XCTAssertEqual(body["apns"] as? String, "000fabff")
         XCTAssertEqual(body["sandbox"] as? Bool, true)
+        XCTAssertEqual(Set(body.keys), ["apns", "sandbox"])
         XCTAssertEqual(PushNote.registration(deviceToken: Data([0x10]), sandbox: false)["sandbox"] as? Bool, false)
+        XCTAssertEqual(PushNote.registrationPath, "api/devices/push")
+        XCTAssertEqual(PushNote.testPath, "api/devices/push/test")
+        let clear = PushNote.clearRegistration()
+        XCTAssertEqual(Set(clear.keys), ["clear"])
+        XCTAssertEqual(clear["clear"] as? Bool, true)
     }
 }

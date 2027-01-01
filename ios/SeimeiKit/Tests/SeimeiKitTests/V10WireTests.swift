@@ -250,6 +250,47 @@ final class V10WireTests: XCTestCase {
         XCTAssertEqual(listFromWorkspaces.map(\.id), ["p3"])
     }
 
+    func testWorkerRowParsesHierarchyAndViewFields() throws {
+        let w = try XCTUnwrap(WorkerInfo(json: [
+            "id": "w1", "name": "lead", "state": "asking", "card": "Approve deploy",
+            "summary": "Waiting on the server", "question": "Deploy now?", "doing": ["text": "Running a command"],
+            "cwd": "/tmp/project", "quiet": true, "role": "lead", "parent_id": "w0",
+            "thread_id": "th1", "project": "Project One", "workspace_id": "ws1",
+            "workspace_name": "Project One Workspace", "cohort": "cohort-1", "harness": "acp:codex",
+        ]))
+        XCTAssertEqual(w.card, "Approve deploy")
+        XCTAssertEqual(w.role, "lead")
+        XCTAssertEqual(w.parentId, "w0")
+        XCTAssertEqual(w.threadId, "th1")
+        XCTAssertEqual(w.cohort, "cohort-1")
+        XCTAssertEqual(w.harness, "codex")
+        XCTAssertEqual(w.project, "Project One")
+        XCTAssertEqual(w.workspaceName, "Project One Workspace")
+        XCTAssertEqual(w.quiet, true)
+        let row = AgentSummary(worker: w)
+        XCTAssertEqual(row.uiState, "ask")
+        XCTAssertEqual(row.role, "lead")
+        XCTAssertEqual(row.parentId, "w0")
+        XCTAssertEqual(row.threadId, "th1")
+        XCTAssertEqual(row.cohort, "cohort-1")
+    }
+
+    func testHarnessAccountsEndpointCanonicalizesAndParses() async throws {
+        let session = WireStub.session { req, _ in
+            if req.url?.path == "/api/harnesses/agy/accounts" {
+                return self.reply(200, #"{"accounts":[{"id":"work","label":"Work"},{"id":"personal","label":""}]}"#)
+            }
+            return nil
+        }
+        let api = Api(server: server, token: "t0k", session: session, etags: ETagStore())
+        let accounts = try await api.harnessAccounts(id: "acp:agy")
+        XCTAssertEqual(accounts.map(\.id), ["work", "personal"])
+        XCTAssertEqual(accounts.map(\.label), ["Work", "personal"])
+        XCTAssertEqual(WireStub.sent.first?.request.url?.path, "/api/harnesses/agy/accounts")
+        XCTAssertEqual(Api.harnessAccountsPath("acp:agy"), "api/harnesses/agy/accounts")
+        XCTAssertEqual(HarnessAccount.list(from: ["accounts": [["id": " ", "label": "x"], ["id": "a"]]]).map(\.id), ["a"])
+    }
+
     func testConditionalGetWeakETagReturns304CachedJSONAndBytes() async throws {
         let store = ETagStore()
         let session = WireStub.session { req, _ in

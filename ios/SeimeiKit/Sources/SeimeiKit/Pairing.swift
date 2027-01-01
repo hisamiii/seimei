@@ -133,7 +133,7 @@ public struct HarnessRegistry: Equatable, Sendable {
             steer: (cap["steer"] as? Bool) ?? (obj["steer"] as? Bool) ?? true,
             compact: (cap["compact"] as? Bool) ?? (obj["compact"] as? Bool) ?? false,
             usage: (cap["usage"] as? Bool) ?? (obj["usage"] as? Bool) ?? true,
-            account: (cap["account"] as? Bool) ?? (obj["account"] as? Bool) ?? false,
+            account: (cap["account"] as? Bool) ?? (cap["accounts"] as? Bool) ?? (obj["account"] as? Bool) ?? false,
             resume: (cap["resume"] as? Bool) ?? (obj["resume"] as? Bool) ?? true
         )
         return HarnessItem(
@@ -186,6 +186,11 @@ public struct HarnessRegistry: Equatable, Sendable {
         if id == "builtin", let hit = map[defaultHarness] ?? items.first { return hit }
         if id == "default", let hit = map[defaultHarness] ?? items.first { return hit }
         return nil
+    }
+
+    /// Looks up one harness by canonical id (or the legacy default aliases).
+    public func item(for raw: String) -> HarnessItem? {
+        lookup(raw)
     }
 
     private func entry(harness: String, model: String, fallback: String) -> HarnessItem? {

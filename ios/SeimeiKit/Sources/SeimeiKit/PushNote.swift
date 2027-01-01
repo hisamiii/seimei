@@ -53,6 +53,9 @@ public struct PushNote: Sendable {
     }
 
     /// The body that registers an APNs device token; sandbox for a development build.
+    public static let registrationPath = "api/devices/push"
+    public static let testPath = "api/devices/push/test"
+
     public static func registration(deviceToken: Data, sandbox: Bool) -> [String: Any] {
         var hex = ""
         for byte in deviceToken {
@@ -60,5 +63,10 @@ public struct PushNote: Sendable {
             hex += digits.count == 1 ? "0" + digits : digits
         }
         return ["apns": hex, "sandbox": sandbox]
+    }
+
+    /// Clears the server's push record on logout or unregister.
+    public static func clearRegistration() -> [String: Any] {
+        ["clear": true]
     }
 }

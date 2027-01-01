@@ -311,7 +311,7 @@ func computeContextPercent(context: Int?, contextCap: String, tokens: Int64) -> 
 /// Summary of a shikigami worker from `api/workers` or SSE `workers`.
 public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable, Decodable {
     public let id, name, state, model, effort, mode, harness, cwd, project, task, summary, question, doing, contextCap: String
-    public let workspaceId, workspaceName: String
+    public let workspaceId, workspaceName, card, role, parentId, threadId, cohort, blockedReason: String
     public let created, updated: Double
     public let tokens: Int64
     public var context: Int?
@@ -336,6 +336,8 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable, Decodable
         else if let nowC = try? c.nestedContainer(keyedBy: AnyKey.self, forKey: AnyKey("now")) { task = nowC.str("title") }
         else { task = "" }
         summary = c.str("summary"); question = c.str("question"); doing = c.doing()
+        card = c.str("card"); role = c.str("role"); parentId = c.str("parent_id")
+        threadId = c.str("thread_id"); cohort = c.str("cohort"); blockedReason = c.str("blocked_reason")
         created = c.dbl("created"); updated = c.dbl("updated"); tokens = c.i64("tokens")
         contextCap = c.str("context_cap"); context = c.ctxPct()
         quiet = c.flag("quiet"); archived = c.flag("archived")
