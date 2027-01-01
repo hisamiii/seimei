@@ -12,13 +12,13 @@ The pass removes the double header and duplicate navigation on every client. It 
 - **Drawer sections:** Projects and Agents use Title Small section headers with a count action that opens the full page. Flat rail items follow with active pills, icons, badges, and times. The cramped indented child rows are gone.
 - **M3E segmented lists:** Lists on Projects, Agents, Tasks, Watches, Search, Settings, and sheets use individual `surface-container` cards. Each card has 2px gaps, 16px outer corners, and 4px inner corners. Hover morphs corners to 12px, while press or selection morphs them to 16px. No hairlines or 1px borders remain inside segmented lists.
 - **Collapsible projects:** Projects groups such as Active, Idle, and Archived have Title Small headers, trailing chevrons, persisted collapsed state, and smooth height and opacity toggles. Archived rows load on first expand.
-- **Compact filters:** Tasks uses a 40dp `Now | All | Watches` group on web and Android. Search uses a 40dp `Messages | Files` group. The QA fixture uses `thermal-plot.png` and `apu-repaste.jpg`.
+- **Compact filters:** Tasks uses a 40dp `Now | All | Watches` group on web and Android. Search uses a 40dp `Messages | Files` group. The QA fixture uses `thermal-plot.png` and `apu-repaste.jpg`. Empty Tasks All shows `No tasks on the board yet.` on both clients, distinct from the Now empty subtitle.
 - **Image route:** Stored images accept safe lowercase hex or plain names with image extensions. `thermal-plot.png` and `apu-repaste.jpg` return HTTP 200 and render loaded thumbnails in Search Files.
-- **Activity runs and ask cards:** Web Chat collapses contiguous tool, thought, worker, and hop events into one compact pill with plain commas. Pending ask cards show one Answer action with no stray settle checkmark. Ask and approval cards use tonal surfaces with no outline rings. Ask-on-the-side folds are compact pills, and the scroll-to-bottom chevron sits above the composer without covering cards.
+- **Activity runs and ask cards:** Web Chat collapses contiguous tool, thought, worker, and hop events into one compact pill with plain commas. Pending ask cards show one Answer action with no stray settle checkmark. Ask and approval cards use tonal surfaces with no outline rings. Ask-on-the-side folds are compact pills, and the scroll-to-bottom chevron sits above the composer without covering cards. Connected action pairs in card feet and sheet footers use a 2px gap with 16px outer and 4px inner corners, matching Android `PressButtonGroup`. The stat trio keeps an 8px gap because its cards are independent readouts, not a connected action group.
 - **Worker wording:** Android and Wear keep the shared compact reducer. It reports agents as finished, failed, or started instead of generic updates.
 - **Agent and project sheets:** Web sheets use a hero header, real metric trio only when data exists, rendered task title and prompt, and controls. One primary action joins sticky worker actions. Desktop sheets center in the content pane right of the rail. The config subtitle masks temporary paths to `~/.config/seimei/config.toml`, and `Add passkey` has a trailing chevron. Android and Wear share sheet list primitives and 16dp/4dp/2dp segment shapes.
 - **Markdown and copy:** Inline Markdown renders in bubbles, task titles, agent lines, approval details, search snippets, and task cards. Banned wording patterns and temporary path leaks are removed.
-- **Bounded motion:** Web loaders run one finite cycle of about 2.4s. Working tiles are static, task bars are determinate, and stop pulse is finite. Android loaders settle instead of freezing mid-morph, empty task bars show no fake progress, and deny and allow pairs use a 2dp gap.
+- **Bounded motion:** Web loaders run one finite cycle of about 2.4s. Working tiles are static, task bars are determinate, and stop pulse is finite. Android loaders settle instead of freezing mid-morph, empty task bars show no fake progress, and deny and allow pairs use a 2dp gap. Dictation waiting dots are static instead of an infinite pulse.
 - **Sheet accessibility:** Web dialogs expose `aria-labelledby` or a label, keep the focus trap, and restore focus after close.
 
 ## Verification
@@ -43,7 +43,9 @@ Screenshots live in the session scratch directory `m3e-v1-ux-spec-shots/` with 1
 
 The resolved `compose-bom:2026.09.00` material3 artifact is 1.4.0. It provides `SegmentedButton` and expressive token classes, but lacks `SegmentedListItem`, `ButtonGroup`, `SplitButtonLayout`, and `HorizontalFloatingToolbar`.
 
-`MaterialExpressiveTheme` and `MotionScheme.expressive()` are not public stable Kotlin APIs in this artifact. Android uses `MaterialTheme` with expressive springs in `ExpressiveMotion` plus shared `segment()` and `grouped()` primitives for 16dp outer, 4dp inner, and 2dp gaps. Wear material3 1.7.1 already uses `MotionScheme.expressive()` and pure black backgrounds.
+Android app `SeimeiTheme` now calls `MaterialExpressiveTheme` directly for app theming. Kotlin metadata marks the declaration in 1.4.0 internal, so `AppUi.kt` uses an `INVISIBLE_REFERENCE` and `INVISIBLE_MEMBER` suppress at that call.
+
+`MotionScheme.expressive()` is name-mangled and internal in 1.4.0, so `ExpressiveMotion` keeps the matching spring specs. Shared `segment()` and `grouped()` primitives keep 16dp outer, 4dp inner, and 2dp gaps. Wear material3 1.7.1 already uses `MotionScheme.expressive()` and pure black backgrounds.
 
 ## Not exercised
 

@@ -110,7 +110,8 @@ function renderTasks() {
     return setKids(tasksEl, ...parts);
   }
   if (!tasks.length && !S.tasksArchived) {
-    parts.push(emptyCard(ICON.tasks, 'No tasks', 'Tasks agents need from you appear here.'));
+    parts.push(emptyCard(ICON.tasks, 'No tasks',
+      T.view === 'all' ? 'No tasks on the board yet.' : 'Tasks agents need from you appear here.'));
     return setKids(tasksEl, ...parts);
   }
   if (T.view === 'now') {

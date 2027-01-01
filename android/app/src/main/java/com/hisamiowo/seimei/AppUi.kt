@@ -69,6 +69,7 @@ val SeimeiShapes =
     large = RoundedCornerShape(20.dp), extraLarge = RoundedCornerShape(28.dp)
   )
 
+@Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
 @Composable
 fun SeimeiTheme(theme: String, mode: String, accent: String?, custom: org.json.JSONObject? = null,
   flavor: String = "mocha", content: @Composable () -> Unit
@@ -78,7 +79,7 @@ fun SeimeiTheme(theme: String, mode: String, accent: String?, custom: org.json.J
   val t = remember(theme, dark, accent, custom, flavor) { themeTokens(ctx, theme, dark, accent, custom, flavor) }
   val scheme = remember(t, dark) { schemeOf(t, dark) }
   CompositionLocalProvider(LocalTokens provides t, LocalExtra provides Extra(t.ok, t.warn, t.text2, t.text3)) {
-    MaterialTheme(colorScheme = scheme, shapes = SeimeiShapes, typography = SeimeiType, content = content)
+    MaterialExpressiveTheme(colorScheme = scheme, shapes = SeimeiShapes, typography = SeimeiType, content = content)
   }
 }
 

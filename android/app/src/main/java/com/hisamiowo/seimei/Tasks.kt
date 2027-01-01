@@ -192,7 +192,8 @@ fun TasksTab(vm: Seimei) {
               Loader(40.dp)
               Text("Loading tasks…", style = Type.bodyMedium, color = Palette.text3)
             }
-          else EmptyState(Icons.list, "No tasks", "Tasks from your projects appear here.")
+          else EmptyState(Icons.list, "No tasks",
+            if (view == "all") "No tasks on the board yet." else "Tasks from your projects appear here.")
         }
       }
     } else if (view == "now") {
