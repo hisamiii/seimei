@@ -5,6 +5,7 @@ pub mod chat;
 pub mod config_editor;
 pub mod detail_info;
 pub mod login;
+pub mod palette;
 pub mod secondary;
 pub mod tasks;
 pub mod theme_picker;
@@ -624,6 +625,7 @@ pub fn request_close_sheet(app: &mut SeimeiApp, cx: &mut Context<SeimeiApp>) -> 
     if matches!(app.state.sheet, Some(ActiveSheet::ServerConfig)) {
         config_editor::clear_form_input_cache();
         app.state.config_form_draft = serde_json::Value::Null;
+        app.state.config_folds.clear();
     }
     app.state.sheet = None;
     cx.notify();
@@ -734,6 +736,20 @@ pub fn render_detail_overlay(app: &SeimeiApp, window: &Window, cx: &mut Context<
 
 /// Renders the active modal sheet with optional FocusHandle keyboard trapping and `beforeClose` guard.
 pub fn render_sheet_focused(
+    app: &SeimeiApp,
+    sheet: &ActiveSheet,
+    focus_handle: Option<&FocusHandle>,
+    window: &Window,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let vw: f32 = window.viewport_size().width.into();
+    let rail_inset = if vw >= crate::app::header::RAIL_BREAKPOINT_PX { 280.0 } else { 0.0 };
+    crate::components::widgets::with_sheet_rail_inset(rail_inset, || {
+        render_sheet_focused_inner(app, sheet, focus_handle, window, cx)
+    })
+}
+
+fn render_sheet_focused_inner(
     app: &SeimeiApp,
     sheet: &ActiveSheet,
     focus_handle: Option<&FocusHandle>,

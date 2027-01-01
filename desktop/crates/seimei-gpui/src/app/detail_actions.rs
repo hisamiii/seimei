@@ -1848,6 +1848,11 @@ impl SeimeiApp {
 
     pub fn toggle_worker_quiet(&mut self, id: String, quiet: bool, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
+        for w in self.state.workers.iter_mut().chain(self.state.workers_all.iter_mut()) {
+            if w.id == id {
+                w.quiet = quiet;
+            }
+        }
         let wid = id.clone();
         self.spawn_call(
             cx,
@@ -1857,6 +1862,7 @@ impl SeimeiApp {
                 Err(e) => app.show_snack(e, None, cx),
             },
         );
+        cx.notify();
     }
 
     fn apply_updated_worker_row(&mut self, id: &str, row: Value, cx: &mut Context<Self>) {
@@ -1890,7 +1896,7 @@ impl SeimeiApp {
         if self.state.threads_last_cwd.is_none() {
             self.refresh_threads(cx);
         }
-        let (name, cwd, model) = match &self.state.detail {
+        let (name, cwd, meta) = match &self.state.detail {
             Some(d) => (
                 d.meta["name"].as_str().unwrap_or("").to_string(),
                 self.state
@@ -1900,15 +1906,11 @@ impl SeimeiApp {
                     .map(home_path)
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "~".into()),
-                d.meta["model"].as_str().unwrap_or("opus").to_string(),
+                d.meta.clone(),
             ),
-            None => (String::new(), "~".into(), "opus".into()),
+            None => (String::new(), "~".into(), serde_json::json!({})),
         };
-        if let Some(d) = &mut self.state.detail {
-            d.shikigami_model = model;
-            d.shikigami_effort = "high".into();
-            d.shikigami_submitting = false;
-        }
+        self.reset_summon_picker(&meta, cx);
         self.shikigami_name_input.update(cx, |i, cx| i.set_value(name, cx));
         self.shikigami_cwd_input.update(cx, |i, cx| i.set_value(cwd, cx));
         self.shikigami_task_input.update(cx, |i, cx| {
@@ -1927,22 +1929,41 @@ impl SeimeiApp {
         }
         let name = self.shikigami_name_input.read(cx).value().trim().to_string();
         let cwd = self.shikigami_cwd_input.read(cx).value().trim().to_string();
-        let Some((model, effort)) = self.state.detail.as_mut().map(|d| {
+        let selection = self.state.detail.as_mut().map(|d| {
             d.shikigami_submitting = true;
-            (d.shikigami_model.clone(), d.shikigami_effort.clone())
-        }) else {
+            (
+                d.shikigami_harness.clone(),
+                d.shikigami_model.clone(),
+                d.shikigami_effort.clone(),
+                d.shikigami_account.clone(),
+            )
+        });
+        let Some((harness_raw, model, effort, account)) = selection else {
             return;
         };
+        let harness = seimei_client::models::canonical_harness_id(&harness_raw);
+        let entries = crate::components::harness_picker::effective_entries(&self.state);
+        let supports_account = crate::components::harness_picker::find_entry(&entries, &harness)
+            .is_some_and(|e| seimei_client::models::harness_capability(e, "account"));
         let Some(c) = self.client.clone() else { return };
         self.state.summary_error = None;
         cx.notify();
 
-        let mut body = json!({ "name": name, "cwd": cwd, "model": model, "task": task });
-        if !effort.is_empty() {
-            body["effort"] = json!(effort);
-        }
+        let req = seimei_client::models::SpawnRequest {
+            name: Some(name),
+            cwd: Some(cwd),
+            task: Some(task),
+            harness: (!harness.is_empty()).then_some(harness),
+            model: (!model.is_empty()).then_some(model),
+            effort: (!effort.is_empty()).then_some(effort),
+            account: (supports_account && !account.is_empty()).then_some(account),
+            parent_id: None,
+            thread_id: Some(thread_id.clone()),
+            project: None,
+            role: None,
+        };
         let tid = thread_id.clone();
-        self.spawn_call(cx, async move { c.thread_shikigami(&tid, body).await }, move |app, res, cx| {
+        self.spawn_call(cx, async move { c.thread_spawn(&tid, &req).await }, move |app, res, cx| {
             if let Some(d) = &mut app.state.detail {
                 d.shikigami_submitting = false;
             }

@@ -1,4 +1,5 @@
 pub mod charts;
+pub mod harness_picker;
 pub mod input;
 pub mod markdown;
 pub mod widgets;
@@ -30,6 +31,12 @@ pub(crate) fn floor_char_boundary(s: &str, idx: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+/// Flattens a markdown preview line to plain text so previews never show raw markdown markers.
+pub fn inline_plain(src: &str) -> String {
+    let inlines = seimei_client::markdown::parse_inlines(src);
+    plain_inlines(&inlines).lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 pub(crate) fn word_range_at(text: &str, byte_idx: usize) -> Range<usize> {

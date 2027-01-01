@@ -360,6 +360,18 @@ pub struct WorkerInfo {
     #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+    #[serde(default)]
+    pub cohort: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
@@ -368,11 +380,15 @@ pub struct WorkerInfo {
     #[serde(default)]
     pub harness: Option<String>,
     #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
     pub task: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
     pub question: Option<String>,
+    #[serde(default)]
+    pub card: Option<String>,
     #[serde(default)]
     pub doing: Option<Value>,
     #[serde(default, deserialize_with = "null_default")]
@@ -518,6 +534,33 @@ pub struct HistoryResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendImage {
     pub data: String,
+}
+
+/// Spawn payload accepted by `POST /api/threads/{id}/shikigami`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SpawnRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -798,6 +841,76 @@ pub fn canonical_harness_id(raw: &str) -> String {
     trimmed.strip_prefix("acp:").unwrap_or(trimmed).to_string()
 }
 
+/// One account row returned by `GET /api/harnesses/{id}/accounts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessAccount {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub label: String,
+}
+
+impl HarnessAccount {
+    /// Human label for display, falling back to the account ID.
+    pub fn display_label(&self) -> &str {
+        if self.label.trim().is_empty() { &self.id } else { &self.label }
+    }
+}
+
+/// Returns a boolean capability from a normalized harness entry.
+pub fn harness_capability(entry: &Value, key: &str) -> bool {
+    if key == "account" {
+        let caps = entry.get("capabilities");
+        return caps
+            .and_then(|c| c.get("account").or_else(|| c.get("accounts")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || entry.get("accounts").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    }
+    entry.get("capabilities").and_then(|c| c.get(key)).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Returns the display label for a harness entry, stripping legacy `acp:` prefixes.
+pub fn harness_display_label(entry: &Value) -> String {
+    let id = canonical_harness_id(entry.get("id").and_then(Value::as_str).unwrap_or(""));
+    let raw = entry.get("label").and_then(Value::as_str).unwrap_or("");
+    let label = canonical_harness_id(raw);
+    if label.is_empty() { crate::format::capitalize_first(&id) } else { label }
+}
+
+/// Builds a 1-2 character uppercase monogram from a harness label.
+pub fn harness_monogram(label: &str) -> String {
+    let clean = canonical_harness_id(label);
+    let words: Vec<&str> = clean
+        .split(|c: char| c.is_whitespace() || matches!(c, '.' | '_' | '-'))
+        .filter(|w| !w.is_empty() && w.chars().any(|c| c.is_ascii_alphanumeric()))
+        .collect();
+    let out = if words.len() > 1 {
+        words.iter().take(2).filter_map(|w| w.chars().find(|c| c.is_ascii_alphanumeric())).collect::<String>()
+    } else {
+        clean.chars().filter(|c| c.is_ascii_alphanumeric()).take(2).collect::<String>()
+    };
+    let upper = out.to_ascii_uppercase();
+    if upper.is_empty() { "?".into() } else { upper }
+}
+
+/// Returns the default harness ID from `harnesses.default` or the first item, with legacy prefixes stripped.
+pub fn harness_default_id(harnesses: &Value) -> Option<String> {
+    harnesses.get("default").and_then(Value::as_str).map(canonical_harness_id).filter(|s| !s.is_empty()).or_else(|| {
+        harness_entries(harnesses).first().and_then(|e| e.get("id").and_then(Value::as_str).map(String::from))
+    })
+}
+
+/// Returns the thread harness ID from `harnesses.thread` or `harnesses.default`.
+pub fn harness_thread_id(harnesses: &Value) -> Option<String> {
+    harnesses
+        .get("thread")
+        .and_then(Value::as_str)
+        .map(canonical_harness_id)
+        .filter(|s| !s.is_empty())
+        .or_else(|| harness_default_id(harnesses))
+}
+
 fn normalize_harness(entry: &Value) -> Option<Value> {
     let mut obj = entry.as_object()?.clone();
     let id = canonical_harness_id(obj.get("id").and_then(Value::as_str).unwrap_or(""));
@@ -824,6 +937,9 @@ fn normalize_harness(entry: &Value) -> Option<Value> {
     obj.insert("efforts".into(), serde_json::json!(efforts));
     if !obj.get("default_model").is_some_and(Value::is_string) {
         obj.insert("default_model".into(), Value::String(models.first().cloned().unwrap_or_default()));
+    }
+    if !obj.get("default_effort").is_some_and(Value::is_string) {
+        obj.insert("default_effort".into(), Value::String(String::new()));
     }
     let caps = obj.get("capabilities").and_then(Value::as_object);
     let cap_bool =
@@ -1080,6 +1196,65 @@ mod tests {
         let c = |k: &str| entries[0]["capabilities"][k].as_bool();
         assert_eq!(entries[0]["id"], "agy");
         assert_eq!((c("effort"), c("account")), (Some(true), Some(false)));
+    }
+
+    #[test]
+    fn harness_item_fields_defaults_capabilities_and_accounts_parse() {
+        let reg = json!({
+            "default": "acp:codex",
+            "thread": "claude",
+            "items": [
+                {
+                    "id": "claude",
+                    "label": "Claude",
+                    "models": ["opus", "sonnet"],
+                    "default_model": "sonnet",
+                    "efforts": ["low", "high"],
+                    "default_effort": "high",
+                    "capabilities": {"effort": true, "steer": true, "compact": true, "usage": true, "account": false, "resume": true}
+                },
+                {
+                    "id": "acp:codex",
+                    "label": "acp:Codex",
+                    "models": ["gpt-5"],
+                    "efforts": [],
+                    "capabilities": {"effort": false, "account": true}
+                }
+            ]
+        });
+        let entries = harness_entries(&reg);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["id"], "claude");
+        assert_eq!(entries[0]["default_model"], "sonnet");
+        assert_eq!(entries[0]["default_effort"], "high");
+        assert_eq!(entries[1]["id"], "codex");
+        assert_eq!(harness_display_label(&entries[1]), "Codex");
+        assert_eq!(harness_monogram("Claude Code"), "CC");
+        assert_eq!(harness_monogram("codex"), "CO");
+        assert_eq!(harness_monogram("acp:antigravity"), "AN");
+        assert!(!harness_capability(&entries[0], "account"));
+        assert!(harness_capability(&entries[1], "account"));
+        assert_eq!(harness_default_id(&reg).as_deref(), Some("codex"));
+        assert_eq!(harness_thread_id(&reg).as_deref(), Some("claude"));
+        let accts: Vec<HarnessAccount> = decode(r#"[{"id":"work","label":"Work"},{"id":" personal "}]"#);
+        assert_eq!(accts[0].display_label(), "Work");
+        assert_eq!(accts[1].id, " personal ");
+        assert_eq!(accts[1].display_label(), " personal ");
+    }
+
+    #[test]
+    fn worker_decodes_grouped_agent_hierarchy_fields() {
+        let w: WorkerInfo = decode(
+            r#"{"id":"w1","name":"lead","state":"running","role":"lead","parent_id":"","thread_id":"t1","project":"seimei","workspace_id":"ws1","workspace_name":"seimei","cohort":"alpha","harness":"codex","model":"gpt-5","effort":"high","account":"work","quiet":true,"card":"","doing":{"name":"Bash","summary":"cargo test"},"summary":"done","question":"q","cwd":"/tmp/repo"}"#,
+        );
+        assert_eq!(w.role.as_deref(), Some("lead"));
+        assert_eq!(w.thread_id.as_deref(), Some("t1"));
+        assert_eq!(w.workspace_id.as_deref(), Some("ws1"));
+        assert_eq!(w.workspace_name.as_deref(), Some("seimei"));
+        assert_eq!(w.cohort.as_deref(), Some("alpha"));
+        assert_eq!(w.account.as_deref(), Some("work"));
+        assert_eq!(w.card.as_deref(), Some(""));
+        assert_eq!(w.parent_id.as_deref(), Some(""));
     }
     #[test]
     fn panels_decode_and_watches_are_extracted() {

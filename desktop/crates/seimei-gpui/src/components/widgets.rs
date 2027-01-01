@@ -723,6 +723,7 @@ pub fn modal_sheet_with_options(
     let drag_start_up_root = drag_start_y.clone();
     let on_close_swipe_root = on_close.clone();
 
+    let rail_inset = if is_bottom { 0.0 } else { ACTIVE_SHEET_RAIL_INSET.with(Cell::get) };
     let card_inner = if is_bottom {
         let drag_start_down = drag_start_y.clone();
         let drag_start_up = drag_start_y.clone();
@@ -777,6 +778,7 @@ pub fn modal_sheet_with_options(
             .relative()
             .w_full()
             .max_w(px(opts.max_width))
+            .ml(px(rail_inset))
             .max_h(px(cap))
             .surface(M3Shape::XL, theme.container)
             .pt(px(22.0))
@@ -797,6 +799,7 @@ pub fn modal_sheet_with_options(
             .relative()
             .w_full()
             .max_w(px(opts.max_width))
+            .ml(px(rail_inset))
             .max_h(gpui::relative(0.86))
             .col(0.0)
             .child(
@@ -864,12 +867,23 @@ pub fn modal_sheet_with_options(
 
 thread_local! {
     static ACTIVE_SHEET_VIEWPORT: Cell<Option<Size<Pixels>>> = const { Cell::new(None) };
+    static ACTIVE_SHEET_RAIL_INSET: Cell<f32> = const { Cell::new(0.0) };
 }
 
 /// Scopes the active viewport size while rendering a sheet so `modal_sheet` docks to the bottom below `720px`.
 pub fn with_sheet_viewport<R>(viewport: Option<Size<Pixels>>, f: impl FnOnce() -> R) -> R {
     ACTIVE_SHEET_VIEWPORT.with(|cell| {
         let prev = cell.replace(viewport);
+        let out = f();
+        cell.set(prev);
+        out
+    })
+}
+
+/// Scopes the expanded rail width while rendering a desktop sheet so it centers in the content pane.
+pub fn with_sheet_rail_inset<R>(inset: f32, f: impl FnOnce() -> R) -> R {
+    ACTIVE_SHEET_RAIL_INSET.with(|cell| {
+        let prev = cell.replace(inset);
         let out = f();
         cell.set(prev);
         out

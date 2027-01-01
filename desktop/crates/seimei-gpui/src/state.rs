@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use seimei_client::models::{
-    AuditCall, ConfigResponse, DeviceInfo, DispatcherState, EventRecord, LiveStream, LocalFileResponse, SearchHit,
-    SecretInfo, SlashCommand, ThemeDefaults, ThemeSeedRecord, ThreadInfo, UserSessionInfo, WatchItem, WorkerInfo,
+    AuditCall, ConfigResponse, DeviceInfo, DispatcherState, EventRecord, HarnessAccount, LiveStream, LocalFileResponse,
+    SearchHit, SecretInfo, SlashCommand, ThemeDefaults, ThemeSeedRecord, ThreadInfo, UserSessionInfo, WatchItem,
+    WorkerInfo,
 };
 use serde_json::Value;
 
@@ -113,6 +114,8 @@ pub struct DetailPageState {
     pub tune_effort: String,
     pub tune_mode: String,
     pub tune_saving: bool,
+    pub shikigami_harness: String,
+    pub shikigami_account: String,
 }
 
 impl DetailPageState {
@@ -150,6 +153,8 @@ impl DetailPageState {
             tune_effort: String::new(),
             tune_mode: String::new(),
             tune_saving: false,
+            shikigami_harness: String::new(),
+            shikigami_account: "auto".into(),
         }
     }
 }
@@ -365,6 +370,9 @@ ui_state! {
     pending_messages: Vec<PendingMessage> = Vec::new(),
     commands: Vec<SlashCommand> = Vec::new(),
     harnesses: Option<Value> = None,
+    harness_accounts: HashMap<String, Vec<HarnessAccount>> = HashMap::new(),
+    harness_accounts_loading: HashSet<String> = HashSet::new(),
+    account_menu: Option<String> = None,
     approval_outcomes: HashMap<String, Value> = HashMap::new(),
     approval_inflight: HashSet<String> = HashSet::new(),
     approval_errors: HashMap<String, String> = HashMap::new(),
@@ -389,6 +397,13 @@ ui_state! {
     threads_last_cwd: Option<String> = None,
     agents_show_archived: bool = false,
     agents_archive_query: String = String::new(),
+    agents_view: String = "project".into(),
+    agents_collapsed: HashMap<String, bool> = HashMap::new(),
+    agents_selected: HashSet<String> = HashSet::new(),
+    agents_selecting: bool = false,
+    agents_peek: HashSet<String> = HashSet::new(),
+    agents_focus_key: Option<String> = None,
+    agents_stop_menu_open: bool = false,
     threads_show_archived: bool = false,
     threads_archive_query: String = String::new(),
     agent_row_menu: Option<RowContextMenu> = None,
@@ -426,6 +441,9 @@ ui_state! {
     usage_today: Option<Value> = None,
     cost: Option<Value> = None,
     usage_harness: String = String::new(),
+    usage_picker_model: String = String::new(),
+    usage_picker_effort: String = String::new(),
+    usage_picker_account: String = "auto".into(),
     usage_sessions_week: bool = false,
     usage_cache_week: bool = false,
     usage_open_sections: HashSet<String> = HashSet::new(),
@@ -450,6 +468,7 @@ ui_state! {
     config_error: Option<String> = None,
     config_mode_raw: bool = false,
     config_open_sections: HashSet<String> = HashSet::new(),
+    config_folds: HashSet<String> = HashSet::new(),
     config_dirty: bool = false,
     config_form_draft: Value = Value::Null,
     config_status_msg: Option<(String, bool)> = None,
@@ -478,6 +497,10 @@ ui_state! {
     asr_enabled: bool = false,
     voice_enabled: bool = false,
     dictating: bool = false,
+    palette_open: bool = false,
+    palette_active: usize = 0,
+    rail_projects_open: bool = true,
+    rail_agents_open: bool = true,
 }
 
 impl UiState {

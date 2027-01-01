@@ -16,7 +16,7 @@ use super::{
 };
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
-use crate::components::widgets::{focus_ring_style, segmented_button};
+use crate::components::widgets::focus_ring_style;
 use crate::motion::{effects_fast, is_reduced_motion, spatial_fast};
 use crate::shapes::{animated_chevron, shaped_badge, usage_quota_bar};
 use crate::state::Tab;
@@ -233,21 +233,26 @@ pub fn render_usage_responsive(app: &SeimeiApp, viewport_width: f32, cx: &mut Co
     let week_label =
         week_label_for(app.state.usage.as_ref(), app.state.usage_today.as_ref(), app.state.cost.as_ref(), &selected);
 
-    if harnesses.len() > 1 {
-        let picker =
-            div().w_full().flex().gap(px(2.0)).children(harnesses.iter().enumerate().map(|(i, (h, label))| {
-                let h_click = h.clone();
-                segmented_button(
-                    ElementId::Name(SharedString::from(format!("uh-{h}"))),
-                    label.clone(),
-                    i,
-                    harnesses.len(),
-                    h == &selected,
-                    t.container,
-                    t,
-                )
-                .on_click(cx.listener(move |app, _, _, cx| app.set_usage_harness(h_click.clone(), cx)))
-            }));
+    let entries = crate::components::harness_picker::entries_with_usage_fallback(&app.state, &harnesses);
+    if entries.len() > 1 {
+        let values = crate::components::harness_picker::PickerValues {
+            harness: selected.clone(),
+            model: app.state.usage_picker_model.clone(),
+            effort: app.state.usage_picker_effort.clone(),
+            account: app.state.usage_picker_account.clone(),
+        }
+        .with_account();
+        let picker = crate::components::harness_picker::render_harness_picker(
+            app,
+            &entries,
+            &values,
+            false,
+            false,
+            "usage",
+            "Usage harness",
+            cx,
+            |app, action, cx| app.apply_usage_picker(action, cx),
+        );
         content = content.child(picker);
     }
 

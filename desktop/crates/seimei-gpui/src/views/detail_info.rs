@@ -829,15 +829,32 @@ pub fn render_make_shikigami_sheet(app: &SeimeiApp, thread_id: &str, cx: &mut Co
     let t = &app.theme;
     let tid = thread_id.to_string();
     let task_non_empty = !app.shikigami_task_input.read(cx).value().trim().is_empty();
-    let (models, efforts, cur_model, cur_effort, submitting) = match &app.state.detail {
-        Some(d) => {
-            let (m, e) =
-                harness_options(app.state.harnesses.as_ref(), &d.meta, false, app.state.session.harness.as_deref());
-            (m, e, d.shikigami_model.clone(), d.shikigami_effort.clone(), d.shikigami_submitting)
-        }
-        None => (vec!["opus".into(), "sonnet".into(), "haiku".into()], Vec::new(), "opus".into(), "high".into(), false),
-    };
+    let submitting = app.state.detail.as_ref().is_some_and(|d| d.shikigami_submitting);
     let can_submit = task_non_empty && !submitting;
+    let entries = crate::components::harness_picker::effective_entries(&app.state);
+    let values = app
+        .state
+        .detail
+        .as_ref()
+        .map(|d| crate::components::harness_picker::PickerValues {
+            harness: d.shikigami_harness.clone(),
+            model: d.shikigami_model.clone(),
+            effort: d.shikigami_effort.clone(),
+            account: d.shikigami_account.clone(),
+        })
+        .unwrap_or_default()
+        .with_account();
+    let picker = crate::components::harness_picker::render_harness_picker(
+        app,
+        &entries,
+        &values,
+        true,
+        true,
+        "shiki",
+        "Harness",
+        cx,
+        |app, action, cx| app.apply_summon_picker(action, cx),
+    );
 
     let mut body = div()
         .col_gap(10.0)
@@ -845,19 +862,9 @@ pub fn render_make_shikigami_sheet(app: &SeimeiApp, thread_id: &str, cx: &mut Co
         .child(field_label("Name", t))
         .child(form_field(app.shikigami_name_input.clone(), 44.0, t))
         .child(field_label("Folder", t))
-        .child(form_field(app.shikigami_cwd_input.clone(), 44.0, t));
-
-    if !models.is_empty() {
-        let choices = models.into_iter().map(|m| (m.clone(), human_model(&m))).collect();
-        let row = segmented_choices("shiki-mod", choices, &cur_model, t, |d, p| d.shikigami_model = p, cx);
-        body = body.child(field_label("Model", t)).child(row);
-    }
-
-    if !efforts.is_empty() {
-        let choices = efforts.into_iter().map(|e| (e.clone(), human_effort(&e))).collect();
-        let row = segmented_choices("shiki-ef", choices, &cur_effort, t, |d, p| d.shikigami_effort = p, cx);
-        body = body.child(field_label("Effort", t)).child(row);
-    }
+        .child(form_field(app.shikigami_cwd_input.clone(), 44.0, t))
+        .child(field_label("Harness", t))
+        .child(picker);
 
     body = body.child(field_label("Task", t)).child(form_field_block(app.shikigami_task_input.clone(), 88.0, t));
 

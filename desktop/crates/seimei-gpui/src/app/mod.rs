@@ -1,10 +1,12 @@
 //! Root GPUI application entity, Tokio task dispatch, SSE stream pump, and global keybindings.
 
+mod agents_actions;
 mod board_usage_actions;
 pub(crate) mod chat_actions;
 mod detail_actions;
 pub mod drawer;
 pub mod header;
+mod picker_actions;
 mod secondary_actions;
 
 use std::collections::{HashMap, HashSet};
@@ -264,6 +266,7 @@ pub struct SeimeiApp {
     pub shikigami_name_input: Entity<TextInput>,
     pub shikigami_cwd_input: Entity<TextInput>,
     pub shikigami_task_input: Entity<TextInput>,
+    pub palette_input: Entity<TextInput>,
     pub tasks_archive_input: Entity<TextInput>,
     pub approval_notes: HashMap<String, Entity<TextInput>>,
     pub secret_inputs: HashMap<String, Entity<TextInput>>,
@@ -334,6 +337,7 @@ impl SeimeiApp {
         let weak_shiki_cwd = weak.clone();
         let weak_shiki_task = weak.clone();
         let weak_tasks_arch = weak.clone();
+        let weak_palette = weak.clone();
 
         let saved_session = cache::load_saved_session(&data_dir);
         let initial_server = cfg
@@ -488,6 +492,14 @@ impl SeimeiApp {
                 });
             })
         });
+        let palette_input = cx.new(|cx| {
+            TextInput::new("Filter harnesses and commands", cx).font_size(14.0, 20.0).on_change(move |_, _, cx| {
+                let _ = weak_palette.update(cx, |app, cx| {
+                    app.state.palette_active = 0;
+                    cx.notify();
+                });
+            })
+        });
 
         let mut state = UiState {
             tasks_view: if cfg.tasks_view_all || prefs.tasks_view == "all" {
@@ -502,6 +514,12 @@ impl SeimeiApp {
             open_projects: prefs.open_projects.iter().cloned().collect(),
             closed_thread_groups: prefs.closed_thread_groups.iter().cloned().collect(),
             usage_harness: prefs.usage_harness.clone().unwrap_or_default(),
+            agents_view: match prefs.agents_view.as_str() {
+                "swarm" => "swarm".into(),
+                "status" => "status".into(),
+                _ => "project".into(),
+            },
+            agents_collapsed: prefs.agents_collapsed.clone(),
             ..Default::default()
         };
         let mut pending_deep_link = None;
@@ -597,6 +615,7 @@ impl SeimeiApp {
             shikigami_cwd_input,
             shikigami_task_input,
             tasks_archive_input,
+            palette_input,
             approval_notes: HashMap::new(),
             secret_inputs: HashMap::new(),
             session_poll_task: None,
@@ -779,7 +798,7 @@ impl SeimeiApp {
         }
     }
 
-    fn all_text_inputs(&self) -> [&Entity<TextInput>; 18] {
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 19] {
         [
             &self.login_server_input,
             &self.login_password_input,
@@ -799,6 +818,7 @@ impl SeimeiApp {
             &self.shikigami_cwd_input,
             &self.shikigami_task_input,
             &self.tasks_archive_input,
+            &self.palette_input,
         ]
     }
 
@@ -1162,6 +1182,7 @@ impl SeimeiApp {
                 }
                 if hist.harnesses.is_some() {
                     self.state.harnesses = hist.harnesses;
+                    self.preload_harness_accounts(cx);
                 }
                 if let Some(server_theme) = hist.theme {
                     self.state.server_theme = Some(server_theme);
@@ -1514,6 +1535,7 @@ impl SeimeiApp {
                 if let Ok(v) = res {
                     if v["harnesses"].is_object() {
                         app.state.harnesses = Some(v["harnesses"].clone());
+                        app.preload_harness_accounts(cx);
                     }
                     if let Some(arr) = v["panels"].as_array() {
                         let panels: Vec<seimei_client::models::Panel> =
@@ -1859,6 +1881,19 @@ impl SeimeiApp {
 
     fn handle_root_capture_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Copy non-input selections even inside overlays that stop key propagation in bubble phase.
+        if self.state.authenticated
+            && ev.keystroke.key.eq_ignore_ascii_case("k")
+            && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
+            && !ev.keystroke.modifiers.alt
+        {
+            cx.stop_propagation();
+            if self.state.palette_open {
+                self.close_command_palette(cx);
+            } else {
+                self.open_command_palette(window, cx);
+            }
+            return;
+        }
         if crate::components::markdown::is_copy_shortcut(ev)
             && !self.is_editable_focused(window, cx)
             && crate::components::markdown::copy_active_selection(cx)
@@ -1868,6 +1903,31 @@ impl SeimeiApp {
     }
 
     fn handle_root_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.palette_open {
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    self.close_command_palette(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    self.move_palette_active(1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    self.move_palette_active(-1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    self.activate_palette_active(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if crate::components::markdown::is_copy_shortcut(ev) && crate::components::markdown::copy_active_selection(cx) {
             cx.stop_propagation();
             return;
@@ -1881,6 +1941,12 @@ impl SeimeiApp {
         let vw: f32 = window.viewport_size().width.into();
         let is_rail = vw >= header::RAIL_BREAKPOINT_PX;
         if ev.keystroke.key.as_str() == "escape" {
+            if self.state.agents_stop_menu_open {
+                self.state.agents_stop_menu_open = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if self.state.chat_context_menu.take().is_some()
                 || self.state.agent_row_menu.take().is_some()
                 || self.state.detail.as_mut().and_then(|d| d.detail_context_menu.take()).is_some()
@@ -1897,6 +1963,11 @@ impl SeimeiApp {
             if !views::dismiss_top_overlay(self, is_rail, cx) {
                 let _ = self.handle_tasks_escape(cx);
             }
+            return;
+        }
+
+        if !self.is_editable_focused(window, cx) && self.handle_agents_triage_key(ev, window, cx) {
+            cx.stop_propagation();
             return;
         }
 
@@ -2089,6 +2160,10 @@ impl Render for SeimeiApp {
 
         // Mount scroll pump before the shell so smooth-scroll offsets advance before ActiveScreenView lays out.
         root = root.child(self.scroll_pump_view.clone()).child(shell);
+
+        if self.state.palette_open {
+            root = root.child(views::palette::render_command_palette(self, is_rail, cx));
+        }
 
         // Floating right-click context menus mounted at root so window cursor coordinates align regardless of sidebar/header offsets.
         if let Some(detail) = &self.state.detail {
@@ -3428,6 +3503,138 @@ mod tests {
             }
             assert_eq!(app.state.events.iter().filter(|e| e.id > 0).map(|e| e.id).min(), Some(100));
             assert!(app.state.chat_has_more, "first replayed id > 1 must keep Load earlier reachable");
+        });
+        win.draw();
+    }
+
+    #[test]
+    fn picker_actions_update_surfaces_and_multi_select_state_persists_prefs() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = TempDir::new("picker-actions");
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |app, _, cx| {
+            ready_chat(app);
+            let harnesses = serde_json::json!({
+                "default": "alpha",
+                "items": [
+                    {"id": "alpha", "label": "Alpha", "models": ["m1", "m2"], "default_model": "m1",
+                     "efforts": ["low", "high"], "default_effort": "low",
+                     "capabilities": {"effort": true, "steer": true, "compact": true, "usage": true, "account": false, "resume": true}},
+                    {"id": "acp:beta", "label": "acp:Beta", "models": ["b1"], "default_model": "b1",
+                     "efforts": ["high"], "default_effort": "high",
+                     "capabilities": {"effort": true, "steer": true, "compact": false, "usage": true, "account": true, "resume": true}}
+                ]
+            });
+            app.state.harnesses = Some(harnesses);
+            app.state.detail = Some(detail_page(DetailKind::Worker("w1".into()), serde_json::json!({})));
+            app.reset_summon_picker(&serde_json::json!({}), cx);
+            assert_eq!(app.state.detail.as_ref().unwrap().shikigami_harness, "alpha");
+            assert_eq!(app.state.detail.as_ref().unwrap().shikigami_model, "m1");
+            assert_eq!(app.state.detail.as_ref().unwrap().shikigami_effort, "low");
+            app.apply_summon_picker(crate::components::harness_picker::PickerAction::Harness("acp:beta".into()), cx);
+            let d = app.state.detail.as_ref().unwrap();
+            assert_eq!(
+                (d.shikigami_harness.as_str(), d.shikigami_model.as_str(), d.shikigami_effort.as_str()),
+                ("beta", "b1", "high")
+            );
+            app.apply_summon_picker(crate::components::harness_picker::PickerAction::Model("b2".into()), cx);
+            app.apply_summon_picker(crate::components::harness_picker::PickerAction::Effort("low".into()), cx);
+            app.apply_summon_picker(crate::components::harness_picker::PickerAction::Account("work".into()), cx);
+            let d = app.state.detail.as_ref().unwrap();
+            assert_eq!(
+                (d.shikigami_model.as_str(), d.shikigami_effort.as_str(), d.shikigami_account.as_str()),
+                ("b2", "low", "work")
+            );
+
+            app.state.config_form_draft = serde_json::json!({
+                "dispatcher": {"harness": "alpha", "model": "", "effort": ""},
+                "workers": {"harness": ""}
+            });
+            app.apply_config_dispatcher_picker(
+                crate::components::harness_picker::PickerAction::Harness("beta".into()),
+                cx,
+            );
+            assert_eq!(app.state.config_form_draft["dispatcher"]["harness"], "beta");
+            assert_eq!(app.state.config_form_draft["dispatcher"]["model"], "b1");
+            assert_eq!(app.state.config_form_draft["dispatcher"]["effort"], "high");
+            app.apply_config_dispatcher_picker(crate::components::harness_picker::PickerAction::Model("b9".into()), cx);
+            app.apply_config_dispatcher_picker(
+                crate::components::harness_picker::PickerAction::Effort("low".into()),
+                cx,
+            );
+            assert_eq!(app.state.config_form_draft["dispatcher"]["model"], "b9");
+            assert_eq!(app.state.config_form_draft["dispatcher"]["effort"], "low");
+            app.apply_config_workers_picker(
+                crate::components::harness_picker::PickerAction::Harness("acp:alpha".into()),
+                cx,
+            );
+            assert_eq!(app.state.config_form_draft["workers"]["harness"], "alpha");
+            assert!(app.state.config_dirty);
+
+            app.apply_usage_picker(crate::components::harness_picker::PickerAction::Harness("beta".into()), cx);
+            assert_eq!(app.state.usage_harness, "beta");
+            assert_eq!(app.prefs.usage_harness.as_deref(), Some("beta"));
+            app.select_palette_harness("acp:alpha".into(), cx);
+            assert_eq!(app.prefs.summon_harness.as_deref(), Some("alpha"));
+
+            app.set_agents_group_open("project:#alpha".into(), true, cx);
+            app.set_agents_selecting(true, cx);
+            app.toggle_agent_select("w-1".into(), cx);
+            app.toggle_agent_select("s-2".into(), cx);
+            assert_eq!(app.state.agents_selected.len(), 2);
+            app.clear_agent_selection(cx);
+            assert!(app.state.agents_selected.is_empty());
+            assert!(!app.state.agents_selecting);
+            app.select_agent_keys(vec!["w-1".into(), "w-2".into()], cx);
+            assert_eq!(app.state.agents_selected.len(), 2);
+            app.set_agents_view("status".into(), cx);
+            assert_eq!(app.state.agents_view, "status");
+            assert_eq!(app.prefs.agents_view, "status");
+            assert_eq!(app.prefs.agents_collapsed.get("project:#alpha"), Some(&true));
+        });
+        win.draw();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let mut saved = cache::read_prefs(tmp.as_path());
+        while saved.agents_view != "status" && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            saved = cache::read_prefs(tmp.as_path());
+        }
+        assert_eq!(saved.agents_view, "status");
+        assert_eq!(saved.agents_collapsed.get("project:#alpha"), Some(&true));
+    }
+
+    #[test]
+    fn agents_keyboard_triage_moves_focus_and_toggles_peek() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = TempDir::new("agents-keys");
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |app, _, cx| {
+            ready_chat(app);
+            app.state.tab = Tab::Agents;
+            app.state.workers = vec![seimei_client::models::WorkerInfo {
+                id: "w1".into(),
+                name: "runner".into(),
+                state: "asking".into(),
+                question: Some("Proceed?".into()),
+                updated: 20.0,
+                ..Default::default()
+            }];
+            app.state.sessions = vec![seimei_client::models::UserSessionInfo {
+                pid: 7,
+                name: "idle".into(),
+                state: "idle".into(),
+                updated: 10.0,
+                ..Default::default()
+            }];
+            assert!(app.dispatch_agents_triage_key("j", cx));
+            assert_eq!(app.state.agents_focus_key.as_deref(), Some("w-w1"));
+            assert!(app.dispatch_agents_triage_key("space", cx));
+            assert!(app.state.agents_peek.contains("w-w1"));
+            assert!(app.dispatch_agents_triage_key("j", cx));
+            assert_eq!(app.state.agents_focus_key.as_deref(), Some("s-7"));
+            assert!(app.dispatch_agents_triage_key("p", cx));
+            assert_eq!(app.state.agents_peek.len(), 2);
+            assert!(!app.dispatch_agents_triage_key("x", cx));
         });
         win.draw();
     }

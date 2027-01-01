@@ -569,6 +569,7 @@ impl SeimeiApp {
         self.state.server_config = None;
         self.state.config_resp = None;
         config_editor::clear_form_input_cache();
+        self.state.config_folds.clear();
         cx.notify();
 
         let req_gen = self.state.sheet_req_gen;

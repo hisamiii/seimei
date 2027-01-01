@@ -604,6 +604,21 @@ impl SeimeiClient {
     endpoint!(get_typed me, AuthMe, "api/auth/me");
     endpoint!(get app_info, "api/app");
 
+    /// Lists selectable accounts for harnesses that expose an `account_command` helper.
+    pub async fn harness_accounts(&self, id: &str) -> Result<Vec<crate::models::HarnessAccount>, ApiError> {
+        let clean = crate::models::canonical_harness_id(id);
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let enc = encode_path_segment(&clean);
+        let mut v = self.get_value(&format!("api/harnesses/{enc}/accounts")).await?;
+        let raw = v.get_mut("accounts").map(Value::take).unwrap_or(Value::Null);
+        if raw.is_null() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_value(raw).map_err(|e| ApiError::Decode(e.to_string()))
+    }
+
     pub async fn history(&self, before: Option<u64>, limit: usize) -> Result<HistoryResponse, ApiError> {
         let path = match before {
             Some(b) => format!("api/history?before={b}&limit={limit}"),
@@ -698,6 +713,11 @@ impl SeimeiClient {
         self.post_value(&format!("api/workers/{enc}/send"), body).await
     }
 
+    /// Sends the standard retry prompt to a failed worker through `POST /api/workers/{id}/send`.
+    pub async fn worker_retry(&self, id: &str) -> Result<Value, ApiError> {
+        self.worker_send(id, Some("Please retry."), Some(&[]), None).await
+    }
+
     endpoint!(post_id_empty worker_stop, "api/workers", "stop");
     endpoint!(post_id_empty worker_release, "api/workers", "release");
     endpoint!(post_id_empty worker_laptop, "api/workers", "laptop");
@@ -784,6 +804,16 @@ impl SeimeiClient {
     endpoint!(post_id_field thread_archive, "api/threads", "archive", "archived", bool);
 
     endpoint!(post_id_body thread_shikigami, "api/threads", "shikigami");
+
+    /// Spawns a shikigami with a clean harness ID and optional cascade fields.
+    pub async fn thread_spawn(&self, thread_id: &str, req: &crate::models::SpawnRequest) -> Result<Value, ApiError> {
+        let mut body = serde_json::to_value(req).map_err(|e| ApiError::Decode(e.to_string()))?;
+        if let Some(h) = body.get("harness").and_then(Value::as_str).map(crate::models::canonical_harness_id) {
+            body["harness"] = json!(h);
+        }
+        let enc = encode_path_segment(thread_id);
+        self.post_value(&format!("api/threads/{enc}/shikigami"), body).await
+    }
 
     pub async fn search(&self, q: &str, before: Option<f64>) -> Result<SearchResponse, ApiError> {
         let enc = form_enc(q);
@@ -971,6 +1001,61 @@ mod tests {
         let lower = raw_req.to_ascii_lowercase();
         assert!(lower.contains(&format!("origin: {base}\r\n")), "expected origin {base} in:\n{raw_req}");
         assert!(!lower.contains(&format!("origin: {base}/sub")), "origin must strip subpath:\n{raw_req}");
+    }
+
+    #[tokio::test]
+    async fn harness_accounts_normalizes_id_and_parses_rows() {
+        let (base, h1) =
+            ok_server(br#"{"accounts":[{"id":"work","label":"Work"},{"id":"personal","label":""}]}"#).await;
+        let accounts = client(base).harness_accounts("acp:codex").await.unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!((accounts[0].id.as_str(), accounts[0].label.as_str()), ("work", "Work"));
+        assert_eq!(accounts[1].display_label(), "personal");
+        let req = h1.await.unwrap();
+        assert!(req.starts_with("GET /api/harnesses/codex/accounts HTTP/1.1"), "got: {req}");
+
+        let (base2, _h2) = ok_server(br#"{"accounts":[]}"#).await;
+        assert!(client(base2).harness_accounts("claude").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn thread_spawn_sends_canonical_harness_and_grouped_fields() {
+        let (base, h) = ok_server(br#"{"ok":true,"worker":"w1"}"#).await;
+        let req = crate::models::SpawnRequest {
+            name: Some("alpha".into()),
+            cwd: Some("/tmp/repo".into()),
+            task: Some("do it".into()),
+            harness: Some("acp:codex".into()),
+            model: Some("gpt-5".into()),
+            effort: Some("high".into()),
+            account: Some("work".into()),
+            parent_id: Some("p1".into()),
+            thread_id: Some("t1".into()),
+            project: Some("seimei".into()),
+            role: Some("lead".into()),
+        };
+        client(base).thread_spawn("t1", &req).await.unwrap();
+        let raw = h.await.unwrap();
+        assert!(raw.starts_with("POST /api/threads/t1/shikigami HTTP/1.1"), "got: {raw}");
+        let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["harness"], "codex");
+        assert_eq!(body["account"], "work");
+        assert_eq!(body["parent_id"], "p1");
+        assert_eq!(body["thread_id"], "t1");
+        assert_eq!(body["project"], "seimei");
+        assert_eq!(body["role"], "lead");
+        assert_eq!(body["model"], "gpt-5");
+        assert_eq!(body["effort"], "high");
+    }
+
+    #[tokio::test]
+    async fn worker_retry_posts_retry_prompt_to_worker_send() {
+        let (base, h) = ok_server(br#"{"ok":true}"#).await;
+        client(base).worker_retry("w1").await.unwrap();
+        let raw = h.await.unwrap();
+        assert!(raw.starts_with("POST /api/workers/w1/send HTTP/1.1"), "got: {raw}");
+        let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, json!({"text": "Please retry.", "files": []}));
     }
     #[tokio::test]
     async fn answer_session_option_and_text_emit_exact_server_payloads() {

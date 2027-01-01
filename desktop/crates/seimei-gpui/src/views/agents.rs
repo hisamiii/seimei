@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use gpui::prelude::*;
 use gpui::{
     AnimationExt, AnyElement, Context, Div, ElementId, ExternalPaths, FontWeight, KeyDownEvent, MouseButton,
-    SharedString, div, px,
+    SharedString, Stateful, div, px,
 };
 use seimei_client::cache::UiPrefs;
 use seimei_client::format::{
-    clock_local, day_key, day_label, doing_phrase, elapsed_compact, human_effort, human_model, now_secs, phase_ms,
-    shape_of, short_elapsed, when_local, worker_state_text,
+    ago, clock_local, day_key, day_label, doing_phrase, elapsed_compact, home_path, human_effort, human_model,
+    now_secs, phase_ms, shape_of, short_elapsed, when_local, worker_state_text,
 };
 use seimei_client::models::{EventRecord, UserSessionInfo, WorkerInfo, doing_line, session_doing_line};
 use serde_json::Value;
@@ -24,7 +24,8 @@ use crate::assets::{Icon, icon};
 use crate::components::markdown::{render_markdown, render_selectable_text};
 use crate::components::widgets::{
     StyledExt, apply_stateful_group_radii, composer_dock_shell, composer_field_shell, composer_send_button,
-    composer_stop_button, count_badge, empty_state, icon_btn, icon_btn_titled, tonal_action_btn, tonal_pill,
+    composer_stop_button, connected_segmented_button, count_badge, empty_state, focus_ring_style, icon_btn,
+    icon_btn_titled, tonal_action_btn, tonal_pill,
 };
 use crate::motion::{
     effects_fast, fade_in_fast_animation, is_reduced_motion, pulse_opacity, pulse_repeat_animation, spatial_fast,
@@ -46,9 +47,20 @@ struct AgentRowData {
     session_pid: Option<u64>,
     name: String,
     project: String,
+    workspace_id: String,
+    workspace_name: String,
+    cohort: String,
     line: String,
+    card: String,
+    question: String,
+    summary: String,
+    doing: Option<Value>,
+    cwd: String,
+    role: String,
+    parent_id: String,
     state: &'static str,
     end: String,
+    bad: bool,
     quiet: bool,
     archived: bool,
     fresh: bool,
@@ -69,11 +81,17 @@ fn hash_activity_key(s: &str) -> u64 {
 
 fn worker_to_row(w: &WorkerInfo, live_lookup: &HashMap<&str, &WorkerInfo>, now: f64) -> AgentRowData {
     let live = live_lookup.get(w.id.as_str()).copied();
+    let pick = |field: fn(&WorkerInfo) -> Option<&str>| -> String {
+        let value = field(w).or_else(|| live.and_then(field)).unwrap_or("");
+        value.to_string()
+    };
+    let card = pick(|x| x.card.as_deref()).trim().to_string();
     let st = match w.state.as_str() {
         "asking" => "ask",
         "running" | "starting" => "work",
         _ => "done",
     };
+    let st = if !card.is_empty() { "ask" } else { st };
     let since = if w.updated > 0.0 { w.updated } else { w.created };
     // Strict state-based status lines (): never display stale `w.question` when not asking.
     let line = match st {
@@ -82,6 +100,7 @@ fn worker_to_row(w: &WorkerInfo, live_lookup: &HashMap<&str, &WorkerInfo>, now: 
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| live.and_then(|l| l.question.as_deref()).filter(|s| !s.is_empty()))
+            .or_else(|| (!card.is_empty()).then_some(card.as_str()))
             .map(String::from)
             .unwrap_or_else(|| "Needs you".into()),
         "work" => {
@@ -98,6 +117,7 @@ fn worker_to_row(w: &WorkerInfo, live_lookup: &HashMap<&str, &WorkerInfo>, now: 
     };
     let raw_proj = w.project.clone().or_else(|| live.and_then(|l| l.project.clone())).unwrap_or_default();
     let project = if raw_proj == w.name { String::new() } else { raw_proj };
+    let bad = w.state == "failed";
     let search_haystack = if w.archived {
         let task_s = w.task.as_deref().unwrap_or("");
         let summary_s = w.summary.as_deref().unwrap_or("");
@@ -114,9 +134,20 @@ fn worker_to_row(w: &WorkerInfo, live_lookup: &HashMap<&str, &WorkerInfo>, now: 
         session_pid: None,
         name: w.name.clone(),
         project,
+        workspace_id: pick(|x| x.workspace_id.as_deref()),
+        workspace_name: pick(|x| x.workspace_name.as_deref()),
+        cohort: pick(|x| x.cohort.as_deref()),
         line,
+        card: card.clone(),
+        question: pick(|x| x.question.as_deref()),
+        summary: pick(|x| x.summary.as_deref()),
+        doing: w.doing.clone().or_else(|| live.and_then(|l| l.doing.clone())),
+        cwd: pick(|x| x.cwd.as_deref()),
+        role: pick(|x| x.role.as_deref()),
+        parent_id: pick(|x| x.parent_id.as_deref()),
         state: st,
         end: w.state.clone(),
+        bad,
         quiet: w.quiet || live.is_some_and(|l| l.quiet),
         archived: w.archived,
         fresh: false,
@@ -201,6 +232,7 @@ fn collect_agent_rows(
                 .unwrap_or_else(|| "Working\u{2026}".into()),
             _ => s.line.clone().unwrap_or_default(),
         };
+        let ask_text = s.waiting_text.clone().or_else(|| s.ask.clone()).unwrap_or_default();
         let raw_proj = s.project.clone().unwrap_or_default();
         let project = if raw_proj == s.name { String::new() } else { raw_proj };
         let fresh = st == "idle"
@@ -216,9 +248,20 @@ fn collect_agent_rows(
             session_pid: Some(s.pid),
             name: s.name.clone(),
             project,
+            workspace_id: String::new(),
+            workspace_name: String::new(),
+            cohort: String::new(),
             line,
+            card: String::new(),
+            question: ask_text,
+            summary: s.line.clone().unwrap_or_default(),
+            doing: s.doing.clone(),
+            cwd: s.cwd.clone().unwrap_or_default(),
+            role: String::new(),
+            parent_id: String::new(),
             state: st,
             end: s.state.clone(),
+            bad: false,
             quiet: false,
             archived: s.archived,
             fresh,
@@ -230,6 +273,1188 @@ fn collect_agent_rows(
     // Sort all items newest-first by `since`
     items.sort_by(|a, b| b.since.total_cmp(&a.since));
     (items, archived_count)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AgentHealth {
+    ask: usize,
+    failed: usize,
+    run: usize,
+    idle: usize,
+    done: usize,
+}
+
+fn agent_rank(item: &AgentRowData) -> u8 {
+    if item.state == "ask" || !item.card.is_empty() {
+        0
+    } else if item.bad {
+        1
+    } else if item.state == "work" {
+        2
+    } else if item.state == "idle" {
+        3
+    } else {
+        4
+    }
+}
+
+fn agent_order(a: &AgentRowData, b: &AgentRowData) -> std::cmp::Ordering {
+    let (ra, rb) = (agent_rank(a), agent_rank(b));
+    match ra.cmp(&rb) {
+        std::cmp::Ordering::Equal => {
+            if ra == 0 {
+                a.since.total_cmp(&b.since)
+            } else {
+                b.since.total_cmp(&a.since)
+            }
+        }
+        other => other,
+    }
+}
+
+fn agent_health<'a>(rows: impl IntoIterator<Item = &'a AgentRowData>) -> AgentHealth {
+    let mut hc = AgentHealth::default();
+    for item in rows {
+        if item.state == "ask" || !item.card.is_empty() {
+            hc.ask += 1;
+        } else if item.bad {
+            hc.failed += 1;
+        } else if item.state == "work" {
+            hc.run += 1;
+        } else if item.state == "idle" {
+            hc.idle += 1;
+        } else {
+            hc.done += 1;
+        }
+    }
+    hc
+}
+
+fn agent_tree<'a>(rows: &[&'a AgentRowData]) -> (Vec<&'a AgentRowData>, HashMap<String, Vec<&'a AgentRowData>>) {
+    let mut by_id: HashMap<&str, &AgentRowData> = HashMap::new();
+    for item in rows {
+        if let Some(id) = item.worker_id.as_deref().filter(|s| !s.is_empty()) {
+            by_id.insert(id, item);
+        }
+    }
+    let mut parent_of: HashMap<String, String> = HashMap::new();
+    for item in rows {
+        if item.parent_id.is_empty() {
+            continue;
+        }
+        let mut parent = by_id.get(item.parent_id.as_str()).copied();
+        let mut guard = 0;
+        while let Some(candidate) = parent {
+            if candidate.key == item.key || guard > 32 {
+                parent = None;
+                break;
+            }
+            if candidate.parent_id.is_empty() {
+                break;
+            }
+            match by_id.get(candidate.parent_id.as_str()).copied() {
+                Some(next) if next.key != candidate.key => {
+                    parent = Some(next);
+                    guard += 1;
+                }
+                _ => break,
+            }
+        }
+        if let Some(parent) = parent {
+            parent_of.insert(item.key.clone(), parent.key.clone());
+        }
+    }
+    let mut children: HashMap<String, Vec<&'a AgentRowData>> = HashMap::new();
+    for item in rows {
+        if let Some(pid) = parent_of.get(&item.key) {
+            children.entry(pid.clone()).or_default().push(item);
+        }
+    }
+    let roots = rows.iter().copied().filter(|item| !parent_of.contains_key(&item.key)).collect();
+    (roots, children)
+}
+
+fn view_normalized(view: &str) -> &'static str {
+    match view {
+        "swarm" => "swarm",
+        "status" => "status",
+        _ => "project",
+    }
+}
+
+fn group_name_for(item: &AgentRowData, view: &str) -> String {
+    let first = |values: [&str; 4]| -> Option<String> {
+        values.into_iter().map(str::trim).find(|s| !s.is_empty()).map(String::from)
+    };
+    if view == "swarm" {
+        first([item.cohort.as_str(), item.workspace_name.as_str(), item.workspace_id.as_str(), item.project.as_str()])
+            .unwrap_or_else(|| "General".into())
+    } else {
+        first(["", item.workspace_name.as_str(), item.project.as_str(), ""]).unwrap_or_else(|| "General".into())
+    }
+}
+
+fn group_title(view: &str, name: &str) -> String {
+    if view == "swarm" && !name.starts_with('#') { format!("#{name}") } else { name.to_string() }
+}
+
+struct AgentGroupData<'a> {
+    title: String,
+    rows: Vec<&'a AgentRowData>,
+}
+
+fn group_rank(rows: &[&AgentRowData]) -> u8 {
+    let hc = agent_health(rows.iter().copied());
+    if hc.ask > 0 {
+        0
+    } else if hc.failed > 0 {
+        1
+    } else if hc.run > 0 {
+        2
+    } else if hc.idle > 0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn group_oldest_ask(rows: &[&AgentRowData]) -> f64 {
+    rows.iter().filter(|r| r.state == "ask" || !r.card.is_empty()).map(|r| r.since).fold(f64::INFINITY, f64::min)
+}
+
+fn group_latest(rows: &[&AgentRowData]) -> f64 {
+    rows.iter().map(|r| r.since).fold(0.0_f64, f64::max)
+}
+
+fn build_agent_groups<'a>(all: &[&'a AgentRowData], view: &str) -> Vec<AgentGroupData<'a>> {
+    let mut groups: Vec<(String, Vec<&'a AgentRowData>)> = Vec::new();
+    for item in all {
+        let name = group_name_for(item, view);
+        if let Some((_, rows)) = groups.iter_mut().find(|(n, _)| n == &name) {
+            rows.push(item);
+        } else {
+            groups.push((name, vec![item]));
+        }
+    }
+    for (_, rows) in &mut groups {
+        rows.sort_by(|a, b| agent_order(a, b));
+    }
+    groups.sort_by(|(na, ra), (nb, rb)| {
+        let rank = group_rank(ra).cmp(&group_rank(rb));
+        let general = (na == "General").cmp(&(nb == "General"));
+        rank.then(general).then_with(|| {
+            if group_rank(ra) == 0 {
+                group_oldest_ask(ra).total_cmp(&group_oldest_ask(rb))
+            } else {
+                group_latest(rb).total_cmp(&group_latest(ra))
+            }
+        })
+    });
+    groups.into_iter().map(|(name, rows)| AgentGroupData { title: group_title(view, &name), rows }).collect()
+}
+
+fn group_is_open(app: &SeimeiApp, view: &str, title: &str, rows: &[&AgentRowData]) -> bool {
+    let key = format!("{view}:{title}");
+    if let Some(open) = app.state.agents_collapsed.get(&key) {
+        return *open;
+    }
+    let hc = agent_health(rows.iter().copied());
+    hc.ask > 0 || hc.failed > 0
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TriageRow {
+    pub key: String,
+    pub is_worker: bool,
+    pub worker_id: Option<String>,
+    pub session_pid: Option<u64>,
+    pub state: &'static str,
+    pub bad: bool,
+    pub quiet: bool,
+    pub role: String,
+}
+
+impl TriageRow {
+    fn from_row(item: &AgentRowData) -> Self {
+        TriageRow {
+            key: item.key.clone(),
+            is_worker: item.is_worker,
+            worker_id: item.worker_id.clone(),
+            session_pid: item.session_pid,
+            state: item.state,
+            bad: item.bad,
+            quiet: item.quiet,
+            role: item.role.clone(),
+        }
+    }
+}
+
+/// Ordered visible rows for keyboard triage (`j`/`k`) in the current Agents view.
+pub(crate) fn triage_rows(app: &SeimeiApp) -> Vec<TriageRow> {
+    if app.state.agents_show_archived {
+        return Vec::new();
+    }
+    let now = now_secs();
+    let (rows, _) =
+        collect_agent_rows(&app.state.workers, &app.state.workers_all, &app.state.sessions, &app.prefs, false, now);
+    let mut all: Vec<&AgentRowData> = rows.iter().collect();
+    all.sort_by(|a, b| agent_order(a, b));
+    let view = view_normalized(&app.state.agents_view);
+    if view == "status" {
+        return all.iter().map(|r| TriageRow::from_row(r)).collect();
+    }
+    let mut out = Vec::new();
+    for group in build_agent_groups(&all, view) {
+        if !group_is_open(app, view, &group.title, &group.rows) {
+            continue;
+        }
+        let (roots, children) = agent_tree(&group.rows);
+        for root in roots {
+            out.push(TriageRow::from_row(root));
+            if let Some(kids) = children.get(&root.key) {
+                for kid in kids {
+                    out.push(TriageRow::from_row(kid));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn render_health_pills(rows: &[&AgentRowData], t: &SeimeiTheme) -> Div {
+    let hc = agent_health(rows.iter().copied());
+    let mut wrap = div().flex().flex_wrap().gap(px(4.0));
+    let defs = [
+        (hc.ask, "ask", t.warn_container, t.on_warn_container),
+        (hc.failed, "fail", t.error_container, t.on_error_container),
+        (hc.run, "run", t.primary_container, t.on_primary_container),
+        (hc.idle, "idle", t.container_high, t.text_3),
+        (hc.done, "ok", t.ok_container, t.on_ok_container),
+    ];
+    for (n, label, bg, fg) in defs {
+        if n == 0 {
+            continue;
+        }
+        wrap = wrap.child(
+            div()
+                .min_h(px(20.0))
+                .px(px(8.0))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(bg)
+                .font(tabular_font())
+                .text_size(px(11.0))
+                .line_height(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(format!("{n} {label}")),
+        );
+    }
+    wrap
+}
+
+fn render_health_strip(rows: &[&AgentRowData], t: &SeimeiTheme) -> Div {
+    let hc = agent_health(rows.iter().copied());
+    let mut bar = div()
+        .w_full()
+        .max_w(px(720.0))
+        .h(px(4.0))
+        .rounded(px(2.0))
+        .bg(t.container_high)
+        .flex()
+        .gap(px(2.0))
+        .overflow_hidden();
+    let segs = [
+        (hc.ask as f32, t.warn),
+        (hc.failed as f32, t.error),
+        (hc.run as f32, t.primary),
+        (hc.idle as f32, t.outline_variant),
+        (hc.done as f32, t.ok),
+    ];
+    for (n, color) in segs {
+        if n > 0.0 {
+            bar = bar.child(div().h_full().min_w(px(2.0)).rounded(px(2.0)).bg(color).flex_grow(n));
+        }
+    }
+    bar
+}
+
+fn agent_state_label(item: &AgentRowData) -> &'static str {
+    if item.state == "ask" {
+        return "Needs you";
+    }
+    match item.end.as_str() {
+        "asking" => "Needs you",
+        "running" | "working" => "Running",
+        "starting" => "Starting",
+        "failed" => "Failed",
+        "stopped" => "Stopped",
+        "interrupted" => "Interrupted",
+        "done" => "Done",
+        "idle" => "Idle",
+        "released" | "laptop" => "In terminal",
+        "summoned" => "Summoned",
+        _ => "Done",
+    }
+}
+
+fn peek_action_btn(id: String, label: &str, t: &SeimeiTheme) -> Stateful<Div> {
+    let bg = t.tonal;
+    let fg = t.on_tonal;
+    let hover = state_layer_hover(fg, bg);
+    let press = state_layer_press(fg, bg);
+    div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .min_h(px(36.0))
+        .px(px(14.0))
+        .rounded(px(18.0))
+        .bg(bg)
+        .row(6.0)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press))
+        .child(M3Type::LABEL_MD.apply(div().text_color(fg).font_weight(FontWeight::MEDIUM)).child(label.to_string()))
+}
+
+fn render_agent_peek(
+    _app: &SeimeiApp,
+    item: &AgentRowData,
+    now: f64,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let state_bg = if item.bad {
+        t.error_container
+    } else if item.state == "ask" {
+        t.warn_container
+    } else if item.state == "work" {
+        t.primary_container
+    } else if item.state == "idle" {
+        t.container_high
+    } else {
+        t.ok_container
+    };
+    let state_fg = if item.bad {
+        t.on_error_container
+    } else if item.state == "ask" {
+        t.on_warn_container
+    } else if item.state == "work" {
+        t.on_primary_container
+    } else if item.state == "idle" {
+        t.text_3
+    } else {
+        t.on_ok_container
+    };
+    let mut panel = div()
+        .mx(px(54.0))
+        .mb(px(12.0))
+        .p(px(10.0))
+        .rounded(px(12.0))
+        .bg(t.container_high)
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .w_full()
+                .row(8.0)
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(state_bg)
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(state_fg)
+                        .child(agent_state_label(item)),
+                )
+                .child(div().flex_1())
+                .when(item.since > 0.0, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .font(tabular_font())
+                            .text_size(px(11.0))
+                            .line_height(px(14.0))
+                            .text_color(t.text_3)
+                            .child(format!("Seen {}", ago(item.since, now))),
+                    )
+                }),
+        );
+
+    let line_plain = crate::components::inline_plain(&item.line);
+    let card_plain = crate::components::inline_plain(&item.card);
+    let question_plain = crate::components::inline_plain(&item.question);
+    let summary_plain = crate::components::inline_plain(&item.summary);
+    let mut seen: Vec<String> = Vec::new();
+    for text in [&card_plain, &question_plain] {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || seen.iter().any(|s| s == trimmed) || trimmed == line_plain {
+            continue;
+        }
+        seen.push(trimmed.to_string());
+        panel = panel.child(
+            div().w_full().text_size(px(13.0)).line_height(px(18.0)).text_color(t.text_2).child(trimmed.to_string()),
+        );
+    }
+    if !line_plain.is_empty() && !seen.iter().any(|s| s == &line_plain) {
+        panel = panel.child(
+            div().w_full().text_size(px(13.0)).line_height(px(18.0)).text_color(t.text_2).child(line_plain.clone()),
+        );
+    }
+    let summary_trimmed = summary_plain.trim();
+    if !summary_trimmed.is_empty() && !seen.iter().any(|s| s == summary_trimmed) && summary_trimmed != line_plain {
+        seen.push(summary_trimmed.to_string());
+        panel = panel.child(
+            div()
+                .w_full()
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .text_color(t.text_2)
+                .child(summary_trimmed.to_string()),
+        );
+    }
+    if let Some(doing) = doing_line(item.doing.as_ref()) {
+        let doing_plain = crate::components::inline_plain(&doing);
+        if !doing_plain.is_empty() && !seen.iter().any(|s| s == &doing_plain) {
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .font(mono_font())
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(t.text_3)
+                    .child(doing_plain),
+            );
+        }
+    }
+    if !item.cwd.trim().is_empty() {
+        panel = panel.child(
+            div()
+                .w_full()
+                .font(mono_font())
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(t.text_3)
+                .truncate()
+                .child(home_path(&item.cwd)),
+        );
+    }
+
+    let mut actions = div().w_full().flex().flex_wrap().gap(px(8.0));
+    if item.bad && item.is_worker {
+        let wid = item.worker_id.clone();
+        actions = actions.child(peek_action_btn(format!("ag-peek-retry-{}", item.key), "Retry", t).on_click(
+            cx.listener(move |app, _, _, cx| {
+                if let Some(id) = wid.clone() {
+                    app.retry_worker_id(id, cx);
+                }
+            }),
+        ));
+    }
+    let stoppable = item.state != "done" || !item.is_worker;
+    if stoppable {
+        let key = item.key.clone();
+        let is_worker = item.is_worker;
+        let wid = item.worker_id.clone();
+        let pid = item.session_pid;
+        actions = actions.child(peek_action_btn(format!("ag-peek-stop-{}", item.key), "Stop", t).on_click(
+            cx.listener(move |app, _, _, cx| {
+                if is_worker {
+                    if let Some(id) = wid.clone() {
+                        app.stop_worker_id(id, cx);
+                    }
+                } else if let Some(p) = pid {
+                    app.stop_session_pid(p, cx);
+                }
+                let _ = &key;
+            }),
+        ));
+    }
+    if item.is_worker {
+        let wid = item.worker_id.clone();
+        let next = !item.quiet;
+        let label = if item.quiet { "Wake" } else { "Quiet" };
+        actions = actions.child(peek_action_btn(format!("ag-peek-quiet-{}", item.key), label, t).on_click(
+            cx.listener(move |app, _, _, cx| {
+                if let Some(id) = wid.clone() {
+                    app.toggle_agent_quiet(id, next, cx);
+                }
+            }),
+        ));
+    }
+    {
+        let is_worker = item.is_worker;
+        let wid = item.worker_id.clone();
+        let pid = item.session_pid;
+        actions = actions.child(peek_action_btn(format!("ag-peek-open-{}", item.key), "Open", t).on_click(
+            cx.listener(move |app, _, _, cx| {
+                if is_worker {
+                    if let Some(id) = wid.clone() {
+                        app.open_worker_detail(id, cx);
+                    }
+                } else if let Some(p) = pid {
+                    app.open_session_detail(p, cx);
+                }
+            }),
+        ));
+    }
+    panel.child(actions)
+}
+
+#[derive(Clone, Copy)]
+struct GroupedRowOpts {
+    child: bool,
+    children_count: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_grouped_row(
+    app: &SeimeiApp,
+    item: &AgentRowData,
+    idx: usize,
+    total: usize,
+    now: f64,
+    opts: GroupedRowOpts,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let t = &app.theme;
+    let reduced = is_reduced_motion();
+    let is_ask = item.state == "ask";
+    let is_done = item.state == "done";
+    let selected = app.state.agents_selected.contains(&item.key);
+    let selecting = app.state.agents_selecting || !app.state.agents_selected.is_empty();
+    let peek_open = app.state.agents_peek.contains(&item.key);
+    let focused = app.state.agents_focus_key.as_deref() == Some(item.key.as_str());
+    let base_bg = if is_ask { t.warn_container } else { t.container };
+    let bg = if selected {
+        mix_hsla(t.primary, base_bg, 0.16)
+    } else if focused {
+        mix_hsla(t.primary_container, base_bg, 0.45)
+    } else {
+        base_bg
+    };
+    let fg_sl = if is_ask { t.on_warn_container } else { t.text };
+    let hover_bg = state_layer_hover(fg_sl, bg);
+    let press_bg = state_layer_press(fg_sl, bg);
+    let name_color = if is_ask {
+        t.on_warn_container
+    } else if is_done {
+        t.text_2
+    } else {
+        t.text
+    };
+    let sub_color = if is_ask {
+        t.on_warn_container.with_alpha(0.85)
+    } else if item.bad {
+        t.error
+    } else if item.state == "work" {
+        t.text
+    } else {
+        t.text_3
+    };
+    let lead = item.role == "lead" || opts.children_count > 0;
+    let time_str = if is_done || item.archived { when_local(item.since, now) } else { short_elapsed(item.since, now) };
+
+    let key_click = item.key.clone();
+    let is_worker = item.is_worker;
+    let wid = item.worker_id.clone();
+    let pid = item.session_pid;
+    let can_ctx = matches!(item.state, "done" | "idle") || item.archived;
+    let ctx_kind = if is_worker { wid.clone().map(DetailKind::Worker) } else { pid.map(DetailKind::Session) };
+    let ctx_title = item.name.clone();
+    let ctx_archived = item.archived;
+
+    let mut row = div()
+        .id(ElementId::Name(SharedString::from(format!("ag-row-{}", item.key))))
+        .w_full()
+        .min_h(px(72.0))
+        .pt(px(10.0))
+        .pb(px(10.0))
+        .pl(px(10.0))
+        .pr(px(16.0))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .gap(px(14.0))
+        .cursor_pointer()
+        .hover(move |s| {
+            let s = s.bg(hover_bg);
+            if reduced { s } else { s.rounded(px(M3Shape::MD)) }
+        })
+        .active(move |s| {
+            let s = s.bg(press_bg);
+            if reduced { s } else { s.rounded(px(M3Shape::LG)) }
+        })
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if selecting {
+                app.toggle_agent_select(key_click.clone(), cx);
+            } else if is_worker {
+                if let Some(id) = wid.clone() {
+                    app.open_worker_detail(id, cx);
+                }
+            } else if let Some(p) = pid {
+                app.open_session_detail(p, cx);
+            }
+        }));
+    if can_ctx && let Some(kind) = ctx_kind {
+        row = row.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let x: f32 = ev.position.x.into();
+                let y: f32 = ev.position.y.into();
+                app.state.agent_row_menu =
+                    Some(RowContextMenu { kind: kind.clone(), title: ctx_title.clone(), archived: ctx_archived, x, y });
+                cx.notify();
+            }),
+        );
+    }
+    row = apply_stateful_group_radii(row, idx, total, M3Shape::LG, M3Shape::XS);
+    if selected {
+        row = row.rounded(px(M3Shape::LG));
+    }
+    if !reduced {
+        row = row.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
+    }
+
+    if selecting {
+        let key_chk = item.key.clone();
+        row = row.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("ag-check-{}", item.key))))
+                .size(px(24.0))
+                .flex_none()
+                .rounded(px(6.0))
+                .bg(if selected { t.primary } else { t.container_high })
+                .flex_center()
+                .cursor_pointer()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.toggle_agent_select(key_chk.clone(), cx);
+                }))
+                .when(selected, |el| el.child(icon(Icon::Check, 14.0, t.on_primary))),
+        );
+    }
+    row = row.child(agent_tile(item, t, app.freeze_motion));
+
+    let mut top = div().w_full().flex().items_center().gap(px(6.0)).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_size(px(16.0))
+            .line_height(px(22.0))
+            .font_weight(if is_ask { FontWeight::BOLD } else { FontWeight::MEDIUM })
+            .text_color(name_color)
+            .truncate()
+            .child(item.name.clone()),
+    );
+    if lead {
+        top = top.child(
+            div()
+                .flex_none()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(t.primary_container)
+                .text_size(px(10.0))
+                .line_height(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.on_primary_container)
+                .child("Lead"),
+        );
+    }
+    if item.quiet {
+        top = top.child(
+            div()
+                .flex_none()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(t.container_high)
+                .text_size(px(11.0))
+                .line_height(px(14.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_3)
+                .child("Quiet"),
+        );
+    }
+    top = top.child(
+        div()
+            .flex_none()
+            .font(tabular_font())
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(t.text_3)
+            .child(time_str),
+    );
+    if item.fresh {
+        top = top.child(count_badge(1, false, t));
+    }
+
+    let line_plain = crate::components::inline_plain(&item.line);
+    let mut meta_parts: Vec<String> = Vec::new();
+    if !item.cohort.trim().is_empty() {
+        meta_parts.push(format!("Cohort {}", item.cohort));
+    }
+    if opts.children_count > 0 {
+        let noun = if opts.children_count == 1 { "child" } else { "children" };
+        meta_parts.push(format!("{} {noun}", opts.children_count));
+    }
+    let meta = meta_parts.join(", ");
+    let mut sub_row = div().w_full().flex().items_baseline().gap(px(0.0)).text_size(px(14.0)).line_height(px(20.0));
+    if !is_ask {
+        sub_row = sub_row.overflow_hidden();
+    }
+    if !line_plain.is_empty() {
+        let mut ldiv = div().flex_1().min_w_0().text_color(sub_color).child(line_plain.clone());
+        if !is_ask {
+            ldiv = ldiv.truncate();
+        }
+        sub_row = sub_row.child(ldiv);
+    }
+    if !meta.is_empty() {
+        let sep = if line_plain.is_empty() { "" } else { " - " };
+        sub_row = sub_row.child(
+            div()
+                .flex_none()
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(t.text_3)
+                .child(format!("{sep}{meta}")),
+        );
+    }
+
+    let mut tx = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(top);
+    if !line_plain.is_empty() || !meta.is_empty() {
+        tx = tx.child(sub_row);
+    }
+    row = row.child(tx);
+
+    let mut actions = div().flex_none().flex().items_center().gap(px(6.0));
+    let key_peek = item.key.clone();
+    let peek_bg = if peek_open { t.tonal } else { t.container_high };
+    let peek_fg = if peek_open { t.on_tonal } else { t.text_2 };
+    let peek_hover = state_layer_hover(peek_fg, peek_bg);
+    let peek_press = state_layer_press(peek_fg, peek_bg);
+    actions = actions.child(
+        div()
+            .id(ElementId::Name(SharedString::from(format!("ag-peek-btn-{}", item.key))))
+            .min_h(px(36.0))
+            .px(px(10.0))
+            .rounded(px(999.0))
+            .row(4.0)
+            .bg(peek_bg)
+            .text_color(peek_fg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(peek_hover))
+            .active(move |s| s.bg(peek_press))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
+                app.toggle_agent_peek(key_peek.clone(), cx);
+            }))
+            .child(M3Type::LABEL_SM.apply(div().font_weight(FontWeight::MEDIUM)).child("Peek"))
+            .child(icon(Icon::Eye, 15.0, peek_fg)),
+    );
+    if item.bad
+        && item.is_worker
+        && let Some(wid) = item.worker_id.clone()
+    {
+        let hover = state_layer_hover(t.on_error_container, t.error_container);
+        let press = state_layer_press(t.on_error_container, t.error_container);
+        actions = actions.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("ag-retry-btn-{}", item.key))))
+                .min_h(px(36.0))
+                .px(px(12.0))
+                .rounded(px(999.0))
+                .bg(t.error_container)
+                .text_color(t.on_error_container)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(press))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.retry_worker_id(wid.clone(), cx);
+                }))
+                .child(M3Type::LABEL_MD.apply(div().font_weight(FontWeight::SEMIBOLD)).child("Retry")),
+        );
+    }
+    row = row.child(actions);
+
+    let mut item_box = div().flex().flex_col().child(row);
+    if peek_open {
+        item_box = item_box.child(render_agent_peek(app, item, now, t, cx));
+    }
+    if opts.child {
+        div()
+            .relative()
+            .ml(px(28.0))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-16.0))
+                    .top(px(10.0))
+                    .bottom(px(10.0))
+                    .w(px(2.0))
+                    .rounded(px(2.0))
+                    .bg(t.outline_variant),
+            )
+            .child(item_box)
+    } else {
+        item_box
+    }
+}
+
+fn render_agents_head(app: &SeimeiApp, view: &str, cx: &mut Context<SeimeiApp>) -> Div {
+    let t = &app.theme;
+    let mut seg = div().flex().flex_1().min_w_0().gap(px(2.0));
+    let views = [("project", "Project"), ("swarm", "Swarm"), ("status", "Status")];
+    for (idx, (id, label)) in views.iter().enumerate() {
+        let id_s = (*id).to_string();
+        seg = seg.child(
+            connected_segmented_button(
+                ElementId::Name(SharedString::from(format!("ag-view-{id}"))),
+                *label,
+                idx,
+                views.len(),
+                view == *id,
+                true,
+                t.container,
+                t,
+            )
+            .on_click(cx.listener(move |app, _, _, cx| app.set_agents_view(id_s.clone(), cx))),
+        );
+    }
+    let selecting = app.state.agents_selecting;
+    let active = selecting || !app.state.agents_selected.is_empty();
+    let sel_bg = if selecting { t.primary_container } else { t.text_3.with_alpha(0.0) };
+    let sel_fg = if selecting { t.on_primary_container } else { t.text_3 };
+    let hover = state_layer_hover(sel_fg, if selecting { t.primary_container } else { t.container });
+    let sel_btn = div()
+        .id("ag-select-toggle")
+        .size(px(40.0))
+        .flex_none()
+        .rounded_full()
+        .bg(sel_bg)
+        .flex_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.set_agents_selecting(!app.state.agents_selecting, cx);
+        }))
+        .child(icon(Icon::Select, 18.0, sel_fg));
+    let _ = active;
+    div().w_full().flex().items_center().gap(px(8.0)).pt(px(8.0)).pb(px(10.0)).child(seg).child(sel_btn)
+}
+
+fn render_agent_group(
+    app: &SeimeiApp,
+    view: &str,
+    title: &str,
+    rows: &[&AgentRowData],
+    now: f64,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let t = &app.theme;
+    let open = group_is_open(app, view, title, rows);
+    let key = format!("{view}:{title}");
+    let sub = if view == "swarm" {
+        let n = rows.len();
+        format!("{n} {}", if n == 1 { "agent" } else { "agents" })
+    } else {
+        String::new()
+    };
+    let mut head = div()
+        .id(ElementId::Name(SharedString::from(format!("ag-head-{view}-{title}"))))
+        .flex_1()
+        .min_w_0()
+        .min_h(px(44.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(M3Shape::LG))
+        .row(8.0)
+        .cursor_pointer()
+        .hover(move |s| s.bg(state_layer_hover(t.text, t.container)))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            app.set_agents_group_open(key.clone(), !open, cx);
+        }))
+        .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 18.0, t.text_3))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    M3Type::TITLE_SM
+                        .apply(div().text_color(t.text_2).font_weight(FontWeight::SEMIBOLD).truncate())
+                        .child(title.to_string()),
+                )
+                .when(!sub.is_empty(), |el| {
+                    el.child(M3Type::LABEL_SM.apply(div().text_color(t.text_3)).child(sub.clone()))
+                }),
+        )
+        .child(render_health_pills(rows, t));
+    if is_reduced_motion() {
+        // No motion transitions when reduced.
+    } else {
+        head = head.transitions(|tr| tr.bg(effects_fast()));
+    }
+    let group_keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+    let sel_btn = div()
+        .id(ElementId::Name(SharedString::from(format!("ag-group-sel-{view}-{title}"))))
+        .size(px(40.0))
+        .flex_none()
+        .rounded_full()
+        .flex_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(state_layer_hover(t.text_3, t.container)))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            app.select_agent_keys(group_keys.clone(), cx);
+        }))
+        .child(icon(Icon::Select, 18.0, t.text_3));
+    let head_wrap = div().w_full().min_h(px(44.0)).row(4.0).child(head).child(sel_btn);
+    let mut section = div().w_full().flex().flex_col().gap(px(4.0)).mb(px(10.0)).child(head_wrap);
+    section = section.child(render_health_strip(rows, t));
+    if open {
+        let (roots, children) = agent_tree(rows);
+        let total: usize = rows.len();
+        let mut body = div().pt(px(4.0)).flex().flex_col().gap(px(2.0));
+        let mut flat_idx = 0usize;
+        for root in roots {
+            let kids = children.get(&root.key).cloned().unwrap_or_default();
+            body = body.child(render_grouped_row(
+                app,
+                root,
+                flat_idx,
+                total,
+                now,
+                GroupedRowOpts { child: false, children_count: kids.len() },
+                cx,
+            ));
+            flat_idx += 1;
+            for kid in kids {
+                body = body.child(render_grouped_row(
+                    app,
+                    kid,
+                    flat_idx,
+                    total,
+                    now,
+                    GroupedRowOpts { child: true, children_count: 0 },
+                    cx,
+                ));
+                flat_idx += 1;
+            }
+        }
+        section = section.child(body);
+    }
+    section
+}
+
+fn toolbar_btn(
+    id: String,
+    label: Option<&str>,
+    ic: Option<Icon>,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    t: &SeimeiTheme,
+) -> Stateful<Div> {
+    let hover = state_layer_hover(fg, bg);
+    let press = state_layer_press(fg, bg);
+    let mut el = div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .h(px(48.0))
+        .min_w(if label.is_some() { px(0.0) } else { px(48.0) })
+        .px(px(if label.is_some() { 14.0 } else { 0.0 }))
+        .rounded(px(999.0))
+        .bg(bg)
+        .text_color(fg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .focus_visible(|s| focus_ring_style(s, t))
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press));
+    if let Some(ic) = ic {
+        el = el.child(icon(ic, 18.0, fg));
+    }
+    if let Some(label) = label {
+        el = el.child(M3Type::LABEL_LG.apply(div().font_weight(FontWeight::MEDIUM)).child(label.to_string()));
+    }
+    el
+}
+
+fn stop_menu_row(id: String, title: String, sub: String, danger: bool, t: &SeimeiTheme) -> Stateful<Div> {
+    let fg = if danger { t.error } else { t.text };
+    let bg = t.container_highest;
+    let hover = state_layer_hover(fg, bg);
+    div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .w_full()
+        .min_h(px(48.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(12.0))
+        .bg(bg)
+        .flex()
+        .flex_col()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(div().text_size(px(14.0)).line_height(px(18.0)).text_color(fg).child(title))
+        .when(!sub.is_empty(), |el| {
+            el.child(div().text_size(px(11.0)).line_height(px(15.0)).text_color(t.text_3).child(sub.clone()))
+        })
+}
+
+fn stoppable_selection(selected: &[TriageRow]) -> Vec<TriageRow> {
+    selected.iter().filter(|r| r.state != "done" || !r.is_worker).cloned().collect()
+}
+
+fn idle_selection(selected: &[TriageRow]) -> Vec<TriageRow> {
+    selected.iter().filter(|r| r.state == "idle").cloned().collect()
+}
+
+fn agent_toolbar(app: &SeimeiApp, all: &[TriageRow], cx: &mut Context<SeimeiApp>) -> Option<Div> {
+    let selected: Vec<TriageRow> = all.iter().filter(|r| app.state.agents_selected.contains(&r.key)).cloned().collect();
+    if selected.is_empty() {
+        return None;
+    }
+    let t = &app.theme;
+    let workers: Vec<TriageRow> = selected.iter().filter(|r| r.is_worker).cloned().collect();
+    let all_quiet = !workers.is_empty() && workers.iter().all(|r| r.quiet);
+    let stoppable: Vec<TriageRow> = stoppable_selection(&selected);
+    let idle: Vec<TriageRow> = idle_selection(&selected);
+    let lead = selected.iter().find(|r| r.role == "lead").cloned();
+    let main_stop: Vec<TriageRow> = idle.clone();
+
+    let mut inner = div().row(2.0).p(px(6.0)).rounded(px(999.0)).bg(t.container_highest).shadow_lg();
+
+    let workers_q = workers.clone();
+    let quiet_next = !all_quiet;
+    let (q_bg, q_fg) = if all_quiet { (t.primary, t.on_primary) } else { (t.container_highest, t.text_2) };
+    inner = inner.child(
+        toolbar_btn("ag-tb-quiet".into(), Some(if all_quiet { "Quiet on" } else { "Quiet" }), None, q_bg, q_fg, t)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if workers_q.is_empty() {
+                    app.show_snack("Select a worker to quiet".into(), None, cx);
+                } else {
+                    app.set_agent_rows_quiet(&workers_q, quiet_next, cx);
+                }
+            })),
+    );
+    let sel_keys: Vec<String> = selected.iter().map(|r| r.key.clone()).collect();
+    inner = inner.child(
+        toolbar_btn("ag-tb-peek-all".into(), Some("Peek all"), Some(Icon::Eye), t.container_highest, t.text_2, t)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.peek_agent_keys(sel_keys.clone(), cx);
+            })),
+    );
+    let main_clone = main_stop.clone();
+    let stop_main = toolbar_btn(
+        "ag-tb-stop".into(),
+        Some("Stop idle"),
+        Some(Icon::StopSquare),
+        t.error_container,
+        t.on_error_container,
+        t,
+    )
+    .rounded_tl(px(999.0))
+    .rounded_tr(px(4.0))
+    .rounded_bl(px(999.0))
+    .rounded_br(px(4.0))
+    .on_click(cx.listener(move |app, _, _, cx| {
+        if main_clone.is_empty() {
+            app.show_snack("Nothing idle to stop".into(), None, cx);
+        } else {
+            app.stop_triage_rows(&main_clone, "Stopped", cx);
+        }
+    }));
+    let stop_trail = toolbar_btn(
+        "ag-tb-stop-more".into(),
+        None,
+        Some(Icon::ChevronDown),
+        t.error_container,
+        t.on_error_container,
+        t,
+    )
+    .rounded_tl(px(4.0))
+    .rounded_tr(px(999.0))
+    .rounded_bl(px(4.0))
+    .rounded_br(px(999.0))
+    .on_click(cx.listener(|app, _, _, cx| {
+        app.state.agents_stop_menu_open = !app.state.agents_stop_menu_open;
+        cx.notify();
+    }));
+    let mut split = div().relative().row(2.0).child(stop_main).child(stop_trail);
+    if app.state.agents_stop_menu_open {
+        let mut menu = div()
+            .absolute()
+            .bottom(px(58.0))
+            .right(px(0.0))
+            .w(px(240.0))
+            .p(px(6.0))
+            .rounded(px(M3Shape::LG))
+            .bg(t.container_highest)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        let idle_sub = idle.len();
+        let idle_list = main_stop.clone();
+        menu = menu.child(
+            stop_menu_row("ag-stop-idle".into(), "Stop idle".into(), format!("{idle_sub} selected"), false, t)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.state.agents_stop_menu_open = false;
+                    if idle_list.is_empty() {
+                        app.show_snack("Nothing idle to stop".into(), None, cx);
+                    } else {
+                        app.stop_triage_rows(&idle_list, "Stopped", cx);
+                    }
+                })),
+        );
+        let all_list = stoppable.clone();
+        let all_n = stoppable.len();
+        menu = menu.child(
+            stop_menu_row(
+                "ag-stop-all".into(),
+                format!("Stop all {all_n}"),
+                "Stop every active agent in the selection".into(),
+                true,
+                t,
+            )
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.state.agents_stop_menu_open = false;
+                app.stop_triage_rows(&all_list, "Stopped", cx);
+            })),
+        );
+        if let Some(lead_row) = lead {
+            let wid = lead_row.worker_id.clone();
+            menu = menu.child(
+                stop_menu_row("ag-stop-open-lead".into(), "Open lead".into(), String::new(), false, t).on_click(
+                    cx.listener(move |app, _, _, cx| {
+                        app.state.agents_stop_menu_open = false;
+                        if let Some(id) = wid.clone() {
+                            app.open_worker_detail(id, cx);
+                        }
+                    }),
+                ),
+            );
+        }
+        split = split.child(menu);
+    }
+    inner = inner.child(split);
+    inner = inner.child(
+        toolbar_btn("ag-tb-clear".into(), None, Some(Icon::Close), t.container_highest, t.text_2, t)
+            .on_click(cx.listener(|app, _, _, cx| app.clear_agent_selection(cx))),
+    );
+    Some(div().absolute().left_0().right_0().bottom(px(16.0)).flex().justify_center().child(inner))
 }
 
 pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
@@ -250,6 +1475,7 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
     };
 
     let mut content = div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col();
+    let mut toolbar: Option<Div> = None;
 
     if show_arch {
         let count_lbl = if !query_raw.is_empty() {
@@ -304,52 +1530,56 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
             }
             content = content.child(agent_row_group(app, &items, now, &query_raw, pause_anim, cx));
         }
-    } else if items.is_empty() && archived_count == 0 {
-        content = content.child(empty_state("No shikigami or sessions yet", "", t));
     } else {
-        let mut groups: Vec<(String, Vec<&AgentRowData>)> = Vec::new();
-        for item in &items {
-            let proj = item.project.trim();
-            let key = if proj.is_empty() { "General".to_string() } else { proj.to_string() };
-            if let Some((_, rows)) = groups.iter_mut().find(|(p, _)| p == &key) {
-                rows.push(item);
+        let view = view_normalized(&app.state.agents_view);
+        let mut all: Vec<&AgentRowData> = items.to_vec();
+        all.sort_by(|a, b| agent_order(a, b));
+        let triage: Vec<TriageRow> = all.iter().map(|r| TriageRow::from_row(r)).collect();
+
+        content = content.child(render_agents_head(app, view, cx)).child(if view == "status" {
+            let head = div()
+                .w_full()
+                .px(px(4.0))
+                .pt(px(2.0))
+                .pb(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(render_health_pills(&all, t))
+                .child(div().flex_1().child(render_health_strip(&all, t)));
+            let mut col = div().w_full().flex().flex_col().child(head);
+            if all.is_empty() {
+                col = col.child(empty_state("No active agents", "Spawn an agent from a project to get started.", t));
             } else {
-                groups.push((key, vec![item]));
+                let mut grp = div().flex().flex_col().gap(px(2.0));
+                for (idx, item) in all.iter().enumerate() {
+                    grp = grp.child(render_grouped_row(
+                        app,
+                        item,
+                        idx,
+                        all.len(),
+                        now,
+                        GroupedRowOpts { child: false, children_count: 0 },
+                        cx,
+                    ));
+                }
+                col = col.child(grp);
             }
-        }
-        groups.sort_by(|(pa, ra), (pb, rb)| {
-            let gen_a = pa == "General";
-            let gen_b = pb == "General";
-            let active_a = ra.iter().any(|r| r.state == "ask" || r.state == "work");
-            let active_b = rb.iter().any(|r| r.state == "ask" || r.state == "work");
-            gen_a
-                .cmp(&gen_b)
-                .then_with(|| active_b.cmp(&active_a))
-                .then_with(|| pa.to_lowercase().cmp(&pb.to_lowercase()))
+            col
+        } else {
+            let mut col = div().w_full().flex().flex_col();
+            for group in build_agent_groups(&all, view) {
+                col = col.child(render_agent_group(app, view, &group.title, &group.rows, now, cx));
+            }
+            if all.is_empty() {
+                col = col.child(empty_state(
+                    "No agents or sessions yet",
+                    "Spawn an agent from a project to get started.",
+                    t,
+                ));
+            }
+            col
         });
-        for (project, group_items) in groups {
-            let active = group_items.iter().filter(|r| r.state == "ask" || r.state == "work").count();
-            let count_lbl =
-                if active > 0 { format!("{active} active") } else { format!("{} agents", group_items.len()) };
-            content = content.child(
-                div()
-                    .w_full()
-                    .mt(px(18.0))
-                    .mb(px(8.0))
-                    .px(px(16.0))
-                    .row(0.0)
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        M3Type::TITLE_SM
-                            .apply(div().text_color(t.text_3))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(project),
-                    )
-                    .child(M3Type::LABEL_MD.apply(div().font(tabular_font()).text_color(t.text_3)).child(count_lbl)),
-            );
-            content = content.child(agent_row_group(app, &group_items, now, "", pause_anim, cx));
-        }
 
         if archived_count > 0 {
             let noun = if archived_count == 1 { "agent" } else { "agents" };
@@ -388,9 +1618,10 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
                     .child(icon(Icon::ChevronRight, 20.0, t.text_3)),
             );
         }
+        toolbar = agent_toolbar(app, &triage, cx);
     }
 
-    div().relative().flex_1().min_h_0().flex().flex_col().child(crate::smooth_scroll::bind(
+    let mut root = div().relative().flex_1().min_h_0().flex().flex_col().child(crate::smooth_scroll::bind(
         div()
             .id("agents-scroll")
             .flex_1()
@@ -398,11 +1629,15 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
             .overflow_y_scroll()
             .px(px(16.0))
             .pt(px(4.0))
-            .pb(px(40.0))
+            .pb(px(96.0))
             .child(content),
         crate::smooth_scroll::PAGE,
         &app.page_scroll,
-    ))
+    ));
+    if let Some(tb) = toolbar {
+        root = root.child(tb);
+    }
+    root
 }
 
 fn agent_section_heading(title: &'static str, mt: f32, color: gpui::Hsla) -> Div {
@@ -538,7 +1773,10 @@ fn render_agent_row(
         let s = s.bg(hover_bg);
         if reduced { s } else { s.rounded(px(M3Shape::MD)) }
     })
-    .active(move |s| s.bg(press_bg))
+    .active(move |s| {
+        let s = s.bg(press_bg);
+        if reduced { s } else { s.rounded(px(M3Shape::LG)) }
+    })
     .on_click(cx.listener(move |app, _, _, cx| {
         if is_w {
             if let Some(id) = &wid {
@@ -2530,6 +3768,109 @@ mod tests {
         let (arch_rows, _) = collect_agent_rows(&live, &all, &[], &prefs, true, 1000.0);
         assert_eq!(arch_rows.len(), 1);
         assert_eq!(arch_rows[0].name, "gamma");
+    }
+
+    fn test_row(key: &str, name: &str, project: &str, state: &'static str, end: &str, since: f64) -> AgentRowData {
+        AgentRowData {
+            key: key.into(),
+            is_worker: true,
+            worker_id: Some(key.trim_start_matches("w-").to_string()),
+            session_pid: None,
+            name: name.into(),
+            project: project.into(),
+            workspace_id: String::new(),
+            workspace_name: String::new(),
+            cohort: String::new(),
+            line: String::new(),
+            card: String::new(),
+            question: String::new(),
+            summary: String::new(),
+            doing: None,
+            cwd: String::new(),
+            role: String::new(),
+            parent_id: String::new(),
+            state,
+            end: end.into(),
+            bad: end == "failed",
+            quiet: false,
+            archived: false,
+            fresh: false,
+            since,
+            search_haystack: String::new(),
+        }
+    }
+
+    #[test]
+    fn grouped_agents_rank_sort_health_and_group_order() {
+        let rows = [
+            test_row("w-done", "done", "alpha", "done", "done", 400.0),
+            test_row("w-run2", "run2", "alpha", "work", "running", 150.0),
+            test_row("w-run1", "run1", "alpha", "work", "running", 250.0),
+            test_row("w-fail1", "fail1", "alpha", "done", "failed", 200.0),
+            test_row("w-fail2", "fail2", "alpha", "done", "failed", 300.0),
+            test_row("w-ask-new", "ask-new", "alpha", "ask", "asking", 120.0),
+            test_row("w-ask-old", "ask-old", "alpha", "ask", "asking", 90.0),
+            test_row("w-idle", "idle", "alpha", "idle", "idle", 50.0),
+        ];
+        let mut sorted: Vec<&AgentRowData> = rows.iter().collect();
+        sorted.sort_by(|a, b| agent_order(a, b));
+        let names: Vec<&str> = sorted.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["ask-old", "ask-new", "fail2", "fail1", "run1", "run2", "idle", "done"]);
+        assert_eq!((agent_rank(&rows[0]), agent_rank(&rows[7])), (4, 3));
+        let hc = agent_health(rows.iter());
+        assert_eq!((hc.ask, hc.failed, hc.run, hc.idle, hc.done), (2, 2, 2, 1, 1));
+
+        let mut general_ask = test_row("w-ga", "ga", "General", "ask", "asking", 10.0);
+        general_ask.parent_id.clear();
+        let alpha_fail = test_row("w-af", "af", "alpha", "done", "failed", 500.0);
+        let beta_run = test_row("w-br", "br", "beta", "work", "running", 600.0);
+        let refs = vec![&general_ask, &alpha_fail, &beta_run];
+        let groups = build_agent_groups(&refs, "project");
+        let titles: Vec<&str> = groups.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["General", "alpha", "beta"]);
+        let alpha_new = test_row("w-an", "an", "alpha", "work", "running", 900.0);
+        let alpha_old = test_row("w-ao", "ao", "alpha", "work", "running", 100.0);
+        let refs2 = vec![&alpha_fail, &alpha_old, &alpha_new];
+        let groups2 = build_agent_groups(&refs2, "project");
+        let alpha_rows: Vec<&str> = groups2[0].rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(alpha_rows, vec!["af", "an", "ao"]);
+    }
+
+    #[test]
+    fn grouped_agents_lead_nesting_rolls_deeper_descendants_to_one_level() {
+        let mut lead = test_row("w-lead", "lead", "alpha", "work", "running", 100.0);
+        lead.role = "lead".into();
+        let mut child = test_row("w-child", "child", "alpha", "work", "running", 110.0);
+        child.parent_id = "lead".into();
+        let mut grand = test_row("w-grand", "grand", "alpha", "done", "done", 120.0);
+        grand.parent_id = "child".into();
+        let mut orphan = test_row("w-root", "root", "alpha", "done", "done", 130.0);
+        orphan.parent_id = "missing".into();
+        let rows = vec![&lead, &child, &grand, &orphan];
+        let (roots, children) = agent_tree(&rows);
+        let root_names: Vec<&str> = roots.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(root_names, vec!["lead", "root"]);
+        let lead_kids: Vec<&str> = children.get("w-lead").unwrap().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(lead_kids, vec!["child", "grand"]);
+        assert!(!children.contains_key("w-child"));
+    }
+
+    #[test]
+    fn grouped_agents_stop_idle_never_selects_active_workers() {
+        let mut lead = test_row("w-lead", "lead", "alpha", "work", "running", 100.0);
+        lead.role = "lead".into();
+        let selected = vec![
+            TriageRow::from_row(&lead),
+            TriageRow::from_row(&test_row("w-fail", "fail", "alpha", "done", "failed", 90.0)),
+            TriageRow::from_row(&test_row("w-idle", "idle", "alpha", "idle", "idle", 80.0)),
+        ];
+        let idle = idle_selection(&selected);
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].key, "w-idle");
+        let stoppable = stoppable_selection(&selected);
+        assert_eq!(stoppable.len(), 2);
+        assert!(stoppable.iter().any(|r| r.key == "w-lead"));
+        assert!(!stoppable.iter().any(|r| r.key == "w-fail"));
     }
 
     #[test]

@@ -161,6 +161,10 @@ define_icons! {
         "2"
     ),
     Code => "icons/code.svg", stroke_svg!(r#"<path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/>"#, "2"),
+    Select => "icons/select.svg", stroke_svg!(
+        r#"<path d="M9 6h.01M9 12h.01M9 18h.01M15 6h.01M15 12h.01M15 18h.01"/>"#,
+        "2"
+    ),
     OpenDot => "icons/open-dot.svg", stroke_svg!(r#"<path d="M12 7.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z"/>"#, "2"),
     Info => "icons/info.svg", stroke_svg!(r#"<path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 7.5v.01"/>"#, "2"),
     Key => "icons/key.svg", stroke_svg!(

@@ -5,16 +5,19 @@ use std::collections::HashMap;
 
 use gpui::prelude::*;
 use gpui::{Context, Div, ElementId, Entity, FontWeight, SharedString, div, px};
+use seimei_client::models::canonical_harness_id;
 use serde_json::{Map, Value, json};
 
 use crate::app::SeimeiApp;
+use crate::assets::{Icon, icon};
+use crate::components::harness_picker::{PickerValues, effective_entries, effort_chip_label, render_harness_picker};
 use crate::components::input::TextInput;
 use crate::components::widgets::{
-    connected_segmented_button, filled_pill, m3_switch, modal_sheet, text_btn, tonal_pill,
+    StyledExt, connected_segmented_button, filled_pill, m3_switch, modal_sheet, text_btn, tonal_pill,
 };
 use crate::motion::{effects_fast, is_reduced_motion, spatial_fast};
 use crate::shapes::animated_chevron;
-use crate::theme::{M3Shape, mono_font, state_layer_hover, state_layer_press};
+use crate::theme::{M3Shape, M3Type, SeimeiTheme, mono_font, state_layer_hover, state_layer_press};
 
 const BUILTIN_PLUGINS: [&str; 6] = ["desktop", "browser", "music", "queue", "watch", "peers"];
 static THEME_PRESET_OPTS: [(&str, &str); 7] = [
@@ -105,7 +108,7 @@ static AGENT_FIELDS: &[Field] = &[
     txt("label", "Label", "Codex"),
     txt("command", "Command", "dsh"),
     argsf("args", "Arguments (space-separated)", "--profile acp"),
-    enumf("protocol", "Protocol", &PROTOCOL_OPTS, "acp"),
+    enumf("protocol", "Protocol", &PROTOCOL_OPTS, ""),
     txt("model", "Default model", ""),
     listf("models", "Models (comma-separated)", ""),
     listf("efforts", "Efforts (comma-separated)", ""),
@@ -371,9 +374,20 @@ fn field_form_value(f: &Field, raw: Option<&Value>) -> Value {
 
 fn keep_agent_extras(src: &Map<String, Value>, dst: &mut Map<String, Value>) {
     for (k, v) in src {
-        if k != "name" && !AGENT_FIELDS.iter().any(|f| f.key == k) {
+        if k != "name" && !k.starts_with("__") && !AGENT_FIELDS.iter().any(|f| f.key == k) {
             dst.insert(k.clone(), v.clone());
         }
+    }
+}
+
+/// Renders a command config value (string or argv array) as an editable text line.
+fn command_display(raw: Option<&Value>) -> String {
+    match raw {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(a)) => {
+            join_shell_args(&a.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>())
+        }
+        _ => String::new(),
     }
 }
 
@@ -391,6 +405,11 @@ pub(crate) fn make_form_draft(cfg: &Value) -> Value {
         for f in *fields {
             obj.insert(f.key.to_string(), field_form_value(f, cfg[*sec_id].get(f.key)));
         }
+        if (*sec_id == "dispatcher" || *sec_id == "workers")
+            && let Some(h) = obj.get("harness").and_then(Value::as_str)
+        {
+            obj.insert("harness".into(), json!(canonical_harness_id(h)));
+        }
         d[*sec_id] = Value::Object(obj);
     }
     let mut agents = Vec::new();
@@ -406,6 +425,9 @@ pub(crate) fn make_form_draft(cfg: &Value) -> Value {
             }
             if let Some(src) = src.as_object() {
                 keep_agent_extras(src, &mut a);
+            }
+            for key in ["account_command", "usage_command"] {
+                a.insert(format!("__{key}"), json!(command_display(src.get(key))));
             }
             agents.push(Value::Object(a));
         }
@@ -462,10 +484,28 @@ pub(crate) fn draft_to_payload(d: &Value) -> Result<Value, String> {
             }
             let mut obj = Map::new();
             for f in AGENT_FIELDS {
-                obj.insert(f.key.to_string(), parse_field(f, &a[f.key], &format!("agents.{name}"))?);
+                let val = parse_field(f, &a[f.key], &format!("agents.{name}"))?;
+                let empty_str = val.as_str().is_some_and(|s| s.is_empty());
+                let empty_arr = val.as_array().is_some_and(|v| v.is_empty());
+                if empty_str || empty_arr {
+                    continue;
+                }
+                obj.insert(f.key.to_string(), val);
             }
             if let Some(src) = a.as_object() {
                 keep_agent_extras(src, &mut obj);
+            }
+            for key in ["account_command", "usage_command"] {
+                let display = draft_str(a.get(format!("__{key}").as_str()).unwrap_or(&Value::Null)).trim().to_string();
+                let original = command_display(a.get(key)).trim().to_string();
+                if display == original {
+                    continue;
+                }
+                if display.is_empty() {
+                    obj.remove(key);
+                } else {
+                    obj.insert(key.to_string(), json!(display));
+                }
             }
             agents.insert(name.to_string(), Value::Object(obj));
         }
@@ -793,6 +833,18 @@ fn set_agent_field(draft: &mut Value, idx: usize, key: &'static str, value: Valu
     }
 }
 
+fn set_agent_draft_key(draft: &mut Value, idx: usize, key: &str, value: Value) {
+    if let Some(obj) = draft
+        .as_object_mut()
+        .and_then(|o| o.get_mut("agents"))
+        .and_then(Value::as_array_mut)
+        .and_then(|a| a.get_mut(idx))
+        .and_then(Value::as_object_mut)
+    {
+        obj.insert(key.to_string(), value);
+    }
+}
+
 fn render_config_field(
     app: &SeimeiApp,
     f: &'static Field,
@@ -839,26 +891,117 @@ fn render_field(app: &SeimeiApp, sec_id: &'static str, f: &'static Field, cx: &m
     )
 }
 
+fn agent_field(key: &'static str) -> &'static Field {
+    AGENT_FIELDS.iter().find(|f| f.key == key).expect("known agent field")
+}
+
+fn render_agent_chips(
+    app: &SeimeiApp,
+    idx: usize,
+    field_key: &'static str,
+    options: &[String],
+    current: &str,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let t = &app.theme;
+    let mut row = div().w_full().flex().flex_wrap().gap(px(6.0));
+    for (ci, value) in options.iter().enumerate() {
+        let on = value == current;
+        let bg = if on { t.primary } else { t.container };
+        let fg = if on { t.on_primary } else { t.text_2 };
+        let label = if field_key == "default_effort" { effort_chip_label(value) } else { value.clone() };
+        let id = format!("cfg-ag-{idx}-{field_key}-{ci}");
+        let pick = value.clone();
+        row = row.child(config_chip(id, &label, bg, fg, on, true).on_click(cx.listener(move |app, _, _, cx| {
+            set_agent_field(&mut app.state.config_form_draft, idx, field_key, json!(pick));
+            mark_config_dirty(app, cx);
+        })));
+    }
+    row
+}
+
+fn render_config_fold(
+    app: &SeimeiApp,
+    fold_key: String,
+    title: &str,
+    cx: &mut Context<SeimeiApp>,
+    body: impl FnOnce(&mut Context<SeimeiApp>) -> Div,
+) -> Div {
+    let t = &app.theme;
+    let open = app.state.config_folds.contains(&fold_key);
+    let id = format!("cfg-fold-{fold_key}");
+    let key_toggle = fold_key.clone();
+    let mut header = div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .w_full()
+        .min_h(px(44.0))
+        .row(6.0)
+        .cursor_pointer()
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if !app.state.config_folds.remove(&key_toggle) {
+                app.state.config_folds.insert(key_toggle.clone());
+            }
+            cx.notify();
+        }))
+        .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 16.0, t.text_3))
+        .child(M3Type::LABEL_LG.apply(div().text_color(t.text_2)).child(title.to_string()));
+    if open {
+        header = header.child(div().flex_1());
+    }
+    let mut wrap = div().w_full().flex().flex_col().rounded(px(M3Shape::MD)).bg(t.container).child(header);
+    if open {
+        wrap = wrap.child(div().w_full().px(px(12.0)).pb(px(12.0)).flex().flex_col().gap(px(8.0)).child(body(cx)));
+    }
+    wrap
+}
+
 fn render_agent_card(app: &SeimeiApp, idx: usize, a: &Value, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let title = draft_str(&a["name"]);
-    let card_title = if title.trim().is_empty() { "New agent".to_string() } else { title };
-    let mut card = div()
-        .w_full()
-        .p(px(12.0))
-        .rounded(px(M3Shape::MD))
-        .bg(t.container)
-        .border_1()
-        .border_color(t.outline_variant)
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
+    let label_raw = draft_str(&a["label"]);
+    let clean_label = canonical_harness_id(&label_raw);
+    let card_title = if !clean_label.is_empty() {
+        clean_label
+    } else if title.trim().is_empty() {
+        "New agent".to_string()
+    } else {
+        canonical_harness_id(&title)
+    };
+    let models = csv_list(&draft_str(&a["models"]));
+    let efforts = csv_list(&draft_str(&a["efforts"]));
+    let account_raw = draft_str(&a["__account_command"]);
+    let account_trimmed = account_raw.trim().to_string();
+    let mut card =
+        div().w_full().p(px(12.0)).rounded(px(M3Shape::MD)).bg(t.container_high).flex().flex_col().gap(px(8.0)).child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(card_title))
+                .child(
+                    div()
+                        .row(8.0)
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .truncate()
+                                .child(card_title),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(8.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(t.container)
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .text_color(t.text_3)
+                                .child(title.clone()),
+                        ),
+                )
                 .child(
                     text_btn(ElementId::Name(SharedString::from(format!("cfg-ag-rm-{idx}"))), "Remove", true, t)
                         .h(px(32.0))
@@ -873,9 +1016,9 @@ fn render_agent_card(app: &SeimeiApp, idx: usize, a: &Value, cx: &mut Context<Se
                         })),
                 ),
         );
-    for f in AGENT_FIELDS {
+    let field = |f: &'static Field, card: Div, cx: &mut Context<SeimeiApp>| -> Div {
         let cur = &a[f.key];
-        card = card.child(render_config_field(
+        card.child(render_config_field(
             app,
             f,
             cur,
@@ -883,8 +1026,153 @@ fn render_agent_card(app: &SeimeiApp, idx: usize, a: &Value, cx: &mut Context<Se
             format!("ag.{idx}.{}", f.key),
             move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, f.key, v),
             cx,
-        ));
+        ))
+    };
+    card = field(agent_field("label"), card, cx);
+    if !models.is_empty() {
+        let current = draft_str(&a["model"]);
+        let chips = render_agent_chips(app, idx, "model", &models, &current, cx);
+        card = card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(t.text_3).child("Model"))
+                .child(chips),
+        );
+    } else {
+        card = field(agent_field("model"), card, cx);
     }
+    card = field(agent_field("models"), card, cx);
+    if !efforts.is_empty() {
+        let current = draft_str(&a["default_effort"]);
+        let chips = render_agent_chips(app, idx, "default_effort", &efforts, &current, cx);
+        card = card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(t.text_3).child("Effort"))
+                .child(chips),
+        );
+    } else {
+        card = field(agent_field("default_effort"), card, cx);
+    }
+    card = field(agent_field("efforts"), card, cx);
+    let account_key = format!("ag.{idx}.__account_command");
+    card = card.child(render_text_field(
+        app,
+        &account_key,
+        "Account helper",
+        "optional account helper path",
+        &account_raw,
+        move |app, v| {
+            set_agent_draft_key(&mut app.state.config_form_draft, idx, "__account_command", json!(v));
+        },
+        cx,
+    ));
+    if !account_trimmed.is_empty() {
+        card = card.child(
+            div()
+                .row(8.0)
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(t.primary_container)
+                        .text_size(px(11.0))
+                        .line_height(px(16.0))
+                        .text_color(t.on_primary_container)
+                        .child("Account cascade"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(t.text_3)
+                        .child("Auto (best quota) or a named account from account_command"),
+                ),
+        );
+    }
+    let transport_body = |cx: &mut Context<SeimeiApp>| {
+        let current_protocol = draft_str(&a["protocol"]);
+        let protocol = render_choice_field(
+            app,
+            &format!("cfg-ag-{idx}-protocol"),
+            "Protocol",
+            &current_protocol,
+            &PROTOCOL_OPTS,
+            move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, "protocol", json!(v)),
+            cx,
+        );
+        let command = render_config_field(
+            app,
+            agent_field("command"),
+            &a["command"],
+            format!("cfg-ag-{idx}-command"),
+            format!("ag.{idx}.command"),
+            move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, "command", v),
+            cx,
+        );
+        let args = render_config_field(
+            app,
+            agent_field("args"),
+            &a["args"],
+            format!("cfg-ag-{idx}-args"),
+            format!("ag.{idx}.args"),
+            move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, "args", v),
+            cx,
+        );
+        div().w_full().flex().flex_col().gap(px(8.0)).child(protocol).child(command).child(args)
+    };
+    card = card.child(render_config_fold(app, format!("agent:{idx}:transport"), "Transport", cx, transport_body));
+    let usage_body = |cx: &mut Context<SeimeiApp>| {
+        let usage_cur = render_config_field(
+            app,
+            agent_field("usage"),
+            &a["usage"],
+            format!("cfg-ag-{idx}-usage"),
+            format!("ag.{idx}.usage"),
+            move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, "usage", v),
+            cx,
+        );
+        let usage_cmd_key = format!("ag.{idx}.__usage_command");
+        let usage_cmd = render_text_field(
+            app,
+            &usage_cmd_key,
+            "Usage command",
+            "usage helper --json",
+            &draft_str(&a["__usage_command"]),
+            move |app, v| {
+                set_agent_draft_key(&mut app.state.config_form_draft, idx, "__usage_command", json!(v));
+            },
+            cx,
+        );
+        let timeout = render_config_field(
+            app,
+            agent_field("usage_timeout_secs"),
+            &a["usage_timeout_secs"],
+            format!("cfg-ag-{idx}-usage_timeout"),
+            format!("ag.{idx}.usage_timeout_secs"),
+            move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, "usage_timeout_secs", v),
+            cx,
+        );
+        let ttl = render_config_field(
+            app,
+            agent_field("usage_ttl_secs"),
+            &a["usage_ttl_secs"],
+            format!("cfg-ag-{idx}-usage_ttl"),
+            format!("ag.{idx}.usage_ttl_secs"),
+            move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, "usage_ttl_secs", v),
+            cx,
+        );
+        div().w_full().flex().flex_col().gap(px(8.0)).child(usage_cur).child(usage_cmd).child(timeout).child(ttl)
+    };
+    card = card.child(render_config_fold(app, format!("agent:{idx}:usage"), "Usage hook", cx, usage_body));
     card
 }
 
@@ -946,6 +1234,39 @@ fn render_section_body(
     }
     let mut col = div().flex().flex_col().gap(px(10.0));
     for f in fields {
+        if sec_id == "dispatcher" && matches!(f.key, "model" | "effort") {
+            continue;
+        }
+        if (sec_id == "dispatcher" && f.key == "harness") || (sec_id == "workers" && f.key == "harness") {
+            let is_dispatcher = sec_id == "dispatcher";
+            let entries = effective_entries(&app.state);
+            let draft = &app.state.config_form_draft[sec_id];
+            let values = PickerValues {
+                harness: draft["harness"].as_str().unwrap_or("").to_string(),
+                model: if is_dispatcher { draft["model"].as_str().unwrap_or("").to_string() } else { String::new() },
+                effort: if is_dispatcher { draft["effort"].as_str().unwrap_or("").to_string() } else { String::new() },
+                account: "auto".into(),
+            };
+            let picker = render_harness_picker(
+                app,
+                &entries,
+                &values,
+                is_dispatcher,
+                false,
+                if is_dispatcher { "cfg-dispatcher" } else { "cfg-workers" },
+                f.label,
+                cx,
+                move |app, action, cx| {
+                    if is_dispatcher {
+                        app.apply_config_dispatcher_picker(action, cx);
+                    } else {
+                        app.apply_config_workers_picker(action, cx);
+                    }
+                },
+            );
+            col = col.child(render_text_label_block(f.label, picker, t));
+            continue;
+        }
         col = col.child(render_field(app, sec_id, f, cx));
     }
     if sec_id == "asr" {
@@ -962,6 +1283,16 @@ fn render_section_body(
         }
     }
     col
+}
+
+fn render_text_label_block(label: &str, field: Div, t: &SeimeiTheme) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(t.text_3).child(label.to_string()))
+        .child(field)
 }
 
 fn mask_config_path(path: &str) -> String {
@@ -1406,6 +1737,62 @@ enabled = ["desktop", "watch"]
             draft_to_payload(&parsed).unwrap()["config"]["agents"]["custom"]["usage_command"],
             json!(["/bin/usage", "--json"])
         );
+    }
+
+    #[test]
+    fn agent_card_fold_roundtrip_preserves_unknown_and_array_fields_without_empty_commands() {
+        let cfg = json!({
+            "dispatcher": { "harness": "acp:codex", "model": "m2", "effort": "high" },
+            "workers": { "harness": "acp:codex" },
+            "agents": {
+                "codex": {
+                    "label": "Codex",
+                    "command": ["/usr/bin/codex"],
+                    "args": ["--fast", "", "two words"],
+                    "protocol": "codex",
+                    "models": ["m1", "m2"],
+                    "efforts": ["low", "high"],
+                    "model": "m2",
+                    "default_effort": "high",
+                    "account_command": ["/bin/account", "--json"],
+                    "usage_command": "/bin/usage --json",
+                    "env": ["A=1", "B=2"],
+                    "unknown_table": { "keep": true }
+                }
+            }
+        });
+        let mut draft = make_form_draft(&cfg);
+        assert_eq!(draft["dispatcher"]["harness"], "codex");
+        assert_eq!(draft["workers"]["harness"], "codex");
+        assert_eq!(draft["agents"][0]["__account_command"], "/bin/account --json");
+        assert_eq!(draft["agents"][0]["__usage_command"], "/bin/usage --json");
+        let payload = draft_to_payload(&draft).expect("valid payload");
+        let agent = &payload["config"]["agents"]["codex"];
+        assert_eq!(agent["account_command"], json!(["/bin/account", "--json"]));
+        assert_eq!(agent["usage_command"], json!("/bin/usage --json"));
+        assert_eq!(agent["env"], json!(["A=1", "B=2"]));
+        assert_eq!(agent["unknown_table"], json!({"keep": true}));
+        assert_eq!(agent["args"], json!(["--fast", "", "two words"]));
+
+        draft["agents"][0]["__account_command"] = json!("/bin/account --labelled");
+        let payload = draft_to_payload(&draft).expect("valid payload");
+        assert_eq!(payload["config"]["agents"]["codex"]["account_command"], json!("/bin/account --labelled"));
+        draft["agents"][0]["__account_command"] = json!("   ");
+        let payload = draft_to_payload(&draft).expect("valid payload");
+        assert!(payload["config"]["agents"]["codex"].get("account_command").is_none());
+
+        let mut plain = cfg.clone();
+        plain["agents"]["plain"] = json!({
+            "command": "", "args": [], "protocol": "", "label": "", "model": "", "models": [], "efforts": []
+        });
+        let draft = make_form_draft(&plain);
+        let payload = draft_to_payload(&draft).expect("valid payload");
+        let plain_payload = &payload["config"]["agents"]["plain"];
+        for key in
+            ["command", "args", "protocol", "label", "model", "models", "efforts", "account_command", "usage_command"]
+        {
+            assert!(plain_payload.get(key).is_none(), "empty {key} must not be emitted");
+        }
     }
 
     #[test]

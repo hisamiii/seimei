@@ -65,6 +65,12 @@ pub struct UiPrefs {
     pub last_server: Option<String>,
     #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
     pub closed_thread_groups: Vec<String>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    pub agents_view: String,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "HashMap::is_empty")]
+    pub agents_collapsed: HashMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summon_harness: Option<String>,
 }
 
 impl Default for UiPrefs {
@@ -80,6 +86,9 @@ impl Default for UiPrefs {
             open_projects: Vec::new(),
             last_server: None,
             closed_thread_groups: Vec::new(),
+            agents_view: "project".into(),
+            agents_collapsed: HashMap::new(),
+            summon_harness: None,
         }
     }
 }

@@ -12,14 +12,14 @@ use seimei_client::format::{now_ms, now_secs, phase_ms, shape_of, short_elapsed,
 use crate::app::SeimeiApp;
 use crate::app::header::seimei_news_count;
 use crate::assets::{Icon, icon};
-use crate::components::widgets::{count_badge, focus_ring_style};
+use crate::components::widgets::{StyledExt, count_badge, focus_ring_style};
 use crate::motion::{drawer_enter_animation, effects_fast, is_reduced_motion, scrim_fade_animation};
 use crate::shapes::{circular_ring_animated, shaped_badge};
 use crate::state::{ChatLane, DetailKind, Tab};
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
 
 const RECENT_THREADS: usize = 3;
-const RECENT_AGENTS: usize = 4;
+const RECENT_AGENTS: usize = 3;
 const WATCH_REFRESH_THROTTLE_MS: u64 = 3000;
 
 static LAST_WATCH_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
@@ -186,24 +186,117 @@ fn drawer_item(id: impl Into<ElementId>, active: bool, t: &SeimeiTheme) -> State
     M3Type::LABEL_LG.apply(drawer_button(id, 52.0, 26.0, 12.0, bg, fg, fg, t))
 }
 
-fn section_head(id: impl Into<ElementId>, label: &'static str, active: bool, t: &SeimeiTheme) -> Stateful<Div> {
-    let fg = if active { t.on_primary_container } else { t.text_3 };
-    let sl_fg = if active { fg } else { t.text };
-    let bg = if active { t.primary_container } else { sl_fg.with_alpha(0.0) };
-    let chev_color = if active { fg } else { fg.with_alpha(0.7) };
-    M3Type::LABEL_MD
-        .apply(drawer_button(id, 48.0, 24.0, 4.0, bg, fg, sl_fg, t))
-        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-        .child(label)
-        .child(icon(Icon::ChevronRight, 18.0, chev_color))
-}
-
 fn divider(t: &SeimeiTheme) -> Div {
     div().mx(px(16.0)).my(px(6.0)).h(px(1.0)).bg(t.container_high)
 }
 
 fn trailing_meta(text: String, color: gpui::Hsla) -> Div {
     div().flex_none().font(tabular_font()).text_size(px(12.0)).line_height(px(16.0)).text_color(color).child(text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RailSection {
+    Projects,
+    Agents,
+}
+
+fn rail_section_header(
+    app: &SeimeiApp,
+    cx: &mut Context<SeimeiApp>,
+    id_prefix: &'static str,
+    section: RailSection,
+    open: bool,
+    count: usize,
+) -> Div {
+    let t = &app.theme;
+    let active = match section {
+        RailSection::Projects => app.state.tab == Tab::Threads && app.state.detail.is_none(),
+        RailSection::Agents => app.state.tab == Tab::Agents && app.state.detail.is_none(),
+    };
+    let fg = if active { t.on_primary_container } else { t.text_2 };
+    let hover = state_layer_hover(t.text, t.container);
+    let toggle = div()
+        .id(ElementId::Name(SharedString::from(format!("{id_prefix}-toggle"))))
+        .flex_1()
+        .min_w_0()
+        .min_h(px(44.0))
+        .px(px(4.0))
+        .rounded(px(16.0))
+        .row(6.0)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_click(cx.listener(move |app, _, _, cx| match section {
+            RailSection::Projects => {
+                app.state.rail_projects_open = !app.state.rail_projects_open;
+                cx.notify();
+            }
+            RailSection::Agents => {
+                app.state.rail_agents_open = !app.state.rail_agents_open;
+                cx.notify();
+            }
+        }))
+        .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 16.0, t.text_3))
+        .child(
+            M3Type::TITLE_SM
+                .apply(div().flex_1().min_w_0().text_color(fg).font_weight(FontWeight::SEMIBOLD).truncate())
+                .child(match section {
+                    RailSection::Projects => "Projects",
+                    RailSection::Agents => "Agents",
+                }),
+        )
+        .when(count > 0, |el| el.child(count_badge(count as u32, false, t)));
+    let page_bg = if active { t.primary_container } else { t.text_3.with_alpha(0.0) };
+    let page_fg = if active { t.on_primary_container } else { t.text_3 };
+    let page_hover = state_layer_hover(page_fg, if active { t.primary_container } else { t.container });
+    let tab = match section {
+        RailSection::Projects => Tab::Threads,
+        RailSection::Agents => Tab::Agents,
+    };
+    let page_btn = div()
+        .id(ElementId::Name(SharedString::from(format!("nav-{id_prefix}"))))
+        .size(px(40.0))
+        .flex_none()
+        .rounded_full()
+        .bg(page_bg)
+        .flex_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(page_hover))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if tab == Tab::Threads {
+                app.state.threads_show_archived = false;
+            }
+            handle_nav_tab_click(app, tab, cx);
+        }))
+        .child(icon(Icon::ChevronRight, 18.0, page_fg));
+    div().w_full().min_h(px(44.0)).row(4.0).child(toggle).child(page_btn)
+}
+
+fn drawer_sub_item(id: impl Into<ElementId>, active: bool, t: &SeimeiTheme) -> Stateful<Div> {
+    let fg = if active { t.on_primary_container } else { t.text_2 };
+    let bg = if active { t.primary_container } else { fg.with_alpha(0.0) };
+    M3Type::BODY_MD.apply(drawer_button(id, 44.0, 22.0, 10.0, bg, fg, fg, t))
+}
+
+fn drawer_compact_destination(
+    id: &'static str,
+    label: &'static str,
+    ic: Icon,
+    active: bool,
+    t: &SeimeiTheme,
+) -> Stateful<Div> {
+    drawer_item(id, active, t)
+        .child(icon(ic, 22.0, if active { t.on_primary_container } else { t.text_3 }))
+        .child(div().flex_1().truncate().child(label))
+}
+
+fn active_agents_count(app: &SeimeiApp) -> usize {
+    let workers = app.state.workers.iter().filter(|w| {
+        !w.archived && !w.state.is_empty() && matches!(w.state.as_str(), "asking" | "running" | "starting")
+    });
+    let sessions = app.state.sessions.iter().filter(|s| {
+        !s.archived && (s.state.starts_with("waiting") || s.ask.is_some() || s.state == "busy" || s.state == "running")
+    });
+    workers.count() + sessions.count()
 }
 
 fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<Div> {
@@ -229,7 +322,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         &drawer_handle,
     );
 
-    // Brand / Chat item.
+    // Main Chat destination.
     let chat_on = tab == Tab::Chat && app.state.lane == ChatLane::Chat && !has_open_page;
     let chat_news = seimei_news_count(&app.state);
     let mut seimei_btn = drawer_item("nav-chat", chat_on, t)
@@ -241,110 +334,126 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     }
     list = list.child(seimei_btn);
 
-    // Top-level Chat lanes: Trajectory and Tasks are primary destinations (single header, no lane strip).
-    let traj_on = tab == Tab::Chat && app.state.lane == ChatLane::Trajectory && !has_open_page;
-    list = list.child(
-        drawer_item("nav-trajectory", traj_on, t)
-            .child(icon(Icon::Clock, 22.0, if traj_on { t.on_primary_container } else { t.text_3 }))
-            .child(div().flex_1().truncate().child("Trajectory"))
-            .on_click(cx.listener(|app, _, _, cx| app.navigate_chat_lane(ChatLane::Trajectory, cx))),
-    );
+    // Projects: Title Small collapsible section header with full-page action and compact top rows.
+    let live_threads: Vec<&seimei_client::models::ThreadInfo> =
+        app.state.threads.iter().filter(|x| !x.archived).collect();
+    let projects_open = app.state.rail_projects_open;
+    list =
+        list.child(rail_section_header(app, cx, "threads", RailSection::Projects, projects_open, live_threads.len()));
+    if projects_open {
+        let mut sorted_threads = live_threads.clone();
+        sorted_threads.sort_by(|a, b| {
+            let au = (a.unread > 0) as u8;
+            let bu = (b.unread > 0) as u8;
+            bu.cmp(&au).then_with(|| b.updated.total_cmp(&a.updated))
+        });
+        for th in sorted_threads.into_iter().take(RECENT_THREADS) {
+            let tid = th.id.clone();
+            let active = matches!(open, Some(DetailKind::Thread(id)) if id == &th.id);
+            let ic_col = if active { t.on_primary_container } else { t.text_3 };
+            let mut row =
+                drawer_sub_item(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))), active, t)
+                    .child(icon(Icon::Thread, 20.0, ic_col))
+                    .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
+                    .on_click(cx.listener(move |app, _, _, cx| app.open_thread_detail(tid.clone(), cx)));
+            if th.unread > 0 {
+                row = row.child(count_badge(th.unread, false, t));
+            }
+            list = list.child(row);
+        }
+        if app.state.threads_archived_count > 0 {
+            list = list.child(
+                drawer_sub_item("nav-threads-arch", false, t)
+                    .child(icon(Icon::Archive, 20.0, t.text_3))
+                    .child(div().flex_1().text_color(t.text_3).child("Archived"))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.state.threads_show_archived = true;
+                        app.navigate_tab(Tab::Threads, cx);
+                    })),
+            );
+        }
+    }
+
+    // Agents: Title Small collapsible section header with full-page action and compact active rows.
+    let agents_open = app.state.rail_agents_open;
+    list =
+        list.child(rail_section_header(app, cx, "agents", RailSection::Agents, agents_open, active_agents_count(app)));
+    if agents_open {
+        for ag in recent_drawer_agents(app) {
+            let active = match (&ag.kind, open) {
+                (AgentRef::Worker(id), Some(DetailKind::Worker(oid))) => id == oid,
+                (AgentRef::Session(pid), Some(DetailKind::Session(opid))) => pid == opid,
+                _ => false,
+            };
+            let time_txt = if ag.state == "done" { when_local(ag.since, now) } else { short_elapsed(ag.since, now) };
+            let badge = mini_agent_tile(&ag, t, app.freeze_motion);
+            let name_color = if ag.state == "ask" { t.warn } else { t.text };
+            let kind_click = ag.kind.clone();
+            let row = drawer_sub_item(ElementId::Name(SharedString::from(format!("nav-ag-{}", ag.key))), active, t)
+                .child(badge)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(6.0))
+                        .child(div().text_color(name_color).font_weight(FontWeight::MEDIUM).truncate().child(ag.name))
+                        .when(!ag.project.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(40.0))
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(t.text_2)
+                                    .truncate()
+                                    .child(ag.project),
+                            )
+                        }),
+                )
+                .child(trailing_meta(time_txt, t.text_3))
+                .on_click(cx.listener(move |app, _, _, cx| match &kind_click {
+                    AgentRef::Worker(id) => app.open_worker_detail(id.clone(), cx),
+                    AgentRef::Session(pid) => app.open_session_detail(*pid, cx),
+                }));
+            list = list.child(row);
+        }
+    }
+
+    // Primary destinations: Tasks, Trajectory, Search.
     let tasks_on = tab == Tab::Chat && app.state.lane == ChatLane::Tasks && !has_open_page;
     list = list.child(
-        drawer_item("nav-tasks", tasks_on, t)
-            .child(icon(Icon::List, 22.0, if tasks_on { t.on_primary_container } else { t.text_3 }))
-            .child(div().flex_1().truncate().child("Tasks"))
+        drawer_compact_destination("nav-tasks", "Tasks", Icon::List, tasks_on, t)
             .on_click(cx.listener(|app, _, _, cx| app.navigate_chat_lane(ChatLane::Tasks, cx))),
     );
-
-    // Search item (messages and files are compact filter segments inside Search).
+    let traj_on = tab == Tab::Chat && app.state.lane == ChatLane::Trajectory && !has_open_page;
+    list = list.child(
+        drawer_compact_destination("nav-trajectory", "Trajectory", Icon::Clock, traj_on, t)
+            .on_click(cx.listener(|app, _, _, cx| app.navigate_chat_lane(ChatLane::Trajectory, cx))),
+    );
     let search_on = tab == Tab::Search && !has_open_page;
     list = list.child(
-        drawer_item("nav-search", search_on, t)
-            .child(icon(Icon::Search, 22.0, if search_on { t.on_primary_container } else { t.text_3 }))
-            .child(div().flex_1().truncate().child("Search"))
+        drawer_compact_destination("nav-search", "Search", Icon::Search, search_on, t)
             .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Search, cx))),
     );
 
-    // Projects section (uniform neutral Icon::Thread + primary count_badge matching web/drawer.js:146-158).
-    list = list.child(divider(t)).child(
-        section_head("nav-threads", "Projects", tab == Tab::Threads && !has_open_page, t).on_click(cx.listener(
-            |app, _, _, cx| {
-                app.state.threads_show_archived = false;
-                handle_nav_tab_click(app, Tab::Threads, cx);
-            },
-        )),
-    );
-    for th in app.state.threads.iter().filter(|x| !x.archived).take(RECENT_THREADS) {
-        let tid = th.id.clone();
-        let active = matches!(open, Some(DetailKind::Thread(id)) if id == &th.id);
-        let ic_col = if active { t.on_primary_container } else { t.text_3 };
-        let mut row = drawer_item(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))), active, t)
-            .child(icon(Icon::Thread, 22.0, ic_col))
-            .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
-            .on_click(cx.listener(move |app, _, _, cx| app.open_thread_detail(tid.clone(), cx)));
-        if th.unread > 0 {
-            row = row.child(count_badge(th.unread, false, t));
-        }
-        list = list.child(row);
+    // Secondary single compact rows with optional count badges: Watches and Files.
+    list = list.child(divider(t));
+    let watches_on = tab == Tab::Watches && !has_open_page;
+    let mut watches_row = drawer_compact_destination("nav-watches", "Watches", Icon::Bell, watches_on, t)
+        .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Watches, cx)));
+    if !app.state.watches.is_empty() {
+        watches_row = watches_row.child(count_badge(app.state.watches.len() as u32, false, t));
     }
-    if app.state.threads_archived_count > 0 {
-        list = list.child(
-            drawer_item("nav-threads-arch", false, t)
-                .child(icon(Icon::Archive, 22.0, t.text_3))
-                .child(div().flex_1().text_color(t.text_3).child("Archived"))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.state.threads_show_archived = true;
-                    app.navigate_tab(Tab::Threads, cx);
-                })),
-        );
+    list = list.child(watches_row);
+    let files_on = tab == Tab::Files && !has_open_page;
+    let mut files_row = drawer_compact_destination("nav-files", "Files", Icon::Files, files_on, t)
+        .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Files, cx)));
+    if !app.state.gallery.is_empty() {
+        files_row = files_row.child(count_badge(app.state.gallery.len() as u32, false, t));
     }
-
-    // Agents section (top 4 prioritized: ask -> work -> newest).
-    list = list.child(divider(t)).child(
-        section_head("nav-agents", "Agents", tab == Tab::Agents && !has_open_page, t)
-            .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Agents, cx))),
-    );
-    for ag in recent_drawer_agents(app) {
-        let active = match (&ag.kind, open) {
-            (AgentRef::Worker(id), Some(DetailKind::Worker(oid))) => id == oid,
-            (AgentRef::Session(pid), Some(DetailKind::Session(opid))) => pid == opid,
-            _ => false,
-        };
-        let time_txt = if ag.state == "done" { when_local(ag.since, now) } else { short_elapsed(ag.since, now) };
-        let badge = mini_agent_tile(&ag, t, app.freeze_motion);
-        let name_color = if ag.state == "ask" { t.warn } else { t.text };
-        let kind_click = ag.kind.clone();
-        let row = drawer_item(ElementId::Name(SharedString::from(format!("nav-ag-{}", ag.key))), active, t)
-            .child(badge)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(6.0))
-                    .child(div().text_color(name_color).font_weight(FontWeight::MEDIUM).truncate().child(ag.name))
-                    .when(!ag.project.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex_1()
-                                .min_w(px(40.0))
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
-                                .text_color(t.text_2)
-                                .truncate()
-                                .child(ag.project),
-                        )
-                    }),
-            )
-            .child(trailing_meta(time_txt, t.text_3))
-            .on_click(cx.listener(move |app, _, _, cx| match &kind_click {
-                AgentRef::Worker(id) => app.open_worker_detail(id.clone(), cx),
-                AgentRef::Session(pid) => app.open_session_detail(*pid, cx),
-            }));
-        list = list.child(row);
-    }
+    list = list.child(files_row);
 
     list
 }
